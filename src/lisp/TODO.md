@@ -306,6 +306,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## Open development tasks
 
+- [ ] Enforce acyclic dependencies between Lisp modules in CI.
+  Build from a clean ASDF cache to catch load-order problems. ASDF already
+  rejects cycles in declared build dependencies. Add a source-level check
+  that maps symbols to their defining modules and checks cross-module
+  function calls, macro uses, and references to types and special variables
+  against explicit dependency directions. Package imports alone miss edges
+  because many modules share the `pg` package. Report cycles with their
+  dependency paths and source locations. Define how dynamic calls and
+  registration hooks declare dependencies that static analysis cannot infer.
+  Keep mutual recursion within a module valid.
+
 - [ ] Qualify native CRC32C on physical ARM hardware.
   Native WAL and storage checksums now use Castagnoli CRC32C, without an IEEE
   legacy reader. Existing development data with IEEE checksums is incompatible;
