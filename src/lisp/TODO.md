@@ -306,6 +306,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## Open development tasks
 
+- [ ] Replace the native C regex adapter with a Common Lisp implementation
+  compatible with PostgreSQL's regex behavior. Extend the paired tests against
+  C PostgreSQL to cover match selection, captures, flags, character classes,
+  and error diagnostics. Remove the adapter build and
+  `PG_LISP_REGEX_LIBRARY` after the compatibility tests pass.
+
 - [ ] Enforce acyclic dependencies between Lisp modules in CI.
   Build from a clean ASDF cache to catch load-order problems. ASDF already
   rejects cycles in declared build dependencies. Add a source-level check
