@@ -1,0 +1,313 @@
+;;;; exec_index_scan.lisp -- Index scan keys, B-tree cursors, and read lease ownership.
+
+(in-package #:pg)
+
+(defun resolve-select-index-range (table path range environment)
+  "Evaluate the runtime bounds once for this cursor, including on a rescan."
+  (let ((template (select-index-range-runtime-terms range)))
+    (unless template (return-from resolve-select-index-range range))
+    (let* ((types (index-types (select-scan-path-index path) table))
+           (terms (loop for term in template
+                        for parameter = (sixth term)
+                        collect (if parameter
+                                    (let ((value (eval-expr parameter environment)))
+                                      ;; A strict conjunct with a NULL parameter admits no rows.
+                                      (when (eq value +null+)
+                                        (return-from resolve-select-index-range nil))
+                                      (list (first term) (second term) value))
+                                    term)))
+           (equality-count (select-index-range-equality-count range))
+           (resolved (build-select-index-range (subseq terms 0 equality-count)
+                                               (nthcdr equality-count terms) types)))
+      (setf (select-index-range-backward-p resolved) (select-index-range-backward-p range))
+      resolved)))
+
+(defun select-scan-index-key (table path environment)
+  (let ((parameter (select-scan-path-parameter-expr path)))
+    (if (null parameter)
+        (let ((range (select-scan-path-range path)))
+          (if (null range)
+              (select-scan-path-key path)
+              (let* ((resolved (resolve-select-index-range table path range environment))
+                     (lower (and resolved (select-index-range-lower resolved))))
+                ;; A shared inclusive prefix bound with every column bound is
+                ;; a forward point probe. Reuse the equality cursor for it.
+                (if (and lower
+                         (eq lower (select-index-range-upper resolved))
+                         (btree-scan-bound-inclusive-p lower)
+                         (not (select-index-range-backward-p resolved))
+                         (= (select-index-range-equality-count resolved)
+                            (length (index-types (select-scan-path-index path) table))))
+                    (btree-scan-bound-prefix lower)
+                    resolved))))
+        (let* ((value (eval-expr parameter environment))
+               (types (index-types (select-scan-path-index path) table)))
+          (when (indexable-equality-value-p value (first types))
+            (encode-index-key (list value) types))))))
+
+(defun open-select-index-cursor-unlocked (node key)
+  (etypecase key
+    (vector (open-btree-equal-cursor-unlocked node key))
+    (select-index-range
+     (open-btree-scan-cursor-unlocked node
+                                      (select-index-range-lower key)
+                                      (select-index-range-upper key)
+                                      :backward-p (select-index-range-backward-p key)))))
+
+(defun call-with-select-btree-cursor (node key function)
+  (etypecase key
+    (vector (call-with-btree-equal-cursor node key function))
+    (select-index-range
+     (call-with-btree-relation-read-lease
+      node (lambda (lease) (funcall function (open-select-index-cursor-unlocked node key) lease))))))
+
+(defun select-index-cursor-next-tid (cursor)
+  (etypecase cursor
+    (btree-equal-cursor (btree-cursor-next-tid cursor))
+    (btree-scan-cursor (btree-scan-next-tid cursor))))
+
+(defun clone-select-index-cursor (cursor)
+  (etypecase cursor
+    (btree-equal-cursor (clone-btree-equal-cursor cursor))
+    (btree-scan-cursor
+     (let ((copy (copy-btree-scan-cursor cursor)))
+       (setf (btree-scan-cursor-stack copy)
+             (mapcar #'copy-btree-scan-frame (btree-scan-cursor-stack cursor)))
+       copy))))
+
+(defstruct select-index-scan
+  "A cursor and lease, or a sealed spool of its unread TIDs.
+A borrowed lease belongs to the enclosing group and is released by that group."
+  cursor lease spool borrowed-lease-p)
+
+(defvar *select-index-scans* nil)
+(defvar *iterator-index-scan-domain-p* nil)
+
+(defstruct select-index-lease-domain
+  "The fixed, sorted index nodes available to a query and its nested plans."
+  nodes)
+
+(defstruct select-index-lease-group
+  "Scoped leases for a domain, paired with their nodes in descending order."
+  domain leases)
+
+(defvar *select-index-lease-domain* nil)
+
+(defvar *select-index-lease-groups* nil)
+
+(defun select-index-lease-owner-count (lease)
+  "Count supported scan and group owners of LEASE."
+  (+ (count-if (lambda (scan) (and (not (select-index-scan-borrowed-lease-p scan))
+                                   (eq lease (select-index-scan-lease scan))))
+               *select-index-scans*)
+     (loop for group in *select-index-lease-groups*
+           sum (count lease (select-index-lease-group-leases group) :key #'cdr :test #'eq))))
+
+(defun check-select-index-lease-groups ()
+  "Check group ownership and that held nodes form an ascending domain prefix."
+  (dolist (group *select-index-lease-groups*)
+    (let* ((domain (select-index-lease-group-domain group))
+           (pairs (select-index-lease-group-leases group))
+           (nodes (select-index-lease-domain-nodes domain))
+           (held (reverse (loop for pair in pairs
+                                when (btree-read-lease-active-p (cdr pair))
+                                  collect (car pair)))))
+      (unless (and (eq domain *select-index-lease-domain*)
+                   (equal (mapcar #'car pairs) (reverse nodes))
+                   (equal held (subseq nodes 0 (length held))))
+        (error "index lease group is outside its ordered domain prefix"))
+      (dolist (pair pairs)
+        (let ((lease (cdr pair)))
+          (unless (and (btree-read-lease-p lease)
+                       (member lease *btree-read-leases* :test #'eq)
+                       (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
+                       (not (btree-read-lease-writer-reentrant-p lease))
+                       (member (btree-read-lease-status lease) '(:held :released))
+                       (= 1 (select-index-lease-owner-count lease))
+                       (eq (btree-read-lease-lock-state lease)
+                           (btree-relation-lock (car pair))))
+            (error "index lease group ownership mismatch"))))))
+  (values))
+
+(defun select-index-domain-covered-p (domain)
+  "Return true if one group holds every lease in DOMAIN."
+  (some (lambda (group)
+          (and (eq domain (select-index-lease-group-domain group))
+               (= (length (select-index-lease-domain-nodes domain))
+                  (length (select-index-lease-group-leases group)))
+               (every (lambda (pair) (btree-read-lease-active-p (cdr pair)))
+                      (select-index-lease-group-leases group))))
+        *select-index-lease-groups*))
+
+(defun call-with-select-index-lease-group (domain function)
+  "Call FUNCTION with full domain coverage, acquiring a new group if needed.
+
+Reject held ungrouped leases before reacquisition so lock order is preserved."
+  (if (select-index-domain-covered-p domain)
+      (funcall function)
+      (progn
+        (check-select-index-lease-groups)
+        (when (select-index-lease-domain-nodes domain)
+          (dolist (lease *btree-read-leases*)
+            (when (and (btree-read-lease-active-p lease)
+                       (/= 1 (loop for group in *select-index-lease-groups*
+                                   sum (count lease (select-index-lease-group-leases group)
+                                              :key #'cdr :test #'eq))))
+              (error "cannot reacquire an index domain under an ungrouped read lease"))))
+        (call-with-btree-relation-read-leases
+         (select-index-lease-domain-nodes domain)
+         (lambda (leases)
+           (let ((*select-index-lease-groups*
+                   (cons (make-select-index-lease-group :domain domain :leases leases)
+                         *select-index-lease-groups*)))
+             (funcall function)))))))
+
+(defun call-with-select-index-lease-domain (relfilenodes function)
+  "Call FUNCTION within a fixed, ordered index domain.
+
+Nested plans may reuse a subset but cannot expand the domain.  Reject held
+leases before initializing a nonempty new domain."
+  (let ((nodes (btree-ordered-relfilenodes relfilenodes)))
+    (if *select-index-lease-domain*
+        (progn
+          (unless (subsetp nodes (select-index-lease-domain-nodes *select-index-lease-domain*)
+                           :test #'eql)
+            (error "nested query expands its enclosing index lease domain"))
+          (call-with-select-index-lease-group *select-index-lease-domain* function))
+        (let ((*select-index-lease-domain* (make-select-index-lease-domain :nodes nodes)))
+          (when (and nodes (some #'btree-read-lease-active-p *btree-read-leases*))
+            (error "cannot initialize an index domain under an existing read lease"))
+          (call-with-select-index-lease-group *select-index-lease-domain* function)))))
+
+(defun call-with-current-select-index-domain (relfilenode function)
+  "Check cursor membership and restore full domain coverage when needed."
+  (if *select-index-lease-domain*
+      (progn
+        (unless (member relfilenode (select-index-lease-domain-nodes *select-index-lease-domain*)
+                        :test #'eql)
+          (error "cursor index is outside the enclosing plan lease domain"))
+        (call-with-select-index-lease-group *select-index-lease-domain* function))
+      (funcall function)))
+
+(defun release-select-index-lease-groups ()
+  "Release held group leases in descending node order.
+
+Use a fresh list and finish the releases after a timeout before reporting it."
+  (let ((pairs (sort (loop for group in *select-index-lease-groups*
+                           append (loop for pair in (select-index-lease-group-leases group)
+                                        when (btree-read-lease-active-p (cdr pair))
+                                          collect pair))
+                     #'> :key #'car))
+        (pending nil))
+    (sb-sys:without-interrupts
+      (dolist (pair pairs)
+        (handler-case (release-btree-read-lease (cdr pair))
+          (sb-ext:timeout (condition) (unless pending (setf pending condition)))))
+      (when pending (error pending))))
+  (values))
+
+(defun stream-select-index-cursor (scan callback)
+  "Deliver TIDs from the cursor or its detached spool.
+
+Without parking, :STOP leaves the cursor lazy.  After detachment, it stops
+spool delivery without invoking the callback for the remaining tail."
+  (loop
+    (when (select-index-scan-spool scan)
+      (return
+        (map-query-row-spool
+         (select-index-scan-spool scan)
+         (lambda (row index)
+           (declare (ignore index))
+           (funcall callback (cons (aref row 0) (aref row 1)))))))
+    (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan))))
+      (unless tid (return (values)))
+      (when (eq (funcall callback tid) :stop) (return :stop)))))
+
+(defun call-with-select-index-cursor (cursor lease callback)
+  "Stream CURSOR under its lease and own any detached spool until scope exit."
+  (unless (and (btree-read-lease-active-p lease)
+               (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
+               (eq (btree-read-lease-lock-state lease)
+                   (btree-relation-lock (etypecase cursor
+                                          (btree-equal-cursor (btree-equal-cursor-relfilenode cursor))
+                                          (btree-scan-cursor (btree-scan-cursor-relfilenode cursor))))))
+    (error "index cursor requires its owning read lease"))
+  (with-query-temp-files
+    (let ((scan (make-select-index-scan :cursor cursor :lease lease)))
+      (unwind-protect
+           (let ((*select-index-scans* (cons scan *select-index-scans*)))
+             (stream-select-index-cursor scan callback))
+        (sb-sys:without-interrupts
+          (when (select-index-scan-spool scan)
+            (close-query-row-spool (select-index-scan-spool scan))))))))
+
+(defun check-select-index-scan-ownership ()
+  "Check that every held lease has one supported, non-writer-reentrant owner."
+  (check-select-index-lease-groups)
+  (dolist (lease *btree-read-leases*)
+    (when (btree-read-lease-active-p lease)
+      (unless (and (not (btree-read-lease-writer-reentrant-p lease))
+                   (= 1 (select-index-lease-owner-count lease)))
+        (error "cannot park while owning an unsupported B-tree read lease"))))
+  (dolist (scan *select-index-scans*)
+    (let ((lease (select-index-scan-lease scan))
+          (spool (select-index-scan-spool scan)))
+      (unless (if (and spool (select-index-scan-borrowed-lease-p scan))
+                  (and (null lease) (null (select-index-scan-cursor scan))
+                       (query-row-spool-sealed-p spool))
+                  (and (member lease *btree-read-leases* :test #'eq)
+                       (= 1 (select-index-lease-owner-count lease))
+                       (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
+                       (if spool
+                           (and (null (select-index-scan-cursor scan))
+                                (not (btree-read-lease-active-p lease))
+                                (query-row-spool-sealed-p spool))
+                           (and (select-index-scan-cursor scan)
+                                (btree-read-lease-active-p lease)))))
+        (error "index scan ownership mismatch"))))
+  (values))
+
+(defun detach-select-index-scan (scan)
+  "Save unread TIDs before releasing SCAN's cursor.
+
+Read a cursor copy without fetching or evaluating tuples.  Publish the sealed
+spool and clear the cursor before releasing an owned lease. A borrowed lease is
+left to its group. On failure before publication, close the partial spool and
+retain the original cursor and lease. An existing spool keeps its position."
+  (unless (select-index-scan-spool scan)
+    (let ((cursor (clone-select-index-cursor (select-index-scan-cursor scan)))
+          (spool (make-query-row-spool 1))
+          (installed nil))
+      (unwind-protect
+           (progn
+             (loop for tid = (select-index-cursor-next-tid cursor)
+                   while tid
+                   do (check-for-interrupts)
+                      (query-row-spool-append spool (vector (car tid) (cdr tid))))
+             (query-row-spool-seal spool)
+             (sb-sys:without-interrupts
+               (setf (select-index-scan-spool scan) spool
+                     (select-index-scan-cursor scan) nil
+                     installed t)
+               (if (select-index-scan-borrowed-lease-p scan)
+                   (setf (select-index-scan-lease scan) nil)
+                   (release-btree-read-lease (select-index-scan-lease scan)))))
+        (sb-sys:without-interrupts
+          (unless installed (close-query-row-spool spool))))))
+  (values))
+
+(defun detach-select-index-scans ()
+  "Detach owned scans and release group leases before parking.
+
+If a later scan fails, earlier completed detachments remain published for their
+scopes to clean up."
+  (when (and (null *select-index-scans*)
+             (null *select-index-lease-groups*)
+             (null *btree-read-leases*))
+    (return-from detach-select-index-scans (values)))
+  (check-select-index-scan-ownership)
+  (dolist (scan *select-index-scans*) (detach-select-index-scan scan))
+  (release-select-index-lease-groups)
+  (when (some #'btree-read-lease-active-p *btree-read-leases*)
+    (error "index detachment left a held B-tree read lease"))
+  (values))

@@ -1,0 +1,242 @@
+;;;; exec_order.lisp -- Row ordering, bounded top-N sorting, and LIMIT validation.
+
+(in-package #:pg)
+
+(defun order-compare (a b)
+  (cond
+    ((and (typep a 'fixnum) (typep b 'fixnum))
+     (cond ((< a b) -1) ((> a b) 1) (t 0)))
+    ((and (eq a +null+) (eq b +null+)) 0)
+    ((eq a +null+) 1)
+    ((eq b +null+) -1)
+    (t (compare-3way a b))))
+
+(declaim (inline order-descending-p order-key-compare))
+
+(defun order-descending-p (direction)
+  (or (eq direction t) (eq direction :desc-nulls-last)))
+
+(defun order-key-compare (left right direction)
+  (let ((result (order-compare left right)))
+    (when (and (keywordp direction) (or (eq left +null+) (eq right +null+)))
+      (setf result (- result)))
+    (if (order-descending-p direction) (- result) result)))
+
+(defun select-order-value (expression row)
+  ;; Reuse selected projection slots across ordinary, top-N and external sorts.
+  (if (eq (first expression) :sort-output)
+      (aref (if (consp row) (car row) row) (1- (second expression)))
+      (eval-expr expression (if (consp row) (cdr row) row))))
+
+(defun row-less-p (a b order)
+  (loop for (expr . direction) in order
+        for comparison = (order-key-compare (select-order-value expr a)
+                                            (select-order-value expr b)
+                                            direction)
+        unless (zerop comparison) return (minusp comparison)
+          finally (return nil)))
+
+(defstruct select-top-n-item
+  row
+  keys
+  sequence
+  origins
+  presence
+  (bytes 0))
+
+(defstruct top-n-key-cutoff
+  slot descending-p value item-size-bound)
+
+(defstruct (select-top-n-collector (:constructor %make-select-top-n-collector))
+  limit
+  order
+  item-order
+  heap
+  candidate
+  next-sequence
+  item-size-function
+  last-replacement-at-leaf-p
+  (bytes 0))
+
+(defun make-select-top-n-collector (limit order &optional item-size-function)
+  (%make-select-top-n-collector
+   :limit limit
+   :order order
+   :item-order (make-select-top-n-item-order order)
+   :item-size-function item-size-function
+   :heap (make-array (min limit 32) :adjustable t :fill-pointer 0)
+   :candidate (make-select-top-n-item :keys (make-array (length order)))
+   :next-sequence 0))
+
+(defun select-top-n-push (heap item limit)
+  (when (= (fill-pointer heap) (array-dimension heap 0))
+    (setf heap
+          (adjust-array heap
+                        (min limit (max 1 (* 2 (array-dimension heap 0))))
+                        :fill-pointer (fill-pointer heap))))
+  (vector-push item heap)
+  heap)
+
+(defun select-top-n-item-less-p (a b order)
+  (loop for entry in order
+        for position from 0
+        for comparison = (order-key-compare (aref (select-top-n-item-keys a) position)
+                                            (aref (select-top-n-item-keys b) position)
+                                            (cdr entry))
+        unless (zerop comparison) return (minusp comparison)
+          finally
+             (return (< (select-top-n-item-sequence a)
+                        (select-top-n-item-sequence b)))))
+
+(defun make-select-top-n-item-order (order)
+  "Resolve direction and NULL placement for the common single-key bounded sort."
+  (if (and order (null (cdr order)))
+      (let* ((direction (cdar order))
+             (descending-p (order-descending-p direction))
+             (reverse-nulls-p (keywordp direction))
+             (compare (case (expr-type (caar order))
+                        ((:text :varchar :name) #'sql-string-compare)
+                        (:uuid #'sql-uuid-compare))))
+        (lambda (a b)
+          (let ((left (svref (select-top-n-item-keys a) 0))
+                (right (svref (select-top-n-item-keys b) 0)))
+            (if (and (typep left 'fixnum) (typep right 'fixnum))
+                (cond ((= left right)
+                       (< (select-top-n-item-sequence a) (select-top-n-item-sequence b)))
+                      (descending-p (> left right))
+                      (t (< left right)))
+                (let* ((null-key-p (or (eq left +null+) (eq right +null+)))
+                       (comparison (if (and compare (not null-key-p))
+                                       (funcall compare left right)
+                                       (order-compare left right))))
+                  (if (zerop comparison)
+                      (< (select-top-n-item-sequence a) (select-top-n-item-sequence b))
+                      (let ((reverse-p (and reverse-nulls-p null-key-p)))
+                        (if (eq descending-p reverse-p)
+                            (minusp comparison)
+                            (plusp comparison)))))))))
+      (lambda (a b) (select-top-n-item-less-p a b order))))
+
+(defun select-top-n-sift-up (heap less-p index)
+  (when (plusp index)
+    (let ((parent (floor (1- index) 2)))
+      (when (funcall less-p (aref heap parent) (aref heap index))
+        (rotatef (aref heap index) (aref heap parent))
+        (select-top-n-sift-up heap less-p parent)))))
+
+(defun select-top-n-replace-root (heap less-p item last-at-leaf-p)
+  "Replace the heap root with ITEM and report whether a leaf placement favors a full descent next."
+  ;; The collector creates a non-displaced vector and never grows it here.
+  (let* ((data (sb-ext:array-storage-vector heap))
+         (index 0)
+         (heap-length (length heap))
+         (parents (floor heap-length 2)))
+    (declare (simple-vector data)
+             (type fixnum index heap-length parents))
+    (loop while (< index parents)
+          for left of-type fixnum = (the fixnum (1+ (* 2 index)))
+          for right of-type fixnum = (the fixnum (1+ left))
+          for child of-type fixnum = (if (and (< right heap-length)
+                                              (funcall less-p (svref data left) (svref data right)))
+                                         right
+                                         left)
+          ;; A previous leaf placement predicts deep replacements in
+          ;; partially ordered input. Keep the root check for abrupt changes.
+          while (or (and last-at-leaf-p (plusp index))
+                    (funcall less-p item (svref data child)))
+          do (setf (svref data index) (svref data child)
+                   index child))
+    (when last-at-leaf-p
+      ;; The path above the hole is ordered. A candidate near the leaves
+      ;; needs only one comparison against its new parent.
+      (loop while (plusp index)
+            for parent of-type fixnum = (ash (1- index) -1)
+            for value = (svref data parent)
+            while (funcall less-p value item)
+            do (setf (svref data index) value
+                     index parent)))
+    (setf (svref data index) item)
+    ;; A path of at most two edges needs no more candidate comparisons
+    ;; than checking both ends, so use ordinary descent in small heaps.
+    (and (>= heap-length 8) (>= index parents))))
+
+(defun offer-select-top-n-row (collector row &optional scratch)
+  "Reuse the candidate outside the sort heap so only admitted items retain rows."
+  (let* ((order (select-top-n-collector-order collector))
+         (heap (select-top-n-collector-heap collector))
+         (less-p (select-top-n-collector-item-order collector))
+         (limit (select-top-n-collector-limit collector))
+         (item (select-top-n-collector-candidate collector))
+         (keys (select-top-n-item-keys item)))
+    (declare (simple-vector keys))
+    (if (and order (null (cdr order)))
+        (setf (svref keys 0) (select-order-value (caar order) row))
+        (loop for entry in order for position from 0
+              do (setf (svref keys position) (select-order-value (car entry) row))))
+    (setf (select-top-n-item-sequence item)
+          (select-top-n-collector-next-sequence collector))
+    (incf (select-top-n-collector-next-sequence collector))
+    (cond
+      ((and (plusp limit)
+            (or (< (length heap) limit)
+                (funcall less-p item (aref heap 0))))
+       (setf (select-top-n-item-row item) row
+             (select-top-n-item-presence item)
+             ;; A bare row comes from a scan with immutable source presence.
+             (if (consp row) (copy-seq *query-row-presence*) *query-row-presence*)
+             (select-top-n-item-origins item) (and *datum-origin-capture* *query-row-origins*))
+       (let ((size-function (select-top-n-collector-item-size-function collector)))
+         (when size-function
+           (setf (select-top-n-item-bytes item) (funcall size-function item))
+           (incf (select-top-n-collector-bytes collector) (select-top-n-item-bytes item))))
+       (if (< (length heap) limit)
+           (let ((expanded (select-top-n-push heap item limit)))
+             (when (and scratch (eq row (car scratch)))
+               (setf (car scratch) (make-array (length row))))
+             (setf (select-top-n-collector-heap collector) expanded
+                   (select-top-n-collector-candidate collector)
+                   (make-select-top-n-item :keys (make-array (length keys))))
+             (select-top-n-sift-up expanded less-p (1- (length expanded))))
+           (let ((evicted (aref heap 0)))
+             ;; A borrowing iterator yields only its current scratch vector.
+             ;; Transfer the accepted vector and reuse the evicted one.
+             (when (and scratch (eq row (car scratch)))
+               (setf (car scratch) (select-top-n-item-row evicted)))
+             (decf (select-top-n-collector-bytes collector) (select-top-n-item-bytes evicted))
+             (setf (select-top-n-collector-last-replacement-at-leaf-p collector)
+                   (select-top-n-replace-root
+                    heap less-p item
+                    (select-top-n-collector-last-replacement-at-leaf-p collector)))
+             (setf (select-top-n-collector-candidate collector) evicted
+                   (select-top-n-item-row evicted) nil
+                   (select-top-n-item-origins evicted) nil
+                   (select-top-n-item-presence evicted) nil
+                   (select-top-n-item-bytes evicted) 0)
+             (fill (select-top-n-item-keys evicted) nil)
+             nil))
+       (when (and (cdr scratch)
+                  (= (length (select-top-n-collector-heap collector)) limit))
+         (setf (top-n-key-cutoff-value (cdr scratch))
+               (svref (select-top-n-item-keys
+                       (aref (select-top-n-collector-heap collector) 0)) 0))))
+      (t (fill keys nil) nil))))
+
+(defun select-top-n-collector-rows (collector &optional with-origins with-presence)
+  (mapcar (cond
+            (with-presence
+                (lambda (item)
+                  (list (select-top-n-item-row item) (select-top-n-item-origins item)
+                        (select-top-n-item-presence item))))
+            (with-origins
+                (lambda (item) (cons (select-top-n-item-row item) (select-top-n-item-origins item))))
+            (t #'select-top-n-item-row))
+          (stable-sort (coerce (select-top-n-collector-heap collector) 'list)
+                       (select-top-n-collector-item-order collector))))
+
+(defun check-select-limit (count)
+  "Validate the bigint row count when its LIMIT begins execution.
+An unexecuted LIMIT does not raise these errors."
+  (unless (<= +int8-min+ count +int8-max+)
+    (ereport "22003" "bigint out of range"))
+  (when (minusp count) (ereport "2201W" "LIMIT must not be negative"))
+  count)

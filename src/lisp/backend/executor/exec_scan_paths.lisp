@@ -1,0 +1,915 @@
+;;;; exec_scan_paths.lisp -- Scan path construction, selectivity, and cost estimation.
+
+(in-package #:pg)
+
+(defstruct select-scan-path
+  (kind :seq-scan)
+  index
+  qual
+  key
+  parameter-expr
+  range
+  selectivity)
+
+(defun where-conjuncts (where)
+  "Return WHERE's top-level AND terms in source order."
+  (if (and where (eq (first where) :and))
+      (append (where-conjuncts (second where))
+              (where-conjuncts (third where)))
+      (if where (list where) nil)))
+
+(defun simple-equality-constant (expr)
+  (case (first expr)
+    (:const
+     (values (second expr) t))
+    (:unary
+     (let ((value (third expr)))
+       (when (and (string= (second expr) "-")
+                  (eq (first value) :const)
+                  (integerp (second value)))
+         (values (- (second value)) t))))))
+
+(defun equality-column-constant (qual)
+  (when (and (eq (first qual) :binop)
+             (string= (second qual) "="))
+    (let ((left (third qual))
+          (right (fourth qual)))
+      (multiple-value-bind (value constant-p)
+          (simple-equality-constant right)
+        (when (and (eq (first left) :col) constant-p)
+          (return-from equality-column-constant
+            (values (second left) value t))))
+      (multiple-value-bind (value constant-p)
+          (simple-equality-constant left)
+        (when (and (eq (first right) :col) constant-p)
+          (values (second right) value t))))))
+
+(defun indexable-equality-value-p (value type)
+  "Check whether VALUE has a supported representation for an equality index probe."
+  (and (not (eq value +null+))
+       (case type
+         ((:int2 :int4 :int8 :date :time :timestamp :timestamptz) (integerp value))
+         (:numeric (sql-numeric-p value))
+         (:interval (sql-interval-p value))
+         (:bool (typep value 'boolean))
+         (:uuid (sql-uuid-p value))
+         (:timetz (sql-timetz-p value))
+         (:float4 (typep value 'single-float))
+         (:float8 (typep value 'double-float))
+         ((:varchar :text) (stringp value))
+         (:bytea (typep value '(vector (unsigned-byte 8))))
+         (:jsonb (sql-jsonb-p value))
+         (t nil))))
+
+(defun table-statistics-column (table attnum)
+  (let* ((statistics (pg-class-statistics table))
+         (columns (and statistics (pg-table-statistics-columns statistics))))
+    (when (and columns (<= 1 attnum (length columns)))
+      (aref columns (1- attnum)))))
+
+(defun table-row-estimate (table)
+  (let ((statistics (pg-class-statistics table)))
+    (if statistics
+        (pg-table-statistics-row-count statistics)
+        (* 100 (buf-nblocks (pg-class-relfilenode table))))))
+
+(defun table-page-estimate (table)
+  (max 1 (buf-nblocks (pg-class-relfilenode table))))
+
+(defun planner-equality-selectivity (table attnum value)
+  "Use ANALYZE's type-consistent MCV frequencies and residual estimate.
+
+PostgreSQL's selfuncs.c equality estimator applies the query operator when it
+compares a constant with MCV values. Reuse ANALYZE's equality helper so fresh
+BYTEA vectors match the byte-content values stored in the MCV list."
+  (let ((statistics (table-statistics-column table attnum)))
+    (if (null statistics)
+        0.1d0
+        (let* ((mcv (pg-column-statistics-most-common-values statistics))
+               (common (and (not (eq value +null+))
+                            (assoc value mcv
+                                   :test #'analyze-statistics-value-equal-p)))
+               (common-fraction (reduce #'+ mcv :key #'cdr :initial-value 0.0d0))
+               (remaining-values
+                 (max 1 (- (pg-column-statistics-distinct-count statistics)
+                           (length mcv))))
+               (residual (max 0.0d0
+                              (- 1.0d0
+                                 (pg-column-statistics-null-fraction statistics)
+                                 common-fraction))))
+          (min 1.0d0
+               (max 0.0d0
+                    (or (cdr common)
+                        (/ residual remaining-values))))))))
+
+(defun index-paths-for-column (table attnum qual &key value parameter-expr)
+  (when (<= 1 attnum (length (pg-class-columns table)))
+    (loop for index in (table-indexes table)
+          when (and (pg-index-valid-p index)
+                    (not (index-has-expressions-p index))
+                    (= (length (pg-index-columns index)) 1)
+                    (= (first (pg-index-columns index)) attnum))
+            append
+            (let* ((types (index-types index table))
+                   (type (first types))
+                   (constant-p (null parameter-expr)))
+              (when (if constant-p
+                        (indexable-equality-value-p value type)
+                        (case type
+                          ((:int2 :int4 :int8)
+                           (member (expr-type parameter-expr) '(:int2 :int4 :int8)))
+                          ((:date :time :timestamp :timestamptz :interval :timetz) (eq (expr-type parameter-expr) type))
+                          (:numeric
+                           (member (expr-type parameter-expr) '(:int2 :int4 :int8 :numeric)))
+                          ((:float4 :float8) (eq type (expr-type parameter-expr)))
+                          (otherwise t)))
+                (list
+                 (make-select-scan-path
+                  :kind :index-scan
+                  :index index
+                  :qual qual
+                  :key (when constant-p
+                         (encode-index-key (list value) types))
+                  :parameter-expr parameter-expr
+                  :selectivity
+                  (let ((selectivity
+                          (if constant-p
+                              (planner-equality-selectivity table attnum value)
+                              (let ((statistics
+                                      (table-statistics-column table attnum)))
+                                (if statistics
+                                    (/ 1.0d0
+                                       (max 1 (pg-column-statistics-distinct-count
+                                               statistics)))
+                                    0.1d0)))))
+                    (if (pg-index-unique-p index)
+                        (min selectivity
+                             (/ 1.0d0 (max 1 (table-row-estimate table))))
+                        selectivity)))))))))
+
+(defun index-paths-for-equality (table qual &optional (column-offset 0))
+  (multiple-value-bind (attnum value found-p)
+      (equality-column-constant qual)
+    (when found-p
+      (return-from index-paths-for-equality
+        (index-paths-for-column table (- attnum column-offset) qual :value value))))
+  (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual)
+    (declare (ignore value))
+    (when (and (eq (first parameter) :parameter) (string= operator "="))
+      (let* ((columns (pg-class-columns table))
+             (local (- attnum column-offset))
+             (column (and (<= 1 local (length columns)) (aref columns (1- local))))
+             (column-type (and column (pg-column-type column))))
+        (when (case column-type
+                ((:text :varchar) (member type '(:text :varchar)))
+                ((:int2 :int4 :int8 :date :time :timestamp :timestamptz :interval :timetz
+                        :numeric :float4 :float8 :bytea :jsonb) (eq type column-type)))
+          (index-paths-for-column table local qual :parameter-expr parameter))))))
+
+(defun index-path-for-equality (table qual &optional (column-offset 0))
+  (first (index-paths-for-equality table qual column-offset)))
+
+(defun planner-random-heap-page-estimate (pages matching-rows)
+  "Approximate random heap-page visits under uniform row placement.
+
+costsize.c uses index_pages_fetched's cache-aware Mackert-Lohman estimate;
+this Poisson approximation stays monotone and bounded for the small planner."
+  (if (zerop matching-rows)
+      0
+      (min pages
+           (ceiling (* pages
+                       (- 1.0d0
+                          (exp (- (/ matching-rows (float pages 1.0d0))))))))))
+
+(defun select-scan-path-cost (table path)
+  "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
+
+The constants intentionally follow costsize.c's default sequential page,
+random page, and tuple CPU costs; this is a stable first choice model rather
+than a configurable cost GUC surface."
+  (let* ((rows (table-row-estimate table))
+         (pages (table-page-estimate table)))
+    (if (eq (select-scan-path-kind path) :seq-scan)
+        (values (+ pages (* rows 0.01d0)) rows 0.0d0)
+        (let* ((index (select-scan-path-index path))
+               (index-pages (max 1 (buf-nblocks (pg-index-relfilenode index))))
+               (levels (max 1 (ceiling (log index-pages 100))))
+               (selectivity (or (select-scan-path-selectivity path) 0.1d0))
+               (index-rows (* rows selectivity))
+               (startup-cost (* 4.0d0 levels))
+               (heap-pages (planner-random-heap-page-estimate
+                            pages index-rows)))
+          (values (+ startup-cost (* 4.0d0 heap-pages) (* 0.01d0 index-rows))
+                  index-rows startup-cost)))))
+
+(defun select-scan-path-row-estimate (table path)
+  (* (table-row-estimate table)
+     (if (eq (select-scan-path-kind path) :index-scan)
+         (or (select-scan-path-selectivity path) 0.1d0)
+         1.0d0)))
+
+(defun select-path-spool-spill-page-cost (table path)
+  "Estimate sequential I/O pages for a materialized inner that spills.
+
+Like costsize.c:cost_material, this charges a sequential page write at
+materialization and a page read per replay. PostgreSQL BLCKSZ (8192 bytes)
+approximates tuple spool size from relation pages and path selectivity."
+  (let* ((selectivity (if (eq (select-scan-path-kind path) :index-scan)
+                          (or (select-scan-path-selectivity path) 0.1d0)
+                          1.0d0))
+         (spool-bytes (* 8192 (table-page-estimate table) selectivity))
+         (memory-limit (max 1 (effective-query-work-memory-bytes))))
+    (if (> spool-bytes memory-limit)
+        (/ spool-bytes 8192.0d0)
+        0.0d0)))
+
+(defun nested-loop-inner-path-cost (table path outer-rows)
+  "Estimate an inner path using its parameterization and replay strategy.
+
+Unparameterized SeqScan and IndexScan inputs are cached by
+the nested-loop iterator, like nodeMaterial.c, so their access cost is
+paid once and later passes pay tuple replay plus possible spill reads. A
+parameterized IndexScan is rescanned per outer row, as in nodeIndexscan.c."
+  (let* ((scan-cost (select-scan-path-cost table path))
+         (loops (max 1.0d0 outer-rows))
+         (spill-pages (select-path-spool-spill-page-cost table path)))
+    (if (select-scan-path-parameter-expr path)
+        (* loops scan-cost)
+        (+ scan-cost
+           ;; The first inner pass writes spilled tuples; each later pass reads
+           ;; the same spool sequentially, matching nodeMaterial.c's rescan cost.
+           spill-pages
+           (* (max 0.0d0 (1- loops))
+              (+ (* (select-scan-path-row-estimate table path) 0.01d0)
+                 spill-pages))))))
+
+(defun select-path-before-p (table left right &optional outer-rows)
+  (if outer-rows
+      (< (nested-loop-inner-path-cost table left outer-rows)
+         (nested-loop-inner-path-cost table right outer-rows))
+      (< (select-scan-path-cost table left)
+         (select-scan-path-cost table right))))
+
+(defun equality-column-references (qual)
+  "Return the two column expressions in a simple equality qual."
+  (when (and (consp qual) (eq (first qual) :binop)
+             (equal (second qual) "=")
+             (consp (third qual)) (eq (first (third qual)) :col)
+             (consp (fourth qual)) (eq (first (fourth qual)) :col))
+    (values (third qual) (fourth qual) t)))
+
+(defun index-paths-for-join-equality (table qual outer-width right-offset)
+  "Find parameterized indexes for right-side Vars equated to outer Vars.
+
+Like indxpath.c's parameterized IndexPath discovery, only a simple equality
+whose other operand belongs to the already-built outer relation is considered."
+  (multiple-value-bind (left right found-p)
+      (equality-column-references qual)
+    (when found-p
+      (loop for (right-var outer-var) in (list (list right left) (list left right))
+            for global-attnum = (second right-var)
+            for local-attnum = (- global-attnum right-offset)
+            when (and (<= 1 local-attnum (length (pg-class-columns table)))
+                      (<= 1 (second outer-var) outer-width))
+              append (index-paths-for-column
+                      table local-attnum qual
+                      :parameter-expr outer-var)))))
+
+(defun select-relation-index-for-attnum (attnum relations)
+  (position-if
+   (lambda (relation)
+     (let ((offset (getf relation :offset))
+           (width (getf relation :width)))
+       (and (< offset attnum) (<= attnum (+ offset width)))))
+   relations))
+
+(defun index-paths-for-reordered-join-equality
+    (table qual relation-index relations joined-indices)
+  "Find a parameterized path from this relation to any already joined Var."
+  (multiple-value-bind (left right found-p)
+      (equality-column-references qual)
+    (when found-p
+      (loop for (right-var outer-var) in (list (list right left) (list left right))
+            for local-attnum =
+                             (- (second right-var)
+                                (getf (nth relation-index relations) :offset))
+            for outer-index =
+                            (select-relation-index-for-attnum (second outer-var) relations)
+            when (and (<= 1 local-attnum (length (pg-class-columns table)))
+                      (member outer-index joined-indices))
+              append (index-paths-for-column
+                      table local-attnum qual
+                      :parameter-expr outer-var)))))
+
+(defun index-paths-for-relation-joins
+    (table relation-index relations joined-indices joins)
+  (loop for join in joins
+        append (index-paths-for-reordered-join-equality
+                table (getf join :qual) relation-index relations
+                joined-indices)))
+
+(defun choose-cheapest-select-path (table candidates &optional outer-rows)
+  (reduce (lambda (best path)
+            (if (select-path-before-p table path best outer-rows) path best))
+          (rest candidates) :initial-value (first candidates)))
+
+(defun choose-join-inner-path (table join outer-rows right-offset)
+  (let* ((type (getf join :type))
+         (paths (if (member type '(:inner :left))
+                    (index-paths-for-join-equality
+                     table (getf join :qual) (getf join :left-width)
+                     right-offset)
+                    nil))
+         (seq (make-select-scan-path :kind :seq-scan)))
+    (if (null paths)
+        seq
+        (let* ((best-index
+                 (choose-cheapest-select-path table paths outer-rows))
+               (index-cost (nested-loop-inner-path-cost
+                            table best-index outer-rows))
+               (seq-cost (nested-loop-inner-path-cost table seq outer-rows)))
+          (if (< index-cost seq-cost) best-index seq)))))
+
+(defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p)
+
+(defun index-comparison-constant (qual)
+  "Return a column comparison with a constant or runtime probe, column first."
+  (when (eq (first qual) :binop)
+    (let* ((operator (second qual))
+           (left (third qual))
+           (right (fourth qual))
+           (reverse (cdr (assoc operator '(("=" . "=") ("<" . ">") ("<=" . ">=")
+                                           (">" . "<") (">=" . "<="))
+                                :test #'string=))))
+      (when reverse
+        (when (and (not (eq (first left) :col)) (eq (first right) :col))
+          (rotatef left right)
+          (setf operator reverse))
+        (when (eq (first left) :col)
+          (multiple-value-bind (value literal-p) (simple-equality-constant right)
+            (cond (literal-p
+                   (values (second left) operator value (expr-type right)))
+                  ((or (eq (first right) :parameter)
+                       (and (eq (first right) :outer-ref) (string= operator "=")))
+                   (values (second left) operator nil (expr-type right) right)))))))))
+
+(defun index-range-value-p (value value-type index-type)
+  (and (indexable-equality-value-p value index-type)
+       (case index-type
+         (:int2 (and (member value-type '(:int2 :int4 :int8)) (typep value '(signed-byte 16))))
+         (:int4 (and (member value-type '(:int2 :int4 :int8)) (typep value '(signed-byte 32))))
+         (:int8 (and (member value-type '(:int2 :int4 :int8)) (typep value '(signed-byte 64))))
+         (:numeric (member value-type '(:int2 :int4 :int8 :numeric)))
+         ((:bool :uuid :date :time :timestamp :timestamptz :float4 :float8 :bytea :interval :timetz)
+          (eq value-type index-type))
+         ((:text :varchar) (member value-type '(:text :varchar)))
+         (otherwise nil))))
+
+(defun index-range-comparisons (conjuncts offset)
+  (loop for qual in conjuncts
+        append (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual)
+                 (when attnum (list (list (- attnum offset) operator value type qual parameter))))))
+
+(defun tighter-index-scan-bound (candidate bound direction)
+  (if (or (null bound)
+          (let ((order (* direction (key-compare (btree-scan-bound-prefix candidate)
+                                                 (btree-scan-bound-prefix bound)))))
+            (or (plusp order)
+                (and (zerop order) (not (btree-scan-bound-inclusive-p candidate))))))
+      candidate
+      bound))
+
+(defun index-scan-range-endpoints (comparisons prefix types)
+  "Find the tightest endpoints for the first key after the equality prefix."
+  (let ((lower nil) (upper nil))
+    (loop for (nil operator value) in comparisons
+          for bound = (make-btree-scan-bound
+                       :prefix (encode-index-key (append prefix (list value)) types)
+                       :inclusive-p (= (length operator) 2))
+          do (if (string= operator ">" :end1 1)
+                 (setf lower (tighter-index-scan-bound bound lower 1))
+                 (setf upper (tighter-index-scan-bound bound upper -1))))
+    (values lower upper)))
+
+(defun index-comparison-usable-p (comparison type)
+  (if (sixth comparison)
+      (and (eq (fourth comparison) type)
+           (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :numeric
+                          :float4 :float8 :bytea :interval :timetz :bool :uuid :text :varchar)))
+      (index-range-value-p (third comparison) (fourth comparison) type)))
+
+(defun build-select-index-range (equalities endpoints types)
+  (let* ((prefix (mapcar #'third equalities))
+         (prefix-bound (when prefix
+                         (make-btree-scan-bound :prefix (encode-index-key prefix types)))))
+    (multiple-value-bind (lower upper) (index-scan-range-endpoints endpoints prefix types)
+      (make-select-index-range
+       :lower (or lower
+                  (when upper
+                    ;; A strict upper comparison excludes the physical NULL run.
+                    (make-btree-scan-bound :prefix (encode-index-key (append prefix (list +null+)) types)
+                                           :inclusive-p nil))
+                  prefix-bound)
+       :upper (or upper prefix-bound)
+       :equality-count (length prefix)))))
+
+(defun planner-scalar-range-type-p (type)
+  (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :float4 :float8 :numeric)))
+
+(defun planner-scalar-range-types-compatible-p (column-type value-type)
+  (and (planner-scalar-range-type-p column-type)
+       (or (eq column-type value-type)
+           (and (member column-type '(:int2 :int4 :int8 :numeric))
+                (member value-type '(:int2 :int4 :int8 :numeric))))))
+
+(defun planner-nonfinite-bound-side (value)
+  "Locate a non-finite bound relative to every finite scalar."
+  (case value
+    (:numeric-negative-infinity -1)
+    ((:numeric-positive-infinity :numeric-nan) 1)
+    (otherwise
+     (when (floatp value)
+       (cond ((sb-ext:float-nan-p value) 1)
+             ((sb-ext:float-infinity-p value) (if (minusp value) -1 1)))))))
+
+(defun planner-range-scalar (value)
+  "Map finite sample values to an ordered, catalog-readable number."
+  (cond ((integerp value) (when (<= (integer-length value) 1024) value))
+        ;; Very sparse numerics can encode a large power of ten cheaply.
+        ;; Limit projection work even when the stored datum itself is small.
+        ((and (sql-decimal-p value)
+              (<= (abs (sql-decimal-scale value)) 308)
+              (<= (integer-length (sql-decimal-coefficient value)) 1024))
+         (sql-numeric-rational value))
+        ((and (floatp value)
+              (not (or (sb-ext:float-nan-p value) (sb-ext:float-infinity-p value))))
+         (rational value))))
+
+(defun planner-histogram-endpoint-adjustment (statistics bounds scalar less-p inclusive-p buckets)
+  "Correct the interpolated histogram CDF for the equality mass, as in selfuncs.c.
+Flat buckets already carry point masses, so they use the unadjusted CDF."
+  (let* ((distinct (- (or (pg-column-statistics-distinct-count statistics) 0)
+                      (length (pg-column-statistics-most-common-values statistics))))
+         (low (first bounds))
+         (first-high (second bounds)))
+    (if (and (> distinct 1) (<= low scalar (car (last bounds)))
+             (not (loop for (a b) on bounds while b thereis (= a b))))
+        (let* ((weight (/ 1.0d0 (max distinct buckets)))
+               (first-bin-bonus
+                 (if (< scalar first-high)
+                     (* weight (float (/ (- first-high scalar) (- first-high low)) 1.0d0))
+                     0.0d0))
+               (delta (- first-bin-bonus
+                         (if (if less-p (not inclusive-p) inclusive-p) weight 0.0d0))))
+          (if less-p delta (- delta)))
+        0.0d0)))
+
+(defun planner-scalar-range-selectivity (table attnum operator value value-type
+                                         &optional (scalar (planner-range-scalar value)))
+  "Combine exact sample MCV mass with the remaining histogram distribution."
+  (let* ((statistics (table-statistics-column table attnum))
+         (column-type (pg-column-type (aref (pg-class-columns table) (1- attnum))))
+         (bounds (and statistics (pg-column-statistics-histogram-bounds statistics)))
+         (side (unless scalar (planner-nonfinite-bound-side value))))
+    (when (and statistics (or scalar side)
+               (planner-scalar-range-types-compatible-p column-type value-type))
+      (let* ((less-p (char= (char operator 0) #\<))
+             (inclusive-p (= (length operator) 2))
+             (mcv-mass 0.0d0)
+             (matching-mcv 0.0d0)
+             (buckets (1- (length bounds)))
+             (full-buckets 0)
+             (partial 0.0d0))
+        (declare (type fixnum full-buckets) (type double-float partial))
+        (dolist (entry (pg-column-statistics-most-common-values statistics))
+          (incf mcv-mass (cdr entry))
+          (let* ((key (car entry))
+                 (order (case column-type
+                          (:numeric (sql-numeric-compare key value))
+                          ((:float4 :float8) (sql-float-compare key value))
+                          (otherwise (cond (side (- side))
+                                           ((< key scalar) -1)
+                                           ((> key scalar) 1)
+                                           (t 0))))))
+            (when (or (if less-p (minusp order) (plusp order))
+                      (and inclusive-p (zerop order)))
+              (incf matching-mcv (cdr entry)))))
+        (loop for (low high) on (when scalar bounds) while high
+              do (cond ((= low high)
+                        (when (or (if less-p (< low scalar) (> low scalar))
+                                  (and inclusive-p (= low scalar)))
+                          (incf full-buckets)))
+                       ((if less-p (>= scalar high) (<= scalar low))
+                        (incf full-buckets))
+                       ((< low scalar high)
+                        (let ((distance (if less-p (- scalar low) (- high scalar)))
+                              (width (- high low)))
+                          (setf partial
+                                (if (and (integerp value) (not (eq column-type :numeric)))
+                                    (/ (float distance 1.0d0) width)
+                                    (float (/ distance width) 1.0d0)))))))
+        (+ matching-mcv
+           (* (cond (side (if (if less-p (plusp side) (minusp side)) 1.0d0 0.0d0))
+                    ((plusp buckets)
+                     (min 1.0d0 (max 0.0d0 (+ (/ (+ full-buckets partial) buckets)
+                                              (planner-histogram-endpoint-adjustment
+                                               statistics bounds scalar less-p inclusive-p buckets)))))
+                    (t 0.5d0))
+              (max 0.0d0 (- 1.0d0 (pg-column-statistics-null-fraction statistics) mcv-mass))))))))
+
+(defun planner-scalar-bounds-selectivity (table attnum terms)
+  "Cost the tightest literal bounds on one scalar column.
+As in clausesel.c, combine two sides on the same distribution and add
+back the NULL mass excluded by both comparisons."
+  (let* ((type (pg-column-type (aref (pg-class-columns table) (1- attnum))))
+         (statistics (table-statistics-column table attnum))
+         (lower nil) (upper nil)
+         (lo nil) (hi nil))
+    (unless (planner-scalar-range-type-p type)
+      (return-from planner-scalar-bounds-selectivity nil))
+    (dolist (term terms)
+      (destructuring-bind (column operator value value-type qual parameter) term
+        (declare (ignore qual))
+        (unless (and (= column attnum) (null parameter)
+                     (not (string= operator "="))
+                     (planner-scalar-range-types-compatible-p type value-type))
+          (return-from planner-scalar-bounds-selectivity nil))
+        (let* ((scalar (planner-range-scalar value))
+               (lower-p (char= (char operator 0) #\>))
+               (prior (if lower-p lo hi)))
+          (unless scalar
+            (return-from planner-scalar-bounds-selectivity
+              (when (and (null (rest terms)) (planner-nonfinite-bound-side value))
+                (if (and (string= operator ">")
+                         (or (eq value :numeric-nan)
+                             (and (floatp value) (sb-ext:float-nan-p value))))
+                    0.0d0
+                    (planner-scalar-range-selectivity table attnum operator value value-type scalar)))))
+          (when (or (null prior)
+                    (if lower-p (> scalar prior) (< scalar prior))
+                    (and (= scalar prior) (= (length operator) 1)))
+            (if lower-p (setf lower term lo scalar) (setf upper term hi scalar))))))
+    (flet ((estimate (term scalar)
+             (or (planner-scalar-range-selectivity table attnum (second term)
+                                                   (third term) (fourth term) scalar)
+                 0.333333d0)))
+      (cond
+        ((and lower upper)
+         (progn
+           (cond ((> lo hi) 0.0d0)
+                 ((= lo hi)
+                  (if (= (length (second lower)) (length (second upper)) 2)
+                      (planner-equality-selectivity table attnum (third lower))
+                      0.0d0))
+                 ((null statistics) 0.005d0)
+                 (t
+                  (let* ((overlap (+ (- (+ (estimate lower lo) (estimate upper hi)) 1.0d0)
+                                     (pg-column-statistics-null-fraction statistics)))
+                         (residual (unless (pg-column-statistics-histogram-bounds statistics)
+                                     (max 0.0d0 (- 1.0d0 (pg-column-statistics-null-fraction statistics)
+                                                   (reduce #'+ (pg-column-statistics-most-common-values statistics)
+                                                           :key #'cdr :initial-value 0.0d0))))))
+                    (min 1.0d0 (+ (max 0.0d0 overlap) (* 0.005d0 (or residual 0.0d0)))))))))
+        (lower (estimate lower lo))
+        (upper (estimate upper hi))))))
+
+(defun index-path-for-range (table index comparisons &optional allow-unbounded-p predicate-conjuncts)
+  (when (or (pg-index-expression-keys index)
+            (not (index-predicate-implied-p (pg-index-predicate index) predicate-conjuncts)))
+    (return-from index-path-for-range nil))
+  (let ((types (index-types index table))
+        (equalities nil) (endpoints nil) (selectivity 1.0d0))
+    (loop for attnum in (pg-index-columns index)
+          for type in types
+          for terms = (remove-if-not (lambda (term)
+                                       (and (= attnum (first term))
+                                            (index-comparison-usable-p term type)))
+                                     comparisons)
+          for equality = (find "=" terms :test #'string= :key #'second)
+          do (if equality
+                 (progn
+                   (push equality equalities)
+                   (setf selectivity (* selectivity
+                                        (case (first (sixth equality))
+                                          (:outer-ref
+                                           (let ((stats (table-statistics-column table attnum)))
+                                             (if stats
+                                                 (/ (- 1.0d0 (pg-column-statistics-null-fraction stats))
+                                                    (max 1 (pg-column-statistics-distinct-count stats)))
+                                                 0.1d0)))
+                                          (:parameter 0.1d0)
+                                          (otherwise
+                                           (planner-equality-selectivity table attnum (third equality)))))))
+                 (progn
+                   (setf endpoints terms)
+                   (when terms
+                     (setf selectivity (* selectivity
+                                          (or (planner-scalar-bounds-selectivity table attnum terms)
+                                              (if (rest terms) 0.1d0 0.333333d0)))))
+                   (return))))
+    (when (or allow-unbounded-p endpoints (and equalities
+                                               (or (rest (pg-index-columns index))
+                                                   (eq (first (sixth (first equalities))) :outer-ref))))
+      (let* ((equalities (nreverse equalities))
+             (terms (append equalities endpoints))
+             (quals (mapcar #'fifth terms))
+             (range (if (some #'sixth terms)
+                        (make-select-index-range :equality-count (length equalities) :runtime-terms terms)
+                        (build-select-index-range equalities endpoints types))))
+        (make-select-scan-path
+         :kind :index-scan :index index :qual (when quals (reduce (lambda (a b) (list :and a b)) quals))
+         :range range :selectivity selectivity)))))
+
+(defun index-range-paths (table conjuncts offset allow-partial-p)
+  (let ((indexes (table-indexes table)))
+    ;; Literal single-column equalities already have their own path.
+    ;; An outer reference needs a range template resolved for each cursor.
+    (when (and indexes
+               (or (some (lambda (index) (rest (pg-index-columns index))) indexes)
+                   (some (lambda (qual)
+                           (and (eq (first qual) :binop)
+                                (or (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
+                                    (and (string= (second qual) "=")
+                                         (or (eq (first (third qual)) :outer-ref)
+                                             (eq (first (fourth qual)) :outer-ref))))))
+                         conjuncts)))
+      (let ((comparisons (index-range-comparisons conjuncts offset)))
+        (when comparisons
+          (loop for index in indexes
+                for path = (when (pg-index-valid-p index)
+                             (index-path-for-range table index comparisons nil
+                                                   (when allow-partial-p conjuncts)))
+                when path collect path))))))
+
+(defun index-conjunct-implies-p (query predicate)
+  "Recognize exact conjuncts and constant bounds on the same column."
+  (or (analyzed-expression-identical-p predicate query)
+      (multiple-value-bind (query-attnum query-op query-value query-type parameter)
+          (index-comparison-constant query)
+        (when (and query-attnum (not parameter) (not (eq query-value +null+)))
+          (cond ((and (eq (first predicate) :is-null) (third predicate)
+                      (eq (first (second predicate)) :col))
+                 (eql query-attnum (second (second predicate))))
+                (t
+                 (multiple-value-bind (attnum op value type predicate-parameter)
+                     (index-comparison-constant predicate)
+                   (when (and (eql attnum query-attnum) (not predicate-parameter)
+                              (eq type query-type)
+                              (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz))
+                              (integerp value) (integerp query-value))
+                     (cond ((string= query-op "=") (eq t (sql-compare op query-value value)))
+                           ((and (char= (char op 0) #\>) (char= (char query-op 0) #\>))
+                            (or (> query-value value)
+                                (and (= query-value value)
+                                     (or (= (length query-op) 1) (= (length op) 2)))))
+                           ((and (char= (char op 0) #\<) (char= (char query-op 0) #\<))
+                            (or (< query-value value)
+                                (and (= query-value value)
+                                     (or (= (length query-op) 1) (= (length op) 2))))))))))))))
+
+(defun index-predicate-implied-p (predicate conjuncts)
+  "Prove each top-level AND term of a stored predicate from a query conjunct."
+  (labels ((implied (term)
+             (if (eq (first term) :and)
+                 (and (implied (second term)) (implied (third term)))
+                 (some (lambda (query) (index-conjunct-implies-p query term)) conjuncts))))
+    (or (null predicate) (implied predicate))))
+
+(defun expression-index-key-equality (key type conjuncts)
+  "Return a constant or typed parameter and its matching equality clause."
+  (flet ((match (indexed operand)
+           (when (and (eq type (expr-type operand))
+                      (if (integerp key)
+                          (and (eq (first indexed) :col) (eql key (second indexed)))
+                          (analyzed-expression-identical-p key indexed)))
+             (if (eq (first operand) :parameter)
+                 (values nil operand)
+                 (multiple-value-bind (value constant-p) (simple-equality-constant operand)
+                   (when (and constant-p (indexable-equality-value-p value type))
+                     value))))))
+    (dolist (qual conjuncts)
+      (when (and (eq (first qual) :binop) (string= (second qual) "="))
+        (multiple-value-bind (value parameter) (match (third qual) (fourth qual))
+          (unless (or value parameter)
+            (multiple-value-setq (value parameter) (match (fourth qual) (third qual))))
+          (when (or value parameter) (return (values value qual parameter))))))))
+
+(defun expression-index-equality-path (table index conjuncts)
+  "Match every ordered key after proving the index predicate.
+A parameter may supply a probe value, but cannot prove a predicate bound."
+  (when (index-predicate-implied-p (pg-index-predicate index) conjuncts)
+    (let ((types (index-types index table))
+          (unique-p (pg-index-unique-p index))
+          (selectivity 0.005d0)
+          (terms nil) (runtime-p nil))
+      (loop for key in (index-key-specifications index)
+            for type in types
+            do (multiple-value-bind (value qual parameter)
+                   (expression-index-key-equality key type conjuncts)
+                 (unless qual (return-from expression-index-equality-path nil))
+                 (when parameter (setf runtime-p t))
+                 (when (and (not unique-p) (integerp key) (null parameter))
+                   (setf selectivity (min selectivity (planner-equality-selectivity table key value))))
+                 (push (list nil "=" value type qual parameter) terms)))
+      (when terms
+        (setf terms (nreverse terms))
+        (make-select-scan-path
+         :kind :index-scan :index index
+         :qual (reduce (lambda (a b) (list :and a b)) (mapcar #'fifth terms))
+         :key (unless runtime-p (encode-index-key (mapcar #'third terms) types))
+         :range (when runtime-p
+                  (make-select-index-range :equality-count (length terms) :runtime-terms terms))
+         :selectivity (if unique-p
+                          (/ 1.0d0 (max 1 (table-row-estimate table)))
+                          selectivity))))))
+
+(defun expression-index-equality-paths (table conjuncts)
+  (loop for index in (table-indexes table)
+        for path = (when (and (pg-index-valid-p index) (index-has-expressions-p index))
+                     (expression-index-equality-path table index conjuncts))
+        when path collect path))
+
+(defun planner-equality-filter-selectivity (table attnum type equality comparisons)
+  "Check the known equality value against any additional bounds on its column."
+  (let ((value (third equality)))
+    (unless (indexable-equality-value-p value type)
+      (return-from planner-equality-filter-selectivity nil))
+    (dolist (term comparisons)
+      (unless (eq term equality)
+        (destructuring-bind (column operator bound bound-type . rest) term
+          (declare (ignore column rest))
+          (let ((matches
+                  (if (string= operator "=")
+                      (analyze-statistics-value-equal-p value bound)
+                      (progn
+                        (unless (planner-scalar-range-types-compatible-p type bound-type)
+                          (return-from planner-equality-filter-selectivity nil))
+                        (let ((order (compare-3way value bound)))
+                          (or (if (char= (char operator 0) #\<) (minusp order) (plusp order))
+                              (and (= (length operator) 2) (zerop order))))))))
+            (unless matches (return-from planner-equality-filter-selectivity 0.0d0))))))
+    (planner-equality-selectivity table attnum value)))
+
+(defun planner-column-filter-selectivity (table attnum terms)
+  "Combine predicates on one column before assuming independence across columns."
+  (let* ((column (aref (pg-class-columns table) (1- attnum)))
+         (type (pg-column-type column))
+         (has-null (find :is-null terms :key #'second))
+         (has-not-null (find :is-not-null terms :key #'second))
+         (comparisons (if (or has-null has-not-null)
+                          (remove-if (lambda (term) (keywordp (second term))) terms)
+                          terms))
+         (equality (find "=" comparisons :key #'second :test #'string=)))
+    (cond
+      ((and has-null (or has-not-null comparisons)) 0.0d0)
+      ((null comparisons)
+       (let* ((statistics (table-statistics-column table attnum))
+              (null-fraction (cond ((pg-column-notnull column) 0.0d0)
+                                   (statistics (pg-column-statistics-null-fraction statistics))
+                                   (t 0.005d0))))
+         (if has-null null-fraction (- 1.0d0 null-fraction))))
+      ((find +null+ comparisons :key #'third) 0.0d0)
+      (equality (planner-equality-filter-selectivity table attnum type equality comparisons))
+      (t
+       (or (planner-scalar-bounds-selectivity table attnum comparisons)
+           (let ((term (first comparisons)))
+             (when (and (null (rest comparisons))
+                        (index-range-value-p (third term) (fourth term) type))
+               0.333333d0)))))))
+
+(defun planner-filter-selectivity (table conjuncts)
+  "Estimate supported base predicates, assuming independence across columns."
+  (let ((columns (pg-class-columns table))
+        (groups nil)
+        (selectivity 1.0d0))
+    (dolist (qual conjuncts)
+      (let* ((term (if (and (eq (first qual) :is-null) (eq (first (second qual)) :col))
+                       (list (second (second qual)) (if (third qual) :is-not-null :is-null))
+                       (multiple-value-bind (attnum operator value type parameter)
+                           (index-comparison-constant qual)
+                         (when (and attnum (null parameter))
+                           (list attnum operator value type qual nil)))))
+             (attnum (first term)))
+        (unless (and attnum (<= 1 attnum (length columns)))
+          (return-from planner-filter-selectivity nil))
+        (let ((group (assoc attnum groups)))
+          (if group (push term (cdr group))
+              (push (list attnum term) groups)))))
+    (dolist (group groups selectivity)
+      (let ((estimate (planner-column-filter-selectivity table (car group) (cdr group))))
+        (unless estimate (return-from planner-filter-selectivity nil))
+        (setf selectivity (* selectivity estimate))))))
+
+(defun planner-filter-cpu-cost (rows qual-count)
+  "Charge PostgreSQL's default operator cost per evaluated conjunct."
+  (* 0.0025d0 rows qual-count))
+
+(defun select-scan-filter-cost (table path qual-count)
+  "Cost the scan and the separate filter that rechecks its output."
+  (multiple-value-bind (total rows startup) (select-scan-path-cost table path)
+    (values (+ total (planner-filter-cpu-cost rows qual-count)) rows startup)))
+
+(defun choose-select-scan-path (table where &optional (column-offset 0 join-relation-p))
+  "Choose the lowest-cost sequential or index scan for the available predicates.
+
+COLUMN-OFFSET maps the query-wide Var numbers back to this relation's attnums."
+  (let* ((conjuncts (where-conjuncts where))
+         (candidates
+           (cons (make-select-scan-path :kind :seq-scan)
+                 (nconc (loop for qual in conjuncts
+                              append (index-paths-for-equality table qual column-offset))
+                        (index-range-paths table conjuncts column-offset (not join-relation-p))
+                        (unless (or join-relation-p (null conjuncts))
+                          (expression-index-equality-paths table conjuncts))))))
+    (if (and (not join-relation-p) conjuncts)
+        (let ((qual-count (length conjuncts)) (best nil) (best-cost nil))
+          (dolist (path candidates best)
+            (let ((cost (select-scan-filter-cost table path qual-count)))
+              (when (or (null best-cost) (< cost best-cost))
+                (setf best path best-cost cost)))))
+        (choose-cheapest-select-path table candidates))))
+
+(defun index-order-column (entry targets)
+  (let ((expression (car entry)))
+    (when (eq (first expression) :sort-output)
+      (setf expression (getf (nth (1- (second expression)) targets) :expr)))
+    (when (eq (first expression) :col) (second expression))))
+
+(defun index-order-column-nonnull-p (table attnum type comparisons)
+  (or (pg-column-notnull (elt (pg-class-columns table) (1- attnum)))
+      (some (lambda (term)
+              (and (= (first term) attnum)
+                   (index-comparison-usable-p term type)))
+            comparisons)))
+
+(defun satisfy-index-order (table path order targets comparisons)
+  "Mark PATH ordered only when its fixed prefix and physical suffix prove ORDER."
+  (let* ((index (select-scan-path-index path))
+         (range (select-scan-path-range path))
+         (columns (pg-index-columns index))
+         (types (index-types index table))
+         (prefix-size (select-index-range-equality-count range))
+         (fixed (subseq columns 0 prefix-size))
+         (required (remove-if (lambda (entry) (member (index-order-column entry targets) fixed))
+                              order))
+         (backward-p (order-descending-p (cdr (first required)))))
+    (when (and (<= (length required) (- (length columns) prefix-size))
+               (loop for entry in required
+                     for attnum in (nthcdr prefix-size columns)
+                     for type in (nthcdr prefix-size types)
+                     always (and (eql attnum (index-order-column entry targets))
+                                 (eql (order-descending-p (cdr entry)) backward-p)
+                                 (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz
+                                                :numeric :text :varchar :bytea))
+                                 ;; Forward is NULLS FIRST and reverse is NULLS LAST.
+                                 ;; SQL's defaults are the opposite in each direction.
+                                 (or (member (cdr entry) '(:asc-nulls-first :desc-nulls-last))
+                                     (index-order-column-nonnull-p table attnum type comparisons)))))
+      (setf (select-index-range-ordered-p range) t
+            (select-index-range-backward-p range) backward-p)
+      path)))
+
+(defun ordered-select-scan-cost (table path limit residual-p qual-count)
+  (multiple-value-bind (total rows startup) (select-scan-filter-cost table path qual-count)
+    (if (or residual-p (>= limit rows))
+        total
+        (+ startup (* (- total startup) (/ limit rows))))))
+
+(defun choose-ordered-limit-scan-path (table prepared fallback)
+  (let ((order (getf prepared :order))
+        (limit (getf prepared :limit)))
+    (unless (and order (typep limit '(integer 0))
+                 (not (or (getf prepared :aggregate-p) (getf prepared :distinct)
+                          (getf prepared :has-having) (getf prepared :windows)
+                          (getf prepared :set-functions))))
+      (return-from choose-ordered-limit-scan-path fallback))
+    (let* ((where (getf prepared :where))
+           (conjuncts (where-conjuncts where))
+           (comparisons (index-range-comparisons conjuncts 0))
+           (targets (getf prepared :targets))
+           (best fallback)
+           (qual-count (length conjuncts))
+           (cost (select-scan-filter-cost table fallback qual-count)))
+      (dolist (index (table-indexes table) best)
+        (when (pg-index-valid-p index)
+          (let ((path (index-path-for-range table index comparisons t
+                                            conjuncts)))
+            (when (and path (satisfy-index-order table path order targets comparisons))
+              (let ((candidate-cost
+                      (ordered-select-scan-cost table path limit
+                                                (let ((bounds (where-conjuncts (select-scan-path-qual path))))
+                                                  (some (lambda (qual) (not (member qual bounds :test #'eq)))
+                                                        conjuncts))
+                                                qual-count)))
+                (when (<= candidate-cost cost)
+                  (setf best path cost candidate-cost))))))))))
+
+(defun select-path-description (table path)
+  (case (select-scan-path-kind path)
+    (:index-scan
+     (format nil "Index Scan using ~a on ~a"
+             (pg-index-name (select-scan-path-index path))
+             (pg-class-name table)))
+    (:seq-scan
+     (format nil "Seq Scan on ~a" (pg-class-name table)))
+    (:result "Result")))

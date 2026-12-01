@@ -1,0 +1,155 @@
+;;;; exec_toast.lisp -- TOAST materialization and physical tuple value maintenance.
+
+(in-package #:pg)
+
+(defun select-toast-index-reader (relfilenode function)
+  "Run a TOAST lookup under the SELECT domain, or a standalone index lease."
+  (if *select-index-lease-domain*
+      (call-with-current-select-index-domain relfilenode function)
+      (call-with-btree-relation-read-lock relfilenode function)))
+
+(defun statement-protection-snapshot (&optional (fallback *current-snapshot*))
+  "Return an enclosing active statement snapshot that protects tuple lifetimes."
+  (or (loop for registration in *statement-snapshot-registrations*
+            when (snapshot-registration-active-p registration)
+              return (snapshot-registration-snapshot registration))
+      fallback))
+
+(defvar *select-toast-demand* nil
+  "NIL means full materialization; otherwise a cons of table and needed slots.")
+
+(defvar *select-toast-slice-plan* nil
+  "A recognized expression, owning table, and bytea slot for this scan.")
+
+(defun materialize-select-row (table values snapshot physical-compressed
+                               &key (index-reader #'select-toast-index-reader)
+                                 demand retain-external-p origins)
+  "Resolve TOAST values and return row values and optional datum origins."
+  (let ((columns (pg-class-columns table)))
+    (when *datum-origin-capture*
+      (when physical-compressed
+        (setf origins
+              (map 'vector (lambda (value) (when value (make-datum-origin :compressed value)))
+                   physical-compressed))))
+    (loop for i below (length values)
+          for value = (aref values i)
+          when (pg-column-dropped-p (aref columns i))
+            do (setf (aref values i) +null+)
+               (when origins
+                 (setf (aref origins i) nil))
+               (when physical-compressed
+                 (setf (aref physical-compressed i) nil))
+          else when (heap-external-varlena-p value)
+                 do (if (and demand
+                             (eq table (car demand))
+                             (not (member (1+ i) (cdr demand))))
+                        (unless retain-external-p (setf (aref values i) +null+))
+                        (let* ((toast (pg-class-toast table))
+                               (type (pg-column-type (aref columns i))))
+                          (unless toast
+                            (ereport "XX001" "external value has no owning TOAST relation"))
+                          (when *datum-origin-capture*
+                            (let ((compressed (toast-fetch-compressed-value toast value snapshot :index-reader index-reader)))
+                              (unless origins
+                                (setf origins (make-array (length values) :initial-element nil)))
+                              (setf (aref origins i)
+                                    (make-datum-origin :compressed compressed :external-p t
+                                                       :descriptor (heap-encode-external-varlena value)))))
+                          (let ((bytes (toast-fetch-value toast value snapshot :index-reader index-reader)))
+                            (setf (aref values i)
+                                  (heap-decode-varlena-payload bytes type))))))
+    (values values origins)))
+
+(defun materialize-select-tuple (table tuple snapshot &key (index-reader #'select-toast-index-reader)
+                                                        demand retain-external-p)
+  "Materialize SQL values for callers that retain the heap tuple's identity."
+  (multiple-value-bind (row origins)
+      (materialize-select-row table (htup-values tuple) snapshot (htup-physical-compressed tuple)
+                              :index-reader index-reader :demand demand
+                              :retain-external-p retain-external-p :origins (htup-origins tuple))
+    (declare (ignore row))
+    (setf (htup-origins tuple) origins))
+  tuple)
+
+(defun unchanged-tuple-toast-pointers (tuple assignments &optional table new-values snapshot)
+  "Return reusable external pointers from the physical version actually claimed.
+Assigned pointers are retained only for a direct self Var whose bytes still
+match the claimed row, protecting against stale candidate evaluation."
+  (let* ((values (htup-values tuple))
+         (reuse (make-array (length values) :initial-element nil))
+         (actual-values nil))
+    (loop for value across values for i from 0
+          when (and (heap-external-varlena-p value)
+                    (or (null table)
+                        (not (pg-column-dropped-p (aref (pg-class-columns table) i)))))
+            do (let* ((assignment (find (1+ i) assignments
+                                        :key (lambda (item) (pg-column-attnum (car item)))))
+                      (column (and assignment (car assignment)))
+                      (target (and assignment (cdr assignment)))
+                      (expr (if (and (consp target) (eq (first target) :expr))
+                                (getf target :expr) target))
+                      (input (and (consp expr) (eq (first expr) :assignment) (second expr))))
+                 (when (or (null assignment)
+                           (and table new-values snapshot
+                                (consp input) (eq (first input) :col)
+                                (= (second input) (1+ i))
+                                (eq (expr-type input) (pg-column-type column))
+                                (progn
+                                  (unless actual-values
+                                    (setf actual-values
+                                          (htup-values
+                                           (materialize-select-tuple
+                                            table (make-htup :values (copy-seq values)) snapshot))))
+                                  (equalp (aref (nth-value 2 (heap-tuple-layout
+                                                              (vector (aref new-values i)) (vector column))) 0)
+                                          (aref (nth-value 2 (heap-tuple-layout
+                                                              (vector (aref actual-values i)) (vector column))) 0)))))
+                   (setf (aref reuse i) value))))
+    reuse))
+
+(defun unchanged-tuple-compressed-values (tuple assignments new-values)
+  "Preserve compressed values from TUPLE for omitted and direct self assignments.
+Only unchanged-type direct Vars whose value matches the claimed
+row can carry a physical datum across a concurrent-update recheck."
+  (let ((source (htup-physical-compressed tuple)))
+    (when source
+      (let ((result (copy-seq source))
+            (old-values (htup-values tuple)))
+        (loop for value across new-values for i from 0
+              when (eq value +null+) do (setf (aref result i) nil))
+        (dolist (assignment assignments)
+          (let* ((column (car assignment))
+                 (i (1- (pg-column-attnum column)))
+                 (target (cdr assignment))
+                 (expr (if (and (consp target) (eq (first target) :expr))
+                           (getf target :expr) target))
+                 (input (and (consp expr) (eq (first expr) :assignment) (second expr)))
+                 (slot (and (consp input) (eq (first input) :col) (second input))))
+            (setf (aref result i)
+                  (and slot (= slot (1+ i)) (<= 1 slot (length source))
+                       (eq (expr-type input) (pg-column-type column))
+                       (aref source (1- slot))
+                       (equalp (aref (nth-value 2 (heap-tuple-layout (vector (aref new-values i)) (vector column))) 0)
+                               (aref (nth-value 2 (heap-tuple-layout (vector (aref old-values (1- slot))) (vector column))) 0))
+                       (aref source (1- slot))))))
+        result))))
+
+(defun delete-tuple-toast-values (table tuple xid cid &optional reuse)
+  "Mark the physical external attributes of a claimed parent tuple deleted.
+TUPLE must still contain its physical pointers: materialization replaces them
+with SQL values. Detach scan leases before taking the TOAST index lock, and take
+that lock before the write lock. The transaction must abort on partial failure."
+  (let ((pointers (loop for pointer across (htup-values tuple) for i from 0
+                        when (and (heap-external-varlena-p pointer)
+                                  (not (and reuse (aref reuse i))))
+                          collect pointer)))
+    (when (plusp (length pointers))
+      (let ((toast (pg-class-toast table)))
+        (unless toast
+          (ereport "XX001" "external value has no owning TOAST relation"))
+        (detach-select-index-scans)
+        (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
+          (with-write-lock
+            (ensure-current-table table)
+            (loop for pointer in pointers
+                  do (toast-delete-value-unlocked toast pointer xid cid))))))))

@@ -1,0 +1,769 @@
+;;;; logical-spool-tests.lisp -- Logical spool storage, cursors, and encoding.
+
+(in-package #:pg)
+
+(rove:deftest test-logical-spool-spills-and-cleans-up
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-spool-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 3)
+           (first (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(1 2)))
+           (second (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(3 4 5)))
+           (spool (make-logical-spool)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-spool-append spool first)
+             (rove:ok (null (logical-spool-path spool)))
+             (logical-spool-append spool second)
+             (rove:ok (probe-file (logical-spool-path spool)))
+             (rove:ok (null (logical-spool-events spool)))
+             (logical-spool-seal spool)
+             (rove:ok (equalp (logical-spool-events-in-order spool) (list first second)))
+             (close-logical-spool spool)
+             (close-logical-spool spool)
+             (rove:ok (null (uiop:directory-files directory))))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-rejects-quota-and-corruption
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-spool-fault-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (event (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(1 2))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (let* ((*query-temp-file-limit-bytes* 9)
+                    (spool (make-logical-spool)))
+               (unwind-protect
+                    (progn
+                      (rove:ok (handler-case (progn (logical-spool-append spool event) nil)
+                                 (pg-error (condition) (string= (pg-error-sqlstate condition) "53400"))))
+                      (rove:ok (logical-spool-failed-p spool))
+                      (rove:ok (handler-case (progn (logical-spool-seal spool) nil)
+                                 (error () t)))
+                      (rove:ok (handler-case (progn (logical-preflight-spool spool) nil)
+                                 (error () t))))
+                 (close-logical-spool spool)))
+             (let ((*query-temp-file-limit-bytes* nil)
+                   (spool (make-logical-spool)))
+               (unwind-protect
+                    (progn
+                      (logical-spool-append spool event)
+                      (logical-spool-seal spool)
+                      (file-position (logical-spool-stream spool) 8)
+                      (write-byte 99 (logical-spool-stream spool))
+                      (finish-output (logical-spool-stream spool))
+                      (rove:ok (handler-case (progn (logical-spool-events-in-order spool) nil)
+                                 (error () t))))
+                 (close-logical-spool spool)))
+             (rove:ok (null (uiop:directory-files directory))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-quota-after-former-transaction-limit
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-quota-large-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (event (logical-encode-change
+                   (logical-test-change :insert 7 701
+                                        :new-values (vector 1 2 (make-string 1048576 :initial-element #\x)))))
+           (*query-temp-file-limit-bytes* (* 66 (+ 8 (length event))))
+           (spool (make-logical-spool)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (dotimes (i 66) (logical-spool-append spool event))
+             (rove:ok (> (logical-spool-bytes spool) +max-logical-wal-transaction-bytes+))
+             (rove:ok (= 66 (logical-spool-count spool)))
+             (rove:ok (handler-case (progn (logical-spool-append spool event) nil)
+                        (pg-error (condition) (string= (pg-error-sqlstate condition) "53400"))))
+             (rove:ok (logical-spool-failed-p spool))
+             (rove:ok (= 66 (logical-spool-count spool)))
+             (rove:ok (handler-case (progn (logical-preflight-spool spool) nil) (error () t))))
+        (close-logical-spool spool)
+        (rove:ok (null (uiop:directory-files directory)))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-outlives-query-and-ends-with-transaction
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-xact-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (*backend* (make-backend))
+           (event (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (with-query-temp-files
+               (logical-capture-encoded-event *backend* event 3))
+             (let ((spool (backend-logical-spool *backend*)))
+               (rove:ok (probe-file (logical-spool-path spool)))
+               (logical-spool-seal spool)
+               (rove:ok (equalp (logical-spool-events-in-order spool) (list event)))
+               (reset-backend-transaction *backend*)
+               (rove:ok (null (backend-logical-spool *backend*)))
+               (rove:ok (null (probe-file (logical-spool-path spool))))))
+        (when (backend-logical-spool *backend*) (reset-backend-transaction *backend*))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-cleanup-failure-retains-owner
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-cleanup-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (*query-temp-pending-cleanups* nil)
+           (*backend* (make-backend))
+           (event (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(1 2 3)))
+           (original (symbol-function 'unlink-query-temp-file)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-capture-encoded-event *backend* event 3)
+             (let ((spool (backend-logical-spool *backend*)))
+               (logical-spool-seal spool)
+               (call-with-logical-spool-owner
+                spool (lambda () (finish-query-temp-stream (logical-spool-stream spool) t))))
+             (setf (symbol-function 'unlink-query-temp-file)
+                   (lambda (path) (declare (ignore path)) (error "injected unlink failure")))
+             (reset-backend-transaction *backend*)
+             (rove:ok (null (backend-logical-spool *backend*)))
+             (rove:ok (= 1 (getf (query-temp-pending-cleanup-status) :records)))
+             (rove:ok (= 1 (length (uiop:directory-files directory))))
+             (setf (symbol-function 'unlink-query-temp-file) original)
+             (retry-pending-query-temp-cleanup)
+             (rove:ok (zerop (getf (query-temp-pending-cleanup-status) :records)))
+             (rove:ok (null (uiop:directory-files directory))))
+        (setf (symbol-function 'unlink-query-temp-file) original)
+        (retry-pending-query-temp-cleanup)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-wal-record-count-bounds
+    (rove:ok (= #xffffffff (logical-check-wal-record-count #xffffffff)))
+  (rove:ok (handler-case (progn (logical-check-wal-record-count 0) nil) (error () t)))
+  (rove:ok (handler-case (progn (logical-check-wal-record-count #x100000000) nil) (error () t))))
+
+(rove:deftest test-logical-spool-wal-plan-boundaries
+    (let* ((*logical-capture-memory-bytes* (* 64 1024 1024))
+           (legacy-limit (- +wal-segment-size+ +wal-header-size+
+                            +logical-change-chunk-header-size+ 4))
+           (small (make-array 1 :element-type '(unsigned-byte 8) :initial-element 1))
+           (exact (make-array legacy-limit :element-type '(unsigned-byte 8) :initial-element 2))
+           (larger (make-array (1+ legacy-limit) :element-type '(unsigned-byte 8) :initial-element 3)))
+      (let ((spool (make-logical-spool)))
+        (unwind-protect
+             (progn
+               (logical-spool-append spool exact)
+               (let ((plan (logical-preflight-spool spool)))
+                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :legacy))
+                 (rove:ok (= (logical-spool-wal-plan-count plan) 1))))
+          (close-logical-spool spool)))
+      (let ((spool (make-logical-spool)))
+        (unwind-protect
+             (progn
+               (logical-spool-append spool small)
+               (logical-spool-append spool larger)
+               (logical-spool-append spool small)
+               (let ((plan (logical-preflight-spool spool)))
+                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :fragment))
+                 (rove:ok (= (logical-spool-wal-plan-count plan) 4))))
+          (close-logical-spool spool)))
+      (let ((spool (make-logical-spool)))
+        (unwind-protect
+             (progn
+               (logical-spool-append spool small)
+               (logical-spool-append spool exact)
+               (let ((plan (logical-preflight-spool spool)))
+                 (rove:ok (eq (logical-spool-wal-plan-mode plan) :legacy))
+                 (rove:ok (= (logical-spool-wal-plan-count plan) 2))))
+          (close-logical-spool spool)))))
+
+(rove:deftest test-logical-encoder-stream-matches-vector
+    (let* ((text (concatenate 'string (make-string 4095 :initial-element #\a) "🙂é"))
+           (change (logical-test-change :update 7 701 :old-values (vector 1 2 text)
+                                                      :new-values (vector 3 4 text)))
+           (expected (logical-encode-change change))
+           (actual (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+      (logical-encode-change change
+                             (lambda (part)
+                               (if (integerp part)
+                                   (vector-push-extend part actual)
+                                   (loop for byte across part do (vector-push-extend byte actual)))))
+      (rove:ok (equalp actual expected))
+      (rove:ok (equalp (logical-change-new-values (logical-decode-change actual))
+                       (vector 3 4 text)))))
+
+(rove:deftest test-logical-spool-append-change-boundaries
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-encode-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (change (logical-test-change :insert 7 701 :new-values (vector 1 2 "hello🙂")))
+           (expected (logical-encode-change change))
+           (size (length expected)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (multiple-value-bind (sink metrics) (logical-encoding-sink size)
+               (logical-encode-change change sink)
+               (multiple-value-bind (actual-size crc) (funcall metrics)
+                 (rove:ok (= actual-size size))
+                 (rove:ok (= crc (wal-crc32 expected)))))
+             (let ((spool (make-logical-spool)))
+               (unwind-protect
+                    (progn
+                      (rove:ok (= (logical-spool-append-change spool change size) size))
+                      (rove:ok (probe-file (logical-spool-path spool)))
+                      (logical-spool-seal spool)
+                      (rove:ok (equalp (logical-spool-events-in-order spool) (list expected))))
+                 (close-logical-spool spool)))
+             (let ((spool (make-logical-spool)))
+               (unwind-protect
+                    (progn
+                      (rove:ok (handler-case
+                                   (progn (logical-spool-append-change spool change (1- size)) nil)
+                                 (pg-error (condition) (string= (pg-error-sqlstate condition) "54000"))))
+                      (rove:ok (logical-spool-failed-p spool))
+                      (rove:ok (zerop (logical-spool-count spool))))
+                 (close-logical-spool spool)))
+             (rove:ok (null (uiop:directory-files directory))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-one-event-still-has-a-size-limit
+    (let* ((spool (make-logical-spool))
+           (change (logical-test-change :insert 7 701
+                                        :new-values (vector 1 2
+                                                            (make-string +max-logical-event-bytes+
+                                                                         :initial-element #\x)))))
+      (unwind-protect
+           (progn
+             (rove:ok (handler-case
+                          (progn (logical-spool-append-change spool change +max-logical-event-bytes+) nil)
+                        (pg-error (error) (string= (pg-error-sqlstate error) "54000"))))
+             (rove:ok (zerop (logical-spool-count spool)))
+             (rove:ok (logical-spool-failed-p spool))
+             (rove:ok (handler-case (progn (logical-preflight-spool spool) nil) (error () t))))
+        (close-logical-spool spool))))
+
+(rove:deftest test-logical-encoder-stream-bytea-and-jsonb
+    (dolist (case (list (list :bytea (make-array 256 :element-type '(unsigned-byte 8)
+                                                     :initial-contents (loop for i below 256 collect i)))
+                        (list :jsonb (sql-jsonb-input "{\"a\":[null,\"🙂\",1.00]}"))))
+      (let* ((event (logical-test-change :insert 7 701 :new-values (vector 1 2 (second case))))
+             (actual (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+        (setf (getf (third (logical-change-columns event)) :type) (first case)
+              (getf (third (logical-change-columns event)) :typmod) -1)
+        (let ((expected (logical-encode-change event)))
+          (logical-encode-change event
+                                 (lambda (part)
+                                   (if (integerp part)
+                                       (vector-push-extend part actual)
+                                       (loop for byte across part do (vector-push-extend byte actual)))))
+          (rove:ok (equalp expected actual))))))
+
+(rove:deftest test-logical-jsonb-bounded-utf8-output
+    (let* ((large (concatenate 'string (make-string 4095 :initial-element #\a)
+                               "🙂" (make-string 5000 :initial-element #\Newline)))
+           (value (sql-jsonb-input
+                   (with-output-to-string (out)
+                     (write-string "{\"nested\":[1.00," out)
+                     (sql-jsonb-write-string large out)
+                     (write-string "]}" out))))
+           (expected (sb-ext:string-to-octets (sql-jsonb-output value) :external-format :utf-8))
+           (actual (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+           (largest 0))
+      (logical-write-jsonb-u32
+       (lambda (part)
+         (if (integerp part)
+             (vector-push-extend part actual)
+             (progn (setf largest (max largest (length part)))
+                    (loop for byte across part do (vector-push-extend byte actual)))))
+       value)
+      (rove:ok (= (length expected)
+                  (loop for i below 4 sum (ash (aref actual i) (* 8 i)))))
+      (rove:ok (equalp expected (subseq actual 4)))
+      (rove:ok (<= largest (* 4096 4)))
+      (rove:ok (> (length expected) largest))))
+
+(rove:deftest test-logical-spool-detects-change-between-passes
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-mutation-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (change (logical-test-change :insert 7 701 :new-values (vector 1 2 (copy-seq "hello"))))
+           (*logical-spool-test-after-measure*
+             (lambda (item) (setf (char (aref (logical-change-new-values item) 2) 0) #\H)))
+           (spool (make-logical-spool)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (rove:ok (handler-case (progn (logical-spool-append-change spool change 10000) nil)
+                        (error (condition)
+                          (search "logical event changed during encoding" (princ-to-string condition)))))
+             (rove:ok (probe-file (logical-spool-path spool)))
+             (rove:ok (char= (char (aref (logical-change-new-values change) 2) 0) #\H))
+             (rove:ok (logical-spool-failed-p spool))
+             (rove:ok (zerop (logical-spool-count spool)))
+             (rove:ok (zerop (logical-spool-bytes spool)))
+             (rove:ok (handler-case (progn (logical-spool-seal spool) nil) (error () t)))
+             (close-logical-spool spool)
+             (rove:ok (null (uiop:directory-files directory))))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-bounded-block-reader
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-blocks-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (event (make-array 1000 :element-type '(unsigned-byte 8)
+                                   :initial-contents (loop for i below 1000 collect (mod i 256))))
+           (second (make-array 513 :element-type '(unsigned-byte 8) :initial-element 42))
+           (spool (make-logical-spool))
+           (actual (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+           (starts '()) (ends 0) (maximum 0))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-spool-append spool event)
+             (logical-spool-append spool second)
+             (logical-spool-seal spool)
+             (logical-spool-map-event-blocks
+              spool (lambda (size) (push size starts))
+              (lambda (bytes start end)
+                (setf maximum (max maximum (- end start)))
+                (loop for i from start below end do (vector-push-extend (aref bytes i) actual)))
+              (lambda () (incf ends)) :block-size 127)
+             (rove:ok (equal (nreverse starts) '(1000 513)))
+             (rove:ok (= ends 2))
+             (rove:ok (<= maximum 127))
+             (rove:ok (equalp actual (concatenate '(vector (unsigned-byte 8)) event second)))
+             (file-position (logical-spool-stream spool) 18)
+             (write-byte 99 (logical-spool-stream spool))
+             (finish-output (logical-spool-stream spool))
+             (rove:ok (handler-case
+                          (progn (logical-spool-map-event-blocks spool (lambda (size) (declare (ignore size)))
+                                                                 (lambda (bytes start end) (declare (ignore bytes start end)))
+                                                                 (lambda ()) :block-size 127) nil)
+                        (error (condition) (search "checksum mismatch" (princ-to-string condition)))))
+             (rove:ok (logical-spool-failed-p spool)))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-cursors-verify-and-expire
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-cursor-visit-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 1)
+           (text-value (make-string 200000 :initial-element #\x))
+           (first (logical-encode-change
+                   (logical-test-change :insert 7 701 :new-values (vector 1 2 text-value))))
+           (second (logical-encode-change
+                    (logical-test-change :insert 7 701 :new-values #(3 4 "tail"))))
+           (spool (make-logical-spool))
+           (values nil) (retained nil) (nested nil))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-spool-append spool first)
+             (logical-spool-append spool second)
+             (logical-spool-seal spool)
+             (logical-spool-map-event-cursors
+              spool
+              (lambda (cursor)
+                (rove:ok (streamp (logical-cursor-stream cursor)))
+                (setf retained cursor)
+                (push (logical-change-new-values (logical-decode-change-from-cursor cursor)) values)
+                (setf nested
+                      (handler-case
+                          (progn (logical-spool-map-events spool #'identity) nil)
+                        (error (condition) (search "already being visited" (princ-to-string condition)))))
+                (rove:ok (handler-case (progn (close-logical-spool spool) nil)
+                           (error (condition) (search "already being visited" (princ-to-string condition)))))))
+             (rove:ok nested)
+             (rove:ok (equalp (nreverse values) (list (vector 1 2 text-value) #(3 4 "tail"))))
+             (rove:ok (handler-case (progn (logical-read-u8 retained) nil) (error () t)))
+             (rove:ok (not (logical-spool-failed-p spool))))
+        (close-logical-spool spool)
+        (rove:ok (null (uiop:directory-files directory)))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-cursor-corruption-and-bounds
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-cursor-fault-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 1)
+           (event (logical-encode-change
+                   (logical-test-change :insert 7 701
+                                        :new-values (vector 1 2 (make-string 200000 :initial-element #\x)))))
+           (spool (make-logical-spool)) (calls 0))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-spool-append spool event)
+             (logical-spool-seal spool)
+             (let ((stream (logical-spool-stream spool)))
+               (file-position stream (+ 8 100000))
+               (write-byte 99 stream)
+               (finish-output stream))
+             (rove:ok
+              (handler-case
+                  (progn (logical-spool-map-event-cursors
+                          spool (lambda (cursor) (declare (ignore cursor)) (incf calls))) nil)
+                (error (condition) (search "checksum mismatch" (princ-to-string condition)))))
+             (rove:ok (zerop calls))
+             (rove:ok (logical-spool-failed-p spool))
+             (close-logical-spool spool)
+             (setf spool (make-logical-spool))
+             (logical-spool-append spool event)
+             (logical-spool-seal spool)
+             (rove:ok
+              (handler-case
+                  (progn (logical-spool-map-event-cursors spool (lambda (cursor) (logical-read-u8 cursor))) nil)
+                (error (condition) (search "did not consume" (princ-to-string condition)))))
+             (rove:ok (logical-spool-failed-p spool)))
+        (close-logical-spool spool)
+        (rove:ok (null (uiop:directory-files directory)))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-memory-cursor-bounds
+    (let* ((*logical-capture-memory-bytes* 1024)
+           (spool (make-logical-spool))
+           (events nil) (retained nil))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 2 :element-type '(unsigned-byte 8)
+                                                       :initial-contents '(1 2)))
+             (logical-spool-append spool (make-array 1 :element-type '(unsigned-byte 8)
+                                                       :initial-contents '(3)))
+             (logical-spool-seal spool)
+             (logical-spool-map-event-cursors
+              spool
+              (lambda (cursor)
+                (setf retained cursor)
+                (let* ((length (logical-cursor-limit cursor))
+                       (bytes (logical-read-octets cursor length)))
+                  (rove:ok (handler-case (progn (logical-read-u8 cursor) nil) (error () t)))
+                  (push bytes events))))
+             (rove:ok (equalp (nreverse events) (list #(1 2) #(3))))
+             (rove:ok (handler-case (progn (logical-read-u8 retained) nil) (error () t))))
+        (close-logical-spool spool))))
+
+(rove:deftest test-logical-spool-concurrent-visitor-rejected
+    (let* ((*logical-capture-memory-bytes* 1024)
+           (spool (make-logical-spool))
+           (entered (sb-thread:make-semaphore :count 0))
+           (release (sb-thread:make-semaphore :count 0))
+           (thread nil))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 1 :element-type '(unsigned-byte 8)
+                                                       :initial-contents '(7)))
+             (logical-spool-seal spool)
+             (setf thread
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (logical-spool-map-event-cursors
+                       spool
+                       (lambda (cursor)
+                         (sb-thread:signal-semaphore entered)
+                         (sb-thread:wait-on-semaphore release)
+                         (logical-read-u8 cursor))))))
+             (rove:ok (sb-thread:wait-on-semaphore entered :timeout 5))
+             (rove:ok (handler-case (progn (logical-spool-map-events spool #'identity) nil)
+                        (error (condition) (search "already being visited" (princ-to-string condition)))))
+             (sb-thread:signal-semaphore release)
+             (sb-thread:join-thread thread)
+             (setf thread nil)
+             (rove:ok (not (logical-spool-failed-p spool))))
+        (when thread
+          (sb-thread:signal-semaphore release)
+          (sb-thread:join-thread thread))
+        (close-logical-spool spool))))
+
+(rove:deftest test-logical-spool-cursor-callback-remains-interruptible
+    (let* ((*logical-capture-memory-bytes* 1024)
+           (spool (make-logical-spool))
+           (entered (sb-thread:make-semaphore :count 0))
+           (release (sb-thread:make-semaphore :count 0))
+           (thread nil) (retained nil))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 1 :element-type '(unsigned-byte 8)
+                                                       :initial-contents '(7)))
+             (logical-spool-seal spool)
+             (setf thread
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (handler-case
+                          (progn
+                            (logical-spool-map-event-cursors
+                             spool
+                             (lambda (cursor)
+                               (setf retained cursor)
+                               (rove:ok sb-sys:*interrupts-enabled*)
+                               (sb-thread:signal-semaphore entered)
+                               (sb-thread:wait-on-semaphore release)
+                               (logical-read-u8 cursor)))
+                            :completed)
+                        (error (condition)
+                          (if (search "injected visitor interrupt" (princ-to-string condition))
+                              :interrupted :unexpected))))))
+             (rove:ok (sb-thread:wait-on-semaphore entered :timeout 5))
+             (sb-thread:interrupt-thread thread (lambda () (error "injected visitor interrupt")))
+             (let ((result (sb-thread:join-thread thread :timeout 2 :default :timed-out)))
+               (when (eq result :timed-out)
+                 (sb-thread:signal-semaphore release)
+                 (sb-thread:join-thread thread))
+               (setf thread nil)
+               (rove:ok (eq :interrupted result)))
+             (rove:ok (logical-spool-failed-p spool))
+             (rove:ok (handler-case (progn (logical-read-u8 retained) nil) (error () t))))
+        (when thread
+          (sb-thread:signal-semaphore release)
+          (sb-thread:join-thread thread))
+        (close-logical-spool spool))))
+
+(rove:deftest test-logical-spool-cursor-respects-outer-interrupt-mask
+    (let* ((*logical-capture-memory-bytes* 1024)
+           (spool (make-logical-spool))
+           (was-masked nil))
+      (unwind-protect
+           (progn
+             (logical-spool-append spool (make-array 1 :element-type '(unsigned-byte 8)
+                                                       :initial-contents '(7)))
+             (logical-spool-seal spool)
+             (sb-sys:without-interrupts
+               (logical-spool-map-event-cursors
+                spool (lambda (cursor)
+                        (setf was-masked (not sb-sys:*interrupts-enabled*))
+                        (logical-read-u8 cursor))))
+             (rove:ok was-masked))
+        (close-logical-spool spool))))
+
+(rove:deftest test-logical-spool-cursor-framing-and-unwind
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-cursor-frame-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (event (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 7)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (dolist (mode '(:header :payload :length :trailing :seek :unwind))
+             (let ((spool (make-logical-spool)) (calls 0) (retained nil))
+               (unwind-protect
+                    (progn
+                      (logical-spool-append spool event)
+                      (logical-spool-seal spool)
+                      (let ((stream (logical-spool-stream spool)))
+                        (case mode
+                          (:header (sb-posix:ftruncate (sb-sys:fd-stream-fd stream) 4))
+                          (:payload (sb-posix:ftruncate (sb-sys:fd-stream-fd stream) (+ 8 1023)))
+                          (:length (file-position stream 0)
+                           (write-byte 255 stream)
+                           (write-byte 255 stream)
+                           (write-byte 255 stream)
+                           (write-byte 127 stream)
+                           (finish-output stream))
+                          (:trailing (file-position stream (+ 8 1024))
+                           (write-byte 9 stream)
+                           (finish-output stream))))
+                      (if (eq mode :unwind)
+                          (rove:ok
+                           (eq :escaped
+                               (block escaped
+                                 (logical-spool-map-event-cursors
+                                  spool (lambda (cursor)
+                                          (setf retained cursor)
+                                          (return-from escaped :escaped)))
+                                 :not-escaped)))
+                          (rove:ok
+                           (handler-case
+                               (progn
+                                 (logical-spool-map-event-cursors
+                                  spool (lambda (cursor)
+                                          (incf calls)
+                                          (setf retained cursor)
+                                          (logical-read-octets cursor 1024)
+                                          (when (eq mode :seek)
+                                            (file-position (logical-cursor-stream cursor) 0))))
+                                 nil)
+                             (error () t))))
+                      (rove:ok (logical-spool-failed-p spool))
+                      (when (member mode '(:header :payload :length))
+                        (rove:ok (zerop calls)))
+                      (when retained
+                        (rove:ok (handler-case (progn (logical-read-u8 retained) nil) (error () t)))))
+                 (close-logical-spool spool))))
+        (rove:ok (null (uiop:directory-files directory)))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-fragment-payload-from-bounded-buffer
+    (let* ((event (make-array 32 :element-type '(unsigned-byte 8)
+                                 :initial-contents (loop for i below 32 collect i)))
+           (fragment (make-logical-fragment :event event :start 3 :end 19))
+           (whole (logical-encode-fragment 1 3 fragment))
+           (bounded (logical-encode-fragment-bytes 1 3 32 3 (subseq event 3 19))))
+      (rove:ok (equalp whole bounded))
+      (multiple-value-bind (index count total offset bytes) (logical-decode-fragment bounded)
+        (rove:ok (equal (list index count total offset) '(1 3 32 3)))
+        (rove:ok (equalp bytes (subseq event 3 19))))))
+
+(rove:deftest test-logical-change-stream-backed-cursor
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-cursor-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (change (logical-test-change :update 7 701 :old-values #(1 2 "old🙂")
+                                                      :new-values #(1 3 "new🙂")))
+           (event (logical-encode-change change))
+           (spool (make-logical-spool)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (logical-spool-append spool event)
+             (logical-spool-seal spool)
+             (file-position (logical-spool-stream spool) 8)
+             (let* ((cursor (make-logical-cursor :stream (logical-spool-stream spool)
+                                                 :size (length event)))
+                    (decoded (logical-decode-change-from-cursor cursor)))
+               (rove:ok (eq (logical-change-kind decoded) :update))
+               (rove:ok (equalp (logical-change-old-values decoded) #(1 2 "old🙂")))
+               (rove:ok (equalp (logical-change-new-values decoded) #(1 3 "new🙂")))
+               (rove:ok (= (logical-cursor-offset cursor) (length event))))
+             (file-position (logical-spool-stream spool) 8)
+             (rove:ok (handler-case
+                          (progn (logical-decode-change-from-cursor
+                                  (make-logical-cursor :stream (logical-spool-stream spool)
+                                                       :size (1- (length event)))) nil)
+                        (error () t))))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-stream-cursor-codec-equivalence
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-logical-cursor-cases-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 0)
+           (spool (make-logical-spool))
+           (octets (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(0 128 255)))
+           (binary (logical-test-change :insert 7 701 :new-values (vector -7 -9 octets)))
+           (jsonb (logical-test-change :insert 7 702 :new-values (vector 4 5 (sql-jsonb-input "{\"a\":[1,true]}"))))
+           (truncate (make-logical-change :kind :truncate :database-oid 7 :event-payload "(:tables (\"x\"))"))
+           (events nil))
+      (setf (getf (third (logical-change-columns binary)) :type) :bytea
+            (getf (third (logical-change-columns binary)) :typmod) -1
+            (getf (third (logical-change-columns jsonb)) :type) :jsonb
+            (getf (third (logical-change-columns jsonb)) :typmod) -1
+            events (mapcar #'logical-encode-change (list binary jsonb truncate)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (dolist (event events) (logical-spool-append spool event))
+             (logical-spool-seal spool)
+             (file-position (logical-spool-stream spool) 0)
+             (dolist (event events)
+               (let* ((size (logical-spool-read-u32 (logical-spool-stream spool)))
+                      (checksum (logical-spool-read-u32 (logical-spool-stream spool)))
+                      (cursor (make-logical-cursor :stream (logical-spool-stream spool) :size size))
+                      (decoded (logical-decode-change-from-cursor cursor)))
+                 (rove:ok (= checksum (wal-crc32 event)))
+                 (rove:ok (equalp (logical-encode-change decoded) event))))
+             (let ((stream (logical-spool-stream spool)))
+               (rove:ok (handler-case
+                            (progn (logical-read-u8 (make-logical-cursor :stream stream :size 1)) nil)
+                          (error () t)))))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-validation-utf8-matches-sbcl
+    (dolist (bytes '((0) (65 195 169) (240 159 153 130) (192 128) (224 128 128)
+                     (237 160 128) (244 144 128 128) (245 128 128 128)
+                     (226 130) (128) (255) (239 191 191)))
+      (let* ((vector (make-array (length bytes) :element-type '(unsigned-byte 8) :initial-contents bytes))
+             (reference (handler-case (stringp (sb-ext:octets-to-string vector :external-format :utf-8))
+                          (error () nil)))
+             (actual (handler-case (progn (logical-validate-utf8 (make-logical-cursor :bytes vector)
+                                                                 (length vector)) t)
+                       (error () nil))))
+        (rove:ok (eq actual reference)))))
+
+(rove:deftest test-logical-validation-discarded-fields
+    (dolist (case (list (list :text (concatenate 'string "ą🙂" (make-string 70000 :initial-element #\x)))
+                        (list :bytea (make-array 70000 :element-type '(unsigned-byte 8) :initial-element 255))))
+      (let* ((event (logical-test-change :insert 7 701 :new-values (vector 1 2 (second case)))))
+        (setf (getf (third (logical-change-columns event)) :type) (first case)
+              (getf (third (logical-change-columns event)) :typmod) -1)
+        (let* ((bytes (logical-encode-change event))
+               (cursor (make-logical-cursor :bytes bytes)))
+          (logical-validate-change-from-cursor cursor)
+          (rove:ok (= (logical-cursor-offset cursor) (length bytes)))
+          (rove:ok (equalp (logical-change-new-values (logical-decode-change bytes))
+                           (logical-change-new-values event)))))))
+
+(rove:deftest test-logical-recovery-validates-fragmented-values
+    (let* ((change (logical-test-change :insert 7 701 :new-values #(1 2 "abc")))
+           (good (logical-encode-change change))
+           (bad-utf8 (copy-seq good))
+           (bad-tag (copy-seq good))
+           (truncated (subseq good 0 (1- (length good))))
+           (binary (logical-test-change :insert 7 701
+                                        :new-values (vector 1 2 (make-array 3 :element-type '(unsigned-byte 8)
+                                                                              :initial-contents '(1 2 3)))))
+           (truncated-binary nil))
+      (setf (getf (third (logical-change-columns binary)) :type) :bytea
+            (getf (third (logical-change-columns binary)) :typmod) -1)
+      (let ((encoded (logical-encode-change binary)))
+        (setf truncated-binary (subseq encoded 0 (1- (length encoded)))))
+      (setf (aref bad-utf8 (1- (length bad-utf8))) #xff
+            (aref bad-tag (- (length bad-tag) 8)) 15)
+      (flet ((accepts (event)
+               (let* ((*wal-recovery-group-active* t)
+                      (*wal-recovery-logical-xid* nil)
+                      (*wal-recovery-logical-chunk-count* nil)
+                      (*wal-recovery-logical-next-chunk* 0)
+                      (*wal-recovery-logical-bytes* 0)
+                      (fragment (make-logical-fragment :event event :start 0 :end (length event)))
+                      (record (make-wal-record :type +wal-record-logical-changes+ :xid 55
+                                               :payload (logical-encode-fragment 0 1 fragment))))
+                 (handler-case (progn (wal-recovery-accept-logical-change-chunk record)
+                                      (wal-recovery-finish-logical-change-batch 55) t)
+                   (error () nil)))))
+        (rove:ok (accepts good))
+        (rove:ok (not (accepts bad-utf8)))
+        (rove:ok (not (accepts bad-tag)))
+        (rove:ok (not (accepts truncated)))
+        (rove:ok (not (accepts truncated-binary))))))
+
+(rove:deftest test-logical-recovery-enforces-per-event-not-total
+    (let* ((event (logical-encode-change
+                   (logical-test-change :insert 7 701 :new-values #(1 2 "value"))))
+           (size (length event))
+           (assembler (make-logical-recovery-assembler size))
+           (too-small (make-logical-recovery-assembler (1- size))))
+      (unwind-protect
+           (progn
+             (logical-recovery-assembler-append assembler size 0 event)
+             (logical-recovery-assembler-append assembler size 0 event)
+             (rove:ok (= (* 2 size) (logical-recovery-assembler-bytes assembler)))
+             (rove:ok (handler-case
+                          (progn (logical-recovery-assembler-append too-small size 0 event) nil)
+                        (error () t)))
+             (rove:ok (zerop (logical-recovery-assembler-bytes too-small))))
+        (logical-close-recovery-assembler assembler)
+        (logical-close-recovery-assembler too-small))))

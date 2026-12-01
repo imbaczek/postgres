@@ -1,0 +1,427 @@
+;;;; xact-lock-state.lisp -- Transaction lock state and schema admission.
+
+(in-package #:pg)
+
+(defvar *xid-lock* (sb-thread:make-mutex :name "pg xid lock"))
+(defvar *next-xid* +first-normal-xid+)
+(defvar *active-xids* '())
+
+;; All three structures are protected by *XID-LOCK*.  Capture mode is chosen
+;; once per XID; arming a slot enables new XIDs before old uncaptured XIDs drain.
+(defvar *logical-capture-xid-modes* (make-hash-table :test #'eql))
+
+(defvar *logical-binary-required-xids* (make-hash-table :test #'eql)
+  "Database OIDs of active XIDs requiring binary bytea; protected by *XID-LOCK*.")
+
+(defun logical-require-binary-bytea-for-xid (xid database-oid)
+  (unless (and (integerp database-oid) (<= 1 database-oid #xffffffff))
+    (error "invalid database OID for binary transport"))
+  (sb-thread:with-mutex (*xid-lock*)
+    (unless (member xid *active-xids* :test #'eql)
+      (error "cannot mark an inactive transaction for binary transport"))
+    (let ((prior (gethash xid *logical-binary-required-xids*)))
+      (when (and prior (/= prior database-oid))
+        (error "binary transport transaction database changed"))
+      (setf (gethash xid *logical-binary-required-xids*) database-oid)))
+  (values))
+
+(declaim (special *logical-capture-arming*))
+
+(defun wal-validate-logical-binary-capability-under-lock (xid)
+  "Reject incompatible live slots before beginning XID's WAL publication."
+  (multiple-value-bind (database-oid slot-creation-p)
+      (sb-thread:with-mutex (*xid-lock*)
+        (values (gethash xid *logical-binary-required-xids*)
+                (plusp (hash-table-count *logical-capture-arming*))))
+    (when database-oid
+      (when slot-creation-p
+        (wal-invalid-input "replication slot creation conflicts with binary-only bytea transaction"))
+      (maphash
+       (lambda (name slot)
+         (declare (ignore name))
+         (when (and (eq (wal-replication-slot-wal-status slot) :reserved)
+                    (or (null (wal-replication-slot-database-oid slot))
+                        (= database-oid (wal-replication-slot-database-oid slot)))
+                    (not (eq (wal-slot-profile slot) :binary-bytea)))
+           (wal-invalid-input "active replication slot cannot receive binary-only bytea")))
+       *wal-replication-slots*)))
+  (values))
+
+(defvar *logical-capture-arming* (make-hash-table :test #'eq))
+
+(defvar *logical-capture-live-slots* nil
+  "Live slot count, or NIL until authoritatively refreshed under WAL lock.")
+
+(defvar *wal-level* :replica
+  "Installed WAL level used to select each new XID's logical capture mode.")
+
+(defvar *xid-wrap-lock* (sb-thread:make-mutex :name "pg xid wrap gate"))
+(defvar *xid-wrap-work-lock* (sb-thread:make-mutex :name "pg xid wrap worker"))
+(defvar *xid-wrap-cv* (sb-thread:make-waitqueue :name "pg xid wrap waitqueue"))
+(defvar *xid-wrap-pending* nil)
+(defvar *xid-wrap-failure* nil)
+(defvar *xid-wrap-completed-through* nil)
+
+(defvar *xact-cv* (sb-thread:make-waitqueue :name "pg xact waitqueue"))
+(defvar *xact-cv-mutex* (sb-thread:make-mutex :name "pg xact cv mutex"))
+
+;;; Relation access registrations let relation DDL wait for active transactions
+;;; that have used a table, while preventing new accesses until it completes.
+;;; Registrations live until the XID commits or aborts.
+(defvar *relation-lock-mutex* (sb-thread:make-mutex :name "pg relation lock"))
+(defvar *relation-lock-cv* (sb-thread:make-waitqueue :name "pg relation waitqueue"))
+(defvar *relation-builders* (make-hash-table :test #'eql))
+(defvar *relation-reader-blockers* (make-hash-table :test #'eql))
+(defvar *relation-build-groups* (make-hash-table :test #'eq))
+(defvar *relation-writers* (make-hash-table :test #'eql))
+(defvar *relation-readers* (make-hash-table :test #'eql))
+
+(defvar *recovery-reader-xids* (make-hash-table :test #'eql)
+  "Process-local negative reader IDs, protected by *RELATION-LOCK-MUTEX*.
+Membership lasts until transaction cleanup, including deferred backend cleanup.
+These identities never enter the real active-XID set, CLOG or WAL.")
+
+(defvar *relation-maintainers* (make-hash-table :test #'eql))
+
+(defvar *relation-lock-object-limit* nil
+  "Private object cap, or NIL before startup installs the relation limits.
+Startup sizes this shared pool from the active max_locks_per_transaction setting;
+a pending change leaves the installed pool in use until restart.")
+
+(defvar *relation-lock-owner-limit* nil
+  "Private relation-owner pair cap, or NIL for no limit; see object cap.")
+
+(defvar *relation-resource-requests* (make-hash-table :test #'eq)
+  "Pending gate tokens and copied relation sets, protected by the relation mutex.
+These reserve capacity only; they do not grant conflict permissions.")
+
+(defun print-relation-gate-token (object stream depth)
+  (declare (ignore depth))
+  (print-unreadable-object (object stream :type t :identity t)))
+
+(defstruct (relation-gate-token
+            (:constructor make-relation-gate-token (owner &optional kind))
+            (:print-function print-relation-gate-token))
+  "A gate scope with an owner independent of the build group metadata.
+OWNER may be an XID or backend; a token without an owner identifies itself."
+  (owner nil :read-only t)
+  (kind nil :read-only t))
+
+(defvar *active-xid-backends* (make-hash-table :test #'eql)
+  "Backend owners of active real XIDs, protected by *XID-LOCK*.")
+
+(defvar *relation-wait-dependencies* (make-hash-table :test #'eq)
+  "Gate tokens, XIDs, and snapshots blocking each backend under the relation lock.")
+
+(defstruct referenced-key-wait
+  identity
+  xid
+  exclusive-p)
+
+(defun relation-wait-owner (dependency)
+  "Resolve a dependency only while the corresponding resource is still held."
+  (etypecase dependency
+    (integer
+     (let ((owner (if (minusp dependency)
+                      (gethash dependency *recovery-reader-xids*)
+                      (sb-thread:with-mutex (*xid-lock*)
+                        (gethash dependency *active-xid-backends*)))))
+       (when (backend-p owner) owner)))
+    (referenced-key-wait
+     (let ((xid (referenced-key-wait-owner-xid dependency)))
+       (when xid (relation-wait-owner xid))))
+    (relation-gate-token
+     (when (or (gethash dependency *relation-build-groups*)
+               (loop for token being the hash-values of *relation-maintainers*
+                       thereis (eq token dependency)))
+       (let ((owner (relation-gate-token-owner dependency)))
+         (etypecase owner
+           (null nil)
+           (backend owner)
+           (integer (relation-wait-owner owner))))))
+    (snapshot
+     (sb-thread:with-mutex (*snapshot-count-lock*)
+       (let ((owner (gethash dependency *active-snapshot-set*)))
+         (when (backend-p owner) owner))))))
+
+(defun relation-wait-cycle-p (backend)
+  "Test whether BACKEND can reach itself through current wait dependencies."
+  (let ((seen nil))
+    (labels ((visit (actor)
+               (and actor
+                    (or (eq actor backend)
+                        (when (gethash actor *relation-wait-dependencies*)
+                          (unless seen (setf seen (make-hash-table :test #'eq)))
+                          (unless (gethash actor seen)
+                            (setf (gethash actor seen) t)
+                            (follow actor))))))
+             (follow (actor)
+               (some (lambda (dependency) (visit (relation-wait-owner dependency)))
+                     (gethash actor *relation-wait-dependencies*))))
+      (follow backend))))
+
+(defun wait-for-relation-dependencies (blockers)
+  "Sleep once with wait edges published under *RELATION-LOCK-MUTEX*.
+Callers recheck their own admission predicates on wakeup. Resolve edges to
+current owners before sleeping so a cycle involving a gate, XID or snapshot
+fails instead of waiting indefinitely. Remove the edges on every exit."
+  (check-for-interrupts)
+  (if (null *backend*)
+      (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*)
+      (sb-sys:without-interrupts
+        (unwind-protect
+             (progn
+               (setf (gethash *backend* *relation-wait-dependencies*) blockers)
+               (when (relation-wait-cycle-p *backend*)
+                 (ereport "40P01" "deadlock detected"))
+               (with-backend-wait-state (*backend* backend-activity-wait-event
+                                                   (if (backend-waiting-xid *backend*)
+                                                       :transactionid :relation))
+                 (sb-sys:with-local-interrupts
+                   (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*))))
+          (remhash *backend* *relation-wait-dependencies*)))))
+
+(defun relation-build-admission-blocker (relfilenode)
+  "Return a gate that must retire before new DML blockers can be published."
+  (or (gethash relfilenode *relation-builders*)
+      (let ((maintenance (gethash relfilenode *relation-maintainers*)))
+        (when (and maintenance (eq :concurrent-index (relation-gate-token-kind maintenance)))
+          maintenance))))
+
+(defun relation-maintenance-admission-blocker (relfilenode)
+  (or (gethash relfilenode *relation-builders*)
+      (gethash relfilenode *relation-maintainers*)))
+
+(defun relation-resource-footprint-under-lock (&optional requested owner)
+  "Count distinct relations and relation-owner pairs under relation exclusion.
+Count published reader, writer, builder and maintainer registrations together
+with pending requests.
+Modes and upgrades for the same pair count once. REQUESTED adds the whole
+prospective set. Resolve each backend once per count, using its virtual or real
+XID if present, otherwise the backend itself; do not force XID allocation.
+Recounting after release needs no separate ledger."
+  (unless (sb-thread:holding-mutex-p *relation-lock-mutex*)
+    (error "relation resource accounting requires relation exclusion"))
+  (let ((objects (make-hash-table :test #'eql))
+        (backends (make-hash-table :test #'eq)))
+    (labels ((identity-of (value)
+               (cond
+                 ((relation-gate-token-p value)
+                  (let ((actor (relation-gate-token-owner value)))
+                    (if actor (identity-of actor) value)))
+                 ((backend-p value)
+                  (or (gethash value backends)
+                      (setf (gethash value backends)
+                            (or (backend-virtual-reader-xid value)
+                                (backend-xid value) value))))
+                 (t value)))
+             (note (node actor)
+               (let ((owners (or (gethash node objects)
+                                 (setf (gethash node objects)
+                                       (make-hash-table :test #'eql)))))
+                 (setf (gethash (identity-of actor) owners) t))))
+      (dolist (registrations (list *relation-readers* *relation-writers*))
+        (maphash (lambda (node owners)
+                   (dolist (actor owners) (note node actor)))
+                 registrations))
+      (dolist (registrations (list *relation-builders* *relation-maintainers*))
+        (maphash #'note registrations))
+      (maphash (lambda (request nodes)
+                 (dolist (node nodes) (note node request)))
+               *relation-resource-requests*)
+      (dolist (node requested) (note node owner))
+      (values (hash-table-count objects)
+              (loop for owners being the hash-values of objects
+                    sum (hash-table-count owners))))))
+
+(defun relation-resource-footprint ()
+  "Return the current object and owner-pair counts under relation exclusion."
+  (sb-thread:with-mutex (*relation-lock-mutex*)
+    (relation-resource-footprint-under-lock)))
+
+(defun relation-resource-check-under-lock (requested owner)
+  "Check the complete prospective set before publishing any registration."
+  (when (or *relation-lock-object-limit* *relation-lock-owner-limit*)
+    (multiple-value-bind (objects owners)
+        (relation-resource-footprint-under-lock requested owner)
+      (when (or (and *relation-lock-object-limit* (> objects *relation-lock-object-limit*))
+                (and *relation-lock-owner-limit* (> owners *relation-lock-owner-limit*)))
+        (ereport "53200" "out of shared memory"
+                 :hint "You might need to increase \"max_locks_per_transaction\"."))))
+  (values))
+
+(defun call-with-relation-resource-request (requested token function)
+  "Reserve capacity for REQUESTED before calling FUNCTION outside the mutex.
+TOKEN is fresh and carries the eventual owner's identity. Initial mutex entry is
+interruptible; the check and insertion are masked. FUNCTION waits for conflicts
+and, under the mutex with interrupts masked, removes the request and publishes
+the actual registrations together. It owns cleanup of any granted gates. On
+exit this wrapper removes any remaining request with interrupts masked, so
+cancellation and the grant handoff both leave no pending reservation."
+  (when (sb-thread:holding-mutex-p *relation-lock-mutex*)
+    (error "relation requests must enter outside relation exclusion"))
+  (let ((nodes (remove-duplicates (copy-list requested) :test #'=))
+        (published nil))
+    (unwind-protect
+         (progn
+           (sb-thread:with-mutex (*relation-lock-mutex*)
+             (sb-sys:without-interrupts
+               (when (nth-value 1 (gethash token *relation-resource-requests*))
+                 (error "relation request is already queued"))
+               (relation-resource-check-under-lock nodes token)
+               (setf published t)
+               (setf (gethash token *relation-resource-requests*) nodes)))
+           (funcall function token))
+      (when published
+        (sb-sys:without-interrupts
+          (sb-thread:with-mutex (*relation-lock-mutex*)
+            (remhash token *relation-resource-requests*)))))))
+
+;; Exported initial-copy snapshots pin a schema view across multiple relation
+;; reads. PostgreSQL holds relation locks for DDL and AccessExclusiveLock for
+;; VACUUM FULL. This global gate excludes exported snapshot scopes from schema
+;; changers, while allowing independent DDL operations to overlap. Conflicting
+;; DDL still uses the relation gates and catalog locks below. Ordinary VACUUM
+;; stays outside because its pruning horizon honors the MVCC snapshot.
+(defvar *schema-lock-mutex* (sb-thread:make-mutex :name "pg schema lock"))
+(defvar *schema-lock-cv* (sb-thread:make-waitqueue :name "pg schema waitqueue"))
+(defvar *schema-read-lock-count* 0)
+(defvar *schema-write-lock-owners* nil)
+(defvar *schema-write-lock-waiters* 0)
+(defvar *schema-read-lock-held* nil)
+(defvar *schema-write-lock-held* nil)
+
+(defvar *exported-snapshot-backend* nil)
+(defvar *exported-snapshot-cleanup* nil)
+
+(defun broadcast-xact ()
+  (sb-thread:with-mutex (*xact-cv-mutex*)
+    (sb-thread:condition-broadcast *xact-cv*)))
+
+(defun condition-wait-with-timeout (waitqueue mutex)
+  "Wait with bounded interrupt latency, returning with MUTEX held after timeout."
+  (let ((notified (sb-thread:condition-wait waitqueue mutex :timeout (backend-wait-timeout))))
+    ;; SBCL returns NIL on timeout without reacquiring MUTEX.
+    (unless notified
+      (sb-thread:grab-mutex mutex))
+    notified))
+
+(defun acquire-schema-read-lock (on-acquired)
+  "Acquire the schema read side and publish ownership before interrupts resume."
+  (sb-thread:with-mutex (*schema-lock-mutex*)
+    (loop while (or *schema-write-lock-owners*
+                    (plusp *schema-write-lock-waiters*))
+          do (check-for-interrupts)
+             (condition-wait-with-timeout *schema-lock-cv*
+                                          *schema-lock-mutex*))
+    (sb-sys:without-interrupts
+      (incf *schema-read-lock-count*)
+      (funcall on-acquired)))
+  (values))
+
+(defun release-schema-read-lock ()
+  (sb-sys:without-interrupts
+    (sb-thread:with-mutex (*schema-lock-mutex*)
+      (unless (plusp *schema-read-lock-count*)
+        (error "schema read lock released without an owner"))
+      (decf *schema-read-lock-count*)
+      (when (zerop *schema-read-lock-count*)
+        (sb-thread:condition-broadcast *schema-lock-cv*))))
+  (values))
+
+(defun acquire-schema-write-lock (on-acquired)
+  "Join the schema changer cohort; ON-ACQUIRED publishes cleanup ownership.
+
+The wait remains interruptible. Waiter accounting and the successful ownership
+handoff are interrupt-free so cancellation cannot strand either state."
+  (let ((token (gensym "SCHEMA-WRITER-"))
+        (queued nil))
+    (unwind-protect
+         (progn
+           (sb-thread:with-mutex (*schema-lock-mutex*)
+             (sb-sys:without-interrupts
+               (incf *schema-write-lock-waiters*)
+               (setf queued t))
+             (loop while (plusp *schema-read-lock-count*)
+                   do (check-for-interrupts)
+                      (condition-wait-with-timeout *schema-lock-cv*
+                                                   *schema-lock-mutex*))
+             (sb-sys:without-interrupts
+               (push token *schema-write-lock-owners*)
+               (decf *schema-write-lock-waiters*)
+               (setf queued nil)
+               (funcall on-acquired token)
+               (sb-thread:condition-broadcast *schema-lock-cv*)))
+           token)
+      (sb-sys:without-interrupts
+        (when queued
+          (sb-thread:with-mutex (*schema-lock-mutex*)
+            (decf *schema-write-lock-waiters*)
+            (sb-thread:condition-broadcast *schema-lock-cv*)))))))
+
+(defun release-schema-write-lock (token)
+  (sb-sys:without-interrupts
+    (sb-thread:with-mutex (*schema-lock-mutex*)
+      (unless (member token *schema-write-lock-owners* :test #'eq)
+        (error "schema write lock released by a non-owner"))
+      (setf *schema-write-lock-owners*
+            (delete token *schema-write-lock-owners* :test #'eq))
+      (sb-thread:condition-broadcast *schema-lock-cv*)))
+  (values))
+
+(defun backend-holds-schema-read-lock-p (&optional (backend *backend*))
+  (and backend (backend-transaction-schema-read-lock-held-p backend)))
+
+(defun backend-holds-schema-write-lock-p (&optional (backend *backend*))
+  (or *schema-write-lock-held*
+      (and backend (backend-transaction-schema-write-token backend))))
+
+(defun acquire-transaction-schema-write-lock (backend)
+  "Retain the schema writer admission as long as a TRUNCATE holds relation gates."
+  (unless (backend-transaction-schema-write-token backend)
+    (when (or *schema-read-lock-held* (backend-holds-schema-read-lock-p backend))
+      (ereport "25001" "schema changes cannot run inside an exported snapshot scope"))
+    (acquire-schema-write-lock
+     (lambda (token) (setf (backend-transaction-schema-write-token backend) token)))))
+
+(defmacro with-schema-read-lock (&body body)
+  "Hold a schema-stable view through BODY, blocking incompatible DDL."
+  (let ((acquired (gensym "SCHEMA-READ-ACQUIRED-")))
+    `(if (or (backend-holds-schema-write-lock-p) *schema-read-lock-held*
+             (backend-holds-schema-read-lock-p))
+         (progn ,@body)
+         (let ((,acquired nil))
+           (unwind-protect
+                (progn
+                  (acquire-schema-read-lock
+                   (lambda () (setf ,acquired t)))
+                  (let ((*schema-read-lock-held* t))
+                    ,@body))
+             (sb-sys:without-interrupts
+               (when ,acquired
+                 (release-schema-read-lock))))))))
+
+(defmacro with-schema-write-lock (&body body)
+  "Exclude exported snapshots while BODY changes schema.
+Independent schema changers may overlap; relation/catalog locks order DDL."
+  (let ((token (gensym "SCHEMA-WRITE-TOKEN-"))
+        (acquired (gensym "SCHEMA-WRITE-ACQUIRED-")))
+    `(cond
+       ((backend-holds-schema-write-lock-p) (progn ,@body))
+       ((or *schema-read-lock-held* (backend-holds-schema-read-lock-p))
+        (ereport "25001"
+                 "schema changes cannot run inside an exported snapshot scope"))
+       (t
+        (let ((,token nil)
+              (,acquired nil))
+          (unwind-protect
+               (progn
+                 (acquire-schema-write-lock
+                  (lambda (owner)
+                    (setf ,token owner
+                          ,acquired t)))
+                 (let ((*schema-write-lock-held* t))
+                   ,@body))
+            (sb-sys:without-interrupts
+              (when ,acquired
+                (release-schema-write-lock ,token)))))))))

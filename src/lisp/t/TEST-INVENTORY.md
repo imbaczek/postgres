@@ -552,47 +552,47 @@ limitation of Rove: concurrent and stateful tests can use Rove once isolated.
 
 | Original case | Disposition and location | Property or deferral reason |
 | --- | --- | --- |
-| `test-logical-row-change-codec` | [Both](rove/logical-tests.lisp) | logical row image round trips |
-| `test-logical-pgoutput-v2-codec` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-row-change-codec` | [Both](rove/logical-control-codec-tests.lisp) | logical row image round trips |
+| `test-logical-pgoutput-v2-codec` | [Rove](rove/logical-publisher-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-keepalive-does-not-advance-progress` | [Legacy](unit-tests/logical-tests.lisp) | H: global scan/executor/compiler hook or publication-failure injection |
-| `test-logical-catalog-event-codec-and-parser` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-catalog-terminal-validation` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-replication-bootstrap-definitions` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-bootstrap-private-index-projection` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-bootstrap-constraint-order-stable` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-schema-contract-strictness` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-private-metadata-ddl-targets` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-schema-contract-column-shape-drift` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-catalog-event-codec-and-parser` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-catalog-terminal-validation` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-replication-bootstrap-definitions` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-bootstrap-private-index-projection` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-bootstrap-constraint-order-stable` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-schema-contract-strictness` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-private-metadata-ddl-targets` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-schema-contract-column-shape-drift` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-slot-file-failpoint-atomicity` | [Legacy](unit-tests/logical-tests.lisp) | F: slot/failpoint files and guard-file lifecycle |
 | `test-logical-slot-owner-publication-failure-cleans-owner` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-retention-reload-preserves-checkpoint-delegate` | [Legacy](unit-tests/logical-tests.lisp) | H: global scan/executor/compiler hook or publication-failure injection |
 | `test-logical-test-failpoint-lsn-threshold` | [Legacy](unit-tests/logical-tests.lisp) | F: slot/failpoint files and guard-file lifecycle |
-| `test-logical-scan-budget-override` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-wal-logical-catalog-event-slot-gating` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-scan-budget-override` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-wal-logical-catalog-event-slot-gating` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-catalog-event-size-boundaries` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-snapshot-capture-to-slot-publication-interest` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-token-publication-failure-preserves-other-schema-lease` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-invalidated-backend-cleanup-is-graceful` | [Legacy](unit-tests/logical-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
 | `test-logical-importer-termination-retry-is-per-backend` | [Legacy](unit-tests/logical-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
-| `test-create-sequence-parser-bounds` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-change-chunk-validation` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-subscription-argument-parser` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-subscription-resume-config` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-capture-application-headroom` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-logical-truncate-capture-headroom` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-create-sequence-parser-bounds` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-change-chunk-validation` | [Rove](rove/logical-fragment-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-subscription-argument-parser` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-subscription-resume-config` | [Rove](rove/logical-subscription-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-capture-application-headroom` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-truncate-capture-headroom` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-wal-reader-commit-order-and-slot-ack` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-safe-progress-reaches-ddl-after-scan-budget` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
-| `test-logical-copy-chunk-limit-override` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-copy-chunk-limit-override` | [Rove](rove/logical-fragment-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-copy-chunk-byte-boundaries` | [Legacy](unit-tests/logical-tests.lisp) | H: global scan/executor/compiler hook or publication-failure injection |
 | `test-logical-reader-transaction-count-boundaries` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-reader-change-byte-boundaries` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-reader-scan-byte-boundaries` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
-| `test-logical-wal-recovery-byte-boundaries` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-logical-wal-recovery-byte-boundaries` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-logical-wal-apply-headroom-recovery` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-snapshot-handoff-active-xid` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-export-cleanup-releases-after-claim-error` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
 | `test-logical-export-cleanup-retries-wal-pin-release` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
-| `test-unpinned-snapshot-release-preserves-wal-pin-map` | [Rove](rove/logical-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-unpinned-snapshot-release-preserves-wal-pin-map` | [Rove](rove/logical-schema-contract-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-unpinned-snapshot-release-ignores-stale-reuse-pin` | [Legacy](unit-tests/logical-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
 | `test-logical-snapshot-import-locks-token-through-pin` | [Legacy](unit-tests/logical-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
 | `test-logical-lost-slot-cleans-importers-by-generation` | [Legacy](unit-tests/logical-tests.lisp) | D/M: WAL fixture, durable slots, snapshot publication or injected cleanup failure |
@@ -736,10 +736,10 @@ limitation of Rove: concurrent and stateful tests can use Rove once isolated.
 
 | Original case | Disposition and location | Property or deferral reason |
 | --- | --- | --- |
-| `test-wal-catalog-codec-and-page-checksums` | [Rove](rove/wal-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-wal-record-codec` | [Both](rove/wal-tests.lisp) | raw WAL record envelope |
+| `test-wal-catalog-codec-and-page-checksums` | [Rove](rove/wal-record-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-wal-record-codec` | [Both](rove/wal-record-tests.lisp) | raw WAL record envelope |
 | `test-wal-maintenance-record-replay` | [Legacy](unit-tests/wal-tests.lisp) | M: replay resets recovery state beyond the currently bound fields |
-| `test-wal-page-image-xid-codec` | [Rove](rove/wal-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-wal-page-image-xid-codec` | [Rove](rove/wal-record-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-wal-snapshot-boundary-retains-active-xid-pages` | [Legacy](unit-tests/wal-tests.lisp) | M: snapshot/XID release reaches global relation-ownership cleanup |
 | `test-wal-snapshot-release-race-before-pin-publication` | [Legacy](unit-tests/wal-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
 | `test-wal-snapshot-release-race-before-reuse` | [Legacy](unit-tests/wal-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
@@ -754,8 +754,8 @@ limitation of Rove: concurrent and stateful tests can use Rove once isolated.
 | `test-exported-snapshot-wraparound-admission` | [Legacy](unit-tests/wal-tests.lisp) | H: global scan/executor/compiler hook or publication-failure injection |
 | `test-exported-snapshot-wraparound-race` | [Legacy](unit-tests/wal-tests.lisp) | T: concurrent actors and shared snapshot/WAL ownership |
 | `test-wal-replication-slot-fsync-failure-keeps-pin` | [Legacy](unit-tests/wal-tests.lisp) | D: WAL/slot files, durability, recovery or restart fixture |
-| `test-wal-drop-missing-slot-does-not-poison-wal` | [Rove](rove/wal-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
-| `test-with-wal-critical-validation-errors-do-not-poison` | [Rove](rove/wal-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-wal-drop-missing-slot-does-not-poison-wal` | [Rove](rove/wal-spool-recovery-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
+| `test-with-wal-critical-validation-errors-do-not-poison` | [Rove](rove/wal-spool-recovery-tests.lisp) | Fixed examples; retain specific results/errors/evaluation order |
 | `test-wal-drop-fsync-retry-keeps-pin` | [Legacy](unit-tests/wal-tests.lisp) | D: WAL/slot files, durability, recovery or restart fixture |
 | `test-wal-replication-slot-load-rejects-missing-wal` | [Legacy](unit-tests/wal-tests.lisp) | D: WAL/slot files, durability, recovery or restart fixture |
 | `test-wal-checkpoint-skips-obsolete-prefix` | [Legacy](unit-tests/wal-tests.lisp) | D: WAL/slot files, durability, recovery or restart fixture |

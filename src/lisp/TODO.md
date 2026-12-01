@@ -106,8 +106,8 @@ why existing code could not meet the need when a new implementation is required.
 | B2 | [Primary WAL control encoder](backend/storage/wal-checkpoint.lisp) | `wal-encode-control-image` writes PGWAL6, including variants for lifecycle metadata, retained references, resources, native checksums, and a local CLOG extent. |
 | B3 | [Checkpoint codec](backend/storage/wal-checkpoint.lisp) | The current checkpoint payload is PGCKPT02. Its optional flags carry transaction and resource state used by current startup and recovery. |
 | B4 | [B-tree page construction](backend/access/btree/btree.lisp) | New pages set their type via `+pd-flags-off+`. The current reader rejects the historical byte-8 layout. |
-| B5 | [CREATE PUBLICATION](backend/executor/exec_simple.lisp) and the [catalog codec](backend/catalog/catalog.lisp) | Creation allocates the OID before catalog publication. Startup requires stored OIDs. |
-| B6 | [Catalog codec](backend/catalog/catalog.lisp) | Fresh catalogs allocate a cluster identity. `catalog-to-sexp` persists it, and `catalog-from-sexp` requires it. |
+| B5 | [CREATE PUBLICATION](backend/executor/exec_sequence_publication.lisp) and the [catalog codec](backend/catalog/catalog-codec.lisp) | Creation allocates the OID before catalog publication. Startup requires stored OIDs. |
+| B6 | [Catalog codec](backend/catalog/catalog-codec.lisp) | Fresh catalogs allocate a cluster identity. `catalog-to-sexp` persists it, and `catalog-from-sexp` requires it. |
 | B7 | [Slot encoder](backend/storage/wal-slot-persistence.lisp) and [logical slot state codec](backend/replication/logical-slot-state.lisp) | The current producer can emit PGSLOT4 or PGSLOT5. Provenance and explicit loss causes use PGSLOT6, and child ownership uses PGSLOT7. |
 | B8 | [Source pin encoder](backend/replication/physical-source.lisp) | Ordinary source pins use PGPHYSPIN2. Follow pins have a separate encoder. |
 | B9 | [Receive control codec](backend/replication/physical-store.lisp) | The writer uses PGPHYS03 at 68, 80, or 96 bytes for base control, history selection, and retained-root identity. |
