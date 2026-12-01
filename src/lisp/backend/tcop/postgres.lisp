@@ -774,7 +774,9 @@ finish outer connection accounting after unregistering."
                                               :pid (sb-thread:thread-os-tid
                                                     sb-thread:*current-thread*)))
                      (*output-stream* stream)
-                     (*sql-prng-state* nil))
+                     (*sql-prng-state* nil)
+                     (*sql-regex-cache* nil)
+                     (*sql-regex-scratch* nil))
                  (setf backend *backend*)
                  ;; Track the connection before any blocking startup read so
                  ;; fast shutdown can interrupt a client stalled in its first

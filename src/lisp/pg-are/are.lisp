@@ -1,0 +1,969 @@
+;;;; PostgreSQL advanced regular expressions under the C collation.
+;;;; Pattern prefixes and consuming escapes are ported from regc_lex.c.
+;;;;
+;;;; Copyright (c) 1998, 1999 Henry Spencer.  All rights reserved.
+;;;;
+;;;; Development of this software was funded, in part, by Cray Research Inc.,
+;;;; UUNET Communications Services Inc., Sun Microsystems Inc., and Scriptics
+;;;; Corporation, none of whom are responsible for the results.  The author
+;;;; thanks all of them.
+;;;;
+;;;; Redistribution and use in source and binary forms -- with or without
+;;;; modification -- are permitted for any purpose, provided that
+;;;; redistributions in source form retain this entire copyright notice and
+;;;; indicate the origin and nature of any modifications.
+;;;;
+;;;; I'd appreciate being given credit for this package in the documentation
+;;;; of software which uses it, but that is not a requirement.
+;;;;
+;;;; THIS SOFTWARE IS PROVIDED ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES,
+;;;; INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+;;;; AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL
+;;;; HENRY SPENCER BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+;;;; EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+;;;; PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+;;;; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+;;;; WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+;;;; OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+;;;; ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+(in-package #:pg-are)
+
+;; Prefix handling follows prefixes() in src/backend/regex/regc_lex.c.
+(defun are-prefix (pattern ignore-case &optional newline-stop newline-anchor expanded)
+  "Return the body offset, syntax, case folding, newline flags and expanded flag.
+Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
+  (let ((position 0)
+        (syntax :advanced)
+        (length (length pattern)))
+    (when (and (>= length 4) (string= "***" pattern :end2 3))
+      (case (char pattern 3)
+        (#\? (return-from are-prefix "invalid regexp (reg version 0.8)"))
+        (#\= (return-from are-prefix (values 4 :quote ignore-case nil nil nil)))
+        (#\: (setf position 4))
+        (otherwise
+         (return-from are-prefix "quantifier operand invalid"))))
+    (when (and (<= (+ position 3) length)
+               (string= "(?" pattern :start2 position :end2 (+ position 2))
+               (let ((code (char-code (char pattern (+ position 2)))))
+                 (or (<= 65 code 90) (<= 97 code 122))))
+      (incf position 2)
+      (loop
+        (when (= position length)
+          (return-from are-prefix "invalid embedded option"))
+        (case (char pattern position)
+          (#\) (incf position) (return))
+          (#\b (setf syntax :basic))
+          (#\c (setf ignore-case nil))
+          (#\e (setf syntax :extended))
+          (#\i (setf ignore-case t))
+          ((#\m #\n) (setf newline-stop t newline-anchor t))
+          (#\p (setf newline-stop t newline-anchor nil))
+          (#\q (setf syntax :quote))
+          (#\s (setf newline-stop nil newline-anchor nil))
+          (#\t (setf expanded nil))
+          (#\w (setf newline-stop nil newline-anchor t))
+          (#\x (setf expanded t))
+          (otherwise (return-from are-prefix "invalid embedded option")))
+        (incf position)))
+    (when (eq syntax :quote)
+      (setf newline-stop nil newline-anchor nil expanded nil))
+    (values position syntax ignore-case newline-stop newline-anchor expanded)))
+
+(declaim (inline are-fold-c))
+(defun are-fold-c (character)
+  (declare (type character character))
+  (let ((code (char-code character)))
+    (if (<= 65 code 90) (code-char (+ code 32)) character)))
+
+(defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll)
+  "Return the half-open character offsets of a literal match, or NIL."
+  (declare (type simple-string text pattern)
+           (type fixnum first last)
+           (type (or null function) poll)
+           (optimize (speed 3)))
+  (let* ((width (- last first))
+         (last-start (- (length text) width))
+         (start (if (and anchored-end (not anchored-start)) last-start 0))
+         (limit (if (or anchored-start anchored-end) start last-start)))
+    (declare (type fixnum width last-start start limit))
+    (when (or (minusp last-start)
+              (and anchored-start anchored-end (plusp last-start)))
+      (return-from are-literal-find nil))
+    (cond
+      ((zerop width) (values start start))
+      (ignore-case
+       (loop with leading = (are-fold-c (char pattern first))
+             for offset of-type fixnum from start to limit
+             do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+             when (and (char= leading (are-fold-c (char text offset)))
+                       (loop for index of-type fixnum from (1+ first) below last
+                             for target of-type fixnum from (1+ offset)
+                             always (char= (are-fold-c (char pattern index))
+                                           (are-fold-c (char text target)))))
+               return (values offset (the fixnum (+ offset width)))))
+      (t
+       (loop with leading = (char pattern first)
+             for offset of-type fixnum from start to limit
+             do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+             when (and (char= leading (char text offset))
+                       (loop for index of-type fixnum from (1+ first) below last
+                             for target of-type fixnum from (1+ offset)
+                             always (char= (char pattern index) (char text target))))
+               return (values offset (the fixnum (+ offset width))))))))
+
+(declaim (inline are-literal-pattern))
+(defun are-literal-pattern (pattern ignore-case &optional newline-stop newline-anchor expanded)
+  "Return literal bounds, fold and anchor flags, or a diagnostic or NIL.
+The bounds index PATTERN; callers retaining them must retain the pattern too."
+  (multiple-value-bind (first syntax fold newline-stop newline-anchor expanded)
+      (are-prefix pattern ignore-case newline-stop newline-anchor expanded)
+    (declare (ignore newline-stop))
+    (when (stringp first)
+      (return-from are-literal-pattern first))
+    (unless (or (eq syntax :quote)
+                (and (member syntax '(:advanced :extended))
+                     (not expanded) (not newline-anchor)))
+      (return-from are-literal-pattern nil))
+    (let* ((last (length pattern))
+           (anchored-start (and (not (eq syntax :quote)) (< first last)
+                                (char= (char pattern first) #\^)))
+           (anchored-end (and (not (eq syntax :quote))
+                              (< (if anchored-start (1+ first) first) last)
+                              (char= (char pattern (1- last)) #\$))))
+      (when anchored-start (incf first))
+      (when anchored-end (decf last))
+      (unless (or (eq syntax :quote)
+                  (loop for index from first below last
+                        never (find (char pattern index) "*+?{|()[.^$\\")))
+        (return-from are-literal-pattern nil))
+      (values first last fold anchored-start anchored-end))))
+
+(declaim (inline are-execute-literal))
+(defun are-execute-literal (text pattern first last fold anchored-start anchored-end span poll)
+  (when poll (funcall poll))
+  (multiple-value-bind (start end)
+      (are-literal-find text pattern first last fold anchored-start anchored-end poll)
+    (when (and span start)
+      (setf (aref span 0) start (aref span 1) end))
+    (values (not (null start)) t)))
+
+(defun are-literal-exec (text pattern span ignore-case poll)
+  "Try the literal matcher. Return match status and whether it handled PATTERN.
+SPAN, when supplied, receives the two character offsets on a successful match.
+The third value is a diagnostic if the prefix is invalid."
+  (unless (and (typep text 'simple-string) (typep pattern 'simple-string)
+               (<= (length pattern) 256))
+    (return-from are-literal-exec (values nil nil)))
+  (multiple-value-bind (first last fold anchored-start anchored-end)
+      (are-literal-pattern pattern ignore-case)
+    (cond ((null first) (values nil nil))
+          ((stringp first)
+           (when poll (funcall poll))
+           (values nil t first))
+          (t (are-execute-literal text pattern first last fold anchored-start anchored-end span poll)))))
+
+(defconstant +are-dot+ #x80000000)
+(defconstant +are-non-newline+ #x80000001)
+(defconstant +are-digit+ #x80000002)
+(defconstant +are-non-digit+ #x80000003)
+(defconstant +are-space+ #x80000004)
+(defconstant +are-non-space+ #x80000005)
+(defconstant +are-word+ #x80000006)
+(defconstant +are-non-word+ #x80000007)
+
+(defun are-hex-escape (pattern start minimum maximum)
+  "Read the hexadecimal form of an ARE character escape."
+  (declare (type simple-string pattern) (type fixnum start minimum maximum))
+  (let ((value 0)
+        (end start)
+        (limit (min (length pattern) (+ start maximum))))
+    (loop while (< end limit)
+          for code = (char-code (char pattern end))
+          for digit = (cond ((<= 48 code 57) (- code 48))
+                            ((<= 65 code 70) (- code 55))
+                            ((<= 97 code 102) (- code 87)))
+          while digit
+          do (setf value (ldb (byte 32 0) (+ (* value 16) digit)))
+             (incf end))
+    (when (and (>= (- end start) minimum) (<= value #x7ffffffe))
+      (values value end))))
+
+(defun are-numeric-escape (pattern position capture-count)
+  "Return the code or reference, next offset, and whether it is a reference."
+  (let ((length (length pattern)))
+    (unless (char= (char pattern position) #\0)
+      ;; Like lexdigits(), accumulate in the unsigned C character width.
+      (let ((value 0)
+            (end position))
+        (loop while (< end (min length (+ position 255)))
+              for digit = (- (char-code (char pattern end)) 48)
+              while (<= 0 digit 9)
+              do (setf value (ldb (byte 32 0) (+ (* value 10) digit)))
+                 (incf end))
+        (when (or (= end (1+ position)) (<= 1 value capture-count))
+          (return-from are-numeric-escape (values value end t)))))
+    (let ((value 0)
+          (end position))
+      (loop while (< end (min length (+ position 3)))
+            for digit = (- (char-code (char pattern end)) 48)
+            while (<= 0 digit 7)
+            for candidate = (+ (* value 8) digit)
+            while (<= candidate 255)
+            do (setf value candidate)
+               (incf end))
+      (unless (= end position)
+        (values value end nil)))))
+
+(defun are-character-escape (pattern position syntax &optional (capture-count 0))
+  "Decode a consuming escape. Return NIL for assertions, backrefs or errors."
+  (when (= position (length pattern)) (return-from are-character-escape nil))
+  (let* ((character (char pattern position))
+         (code (char-code character))
+         (next (1+ position)))
+    (when (or (eq syntax :extended)
+              (not (or (<= 65 code 90) (<= 97 code 122) (<= 48 code 57))))
+      (return-from are-character-escape (values code next)))
+    (case character
+      ((#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9)
+       (multiple-value-bind (value end reference) (are-numeric-escape pattern position capture-count)
+         (unless reference (values value end))))
+      (#\c (when (< next (length pattern))
+             (values (logand (char-code (char pattern next)) 31) (1+ next))))
+      (#\u (are-hex-escape pattern next 4 4))
+      (#\U (are-hex-escape pattern next 8 8))
+      (#\x (are-hex-escape pattern next 1 255))
+      (otherwise
+       (values (case character
+                 (#\a 7) (#\b 8) (#\B 92) (#\e 27) (#\f 12)
+                 (#\n 10) (#\r 13) (#\t 9) (#\v 11)
+                 (#\d +are-digit+) (#\D +are-non-digit+)
+                 (#\s +are-space+) (#\S +are-non-space+)
+                 (#\w +are-word+) (#\W +are-non-word+))
+               next)))))
+
+(defconstant +are-compile-work-limit+ 4096)
+
+(defun are-skip-expanded-space (pattern start)
+  "Skip ARE expanded-mode whitespace and line comments outside character classes."
+  (declare (type simple-string pattern) (type fixnum start))
+  (let ((end (length pattern)))
+    (loop
+      (loop while (and (< start end)
+                       (let ((code (char-code (char pattern start))))
+                         (or (<= 9 code 13) (= code 32))))
+            do (incf start))
+      (unless (and (< start end) (char= (char pattern start) #\#))
+        (return start))
+      (setf start (or (position #\Newline pattern :start start) end)))))
+
+(defun are-skip-regex-comments (pattern start syntax expanded)
+  "Skip whitespace and comments between regex tokens."
+  (declare (type simple-string pattern) (type fixnum start))
+  (let ((end (length pattern)))
+    (loop
+      (when expanded (setf start (are-skip-expanded-space pattern start)))
+      (unless (and (eq syntax :advanced) (<= (+ start 3) end)
+                   (char= (char pattern start) #\()
+                   (string= "(?#" pattern :start2 start :end2 (+ start 3)))
+        (return start))
+      ;; PostgreSQL lets an inline comment end at EOF.
+      (let ((close (position #\) pattern :start (+ start 3))))
+        (setf start (if close (1+ close) end))))))
+
+(defun are-fixed-repeat-count (pattern open syntax &optional expanded)
+  "Read an exact bound after a fixed-width atom or group."
+  (declare (type simple-string pattern) (type fixnum open))
+  (let ((index (1+ open))
+        (limit (length pattern)))
+    (flet ((decimal ()
+             (when expanded (setf index (are-skip-expanded-space pattern index)))
+             (let ((first index)
+                   (count 0))
+               (loop while (< index limit)
+                     for digit = (- (char-code (char pattern index)) 48)
+                     while (<= 0 digit 9)
+                     do (setf count (+ (* 10 count) digit))
+                        (when (> count 255) (return-from are-fixed-repeat-count nil))
+                        (incf index)
+                        (when expanded (setf index (are-skip-expanded-space pattern index))))
+               (when (> index first) count))))
+      (let ((count (decimal)))
+        (when (and count (< index limit) (char= (char pattern index) #\,))
+          (incf index)
+          (unless (eql count (decimal)) (return-from are-fixed-repeat-count nil)))
+        (when (and count
+                   (if (eq syntax :basic)
+                       (and (< (1+ index) limit) (char= (char pattern index) #\\)
+                            (char= (char pattern (1+ index)) #\}))
+                       (and (< index limit) (char= (char pattern index) #\}))))
+          (incf index (if (eq syntax :basic) 2 1))
+          (when (and (eq syntax :advanced) (< index limit)
+                     (char= (char pattern index) #\?))
+            (incf index))
+          (values count index))))))
+
+;; Inclusive code point ranges under the C collation. The control class
+;; includes C1 controls, as in regc_locale.c's locale-independent definition.
+(defparameter +are-class-ranges+
+  '(("alnum" (48 . 57) (65 . 90) (97 . 122))
+    ("alpha" (65 . 90) (97 . 122))
+    ("ascii" (0 . 127))
+    ("blank" (9 . 9) (32 . 32))
+    ("cntrl" (0 . 31) (127 . 159))
+    ("digit" (48 . 57))
+    ("graph" (33 . 126))
+    ("lower" (97 . 122))
+    ("print" (32 . 126))
+    ("punct" (33 . 47) (58 . 64) (91 . 96) (123 . 126))
+    ("space" (9 . 13) (32 . 32))
+    ("upper" (65 . 90))
+    ("word" (48 . 57) (65 . 90) (95 . 95) (97 . 122))
+    ("xdigit" (48 . 57) (65 . 70) (97 . 102))))
+
+(defconstant +are-bracket-union-words+ 5)
+
+(declaim (type (simple-array (unsigned-byte 32) (* 5)) +are-class-membership+))
+(defparameter +are-class-membership+
+  (let ((table (make-array (list (length +are-class-ranges+) +are-bracket-union-words+)
+                           :element-type '(unsigned-byte 32) :initial-element 0)))
+    (loop for (nil . ranges) in +are-class-ranges+
+          for class from 0
+          do (dolist (range ranges)
+               (loop for code from (car range) to (cdr range)
+                     for word = (ash code -5)
+                     do (setf (aref table class word)
+                              (logior (aref table class word) (ash 1 (logand code 31)))))))
+    table))
+
+(defconstant +are-packed-posix-class+ #x20000000)
+
+(defun are-fixed-posix-class (pattern start)
+  "Read one POSIX class token."
+  (let* ((name-start (+ start 2))
+         (name-end (search ":]" pattern :start2 name-start)))
+    (when name-end
+      (loop for (name . nil) in +are-class-ranges+
+            for index from 0
+            when (string= name pattern :start2 name-start :end2 name-end)
+              return (values index (+ name-end 2))))))
+
+(defconstant +are-packed-bracket+ #x40000000)
+
+(defun are-pack-bracket (low high pair flags)
+  (logior +are-packed-bracket+ low (ash high 7) (if pair (ash 1 14) 0) flags))
+
+(defun are-fixed-bracket (pattern start fold newline-stop)
+  "Pack one POSIX class, an ASCII range, or up to two ASCII literals."
+  (declare (type simple-string pattern) (type fixnum start))
+  (let* ((end (length pattern))
+         (negated (and (< start end) (char= (char pattern start) #\^)))
+         (index (if negated (1+ start) start)))
+    (let ((flags (logior (if negated (ash 1 15) 0)
+                         (if (and negated newline-stop) (ash 1 16) 0)
+                         (if fold (ash 1 17) 0))))
+      (when (and (< (1+ index) end) (char= (char pattern index) #\[)
+                 (char= (char pattern (1+ index)) #\:))
+        (multiple-value-bind (class next) (are-fixed-posix-class pattern index)
+          (return-from are-fixed-bracket
+            (when (and class (< next end) (char= (char pattern next) #\]))
+              (values (logior +are-packed-posix-class+ flags class) (1+ next))))))
+      (flet ((endpoint (position)
+               (when (< position end)
+                 (let ((character (char pattern position)))
+                   (unless (find character "[]-\\")
+                     (let ((code (char-code character)))
+                       (when (< code 128) code)))))))
+        (let ((low (endpoint index))
+              (high nil)
+              (pair nil))
+          (unless low (return-from are-fixed-bracket nil))
+          (incf index)
+          (when (>= index end) (return-from are-fixed-bracket nil))
+          (cond ((char= (char pattern index) #\]) (setf high low))
+                ((char= (char pattern index) #\-)
+                 (setf high (endpoint (1+ index)))
+                 (unless (and high (<= low high)) (return-from are-fixed-bracket nil))
+                 (incf index 2))
+                (t
+                 (setf high (endpoint index) pair t)
+                 (unless high (return-from are-fixed-bracket nil))
+                 (incf index)))
+          (when (and (< index end) (char= (char pattern index) #\]))
+            (values (are-pack-bracket low high pair flags)
+                    (1+ index))))))))
+
+(declaim (inline are-fixed-bracket-p are-fixed-bracket-result-p are-fixed-posix-class-p))
+(defun are-fixed-bracket-result-p (atom code inside)
+  (if (logbitp 15 atom)
+      (and (not inside) (or (not (logbitp 16 atom)) (/= code 10)))
+      inside))
+
+(defun are-fixed-bracket-p (atom code)
+  (declare (type (unsigned-byte 32) atom code))
+  (let* ((low (ldb (byte 7 0) atom))
+         (high (ldb (byte 7 7) atom))
+         (upper (if (and (logbitp 17 atom) (<= 97 code 122)) (- code 32) code))
+         (inside (if (logbitp 14 atom)
+                     (or (= code low) (= code high) (= upper low) (= upper high))
+                     (or (<= low code high) (<= low upper high)))))
+    (are-fixed-bracket-result-p atom code inside)))
+
+(defun are-fixed-posix-class-p (atom code)
+  (declare (type (unsigned-byte 32) atom code))
+  (let* ((class (ldb (byte 4 0) atom))
+         (inside
+           (and (< code 160)
+                (or (logbitp (logand code 31) (aref +are-class-membership+ class (ash code -5)))
+                    (and (logbitp 17 atom) (<= 97 code 122)
+                         (logbitp (logand code 31) (aref +are-class-membership+ class (1- (ash code -5)))))))))
+    (are-fixed-bracket-result-p atom code inside)))
+
+;; Bitmap payloads occupy the tail of the caller's packed atom workspace.
+(defconstant +are-packed-bracket-union+ #x10000000)
+
+;; ASCII collating-element names from src/backend/regex/regc_locale.c.
+;; The table is expressed in character codes for the Lisp parser.
+;; Copyright (c) 1998 by Scriptics Corporation.
+;;
+;; This software is copyrighted by the Regents of the University of
+;; California, Sun Microsystems, Inc., Scriptics Corporation, ActiveState
+;; Corporation and other parties.  The following terms apply to all files
+;; associated with the software unless explicitly disclaimed in
+;; individual files.
+;;
+;; The authors hereby grant permission to use, copy, modify, distribute,
+;; and license this software and its documentation for any purpose, provided
+;; that existing copyright notices are retained in all copies and that this
+;; notice is included verbatim in any distributions. No written agreement,
+;; license, or royalty fee is required for any of the authorized uses.
+;; Modifications to this software may be copyrighted by their authors
+;; and need not follow the licensing terms described here, provided that
+;; the new terms are clearly indicated on the first page of each file where
+;; they apply.
+;;
+;; IN NO EVENT SHALL THE AUTHORS OR DISTRIBUTORS BE LIABLE TO ANY PARTY
+;; FOR DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+;; ARISING OUT OF THE USE OF THIS SOFTWARE, ITS DOCUMENTATION, OR ANY
+;; DERIVATIVES THEREOF, EVEN IF THE AUTHORS HAVE BEEN ADVISED OF THE
+;; POSSIBILITY OF SUCH DAMAGE.
+;;
+;; THE AUTHORS AND DISTRIBUTORS SPECIFICALLY DISCLAIM ANY WARRANTIES,
+;; INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+;; FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.  THIS SOFTWARE
+;; IS PROVIDED ON AN "AS IS" BASIS, AND THE AUTHORS AND DISTRIBUTORS HAVE
+;; NO OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
+;; MODIFICATIONS.
+;;
+;; GOVERNMENT USE: If you are acquiring this software on behalf of the
+;; U.S. government, the Government shall have only "Restricted Rights"
+;; in the software and related documentation as defined in the Federal
+;; Acquisition Regulations (FARs) in Clause 52.227.19 (c) (2).  If you
+;; are acquiring the software on behalf of the Department of Defense, the
+;; software shall be classified as "Commercial Computer Software" and the
+;; Government shall have only "Restricted Rights" as defined in Clause
+;; 252.227-7013 (c) (1) of DFARs.  Notwithstanding the foregoing, the
+;; authors grant the U.S. Government and others acting in its behalf
+;; permission to use and distribute the software in accordance with the
+;; terms specified in this license.
+;;
+
+(defparameter +are-collating-names+
+  '(("NUL" . 0) ("SOH" . 1) ("STX" . 2)
+    ("ETX" . 3) ("EOT" . 4) ("ENQ" . 5)
+    ("ACK" . 6) ("BEL" . 7) ("alert" . 7)
+    ("BS" . 8) ("backspace" . 8) ("HT" . 9)
+    ("tab" . 9) ("LF" . 10) ("newline" . 10)
+    ("VT" . 11) ("vertical-tab" . 11) ("FF" . 12)
+    ("form-feed" . 12) ("CR" . 13) ("carriage-return" . 13)
+    ("SO" . 14) ("SI" . 15) ("DLE" . 16)
+    ("DC1" . 17) ("DC2" . 18) ("DC3" . 19)
+    ("DC4" . 20) ("NAK" . 21) ("SYN" . 22)
+    ("ETB" . 23) ("CAN" . 24) ("EM" . 25)
+    ("SUB" . 26) ("ESC" . 27) ("IS4" . 28)
+    ("FS" . 28) ("IS3" . 29) ("GS" . 29)
+    ("IS2" . 30) ("RS" . 30) ("IS1" . 31)
+    ("US" . 31) ("space" . 32) ("exclamation-mark" . 33)
+    ("quotation-mark" . 34) ("number-sign" . 35) ("dollar-sign" . 36)
+    ("percent-sign" . 37) ("ampersand" . 38) ("apostrophe" . 39)
+    ("left-parenthesis" . 40) ("right-parenthesis" . 41) ("asterisk" . 42)
+    ("plus-sign" . 43) ("comma" . 44) ("hyphen" . 45)
+    ("hyphen-minus" . 45) ("period" . 46) ("full-stop" . 46)
+    ("slash" . 47) ("solidus" . 47) ("zero" . 48)
+    ("one" . 49) ("two" . 50) ("three" . 51)
+    ("four" . 52) ("five" . 53) ("six" . 54)
+    ("seven" . 55) ("eight" . 56) ("nine" . 57)
+    ("colon" . 58) ("semicolon" . 59) ("less-than-sign" . 60)
+    ("equals-sign" . 61) ("greater-than-sign" . 62) ("question-mark" . 63)
+    ("commercial-at" . 64) ("left-square-bracket" . 91) ("backslash" . 92)
+    ("reverse-solidus" . 92) ("right-square-bracket" . 93) ("circumflex" . 94)
+    ("circumflex-accent" . 94) ("underscore" . 95) ("low-line" . 95)
+    ("grave-accent" . 96) ("left-brace" . 123) ("left-curly-bracket" . 123)
+    ("vertical-line" . 124) ("right-brace" . 125) ("right-curly-bracket" . 125)
+    ("tilde" . 126) ("DEL" . 127)))
+
+(defun are-collating-code (pattern start end)
+  (if (= (1+ start) end)
+      (char-code (char pattern start))
+      (cdr (find-if (lambda (entry) (string= (car entry) pattern :start2 start :end2 end))
+                    +are-collating-names+))))
+
+(defun are-collating-element (pattern open &optional (length (length pattern)))
+  "Read one C collation element or equivalence element."
+  (let* ((delimiter (char pattern (1+ open)))
+         (start (+ open 2))
+         (end (loop for index from start below (1- length)
+                    when (and (char= (char pattern index) delimiter)
+                              (char= (char pattern (1+ index)) #\]))
+                      return index))
+         (code (when end (are-collating-code pattern start end))))
+    (when code (values code (+ end 2) (char= delimiter #\=)))))
+
+(defun are-fixed-bracket-union (pattern start syntax fold newline-stop capture-count atoms storage minimum-storage)
+  "Compile bracket members into an ASCII bitmap and optional Unicode intervals."
+  (declare (type simple-string pattern) (type fixnum start storage minimum-storage)
+           (type (simple-array (unsigned-byte 32) (*)) atoms))
+  (let* ((end (length pattern))
+         (negated (and (< start end) (char= (char pattern start) #\^)))
+         (index (if negated (1+ start) start))
+         (outside nil)
+         ;; The bitmap starts at STORAGE. When intervals are present, their
+         ;; count and endpoint pairs occupy the words immediately below it.
+         (tail storage)
+         (intervals 0))
+    (fill atoms 0 :start storage :end (+ storage +are-bracket-union-words+))
+    (flet ((include-code (code)
+             (let ((word (+ storage (ash code -5))))
+               (setf (aref atoms word) (logior (aref atoms word) (ash 1 (logand code 31))))))
+           (include-interval (low high)
+             (when (zerop intervals) (decf tail))
+             (decf tail 2)
+             (when (< tail minimum-storage) (return-from are-fixed-bracket-union nil))
+             (setf (aref atoms tail) low
+                   (aref atoms (1+ tail)) high)
+             (incf intervals))
+           (include-class (class complement)
+             (when complement (setf outside t))
+             (dotimes (word +are-bracket-union-words+)
+               (let* ((slot (+ storage word))
+                      (bits (aref +are-class-membership+ class word)))
+                 (setf (aref atoms slot)
+                       (logior (aref atoms slot) (if complement (logxor bits #xffffffff) bits))))))
+           (endpoint (position)
+             (when (< position end)
+               (let* ((character (char pattern position))
+                      (next (1+ position)))
+                 (cond
+                   ((and (eq syntax :advanced) (char= character #\\))
+                    (multiple-value-bind (code after)
+                        (are-character-escape pattern next syntax capture-count)
+                      (cond ((and code (< code char-code-limit)) (values code after))
+                            (code
+                             (let* ((name
+                                      (case code
+                                        ((#.+are-digit+ #.+are-non-digit+) "digit")
+                                        ((#.+are-space+ #.+are-non-space+) "space")
+                                        ((#.+are-word+ #.+are-non-word+) "word")))
+                                    (class (position name +are-class-ranges+ :key #'first :test #'equal)))
+                               (when class
+                                 (values class after
+                                         (if (member code '(#.+are-non-digit+ #.+are-non-space+ #.+are-non-word+))
+                                             :complement :class))))))))
+                   ((and (char= character #\[) (< next end)
+                         (find (char pattern next) ".="))
+                    (multiple-value-bind (code after equivalent)
+                        (are-collating-element pattern position)
+                      (when (and code (< code char-code-limit)) (values code after equivalent))))
+                   ((and (char= character #\[) (< next end)
+                         (char= (char pattern next) #\:))
+                    nil)
+                   (t
+                    (let ((code (char-code character)))
+                      (when (< code char-code-limit) (values code next)))))))))
+      (loop for first = t then nil
+            while (< index end)
+            for character = (char pattern index)
+            do (cond
+                 ((and (not first) (char= character #\]))
+                  (when (plusp intervals) (setf (aref atoms (1- storage)) intervals))
+                  (return-from are-fixed-bracket-union
+                    (values (logior +are-packed-bracket-union+ storage
+                                    (if (plusp intervals) (ash 1 23) 0)
+                                    (if outside (ash 1 24) 0)
+                                    (if negated (ash 1 25) 0)
+                                    (if (and negated newline-stop) (ash 1 26) 0)
+                                    (if fold (ash 1 27) 0))
+                            (1+ index) tail)))
+                 ((and (char= character #\[) (< (1+ index) end)
+                       (char= (char pattern (1+ index)) #\:))
+                  (multiple-value-bind (class next) (are-fixed-posix-class pattern index)
+                    (unless class (return-from are-fixed-bracket-union nil))
+                    (include-class class nil)
+                    (setf index next)))
+                 (t
+                  (when (and (not first) (char= character #\-)
+                             (< (1+ index) end) (char/= (char pattern (1+ index)) #\]))
+                    (return-from are-fixed-bracket-union nil))
+                  (multiple-value-bind (low next kind) (endpoint index)
+                    (unless low (return-from are-fixed-bracket-union nil))
+                    (setf index next)
+                    (if (and (< (1+ index) end) (char= (char pattern index) #\-)
+                             (char/= (char pattern (1+ index)) #\]))
+                        (progn
+                          (when (or kind
+                                    (and (char= (char pattern (1+ index)) #\-)
+                                         (or (>= (+ index 2) end)
+                                             (char/= (char pattern (+ index 2)) #\]))))
+                            (return-from are-fixed-bracket-union nil))
+                          (multiple-value-bind (high after upper-equivalent) (endpoint (1+ index))
+                            (unless (and high (not upper-equivalent) (<= low high))
+                              (return-from are-fixed-bracket-union nil))
+                            (loop for code from low to (min high 159) do (include-code code))
+                            (when (>= high 160) (include-interval (max low 160) high))
+                            (setf index after)))
+                        (case kind
+                          (:class (include-class low nil))
+                          (:complement (include-class low t))
+                          (otherwise (if (< low 160) (include-code low) (include-interval low low))))))))))))
+
+(declaim (inline are-fixed-bracket-union-p))
+(defun are-fixed-bracket-union-p (atom code atoms)
+  (declare (type (unsigned-byte 32) atom code)
+           (type (simple-array (unsigned-byte 32) (*)) atoms))
+  (let* ((storage (ldb (byte 23 0) atom))
+         (inside
+           (if (>= code 160)
+               (or (logbitp 24 atom)
+                   (and (logbitp 23 atom)
+                        (loop for index of-type fixnum downfrom (- storage 3) by 2
+                              repeat (aref atoms (1- storage))
+                                thereis (<= (aref atoms index) code (aref atoms (1+ index))))))
+               (or (logbitp (logand code 31) (aref atoms (+ storage (ash code -5))))
+                   (and (logbitp 27 atom) (<= 97 code 122)
+                        (logbitp (logand code 31) (aref atoms (+ storage (1- (ash code -5))))))))))
+    (if (logbitp 25 atom)
+        (and (not inside) (or (not (logbitp 26 atom)) (/= code 10)))
+        inside)))
+
+(defun are-fixed-compile (pattern first syntax fold newline-stop newline-anchor atoms &optional expanded)
+  "Compile a sequence of consuming atoms with optional outer anchors.
+Return its width and anchors, or NIL if another matcher must handle it."
+  (declare (type simple-string pattern)
+           (type fixnum first)
+           (type (simple-array (unsigned-byte 32) (*)) atoms))
+  (let ((index first)
+        (last (length pattern))
+        (basic (eq syntax :basic))
+        (width 0)
+        (scratch-end (length atoms))
+        (groups 0)
+        (capture-count 0)
+        (capture-start nil)
+        (capture-end nil)
+        (anchored-start nil)
+        (anchored-end nil))
+    (setf index (are-skip-regex-comments pattern index syntax expanded))
+    (when (and (< index last) (char= (char pattern index) #\^))
+      (setf anchored-start (if newline-anchor :line :string))
+      (incf index))
+    (when (and (eq syntax :advanced) (<= (+ index 2) last)
+               (not anchored-start)
+               (char= (char pattern index) #\\)
+               (char= (char pattern (1+ index)) #\A))
+      (setf anchored-start :string)
+      (incf index 2))
+    (labels ((compile-sequence (in-group)
+               (loop while (progn
+                             (setf index (are-skip-regex-comments pattern index syntax expanded))
+                             (< index last))
+                     for character = (char pattern index)
+                     for escaped = (and basic (char= character #\\))
+                     for begin = width
+                     for group-start = groups
+                     for captures-before = capture-count
+                     do (incf index)
+                        (when escaped
+                          (when (= index last) (return-from are-fixed-compile nil))
+                          (setf character (char pattern index))
+                          (incf index))
+                        (cond
+                          ((and (or (not basic) escaped) (char= character #\)))
+                           (if in-group
+                               (return-from compile-sequence nil)
+                               (return-from are-fixed-compile nil)))
+                          ((and (or (not basic) escaped) (char= character #\())
+                           (let ((capturing (or basic (= index last) (char/= (char pattern index) #\?))))
+                             (if capturing
+                                 (incf capture-count)
+                                 (progn
+                                   (unless (and (eq syntax :advanced) (< (1+ index) last)
+                                                (char= (char pattern (1+ index)) #\:))
+                                     (return-from are-fixed-compile nil))
+                                   (incf index 2)))
+                             (incf groups)
+                             (compile-sequence t)
+                             (when (and capturing (zerop captures-before))
+                               (setf capture-start begin capture-end width))))
+                          (t
+                           (let ((atom
+                                   (cond
+                                     (escaped
+                                      (when (find character "123456789<>{")
+                                        (return-from are-fixed-compile nil))
+                                      (char-code character))
+                                     ((and basic (find character "(){}+?|"))
+                                      (char-code character))
+                                     (t (case character
+                                          (#\. (if newline-stop +are-non-newline+ +are-dot+))
+                                          (#\\
+                                           (when (and (not in-group) (eq syntax :advanced)
+                                                      (< index last) (char= (char pattern index) #\Z)
+                                                      (= (are-skip-regex-comments pattern (1+ index) syntax expanded) last))
+                                             (setf anchored-end :string)
+                                             (return-from compile-sequence nil))
+                                           (multiple-value-bind (code end)
+                                               (are-character-escape pattern index syntax capture-count)
+                                             (unless code (return-from are-fixed-compile nil))
+                                             (setf index end)
+                                             code))
+                                          (#\$
+                                           (unless (and (not in-group)
+                                                        (= (are-skip-regex-comments pattern index syntax expanded) last))
+                                             (return-from are-fixed-compile nil))
+                                           (setf anchored-end (if newline-anchor :line :string))
+                                           (return-from compile-sequence nil))
+                                          (#\[
+                                           (multiple-value-bind (code end)
+                                               (are-fixed-bracket pattern index fold newline-stop)
+                                             (unless code
+                                               (let ((storage (- scratch-end +are-bracket-union-words+)))
+                                                 (unless (and (< width storage) (< storage (ash 1 23)))
+                                                   (return-from are-fixed-compile nil))
+                                                 (setf (values code end scratch-end)
+                                                       (are-fixed-bracket-union pattern index syntax fold newline-stop
+                                                                                capture-count atoms storage (1+ width)))
+                                                 (unless code (return-from are-fixed-compile nil))))
+                                             (setf index end)
+                                             code))
+                                          ((#\* #\+ #\? #\{ #\| #\^)
+                                           (return-from are-fixed-compile nil))
+                                          (otherwise (char-code character)))))))
+                             (when (and fold (<= 65 atom 90)) (incf atom 32))
+                             (when (= width scratch-end) (return-from are-fixed-compile nil))
+                             (setf (aref atoms width) atom)
+                             (incf width))))
+                        (setf index (are-skip-regex-comments pattern index syntax expanded))
+                        (let ((bound (if basic
+                                         (and (< (1+ index) last) (char= (char pattern index) #\\)
+                                              (char= (char pattern (1+ index)) #\{)
+                                              (1+ index))
+                                         (and (< index last) (char= (char pattern index) #\{) index))))
+                          (when bound
+                            (multiple-value-bind (count next) (are-fixed-repeat-count pattern bound syntax expanded)
+                              (unless count (return-from are-fixed-compile nil))
+                              ;; Empty groups can expand C's compiler work without
+                              ;; consuming any packed atom storage.
+                              (setf groups (+ group-start (* count (- groups group-start))))
+                              (when (> groups +are-compile-work-limit+) (return-from are-fixed-compile nil))
+                              (let* ((body-width (- width begin))
+                                     (end (+ begin (* body-width count))))
+                                (when (> end scratch-end) (return-from are-fixed-compile nil))
+                                (cond ((= body-width 1)
+                                       (fill atoms (aref atoms begin) :start begin :end end))
+                                      ((plusp body-width)
+                                       (loop for start from width below end by body-width
+                                             do (replace atoms atoms :start1 start :end1 (+ start body-width)
+                                                                     :start2 begin :end2 width))))
+                                (when (and (zerop captures-before) (plusp capture-count) capture-start)
+                                  (if (zerop count)
+                                      (setf capture-start nil capture-end nil)
+                                      (let ((shift (* (1- count) body-width)))
+                                        (incf capture-start shift)
+                                        (incf capture-end shift))))
+                                (setf width end index next)))))
+                     finally (when in-group (return-from are-fixed-compile nil)))))
+      (compile-sequence nil))
+    (values width anchored-start anchored-end (plusp capture-count) capture-start capture-end)))
+
+(declaim (inline are-fixed-atom-p))
+(defun are-fixed-atom-p (atom code)
+  (declare (type (unsigned-byte 32) atom code))
+  (case atom
+    (#.+are-dot+ t)
+    (#.+are-non-newline+ (/= code 10))
+    (#.+are-digit+ (<= 48 code 57))
+    (#.+are-non-digit+ (not (<= 48 code 57)))
+    (#.+are-space+ (or (= code 32) (<= 9 code 13)))
+    (#.+are-non-space+ (not (or (= code 32) (<= 9 code 13))))
+    ((#.+are-word+ #.+are-non-word+)
+     (let ((word (or (<= 48 code 57) (<= 65 code 90) (<= 97 code 122) (= code 95))))
+       (if (= atom +are-word+) word (not word))))
+    (otherwise
+     (cond ((logbitp 30 atom) (are-fixed-bracket-p atom code))
+           ((logbitp 29 atom) (are-fixed-posix-class-p atom code))
+           (t (= atom code))))))
+
+(declaim (inline are-range-code-p))
+(defun are-range-code-p (code low high fold)
+  (declare (type (unsigned-byte 32) code low high))
+  (or (<= low code high)
+      (and fold
+           (cond ((<= 65 code 90) (<= low (+ code 32) high))
+                 ((<= 97 code 122) (<= low (- code 32) high))))))
+
+(defun are-seek-range (text start end low high fold poll)
+  "Find the next character in a positive range."
+  (declare (type simple-string text) (type fixnum start end)
+           (type (unsigned-byte 32) low high)
+           (type (or null function) poll) (optimize (speed 3))
+           (ignorable start end low high fold poll))
+  (macrolet ((scan ()
+               '(loop for position of-type fixnum from start below end
+                 for code = (char-code (char text position))
+                 do (when (and poll (> position start) (zerop (logand position 4095))) (funcall poll))
+                 when (are-range-code-p code low high fold)
+                 return position)))
+    (etypecase text
+      (simple-base-string (scan))
+      ((simple-array character (*)) (scan)))))
+
+(defun are-fixed-find (text atoms width fold anchored-start anchored-end poll)
+  "Return the first character offset accepted by the packed atom sequence."
+  (declare (type simple-string text)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type (integer 0 #.most-positive-fixnum) width)
+           (type (or null function) poll)
+           (optimize (speed 3)))
+  (let* ((length (length text))
+         (limit (- length width))
+         (start (if (eq anchored-end :string) limit 0))
+         (stop (if (eq anchored-start :string) 0 limit))
+         (poll-atoms (when (> width 4096) poll)))
+    (let ((first (when (and (plusp width) (>= (- stop start) 64)) (aref atoms 0)))
+          (low nil)
+          (high nil))
+      (cond ((eql first +are-digit+)
+             (setf low 48 high 57))
+            ((and first (logtest +are-packed-bracket+ first)
+                  (not (or (logbitp 14 first) (logbitp 15 first))))
+             (setf low (ldb (byte 7 0) first) high (ldb (byte 7 7) first))))
+      (when (>= limit 0)
+        (loop for offset of-type fixnum from start to stop
+              do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+                 (when low
+                   (setf offset (or (are-seek-range text offset (1+ stop) low high fold poll)
+                                    (return))))
+                 (let ((end (+ offset width)))
+                   (declare (type fixnum end))
+                   (when (and (or (not (eq anchored-start :line)) (zerop offset)
+                                  (char= (char text (1- offset)) #\Newline))
+                              (or (not (eq anchored-end :line)) (= end length)
+                                  (char= (char text end) #\Newline))
+                              (loop for index of-type fixnum below width
+                                    for position of-type fixnum from offset
+                                    for code = (char-code (char text position))
+                                    do (when (and poll-atoms (plusp index) (zerop (logand index 4095)))
+                                         (funcall poll-atoms))
+                                    always (let* ((atom (aref atoms index))
+                                                  (folded (if (and fold (<= 65 code 90))
+                                                              (+ code 32) code)))
+                                             (if (logbitp 28 atom)
+                                                 (are-fixed-bracket-union-p atom folded atoms)
+                                                 (are-fixed-atom-p atom folded)))))
+                     (return (values offset end)))))))))
+
+(defstruct are-fixed-program
+  atoms width fold anchored-start anchored-end captures capture-start capture-end)
+
+(defun are-fixed-match-ascii-p (program bytes start end poll)
+  "Match a compiled fixed-width sequence in an already validated ASCII span."
+  (declare (type are-fixed-program program)
+           (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (type (or null function) poll)
+           (optimize (speed 3)))
+  (let* ((atoms (are-fixed-program-atoms program))
+         (width (the fixnum (are-fixed-program-width program)))
+         (fold (are-fixed-program-fold program))
+         (anchored-start (are-fixed-program-anchored-start program))
+         (anchored-end (are-fixed-program-anchored-end program))
+         (last-start (- end width)))
+    (when (>= last-start start)
+      (loop for offset of-type fixnum from (if (eq anchored-end :string) last-start start)
+              to (if (eq anchored-start :string) start last-start)
+            for finish of-type fixnum = (+ offset width)
+            do (when (and poll (> offset start) (zerop (logand (- offset start) 255)))
+                 (funcall poll))
+              thereis (and (or (not (eq anchored-start :line)) (= offset start)
+                               (= (aref bytes (1- offset)) 10))
+                           (or (not (eq anchored-end :line)) (= finish end)
+                               (= (aref bytes finish) 10))
+                           (loop for index of-type fixnum below width
+                                 for position of-type fixnum from offset
+                                 for code = (aref bytes position)
+                                 for atom = (aref atoms index)
+                                 for folded = (if (and fold (<= 65 code 90)) (+ code 32) code)
+                                 always (if (logbitp 28 atom)
+                                            (are-fixed-bracket-union-p atom folded atoms)
+                                            (are-fixed-atom-p atom folded))))))))
+
+(defun are-compile-fixed-program (pattern ignore-case &optional newline-stop newline-anchor expanded)
+  (when (<= (length pattern) 256)
+    (multiple-value-bind (first syntax fold newline-stop newline-anchor expanded)
+        (are-prefix pattern ignore-case newline-stop newline-anchor expanded)
+      (when (member syntax '(:advanced :extended :basic))
+        (let ((atoms (make-array 256 :element-type '(unsigned-byte 32))))
+          (declare (dynamic-extent atoms))
+          (multiple-value-bind (width anchored-start anchored-end captures capture-start capture-end)
+              (are-fixed-compile pattern first syntax fold newline-stop newline-anchor atoms expanded)
+            (when width
+              (make-are-fixed-program
+               :atoms (copy-seq atoms) :width width :fold fold :anchored-start anchored-start
+               :anchored-end anchored-end :captures captures :capture-start capture-start
+               :capture-end capture-end))))))))
+
+(defun are-execute-fixed-atoms (text span poll atoms width fold anchored-start anchored-end
+                                captures capture-start capture-end)
+  (when poll (funcall poll))
+  (when (and span captures (null capture-start))
+    (return-from are-execute-fixed-atoms (values nil t)))
+  (multiple-value-bind (start end)
+      (are-fixed-find text atoms width fold anchored-start anchored-end poll)
+    (when (and span start)
+      (if captures
+          (setf (aref span 0) (+ start capture-start)
+                (aref span 1) (+ start capture-end))
+          (setf (aref span 0) start (aref span 1) end)))
+    (values (not (null start)) t)))
+
+(defun are-execute-fixed-program (program text span poll)
+  (are-execute-fixed-atoms
+   text span poll (are-fixed-program-atoms program) (are-fixed-program-width program)
+   (are-fixed-program-fold program) (are-fixed-program-anchored-start program)
+   (are-fixed-program-anchored-end program) (are-fixed-program-captures program)
+   (are-fixed-program-capture-start program) (are-fixed-program-capture-end program)))
+
+(defun are-fixed-exec (text pattern span ignore-case poll &optional workspace)
+  "Match a fixed-width sequence with the same results as ARE-LITERAL-EXEC.
+WORKSPACE, when supplied, holds one unsigned 32-bit word per expanded atom
+and five words for each bracket union. A union with Unicode intervals uses
+one additional word for their count and two words per interval."
+  (unless (and (typep text 'simple-string) (typep pattern 'simple-string)
+               (<= (length pattern) 256))
+    (return-from are-fixed-exec (values nil nil)))
+  (multiple-value-bind (first syntax fold newline-stop newline-anchor expanded)
+      (are-prefix pattern ignore-case)
+    (unless (member syntax '(:advanced :extended :basic))
+      (return-from are-fixed-exec (values nil nil)))
+    (flet ((execute (atoms)
+             (multiple-value-bind (width anchored-start anchored-end captures capture-start capture-end)
+                 (are-fixed-compile pattern first syntax fold newline-stop newline-anchor atoms expanded)
+               (unless width (return-from are-fixed-exec (values nil nil)))
+               (are-execute-fixed-atoms text span poll atoms width fold anchored-start anchored-end
+                                        captures capture-start capture-end))))
+      (if workspace
+          (execute workspace)
+          ;; The entry point bounds the pattern before reserving stack space.
+          (let ((atoms (make-array 256 :element-type '(unsigned-byte 32))))
+            (declare (dynamic-extent atoms))
+            (execute atoms))))))

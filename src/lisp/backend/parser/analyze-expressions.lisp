@@ -634,10 +634,23 @@ candidate selection."
                 when (eq (matches-p item) overlap-p) do (return overlap-p)
                   finally (return (not overlap-p)))))))
 
+(defun analyze-regex-operands (operator left right)
+  (unless (and (or (in-unknown-constant-p left)
+                   (sql-implicit-coercion-p (expr-type left) :text))
+               (or (in-unknown-constant-p right)
+                   (sql-implicit-coercion-p (expr-type right) :text)))
+    (report-operator-resolution-error operator (list left right)))
+  (list (coerce-common-expression left :text)
+        (coerce-common-expression right :text)))
+
 (defun analyze-binop-expression (expression scope)
   (let* ((operator (second expression))
          (left (analyze-expr (third expression) scope))
          (right (analyze-expr (fourth expression) scope)))
+    (when (regex-operator-p operator)
+      (destructuring-bind (left right) (analyze-regex-operands operator left right)
+        (return-from analyze-binop-expression
+          (list :binop operator left right :type :bool :typmod -1))))
     (when (and (> (length operator) 1) (char= (char operator 0) #\^))
       (ereport "42883" "operator does not exist: ~a ~a ~a"
                (typed-arg-name left) operator (typed-arg-name right)))
@@ -1089,7 +1102,8 @@ candidate selection."
         array)))
 
 (defun analyze-any-expression (expression scope)
-  (let* ((left (analyze-expr (third expression) scope))
+  (let* ((operator (second expression))
+         (left (analyze-expr (third expression) scope))
          (raw (fourth expression))
          (array (progn
                   (infer-query-parameter-type
@@ -1099,15 +1113,19 @@ candidate selection."
          (element (or (sql-array-element-type (expr-type array))
                       (and (eq (expr-type array) :int2vector) :int2))))
     (when (and (in-unknown-constant-p array) (eq (second array) +null+))
+      (when (regex-operator-p operator)
+        (setf left (first (analyze-regex-operands operator left array))))
       (return-from analyze-any-expression
         (list (first expression) (second expression) left array :type :bool :typmod -1)))
     (unless element (ereport "42809" "ANY requires a supported array argument"))
-    (let ((operands
-            (analyze-comparison-operands
-             left (list :const +null+
-                        :type (if (getf (cddr array) :infer-element-type)
+    (let* ((input (list :const +null+
+                        :type (if (and (not (regex-operator-p operator))
+                                       (getf (cddr array) :infer-element-type))
                                   (expr-type left) element)
-                        :typmod -1 :explicit-cast t))))
+                        :typmod -1 :explicit-cast t))
+           (operands (if (regex-operator-p operator)
+                         (analyze-regex-operands operator left input)
+                         (analyze-comparison-operands left input))))
       (when (getf (cddr array) :infer-element-type)
         ;; C inputs literal arrays at analysis time, including dead CASE arms.
         (let ((target (expr-type (second operands))))

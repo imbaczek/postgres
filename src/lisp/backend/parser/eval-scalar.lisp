@@ -440,7 +440,10 @@ the full 64-bit ID as a signed value."
 (defun eval-func (name args &optional first-argument call)
   (when (and call (getf (cdddr call) :routine-signature))
     (return-from eval-func (eval-stored-routine-call call args)))
-  (let ((builtin (scalar-builtin-for-call name args first-argument)))
+  (let ((builtin (if (and call (string= name "substring"))
+                     (resolve-scalar-builtin name (gethash name *scalar-builtin-descriptors*)
+                                             (third call))
+                     (scalar-builtin-for-call name args first-argument))))
     (if builtin
         (eval-scalar-builtin builtin args first-argument call)
         (ereport "42883" "function ~a(...) does not exist" name))))

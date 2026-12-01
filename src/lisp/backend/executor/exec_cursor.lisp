@@ -302,6 +302,44 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
                     (when (%octet-span-ascii-p page first end)
                       (values (funcall constant-compare page first end) t))))))))))))
 
+(defun inline-uncompressed-text-range (page cursor limit)
+  (when (< cursor limit)
+    (let ((tag (aref page cursor)))
+      (unless (or (= tag 1) (= (logand tag 3) 2))
+        (heap-inline-varlena-range page cursor limit)))))
+
+(defun make-inline-text-pair-predicate (columns subject-slot pattern-slot compare)
+  "Locate adjacent inline text operands after a fixed-width tuple prefix."
+  (let* ((slot (min subject-slot pattern-slot))
+         (next-slot (max subject-slot pattern-slot))
+         (natts (length columns))
+         (header (maxalign +size-of-heap-tuple-header+)))
+    (when (and (= next-slot (1+ slot)) (< next-slot natts)
+               (member (pg-column-type (aref columns slot)) '(:text :varchar))
+               (member (pg-column-type (aref columns next-slot)) '(:text :varchar)))
+      (let ((prefix (heap-fixed-prefix-end columns slot))
+            (alignment (column-align (aref columns slot)))
+            (next-alignment (column-align (aref columns next-slot)))
+            (subject-first (< subject-slot pattern-slot)))
+        (when prefix
+          (lambda (page start limit infomask)
+            (when (and (not (logtest +heap-hasnull+ infomask))
+                       (<= (+ start header) limit (length page))
+                       (= (aref page (+ start +heap-tuple-hoff-off+)) header)
+                       (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))
+              (multiple-value-bind (first end)
+                  (inline-uncompressed-text-range
+                   page (inline-text-field-cursor page start limit prefix alignment) limit)
+                (when first
+                  (multiple-value-bind (second finish)
+                      (inline-uncompressed-text-range
+                       page (inline-text-field-cursor page start limit (- end start) next-alignment) limit)
+                    (when (and second (%octet-span-ascii-p page first end)
+                               (%octet-span-ascii-p page second finish))
+                      (if subject-first
+                          (funcall compare page first end second finish)
+                          (funcall compare page second finish first end)))))))))))))
+
 (defun make-top-n-text-rejector (columns cutoff)
   "Reject canonical ASCII rows whose single sort key cannot enter the full heap."
   (when cutoff
@@ -410,7 +448,7 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
         (t (decode-inline-select-row page columns start limit))))
 
 (defun make-visible-heap-page-reader (page columns snapshot
-                                      &optional values-mode fixed-layout filter-slot accept-value count-only-p page-predicate key-slot scratch)
+                                      &optional values-mode fixed-layout filter-slot accept-value count-only-p page-predicate key-slot scratch materialize-filter-row pattern-slot)
   "Visit visible heap tuples from PAGE one at a time.
 
 Check tuple visibility before deforming it, and leave later tuples untouched
@@ -419,12 +457,17 @@ PAGE-PREDICATE can accept or discard a visible row before decoding; its second
 return value reports whether it handled that tuple layout.
 If ACCEPT-VALUE is supplied, read FILTER-SLOT before decoding a canonical row.
 COUNT-ONLY-P tallies matches for the page and returns their count in one pull.
+MATERIALIZE-FILTER-ROW fetches external operands for a count filter.
+With PATTERN-SLOT, ACCEPT-VALUE receives the decoded row containing both operands.
 When KEY-SLOT or a specialized decoder is supplied, a match may yield only its key.
 Return the row, a presence flag, and optional compression provenance."
   (declare (inline page-get-lp))
   (let ((offnum 0)
         (count (page-lp-count page))
-        (visible-row (make-heap-page-visibility-reader page snapshot)))
+        (visible-row (make-heap-page-visibility-reader page snapshot))
+        ;; Counts return a marker, so the decoded row never escapes the reader.
+        (count-row (when (and count-only-p accept-value (member values-mode '(:inline :toast-count)))
+                     (make-array (length columns)))))
     (declare (type fixnum offnum count))
     (lambda ()
       (loop with matches of-type fixnum = 0
@@ -455,14 +498,20 @@ Return the row, a presence flag, and optional compression provenance."
                                 (attribute (when canonical (aref (cdr fixed-layout) filter-slot)))
                                 (row (unless canonical
                                        (deform-heap-tuple page columns :start offset
-                                         :limit limit :metadata :none)))
+                                         :limit limit :metadata :none :destination count-row)))
                                 (value (if canonical
                                            (funcall (cdr attribute) page (+ offset (car attribute)))
                                            (aref row filter-slot))))
+                           (when (and materialize-filter-row
+                                      (or (heap-external-varlena-p value)
+                                          (and pattern-slot
+                                               (heap-external-varlena-p (aref row pattern-slot)))))
+                             (funcall materialize-filter-row row)
+                             (setf value (aref row filter-slot)))
                            (when (and (eq values-mode :inline)
                                       (some #'heap-external-varlena-p row))
                              (ereport "XX001" "external value has no owning TOAST relation"))
-                           (when (funcall accept-value value)
+                           (when (funcall accept-value (if pattern-slot row value))
                              (if count-only-p
                                  (incf matches)
                                  (return
@@ -616,13 +665,13 @@ releases it; closing an active scan discards its unread cursor without a copy."
   (when (and span-compare (< filter-slot (length columns)))
     (case (pg-column-type (aref columns filter-slot))
       ((:text :varchar)
-       (when (eq values-mode :inline)
+       (when (member values-mode '(:inline :toast-count))
          (make-inline-text-page-predicate columns filter-slot span-compare)))
       (:uuid
        (when fixed-layout
          (make-fixed-uuid-page-predicate fixed-layout filter-slot span-compare))))))
 
-(defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch)
+(defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch toast-count-p pattern-slot)
   ;; Capture the parameter environment and statement snapshot for this scan's
   ;; lifetime; later outer rows must not change its index key or visibility.
   ;; The page handle keeps one immutable version across pulls.  Release it when
@@ -649,6 +698,13 @@ releases it; closing an active scan discards its unread cursor without a copy."
          ;; A TOAST demand limits varlena materialization only.
          (values-mode (and (not capture-p) (not slice-plan)
                            (cond ((single-int4-scan-layout-p columns) :int4)
+                                 ((and count-only-p accept-value (or span-compare toast-count-p pattern-slot)
+                                       (pg-class-toast table)
+                                       (< filter-slot (length columns))
+                                       (notany #'pg-column-dropped-p columns)
+                                       (member (pg-column-type (aref columns filter-slot))
+                                               '(:text :varchar)))
+                                  :toast-count)
                                  ((and (not (pg-class-toast table))
                                        (notany #'pg-column-dropped-p columns))
                                   (if (some (lambda (column)
@@ -656,10 +712,22 @@ releases it; closing an active scan discards its unread cursor without a copy."
                                             columns)
                                       (when (or (not demand) count-only-p key-slot) :inline)
                                       :fixed)))))
+         ;; An accepted count row never escapes the scan. Reading the filter
+         ;; attribute is enough when an inline comparison could not handle it.
+         (materialize-filter-row
+           (when (eq values-mode :toast-count)
+             (let ((filter-demand (if pattern-slot
+                                      (list table (1+ filter-slot) (1+ pattern-slot))
+                                      (list table (1+ filter-slot)))))
+               (lambda (row)
+                 (materialize-select-row table row snapshot nil :demand filter-demand)))))
          (fixed-layout (when (eq values-mode :fixed)
                          (make-fixed-heap-row-layout columns)))
          (span-page-predicate
-           (make-scan-span-page-predicate columns filter-slot span-compare values-mode fixed-layout))
+           (if pattern-slot
+               (when (and span-compare (member values-mode '(:inline :toast-count)))
+                 (make-inline-text-pair-predicate columns filter-slot pattern-slot span-compare))
+               (make-scan-span-page-predicate columns filter-slot span-compare values-mode fixed-layout)))
          (scratch (and (not placement) (not source) (member values-mode '(:fixed :inline))
                        (eql (length (car scratch)) (length columns)) scratch))
          (page-predicate
@@ -674,10 +742,12 @@ releases it; closing an active scan discards its unread cursor without a copy."
                  (make-inline-text-key-reader columns filter-slot key-slot))
                key-slot)))
     (when (and accept-value
-               (not (and (or fixed-layout page-predicate (and count-only-p (eq values-mode :inline)))
+               (not (and (or fixed-layout page-predicate (and count-only-p (member values-mode '(:inline :toast-count))))
                          (not placement) (not source)
                          (eq (select-scan-path-kind path) :seq-scan)
-                         (< filter-slot (length columns)))))
+                         (< filter-slot (length columns))
+                         (or (null pattern-slot)
+                             (< pattern-slot (length columns))))))
       (return-from make-select-scan-iterator nil))
     (when (eq (select-scan-path-kind path) :index-scan)
       (return-from make-select-scan-iterator
@@ -732,7 +802,8 @@ releases it; closing an active scan discards its unread cursor without a copy."
            (when page
              (setf page-reader (make-visible-heap-page-reader
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
-                                count-only-p page-predicate key-projection scratch))))))
+                                count-only-p page-predicate key-projection scratch
+                                materialize-filter-row pattern-slot))))))
      nil
      (lambda ()
        (setf rows nil page-reader nil)
@@ -1868,14 +1939,172 @@ Check the first byte before loading words, which skip shared UUID prefixes."
                                (make-uuid-span-comparison
                                 (sql-uuid-bytes constant) accept)))))))))))
 
+(defun make-regex-column-test (column literal heap-filter-p fold negated capture-p)
+  "Prepare a column match or capture-existence test with scan-owned scratch."
+  (let ((pattern (second literal)))
+    (when (and (eq (first column) :col) (eq (first literal) :const)
+               (stringp pattern))
+      (let* ((slot (1- (second column)))
+             (fixed (when (and heap-filter-p (simple-string-p pattern))
+                      (pg-are::are-compile-fixed-program pattern fold)))
+             (regular
+               (when (and heap-filter-p (not fixed))
+                 (let ((nfa (pg-are::are-compile-nfa pattern fold nil nil capture-p)))
+                   (when (and nfa (zerop (pg-are::are-nfa-assertions nfa))) nfa))))
+             (reference (when (and heap-filter-p (not (or fixed regular)))
+                          (pg-are::are-compile-ascii-repeat-reference pattern fold)))
+             ;; A mandatory first capture needs only the Boolean match.
+             (span (when (and capture-p (not regular))
+                     (make-array 2 :element-type '(unsigned-byte #.sb-vm:n-word-bits))))
+             (program (or fixed regular))
+             (cache-entry nil)
+             (resolved (not (null program)))
+             (accept
+               (lambda (value)
+                 (unless (eq value +null+)
+                   (let ((matched
+                           (block match
+                             (when (and program (simple-string-p value))
+                               (multiple-value-bind (found handled)
+                                   (execute-prepared-sql-regex program value pattern span fold cache-entry)
+                                 (when handled (return-from match found))
+                                 (return-from match
+                                   (execute-sql-regex-fallback value pattern span fold))))
+                             (prog1 (execute-sql-regex value pattern span fold)
+                               ;; Compile lazily on the first non-NULL input.
+                               (unless resolved
+                                 (multiple-value-setq (program cache-entry)
+                                   (sql-regex-cache-lookup pattern fold capture-p))
+                                 (setf resolved t))))))
+                     (if negated (not matched) matched))))))
+        (values (lambda (row) (funcall accept (aref row slot))) slot accept
+                (cond (fixed
+                       (lambda (page start end)
+                         (let ((matched
+                                 (and (not (and capture-p (pg-are::are-fixed-program-captures fixed)
+                                                (null (pg-are::are-fixed-program-capture-start fixed))))
+                                      (pg-are::are-fixed-match-ascii-p fixed page start end #'check-for-interrupts))))
+                           (if negated (not matched) matched))))
+                      (regular
+                       (lambda (page start end)
+                         (let ((matched (pg-are::are-nfa-match-ascii-p regular page start end #'check-for-interrupts)))
+                           (if negated (not matched) matched))))
+                      (reference
+                       (lambda (page start end)
+                         (let ((matched (pg-are::are-ascii-repeat-reference-payload-p
+                                         reference page start end #'check-for-interrupts)))
+                           (if negated (not matched) matched))))))))))
+
+(defun make-regex-column-filter (expression heap-filter-p)
+  (let* ((operator (second expression))
+         (negated (char= (char operator 0) #\!))
+         (fold (char= (char operator (1- (length operator))) #\*)))
+    (make-regex-column-test (third expression) (fourth expression)
+                            heap-filter-p fold negated nil)))
+
+(defun make-regex-substring-count-iterator (node relations)
+  "Count non-NULL regex captures directly on an eligible sequential scan."
+  (destructuring-bind (kind groups descriptors child) node
+    (declare (ignore kind))
+    (when (and (not groups) (null (rest descriptors)) (eq (first child) :seq-scan)
+               (not *query-plan-instrumentation-p*)
+               (eq (getf (first descriptors) :kind) :count-expr))
+      (let* ((expression (getf (first descriptors) :input))
+             (arguments (third expression)))
+        (when (and (eq (first expression) :func) (string= (second expression) "substring")
+                   (null (getf (cdddr expression) :routine-signature))
+                   (null (getf (cdddr expression) :variadic))
+                   (= (length arguments) 2)
+                   (eq (expr-type (first arguments)) :text)
+                   (eq (expr-type (second arguments)) :text))
+          (multiple-value-bind (row-test slot accept span-compare)
+              (make-regex-column-test (first arguments) (second arguments) t nil nil t)
+            (declare (ignore row-test))
+            (when accept
+              (let ((input (make-select-scan-iterator child relations slot accept t span-compare nil nil t)))
+                (when input (make-ungrouped-count-iterator input 1))))))))))
+
+(defun compile-ascii-regex-predicate (pattern fold)
+  (let ((fixed (pg-are::are-compile-fixed-program pattern fold)))
+    (when fixed
+      (return-from compile-ascii-regex-predicate
+        (lambda (page start end)
+          (pg-are::are-fixed-match-ascii-p fixed page start end #'check-for-interrupts)))))
+  (let ((regular (pg-are::are-compile-nfa pattern fold)))
+    (when (and regular (zerop (pg-are::are-nfa-assertions regular)))
+      (return-from compile-ascii-regex-predicate
+        (lambda (page start end)
+          (pg-are::are-nfa-match-ascii-p regular page start end #'check-for-interrupts)))))
+  (let ((reference (pg-are::are-compile-ascii-repeat-reference pattern fold)))
+    (when reference
+      (lambda (page start end)
+        (pg-are::are-ascii-repeat-reference-payload-p reference page start end #'check-for-interrupts)))))
+
+(defun ascii-regex-cache-key-equal-p (key bytes start end)
+  (declare (type (simple-array (unsigned-byte 8) (*)) key bytes)
+           (type fixnum start end) (optimize (speed 3)))
+  (and (= (length key) (- end start))
+       (loop for index of-type fixnum below (length key)
+             for position of-type fixnum from start
+             always (= (aref key index) (aref bytes position)))))
+
+(defun make-ascii-regex-pair-test (fold negated)
+  "Reuse compiled matchers across inline patterns without retaining heap pages."
+  (let ((entries (make-array +sql-regex-cache-size+ :initial-element nil))
+        (next 0))
+    (lambda (page start end pattern-start pattern-end)
+      (when (<= (- pattern-end pattern-start) pg-are::+are-pattern-length-limit+)
+        (let ((entry (loop for candidate across entries
+                           while candidate
+                           when (ascii-regex-cache-key-equal-p (car candidate) page pattern-start pattern-end)
+                             return candidate)))
+          (unless entry
+            (setf entry (cons (subseq page pattern-start pattern-end)
+                              (compile-ascii-regex-predicate
+                               (sb-ext:octets-to-string page :start pattern-start :end pattern-end
+                                                             :external-format :ascii)
+                               fold))
+                  (svref entries next) entry
+                  next (mod (1+ next) +sql-regex-cache-size+)))
+          (when (cdr entry)
+            (let ((matched (funcall (cdr entry) page start end)))
+              (values (if negated (not matched) matched) t))))))))
+
+(defun make-count-regex-column-scan (qual child relations)
+  "Count matches whose subject and pattern are both read from the same heap row."
+  (when (and (eq (first qual) :binop) (regex-operator-p (second qual))
+             (eq (first child) :seq-scan) (not *query-plan-instrumentation-p*)
+             (eq (first (third qual)) :col) (eq (first (fourth qual)) :col)
+             (eq (expr-type (third qual)) :text) (eq (expr-type (fourth qual)) :text))
+    (let* ((slot (1- (second (third qual))))
+           (pattern-slot (1- (second (fourth qual))))
+           (operator (second qual))
+           (fold (char= (char operator (1- (length operator))) #\*))
+           (negated (char= (char operator 0) #\!)))
+      (make-select-scan-iterator
+       child relations slot
+       (lambda (row)
+         (let ((subject (aref row slot))
+               (pattern (aref row pattern-slot)))
+           (unless (or (eq subject +null+) (eq pattern +null+))
+             (let ((matched (sql-regex-match-p subject pattern fold)))
+               (if negated (not matched) matched)))))
+       t (make-ascii-regex-pair-test fold negated) nil nil nil pattern-slot))))
+
 (defun make-physical-filter-iterator (node relations &optional count-only-p key-slot)
   (let* ((qual (second node))
          (child (third node))
          (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
                         (gethash node (query-plan-metadata *cte-active-plan*)))))
+    (when count-only-p
+      (let ((scan (make-count-regex-column-scan qual child relations)))
+        (when scan (return-from make-physical-filter-iterator scan))))
     (multiple-value-bind (fast-filter slot accept-value span-compare)
-        (make-scalar-column-comparison-filter
-         qual (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan)))
+        (if (and (eq (first qual) :binop) (regex-operator-p (second qual)))
+            (make-regex-column-filter
+             qual (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan)))
+            (make-scalar-column-comparison-filter
+             qual (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan))))
       (or (and accept-value (not *query-plan-instrumentation-p*)
                (eq (first child) :seq-scan)
                (make-select-scan-iterator child relations slot accept-value count-only-p span-compare key-slot))
@@ -1969,8 +2198,9 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             (sorted (make-select-sort-iterator input order)))
        (make-sorted-distinct-iterator sorted keys)))
     (:sorted-aggregate
-     (make-sorted-aggregate-iterator (make-physical-plan-iterator (fourth node) relations)
-                                     (second node) (third node)))
+     (or (make-regex-substring-count-iterator node relations)
+         (make-sorted-aggregate-iterator (make-physical-plan-iterator (fourth node) relations)
+                                         (second node) (third node))))
     (:hash-distinct
      (make-hash-distinct-iterator (make-physical-plan-iterator (third node) relations) (second node)))
     (:hash-aggregate

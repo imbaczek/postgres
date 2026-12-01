@@ -350,6 +350,18 @@
                    (make-scalar-builtin :name "substr" :argument-types '(:bytea :int4 :int4)
                                         :result-type :bytea :volatility :immutable :strict-p t
                                         :evaluator 'sql-substring :implicit-arguments-p t)
+                   (make-scalar-builtin :name "similar_to_escape" :argument-types '(:text :text)
+                                        :result-type :text :volatility :immutable :strict-p t
+                                        :evaluator 'sql-similar-regex-pattern :implicit-arguments-p t)
+                   (make-scalar-builtin :name "similar_to_escape" :argument-types '(:text)
+                                        :result-type :text :volatility :immutable :strict-p t
+                                        :evaluator 'sql-similar-regex-pattern :implicit-arguments-p t)
+                   (make-scalar-builtin :name "substring" :argument-types '(:text :text :text)
+                                        :result-type :text :volatility :immutable :strict-p t
+                                        :evaluator 'sql-similar-substring :implicit-arguments-p t)
+                   (make-scalar-builtin :name "substring" :argument-types '(:text :text)
+                                        :result-type :text :volatility :immutable :strict-p t
+                                        :evaluator 'sql-regex-substring :implicit-arguments-p t)
                    (make-scalar-builtin :name "substring" :argument-types '(:text :int4)
                                         :result-type :text :volatility :immutable :strict-p t
                                         :evaluator 'sql-substring :implicit-arguments-p t)

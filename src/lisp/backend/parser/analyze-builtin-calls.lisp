@@ -54,19 +54,18 @@
           (t best))))
 
 (defun resolve-scalar-builtin (name candidates arguments)
-  "Rank by exact matches, then prefer text in an unknown first argument.
-The supported ambiguous bit and bytea overloads have no text candidate."
-  (let ((unknown-first-p (and arguments (in-unknown-constant-p (first arguments)))))
+  "Rank by exact matches, then prefer text for unknown arguments."
+  (let ((substring-p (string= name "substring")))
     (resolve-callable-candidate
      name candidates arguments
      (lambda (candidate)
        (when (scalar-builtin-match-p candidate arguments)
-         (let* ((types (scalar-builtin-argument-types candidate))
-                (exact-count (loop for argument in arguments for type in types
-                                   count (and (not (in-unknown-constant-p argument))
-                                              (eq (expr-type argument) type)))))
-           (+ (* 2 exact-count)
-              (if (and unknown-first-p (eq (first types) :text)) 1 0))))))))
+         (let ((types (scalar-builtin-argument-types candidate)))
+           (loop for argument in arguments for type in types for position from 0
+                 sum (cond ((in-unknown-constant-p argument)
+                            (if (and (or substring-p (zerop position)) (eq type :text)) 1 0))
+                           ((eq (expr-type argument) type) 4)
+                           (t 0)))))))))
 
 (defun coerce-scalar-builtin-argument (argument type)
   "Coerce a resolved input, retaining the concrete type for polymorphic arrays."

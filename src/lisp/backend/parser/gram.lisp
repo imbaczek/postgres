@@ -729,11 +729,14 @@ Range and negative checks occur when the LIMIT executes."
           (let ((query (parse-select-expression p)))
             (setf (getf query :lateral) lateral)
             (make-sql-derived-relation :query query)))))
-    (let* ((name (pident p))
+    (let* ((quoted (token-quoted-p (pcur p)))
+           (name (pident p))
            (schema (when (match-punct p #\.)
                      (prog1 name (setf name (pident p))))))
       (if (match-punct p #\()
-          (let ((call (parse-function-call p name schema nil t)))
+          (let ((call (parse-function-call p name schema nil t
+                                           (and (not schema) (not quoted)
+                                                (string= name "substring")))))
             (values (make-sql-derived-relation
                      :query (list :type :select :lateral t :from-function t
                                   :targets (list (list :expr (list :from-function call)))))
@@ -2087,8 +2090,44 @@ Range and negative checks occur when the LIMIT executes."
         (list :sublink kind (parse-select-expression p) left operator)
         (list (if (eq kind :any) :any :all) operator left (parse-expr p)))))
 
+(defun keyword-follows-p (p word)
+  (let ((probe (copy-sql-parser p)))
+    (pnext probe)
+    (kw-p probe word)))
+
+(defun parse-in-predicate (p)
+  (let* ((left (parse-concatenation p))
+         (negated (and (kw-p p "not") (keyword-follows-p p "in"))))
+    (when negated (pnext p))
+    (if (match-kw p "in")
+        (with-parens (p)
+          (if (select-start-p p)
+              (let ((query (list :sublink :any (parse-select-expression p) left "=")))
+                (if negated (list :not query) query))
+              (list :in left (parse-expr-list p) negated)))
+        left)))
+
+(defun parse-similar-predicate (p)
+  "Translate SIMILAR TO through the catalog pattern conversion."
+  (let* ((left (parse-in-predicate p))
+         (negated (and (kw-p p "not")
+                       (keyword-follows-p p "similar"))))
+    (when negated (pnext p))
+    (if (and (kw-p p "similar")
+             (keyword-follows-p p "to"))
+        (progn
+          (pnext p)
+          (pnext p)
+          (let* ((pattern (parse-concatenation p))
+                 (inputs (if (match-kw p "escape")
+                             (list pattern (parse-concatenation p))
+                             (list pattern))))
+            (list :binop (if negated "!~" "~") left
+                  (list :func "similar_to_escape" inputs :schema "pg_catalog"))))
+        left)))
+
 (defun parse-comparison (p)
-  (let ((left (parse-concatenation p)))
+  (let ((left (parse-similar-predicate p)))
     (cond
       ((and (eq (pkind p) :op)
             (member (pval p) '("=" "<>" "!=" "<" "<=" ">" ">=") :test #'string=))
@@ -2098,15 +2137,7 @@ Range and negative checks occur when the LIMIT executes."
            ((or (match-kw p "any") (match-kw p "some"))
             (parse-quantified-operand p :any op left))
            ((match-kw p "all") (parse-quantified-operand p :all op left))
-           (t (list :binop op left (parse-concatenation p))))))
-      ((or (kw-p p "in") (kw-p p "not"))
-       (let ((negated (match-kw p "not")))
-         (expect-kw p "in")
-         (with-parens (p)
-           (if (select-start-p p)
-               (let ((query (list :sublink :any (parse-select-expression p) left "=")))
-                 (if negated (list :not query) query))
-               (list :in left (parse-expr-list p) negated)))))
+           (t (list :binop op left (parse-similar-predicate p))))))
       ((match-kw p "is")
        (let ((negated (match-kw p "not")))
          (when *statement-structural-tokens*
@@ -2137,7 +2168,13 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
                      (not (member (pval p) '("::" ":=" "=>" ":") :test #'string=)))
           do (let ((op (pval p)))
                (pnext p)
-               (setf left (list :binop op left (parse-additive p)))))
+               (setf left
+                     (cond ((and (regex-operator-p op)
+                                 (or (match-kw p "any") (match-kw p "some")))
+                            (parse-quantified-operand p :any op left))
+                           ((and (regex-operator-p op) (match-kw p "all"))
+                            (parse-quantified-operand p :all op left))
+                           (t (list :binop op left (parse-additive p)))))))
     left))
 
 (defun parse-additive (p)
@@ -2347,7 +2384,29 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
           (list :named-arg name (parse-expr parser)))
         (parse-expr parser))))
 
-(defun parse-call-arguments (p &optional reject-variadic)
+(defun parse-substring-clause (p source)
+  "Read SQL SUBSTRING bounds and return arguments in catalog order."
+  (when (match-kw p "similar")
+    (let ((pattern (parse-expr p)))
+      (expect-kw p "escape")
+      (let ((escape (parse-expr p)))
+        (expect-punct p #\))
+        (return-from parse-substring-clause (list source pattern escape)))))
+  (let ((from-p (match-kw p "from")))
+    (unless from-p (expect-kw p "for"))
+    (let* ((bound (parse-expr p))
+           (arguments
+             (if from-p
+                 (if (match-kw p "for")
+                     (list source bound (parse-expr p))
+                     (list source bound))
+                 (if (match-kw p "from")
+                     (list source (parse-expr p) bound)
+                     (list source (list :const 1) (list :cast bound :int4 -1))))))
+      (expect-punct p #\))
+      arguments)))
+
+(defun parse-call-arguments (p &optional reject-variadic substring-syntax-p)
   "Read arguments after the opening parenthesis; VARIADIC may occur only last."
   (if (match-punct p #\))
       (values nil nil nil)
@@ -2356,6 +2415,11 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
           (when (and reject-variadic (kw-p p "variadic")) (syntax-error p))
           (setf variadic (and (not (token-quoted-p (pcur p))) (match-kw p "variadic")))
           (push (parse-call-argument p) arguments)
+          (when (and substring-syntax-p (not variadic) (null (rest arguments))
+                     (not (eq (first (first arguments)) :named-arg))
+                     (or (kw-p p "from") (kw-p p "for") (kw-p p "similar")))
+            (return-from parse-call-arguments
+              (values (parse-substring-clause p (first arguments)) nil nil)))
           (when (or variadic (not (match-punct p #\,))) (return)))
         (when (match-kw p "order")
           (expect-kw p "by")
@@ -2363,7 +2427,8 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
         (expect-punct p #\))
         (values (nreverse arguments) variadic order))))
 
-(defun parse-function-call (p name &optional schema minmax-syntax-p windowless-p)
+(defun parse-function-call (p name &optional schema minmax-syntax-p windowless-p
+                                     substring-syntax-p)
   "Parse a call or OVER expression, preserving special GREATEST/LEAST syntax.
 WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
   (when (and minmax-syntax-p (kw-p p "all"))
@@ -2379,7 +2444,9 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
                  (expect-punct p #\))
                  (if (string= name "count") (list :count-star)
                      (append (list :func name nil) (when schema (list :schema schema)))))
-               (multiple-value-bind (arguments variadic order) (parse-call-arguments p (or distinct all))
+               (multiple-value-bind (arguments variadic order)
+                   (parse-call-arguments p (or distinct all)
+                                         (and substring-syntax-p (not distinct) (not all)))
                  (when (and (or distinct all) (null arguments))
                    (syntax-error p))
                  (append (list :func name arguments)
@@ -2492,7 +2559,9 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
                     (parse-function-call p col name)
                     (list :column name col)))))
          ((match-punct p #\()
-          (parse-function-call p name nil (and (not quoted) (member name '("greatest" "least") :test #'string=))))
+          (parse-function-call p name nil
+                               (and (not quoted) (member name '("greatest" "least") :test #'string=))
+                               nil (and (not quoted) (string= name "substring"))))
          ((and (not quoted) (member name '("current_user" "session_user" "user"
                                            "current_database" "current_schema" "current_catalog")
                                     :test #'string=))

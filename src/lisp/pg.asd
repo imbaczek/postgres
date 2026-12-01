@@ -1,3 +1,6 @@
+;; Register the bundled standalone system even when only PG's ASD is discovered.
+(asdf:load-asd (merge-pathnames "pg-are/pg-are.asd" *load-pathname*))
+
 (asdf:defsystem "pg/sql-types"
   :description "Shared SQL type identities, assignment rules, and SQLSTATE errors"
   :serial t
@@ -9,7 +12,7 @@
   :version "0.1"
   :description "Minimal PostgreSQL-compatible server in Common Lisp"
   :license "PostgreSQL"
-  :depends-on ("pg/sql-types")
+  :depends-on ("pg/sql-types" "pg-are")
   :serial t
   :components
   ((:module "include"
@@ -148,7 +151,8 @@
       :pathname "utils/adt"
       :components ((:file "varbit")
                    (:file "sql-casts" :depends-on ("varbit"))
-                   (:file "sql-text" :depends-on ("sql-casts"))))
+                   (:file "sql-text" :depends-on ("sql-casts"))
+                   (:file "regex" :depends-on ("sql-text"))))
      (:module "parser"
       :depends-on ("sql-runtime")
       :serial t

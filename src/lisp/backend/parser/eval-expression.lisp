@@ -129,7 +129,8 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
 
 (defun eval-any-expression (expression environment)
   "Match C ScalarArrayOp's ANY/ALL identity, short circuit and NULL semantics."
-  (let ((left (eval-expr (third expression) environment))
+  (let ((operator (second expression))
+        (left (eval-expr (third expression) environment))
         (array (eval-expr (fourth expression) environment))
         (all-p (eq (first expression) :all))
         (null-seen nil))
@@ -143,7 +144,9 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
                                        (getf (nthcdr 4 expression) :element-target) -1))
                      array))
     (loop for value across array
-          for result = (sql-compare (second expression) left value)
+          for result = (if (regex-operator-p operator)
+                           (sql-regex-operator operator left value)
+                           (sql-compare operator left value))
           do (when (eq result (not all-p)) (return-from eval-any-expression result))
              (when (eq result +null+) (setf null-seen t)))
     (if null-seen +null+ all-p)))
@@ -332,6 +335,7 @@ truncate and interpret the result at TYPE's signed width."
     (if (member op '("=" "<>" "<" "<=" ">" ">=") :test #'string=)
         (sql-compare op l r)
         (let ((value (cond ((or (eq l +null+) (eq r +null+)) +null+)
+                           ((regex-operator-p op) (sql-regex-operator op l r))
                            ((and (sql-array-p l) (member op '("@>" "<@" "&&") :test #'string=))
                             (sql-array-predicate op l r))
                            ((member op '("@>" "<@") :test #'string=)
