@@ -107,12 +107,69 @@ SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
                    sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
                    sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask to-s32))))))))
 
+(defun are-vector-probe-pair (text start end c0 c1 delta fold0 fold1)
+  "Return the first offset in [START, END) where TEXT[i] matches C0 and TEXT[i+DELTA] matches C1,
+or NIL and the first unscanned offset.
+The caller checks 0 <= START <= END <= (- (LENGTH TEXT) DELTA), DELTA >= 1,
+C0/C1 < 256 for SIMPLE-BASE-STRING, C0/C1 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*)),
+and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
+  (declare (ignorable start end c0 c1 delta fold0 fold1)
+           (type simple-string text) (type fixnum start end delta)
+           (type (unsigned-byte 32) c0 c1))
+  (macrolet ((scan (lanes sap-ref broadcast eq-op and-op or-op movemask convert folded-p)
+               `(let ((v0 (,broadcast (,convert c0)))
+                      (v1 (,broadcast (,convert c1)))
+                      ,@(when folded-p
+                          `((m0 (,broadcast (if fold0 32 0)))
+                            (m1 (,broadcast (if fold1 32 0))))))
+                  (declare (optimize (speed 3) (safety 0)))
+                  (loop for index of-type fixnum from start by ,lanes
+                        while (<= index (- end ,lanes))
+                        for raw0 = (,sap-ref data index)
+                        for raw1 = (,sap-ref data (the fixnum (+ index delta)))
+                        for b0 = ,(if folded-p `(,or-op raw0 m0) 'raw0)
+                        for b1 = ,(if folded-p `(,or-op raw1 m1) 'raw1)
+                        for mask of-type (unsigned-byte 32) =
+                                                            (,movemask (,and-op (,eq-op b0 v0) (,eq-op b1 v1)))
+                        when (plusp mask)
+                          return (values (+ index (1- (integer-length (logand mask (- mask)))))
+                                         index)
+                        finally (return (values nil index))))))
+    (flet ((to-s8 (c) (if (>= c 128) (- c 256) c))
+           (to-s32 (c) c))
+      (declare (inline to-s8 to-s32) (ignorable #'to-s8 #'to-s32))
+      (sb-sys:with-pinned-objects (text)
+        (let ((data (sb-sys:vector-sap text)))
+          (declare (ignorable data))
+          (etypecase text
+            (simple-base-string
+             (if (or fold0 fold1)
+                 (scan 32 sb-simd-avx2:s8.32-sap-ref
+                       sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
+                       sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or
+                       sb-simd-avx2:u8.32-movemask to-s8 t)
+                 (scan 32 sb-simd-avx2:s8.32-sap-ref
+                       sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
+                       sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or
+                       sb-simd-avx2:u8.32-movemask to-s8 nil)))
+            ((simple-array character (*))
+             (if (or fold0 fold1)
+                 (scan 8 sb-simd-avx2:s32.8-sap-ref
+                       sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
+                       sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or
+                       sb-simd-avx2:u32.8-movemask to-s32 t)
+                 (scan 8 sb-simd-avx2:s32.8-sap-ref
+                       sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
+                       sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or
+                       sb-simd-avx2:u32.8-movemask to-s32 nil)))))))))
+
 (defun are-install-vector-probe ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
   (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
          (supported (and address (plusp (sb-sys:sap-ref-32 (sb-sys:int-sap address) 0)))))
     (setf *are-vector-probe* (when supported #'are-vector-probe)
-          *are-vector-probe-literals* (when supported #'are-vector-probe-literals))))
+          *are-vector-probe-literals* (when supported #'are-vector-probe-literals)
+          *are-vector-probe-pair* (when supported #'are-vector-probe-pair))))
 
 (are-install-vector-probe)
 ;; Recheck the runtime flag if an image is started on another CPU.

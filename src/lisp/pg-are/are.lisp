@@ -99,6 +99,11 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-literals* nil
   "The optional multi-literal vector scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-pair* nil
+  "The optional dual-offset vector scanner, installed only on a CPU that supports it.")
+
+(declaim (type (or null function) *are-vector-probe-pair*))
+
 (declaim (type (or null function) *are-vector-probe-literals*))
 
 (defun are-seek-literal (literal text start end poll &optional alternate uppercase other-uppercase)
@@ -138,6 +143,39 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                  (return (or other-upper upper other found))))
              (when (and poll (< limit end)) (funcall poll)))))
 
+(defun are-seek-literal-pair (text start end c0 c1 delta fold0 fold1 poll)
+  "Seek the first offset in [START, END) matching both C0 at i and C1 at i+DELTA."
+  (declare (type simple-string text) (type fixnum start end delta)
+           (type (unsigned-byte 32) c0 c1) (type (or null function) poll)
+           (optimize (speed 3)))
+  (let* ((probe *are-vector-probe-pair*)
+         (use-probe (and probe
+                         (or (not (typep text 'simple-base-string))
+                             (and (< c0 256) (< c1 256))))))
+    (when (and poll (< 0 start end) (zerop (logand start 4095)))
+      (funcall poll))
+    (loop for position of-type fixnum = start then limit
+          while (< position end)
+          for limit of-type fixnum = (if poll (are-poll-chunk-end position end) end)
+          for tail of-type fixnum = position
+          do (when (and use-probe (>= (- limit position) 32))
+               (multiple-value-bind (hit rest)
+                   (funcall (the function probe) text position limit c0 c1 delta fold0 fold1)
+                 (when hit (return (the fixnum hit)))
+                 (setf tail (the fixnum rest))))
+             (macrolet ((scan-tail ()
+                          '(loop for idx of-type fixnum from tail below limit
+                            for a = (char-code (char text idx))
+                            for b = (char-code (char text (the fixnum (+ idx delta))))
+                            when (and (if fold0 (= (logior a 32) c0) (= a c0))
+                                  (if fold1 (= (logior b 32) c1) (= b c1)))
+                            return idx)))
+               (let ((hit (etypecase text
+                            (simple-base-string (scan-tail))
+                            ((simple-array character (*)) (scan-tail)))))
+                 (when hit (return hit))))
+             (when (and poll (< limit end)) (funcall poll)))))
+
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))
   "Return the half-open character offsets of a literal match, or NIL."
@@ -160,23 +198,41 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
     (macrolet ((scan (fold)
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
-                         (uppercase (are-leading-uppercase leading ,fold)))
+                         (uppercase (are-leading-uppercase leading ,fold))
+                         (pair-p (and seek-p (>= width 2) *are-vector-probe-pair*))
+                         (last-char (when pair-p (char pattern (1- last))))
+                         (trailing (when pair-p (if ,fold (are-fold-c last-char) last-char)))
+                         (c0 (char-code leading))
+                         (c1 (if trailing (char-code trailing) 0))
+                         (fold0 (and ,fold (<= 97 c0 122)))
+                         (fold1 (and ,fold (<= 97 c1 122)))
+                         (delta (1- width)))
+                    (declare (type (unsigned-byte 32) c0 c1) (type fixnum delta))
                     (loop for offset of-type fixnum from start to limit
                           do (when (and poll (zerop (logand offset 4095))) (funcall poll))
-                          when (and (or (not (are-leading-literal-miss-p (char text offset)
-                                                                         leading nil uppercase))
-                                        (and seek-p
-                                             (setf offset
-                                                   (or (are-seek-literal leading text (1+ offset)
-                                                                         (1+ limit) poll nil uppercase)
-                                                       (return)))))
+                          when (and (if pair-p
+                                        (let ((a (char-code (char text offset)))
+                                              (b (char-code (char text (the fixnum (+ offset delta))))))
+                                          (or (and (if fold0 (= (logior a 32) c0) (= a c0))
+                                                   (if fold1 (= (logior b 32) c1) (= b c1)))
+                                              (setf offset
+                                                    (or (are-seek-literal-pair text (1+ offset) (1+ limit)
+                                                                               c0 c1 delta fold0 fold1 poll)
+                                                        (return)))))
+                                        (or (not (are-leading-literal-miss-p (char text offset)
+                                                                             leading nil uppercase))
+                                            (and seek-p
+                                                 (setf offset
+                                                       (or (are-seek-literal leading text (1+ offset)
+                                                                             (1+ limit) poll nil uppercase)
+                                                           (return))))))
                                     ,(if fold
-                                         `(loop for index of-type fixnum from (1+ first) below last
+                                         `(loop for index of-type fixnum from (1+ first) below (if pair-p (1- last) last)
                                                 for target of-type fixnum from (1+ offset)
                                                 for expected = (char pattern index)
                                                 for actual = (char text target)
                                                 always (char= (are-fold-c expected) (are-fold-c actual)))
-                                         `(loop for index of-type fixnum from (1+ first) below last
+                                         `(loop for index of-type fixnum from (1+ first) below (if pair-p (1- last) last)
                                                 for target of-type fixnum from (1+ offset)
                                                 always (char= (char pattern index) (char text target)))))
                             return (values offset (the fixnum (+ offset width))))))
@@ -1047,7 +1103,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
                        (multiple-value-bind (mismatch atom)
                            (are-fixed-mismatch text offset atoms width fold poll-atoms)
                          (unless mismatch (return-from candidates (values offset end)))
-                         (unless (and first (not leading) (plusp mismatch)) (return))
+                         (unless (and first (plusp mismatch)) (return))
                          (multiple-value-bind (later-low later-high outside-p)
                              (are-fixed-atom-range atom t)
                            (unless later-low (return))

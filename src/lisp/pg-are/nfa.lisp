@@ -541,7 +541,9 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (direction nil :read-only t)
   (program nil :read-only t)
   (predecessors nil :read-only t)
-  (direct-state nil :read-only t))
+  (direct-state nil :read-only t)
+  (direct-min 0 :type fixnum :read-only t)
+  (direct-max nil :type (or null fixnum) :read-only t))
 
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
@@ -557,6 +559,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (leading-second nil :type (or null character) :read-only t)
   (leading-uppercase nil :type (or null character) :read-only t)
   (leading-other-uppercase nil :type (or null character) :read-only t)
+  (required-literal nil :type (or null simple-string) :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
   (lookarounds nil :read-only t)
@@ -578,6 +581,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (other #() :type (simple-array fixnum (*)) :read-only t)
   (classes #() :type simple-vector :read-only t)
   (fold nil :read-only t)
+  (required-literal nil :type (or null simple-string) :read-only t)
   (lookarounds nil :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
@@ -758,6 +762,70 @@ Small state sets fit in registers. WIDE-P allows larger programs."
                     (cond ((eql width 0) 0)
                           ((and width maximum) (* width maximum)))))))))))
 
+(defun are-tree-required-literal (node)
+  "Return the longest mandatory literal string that every match of NODE must contain,
+plus whether NODE matches that exact literal string and nothing else."
+  (flet ((pick (a b)
+           (cond ((null a) b)
+                 ((null b) a)
+                 ((>= (length b) (length a)) b)
+                 (t a))))
+    (cond
+      ((typep node '(integer 0 (#.char-code-limit)))
+       (values (coerce (string (code-char node)) 'simple-string) t))
+      ((atom node) (values nil nil))
+      (t
+       (case (first node)
+         (:capture (are-tree-required-literal (second node)))
+         (:repeat
+          (destructuring-bind (body minimum maximum preference) (rest node)
+            (declare (ignore preference))
+            (if (or (null minimum) (zerop minimum))
+                (values nil nil)
+                (multiple-value-bind (lit exact) (are-tree-required-literal body)
+                  (if (and exact lit (<= (length lit) 32))
+                      (let* ((copies (min minimum (floor 32 (length lit))))
+                             (out (if (= copies 1)
+                                      lit
+                                      (let ((buf (make-string (* copies (length lit))
+                                                              :element-type (array-element-type lit))))
+                                        (dotimes (i copies buf)
+                                          (replace buf lit :start1 (* i (length lit))))))))
+                        (values (coerce out 'simple-string)
+                                (and (eql minimum maximum) (= copies minimum))))
+                      (values lit nil))))))
+         (:sequence
+          (let ((best nil)
+                (run nil)
+                (all-exact t))
+            (flet ((flush ()
+                     (when run
+                       (let* ((parts (nreverse run))
+                              (total (loop for p in parts sum (length p)))
+                              (buf (if (null (rest parts))
+                                       (first parts)
+                                       (let ((s (make-string total :element-type 'character))
+                                             (pos 0))
+                                         (dolist (p parts)
+                                           (replace s p :start1 pos)
+                                           (incf pos (length p)))
+                                         (if (every (lambda (c) (typep c 'base-char)) s)
+                                             (coerce s 'simple-base-string)
+                                             s)))))
+                         (setf best (pick best buf)
+                               run nil)))))
+              (dolist (child (rest node))
+                (multiple-value-bind (lit exact) (are-tree-required-literal child)
+                  (if (and exact lit)
+                      (push lit run)
+                      (progn
+                        (setf all-exact nil)
+                        (flush)
+                        (when lit (setf best (pick best lit)))))))
+              (flush)
+              (values best (and all-exact (not (null best)))))))
+         (otherwise (values nil nil)))))))
+
 (defun are-build-wide-nfa (states count entry fold tree capture-p lookarounds)
   ;; Give each reachable split an index after the consuming and assertion
   ;; states. VISITED is unused here because no fixnum closure was computed.
@@ -801,7 +869,9 @@ Small state sets fit in registers. WIDE-P allows larger programs."
               (when (and capture-p (not extractable))
                 (return-from are-build-wide-nfa nil))
               (make-are-wide-nfa :entry start :atoms atoms :next next :other other
-                                 :classes classes :fold fold :lookarounds lookarounds
+                                 :classes classes :fold fold
+                                 :required-literal (values (are-tree-required-literal tree))
+                                 :lookarounds lookarounds
                                  :extractable-p extractable :capture-plan plan
                                  :capture-frontier-size (if plan (are-wide-capture-frontier-size plan) 0)
                                  :minimum-width (are-nfa-minimum-width tree)
@@ -1058,6 +1128,7 @@ Small state sets fit in registers. WIDE-P allows larger programs."
                                 :leading-second second
                                 :leading-uppercase (are-leading-uppercase leading fold)
                                 :leading-other-uppercase (are-leading-uppercase second fold)
+                                :required-literal (values (are-tree-required-literal tree))
                                 :classes classes :assertions assertions :fold fold
                                 :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
                                 :capture-plan plan :lookarounds lookarounds
@@ -1097,13 +1168,17 @@ Small state sets fit in registers. WIDE-P allows larger programs."
 
 (declaim (ftype function are-nfa-direct-lookaround-p))
 (declaim (inline are-nfa-assertion-p))
+(declaim (ftype function are-nfa-bounded-lookaround-p))
 (defun are-nfa-assertion-p (atom data text position)
   (if (= atom +are-nfa-lookaround+)
-      (if (are-lookaround-direct-state data)
-          (are-nfa-direct-lookaround-p data text position)
-          (let ((index (the fixnum (+ (the fixnum (* (are-lookaround-offset data) *are-lookaround-stride*))
-                                      position))))
-            (= 1 (sbit (the simple-bit-vector *are-lookaround-results*) index))))
+      (cond ((are-lookaround-direct-state data)
+             (are-nfa-direct-lookaround-p data text position))
+            ((are-lookaround-direct-max data)
+             (are-nfa-bounded-lookaround-p data text position))
+            (t
+             (let ((index (the fixnum (+ (the fixnum (* (are-lookaround-offset data) *are-lookaround-stride*))
+                                         position))))
+               (= 1 (sbit (the simple-bit-vector *are-lookaround-results*) index)))))
       (are-nfa-anchor-p atom text position)))
 
 (defun are-nfa-expand-assertions (active assertions atoms next classes text position)
@@ -1162,9 +1237,14 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (size (length atoms))
          (length (the fixnum (- end begin)))
          (count-positions (or stream-results first-end))
+         (req (when (and (not anchored) (not results) (not count-positions) (>= length 64))
+                (are-wide-nfa-required-literal program)))
          (last-start (the fixnum (if count-positions length (- length (are-wide-nfa-minimum-width program)))))
          (needed (are-wide-nfa-workspace-size program))
-         (scratch (or workspace (make-array needed :element-type 'fixnum)))
+         (scratch (progn
+                    (when (and req (not (are-literal-find text req 0 (length req) fold nil nil poll begin end)))
+                      (return-from are-wide-nfa-match-core (values nil 0)))
+                    (or workspace (make-array needed :element-type 'fixnum))))
          (front 0)
          (following size)
          (seen (* 2 size))
@@ -1262,9 +1342,14 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (anchored (= (aref atoms entry) +are-nfa-bos+))
          (size (length atoms))
          (length (length text))
+         (req (when (and (not anchored) (>= length 64))
+                (are-wide-nfa-required-literal program)))
          (last-start (- length (are-wide-nfa-minimum-width program)))
          (needed (are-wide-nfa-extract-workspace-size program))
-         (scratch (or workspace (make-array needed :element-type 'fixnum)))
+         (scratch (progn
+                    (when (and req (not (are-literal-find text req 0 (length req) fold nil nil poll)))
+                      (return-from are-wide-nfa-extract-core nil))
+                    (or workspace (make-array needed :element-type 'fixnum))))
          (front 0)
          (following (* 2 size))
          (stack (* 4 size))
@@ -1483,6 +1568,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (length (length text))
          (anchored (are-nfa-anchored-start-p program))
          (seek-p (and (not anchored) (>= length 64)))
+         (req (when seek-p (are-nfa-required-literal program)))
          (range (when seek-p (are-nfa-leading-range program)))
          (leading (when seek-p (are-nfa-leading-first program)))
          (second (when seek-p (are-nfa-leading-second program)))
@@ -1491,15 +1577,134 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (previous-code -1)
          (previous-active 0)
          (previous-following 0)
-         (active 0))
+         (active 0)
+         (start-position 0))
     (declare (type (integer 0 #.most-positive-fixnum) active previous-active previous-following)
-             (type fixnum previous-code)
+             (type fixnum previous-code start-position)
              (ignorable initial atoms classes fold next assertions ascii-accept
                         previous-code previous-active previous-following
-                        active uppercase other-uppercase leading second range))
+                        active start-position uppercase other-uppercase leading second range))
+    (when (and req
+               (or (not leading) (>= (length req) 2))
+               (not (are-literal-find text req 0 (length req) fold nil nil poll)))
+      (return-from are-nfa-match-core nil))
+    ;; For assertion-free programs on longer subjects, use a stack-local 64-state
+    ;; lazy ASCII DFA (8 KiB) to avoid per-byte NFA bit-looping on mixed text.
+    (when (and (zerop assertions) (>= length 256) (not (logbitp 0 initial)))
+      (let ((state-masks (make-array 64 :element-type 'fixnum :initial-element 0))
+            (trans (make-array 8192 :element-type '(unsigned-byte 8) :initial-element 255))
+            (num-states 1)
+            (dfa-state 0)
+            (zero-run 16))
+        (declare (dynamic-extent state-masks trans)
+                 (type (simple-array fixnum (64)) state-masks)
+                 (type (simple-array (unsigned-byte 8) (8192)) trans)
+                 (type (integer 0 64) num-states dfa-state)
+                 (type fixnum zero-run)
+                 (ignorable state-masks trans num-states dfa-state zero-run))
+        (setf (aref state-masks 0) initial)
+        (macrolet ((dfa-scan ()
+                     '(block dfa-overflow
+                       (loop for position of-type fixnum from 0 below length
+                             do (when (and poll (zerop (logand position 4095))) (funcall poll))
+                                (if (zerop dfa-state)
+                                    (if (>= zero-run 16)
+                                        (progn
+                                          (when (and leading
+                                                     (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
+                                            (setf position (or (are-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
+                                                               (return-from are-nfa-match-core nil))))
+                                          (when range
+                                            (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
+                                                               (return-from are-nfa-match-core nil))))
+                                          (setf zero-run 0))
+                                        (incf zero-run))
+                                    (setf zero-run 0))
+                                (let* ((character (char text position))
+                                       (raw-code (char-code character)))
+                                  (if (< raw-code 128)
+                                      (let* ((slot (the fixnum (+ (ash dfa-state 7) raw-code)))
+                                             (next-id (aref trans slot)))
+                                        (cond
+                                          ((< next-id 64)
+                                           (when (and (zerop (logand position 255)) *are-vector-probe*
+                                                      (> (- length position) 64)
+                                                      (= next-id dfa-state)
+                                                      (plusp dfa-state))
+                                             (let* ((cur-mask (aref state-masks dfa-state))
+                                                    (step-mask (are-nfa-step-ascii cur-mask raw-code next ascii-accept)))
+                                               (when (= cur-mask (if anchored step-mask (logior step-mask initial)))
+                                                 (multiple-value-bind (low high)
+                                                     (are-nfa-stable-range raw-code cur-mask step-mask next ascii-accept)
+                                                   (let ((limit (if poll (are-poll-chunk-end position length) length)))
+                                                     (setf position
+                                                           (1- (or (are-probe-characters text (1+ position) limit low high t nil)
+                                                                   limit))))))))
+                                           (setf dfa-state next-id))
+                                          ((= next-id 254)
+                                           (return-from are-nfa-match-core t))
+                                          ((= next-id 253)
+                                           (return-from are-nfa-match-core nil))
+                                          (t
+                                           (let ((following (are-nfa-step-ascii (aref state-masks dfa-state) raw-code next ascii-accept)))
+                                             (cond
+                                               ((logbitp 0 following)
+                                                (setf (aref trans slot) 254)
+                                                (return-from are-nfa-match-core t))
+                                               ((zerop following)
+                                                (let ((dead (if anchored 253 0)))
+                                                  (setf (aref trans slot) dead)
+                                                  (if anchored
+                                                      (return-from are-nfa-match-core nil)
+                                                      (setf dfa-state 0))))
+                                               (t
+                                                (let* ((eff (if anchored following (logior following initial)))
+                                                       (found (loop for id of-type fixnum from 1 below num-states
+                                                                    when (= (aref state-masks id) eff)
+                                                                      return id)))
+                                                  (unless found
+                                                    (if (< num-states 64)
+                                                        (setf found num-states
+                                                              (aref state-masks num-states) eff
+                                                              num-states (1+ num-states))
+                                                        (progn
+                                                          (setf active following
+                                                                start-position (1+ position))
+                                                          (return-from dfa-overflow nil))))
+                                                  (setf (aref trans slot) found
+                                                        dfa-state found))))))))
+                                      (let* ((code (char-code (if fold (are-fold-c character) character)))
+                                             (following (are-nfa-step (aref state-masks dfa-state) code atoms next classes fold)))
+                                        (cond
+                                          ((logbitp 0 following)
+                                           (return-from are-nfa-match-core t))
+                                          ((zerop following)
+                                           (if anchored
+                                               (return-from are-nfa-match-core nil)
+                                               (setf dfa-state 0)))
+                                          (t
+                                           (let* ((eff (if anchored following (logior following initial)))
+                                                  (found (loop for id of-type fixnum from 1 below num-states
+                                                               when (= (aref state-masks id) eff)
+                                                                 return id)))
+                                             (unless found
+                                               (if (< num-states 64)
+                                                   (setf found num-states
+                                                         (aref state-masks num-states) eff
+                                                         num-states (1+ num-states))
+                                                   (progn
+                                                     (setf active following
+                                                           start-position (1+ position))
+                                                     (return-from dfa-overflow nil))))
+                                             (setf dfa-state found)))))))
+                             finally (when (and poll (zerop (logand length 4095))) (funcall poll))
+                                     (return-from are-nfa-match-core nil)))))
+          (etypecase text
+            (simple-base-string (dfa-scan))
+            ((simple-array character (*)) (dfa-scan))))))
     ;; Specialize character loads for each SBCL string representation.
     (macrolet ((scan ()
-                 '(loop for position of-type fixnum from 0 to length
+                 '(loop for position of-type fixnum from start-position to length
                    do (when (and poll (zerop (logand position 4095))) (funcall poll))
                    (when (and leading (zerop active) (< position length)
                               (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
@@ -1592,6 +1797,7 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
          (second (are-nfa-leading-second program))
          (uppercase (are-nfa-leading-uppercase program))
          (other-uppercase (are-nfa-leading-other-uppercase program))
+         (req (when seek-p (are-nfa-required-literal program)))
          (best-start most-positive-fixnum)
          (best-end -1)
          (active 0))
@@ -1599,6 +1805,10 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
              (type (integer 0 #.most-positive-fixnum) active)
              (ignorable initial length active atoms next classes ascii-accept assertions fold shorter anchored
                         seek-p range leading second uppercase other-uppercase))
+    (when (and req
+               (or (not leading) (>= (length req) 2))
+               (not (are-literal-find text req 0 (length req) fold nil nil poll subject-start subject-end)))
+      (return-from are-nfa-find nil))
     (flet ((uniform-origin-p (bits)
              (declare (type (integer 1 #.most-positive-fixnum) bits))
              (let* ((first-state (are-nfa-low-index bits))
@@ -2291,6 +2501,64 @@ A right-hand state retains only the best split reaching it at the current offset
                    (are-fixed-atom-p atom code))))))
     (if (member direction '(:not-ahead :not-behind)) (not matched) matched)))
 
+(defun are-nfa-bounded-lookaround-p (assertion text position)
+  "Evaluate a narrow, bounded-width lookaround lazily at POSITION."
+  (declare (type are-lookaround assertion) (type simple-string text) (type fixnum position)
+           (optimize (speed 3)))
+  (let* ((direction (are-lookaround-direction assertion))
+         (program (are-lookaround-program assertion))
+         (min-w (are-lookaround-direct-min assertion))
+         (max-w (the fixnum (are-lookaround-direct-max assertion)))
+         (length (length text))
+         (initial (are-nfa-initial program))
+         (atoms (are-nfa-atoms program))
+         (next (are-nfa-next program))
+         (classes (are-nfa-classes program))
+         (ascii-accept (are-nfa-ascii-accept program))
+         (assertions (are-nfa-assertions program))
+         (fold (are-nfa-fold program))
+         (ahead (member direction '(:ahead :not-ahead)))
+         (matched
+           (if ahead
+               (when (<= (the fixnum (+ position min-w)) length)
+                 (let ((limit (min length (the fixnum (+ position max-w))))
+                       (active initial))
+                   (declare (type fixnum limit) (type (integer 0 #.most-positive-fixnum) active))
+                   (loop for index of-type fixnum from position to limit
+                         do (when (zerop active) (return nil))
+                            (when (plusp (logand active assertions))
+                              (setf active (are-nfa-expand-assertions active assertions atoms next classes text index)))
+                            (when (logbitp 0 active) (return t))
+                            (when (= index limit) (return nil))
+                            (let* ((character (char text index))
+                                   (raw-code (char-code character))
+                                   (live (logandc2 active 1)))
+                              (setf active
+                                    (if (< raw-code 128)
+                                        (are-nfa-step-ascii live raw-code next ascii-accept)
+                                        (are-nfa-step live
+                                                      (char-code (if fold (are-fold-c character) character))
+                                                      atoms next classes fold)))))))
+               (when (>= position min-w)
+                 (let ((start (max 0 (the fixnum (- position max-w))))
+                       (active 0))
+                   (declare (type fixnum start) (type (integer 0 #.most-positive-fixnum) active))
+                   (loop for index of-type fixnum from start to position
+                         do (setf active (logior active initial))
+                            (when (plusp (logand active assertions))
+                              (setf active (are-nfa-expand-assertions active assertions atoms next classes text index)))
+                            (when (= index position) (return (logbitp 0 active)))
+                            (let* ((character (char text index))
+                                   (raw-code (char-code character))
+                                   (live (logandc2 active 1)))
+                              (setf active
+                                    (if (< raw-code 128)
+                                        (are-nfa-step-ascii live raw-code next ascii-accept)
+                                        (are-nfa-step live
+                                                      (char-code (if fold (are-fold-c character) character))
+                                                      atoms next classes fold))))))))))
+    (if (member direction '(:not-ahead :not-behind)) (not matched) matched)))
+
 (defun are-reverse-nfa-tree (node)
   ;; A reverse scan consumes the character before the current boundary.
   ;; Assertions still inspect the same boundary in the original text.
@@ -2330,14 +2598,22 @@ A right-hand state retains only the best split reaching it at the current offset
                         (unless program (return-from are-prepare-lookarounds nil))
                         (let* ((narrow (are-nfa-p program))
                                (direct (and narrow (are-nfa-direct-state program)))
+                               (bounded-max (when (and narrow (not direct)
+                                                       (not (find +are-nfa-lookaround+ (are-nfa-atoms program))))
+                                              (let ((max-w (are-nfa-maximum-width body)))
+                                                (when (and max-w (<= max-w 64)) max-w))))
+                               (bounded-min (if bounded-max (are-nfa-minimum-width body) 0))
+                               (lazy (or direct bounded-max))
                                (assertion
                                  (make-are-lookaround
                                   :offset count :direction direction :program program
                                   :direct-state direct
+                                  :direct-min bounded-min
+                                  :direct-max bounded-max
                                   :predecessors
-                                  (when (and narrow ahead (not direct))
+                                  (when (and narrow ahead (not lazy))
                                     (are-nfa-predecessors program)))))
-                          (unless direct
+                          (unless lazy
                             (incf count)
                             (push assertion lookarounds))
                           (setf (cdr node) (list assertion))))))))))
@@ -2534,11 +2810,25 @@ A right-hand state retains only the best split reaching it at the current offset
          (not (null (are-delimited-run-split (are-nfa-delimited-runs program) text poll))))
         ((and (are-nfa-absolute-span-p program) (not (are-nfa-lookarounds program)))
          (are-nfa-matches-range-p program text 0 (length text) poll))
+        ((and (are-nfa-lookarounds program)
+              (not (are-nfa-anchored-start-p program))
+              (>= (length text) 64)
+              (are-nfa-required-literal program)
+              (let ((req (are-nfa-required-literal program)))
+                (not (are-literal-find text req 0 (length req) (are-nfa-fold program) nil nil poll))))
+         nil)
         (t (call-with-are-lookarounds (are-nfa-lookarounds program) text poll lookaround-workspace
                                       (lambda () (are-nfa-match-core program text poll)) assertion-frontier))))
 
 (defun are-nfa-extract (program text span poll &optional origins next-origins lookaround-workspace assertion-frontier)
   "Store the selected capture offsets, using supplied scratch arrays when present."
+  (when (and (are-nfa-lookarounds program)
+             (not (are-nfa-anchored-start-p program))
+             (>= (length text) 64)
+             (are-nfa-required-literal program))
+    (let ((req (are-nfa-required-literal program)))
+      (unless (are-literal-find text req 0 (length req) (are-nfa-fold program) nil nil poll)
+        (return-from are-nfa-extract nil))))
   (call-with-are-lookarounds (are-nfa-lookarounds program) text poll lookaround-workspace
                              (lambda () (are-nfa-extract-core program text span poll origins next-origins))
                              assertion-frontier))
