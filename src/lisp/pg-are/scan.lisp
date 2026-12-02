@@ -182,7 +182,14 @@
 
 (defun create-scanner (regex &key case-insensitive-mode multi-line-mode single-line-mode
                                extended-mode destructive)
-  "Compile a string pattern for SCAN. The scanner follows PostgreSQL ARE semantics."
+  "Compile REGEX into a reusable CL-PPCRE-compatible scanner function following
+PostgreSQL ARE (C-collation) semantics.
+CASE-INSENSITIVE-MODE enables ASCII case folding; MULTI-LINE-MODE makes ^ and $
+match at newlines; SINGLE-LINE-MODE lets . match newlines; EXTENDED-MODE ignores
+unescaped whitespace and # comments outside bracket expressions. DESTRUCTIVE is
+accepted for CL-PPCRE call-site compatibility and ignored.
+Signals INVALID-PATTERN on syntax errors or UNSUPPORTED-PATTERN when REGEX
+exceeds pg-are's supported capture/dissection subset."
   (declare (ignore destructive))
   (check-type regex string)
   (let* ((source (coerce (copy-seq regex) 'simple-string))
@@ -223,7 +230,11 @@
                    source)))))))))
 
 (defun scan (regex target-string &key (start 0) (end (length target-string)))
-  "Scan [START, END) as a subject and return offsets relative to TARGET-STRING."
+  "Search TARGET-STRING within [START, END) using REGEX (a string or a scanner
+function from CREATE-SCANNER). The slice [START, END) is treated as the complete
+subject for anchors and assertions, while returned offsets are relative to
+TARGET-STRING. Returns (VALUES MATCH-START MATCH-END REG-STARTS REG-ENDS) on a
+match (with NIL entries for non-participating captures), or NIL on a miss."
   (check-type start (integer 0))
   (check-type end (integer 0))
   (funcall (etypecase regex
@@ -232,7 +243,10 @@
            target-string start end))
 
 (defun scan-to-strings (regex target-string &key (start 0) (end (length target-string)) sharedp)
-  "Return the whole match string and a vector of capture strings."
+  "Like SCAN, but returns (VALUES MATCH-STRING REG-STRINGS) where MATCH-STRING is
+the matched substring and REG-STRINGS is a vector of captured substrings (with
+NIL for non-participating captures), or NIL on a miss. When SHAREDP is true,
+returned substrings are displaced arrays sharing storage with TARGET-STRING."
   (multiple-value-bind (first last starts ends) (scan regex target-string :start start :end end)
     (when first
       (flet ((portion (begin finish)

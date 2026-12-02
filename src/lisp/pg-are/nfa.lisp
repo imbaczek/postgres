@@ -1201,7 +1201,11 @@ plus whether NODE matches that exact literal string and nothing else."
                 (vector a0 a1 a2 da b0 b1 b2 db (max p1 p2))))))))))
 
 (defun are-tree-teddy2 (tree fold)
-  "Build 2-byte AVX2 Teddy nibble LUTs for alternations of 2..16 ASCII-prefixed branches."
+  "Build 2-byte AVX2 Teddy nibble LUTs for alternations of 2..16 ASCII-prefixed branches.
+Each branch k (0..15) is assigned bucket bit (ash 1 (mod k 8)) in four 32-byte
+tables (LO0 HI0 LO1 HI1), with each 16-byte nibble table duplicated across both
+128-bit lanes for AVX2 VPSHUFB. When FOLD is true, both cases of ASCII letters
+are marked so the SIMD scan handles (?i) alternations without per-byte folding."
   (let ((node tree))
     (loop while (and (consp node)
                      (or (eq (first node) :capture)
@@ -1792,8 +1796,11 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
 
 (defun are-nfa-anchor-match-p (anchor text fold poll)
   "Boolean match by seeking ANCHOR's mandatory literal and verifying prefix/suffix locally.
-Returns (VALUES MATCHED HANDLED). Falls back (VALUES NIL NIL) if local verification
-exceeds its bounded step budget."
+When the anchor literal is 1 ASCII byte, FOLD is NIL, and REV-PREFIX requires a
+non-nullable ASCII range immediately before it (e.g. [0-9]{1,3}\\.), promotes the
+seek to ARE-SEEK-RANGE-LIT to eliminate false positives on common delimiters.
+Returns (VALUES MATCHED HANDLED); falls back to (VALUES NIL NIL) if local
+verification exceeds 64 steps on one candidate or 16,384 steps total."
   (declare (type are-literal-anchor anchor) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((lit (are-literal-anchor-literal anchor))
@@ -1887,7 +1894,16 @@ exceeds its bounded step budget."
             finally (return (values nil t))))))
 
 (defun are-nfa-match-core (program text poll)
-  "Test for any match in one pass. PROGRAM is immutable and reusable."
+  "Test for any match in one pass. PROGRAM is immutable and reusable.
+Execution follows a tiered pre-filter pipeline before falling back to the NFA:
+  1. Interior/suffix literal anchoring (ARE-NFA-ANCHOR-MATCH-P) with local
+     reverse-prefix / forward-suffix verification and bounded step budget.
+  2. SIMD candidate seek (2-branch triples, required literal, 2-byte Teddy,
+     leading literal/range/8-byte start set) to skip non-matching spans.
+  3. Stack-allocated 64-state lazy ASCII DFA (zero heap consing) for assertion-
+     free programs, with SIMD stable-range skipping on self-looping ASCII
+     transitions, inline Thompson steps on non-ASCII characters, and fallback
+     to the bit-parallel Thompson NFA loop on 64-state cache overflow."
   (declare (ignorable poll)
            (type are-nfa program) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))

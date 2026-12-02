@@ -163,6 +163,44 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                  (return (or other-upper upper other found))))
              (when (and poll (< limit end)) (funcall poll)))))
 
+(defmacro are-seek-chunks ((text start end poll
+                            &key (position-var (gensym "POS"))
+                              (limit-var (gensym "LIMIT"))
+                              (tail-var (gensym "TAIL"))
+                              probe-cond probe-call
+                              (poll-end end)
+                              skip-initial-poll)
+                           &body scalar-tail-form)
+  "Scan [START, END) in 4096-character pollable chunks.
+When PROBE-CALL is supplied, invoke it on chunks of at least 32 characters
+whenever PROBE-COND holds; otherwise (and for the remaining scalar tail)
+evaluate SCALAR-TAIL-FORM specialized for SIMPLE-BASE-STRING and
+(SIMPLE-ARRAY CHARACTER (*)). SCALAR-TAIL-FORM should return a match offset
+or NIL."
+  (let ((hit (gensym "HIT"))
+        (rest (gensym "REST")))
+    `(progn
+       ,@(unless skip-initial-poll
+           `((when (and ,poll (< 0 ,start ,poll-end) (zerop (logand ,start 4095)))
+               (funcall ,poll))))
+       (loop for ,position-var of-type fixnum = ,start then ,limit-var
+             while (< ,position-var ,end)
+             for ,limit-var of-type fixnum = (if ,poll (are-poll-chunk-end ,position-var ,end) ,end)
+             for ,tail-var of-type fixnum = ,position-var
+             do ,@(when probe-call
+                    `((when (and ,probe-cond (>= (- ,limit-var ,position-var) 32))
+                        (multiple-value-bind (,hit ,rest) ,probe-call
+                          (when ,hit (return (the fixnum ,hit)))
+                          (setf ,tail-var (the fixnum ,rest))))))
+                (let ((,hit (etypecase ,text
+                              (simple-base-string ,@scalar-tail-form)
+                              ((simple-array character (*)) ,@scalar-tail-form))))
+                  (when ,hit (return ,hit)))
+                (when (and ,poll (< ,limit-var ,poll-end)
+                           ,@(unless (eq poll-end end)
+                               `((zerop (logand ,limit-var 4095)))))
+                  (funcall ,poll))))))
+
 (defun are-seek-literal-pair (text start end c0 c1 delta fold0 fold1 poll)
   "Seek the first offset in [START, END) matching both C0 at i and C1 at i+DELTA."
   (declare (type simple-string text) (type fixnum start end delta)
@@ -172,29 +210,16 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
          (use-probe (and probe
                          (or (not (typep text 'simple-base-string))
                              (and (< c0 256) (< c1 256))))))
-    (when (and poll (< 0 start end) (zerop (logand start 4095)))
-      (funcall poll))
-    (loop for position of-type fixnum = start then limit
-          while (< position end)
-          for limit of-type fixnum = (if poll (are-poll-chunk-end position end) end)
-          for tail of-type fixnum = position
-          do (when (and use-probe (>= (- limit position) 32))
-               (multiple-value-bind (hit rest)
-                   (funcall (the function probe) text position limit c0 c1 delta fold0 fold1)
-                 (when hit (return (the fixnum hit)))
-                 (setf tail (the fixnum rest))))
-             (macrolet ((scan-tail ()
-                          '(loop for idx of-type fixnum from tail below limit
-                            for a = (char-code (char text idx))
-                            for b = (char-code (char text (the fixnum (+ idx delta))))
-                            when (and (if fold0 (= (logior a 32) c0) (= a c0))
-                                  (if fold1 (= (logior b 32) c1) (= b c1)))
-                            return idx)))
-               (let ((hit (etypecase text
-                            (simple-base-string (scan-tail))
-                            ((simple-array character (*)) (scan-tail)))))
-                 (when hit (return hit))))
-             (when (and poll (< limit end)) (funcall poll)))))
+    (are-seek-chunks (text start end poll
+                           :position-var position :limit-var limit :tail-var tail
+                           :probe-cond use-probe
+                           :probe-call (funcall (the function probe) text position limit c0 c1 delta fold0 fold1))
+      (loop for idx of-type fixnum from tail below limit
+            for a = (char-code (char text idx))
+            for b = (char-code (char text (the fixnum (+ idx delta))))
+            when (and (if fold0 (= (logior a 32) c0) (= a c0))
+                      (if fold1 (= (logior b 32) c1) (= b c1)))
+              return idx))))
 
 (defun are-seek-bytes8 (text start end bytes poll)
   "Seek the first offset in [START, END) matching any of the 8 ASCII bytes in BYTES."
@@ -204,35 +229,20 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
   (let ((probe *are-vector-probe-bytes8*)
         (b0 (aref bytes 0)) (b1 (aref bytes 1)) (b2 (aref bytes 2)) (b3 (aref bytes 3))
         (b4 (aref bytes 4)) (b5 (aref bytes 5)) (b6 (aref bytes 6)) (b7 (aref bytes 7)))
-    (declare (type (unsigned-byte 8) b0 b1 b2 b3 b4 b5 b6 b7)
-             (ignorable b0 b1 b2 b3 b4 b5 b6 b7))
-    (when (and poll (< 0 start end) (zerop (logand start 4095)))
-      (funcall poll))
-    (loop for position of-type fixnum = start then limit
-          while (< position end)
-          for limit of-type fixnum = (if poll (are-poll-chunk-end position end) end)
-          for tail of-type fixnum = position
-          do (when (and probe (typep text 'simple-base-string) (>= (- limit position) 32))
-               (multiple-value-bind (hit rest)
-                   (funcall (the function probe) text position limit b0 b1 b2 b3 b4 b5 b6 b7)
-                 (when hit (return (the fixnum hit)))
-                 (setf tail (the fixnum rest))))
-             (macrolet ((scan-tail ()
-                          '(loop for idx of-type fixnum from tail below limit
-                            for code = (char-code (char text idx))
-                            when (or (= code b0) (= code b1) (= code b2) (= code b3)
-                                  (= code b4) (= code b5) (= code b6) (= code b7))
-                            return idx)))
-               (let ((hit (etypecase text
-                            (simple-base-string (scan-tail))
-                            ((simple-array character (*)) (scan-tail)))))
-                 (when hit (return hit))))
-             (when (and poll (< limit end)) (funcall poll)))))
+    (declare (type (unsigned-byte 8) b0 b1 b2 b3 b4 b5 b6 b7))
+    (are-seek-chunks (text start end poll
+                           :position-var position :limit-var limit :tail-var tail
+                           :probe-cond (and probe (typep text 'simple-base-string))
+                           :probe-call (funcall (the function probe) text position limit b0 b1 b2 b3 b4 b5 b6 b7))
+      (loop for idx of-type fixnum from tail below limit
+            for code = (char-code (char text idx))
+            when (or (= code b0) (= code b1) (= code b2) (= code b3)
+                     (= code b4) (= code b5) (= code b6) (= code b7))
+              return idx))))
 
 (defun are-seek-two-triples (text start end a0 a1 a2 da b0 b1 b2 db poll)
   "Seek the first offset in [START, END) matching either (A0,A1,A2@+DA) or (B0,B1,B2@+DB)."
-  (declare (ignorable a0 a1 a2 da b0 b1 b2 db)
-           (type simple-string text) (type fixnum start end da db)
+  (declare (type simple-string text) (type fixnum start end da db)
            (type (unsigned-byte 8) a0 a1 a2 b0 b1 b2)
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((probe *are-vector-probe-two-triples*)
@@ -243,55 +253,38 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
          (tail-end (min end (the fixnum (- len min-d)))))
     (declare (type fixnum len max-d min-d simd-end tail-end))
     (when (<= tail-end start) (return-from are-seek-two-triples nil))
-    (when (and poll (< 0 start tail-end) (zerop (logand start 4095)))
-      (funcall poll))
-    (loop for position of-type fixnum = start then limit
-          while (< position simd-end)
-          for limit of-type fixnum = (if poll (are-poll-chunk-end position simd-end) simd-end)
-          for tail of-type fixnum = position
-          do (when (and probe (typep text 'simple-base-string) (>= (- limit position) 32))
-               (multiple-value-bind (hit rest)
-                   (funcall (the function probe) text position limit a0 a1 a2 da b0 b1 b2 db)
-                 (when hit (return-from are-seek-two-triples (the fixnum hit)))
-                 (setf tail (the fixnum rest))))
-             (macrolet ((scan-tail ()
-                          '(loop for idx of-type fixnum from tail below limit
-                            for c0 = (char-code (char text idx))
-                            for c1 = (char-code (char text (the fixnum (1+ idx))))
-                            when (or (and (= c0 a0) (= c1 a1)
-                                      (= (char-code (char text (the fixnum (+ idx da)))) a2))
-                                  (and (= c0 b0) (= c1 b1)
-                                   (= (char-code (char text (the fixnum (+ idx db)))) b2)))
-                            return idx)))
-               (let ((hit (etypecase text
-                            (simple-base-string (scan-tail))
-                            ((simple-array character (*)) (scan-tail)))))
-                 (when hit (return-from are-seek-two-triples hit))))
-             (when (and poll (< limit tail-end) (zerop (logand limit 4095))) (funcall poll)))
-    ;; When DA /= DB, check the remaining [MAX(START, SIMD-END), TAIL-END) positions
-    ;; where only the shorter branch can still fit inside TEXT.
-    (when (/= da db)
-      (let ((rem-start (max start simd-end)))
-        (declare (type fixnum rem-start))
-        (loop for position of-type fixnum = rem-start then limit
-              while (< position tail-end)
-              for limit of-type fixnum = (if poll (are-poll-chunk-end position tail-end) tail-end)
-              do (macrolet ((scan-rem ()
-                              '(loop for idx of-type fixnum from position below limit
-                                for c0 = (char-code (char text idx))
-                                for c1 = (char-code (char text (the fixnum (1+ idx))))
-                                when (or (and (< (the fixnum (+ idx da)) len)
-                                          (= c0 a0) (= c1 a1)
-                                          (= (char-code (char text (the fixnum (+ idx da)))) a2))
-                                      (and (< (the fixnum (+ idx db)) len)
-                                       (= c0 b0) (= c1 b1)
-                                       (= (char-code (char text (the fixnum (+ idx db)))) b2)))
-                                return idx)))
-                   (let ((hit (etypecase text
-                                (simple-base-string (scan-rem))
-                                ((simple-array character (*)) (scan-rem)))))
-                     (when hit (return hit))))
-                 (when (and poll (< limit tail-end)) (funcall poll)))))))
+    (or (are-seek-chunks (text start simd-end poll
+                               :position-var position :limit-var limit :tail-var tail
+                               :poll-end tail-end
+                               :probe-cond (and probe (typep text 'simple-base-string))
+                               :probe-call (funcall (the function probe) text position limit
+                                                    a0 a1 a2 da b0 b1 b2 db))
+          (loop for idx of-type fixnum from tail below limit
+                for c0 = (char-code (char text idx))
+                for c1 = (char-code (char text (the fixnum (1+ idx))))
+                when (or (and (= c0 a0) (= c1 a1)
+                              (= (char-code (char text (the fixnum (+ idx da)))) a2))
+                         (and (= c0 b0) (= c1 b1)
+                              (= (char-code (char text (the fixnum (+ idx db)))) b2)))
+                  return idx))
+        ;; When DA /= DB, check the remaining [MAX(START, SIMD-END), TAIL-END) positions
+        ;; where only the shorter branch can still fit inside TEXT.
+        (when (/= da db)
+          (let ((rem-start (max start simd-end)))
+            (declare (type fixnum rem-start))
+            (are-seek-chunks (text rem-start tail-end poll
+                                   :position-var position :limit-var limit :tail-var tail
+                                   :skip-initial-poll t)
+              (loop for idx of-type fixnum from tail below limit
+                    for c0 = (char-code (char text idx))
+                    for c1 = (char-code (char text (the fixnum (1+ idx))))
+                    when (or (and (< (the fixnum (+ idx da)) len)
+                                  (= c0 a0) (= c1 a1)
+                                  (= (char-code (char text (the fixnum (+ idx da)))) a2))
+                             (and (< (the fixnum (+ idx db)) len)
+                                  (= c0 b0) (= c1 b1)
+                                  (= (char-code (char text (the fixnum (+ idx db)))) b2)))
+                      return idx)))))))
 
 (defun are-seek-teddy2 (text start end lo0 hi0 lo1 hi1 poll)
   "Seek the first offset in [START, END) matching a 2-byte Teddy nibble-LUT fingerprint."
@@ -302,38 +295,24 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
          (scan-end (min (1- end) (the fixnum (1- (length text))))))
     (declare (type fixnum scan-end))
     (when (<= scan-end start) (return-from are-seek-teddy2 nil))
-    (when (and poll (< 0 start scan-end) (zerop (logand start 4095)))
-      (funcall poll))
-    (loop for position of-type fixnum = start then limit
-          while (< position scan-end)
-          for limit of-type fixnum = (if poll (are-poll-chunk-end position scan-end) scan-end)
-          for tail of-type fixnum = position
-          do (when (and probe (typep text 'simple-base-string) (>= (- limit position) 32))
-               (multiple-value-bind (hit rest)
-                   (funcall (the function probe) text position limit lo0 hi0 lo1 hi1)
-                 (when hit (return (the fixnum hit)))
-                 (setf tail (the fixnum rest))))
-             (macrolet ((scan-tail ()
-                          '(loop for idx of-type fixnum from tail below limit
-                            for a = (char-code (char text idx))
-                            for b = (char-code (char text (the fixnum (1+ idx))))
-                            when (and (< a 256) (< b 256)
-                                  (plusp (logand (aref lo0 (logand a 15))
-                                          (aref hi0 (ash a -4))
-                                          (aref lo1 (logand b 15))
-                                          (aref hi1 (ash b -4)))))
-                            return idx)))
-               (let ((hit (etypecase text
-                            (simple-base-string (scan-tail))
-                            ((simple-array character (*)) (scan-tail)))))
-                 (when hit (return hit))))
-             (when (and poll (< limit scan-end)) (funcall poll)))))
+    (are-seek-chunks (text start scan-end poll
+                           :position-var position :limit-var limit :tail-var tail
+                           :probe-cond (and probe (typep text 'simple-base-string))
+                           :probe-call (funcall (the function probe) text position limit lo0 hi0 lo1 hi1))
+      (loop for idx of-type fixnum from tail below limit
+            for a = (char-code (char text idx))
+            for b = (char-code (char text (the fixnum (1+ idx))))
+            when (and (< a 256) (< b 256)
+                      (plusp (logand (aref lo0 (logand a 15))
+                                     (aref hi0 (ash a -4))
+                                     (aref lo1 (logand b 15))
+                                     (aref hi1 (ash b -4)))))
+              return idx))))
 
 (defun are-seek-range-lit (text start end low high lit-code poll)
   "Seek the first offset i in [START, END) with TEXT[i] in [LOW, HIGH] and TEXT[i+1] = LIT-CODE."
   (declare (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 8) low high lit-code)
-           (ignorable low high lit-code)
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((probe *are-vector-probe-range-lit*)
          (use-probe (and probe (typep text 'simple-base-string)
@@ -341,28 +320,15 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
          (scan-end (min (1- end) (the fixnum (1- (length text))))))
     (declare (type fixnum scan-end))
     (when (<= scan-end start) (return-from are-seek-range-lit nil))
-    (when (and poll (< 0 start scan-end) (zerop (logand start 4095)))
-      (funcall poll))
-    (loop for position of-type fixnum = start then limit
-          while (< position scan-end)
-          for limit of-type fixnum = (if poll (are-poll-chunk-end position scan-end) scan-end)
-          for tail of-type fixnum = position
-          do (when (and use-probe (>= (- limit position) 32))
-               (multiple-value-bind (hit rest)
-                   (funcall (the function probe) text position limit low high lit-code)
-                 (when hit (return (the fixnum hit)))
-                 (setf tail (the fixnum rest))))
-             (macrolet ((scan-tail ()
-                          '(loop for idx of-type fixnum from tail below limit
-                            for a = (char-code (char text idx))
-                            for b = (char-code (char text (the fixnum (1+ idx))))
-                            when (and (<= low a high) (= b lit-code))
-                            return idx)))
-               (let ((hit (etypecase text
-                            (simple-base-string (scan-tail))
-                            ((simple-array character (*)) (scan-tail)))))
-                 (when hit (return hit))))
-             (when (and poll (< limit scan-end)) (funcall poll)))))
+    (are-seek-chunks (text start scan-end poll
+                           :position-var position :limit-var limit :tail-var tail
+                           :probe-cond use-probe
+                           :probe-call (funcall (the function probe) text position limit low high lit-code))
+      (loop for idx of-type fixnum from tail below limit
+            for a = (char-code (char text idx))
+            for b = (char-code (char text (the fixnum (1+ idx))))
+            when (and (<= low a high) (= b lit-code))
+              return idx))))
 
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))

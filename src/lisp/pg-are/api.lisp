@@ -1,20 +1,27 @@
 (in-package #:pg-are)
 
 (define-condition regex-error (error)
-  ((pattern :initarg :pattern :reader regex-error-pattern)))
+  ((pattern :initarg :pattern :reader regex-error-pattern))
+  (:documentation "Base condition for pg-are compilation and execution errors.
+REGEX-ERROR-PATTERN returns the source pattern string."))
 
 (define-condition invalid-pattern (regex-error)
   ((diagnostic :initarg :diagnostic :reader invalid-pattern-diagnostic))
+  (:documentation "Signaled when a pattern violates PostgreSQL ARE syntax.
+INVALID-PATTERN-DIAGNOSTIC returns the PostgreSQL-compatible error message.")
   (:report (lambda (condition stream)
              (format stream "Invalid regular expression: ~a"
                      (invalid-pattern-diagnostic condition)))))
 
 (define-condition unsupported-pattern (regex-error) ()
+  (:documentation "Signaled when a valid PostgreSQL ARE exceeds pg-are's supported subset or work limits.")
   (:report (lambda (condition stream)
              (format stream "The Lisp regex engine could not handle ~s"
                      (regex-error-pattern condition)))))
 
 (defstruct (compiled-pattern (:constructor %make-compiled-pattern))
+  "Immutable compiled PostgreSQL ARE produced by COMPILE-PATTERN.
+Safe to share across threads and concurrent matches."
   (source "" :type simple-string :read-only t)
   (boolean-plan nil :read-only t)
   (capture-plan nil :read-only t))
@@ -51,8 +58,12 @@
                                  :anchored-start anchored-start :anchored-end anchored-end)))))
 
 (defun compile-pattern (pattern &key ignore-case (capture t))
-  "Compile a PostgreSQL ARE for repeated use, retaining a copy of PATTERN.
-CAPTURE enables MATCH-SPAN."
+  "Compile a PostgreSQL ARE string into an immutable, thread-safe COMPILED-PATTERN.
+IGNORE-CASE enables C-collation ASCII case folding unless overridden by embedded
+options such as (?c). CAPTURE (default T) also compiles span/first-capture
+extraction for MATCH-SPAN; pass :CAPTURE NIL for Boolean-only MATCH-P use.
+Signals INVALID-PATTERN for syntax errors or UNSUPPORTED-PATTERN if PATTERN
+falls outside pg-are's supported subset."
   (check-type pattern string)
   (let* ((source (coerce (copy-seq pattern) 'simple-string))
          (fixed (or (compile-literal-program source ignore-case)
@@ -78,6 +89,8 @@ CAPTURE enables MATCH-SPAN."
   frontier lookaround-bits capture-bits origins next-origins backref)
 
 (defstruct (workspace (:constructor %make-workspace))
+  "Reusable mutable scratch bound to one COMPILED-PATTERN and subject length cap.
+Create with MAKE-WORKSPACE; use for at most one active match at a time."
   (pattern nil :read-only t)
   (maximum-length 0 :read-only t)
   (boolean-scratch nil :read-only t)
@@ -127,8 +140,11 @@ CAPTURE enables MATCH-SPAN."
                     slots (if repeat-p 512 0) 65536)))))))
 
 (defun make-workspace (pattern maximum-length)
-  "Reserve scratch for PATTERN and subjects up to MAXIMUM-LENGTH characters.
-Use the workspace for only one active match at a time."
+  "Allocate reusable scratch for PATTERN and subjects up to MAXIMUM-LENGTH characters.
+Supplying the resulting WORKSPACE to MATCH-P or MATCH-SPAN avoids per-call
+scratch allocation on simple strings. A workspace belongs to one COMPILED-PATTERN
+and may be used by only one active match at a time; concurrent or nested matches
+must use separate workspaces."
   (check-type pattern compiled-pattern)
   (check-type maximum-length (integer 0 #.(1- array-dimension-limit)))
   (flet ((reserve (plan capture)
@@ -201,12 +217,20 @@ Use the workspace for only one active match at a time."
           (run)))))
 
 (defun match-p (pattern text &key poll workspace)
-  "Return true if compiled PATTERN matches any part of TEXT."
+  "Return generalized boolean true if compiled PATTERN matches anywhere in TEXT.
+POLL, when non-NIL, is a zero-argument callback invoked periodically (at least
+every 4096 characters on long scans); a nonlocal exit from POLL cancels the match.
+WORKSPACE, when supplied, must be created by MAKE-WORKSPACE for PATTERN with a
+capacity >= (LENGTH TEXT) and not currently in use."
   (run-pattern pattern text nil poll workspace))
 
 (defun match-span (pattern text &key poll workspace)
-  "Return the half-open character offsets of the first capture or whole match.
-Return NIL, NIL if there is no match or its first capture did not participate."
+  "Search TEXT for compiled PATTERN and return (VALUES START END) as half-open
+character offsets of the first capturing group (or the whole match if PATTERN
+has no captures), following PostgreSQL leftmost-longest/greedy-vs-non-greedy
+match selection. Returns (VALUES NIL NIL) if there is no match or the first
+capture did not participate. Requires PATTERN to be compiled with :CAPTURE T.
+POLL and WORKSPACE follow the same contracts as MATCH-P."
   (let ((span (make-array 2 :element-type '(unsigned-byte #.sb-vm:n-word-bits))))
     (declare (dynamic-extent span))
     (if (run-pattern pattern text span poll workspace)
