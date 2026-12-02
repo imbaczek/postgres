@@ -10,64 +10,119 @@ input lanes are OR'd with #x20 before range testing."
            (type (unsigned-byte 32) low high))
   ;; The caller checks the subject bounds and the signed lane limits.
   ;; The loop issues a load only when every lane is within those bounds.
-  (macrolet ((scan-loop (lanes load lower-init upper-init greater-than or-mask movemask
+  (macrolet ((scan-loop (lanes sap-ref lower-init upper-init greater-than or-mask and-mask movemask
                          outside-lit transform-op transform-arg)
-               (let ((full-mask (1- (ash 1 lanes))))
-                 `(let ((lower ,lower-init)
-                        (upper ,upper-init))
-                    (declare (optimize (speed 3) (safety 0)))
-                    (loop for index of-type fixnum from start by ,lanes
-                          while (<= index (- end ,lanes))
-                          for raw = ,load
-                          for block = ,(if transform-op `(,transform-op raw ,transform-arg) 'raw)
-                          for outside of-type (unsigned-byte 32) =
-                                                                 (,movemask (,or-mask (,greater-than lower block)
-                                                                                      (,greater-than block upper)))
-                          for mask of-type (unsigned-byte 32) =
-                          ,(if outside-lit 'outside `(logxor ,full-mask outside))
-                          when (plusp mask)
-                            return (values (+ index (1- (integer-length (logand mask (- mask)))))
-                                           index)
-                          finally (return (values nil index))))))
-             (scan (lanes load lower-init upper-init greater-than or-mask movemask
+               (let ((full-mask (1- (ash 1 lanes)))
+                     (stride (* 4 lanes)))
+                 (flet ((load-at (offset)
+                          (let ((raw `(,sap-ref data ,offset)))
+                            (if transform-op `(,transform-op ,raw ,transform-arg) raw)))
+                        (hit-mask (vec)
+                          (if outside-lit
+                              `(,movemask ,vec)
+                              `(logxor ,full-mask (,movemask ,vec)))))
+                   `(let ((lower ,lower-init)
+                          (upper ,upper-init)
+                          (index start)
+                          (limit4 (- end ,stride))
+                          (limit1 (- end ,lanes)))
+                      (declare (type fixnum index limit4 limit1)
+                               (optimize (speed 3) (safety 0)))
+                      (loop while (<= index limit4)
+                            for b0 = ,(load-at 'index)
+                            for b1 = ,(load-at `(+ index ,lanes))
+                            for b2 = ,(load-at `(+ index ,(* 2 lanes)))
+                            for b3 = ,(load-at `(+ index ,(* 3 lanes)))
+                            for o0 = (,or-mask (,greater-than lower b0) (,greater-than b0 upper))
+                            for o1 = (,or-mask (,greater-than lower b1) (,greater-than b1 upper))
+                            for o2 = (,or-mask (,greater-than lower b2) (,greater-than b2 upper))
+                            for o3 = (,or-mask (,greater-than lower b3) (,greater-than b3 upper))
+                            for combined of-type (unsigned-byte 32) =
+                            ,(if outside-lit
+                                 `(,movemask (,or-mask (,or-mask o0 o1) (,or-mask o2 o3)))
+                                 `(,movemask (,and-mask (,and-mask o0 o1) (,and-mask o2 o3))))
+                            when ,(if outside-lit '(plusp combined) `(/= combined ,full-mask))
+                              do (let ((m0 ,(hit-mask 'o0)))
+                                   (declare (type (unsigned-byte 32) m0))
+                                   (when (plusp m0)
+                                     (return-from are-vector-probe
+                                       (values (+ index (1- (integer-length (logand m0 (- m0)))))
+                                               index))))
+                                 (let ((m1 ,(hit-mask 'o1)))
+                                   (declare (type (unsigned-byte 32) m1))
+                                   (when (plusp m1)
+                                     (return-from are-vector-probe
+                                       (values (+ index ,lanes (1- (integer-length (logand m1 (- m1)))))
+                                               (+ index ,lanes)))))
+                                 (let ((m2 ,(hit-mask 'o2)))
+                                   (declare (type (unsigned-byte 32) m2))
+                                   (when (plusp m2)
+                                     (return-from are-vector-probe
+                                       (values (+ index ,(* 2 lanes) (1- (integer-length (logand m2 (- m2)))))
+                                               (+ index ,(* 2 lanes))))))
+                                 (let ((m3 ,(hit-mask 'o3)))
+                                   (declare (type (unsigned-byte 32) m3))
+                                   (return-from are-vector-probe
+                                     (values (+ index ,(* 3 lanes) (1- (integer-length (logand m3 (- m3)))))
+                                             (+ index ,(* 3 lanes)))))
+                            do (incf index ,stride))
+                      (loop while (<= index limit1)
+                            for block = ,(load-at 'index)
+                            for outside of-type (unsigned-byte 32) =
+                                                                   (,movemask (,or-mask (,greater-than lower block)
+                                                                                        (,greater-than block upper)))
+                            for mask of-type (unsigned-byte 32) =
+                            ,(if outside-lit 'outside `(logxor ,full-mask outside))
+                            when (plusp mask)
+                              return (values (+ index (1- (integer-length (logand mask (- mask)))))
+                                             index)
+                            do (incf index ,lanes)
+                            finally (return (values nil index)))))))
+             (scan (lanes sap-ref lower-init upper-init greater-than or-mask and-mask movemask
                     &optional transform-op transform-arg)
                `(if outside-p
-                    (scan-loop ,lanes ,load ,lower-init ,upper-init ,greater-than ,or-mask ,movemask
+                    (scan-loop ,lanes ,sap-ref ,lower-init ,upper-init ,greater-than ,or-mask ,and-mask ,movemask
                                t ,transform-op ,transform-arg)
-                    (scan-loop ,lanes ,load ,lower-init ,upper-init ,greater-than ,or-mask ,movemask
+                    (scan-loop ,lanes ,sap-ref ,lower-init ,upper-init ,greater-than ,or-mask ,and-mask ,movemask
                                nil ,transform-op ,transform-arg))))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
+        (declare (ignorable data))
         (etypecase text
           (simple-base-string
            (cond
              (fold-ascii-p
               (let ((bit (sb-simd-avx2:s8.32-broadcast 32)))
-                (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                (scan 32 sb-simd-avx2:s8.32-sap-ref
                       (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
-                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask
+                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                      sb-simd-avx2:u8.32-movemask
                       sb-simd-avx2:s8.32-or bit)))
              ((<= high 127)
-              (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+              (scan 32 sb-simd-avx2:s8.32-sap-ref
                     (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
-                    sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask))
+                    sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                    sb-simd-avx2:u8.32-movemask))
              (t
               (let ((bias (sb-simd-avx2:s8.32-broadcast -128)))
-                (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                (scan 32 sb-simd-avx2:s8.32-sap-ref
                       (sb-simd-avx2:s8.32-broadcast (- low 128))
                       (sb-simd-avx2:s8.32-broadcast (- high 128))
-                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask
+                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                      sb-simd-avx2:u8.32-movemask
                       sb-simd-avx2:s8.32-xor bias)))))
           ((simple-array character (*))
            (if fold-ascii-p
                (let ((bit (sb-simd-avx2:s32.8-broadcast 32)))
-                 (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+                 (scan 8 sb-simd-avx2:s32.8-sap-ref
                        (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
-                       sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask
+                       sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
+                       sb-simd-avx2:u32.8-movemask
                        sb-simd-avx2:s32.8-or bit))
-               (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+               (scan 8 sb-simd-avx2:s32.8-sap-ref
                      (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
-                     sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask))))))))
+                     sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
+                     sb-simd-avx2:u32.8-movemask))))))))
 
 (defun are-vector-probe-literals (text start end c0 c1 c2 c3)
   "Return the first offset matching any of C0..C3, or NIL and the first unscanned offset.

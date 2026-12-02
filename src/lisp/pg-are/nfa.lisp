@@ -1585,7 +1585,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                         previous-code previous-active previous-following
                         active start-position uppercase other-uppercase leading second range))
     (when (and req
-               (or (not leading) (>= (length req) 2))
+               (or (and (not leading) (not range)) (>= (length req) 2))
                (not (are-literal-find text req 0 (length req) fold nil nil poll)))
       (return-from are-nfa-match-core nil))
     ;; For assertion-free programs on longer subjects, use a stack-local 64-state
@@ -1806,7 +1806,7 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
              (ignorable initial length active atoms next classes ascii-accept assertions fold shorter anchored
                         seek-p range leading second uppercase other-uppercase))
     (when (and req
-               (or (not leading) (>= (length req) 2))
+               (or (and (not leading) (not range)) (>= (length req) 2))
                (not (are-literal-find text req 0 (length req) fold nil nil poll subject-start subject-end)))
       (return-from are-nfa-find nil))
     (flet ((uniform-origin-p (bits)
