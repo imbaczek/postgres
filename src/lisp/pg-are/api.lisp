@@ -42,12 +42,13 @@ Safe to share across threads and concurrent matches."
       (cons (or primary secondary) (when primary secondary)))))
 
 (defstruct literal-program
-  (pattern "" :read-only t)
-  (first 0 :read-only t)
-  (last 0 :read-only t)
+  (pattern "" :type simple-string :read-only t)
+  (first 0 :type fixnum :read-only t)
+  (last 0 :type fixnum :read-only t)
   (fold nil :read-only t)
   (anchored-start nil :read-only t)
-  (anchored-end nil :read-only t))
+  (anchored-end nil :read-only t)
+  (packed nil :type (or null (unsigned-byte 64)) :read-only t))
 
 (defun compile-literal-program (source ignore-case &optional newline-stop newline-anchor expanded)
   (multiple-value-bind (first last fold anchored-start anchored-end)
@@ -55,7 +56,17 @@ Safe to share across threads and concurrent matches."
     (cond ((stringp first) (error 'invalid-pattern :pattern source :diagnostic first))
           (first
            (make-literal-program :pattern source :first first :last last :fold fold
-                                 :anchored-start anchored-start :anchored-end anchored-end)))))
+                                 :anchored-start anchored-start :anchored-end anchored-end
+                                 :packed
+                                 #+(and little-endian 64-bit)
+                                 (when (and (not (or fold anchored-start anchored-end))
+                                            (<= 2 (- last first) 8)
+                                            (loop for index from first below last
+                                                  always (< (char-code (char source index)) 128)))
+                                   (loop for index from first below last
+                                         for shift from 0 by 8
+                                         sum (ash (char-code (char source index)) shift)))
+                                 #-(and little-endian 64-bit) nil)))))
 
 (defun compile-pattern (pattern &key ignore-case (capture t))
   "Compile a PostgreSQL ARE string into an immutable, thread-safe COMPILED-PATTERN.
@@ -92,7 +103,7 @@ falls outside pg-are's supported subset."
   "Reusable mutable scratch bound to one COMPILED-PATTERN and subject length cap.
 Create with MAKE-WORKSPACE; use for at most one active match at a time."
   (pattern nil :read-only t)
-  (maximum-length 0 :read-only t)
+  (maximum-length 0 :type fixnum :read-only t)
   (boolean-scratch nil :read-only t)
   (capture-scratch nil :read-only t)
   busy-p)
@@ -106,11 +117,12 @@ Create with MAKE-WORKSPACE; use for at most one active match at a time."
            (if context (* (1+ maximum-length) (length (are-program-lookarounds context))) 0)))
     (typecase program
       (are-nfa
-       (make-execution-scratch
-        :frontier (fixnums (are-lookaround-frontier-size program))
-        :lookaround-bits (bits (lookaround-size program))
-        :origins (when capture (fixnums +are-nfa-states+))
-        :next-origins (when capture (fixnums +are-nfa-states+))))
+       (when (or capture (are-nfa-lookarounds program))
+         (make-execution-scratch
+          :frontier (fixnums (are-lookaround-frontier-size program))
+          :lookaround-bits (bits (lookaround-size program))
+          :origins (when capture (fixnums +are-nfa-states+))
+          :next-origins (when capture (fixnums +are-nfa-states+)))))
       (are-wide-nfa
        (make-execution-scratch
         :frontier (fixnums (max (are-lookaround-frontier-size program)
@@ -186,35 +198,60 @@ must use separate workspaces."
        (are-capture-sequence-exec program text span poll assertions
                                   (when scratch (execution-scratch-backref scratch)))))))
 
-(defun run-pattern (pattern text span poll workspace)
-  (check-type pattern compiled-pattern)
-  (check-type text string)
+(declaim (inline check-workspace run-pattern))
+
+(defun check-workspace (workspace pattern text)
+  (declare (type string text))
   (when workspace
     (check-type workspace workspace)
     (unless (and (eq (workspace-pattern workspace) pattern)
                  (<= (length text) (workspace-maximum-length workspace))
                  (not (workspace-busy-p workspace)))
-      (error "The regex workspace is busy or does not fit this pattern and subject.")))
+      (error "The regex workspace is busy or does not fit this pattern and subject."))))
+
+(defun run-pattern (pattern text span poll workspace)
+  (check-type pattern compiled-pattern)
+  (check-type text string)
+  (check-workspace workspace pattern text)
   (let ((plan (if span (compiled-pattern-capture-plan pattern) (compiled-pattern-boolean-plan pattern)))
-        (scratch (when workspace
-                   (if span (workspace-capture-scratch workspace) (workspace-boolean-scratch workspace))))
         (subject (if (simple-string-p text) text (coerce text 'simple-string))))
     (unless plan
       (error "MATCH-SPAN requires a pattern compiled with :CAPTURE T."))
-    (flet ((run ()
-             (multiple-value-bind (matched handled)
-                 (run-program (car plan) subject span poll (car scratch))
-               (when handled (return-from run-pattern matched)))
-             (when (cdr plan)
+    ;; These bounded boolean paths use no scratch and cannot call user code.
+    ;; Validate a supplied workspace first, even though neither path uses it.
+    (when (and (not (or poll span)) (< (length subject) 128))
+      (let ((program (car plan)))
+        #+(and little-endian 64-bit)
+        (when (and (literal-program-p program) (typep subject 'simple-base-string)
+                   (literal-program-packed program))
+          (return-from run-pattern
+            (are-short-literal-find subject 0 (length subject) (literal-program-packed program)
+                                    (- (literal-program-last program)
+                                       (literal-program-first program)))))
+        (when (and (are-nfa-p program) (are-nfa-dfa program)
+                   (not (are-nfa-literal-run program)))
+          (return-from run-pattern (are-small-dfa-match-p program subject)))))
+    (let ((scratch (when workspace
+                     (if span (workspace-capture-scratch workspace)
+                         (workspace-boolean-scratch workspace)))))
+      (flet ((run ()
                (multiple-value-bind (matched handled)
-                   (run-program (cdr plan) subject span poll (cdr scratch))
-                 (when handled (return-from run-pattern matched))))
-             (error 'unsupported-pattern :pattern (compiled-pattern-source pattern))))
-      (if workspace
-          (unwind-protect
-               (progn (setf (workspace-busy-p workspace) t) (run))
-            (setf (workspace-busy-p workspace) nil))
-          (run)))))
+                   (run-program (car plan) subject span poll (car scratch))
+                 (when handled (return-from run-pattern matched)))
+               (when (cdr plan)
+                 (multiple-value-bind (matched handled)
+                     (run-program (cdr plan) subject span poll (cdr scratch))
+                   (when handled (return-from run-pattern matched))))
+               (error 'unsupported-pattern :pattern (compiled-pattern-source pattern))))
+        ;; Scratch-free executions without callbacks never touch the workspace
+        ;; after validation.
+        (if (and workspace (or poll (car scratch) (cdr scratch)))
+            (unwind-protect
+                 (progn (setf (workspace-busy-p workspace) t) (run))
+              (setf (workspace-busy-p workspace) nil))
+            (run))))))
+
+(declaim (inline match-p match-span))
 
 (defun match-p (pattern text &key poll workspace)
   "Return generalized boolean true if compiled PATTERN matches anywhere in TEXT.
@@ -231,6 +268,15 @@ has no captures), following PostgreSQL leftmost-longest/greedy-vs-non-greedy
 match selection. Returns (VALUES NIL NIL) if there is no match or the first
 capture did not participate. Requires PATTERN to be compiled with :CAPTURE T.
 POLL and WORKSPACE follow the same contracts as MATCH-P."
+  #+(and little-endian 64-bit)
+  (when (and (not poll) (typep pattern 'compiled-pattern)
+             (typep text 'simple-base-string) (< (length text) 128))
+    (let ((program (car (compiled-pattern-capture-plan pattern))))
+      (when (are-nfa-p program)
+        (let ((run (are-nfa-literal-run program)))
+          (when (and run (not (are-literal-run-assertion run)))
+            (check-workspace workspace pattern text)
+            (return-from match-span (are-match-literal-run run text)))))))
   (let ((span (make-array 2 :element-type '(unsigned-byte #.sb-vm:n-word-bits))))
     (declare (dynamic-extent span))
     (if (run-pattern pattern text span poll workspace)

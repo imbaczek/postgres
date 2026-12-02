@@ -550,6 +550,15 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (rev-prefix nil :read-only t)
   (suffix nil :read-only t))
 
+(defstruct are-literal-run
+  (prefix "" :type simple-base-string :read-only t)
+  (suffix "" :type simple-base-string :read-only t)
+  (anchor 0 :type (unsigned-byte 64) :read-only t)
+  (anchor-width 0 :type fixnum :read-only t)
+  (low 0 :type (unsigned-byte 8) :read-only t)
+  (high 0 :type (unsigned-byte 8) :read-only t)
+  suffix-anchor capture assertion)
+
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
   (atoms #() :type (simple-array (unsigned-byte 32) (*)) :read-only t)
@@ -567,8 +576,10 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (leading-bytes nil :type (or null (simple-array (unsigned-byte 8) (8))) :read-only t)
   (required-literal nil :type (or null simple-string) :read-only t)
   (literal-anchor nil :read-only t)
+  (literal-run nil :type (or null are-literal-run) :read-only t)
   (alt-triples nil :type (or null simple-vector) :read-only t)
   (teddy2 nil :type (or null simple-vector) :read-only t)
+  (dfa nil :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
   (lookarounds nil :read-only t)
@@ -667,6 +678,56 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
           result
           (list :sequence result)))))
 
+#+(and little-endian 64-bit)
+(defun are-build-literal-run (tree)
+  "Recognize two literal delimiters around a single required ASCII range run."
+  ;; Both delimiter edges must be outside the range.  Thus a run cannot
+  ;; consume either edge, and its maximal extent fixes the match for a given
+  ;; delimiter occurrence.  Searching the longer delimiter reduces probes;
+  ;; the complete delimiter is still checked after the packed anchor hits.
+  (when (and (consp tree) (eq (first tree) :sequence))
+    (let* ((nodes (rest tree))
+           (split (position-if-not #'integerp nodes))
+           (group (and split (nth split nodes)))
+           (capture (and (consp group) (eq (first group) :capture)))
+           (body (if capture (second group) group)))
+      (when (and split (plusp split) (consp body))
+        (when (and (eq (first body) :sequence) (null (cddr body)))
+          (setf body (second body)))
+        (when (and (consp body) (eq (first body) :repeat)
+                   (eql (third body) 1) (null (fourth body)))
+          (let* ((atom (second body))
+                 (prefix (subseq nodes 0 split))
+                 (suffix (nthcdr (1+ split) nodes))
+                 (assertion (and (null (cdr suffix)) (consp (first suffix))
+                                 (eq (first (first suffix)) :lookaround)
+                                 (eq (second (first suffix)) :ahead))))
+            (when assertion
+              (let ((look (third (first suffix))))
+                (setf suffix (when (and (consp look) (eq (first look) :sequence))
+                               (rest look)))))
+            (multiple-value-bind (low high)
+                (cond ((integerp atom) (are-fixed-atom-range atom))
+                      ((and (consp atom) (eq (first atom) :class)
+                            (null (second atom)) (= (length (third atom)) 1))
+                       (let ((range (svref (third atom) 0)))
+                         (values (car range) (cdr range)))))
+              (when (and low (< high 128) suffix
+                         (every (lambda (code) (typep code '(integer 0 127))) prefix)
+                         (every (lambda (code) (typep code '(integer 0 127))) suffix)
+                         (not (<= low (car (last prefix)) high))
+                         (not (<= low (first suffix) high)))
+                (let* ((suffix-anchor (> (length suffix) (length prefix)))
+                       (anchor (if suffix-anchor suffix prefix))
+                       (width (min 8 (length anchor))))
+                  (make-are-literal-run
+                   :prefix (map 'simple-base-string #'code-char prefix)
+                   :suffix (map 'simple-base-string #'code-char suffix)
+                   :anchor (loop for code in (last anchor width)
+                                 for shift from 0 by 8 sum (ash code shift))
+                   :anchor-width width :low low :high high
+                   :suffix-anchor suffix-anchor :capture capture :assertion assertion))))))))))
+
 (defun are-compile-nfa (pattern ignore-case &optional capture-p wide-p mandatory-capture-p)
   "Compile a pattern into a reusable NFA, or return NIL for fallback.
 Small state sets fit in registers. WIDE-P allows larger programs."
@@ -683,10 +744,13 @@ Small state sets fit in registers. WIDE-P allows larger programs."
         ;; Keep recursive compiler passes bounded for trees with choices.
         (setf tree (are-collapse-deep-groups tree nil)))
       (when (and tree (or (not mandatory-capture-p) (are-nfa-first-capture-mandatory-p tree)))
-        (if has-lookarounds
-            (multiple-value-bind (resolved lookarounds valid) (are-prepare-lookarounds tree fold wide-p)
-              (when valid (are-build-nfa resolved fold capture-p lookarounds wide-p)))
-            (are-build-nfa tree fold capture-p nil wide-p))))))
+        (let ((literal-run #+(and little-endian 64-bit)
+                           (unless fold (are-build-literal-run tree))
+                           #-(and little-endian 64-bit) nil))
+          (if has-lookarounds
+              (multiple-value-bind (resolved lookarounds valid) (are-prepare-lookarounds tree fold wide-p)
+                (when valid (are-build-nfa resolved fold capture-p lookarounds wide-p t literal-run)))
+              (are-build-nfa tree fold capture-p nil wide-p t literal-run)))))))
 
 (defun are-nfa-character-alternation (branches fold)
   "Compile alternatives of literals and positive bracket classes to one atom."
@@ -1249,7 +1313,85 @@ are marked so the SIMD scan handles (?i) alternations without per-byte folding."
                          (mark lo1 hi1 (- c1 32) bit))))))
         (vector lo0 hi0 lo1 hi1)))))
 
-(defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t))
+(declaim (inline are-nfa-step-ascii))
+
+(defun are-build-small-dfa (initial atoms next classes ascii-accept fold)
+  "Build the transition table for a small, unanchored, assertion-free NFA.
+State offsets index rows directly. The last column also covers every code
+beyond the table, since no consuming atom can distinguish those codes."
+  (declare (notinline are-nfa-step-ascii))
+  (let ((maximum 127)
+        (boundaries (make-array 2048 :element-type 'bit :initial-element 0))
+        (class-ranges 0))
+    (setf (sbit boundaries 0) 1
+          (sbit boundaries 128) 1)
+    (flet ((record (low high)
+             (when (>= high 2047)
+               (return-from are-build-small-dfa nil))
+             (when (>= high 128)
+               (setf maximum (max maximum high)
+                     (sbit boundaries (max low 128)) 1
+                     (sbit boundaries (1+ high)) 1))))
+      (loop for index from 1 below (length atoms)
+            for atom = (aref atoms index)
+            do (cond ((= atom +are-nfa-class+)
+                      (let ((ranges (second (svref classes index))))
+                        (when (> (incf class-ranges (length ranges)) +are-compile-work-limit+)
+                          (return-from are-build-small-dfa nil))
+                        (loop for range across ranges
+                              do (record (car range) (cdr range)))))
+                     ((< atom char-code-limit)
+                      (record atom atom)))))
+    ;; Transition results are constant between two character boundaries.
+    ;; Compute each once per state and fill the corresponding table cells.
+    (loop for code from 1 below 128
+          unless (= (aref ascii-accept code) (aref ascii-accept (1- code)))
+            do (setf (sbit boundaries code) 1))
+    ;; Bound both compilation and the 16-bit row offsets. If the reachable
+    ;; state set exceeds 32 rows, leave the NFA as the execution fallback.
+    (let* ((columns (max 256 (+ maximum 2)))
+           (edges (loop for code below columns
+                        when (= 1 (sbit boundaries code))
+                          collect code into edges
+                        finally (return (nconc edges (list columns)))))
+           (limit 32)
+           (states (make-array limit :element-type 'fixnum))
+           (rows (make-array limit))
+           (count 1))
+      ;; A non-ASCII transition can walk every active class interval.
+      ;; Bound that work per row before building the optional table.
+      (when (> (* (1- (count-if (lambda (edge) (>= edge 128)) edges))
+                  (+ (length atoms) class-ranges))
+               +are-compile-work-limit+)
+        (return-from are-build-small-dfa nil))
+      (setf (aref states 0) initial)
+      (loop for id from 0
+            while (< id count)
+            for active = (aref states id)
+            for row = (make-array columns :element-type '(unsigned-byte 16))
+            do (setf (aref rows id) row)
+               (loop for (code end) on edges
+                     while end
+                     do (let* ((following (if (< code 128)
+                                              (are-nfa-step-ascii active code next ascii-accept)
+                                              (are-nfa-step active code atoms next classes fold)))
+                               (state (logior following initial))
+                               (entry
+                                 (if (logbitp 0 following)
+                                     #xffff
+                                     (let ((index (position state states :end count)))
+                                       (unless index
+                                         (when (= count limit) (return-from are-build-small-dfa nil))
+                                         (setf index count (aref states count) state)
+                                         (incf count))
+                                       (* index columns)))))
+                          (fill row entry :start code :end end))))
+      (let ((table (make-array (* count columns) :element-type '(unsigned-byte 16))))
+        (dotimes (id count)
+          (replace table (aref rows id) :start1 (* id columns)))
+        (cons columns table)))))
+
+(defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t) literal-run)
   (let ((states (make-array +are-nfa-states+))
         (count 1)
         (remaining-build-steps +are-compile-work-limit+))
@@ -1368,8 +1510,12 @@ are marked so the SIMD scan handles (?i) alternations without per-byte folding."
                                   :leading-bytes leading-bytes
                                   :required-literal (values (are-tree-required-literal tree))
                                   :literal-anchor literal-anchor
+                                  :literal-run literal-run
                                   :alt-triples alt-triples
                                   :teddy2 teddy2
+                                  :dfa (when (and anchor-p wide-p (not capture-p)
+                                                  (zerop assertions) (not (logbitp 0 initial)))
+                                         (are-build-small-dfa initial atoms next classes ascii-accept fold))
                                   :classes classes :assertions assertions :fold fold
                                   :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
                                   :capture-plan plan :lookarounds lookarounds
@@ -1680,7 +1826,6 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                     (aref span 1) (- best-end (are-wide-nfa-span-suffix program)))
               t))))))
 
-(declaim (inline are-nfa-step-ascii))
 (defun are-nfa-step-ascii (active code next ascii-accept)
   "Collect the destinations of every active state matching ASCII CODE."
   (declare (type (integer 0 #.most-positive-fixnum) active)
@@ -3182,26 +3327,165 @@ A right-hand state retains only the best split reaching it at the current offset
                (run buffer)))
             (t (run (make-array needed :element-type 'bit)))))))
 
+#+(and little-endian 64-bit)
+(declaim (inline are-short-range-run-end)
+         (ftype (function (simple-base-string fixnum fixnum (unsigned-byte 8) (unsigned-byte 8))
+                          (values fixnum &optional))
+                are-short-range-run-end))
+
+#+(and little-endian 64-bit)
+(defun are-short-range-run-end (text start end low high)
+  "Find the end of a short positive ASCII range run."
+  (declare (type simple-base-string text)
+           (type fixnum start end)
+           (type (unsigned-byte 8) low high)
+           (optimize (speed 3) (safety 0)))
+  (let ((bits #x8080808080808080)
+        (lower (* #x0101010101010101 low))
+        (upper (* #x0101010101010101 high)))
+    (declare (type (unsigned-byte 64) lower upper))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text)))
+        (loop for index of-type fixnum from start by 8
+              while (<= index (- end 8))
+              for word = (sb-sys:sap-ref-64 data index)
+              for outside of-type (unsigned-byte 64) =
+                                                     (logand bits
+                                                             (logior word (lognot
+                                                                           (logand (- (logior word bits) lower)
+                                                                                   (- (logior upper bits)
+                                                                                      (logand word #x7f7f7f7f7f7f7f7f))))))
+              when (plusp outside)
+                return (+ index (ash (1- (integer-length (logand outside (- outside)))) -3))
+              finally (return (or (loop for tail of-type fixnum from index below end
+                                        unless (<= low (char-code (char text tail)) high)
+                                          return tail)
+                                  end)))))))
+
+#+(and little-endian 64-bit)
+(defun are-match-literal-run (plan text)
+  "Match a required range run bounded by literal strings on a short subject."
+  ;; Occurrences are visited in subject order.  With the suffix as anchor,
+  ;; scan backwards to the beginning of its maximal run; with the prefix,
+  ;; scan forwards to its end.  The disjoint delimiter edges make these the
+  ;; only possible run bounds and preserve the leftmost match and capture.
+  (declare (type are-literal-run plan) (type simple-base-string text)
+           (optimize (speed 3)))
+  (let* ((prefix (are-literal-run-prefix plan))
+         (suffix (are-literal-run-suffix plan))
+         (before (length prefix))
+         (after (length suffix))
+         (length (length text))
+         (width (are-literal-run-anchor-width plan))
+         (packed (are-literal-run-anchor plan))
+         (low (are-literal-run-low plan))
+         (high (are-literal-run-high plan)))
+    (flet ((found (start end)
+             (declare (type fixnum start end))
+             (return-from are-match-literal-run
+               (if (are-literal-run-capture plan)
+                   (values start end)
+                   (values (- start before) (+ end after))))))
+      (if (are-literal-run-suffix-anchor plan)
+          (loop with displacement of-type fixnum = (- after width)
+                for position of-type fixnum = (+ before displacement 1) then (1+ hit)
+                for hit of-type (or null fixnum) = (are-short-literal-find text position length packed width)
+                while hit
+                for end of-type fixnum = (- hit displacement)
+                when (or (zerop displacement)
+                         (string= suffix text :start2 end :end2 (+ end after)))
+                  do (let ((start
+                             (loop for index of-type fixnum downfrom (1- end) to before
+                                   while (<= low (char-code (char text index)) high)
+                                   finally (return (1+ index)))))
+                       (declare (type fixnum start))
+                       (when (and (< start end)
+                                  (string= prefix text :start2 (- start before) :end2 start))
+                         (found start end))))
+          (loop with displacement of-type fixnum = (- before width)
+                for position of-type fixnum = displacement then (1+ hit)
+                for hit of-type (or null fixnum) =
+                                                 (are-short-literal-find text position (max 0 (- length after 1)) packed width)
+                while hit
+                for start of-type fixnum = (+ hit width)
+                when (or (zerop displacement)
+                         (string= prefix text :start2 (- start before) :end2 start))
+                  do (let ((end (are-short-range-run-end text start length low high)))
+                       (declare (type fixnum end))
+                       (when (and (< start end) (<= (+ end after) length)
+                                  (if (= after 1)
+                                      (char= (char suffix 0) (char text end))
+                                      (string= suffix text :start2 end :end2 (+ end after))))
+                         (found start end))))))
+    (values nil nil)))
+
+(defun are-small-dfa-match-p (program text)
+  "Search a short subject using the prepared transition table."
+  (declare (type are-nfa program) (type simple-string text) (optimize (speed 3)))
+  (let* ((dfa (are-nfa-dfa program))
+         (start 0)
+         (teddy (are-nfa-teddy2 program))
+         (length (length text))
+         (last-code (1- (the fixnum (car dfa))))
+         (transitions (the (simple-array (unsigned-byte 16) (*)) (cdr dfa))))
+    (declare (type (integer 0 2047) last-code) (type fixnum start))
+    (when (and teddy (typep text 'simple-base-string) (>= length 17))
+      (let* ((short (< length 33))
+             (probe (if short *are-vector-probe-short-teddy2* *are-vector-probe-teddy2*))
+             (end (1- length)))
+        (when probe
+          (let ((hit (if short
+                         (funcall probe text end teddy)
+                         (funcall probe text 0 end
+                                  (svref teddy 0) (svref teddy 1) (svref teddy 2) (svref teddy 3)))))
+            (unless hit (return-from are-small-dfa-match-p nil))
+            (setf start (the fixnum hit))))))
+    (macrolet ((scan (table code)
+                 `(loop with state of-type (unsigned-byte 16) = 0
+                        for position of-type fixnum from start below length
+                        for code of-type (unsigned-byte 32) = (char-code (char text position))
+                        do (setf state (aref ,table (+ state ,code)))
+                          thereis (= state #xffff))))
+      (etypecase text
+        (simple-base-string (scan transitions code))
+        ((simple-array character (*)) (scan transitions (min code last-code)))))))
+
 (defun are-nfa-match-p (program text poll &optional lookaround-workspace assertion-frontier)
   "Test for any match in an immutable compiled program."
   ;; Boolean matching may search for a substring, so only an absolute-span
   ;; run can be tested directly against the whole text.
-  (cond ((are-nfa-delimited-runs program)
-         (not (null (are-delimited-run-split (are-nfa-delimited-runs program) text poll))))
-        ((and (are-nfa-absolute-span-p program) (not (are-nfa-lookarounds program)))
-         (are-nfa-matches-range-p program text 0 (length text) poll))
-        ((and (are-nfa-lookarounds program)
-              (not (are-nfa-anchored-start-p program))
-              (>= (length text) 64)
-              (are-nfa-required-literal program)
-              (let ((req (are-nfa-required-literal program)))
-                (not (are-literal-find text req 0 (length req) (are-nfa-fold program) nil nil poll))))
-         nil)
-        (t (call-with-are-lookarounds (are-nfa-lookarounds program) text poll lookaround-workspace
-                                      (lambda () (are-nfa-match-core program text poll)) assertion-frontier))))
+  (cond
+    #+(and little-endian 64-bit)
+    ((and (not poll) (< (length text) 128) (typep text 'simple-base-string)
+          (are-nfa-literal-run program))
+     (not (null (are-match-literal-run (are-nfa-literal-run program) text))))
+    ((and (not poll) (< (length text) 256) (are-nfa-dfa program))
+     (are-small-dfa-match-p program text))
+    ((are-nfa-delimited-runs program)
+     (not (null (are-delimited-run-split (are-nfa-delimited-runs program) text poll))))
+    ((and (are-nfa-absolute-span-p program) (not (are-nfa-lookarounds program)))
+     (are-nfa-matches-range-p program text 0 (length text) poll))
+    ((and (are-nfa-lookarounds program)
+          (not (are-nfa-anchored-start-p program))
+          (>= (length text) 64)
+          (are-nfa-required-literal program)
+          (let ((req (are-nfa-required-literal program)))
+            (not (are-literal-find text req 0 (length req) (are-nfa-fold program) nil nil poll))))
+     nil)
+    (t (call-with-are-lookarounds (are-nfa-lookarounds program) text poll lookaround-workspace
+                                  (lambda () (are-nfa-match-core program text poll)) assertion-frontier))))
 
 (defun are-nfa-extract (program text span poll &optional origins next-origins lookaround-workspace assertion-frontier)
   "Store the selected capture offsets, using supplied scratch arrays when present."
+  #+(and little-endian 64-bit)
+  (let ((run (are-nfa-literal-run program)))
+    (when (and run (not (are-literal-run-assertion run)) (not poll)
+               (< (length text) 128) (typep text 'simple-base-string))
+      (return-from are-nfa-extract
+        (multiple-value-bind (start end) (are-match-literal-run run text)
+          (when start
+            (setf (aref span 0) start (aref span 1) end)
+            t)))))
   (when (and (are-nfa-lookarounds program)
              (not (are-nfa-anchored-start-p program))
              (>= (length text) 64)

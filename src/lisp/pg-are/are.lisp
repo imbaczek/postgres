@@ -113,12 +113,15 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-teddy2* nil
   "The optional 2-byte AVX2 Teddy nibble-LUT scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-short-teddy2* nil
+  "Optional 16-lane Teddy scan for base strings shorter than an AVX2 block.")
+
 (defvar *are-vector-probe-range-lit* nil
   "The optional AVX2 range+literal pair scanner, installed only on a CPU that supports it.")
 
 (declaim (type (or null function) *are-vector-probe-range-lit*))
 
-(declaim (type (or null function) *are-vector-probe-teddy2*))
+(declaim (type (or null function) *are-vector-probe-teddy2* *are-vector-probe-short-teddy2*))
 
 (declaim (type (or null function) *are-vector-probe-two-triples*))
 
@@ -329,6 +332,69 @@ or NIL."
             for b = (char-code (char text (the fixnum (1+ idx))))
             when (and (<= low a high) (= b lit-code))
               return idx))))
+
+#+(and little-endian 64-bit)
+(declaim (inline are-short-literal-find)
+         (ftype (function (simple-base-string fixnum fixnum (unsigned-byte 64) (integer 1 8))
+                          (values (or null fixnum) &optional))
+                are-short-literal-find))
+
+#+(and little-endian 64-bit)
+(defun are-short-literal-find (text start end packed width)
+  "Search a short base-string slice for a packed literal of up to eight bytes."
+  (declare (type simple-base-string text)
+           (type (unsigned-byte 64) packed)
+           (type fixnum start end)
+           (type (integer 1 8) width)
+           (optimize (speed 3) (safety 0)))
+  (let* ((ones #x0101010101010101)
+         (highs #x8080808080808080)
+         (first (* ones (logand packed #xff)))
+         (mask (ldb (byte (* width 8) 0) #xffffffffffffffff))
+         (limit (- end width))
+         (last-word (- end 8)))
+    ;; The zero-byte test is a candidate filter: subtraction may also mark
+    ;; a neighbouring byte, so compare the complete literal at every hit.
+    ;; The overlapping last load stays within END; FIRST-BIT excludes lanes
+    ;; already scanned, and LIMIT excludes starts without WIDTH bytes.
+    (declare (type (unsigned-byte 64) first mask)
+             (type fixnum limit last-word))
+    (when (< end 8)
+      (return-from are-short-literal-find
+        (loop for index of-type fixnum from start to limit
+              when (loop for byte of-type fixnum below width
+                         always (= (ldb (byte 8 (* byte 8)) packed)
+                                   (char-code (char text (+ index byte)))))
+                return index)))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text)))
+        (flet ((check-block (base first-bit)
+                 (declare (type fixnum base) (type (integer 0 56) first-bit))
+                 (let* ((block (logxor (sb-sys:sap-ref-64 data base) first))
+                        (candidates
+                          (logand (ldb (byte 64 0) (- block ones))
+                                  (lognot block) highs
+                                  (ldb (byte 64 0) (ash #xffffffffffffffff first-bit)))))
+                   (declare (type (unsigned-byte 64) candidates))
+                   (loop while (plusp candidates)
+                         for lane = (ash (1- (integer-length (logand candidates (- candidates)))) -3)
+                         for index of-type fixnum = (+ base lane)
+                         while (<= index limit)
+                         for word of-type (unsigned-byte 64) =
+                                                             (if (<= index last-word)
+                                                                 (sb-sys:sap-ref-64 data index)
+                                                                 (ash (sb-sys:sap-ref-64 data last-word) (* (- last-word index) 8)))
+                         when (= packed (logand mask word))
+                           do (return-from are-short-literal-find index)
+                         do (setf candidates (logand candidates (1- candidates)))))))
+          (declare (inline check-block))
+          (loop with full-limit of-type fixnum = (min limit last-word)
+                for index of-type fixnum from start by 8
+                while (<= index full-limit)
+                do (check-block index 0)
+                finally (when (<= index limit)
+                          (check-block last-word (* (- index last-word) 8))))))))
+  nil)
 
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))
@@ -1098,6 +1164,14 @@ Return its width and anchors, or NIL if another matcher must handle it."
 (defvar *are-vector-probe* nil
   "The optional vector scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-fixed-ranges* nil
+  "Optional SIMD search for an unanchored sequence of positive ASCII ranges.")
+
+(defvar *are-vector-match-fixed-prefix* nil
+  "Optional SIMD comparison of an ASCII range sequence at offset zero.")
+
+(declaim (type (or null function) *are-vector-probe-fixed-ranges* *are-vector-match-fixed-prefix*))
+
 (declaim (type (or null function) *are-vector-probe-literals*))
 
 (declaim (ftype (function (character simple-string fixnum fixnum (or null function)
@@ -1249,6 +1323,27 @@ Return its width and anchors, or NIL if another matcher must handle it."
                   do (if (minusp lit1-pos)
                          (setf lit1-pos i lit1-code atom)
                          (setf lit2-pos i lit2-code atom))))
+        (when (and *are-vector-probe-fixed-ranges* seek-p (minusp lit1-pos)
+                   (not (or fold anchored-start anchored-end))
+                   (<= 3 width 32) (typep text 'simple-base-string)
+                   (loop for index of-type fixnum below width
+                         always (are-fixed-atom-range (aref atoms index))))
+          ;; The vector loop checks the whole sequence at 32 possible starts
+          ;; at once. Keep the scalar search for the last partial block.
+          (loop for begin of-type fixnum = start then chunk-end
+                for chunk-end of-type fixnum = (if poll
+                                                   (are-poll-chunk-end begin candidate-end)
+                                                   candidate-end)
+                do (when (and poll (zerop (logand begin 4095))) (funcall poll))
+                   (multiple-value-bind (hit next)
+                       (funcall *are-vector-probe-fixed-ranges* text begin chunk-end atoms width)
+                     (declare (type (or null fixnum) hit) (type fixnum next))
+                     (when hit (return-from are-fixed-find-core (values hit (+ hit width))))
+                     (loop for offset of-type fixnum from next below chunk-end
+                           unless (are-fixed-mismatch text offset atoms width nil nil)
+                             do (return-from are-fixed-find-core (values offset (+ offset width)))))
+                until (= chunk-end candidate-end))
+          (return-from are-fixed-find-core nil))
         (let* ((pair-p (and (>= lit2-pos 0) *are-vector-probe-pair*))
                (leading (when (>= lit1-pos 0) (code-char lit1-code)))
                (uppercase (are-leading-uppercase leading fold))
@@ -1338,7 +1433,8 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (defstruct are-fixed-program
   (atoms (make-array 0 :element-type '(unsigned-byte 32)) :type (simple-array (unsigned-byte 32) (*)))
-  width fold anchored-start anchored-end captures capture-start capture-end)
+  width fold anchored-start anchored-end captures capture-start capture-end
+  (prefix-ranges nil :read-only t))
 
 (defun are-fixed-match-ascii-p (program bytes start end poll)
   "Match a compiled fixed-width sequence in an already validated ASCII span."
@@ -1372,6 +1468,18 @@ Return its width and anchors, or NIL if another matcher must handle it."
                                             (are-fixed-bracket-union-p atom folded atoms)
                                             (are-fixed-atom-p atom folded))))))))
 
+(defun are-fixed-prefix-ranges (atoms width)
+  "Prepare the per-position ASCII bounds for an anchored vector comparison."
+  (let ((bounds (make-array 64 :element-type '(unsigned-byte 8))))
+    (loop for index below width
+          for atom = (aref atoms index)
+          do (multiple-value-bind (low high) (are-fixed-atom-range atom)
+               (unless (and high (< high 128))
+                 (return-from are-fixed-prefix-ranges nil))
+               (setf (aref bounds index) low
+                     (aref bounds (+ index 32)) high)))
+    bounds))
+
 (defun are-compile-fixed-program (pattern ignore-case &optional newline-stop newline-anchor expanded)
   (when (<= (length pattern) 256)
     (multiple-value-bind (first syntax fold newline-stop newline-anchor expanded)
@@ -1385,7 +1493,12 @@ Return its width and anchors, or NIL if another matcher must handle it."
               (make-are-fixed-program
                :atoms (copy-seq atoms) :width width :fold fold :anchored-start anchored-start
                :anchored-end anchored-end :captures captures :capture-start capture-start
-               :capture-end capture-end))))))))
+               :capture-end capture-end
+               :prefix-ranges
+               (when (and *are-vector-match-fixed-prefix* (not fold)
+                          (eq anchored-start :string) (not anchored-end)
+                          (<= 4 width 32))
+                 (are-fixed-prefix-ranges atoms width))))))))))
 
 (defun are-execute-fixed-atoms (text span poll atoms width fold anchored-start anchored-end
                                 captures capture-start capture-end)
@@ -1402,6 +1515,16 @@ Return its width and anchors, or NIL if another matcher must handle it."
     (values (not (null start)) t)))
 
 (defun are-execute-fixed-program (program text span poll)
+  (when (and (not (or span poll))
+             *are-vector-match-fixed-prefix*
+             (are-fixed-program-prefix-ranges program)
+             (typep text 'simple-base-string)
+             (>= (length text) 32))
+    (return-from are-execute-fixed-program
+      (values (funcall *are-vector-match-fixed-prefix* text
+                       (are-fixed-program-prefix-ranges program)
+                       (are-fixed-program-width program))
+              t)))
   (are-execute-fixed-atoms
    text span poll (are-fixed-program-atoms program) (are-fixed-program-width program)
    (are-fixed-program-fold program) (are-fixed-program-anchored-start program)

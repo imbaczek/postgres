@@ -11,9 +11,13 @@
                           ((and (member :x86-64 *features*)
                                 (ignore-errors
                                  (require :sb-simd)
-                                 (every (lambda (name)
-                                          (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
-                                        '("S8.32-SAP-REF" "S32.8-SAP-REF"))))
+                                 (and
+                                  (every (lambda (name)
+                                           (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
+                                         '("S8.32-SAP-REF" "S32.8-SAP-REF" "U32.4-SHIFTR"))
+                                  (every (lambda (name)
+                                           (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX"))))
+                                         '("U8.16-SAP-REF" "VZEROUPPER")))))
                            '((:file "simd")))
                           ((and (member :64-bit *features*)
                                 (member :little-endian *features*)

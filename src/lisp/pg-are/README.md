@@ -42,6 +42,35 @@ Put this directory on ASDF's source registry or load its system definition.
 Run the standalone smoke tests with `(asdf:test-system "pg-are")`.
 See [LICENSE](LICENSE) and the Spencer notice in [are.lisp](are.lisp).
 
+## Warm comparison with Rust and PCRE2 JIT
+
+Run `src/lisp/t/regex-competitive.sh all /path/to/rebar > regex.csv` from
+the repository root. The script needs SBCL, Cargo, a C compiler and the
+PCRE2 8-bit development headers and library with JIT support. It discovers
+PCRE2 through `pkg-config`. Set `PCRE2_CFLAGS` and `PCRE2_LIBS` to use
+a different installation.
+
+The `all` suite runs the 21 shared 10 MiB fixtures and 12 holdouts that cover
+short records, captures, assertions, wide strings and scans with many
+false candidates. Run `stock` for the shared fixtures or `holdouts` for
+the extra cases. The holdouts use the Sherlock and Russian OpenSubtitles
+fixtures from [rebar at `463d00f`](https://github.com/BurntSushi/rebar/tree/463d00f31887e84c38467805b9e3122c314b9521).
+Pass a checkout of that revision as the second argument for `all` or
+`holdouts`.
+
+The runners compile patterns and prepare subjects once. The harness
+checks the expected hit counts and compares per-subject results before
+timing nine interleaved batches. It writes individual samples to stdout
+and engine versions and median ratios to stderr. Cargo uses the checked-in
+lockfile for this comparison. Rust is omitted for the lookahead and
+backreference cases. To check the 2× warm-match target on a comparable
+machine, set `PG_ARE_MAX_RATIO=2`. The timing threshold uses the median
+for the faster available competitor.
+
+Run `src/lisp/t/regex-competitive.sh compile` to measure `pg-are`
+pattern compilation separately. Set `PG_ARE_ASD` to the absolute path
+of another checkout's `pg-are.asd` to run any suite against that version.
+
 ## Large-subject benchmarks
 
 From the repository root, run `src/lisp/t/regex-benchmark.sh` to compare
@@ -78,7 +107,8 @@ literal pair scans, adjacent range+literal pair scans, 2-byte AVX2 Teddy
 2-branch triple scans check vectors of character codes at a time; the Boolean
 NFA combines interior/suffix literal anchoring, required-literal pre-filtering,
 a stack-local lazy ASCII DFA, lazy bounded-width lookarounds, and stable-run
-skipping. Other configurations use scalar scans.
+skipping. Supported little-endian 64-bit SBCL builds without the AVX2
+backend use SWAR probes. Remaining configurations use scalar scans.
 
 ### Sample 10 MiB results
 

@@ -2,12 +2,13 @@
 # Build a minimal cdylib wrapping Rust's `regex` crate (ripgrep's engine) for benchmarking.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    printf 'Usage: %s OUTPUT\n' "$0" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf 'Usage: %s OUTPUT [LOCKFILE]\n' "$0" >&2
     exit 2
 fi
 
 OUTPUT=$1
+LOCKFILE=${2:-}
 BUILD_DIR=${TMPDIR:-/tmp}/pg-rust-regex-bench
 mkdir -p "$BUILD_DIR/src"
 
@@ -25,7 +26,7 @@ regex = "1"
 EOF
 
 cat >"$BUILD_DIR/src/lib.rs" <<'EOF'
-use regex::bytes::RegexBuilder;
+use regex::bytes::{CaptureLocations, Regex, RegexBuilder};
 use std::hint::black_box;
 use std::slice;
 
@@ -79,10 +80,85 @@ pub unsafe extern "C" fn pg_rust_regex_repeat(
         }
     }
 }
+
+// The compiled object owns reusable capture locations until bench_rust_free;
+// execution borrows the caller's buffers only for the duration of the call.
+pub struct BenchmarkRegex {
+    regex: Regex,
+    captures: CaptureLocations,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bench_rust_compile(
+    pattern: *const u8,
+    length: usize,
+    unicode: i32,
+    _capture: i32,
+) -> *mut BenchmarkRegex {
+    let Ok(source) = std::str::from_utf8(slice::from_raw_parts(pattern, length)) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(regex) = RegexBuilder::new(source)
+        .unicode(unicode != 0)
+        .dot_matches_new_line(true)
+        .build()
+    else {
+        return std::ptr::null_mut();
+    };
+    let captures = regex.capture_locations();
+    Box::into_raw(Box::new(BenchmarkRegex { regex, captures }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bench_rust_free(compiled: *mut BenchmarkRegex) {
+    drop(Box::from_raw(compiled));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bench_rust_exec(
+    compiled: *mut BenchmarkRegex,
+    subject: *const u8,
+    offsets: *const usize,
+    rows: usize,
+    repetitions: usize,
+    output: *mut usize,
+    capture: i32,
+) -> i32 {
+    // Row boundaries index the concatenated byte subject.  Each result uses
+    // two words: MAX for no match, 0 for a boolean hit, or byte offsets for
+    // capture 1.  The second word is meaningful only for a capture hit.
+    let BenchmarkRegex { regex, captures } = &mut *compiled;
+    let offsets = slice::from_raw_parts(offsets, rows + 1);
+    let subject = slice::from_raw_parts(subject, offsets[rows]);
+    let output = slice::from_raw_parts_mut(output, rows * 2);
+    for _ in 0..repetitions {
+        for (bounds, result) in offsets.windows(2).zip(output.chunks_exact_mut(2)) {
+            let text = black_box(&subject[bounds[0]..bounds[1]]);
+            result[0] = usize::MAX;
+            if capture == 0 {
+                if regex.is_match(text) {
+                    result[0] = 0;
+                }
+            } else if regex.captures_read(captures, text).is_some() {
+                let Some((start, end)) = captures.get(1) else {
+                    return -2;
+                };
+                result[0] = start;
+                result[1] = end;
+            }
+        }
+        black_box(&output);
+    }
+    0
+}
 EOF
 
-cargo build --manifest-path "$BUILD_DIR/Cargo.toml" --release --offline --quiet 2>/dev/null \
-    || cargo build --manifest-path "$BUILD_DIR/Cargo.toml" --release --quiet
+set -- --manifest-path "$BUILD_DIR/Cargo.toml" --release --quiet
+if [ -n "$LOCKFILE" ]; then
+    cp "$LOCKFILE" "$BUILD_DIR/Cargo.lock"
+    set -- "$@" --locked
+fi
+cargo build "$@" --offline 2>/dev/null || cargo build "$@"
 
 case $(uname -s) in
     Darwin) LIB="$BUILD_DIR/target/release/libpg_rust_regex_bench.dylib" ;;
