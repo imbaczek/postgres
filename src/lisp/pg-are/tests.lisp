@@ -371,7 +371,35 @@
       (replace s "kk" :start1 254)
       (assert (match-p (compile-pattern "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk") s))
       (assert (equal '(254 256)
-                     (multiple-value-list (match-span (compile-pattern "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk") s)))))))
+                     (multiple-value-list (match-span (compile-pattern "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk") s))))))
+  ;; Range+literal AVX2 anchor prefilter ([0-9]{1,3}\....) on base-char and character strings.
+  (dolist (element-type '(base-char character))
+    (let ((s (make-array 260 :element-type element-type :initial-element #\.))
+          (ipv4 (compile-pattern "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" :capture nil))
+          (tail-dot (compile-pattern "[0-9]{1,3}\\." :capture nil)))
+      (dotimes (i 260)
+        (when (evenp i)
+          (setf (char s i)
+                (if (or (zerop (mod i 4)) (eq element-type 'base-char))
+                    #\a
+                    (code-char 200)))))
+      (assert (not (match-p ipv4 s)))
+      (assert (not (match-p tail-dot s)))
+      (assert (not (match-p tail-dot (coerce "." (if (eq element-type 'base-char) 'simple-base-string 'simple-string)))))
+      (assert (match-p tail-dot (coerce "9." (if (eq element-type 'base-char) 'simple-base-string 'simple-string))))
+      ;; Poll cancellation on the pre-range path.
+      (assert (eq :cancelled
+                  (catch 'cancel
+                    (match-p ipv4 s :poll (lambda () (throw 'cancel :cancelled))))))
+      ;; False-positive digit+dot candidates before the real match at the end.
+      (replace s "5.x" :start1 40)
+      (replace s "9.y" :start1 130)
+      (assert (not (match-p ipv4 s)))
+      ;; Match at the very end of the 260-char buffer (in the scalar tail after 64-byte chunks).
+      (replace s "1.2.3.4" :start1 253)
+      (assert (match-p ipv4 s))
+      (replace s "9." :start1 258)
+      (assert (match-p tail-dot s)))))
 
 (defun run-tests ()
   (test-portable-matches)

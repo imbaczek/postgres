@@ -73,12 +73,12 @@ on deterministic prose and FASTA haystacks.
 
 On x86-64 with AVX2 enabled, pg-are uses the vector loads provided by recent
 versions of SBCL's bundled `sb-simd`. Range scans (4x unrolled), dual-byte
-literal pair scans, 2-byte AVX2 Teddy (`VPSHUFB` nibble-LUT) alternation
-scans, multi-byte start-set scans, and 2-branch triple scans check vectors
-of character codes at a time; the Boolean NFA combines interior/suffix
-literal anchoring, required-literal pre-filtering, a stack-local lazy ASCII
-DFA, lazy bounded-width lookarounds, and stable-run skipping. Other
-configurations use scalar scans.
+literal pair scans, adjacent range+literal pair scans, 2-byte AVX2 Teddy
+(`VPSHUFB` nibble-LUT) alternation scans, multi-byte start-set scans, and
+2-branch triple scans check vectors of character codes at a time; the Boolean
+NFA combines interior/suffix literal anchoring, required-literal pre-filtering,
+a stack-local lazy ASCII DFA, lazy bounded-width lookarounds, and stable-run
+skipping. Other configurations use scalar scans.
 
 ### Sample 10 MiB results
 
@@ -109,7 +109,7 @@ and `rustc 1.100.0` (`regex` 1.13.2) via `src/lisp/t/regex-benchmark.sh 10`
 | `redux-dna` | `agggtaaa\|tttaccct` | **0.613** | 114.014 | 10.573 | 0.810 | 23.354 |
 | `redux-dna-class` | `[cgt]gggtaaa\|tttaccc[acg]` | **0.442** | 182.761 | 7.664 | 0.821 | 23.266 |
 | `mariomka-email` | `[A-Za-z0-9._%+-]+@...` | 0.322 | 541.434 | 10.575 | **0.287** | 23.224 |
-| `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | 8.619 | 56.570 | **0.546** | 6.482 | 23.123 |
+| `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | **0.284** | 56.570 | 0.546 | 6.482 | 23.123 |
 
 `one-more-re-nightmare` reports `N/A` on `rebar-bounded` because compiling
 `[a-q][^u-z]{13}x` exceeds its DFA state limit. PostgreSQL's native C
@@ -123,8 +123,8 @@ per 10M characters). Its sole outlier (`rebar-bounded` at `674 ms`) is
 where the DFA cache thrashes on the exponential subset state space of
 `[a-q][^u-z]{13}x`.
 
-Across these 21 workloads, `pg-are` is fastest overall on **14 / 21** (and
-**18 / 21** among the pure-Lisp engines), outperforming CL-PPCRE on every
+Across these 21 workloads, `pg-are` is fastest overall on **15 / 21** (and
+**19 / 21** among the pure-Lisp engines), outperforming CL-PPCRE on every
 case and staying competitive with or ahead of Rust's `regex` crate on most
 large-subject scans while remaining within PostgreSQL ARE semantics.
 
