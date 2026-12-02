@@ -128,6 +128,35 @@ Across these 21 workloads, `pg-are` is fastest overall on **15 / 21** (and
 case and staying competitive with or ahead of Rust's `regex` crate on most
 large-subject scans while remaining within PostgreSQL ARE semantics.
 
+### Scaling beyond L3 cache (100 MiB, 1 GiB, 10 GiB)
+
+Once the subject exceeds the i7-12700K's 25 MiB L3 cache, the SIMD pre-filtered
+paths saturate single-core DRAM bandwidth (~17–20 GiB/s) and scale linearly all
+the way to 10 GiB with 0 bytes consed per execution (~10.34 GiB peak RSS on a
+10 GiB subject with `--dynamic-space-size 16384`):
+
+- **100 MiB** (full 21-case × 5-engine sweep): `pg-are` is fastest on **21 / 21**
+  pure-Lisp workloads and **17 / 21** overall (5.06–8.26 ms on all SIMD cases,
+  69.15 ms on `rebar-words`; `pg C` stays linear at ~230 ms, 6581 ms on
+  `rebar-bounded`).
+- **1 GiB (`1024 MiB`)** (21 cases across `pg-are`, `nightmare+simd`, and
+  `rust (rg)`): `pg-are` wins **19 / 21** pure-Lisp and **12 / 21** overall,
+  sustaining 11–20 GiB/s on all 20 SIMD cases (e.g., `dense` 50.4 ms,
+  `mariomka-ipv4` 65.4 ms vs 92.7 ms `nightmare` and 103.9 ms `rust`).
+- **10 GiB (`10240 MiB`)** (median wall time in **seconds**, 3 samples each):
+
+| Case | `pg-are` (s) | `nightmare+simd` (s) | `rust (rg)` (s) | `pg-are` GiB/s |
+|---|---:|---:|---:|---:|
+| `literal` | 0.589 | 0.849 | **0.571** | 16.97 |
+| `dense` | **0.514** | 4.614 | 14.153 | 19.45 |
+| `holdout-range` | 0.585 | 0.580 | **0.493** | 17.11 |
+| `rebar-alt` | 0.870 | **0.757** | 0.987 | 11.49 |
+| `rebar-bounded` | 0.506 | N/A | **0.474** | 19.76 |
+| `rebar-date` | **0.578** | 0.820 | 0.766 | 17.30 |
+| `redux-dna` | **0.722** | 10.968 | 0.983 | 13.85 |
+| `mariomka-email` | 0.509 | 10.166 | **0.478** | 19.65 |
+| `mariomka-ipv4` | **0.564** | 0.823 | 7.242 | 17.73 |
+
 ## CL-PPCRE-style scanning
 
 `create-scanner` compiles a string to a reusable scanner function. `scan`
