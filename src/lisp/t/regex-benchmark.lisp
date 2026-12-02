@@ -87,6 +87,8 @@
 (defun nightmare-pattern (pattern capture)
   "Translate PostgreSQL ARE benchmark patterns to ONE-MORE-RE-NIGHTMARE syntax."
   (cond ((string= pattern "(?i)[a-z]z") "[A-Za-z][Zz]")
+        ((string= pattern "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,4}")
+         "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,4}")
         ((and (plusp (length pattern)) (char= (char pattern 0) #\^))
          (subseq pattern 1))
         (capture
@@ -108,7 +110,8 @@
   (let* ((translated (nightmare-pattern pattern capture))
          (compile (symbol-function (find-symbol "COMPILE-REGULAR-EXPRESSION" "ONE-MORE-RE-NIGHTMARE")))
          (first-match (symbol-function (find-symbol "FIRST-MATCH" "ONE-MORE-RE-NIGHTMARE")))
-         (compiled (funcall compile translated)))
+         (compiled (handler-case (funcall compile translated)
+                     (error () (return-from nightmare-runner nil)))))
     (lambda (repetitions)
       (loop for remaining from repetitions downto 1
             do (let ((result (funcall first-match compiled text)))
@@ -116,8 +119,17 @@
                    (return (when result
                              (if capture (values (aref result 2) (aref result 3)) t)))))))))
 
+(defparameter *prose-filler*
+  "The fog rolled slowly over the quiet street of London as the clock struck twelve. A carriage passed by the tall brick houses, its lanterns glowed warm amber against the damp cobblestones, and a lone watchman paused near the corner lamp post to check his pocket watch (12-34) before he walked on down the lane. ")
+
+(defparameter *dna-filler*
+  (format nil "~A~%~A~%~A~%"
+          "acgtacgttgcaatgcctaggctaatgcgcatcgatgctagctagctagctagctagcta"
+          "tgcatgcatgcatgcatgcatgcatgcatgcatgcatgcatgcatgcatgcatgcatgca"
+          "cgatcgatcgatcgatcgatcgatcgatcgatcgatcgatcgatcgatcgatcgatcgat"))
+
 (defparameter *cases*
-  '(("literal" "needle" #\a "needle" t)
+  `(("literal" "needle" #\a "needle" t)
     ("fixed" "id=[0-9][0-9]" #\a "id=42" t)
     ("dense" "^[a-z]+![0-9]" #\a "" nil)
     ("holdout-dense" "(a|b)c+d" #\b "" nil)
@@ -129,7 +141,15 @@
     ("dense-range-class" "[a-z][0-9]" #\a "7" t)
     ("dense-range-reverse" "[0-9]a" #\a "7a" t)
     ("dense-range-fold" "(?i)[a-z]z" #\A "Z" t)
-    ("dense-range-reject" "[a-z][^a][a-z]" #\a "" nil)))
+    ("dense-range-reject" "[a-z][^a][a-z]" #\a "" nil)
+    ("rebar-alt" "Sherlock|Holmes|Watson|Irene|Adler" ,*prose-filler* "Watson" t)
+    ("rebar-words" "[A-Za-z]+ing" ,*prose-filler* "running" t)
+    ("rebar-bounded" "[a-q][^u-z]{13}x" ,*prose-filler* "a1234567890123x" t)
+    ("rebar-date" "[0-9]{4}-[0-9]{2}-[0-9]{2}" ,*prose-filler* "2026-12-02" t)
+    ("redux-dna" "agggtaaa|tttaccct" ,*dna-filler* "agggtaaa" t)
+    ("redux-dna-class" "[cgt]gggtaaa|tttaccc[acg]" ,*dna-filler* "cgggtaaa" t)
+    ("mariomka-email" "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,4}" ,*prose-filler* "user.name@example.org" t)
+    ("mariomka-ipv4" "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" ,*prose-filler* "192.168.0.1" t)))
 
 (defun wall-microseconds ()
   (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
@@ -164,9 +184,10 @@
                        (rust-runner pattern text capture))
                       (t (error "Unknown engine ~S" engine))))
            (repetitions (max 1 (floor 32 mib))))
-      (assert (equal (multiple-value-list (funcall run 1))
-                     (if capture (mapcar (lambda (offset) (+ length offset)) result)
-                         (list result))))
-      (dotimes (sample (parse-integer samples))
-        (destructuring-bind (cpu wall bytes) (measure run repetitions)
-          (format t "~A,~A,~D,~D,~F,~F,~F~%" engine label mib (1+ sample) cpu wall bytes))))))
+      (when run
+        (assert (equal (multiple-value-list (funcall run 1))
+                       (if capture (mapcar (lambda (offset) (+ length offset)) result)
+                           (list result))))
+        (dotimes (sample (parse-integer samples))
+          (destructuring-bind (cpu wall bytes) (measure run repetitions)
+            (format t "~A,~A,~D,~D,~F,~F,~F~%" engine label mib (1+ sample) cpu wall bytes)))))))

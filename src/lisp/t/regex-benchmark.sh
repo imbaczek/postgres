@@ -32,7 +32,9 @@ printf '%s\n' 'engine,case,MiB,sample,cpu_seconds,wall_seconds,lisp_bytes,peak_r
 for size do
     for workload in literal fixed dense holdout-dense holdout-span holdout-mixed \
                     holdout-range holdout-dense-range dense-range-tail dense-range-class \
-                    dense-range-reverse dense-range-fold dense-range-reject; do
+                    dense-range-reverse dense-range-fold dense-range-reject \
+                    rebar-alt rebar-words rebar-bounded rebar-date \
+                    redux-dna redux-dna-class mariomka-email mariomka-ipv4; do
         for engine in $engines; do
             /usr/bin/time -f '%M' -o "$scratch/rss" \
                 "${SBCL:-sbcl}" --dynamic-space-size 6400 --script "$HERE/regex-benchmark.lisp" \
