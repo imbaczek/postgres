@@ -177,12 +177,13 @@
         (:repeat (are-plain-consuming-tree-p (second node))))))
 
 (defun are-parse-regular (pattern start syntax fold newline-stop newline-anchor
-                          &optional recognize-backref expanded diagnose)
+                          &optional recognize-backref expanded diagnose
+                            (pattern-length-limit +are-pattern-length-limit+))
   "Parse the regular operators and return an expression tree.
 Return NIL for unsupported constructs, with a diagnostic when certain."
   (let ((position start)
         (length (length pattern))
-        (budget-end (min (length pattern) (+ start +are-pattern-length-limit+)))
+        (budget-end (min (length pattern) (+ start pattern-length-limit)))
         (basic (eq syntax :basic))
         (capture-count 0)
         (closed-captures 0)
@@ -1535,17 +1536,19 @@ beyond the table, since no consuming atom can distinguish those codes."
   (1- (integer-length (logand bits (- bits)))))
 
 (declaim (inline are-nfa-anchor-p))
-(defun are-nfa-anchor-p (atom text position)
-  (declare (type simple-string text) (type fixnum position))
+(defun are-nfa-anchor-p (atom text position &optional (begin 0) (end (length text)))
+  ;; Bounds describe the subject, not merely a search window: anchors and
+  ;; word boundaries must not inspect characters outside it.
+  (declare (type simple-string text) (type fixnum position begin end))
   (case atom
-    (#.+are-nfa-bos+ (zerop position))
-    (#.+are-nfa-bol+ (or (zerop position) (char= (char text (1- position)) #\Newline)))
-    (#.+are-nfa-eos+ (= position (length text)))
-    (#.+are-nfa-eol+ (or (= position (length text)) (char= (char text position) #\Newline)))
+    (#.+are-nfa-bos+ (= begin position))
+    (#.+are-nfa-bol+ (or (= begin position) (char= (char text (1- position)) #\Newline)))
+    (#.+are-nfa-eos+ (= position end))
+    (#.+are-nfa-eol+ (or (= position end) (char= (char text position) #\Newline)))
     (otherwise
-     (let ((before (and (plusp position)
+     (let ((before (and (< begin position)
                         (are-fixed-atom-p +are-word+ (char-code (char text (1- position))))))
-           (after (and (< position (length text))
+           (after (and (< position end)
                        (are-fixed-atom-p +are-word+ (char-code (char text position))))))
        (case atom
          (#.+are-nfa-word-start+ (and (not before) after))
@@ -1556,7 +1559,7 @@ beyond the table, since no consuming atom can distinguish those codes."
 (declaim (ftype function are-nfa-direct-lookaround-p))
 (declaim (inline are-nfa-assertion-p))
 (declaim (ftype function are-nfa-bounded-lookaround-p))
-(defun are-nfa-assertion-p (atom data text position)
+(defun are-nfa-assertion-p (atom data text position &optional (begin 0) (end (length text)))
   (if (= atom +are-nfa-lookaround+)
       (cond ((are-lookaround-direct-state data)
              (are-nfa-direct-lookaround-p data text position))
@@ -1566,7 +1569,7 @@ beyond the table, since no consuming atom can distinguish those codes."
              (let ((index (the fixnum (+ (the fixnum (* (are-lookaround-offset data) *are-lookaround-stride*))
                                          position))))
                (= 1 (sbit (the simple-bit-vector *are-lookaround-results*) index)))))
-      (are-nfa-anchor-p atom text position)))
+      (are-nfa-anchor-p atom text position begin end)))
 
 (defun are-nfa-expand-assertions (active assertions atoms next classes text position)
   "Follow the anchors satisfied at POSITION and remove assertion states."
@@ -1711,10 +1714,13 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
   "Return the bit scratch size needed for capture dissection."
   (if (are-wide-nfa-capture-plan program) (* 2 (1+ (length text))) 0))
 
-(defun are-wide-nfa-extract-core (program text span poll &optional workspace capture-bits)
-  "Store the first capture, or the whole span on patterns without captures."
+(defun are-wide-nfa-extract-core (program text span poll
+                                  &optional workspace capture-bits (begin 0) (end (length text)))
+  "Store the first capture, or the whole span on patterns without captures.
+Non-default bounds require a program without lookaround or capture dissection."
   (declare (type are-wide-nfa program) (type simple-string text)
            (type (simple-array (unsigned-byte #.sb-vm:n-word-bits) (*)) span)
+           (type fixnum begin end)
            (type (or null function) poll)
            (type (or null (simple-array fixnum (*))) workspace)
            (optimize (speed 3)))
@@ -1728,13 +1734,12 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (shorter (are-wide-nfa-shorter-p program))
          (anchored (= (aref atoms entry) +are-nfa-bos+))
          (size (length atoms))
-         (length (length text))
-         (req (when (and (not anchored) (>= length 64))
+         (req (when (and (not anchored) (>= (- end begin) 64))
                 (are-wide-nfa-required-literal program)))
-         (last-start (- length (are-wide-nfa-minimum-width program)))
+         (last-start (- end (are-wide-nfa-minimum-width program)))
          (needed (are-wide-nfa-extract-workspace-size program))
          (scratch (progn
-                    (when (and req (not (are-literal-find text req 0 (length req) fold nil nil poll)))
+                    (when (and req (not (are-literal-find text req 0 (length req) fold nil nil poll begin end)))
                       (return-from are-wide-nfa-extract-core nil))
                     (or workspace (make-array needed :element-type 'fixnum))))
          (front 0)
@@ -1743,20 +1748,20 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (visited (* 5 size))
          (queued (* 6 size))
          (tail 0)
-         (best-start (1+ length))
+         (best-start (1+ end))
          (best-end 0))
     (declare (type fixnum front following stack visited queued tail best-start best-end))
     (assert (>= (length scratch) needed))
     (fill scratch 0 :start visited :end (* 7 size))
-    (loop for position of-type fixnum from 0 to length
+    (loop for position of-type fixnum from begin to end
           for stamp of-type fixnum from 1
-          for consuming = (< position length)
+          for consuming = (< position end)
           for code of-type (unsigned-byte 32) =
                                               (if consuming
                                                   (let ((character (char text position)))
                                                     (char-code (if fold (are-fold-c character) character)))
                                                   0)
-          do (when (and poll (zerop (logand position 1023))) (funcall poll))
+          do (when (and poll (zerop (logand (1- stamp) 1023))) (funcall poll))
              (let ((following-tail 0))
                (declare (type fixnum following-tail))
                ;; Finish each seed's closure before advancing to the next seed.
@@ -1788,7 +1793,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                                         (push-state branch))
                                        ((or (<= +are-nfa-bos+ atom +are-nfa-eol+)
                                             (<= +are-nfa-word-start+ atom +are-nfa-lookaround+))
-                                        (when (are-nfa-assertion-p atom (svref classes id) text position)
+                                        (when (are-nfa-assertion-p atom (svref classes id) text position begin end)
                                           (push-state target)))
                                        ((and consuming
                                              (/= stamp (aref scratch (+ queued target)))
@@ -1804,16 +1809,18 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                        while (or (< origin best-start) (and (= origin best-start) (not shorter)))
                        do (advance (aref scratch (+ front cursor)) origin))
                  (when (and (<= position last-start) (< position best-start)
-                            (or (not anchored) (zerop position)))
+                            (or (not anchored) (= position begin)))
                    (advance entry position)))
                (setf tail following-tail))
              (rotatef front following)
-             (when (and (zerop tail) (or anchored (>= position last-start) (<= best-start length)))
+             (when (and (zerop tail) (or anchored (>= position last-start) (<= best-start end)))
                (return)))
-    (when (<= best-start length)
+    (when (<= best-start end)
       (let ((plan (are-wide-nfa-capture-plan program)))
         (if plan
-            (let* ((needed-bits (are-wide-nfa-capture-workspace-size program text))
+            ;; Dissection visits positions within the selected whole match;
+            ;; its bit scratch need not scale with the surrounding subject.
+            (let* ((needed-bits (* 2 (1+ (- best-end best-start))))
                    (bits (or capture-bits (make-array needed-bits :element-type 'bit))))
               (assert (>= (length bits) needed-bits))
               (multiple-value-bind (start end)
@@ -2293,7 +2300,7 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
 (defun are-nfa-find (program text poll origins next-origins
                      &optional (subject-start 0) (subject-end (length text)))
   "Return the leftmost match's offsets. The two origin arrays are disjoint scratch.
-Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
+Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
   (declare (ignorable poll next-origins)
            (type are-nfa program) (type simple-string text)
            (type fixnum subject-start subject-end)
@@ -2366,7 +2373,8 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
                                while (plusp pending)
                                for index = (are-nfa-low-index pending)
                                do (setf pending (logand pending (1- pending)))
-                                  (when (are-nfa-assertion-p (aref atoms index) (svref classes index) text position)
+                                  (when (are-nfa-assertion-p (aref atoms index) (svref classes index) text position
+                                                             subject-start subject-end)
                                     (let ((added (are-nfa-tag-states (aref next index) active
                                                                      (aref origins index) origins t)))
                                       (setf active (logior active added)
