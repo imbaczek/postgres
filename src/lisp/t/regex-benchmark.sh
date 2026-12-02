@@ -11,12 +11,19 @@ trap 'rm -rf "$scratch"' EXIT
               (error "Put CL-PPCRE on ASDF’s source registry before running this benchmark."))'
 sh "$HERE/build-regex-support.sh" "$scratch/regex.so" ${PG_INCLUDE_DIR:+"$PG_INCLUDE_DIR"}
 
-engines="are ppcre c"
+engines="are ppcre"
 if "${SBCL:-sbcl}" --noinform --no-userinit --no-sysinit --non-interactive \
     --eval '(require :asdf)' \
     --eval '(unless (asdf:find-system "one-more-re-nightmare" nil) (uiop:quit 1))' 2>/dev/null; then
-    engines="are ppcre nightmare c"
+    engines="$engines nightmare"
 fi
+if command -v cargo >/dev/null 2>&1; then
+    if sh "$HERE/build-rust-regex-support.sh" "$scratch/rust_regex.so" 2>/dev/null; then
+        export RUST_REGEX_SO="$scratch/rust_regex.so"
+        engines="$engines rust"
+    fi
+fi
+engines="$engines c"
 
 if [ "$#" -eq 0 ]; then
     set -- 1 10 100 1024
