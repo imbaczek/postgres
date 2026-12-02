@@ -545,6 +545,11 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (direct-min 0 :type fixnum :read-only t)
   (direct-max nil :type (or null fixnum) :read-only t))
 
+(defstruct are-literal-anchor
+  (literal "" :type simple-string :read-only t)
+  (rev-prefix nil :read-only t)
+  (suffix nil :read-only t))
+
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
   (atoms #() :type (simple-array (unsigned-byte 32) (*)) :read-only t)
@@ -559,7 +564,10 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (leading-second nil :type (or null character) :read-only t)
   (leading-uppercase nil :type (or null character) :read-only t)
   (leading-other-uppercase nil :type (or null character) :read-only t)
+  (leading-bytes nil :type (or null (simple-array (unsigned-byte 8) (8))) :read-only t)
   (required-literal nil :type (or null simple-string) :read-only t)
+  (literal-anchor nil :read-only t)
+  (alt-triples nil :type (or null simple-vector) :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
   (lookarounds nil :read-only t)
@@ -1024,7 +1032,174 @@ plus whether NODE matches that exact literal string and nothing else."
                            (setf (aref table code) (logior (aref table code) bit))))))))
     table))
 
-(defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p)
+(defun are-compute-leading-bytes (initial atoms classes fold)
+  "Collect 3..8 distinct ASCII starting byte codes for multi-byte SIMD seeking."
+  (declare (type (integer 0 #.most-positive-fixnum) initial)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type simple-vector classes))
+  (when (and (plusp initial) (not (logbitp 0 initial)))
+    (let ((codes nil)
+          (count 0))
+      (flet ((include-code (code)
+               (when (or (< code 0) (>= code 128))
+                 (return-from are-compute-leading-bytes nil))
+               (when (and fold (<= 65 code 90)) (incf code 32))
+               (unless (member code codes)
+                 (when (= count 8) (return-from are-compute-leading-bytes nil))
+                 (push code codes)
+                 (incf count))
+               (when (and fold (<= 97 code 122))
+                 (let ((upper (- code 32)))
+                   (unless (member upper codes)
+                     (when (= count 8) (return-from are-compute-leading-bytes nil))
+                     (push upper codes)
+                     (incf count))))))
+        (loop for bits = initial then (logand bits (1- bits))
+              while (plusp bits)
+              for index = (1- (integer-length (logand bits (- bits))))
+              for code = (aref atoms index)
+              do (cond
+                   ((= code +are-nfa-class+)
+                    (destructuring-bind (negation ranges) (svref classes index)
+                      (when negation (return-from are-compute-leading-bytes nil))
+                      (loop for (low . high) across ranges
+                            do (when (or (>= high 128) (> (- high low) 7))
+                                 (return-from are-compute-leading-bytes nil))
+                               (loop for c from low to high do (include-code c)))))
+                   ((logtest +are-packed-bracket+ code)
+                    (when (logbitp 15 code) (return-from are-compute-leading-bytes nil))
+                    (let ((low (ldb (byte 7 0) code))
+                          (high (ldb (byte 7 7) code)))
+                      (if (logbitp 14 code)
+                          (progn (include-code low) (include-code high))
+                          (progn
+                            (when (> (- high low) 7) (return-from are-compute-leading-bytes nil))
+                            (loop for c from low to high do (include-code c))))))
+                   ((< code 128) (include-code code))
+                   (t (return-from are-compute-leading-bytes nil)))))
+      (when (<= 3 count 8)
+        (let ((vec (make-array 8 :element-type '(unsigned-byte 8)
+                                 :initial-element (first codes))))
+          (loop for c in codes
+                for i from 0
+                do (setf (aref vec i) c))
+          vec)))))
+
+(defun are-tree-literal-anchor (tree fold)
+  "Build an interior/suffix literal anchor plan for an assertion-free sequence."
+  (let ((node tree))
+    (loop while (and (consp node)
+                     (or (eq (first node) :capture)
+                         (and (eq (first node) :sequence)
+                              (consp (rest node)) (null (cddr node)))))
+          do (setf node (second node)))
+    (when (and (consp node) (eq (first node) :sequence))
+      (let* ((items (coerce (rest node) 'simple-vector))
+             (len (length items))
+             (best-score 0)
+             (best-start -1)
+             (best-end -1)
+             (best-lit nil))
+        (flet ((score-lit (lit)
+                 (let ((n (length lit)))
+                   (+ (* 16 n)
+                      (if (= n 1)
+                          (let ((c (char lit 0)))
+                            (cond ((char= c #\@) 12)
+                                  ((find c "!$%#~^&=?:;/-.") 8)
+                                  (t 0)))
+                          0)))))
+          (let ((i 0))
+            (loop while (< i len)
+                  do (if (typep (svref items i) '(integer 0 (#.char-code-limit)))
+                         (let ((start i))
+                           (loop while (and (< i len)
+                                            (typep (svref items i) '(integer 0 (#.char-code-limit))))
+                                 do (incf i))
+                           (let* ((count (- i start))
+                                  (buf (make-string count :element-type 'character)))
+                             (loop for j below count
+                                   do (setf (char buf j) (code-char (svref items (+ start j)))))
+                             (let* ((lit (if (every (lambda (c) (typep c 'base-char)) buf)
+                                             (coerce buf 'simple-base-string)
+                                             buf))
+                                    (sc (score-lit lit)))
+                               (when (> sc best-score)
+                                 (setf best-score sc best-start start best-end i best-lit lit)))))
+                         (incf i)))))
+        ;; Only use an interior/suffix anchor when there is a non-empty prefix
+        ;; (or a multi-char literal with a suffix) and not the entire pattern.
+        (when (and best-lit
+                   (or (plusp best-start) (< best-end len))
+                   (or (plusp best-start) (>= (length best-lit) 2)))
+          (let* ((prefix-tree (when (plusp best-start)
+                                (are-reverse-nfa-tree
+                                 (cons :sequence (coerce (subseq items 0 best-start) 'list)))))
+                 (suffix-tree (when (< best-end len)
+                                (cons :sequence (coerce (subseq items best-end len) 'list))))
+                 (rev-prefix (when prefix-tree (are-build-nfa prefix-tree fold nil nil nil nil)))
+                 (suffix (when suffix-tree (are-build-nfa suffix-tree fold nil nil nil nil))))
+            (when (and (or (null prefix-tree)
+                           (and (are-nfa-p rev-prefix)
+                                (zerop (are-nfa-assertions rev-prefix))
+                                (not (are-nfa-lookarounds rev-prefix))))
+                       (or (null suffix-tree)
+                           (and (are-nfa-p suffix)
+                                (zerop (are-nfa-assertions suffix))
+                                (not (are-nfa-lookarounds suffix)))))
+              (make-are-literal-anchor :literal best-lit
+                                       :rev-prefix rev-prefix
+                                       :suffix suffix))))))))
+
+(defun are-tree-alt-triples (tree fold)
+  "Extract a 2-branch ASCII triple signature for top-level binary alternations."
+  (when fold (return-from are-tree-alt-triples nil))
+  (let ((node tree))
+    (loop while (and (consp node)
+                     (or (eq (first node) :capture)
+                         (and (eq (first node) :sequence)
+                              (consp (rest node)) (null (cddr node)))))
+          do (setf node (second node)))
+    (when (and (consp node) (eq (first node) :alternate) (= (length (rest node)) 2))
+      (flet ((branch-triple (branch)
+               (let ((b branch))
+                 (loop while (and (consp b)
+                                  (or (eq (first b) :capture)
+                                      (and (eq (first b) :sequence)
+                                           (consp (rest b)) (null (cddr b)))))
+                       do (setf b (second b)))
+                 (when (and (consp b) (eq (first b) :sequence))
+                   (let ((prefix-max 0)
+                         (items (coerce (rest b) 'simple-vector))
+                         (len (length (rest b)))
+                         (i 0))
+                     (loop while (< i len)
+                           do (if (typep (svref items i) '(integer 0 127))
+                                  (let ((start i))
+                                    (loop while (and (< i len)
+                                                     (typep (svref items i) '(integer 0 127)))
+                                          do (incf i))
+                                    (let ((run-len (- i start)))
+                                      (when (>= run-len 3)
+                                        (return-from branch-triple
+                                          (values (svref items start)
+                                                  (svref items (1+ start))
+                                                  (svref items (1- i))
+                                                  (1- run-len)
+                                                  prefix-max)))
+                                      (incf prefix-max run-len)))
+                                  (let ((w (are-nfa-maximum-width (svref items i))))
+                                    (when (or (null w) (> (+ prefix-max w) 16))
+                                      (return-from branch-triple nil))
+                                    (incf prefix-max w)
+                                    (incf i)))))))))
+        (multiple-value-bind (a0 a1 a2 da p1) (branch-triple (second node))
+          (when a0
+            (multiple-value-bind (b0 b1 b2 db p2) (branch-triple (third node))
+              (when b0
+                (vector a0 a1 a2 da b0 b1 b2 db (max p1 p2))))))))))
+
+(defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t))
   (let ((states (make-array +are-nfa-states+))
         (count 1)
         (remaining-build-steps +are-compile-work-limit+))
@@ -1121,26 +1296,37 @@ plus whether NODE matches that exact literal string and nothing else."
                 (multiple-value-bind (leading second)
                     (unless (or anchored-start leading-range)
                       (are-nfa-leading-literal initial atoms classes fold))
-                  (make-are-nfa :initial initial :atoms atoms :next next
-                                :ascii-accept ascii-accept
-                                :leading-range leading-range
-                                :leading-first leading
-                                :leading-second second
-                                :leading-uppercase (are-leading-uppercase leading fold)
-                                :leading-other-uppercase (are-leading-uppercase second fold)
-                                :required-literal (values (are-tree-required-literal tree))
-                                :classes classes :assertions assertions :fold fold
-                                :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
-                                :capture-plan plan :lookarounds lookarounds
-                                :delimited-runs delimited
-                                :absolute-span-p absolute-span
-                                :anchored-start-p anchored-start
-                                :paired-run (when (and absolute-span (not fold))
-                                              (are-nfa-build-paired-run tree))
-                                :run (are-nfa-build-run tree absolute-span)
-                                :span-prefix (if simple-span prefix 0)
-                                :span-suffix (if simple-span suffix 0)
-                                :shorter-p (eq (are-nfa-preference tree) :shorter)))))))))))
+                  (let ((leading-bytes (unless (or anchored-start leading-range leading)
+                                         (are-compute-leading-bytes initial atoms classes fold)))
+                        (literal-anchor (when (and anchor-p (zerop assertions) (not lookarounds)
+                                                   (not anchored-start) (not (logbitp 0 initial)))
+                                          (are-tree-literal-anchor tree fold)))
+                        (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
+                                                (not anchored-start) (not (logbitp 0 initial)))
+                                       (are-tree-alt-triples tree fold))))
+                    (make-are-nfa :initial initial :atoms atoms :next next
+                                  :ascii-accept ascii-accept
+                                  :leading-range leading-range
+                                  :leading-first leading
+                                  :leading-second second
+                                  :leading-uppercase (are-leading-uppercase leading fold)
+                                  :leading-other-uppercase (are-leading-uppercase second fold)
+                                  :leading-bytes leading-bytes
+                                  :required-literal (values (are-tree-required-literal tree))
+                                  :literal-anchor literal-anchor
+                                  :alt-triples alt-triples
+                                  :classes classes :assertions assertions :fold fold
+                                  :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
+                                  :capture-plan plan :lookarounds lookarounds
+                                  :delimited-runs delimited
+                                  :absolute-span-p absolute-span
+                                  :anchored-start-p anchored-start
+                                  :paired-run (when (and absolute-span (not fold))
+                                                (are-nfa-build-paired-run tree))
+                                  :run (are-nfa-build-run tree absolute-span)
+                                  :span-prefix (if simple-span prefix 0)
+                                  :span-suffix (if simple-span suffix 0)
+                                  :shorter-p (eq (are-nfa-preference tree) :shorter))))))))))))
 
 (declaim (inline are-nfa-low-index))
 (defun are-nfa-low-index (bits)
@@ -1553,6 +1739,86 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                   while (same-transition-p high)
                   finally (return (1- high))))))
 
+(defun are-nfa-anchor-match-p (anchor text fold poll)
+  "Boolean match by seeking ANCHOR's mandatory literal and verifying prefix/suffix locally.
+Returns (VALUES MATCHED HANDLED). Falls back (VALUES NIL NIL) if local verification
+exceeds its bounded step budget."
+  (declare (type are-literal-anchor anchor) (type simple-string text)
+           (type (or null function) poll) (optimize (speed 3)))
+  (let* ((lit (are-literal-anchor-literal anchor))
+         (lit-len (length lit))
+         (rev-prefix (are-literal-anchor-rev-prefix anchor))
+         (suffix (are-literal-anchor-suffix anchor))
+         (length (length text))
+         (total-budget 16384))
+    (declare (type fixnum lit-len length total-budget))
+    (flet ((verify-backward (program end-pos)
+             (declare (type are-nfa program) (type fixnum end-pos))
+             (let ((active (are-nfa-initial program))
+                   (atoms (are-nfa-atoms program))
+                   (next (are-nfa-next program))
+                   (classes (are-nfa-classes program))
+                   (ascii-accept (are-nfa-ascii-accept program))
+                   (steps 0))
+               (declare (type (integer 0 #.most-positive-fixnum) active)
+                        (type fixnum steps))
+               (when (logbitp 0 active) (return-from verify-backward :match))
+               (loop for i of-type fixnum from (1- end-pos) downto 0
+                     do (when (or (>= steps 64) (minusp (decf total-budget)))
+                          (return :budget))
+                        (incf steps)
+                        (let* ((ch (char text i))
+                               (raw (char-code ch)))
+                          (setf active
+                                (if (< raw 128)
+                                    (are-nfa-step-ascii active raw next ascii-accept)
+                                    (are-nfa-step active
+                                                  (char-code (if fold (are-fold-c ch) ch))
+                                                  atoms next classes fold))))
+                        (when (logbitp 0 active) (return :match))
+                        (when (zerop active) (return :miss))
+                     finally (return :miss))))
+           (verify-forward (program start-pos)
+             (declare (type are-nfa program) (type fixnum start-pos))
+             (let ((active (are-nfa-initial program))
+                   (atoms (are-nfa-atoms program))
+                   (next (are-nfa-next program))
+                   (classes (are-nfa-classes program))
+                   (ascii-accept (are-nfa-ascii-accept program))
+                   (steps 0))
+               (declare (type (integer 0 #.most-positive-fixnum) active)
+                        (type fixnum steps))
+               (when (logbitp 0 active) (return-from verify-forward :match))
+               (loop for i of-type fixnum from start-pos below length
+                     do (when (or (>= steps 64) (minusp (decf total-budget)))
+                          (return :budget))
+                        (incf steps)
+                        (let* ((ch (char text i))
+                               (raw (char-code ch)))
+                          (setf active
+                                (if (< raw 128)
+                                    (are-nfa-step-ascii active raw next ascii-accept)
+                                    (are-nfa-step active
+                                                  (char-code (if fold (are-fold-c ch) ch))
+                                                  atoms next classes fold))))
+                        (when (logbitp 0 active) (return :match))
+                        (when (zerop active) (return :miss))
+                     finally (return :miss)))))
+      (loop for pos of-type fixnum = 0 then (the fixnum (1+ hit))
+            while (<= (the fixnum (+ pos lit-len)) length)
+            for hit = (are-literal-find text lit 0 lit-len fold nil nil poll pos length)
+            unless hit return (values nil t)
+              do (let ((pre-res (if rev-prefix (verify-backward rev-prefix hit) :match)))
+                   (when (eq pre-res :budget)
+                     (return (values nil nil)))
+                   (when (eq pre-res :match)
+                     (let ((suf-res (if suffix (verify-forward suffix (the fixnum (+ hit lit-len))) :match)))
+                       (when (eq suf-res :budget)
+                         (return (values nil nil)))
+                       (when (eq suf-res :match)
+                         (return (values t t))))))
+            finally (return (values nil t))))))
+
 (defun are-nfa-match-core (program text poll)
   "Test for any match in one pass. PROGRAM is immutable and reusable."
   (declare (ignorable poll)
@@ -1574,6 +1840,9 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (second (when seek-p (are-nfa-leading-second program)))
          (uppercase (when seek-p (are-nfa-leading-uppercase program)))
          (other-uppercase (when seek-p (are-nfa-leading-other-uppercase program)))
+         (leading-bytes (when seek-p (are-nfa-leading-bytes program)))
+         (anchor (when seek-p (are-nfa-literal-anchor program)))
+         (alt-triples (when seek-p (are-nfa-alt-triples program)))
          (previous-code -1)
          (previous-active 0)
          (previous-following 0)
@@ -1583,8 +1852,21 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
              (type fixnum previous-code start-position)
              (ignorable initial atoms classes fold next assertions ascii-accept
                         previous-code previous-active previous-following
-                        active start-position uppercase other-uppercase leading second range))
-    (when (and req
+                        active start-position uppercase other-uppercase leading second range
+                        leading-bytes anchor alt-triples))
+    (when anchor
+      (multiple-value-bind (matched handled) (are-nfa-anchor-match-p anchor text fold poll)
+        (when handled (return-from are-nfa-match-core matched))))
+    (when alt-triples
+      (let ((hit (are-seek-two-triples text 0 length
+                                       (svref alt-triples 0) (svref alt-triples 1)
+                                       (svref alt-triples 2) (svref alt-triples 3)
+                                       (svref alt-triples 4) (svref alt-triples 5)
+                                       (svref alt-triples 6) (svref alt-triples 7)
+                                       poll)))
+        (unless hit (return-from are-nfa-match-core nil))
+        (setf start-position (max 0 (the fixnum (- (the fixnum hit) (the fixnum (svref alt-triples 8))))))))
+    (when (and req (not anchor)
                (or (and (not leading) (not range)) (>= (length req) 2))
                (not (are-literal-find text req 0 (length req) fold nil nil poll)))
       (return-from are-nfa-match-core nil))
@@ -1605,7 +1887,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
         (setf (aref state-masks 0) initial)
         (macrolet ((dfa-scan ()
                      '(block dfa-overflow
-                       (loop for position of-type fixnum from 0 below length
+                       (loop for position of-type fixnum from start-position below length
                              do (when (and poll (zerop (logand position 4095))) (funcall poll))
                                 (if (zerop dfa-state)
                                     (if (>= zero-run 16)
@@ -1616,6 +1898,9 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                                                                (return-from are-nfa-match-core nil))))
                                           (when range
                                             (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
+                                                               (return-from are-nfa-match-core nil))))
+                                          (when leading-bytes
+                                            (setf position (or (are-seek-bytes8 text position length leading-bytes poll)
                                                                (return-from are-nfa-match-core nil))))
                                           (setf zero-run 0))
                                         (incf zero-run))
