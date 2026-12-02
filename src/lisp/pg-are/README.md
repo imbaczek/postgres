@@ -45,31 +45,77 @@ See [LICENSE](LICENSE) and the Spencer notice in [are.lisp](are.lisp).
 ## Large-subject benchmarks
 
 From the repository root, run `src/lisp/t/regex-benchmark.sh` to compare
-pg-are, CL-PPCRE, and PostgreSQL's native C regex engine at 1, 10, 100,
-and 1024 MiB. Pass sizes in MiB to run a subset. The script requires
-SBCL, CL-PPCRE on ASDF's source registry, a configured PostgreSQL
-checkout, a C compiler, and GNU time. The 1024 MiB run needs space
-for C's 4 GiB decoded subject plus runtime overhead.
+pg-are, CL-PPCRE, `one-more-re-nightmare` (with `one-more-re-nightmare-simd`
+when available), Rust's `regex` crate (`regex::bytes::Regex` with
+`.unicode(false)`, ripgrep's engine, when `cargo` is available), and
+PostgreSQL's native C regex engine at 1, 10, 100, and 1024 MiB. Pass sizes
+in MiB to run a subset. The script requires SBCL, CL-PPCRE on ASDF's source
+registry, a configured PostgreSQL checkout, a C compiler, and GNU time. The
+1024 MiB run needs space for C's 4 GiB decoded subject plus runtime overhead.
 
 The generated ASCII fixtures cover late literal and fixed-width hits,
 an anchored repetition miss, and holdouts for an alternate-prefix miss
 and first-capture extraction. Setup and the first checked execution
-precede the three timed samples. The C adapter compiles once per sample
-and batches its executions in one foreign call. The CSV includes CPU
+precede the three timed samples. The C and Rust adapters compile once per
+sample and batch their executions in one foreign call. The CSV includes CPU
 and wall seconds and SBCL bytes allocated per execution, plus peak
 process RSS in KiB. RSS includes runtime startup and the prepared native
-subject representation (one byte per character for the Lisp engines,
+subject representation (one byte per character for the Lisp and Rust engines,
 four for the C engine). The mixed-input and leading-range holdouts exercise
 stable transitions across different characters, sparse character-class
 candidates, and a class that matches at nearly every starting position.
 The dense-range cases also cover late hits, later positive and negated
-classes, a sparse leading class, and case folding.
+classes, a sparse leading class, and case folding. Additional workloads
+mirror classic patterns from `rebar` (multi-branch alternation, suffix
+words, bounded repeats, ISO dates), Benchmarks Game `regex-redux` (DNA
+FASTA sequences), and `mariomka/regex-benchmark` (email and IPv4 matching)
+on deterministic prose and FASTA haystacks.
 
 On x86-64 with AVX2 enabled, pg-are uses the vector loads provided by recent
-versions of SBCL's bundled `sb-simd`. Range scans check a vector of character
-codes at a time, and the Boolean NFA can skip a run once it has verified that
-each character in the range repeats the same transition. Other configurations
-use scalar scans.
+versions of SBCL's bundled `sb-simd`. Range scans (4x unrolled), dual-byte
+literal pair scans, multi-byte start-set scans, and 2-branch triple scans
+check vectors of character codes at a time; the Boolean NFA combines
+interior/suffix literal anchoring, required-literal pre-filtering, a
+stack-local lazy ASCII DFA, lazy bounded-width lookarounds, and stable-run
+skipping. Other configurations use scalar scans.
+
+### Sample 10 MiB results
+
+Measured on a 12th Gen Intel Core i7-12700K (x86-64, AVX2), SBCL 2.6.11.47,
+and `rustc 1.100.0` (`regex` 1.13.2) via `src/lisp/t/regex-benchmark.sh 10`
+(median wall time in milliseconds across 3 samples of 3 executions each;
+`pg-are` conses 0 bytes per execution on all cases):
+
+| Case | Pattern | `pg-are` | `CL-PPCRE` | `nightmare+simd` | `rust (rg)` | `pg C` |
+|---|---|---:|---:|---:|---:|---:|
+| `literal` | `needle` | 0.366 | 104.946 | 0.644 | **0.230** | 23.278 |
+| `fixed` | `id=[0-9][0-9]` | **0.316** | 111.021 | 0.549 | 0.377 | 23.180 |
+| `dense` | `^[a-z]+![0-9]` | **0.195** | 56.178 | 3.474 | 13.832 | 23.219 |
+| `holdout-dense` | `(a\|b)c+d` | 0.313 | 13.041 | 4.744 | **0.292** | 23.209 |
+| `holdout-span` | `(xy\|xz)[0-9]+` | **0.190** | 135.255 | 0.530 | 0.746 | 23.367 |
+| `holdout-mixed` | `^[a-z]+![0-9]` | **0.215** | 56.632 | 3.576 | 14.009 | 23.366 |
+| `holdout-range` | `[0-9]+!` | **0.207** | 62.617 | 0.627 | 0.280 | 23.317 |
+| `holdout-dense-range` | `[a-z]z` | 0.349 | 13.002 | 0.397 | **0.173** | 23.279 |
+| `dense-range-tail` | `[a-z]z` | **0.225** | 90.949 | 0.447 | 0.238 | 23.562 |
+| `dense-range-class` | `[a-z][0-9]` | **0.211** | 85.090 | 0.536 | 13.850 | 23.215 |
+| `dense-range-reverse` | `[0-9]a` | **0.241** | 80.821 | 0.407 | 0.407 | 23.264 |
+| `dense-range-fold` | `(?i)[a-z]z` | **0.315** | 150.805 | 0.607 | 0.372 | 23.415 |
+| `dense-range-reject` | `[a-z][^a][a-z]` | **0.271** | 93.235 | 0.484 | 13.889 | 23.363 |
+| `rebar-alt` | `Sherlock\|Holmes\|Watson\|Irene\|Adler` | 25.725 | 205.452 | **0.598** | 0.871 | 23.331 |
+| `rebar-words` | `[A-Za-z]+ing` | **6.901** | 516.591 | 9.532 | 13.773 | 23.397 |
+| `rebar-bounded` | `[a-q][^u-z]{13}x` | **0.205** | 311.355 | N/A | 0.206 | 674.024 |
+| `rebar-date` | `[0-9]{4}-[0-9]{2}-[0-9]{2}` | 0.626 | 65.894 | **0.603** | 0.641 | 23.229 |
+| `redux-dna` | `agggtaaa\|tttaccct` | **0.613** | 114.014 | 10.573 | 0.810 | 23.354 |
+| `redux-dna-class` | `[cgt]gggtaaa\|tttaccc[acg]` | **0.442** | 182.761 | 7.664 | 0.821 | 23.266 |
+| `mariomka-email` | `[A-Za-z0-9._%+-]+@...` | 0.322 | 541.434 | 10.575 | **0.287** | 23.224 |
+| `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | 8.619 | 56.570 | **0.546** | 6.482 | 23.123 |
+
+`one-more-re-nightmare` reports `N/A` on `rebar-bounded` because compiling
+`[a-q][^u-z]{13}x` exceeds its DFA state limit. Across these 21 workloads,
+`pg-are` is fastest overall on **14 / 21** (and **18 / 21** among the
+pure-Lisp engines), outperforming CL-PPCRE on every case and staying
+competitive with or ahead of Rust's `regex` crate on most large-subject
+scans while remaining within PostgreSQL ARE semantics.
 
 ## CL-PPCRE-style scanning
 
