@@ -9,7 +9,14 @@ trap 'rm -rf "$scratch"' EXIT
     --eval '(require :asdf)' \
     --eval '(unless (asdf:find-system "cl-ppcre" nil)
               (error "Put CL-PPCRE on ASDF’s source registry before running this benchmark."))'
-sh "$HERE/build-regex-support.sh" "$scratch/regex.so"
+sh "$HERE/build-regex-support.sh" "$scratch/regex.so" ${PG_INCLUDE_DIR:+"$PG_INCLUDE_DIR"}
+
+engines="are ppcre c"
+if "${SBCL:-sbcl}" --noinform --no-userinit --no-sysinit --non-interactive \
+    --eval '(require :asdf)' \
+    --eval '(unless (asdf:find-system "one-more-re-nightmare" nil) (uiop:quit 1))' 2>/dev/null; then
+    engines="are ppcre nightmare c"
+fi
 
 if [ "$#" -eq 0 ]; then
     set -- 1 10 100 1024
@@ -19,7 +26,7 @@ for size do
     for workload in literal fixed dense holdout-dense holdout-span holdout-mixed \
                     holdout-range holdout-dense-range dense-range-tail dense-range-class \
                     dense-range-reverse dense-range-fold dense-range-reject; do
-        for engine in are ppcre c; do
+        for engine in $engines; do
             /usr/bin/time -f '%M' -o "$scratch/rss" \
                 "${SBCL:-sbcl}" --dynamic-space-size 6400 --script "$HERE/regex-benchmark.lisp" \
                 "$scratch/regex.so" "$engine" "$workload" "$size" >"$scratch/samples"

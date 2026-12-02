@@ -63,6 +63,38 @@
                  (when (= remaining 1)
                    (return (if capture (values start end) (not (null start))))))))))
 
+(defun nightmare-pattern (pattern capture)
+  "Translate PostgreSQL ARE benchmark patterns to ONE-MORE-RE-NIGHTMARE syntax."
+  (cond ((string= pattern "(?i)[a-z]z") "[A-Za-z][Zz]")
+        ((and (plusp (length pattern)) (char= (char pattern 0) #\^))
+         (subseq pattern 1))
+        (capture
+         (let ((open (position #\( pattern))
+               (close (position #\) pattern)))
+           (if (and open close)
+               (concatenate 'string (subseq pattern 0 open)
+                            (string (code-char #xab))
+                            (subseq pattern (1+ open) close)
+                            (string (code-char #xbb))
+                            (subseq pattern (1+ close)))
+               pattern)))
+        (t pattern)))
+
+(defun nightmare-runner (pattern text capture)
+  (asdf:load-system "one-more-re-nightmare")
+  (when (asdf:find-system "one-more-re-nightmare-simd" nil)
+    (asdf:load-system "one-more-re-nightmare-simd"))
+  (let* ((translated (nightmare-pattern pattern capture))
+         (compile (symbol-function (find-symbol "COMPILE-REGULAR-EXPRESSION" "ONE-MORE-RE-NIGHTMARE")))
+         (first-match (symbol-function (find-symbol "FIRST-MATCH" "ONE-MORE-RE-NIGHTMARE")))
+         (compiled (funcall compile translated)))
+    (lambda (repetitions)
+      (loop for remaining from repetitions downto 1
+            do (let ((result (funcall first-match compiled text)))
+                 (when (= remaining 1)
+                   (return (when result
+                             (if capture (values (aref result 2) (aref result 3)) t)))))))))
+
 (defparameter *cases*
   '(("literal" "needle" #\a "needle" t)
     ("fixed" "id=[0-9][0-9]" #\a "id=42" t)
@@ -105,6 +137,7 @@
                             (c-runner pattern text capture))
                       ((string= engine "are") (are-runner pattern text capture))
                       ((string= engine "ppcre") (pcre-runner pattern text capture))
+                      ((string= engine "nightmare") (nightmare-runner pattern text capture))
                       (t (error "Unknown engine ~S" engine))))
            (repetitions (max 1 (floor 32 mib))))
       (assert (equal (multiple-value-list (funcall run 1))
