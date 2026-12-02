@@ -73,11 +73,12 @@ on deterministic prose and FASTA haystacks.
 
 On x86-64 with AVX2 enabled, pg-are uses the vector loads provided by recent
 versions of SBCL's bundled `sb-simd`. Range scans (4x unrolled), dual-byte
-literal pair scans, multi-byte start-set scans, and 2-branch triple scans
-check vectors of character codes at a time; the Boolean NFA combines
-interior/suffix literal anchoring, required-literal pre-filtering, a
-stack-local lazy ASCII DFA, lazy bounded-width lookarounds, and stable-run
-skipping. Other configurations use scalar scans.
+literal pair scans, 2-byte AVX2 Teddy (`VPSHUFB` nibble-LUT) alternation
+scans, multi-byte start-set scans, and 2-branch triple scans check vectors
+of character codes at a time; the Boolean NFA combines interior/suffix
+literal anchoring, required-literal pre-filtering, a stack-local lazy ASCII
+DFA, lazy bounded-width lookarounds, and stable-run skipping. Other
+configurations use scalar scans.
 
 ### Sample 10 MiB results
 
@@ -101,7 +102,7 @@ and `rustc 1.100.0` (`regex` 1.13.2) via `src/lisp/t/regex-benchmark.sh 10`
 | `dense-range-reverse` | `[0-9]a` | **0.241** | 80.821 | 0.407 | 0.407 | 23.264 |
 | `dense-range-fold` | `(?i)[a-z]z` | **0.315** | 150.805 | 0.607 | 0.372 | 23.415 |
 | `dense-range-reject` | `[a-z][^a][a-z]` | **0.271** | 93.235 | 0.484 | 13.889 | 23.363 |
-| `rebar-alt` | `Sherlock\|Holmes\|Watson\|Irene\|Adler` | 25.725 | 205.452 | **0.598** | 0.871 | 23.331 |
+| `rebar-alt` | `Sherlock\|Holmes\|Watson\|Irene\|Adler` | 0.607 | 205.452 | **0.598** | 0.871 | 23.331 |
 | `rebar-words` | `[A-Za-z]+ing` | **6.901** | 516.591 | 9.532 | 13.773 | 23.397 |
 | `rebar-bounded` | `[a-q][^u-z]{13}x` | **0.205** | 311.355 | N/A | 0.206 | 674.024 |
 | `rebar-date` | `[0-9]{4}-[0-9]{2}-[0-9]{2}` | 0.626 | 65.894 | **0.603** | 0.641 | 23.229 |

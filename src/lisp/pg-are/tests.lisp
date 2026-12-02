@@ -359,7 +359,19 @@
   (let ((s (concatenate 'base-string (make-string 200 :element-type 'base-char :initial-element #\a) "b")))
     (assert (match-p (compile-pattern "a+b" :capture nil) s))
     (assert (match-p (compile-pattern "a*b" :capture nil) s))
-    (assert (match-p (compile-pattern "a+B" :ignore-case t :capture nil) s))))
+    (assert (match-p (compile-pattern "a+B" :ignore-case t :capture nil) s)))
+  ;; 2-byte AVX2 Teddy: case-folded, >8 branches (bucket wrap mod 8), character strings, and end-of-subject.
+  (dolist (element-type '(base-char character))
+    (let ((s (make-array 256 :element-type element-type :initial-element #\z)))
+      (replace s "waTsOn" :start1 250)
+      (assert (match-p (compile-pattern "Sherlock|Holmes|Watson|Irene|Adler" :ignore-case t) s))
+      (assert (equal '(250 256)
+                     (multiple-value-list
+                      (match-span (compile-pattern "Sherlock|Holmes|Watson|Irene|Adler" :ignore-case t) s))))
+      (replace s "kk" :start1 254)
+      (assert (match-p (compile-pattern "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk") s))
+      (assert (equal '(254 256)
+                     (multiple-value-list (match-span (compile-pattern "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk") s)))))))
 
 (defun run-tests ()
   (test-portable-matches)

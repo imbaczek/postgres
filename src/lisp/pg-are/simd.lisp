@@ -297,6 +297,73 @@ The caller checks 0 <= START <= END <= (- (LENGTH TEXT) (MAX DA DB)) and DA, DB 
               do (incf index 32)
               finally (return (values nil index)))))))
 
+(defun are-vector-probe-teddy2 (text start end lo0 hi0 lo1 hi1)
+  "Return the first offset in [START, END) matching a 2-byte Teddy nibble-LUT in SIMPLE-BASE-STRING.
+The caller checks 0 <= START <= END <= (1- (LENGTH TEXT))."
+  (declare (type simple-base-string text) (type fixnum start end)
+           (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1))
+  (sb-sys:with-pinned-objects (text lo0 hi0 lo1 hi1)
+    (let ((data (sb-sys:vector-sap text))
+          (vlo0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo0) 0))
+          (vhi0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi0) 0))
+          (vlo1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo1) 0))
+          (vhi1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi1) 0))
+          (shift4 (sb-simd-avx2:u32.8-broadcast 4))
+          (nibble (sb-simd-avx2:u8.32-broadcast #x0f))
+          (zero (sb-simd-avx2:u8.32-broadcast 0))
+          (index start)
+          (limit2 (- end 64))
+          (limit1 (- end 32)))
+      (declare (type fixnum index limit2 limit1) (optimize (speed 3) (safety 0)))
+      (flet ((chunk-hit (pos)
+               (declare (type fixnum pos))
+               (let* ((b0 (sb-simd-avx2:u8.32-sap-ref data pos))
+                      (b1 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (1+ pos))))
+                      (b0-lo (sb-simd-avx2:u8.32-and b0 nibble))
+                      (b0-hi (sb-simd-avx2:u8.32-and
+                              (sb-simd-avx2:u8.32!
+                               (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b0) shift4))
+                              nibble))
+                      (b1-lo (sb-simd-avx2:u8.32-and b1 nibble))
+                      (b1-hi (sb-simd-avx2:u8.32-and
+                              (sb-simd-avx2:u8.32!
+                               (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b1) shift4))
+                              nibble))
+                      (m0 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo0 b0-lo)
+                                                  (sb-simd-avx2:u8.32-shuffle vhi0 b0-hi)))
+                      (m1 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo1 b1-lo)
+                                                  (sb-simd-avx2:u8.32-shuffle vhi1 b1-hi))))
+                 (sb-simd-avx2:u8.32-and m0 m1))))
+        (declare (inline chunk-hit))
+        (loop while (<= index limit2)
+              for h0 = (chunk-hit index)
+              for h1 = (chunk-hit (the fixnum (+ index 32)))
+              for combined of-type (unsigned-byte 32) =
+                                                      (sb-simd-avx2:u8.32-movemask
+                                                       (sb-simd-avx2:u8.32= (sb-simd-avx2:u8.32-or h0 h1) zero))
+              when (/= combined #xffffffff)
+                do (let ((m0 (logxor #xffffffff
+                                     (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h0 zero)))))
+                     (declare (type (unsigned-byte 32) m0))
+                     (when (plusp m0)
+                       (return-from are-vector-probe-teddy2
+                         (values (+ index (1- (integer-length (logand m0 (- m0))))) index))))
+                   (let ((m1 (logxor #xffffffff
+                                     (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h1 zero)))))
+                     (declare (type (unsigned-byte 32) m1))
+                     (return-from are-vector-probe-teddy2
+                       (values (+ index 32 (1- (integer-length (logand m1 (- m1)))))
+                               (+ index 32))))
+              do (incf index 64))
+        (loop while (<= index limit1)
+              for h = (chunk-hit index)
+              for mask of-type (unsigned-byte 32) =
+                                                  (logxor #xffffffff (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h zero)))
+              when (plusp mask)
+                return (values (+ index (1- (integer-length (logand mask (- mask))))) index)
+              do (incf index 32)
+              finally (return (values nil index)))))))
+
 (defun are-install-vector-probe ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
   (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
@@ -305,7 +372,8 @@ The caller checks 0 <= START <= END <= (- (LENGTH TEXT) (MAX DA DB)) and DA, DB 
           *are-vector-probe-literals* (when supported #'are-vector-probe-literals)
           *are-vector-probe-pair* (when supported #'are-vector-probe-pair)
           *are-vector-probe-bytes8* (when supported #'are-vector-probe-bytes8)
-          *are-vector-probe-two-triples* (when supported #'are-vector-probe-two-triples))))
+          *are-vector-probe-two-triples* (when supported #'are-vector-probe-two-triples)
+          *are-vector-probe-teddy2* (when supported #'are-vector-probe-teddy2))))
 
 (are-install-vector-probe)
 ;; Recheck the runtime flag if an image is started on another CPU.

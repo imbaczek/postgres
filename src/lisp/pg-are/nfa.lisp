@@ -568,6 +568,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (required-literal nil :type (or null simple-string) :read-only t)
   (literal-anchor nil :read-only t)
   (alt-triples nil :type (or null simple-vector) :read-only t)
+  (teddy2 nil :type (or null simple-vector) :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
   (lookarounds nil :read-only t)
@@ -1199,6 +1200,51 @@ plus whether NODE matches that exact literal string and nothing else."
               (when b0
                 (vector a0 a1 a2 da b0 b1 b2 db (max p1 p2))))))))))
 
+(defun are-tree-teddy2 (tree fold)
+  "Build 2-byte AVX2 Teddy nibble LUTs for alternations of 2..16 ASCII-prefixed branches."
+  (let ((node tree))
+    (loop while (and (consp node)
+                     (or (eq (first node) :capture)
+                         (and (eq (first node) :sequence)
+                              (consp (rest node)) (null (cddr node)))))
+          do (setf node (second node)))
+    (when (and (consp node) (eq (first node) :alternate)
+               (<= 2 (length (rest node)) 16))
+      (let ((lo0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+            (hi0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+            (lo1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+            (hi1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (flet ((mark (lo hi code bit)
+                 (let ((l (logand code 15))
+                       (h (ash code -4)))
+                   (setf (aref lo l) (logior (aref lo l) bit)
+                         (aref lo (+ 16 l)) (logior (aref lo (+ 16 l)) bit)
+                         (aref hi h) (logior (aref hi h) bit)
+                         (aref hi (+ 16 h)) (logior (aref hi (+ 16 h)) bit)))))
+          (loop for branch in (rest node)
+                for bucket from 0
+                for bit = (ash 1 (logand bucket 7))
+                do (let ((b branch))
+                     (loop while (and (consp b)
+                                      (or (eq (first b) :capture)
+                                          (and (eq (first b) :sequence)
+                                               (consp (rest b)) (null (cddr b)))))
+                           do (setf b (second b)))
+                     (unless (and (consp b) (eq (first b) :sequence)
+                                  (consp (rest b)) (consp (cddr b))
+                                  (typep (second b) '(integer 0 127))
+                                  (typep (third b) '(integer 0 127)))
+                       (return-from are-tree-teddy2 nil))
+                     (let ((c0 (second b))
+                           (c1 (third b)))
+                       (mark lo0 hi0 c0 bit)
+                       (when (and fold (<= 97 c0 122))
+                         (mark lo0 hi0 (- c0 32) bit))
+                       (mark lo1 hi1 c1 bit)
+                       (when (and fold (<= 97 c1 122))
+                         (mark lo1 hi1 (- c1 32) bit))))))
+        (vector lo0 hi0 lo1 hi1)))))
+
 (defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t))
   (let ((states (make-array +are-nfa-states+))
         (count 1)
@@ -1296,14 +1342,18 @@ plus whether NODE matches that exact literal string and nothing else."
                 (multiple-value-bind (leading second)
                     (unless (or anchored-start leading-range)
                       (are-nfa-leading-literal initial atoms classes fold))
-                  (let ((leading-bytes (unless (or anchored-start leading-range leading)
-                                         (are-compute-leading-bytes initial atoms classes fold)))
-                        (literal-anchor (when (and anchor-p (zerop assertions) (not lookarounds)
-                                                   (not anchored-start) (not (logbitp 0 initial)))
-                                          (are-tree-literal-anchor tree fold)))
-                        (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
-                                                (not anchored-start) (not (logbitp 0 initial)))
-                                       (are-tree-alt-triples tree fold))))
+                  (let* ((leading-bytes (unless (or anchored-start leading-range leading)
+                                          (are-compute-leading-bytes initial atoms classes fold)))
+                         (literal-anchor (when (and anchor-p (zerop assertions) (not lookarounds)
+                                                    (not anchored-start) (not (logbitp 0 initial)))
+                                           (are-tree-literal-anchor tree fold)))
+                         (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
+                                                 (not anchored-start) (not (logbitp 0 initial)))
+                                        (are-tree-alt-triples tree fold)))
+                         (teddy2 (when (and anchor-p (zerop assertions) (not lookarounds)
+                                            (not anchored-start) (not (logbitp 0 initial))
+                                            (not leading) (not leading-range) (not alt-triples))
+                                   (are-tree-teddy2 tree fold))))
                     (make-are-nfa :initial initial :atoms atoms :next next
                                   :ascii-accept ascii-accept
                                   :leading-range leading-range
@@ -1311,10 +1361,11 @@ plus whether NODE matches that exact literal string and nothing else."
                                   :leading-second second
                                   :leading-uppercase (are-leading-uppercase leading fold)
                                   :leading-other-uppercase (are-leading-uppercase second fold)
-                                  :leading-bytes leading-bytes
+                                  :leading-bytes (unless teddy2 leading-bytes)
                                   :required-literal (values (are-tree-required-literal tree))
                                   :literal-anchor literal-anchor
                                   :alt-triples alt-triples
+                                  :teddy2 teddy2
                                   :classes classes :assertions assertions :fold fold
                                   :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
                                   :capture-plan plan :lookarounds lookarounds
@@ -1841,6 +1892,7 @@ exceeds its bounded step budget."
          (uppercase (when seek-p (are-nfa-leading-uppercase program)))
          (other-uppercase (when seek-p (are-nfa-leading-other-uppercase program)))
          (leading-bytes (when seek-p (are-nfa-leading-bytes program)))
+         (teddy2 (when seek-p (are-nfa-teddy2 program)))
          (anchor (when seek-p (are-nfa-literal-anchor program)))
          (alt-triples (when seek-p (are-nfa-alt-triples program)))
          (previous-code -1)
@@ -1853,7 +1905,7 @@ exceeds its bounded step budget."
              (ignorable initial atoms classes fold next assertions ascii-accept
                         previous-code previous-active previous-following
                         active start-position uppercase other-uppercase leading second range
-                        leading-bytes anchor alt-triples))
+                        leading-bytes teddy2 anchor alt-triples))
     (when anchor
       (multiple-value-bind (matched handled) (are-nfa-anchor-match-p anchor text fold poll)
         (when handled (return-from are-nfa-match-core matched))))
@@ -1898,6 +1950,11 @@ exceeds its bounded step budget."
                                                                (return-from are-nfa-match-core nil))))
                                           (when range
                                             (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
+                                                               (return-from are-nfa-match-core nil))))
+                                          (when teddy2
+                                            (setf position (or (are-seek-teddy2 text position length
+                                                                                (svref teddy2 0) (svref teddy2 1)
+                                                                                (svref teddy2 2) (svref teddy2 3) poll)
                                                                (return-from are-nfa-match-core nil))))
                                           (when leading-bytes
                                             (setf position (or (are-seek-bytes8 text position length leading-bytes poll)
@@ -2082,6 +2139,7 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
          (second (are-nfa-leading-second program))
          (uppercase (are-nfa-leading-uppercase program))
          (other-uppercase (are-nfa-leading-other-uppercase program))
+         (teddy2 (when seek-p (are-nfa-teddy2 program)))
          (req (when seek-p (are-nfa-required-literal program)))
          (best-start most-positive-fixnum)
          (best-end -1)
@@ -2089,7 +2147,7 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
     (declare (type fixnum length span-length best-start best-end)
              (type (integer 0 #.most-positive-fixnum) active)
              (ignorable initial length active atoms next classes ascii-accept assertions fold shorter anchored
-                        seek-p range leading second uppercase other-uppercase))
+                        seek-p range leading second uppercase other-uppercase teddy2))
     (when (and req
                (or (and (not leading) (not range)) (>= (length req) 2))
                (not (are-literal-find text req 0 (length req) fold nil nil poll subject-start subject-end)))
@@ -2115,6 +2173,11 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
                                           (return))))
                      (when (and range (zerop active) (< position length))
                        (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
+                                          (return))))
+                     (when (and teddy2 (zerop active) (< position length))
+                       (setf position (or (are-seek-teddy2 text position length
+                                                           (svref teddy2 0) (svref teddy2 1)
+                                                           (svref teddy2 2) (svref teddy2 3) poll)
                                           (return))))
                      (unless (and leading (zerop active) (< position length)
                                   (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
