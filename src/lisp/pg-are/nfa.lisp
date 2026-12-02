@@ -1365,7 +1365,7 @@ are marked so the SIMD scan handles (?i) alternations without per-byte folding."
                                   :leading-second second
                                   :leading-uppercase (are-leading-uppercase leading fold)
                                   :leading-other-uppercase (are-leading-uppercase second fold)
-                                  :leading-bytes (unless teddy2 leading-bytes)
+                                  :leading-bytes leading-bytes
                                   :required-literal (values (are-tree-required-literal tree))
                                   :literal-anchor literal-anchor
                                   :alt-triples alt-triples
@@ -1923,8 +1923,8 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
          (second (when seek-p (are-nfa-leading-second program)))
          (uppercase (when seek-p (are-nfa-leading-uppercase program)))
          (other-uppercase (when seek-p (are-nfa-leading-other-uppercase program)))
-         (leading-bytes (when seek-p (are-nfa-leading-bytes program)))
-         (teddy2 (when seek-p (are-nfa-teddy2 program)))
+         (teddy2 (when (and seek-p *are-vector-probe-teddy2*) (are-nfa-teddy2 program)))
+         (leading-bytes (when (and seek-p (not teddy2)) (are-nfa-leading-bytes program)))
          (anchor (when seek-p (are-nfa-literal-anchor program)))
          (alt-triples (when seek-p (are-nfa-alt-triples program)))
          (previous-code -1)
@@ -2171,7 +2171,7 @@ Non-default SUBJECT-START/SUBJECT-END require an assertion-free program."
          (second (are-nfa-leading-second program))
          (uppercase (are-nfa-leading-uppercase program))
          (other-uppercase (are-nfa-leading-other-uppercase program))
-         (teddy2 (when seek-p (are-nfa-teddy2 program)))
+         (teddy2 (when (and seek-p *are-vector-probe-teddy2*) (are-nfa-teddy2 program)))
          (req (when seek-p (are-nfa-required-literal program)))
          (best-start most-positive-fixnum)
          (best-end -1)

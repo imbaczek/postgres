@@ -166,7 +166,7 @@
       (replace text "az" :start1 (- (length text) 2))
       (assert (equal '(8998 9000)
                      (multiple-value-list (match-span (compile-pattern "[a-z]z") text))))
-      (setf (char text 8999) #\8)
+      (replace text "8" :start1 8999)
       (assert (equal '(8999 9000)
                      (multiple-value-list (match-span (compile-pattern "[a-z]([0-9])") text))))
       (fill text #\A)
@@ -187,8 +187,8 @@
                         (match-span pattern text :poll (lambda () (incf polls))))))
         (assert (= polls 2)))
       (fill text #\a)
-      (setf (char text 4096) #\Newline
-            (char text 8192) #\8)
+      (replace text (string #\Newline) :start1 4096)
+      (replace text "8" :start1 8192)
       (assert (equal '(4095 4097)
                      (multiple-value-list (match-span (compile-pattern "[a-z][^a]") text))))
       (assert (equal '(8191 8193)
@@ -399,7 +399,12 @@
       (replace s "1.2.3.4" :start1 253)
       (assert (match-p ipv4 s))
       (replace s "9." :start1 258)
-      (assert (match-p tail-dot s)))))
+      (assert (match-p tail-dot s))))
+  ;; Adjacent (c, c XOR 1) bytes must not cause SWAR lane-borrow false positives.
+  (let ((pad (make-string 128 :element-type 'base-char :initial-element #\Space)))
+    (assert (not (match-p (compile-pattern "[a-z]+b" :capture nil) (concatenate 'base-string "!bc" pad))))
+    (assert (not (match-p (compile-pattern "[0-9]+2" :capture nil) (concatenate 'base-string "!23" pad))))
+    (assert (not (match-p (compile-pattern "bbc|def" :capture nil) (concatenate 'base-string "bcbc" pad))))))
 
 (defun run-tests ()
   (test-portable-matches)

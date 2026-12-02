@@ -4,15 +4,21 @@
   :license "PostgreSQL and Spencer regex license"
   :in-order-to ((asdf:test-op (asdf:test-op "pg-are/tests")))
   :serial t
-  ;; Older SBCL releases omit the unaligned byte load. Keep their scalar build.
+  ;; Use AVX2 on x86-64 when SBCL's sb-simd exposes unaligned loads; otherwise
+  ;; fall back to 64-bit little-endian SWAR (e.g. ARM64, RISC-V 64, stock SBCL).
   :components #.(append '((:file "package") (:file "are"))
-                        (when (and (member :x86-64 *features*)
-                                   (ignore-errors
-                                    (require :sb-simd)
-                                    (every (lambda (name)
-                                             (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
-                                           '("S8.32-SAP-REF" "S32.8-SAP-REF"))))
-                          '((:file "simd")))
+                        (cond
+                          ((and (member :x86-64 *features*)
+                                (ignore-errors
+                                 (require :sb-simd)
+                                 (every (lambda (name)
+                                          (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
+                                        '("S8.32-SAP-REF" "S32.8-SAP-REF"))))
+                           '((:file "simd")))
+                          ((and (member :64-bit *features*)
+                                (member :little-endian *features*)
+                                (member :sb-unicode *features*))
+                           '((:file "simd-swar"))))
                         '((:file "nfa") (:file "backref") (:file "api") (:file "scan"))))
 
 (asdf:defsystem "pg-are/tests"
