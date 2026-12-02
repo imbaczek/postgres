@@ -42,6 +42,35 @@ Put this directory on ASDF's source registry or load its system definition.
 Run the standalone smoke tests with `(asdf:test-system "pg-are")`.
 See [LICENSE](LICENSE) and the Spencer notice in [are.lisp](are.lisp).
 
+## Large-subject benchmarks
+
+From the repository root, run `src/lisp/t/regex-benchmark.sh` to compare
+pg-are, CL-PPCRE, and PostgreSQL's native C regex engine at 1, 10, 100,
+and 1024 MiB. Pass sizes in MiB to run a subset. The script requires
+SBCL, CL-PPCRE on ASDF's source registry, a configured PostgreSQL
+checkout, a C compiler, and GNU time. The 1024 MiB run needs space
+for C's 4 GiB decoded subject plus runtime overhead.
+
+The generated ASCII fixtures cover late literal and fixed-width hits,
+an anchored repetition miss, and holdouts for an alternate-prefix miss
+and first-capture extraction. Setup and the first checked execution
+precede the three timed samples. The C adapter compiles once per sample
+and batches its executions in one foreign call. The CSV includes CPU
+and wall seconds and SBCL bytes allocated per execution, plus peak
+process RSS in KiB. RSS includes runtime startup and the prepared native
+subject representation (one byte per character for the Lisp engines,
+four for the C engine). The mixed-input and leading-range holdouts exercise
+stable transitions across different characters, sparse character-class
+candidates, and a class that matches at nearly every starting position.
+The dense-range cases also cover late hits, later positive and negated
+classes, a sparse leading class, and case folding.
+
+On x86-64 with AVX2 enabled, pg-are uses the vector loads provided by recent
+versions of SBCL's bundled `sb-simd`. Range scans check a vector of character
+codes at a time, and the Boolean NFA can skip a run once it has verified that
+each character in the range repeats the same transition. Other configurations
+use scalar scans.
+
 ## CL-PPCRE-style scanning
 
 `create-scanner` compiles a string to a reusable scanner function. `scan`

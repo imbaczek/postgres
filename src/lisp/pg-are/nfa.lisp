@@ -1366,40 +1366,6 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                        (t (include-code code)))))
       (values (when first (code-char first)) (when second (code-char second))))))
 
-(declaim (inline are-nfa-leading-uppercase are-nfa-leading-literal-miss-p))
-(defun are-nfa-leading-literal-miss-p (character literal alternate &optional uppercase other-uppercase)
-  (declare (type character character literal) (type (or null character) alternate uppercase other-uppercase))
-  (and (char/= literal character)
-       (not (and alternate (char= alternate character)))
-       (not (and uppercase (char= uppercase character)))
-       (not (and other-uppercase (char= other-uppercase character)))))
-
-(defun are-nfa-leading-uppercase (literal fold)
-  (when (and literal fold)
-    (let ((code (char-code literal)))
-      (when (<= 97 code 122)
-        (code-char (- code 32))))))
-
-(defun are-nfa-seek-literal (literal text start end poll &optional alternate uppercase other-uppercase)
-  "Seek in bounded chunks so a long literal miss remains interruptible."
-  (declare (type character literal) (type simple-string text) (type fixnum start end)
-           (type (or null character) alternate uppercase other-uppercase) (type (or null function) poll) (optimize (speed 3)))
-  (loop for position of-type fixnum = start then limit
-        while (< position end)
-        for limit of-type fixnum = (+ position (min (- 4096 (logand position 4095))
-                                                    (- end position)))
-        for found = (position literal text :start position :end limit)
-        for other = (when alternate
-                      (position alternate text :start position :end (or found limit)))
-        for upper = (when uppercase
-                      (position uppercase text :start position :end (or other found limit)))
-        for other-upper = (when other-uppercase
-                            (position other-uppercase text :start position
-                                                           :end (or upper other found limit)))
-        when (or other-upper upper other found)
-          return (or other-upper upper other found)
-        do (when (and poll (< limit end)) (funcall poll))))
-
 (defun are-nfa-match-ascii-p (program bytes start end poll)
   "Test an assertion-free NFA against an already validated ASCII span."
   (declare (type are-nfa program)
@@ -1424,9 +1390,31 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                (setf active (are-nfa-step active folded atoms next classes fold)))
           finally (return (logbitp 0 (logior active initial))))))
 
+(defun are-nfa-stable-range (code active following atoms next classes fold)
+  "Find the contiguous ASCII interval containing CODE with the same transition."
+  (declare (type (unsigned-byte 32) code)
+           (type (integer 0 #.most-positive-fixnum) active following)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type (simple-array fixnum (*)) next)
+           (type simple-vector classes)
+           (optimize (speed 3)))
+  (when (> code 127) (return-from are-nfa-stable-range (values code code)))
+  (flet ((same-transition-p (candidate)
+           (declare (type (unsigned-byte 32) candidate))
+           (= following (are-nfa-step active
+                                      (if (and fold (<= 65 candidate 90)) (+ candidate 32) candidate)
+                                      atoms next classes fold))))
+    (values (loop for low of-type fixnum from (1- code) downto 0
+                  while (same-transition-p low)
+                  finally (return (1+ low)))
+            (loop for high of-type fixnum from (1+ code) to 127
+                  while (same-transition-p high)
+                  finally (return (1- high))))))
+
 (defun are-nfa-match-core (program text poll)
   "Test for any match in one pass. PROGRAM is immutable and reusable."
-  (declare (type are-nfa program) (type simple-string text)
+  (declare (ignorable poll)
+           (type are-nfa program) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((initial (are-nfa-initial program))
          (atoms (are-nfa-atoms program))
@@ -1442,36 +1430,59 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
          (previous-following 0)
          (anchored (are-nfa-anchored-start-p program))
          (active 0))
-    (declare (type (integer 0 #.most-positive-fixnum) active))
+    (declare (type (integer 0 #.most-positive-fixnum) active)
+             (ignorable next assertions previous-code previous-active previous-following active))
     (multiple-value-bind (leading second)
         (when (and (not anchored) (not range) (>= length 64))
           (are-nfa-leading-literal initial atoms classes fold))
-      (let ((uppercase (are-nfa-leading-uppercase leading fold))
-            (other-uppercase (are-nfa-leading-uppercase second fold)))
-        (loop for position of-type fixnum from 0 to length
-              do (when (and poll (zerop (logand position 4095))) (funcall poll))
-                 (when (and leading (zerop active) (< position length)
-                            (are-nfa-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
-                   (setf position (or (are-nfa-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
-                                      (return nil))))
-                 (when (and range (zerop active) (< position length))
-                   (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
-                                      (return nil))))
-                 (if anchored
-                     (when (zerop position) (setf active initial))
-                     (setf active (logior active initial)))
-                 (when (plusp (logand active assertions))
-                   (setf active (are-nfa-expand-assertions active assertions atoms next classes text position)))
-                 (when (logbitp 0 active) (return t))
-                 (when (or (= position length) (and anchored (zerop active))) (return nil))
-                 (let* ((character (char text position))
-                        (code (char-code (if fold (are-fold-c character) character))))
-                   ;; Reuse the most recent transition when scanning a run.
-                   (unless (and (= code previous-code) (= active previous-active))
-                     (setf previous-code code
-                           previous-active active
-                           previous-following (are-nfa-step active code atoms next classes fold)))
-                   (setf active previous-following)))))))
+      (let ((uppercase (are-leading-uppercase leading fold))
+            (other-uppercase (are-leading-uppercase second fold)))
+        (declare (ignorable uppercase other-uppercase))
+        ;; Specialize character loads for each SBCL string representation.
+        (macrolet ((scan ()
+                     '(loop for position of-type fixnum from 0 to length
+                       do (when (and poll (zerop (logand position 4095))) (funcall poll))
+                       (when (and leading (zerop active) (< position length)
+                                  (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
+                         (setf position (or (are-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
+                                            (return nil))))
+                       (when (and range (zerop active) (< position length))
+                         (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
+                                            (return nil))))
+                       (if anchored
+                           (when (zerop position) (setf active initial))
+                           (setf active (logior active initial)))
+                       (when (plusp (logand active assertions))
+                         (setf active (are-nfa-expand-assertions active assertions atoms next classes text position)))
+                       (when (logbitp 0 active) (return t))
+                       (when (or (= position length) (and anchored (zerop active))) (return nil))
+                       (let* ((character (char text position))
+                              (code (char-code (if fold (are-fold-c character) character))))
+                         (unless (and (= code previous-code) (= active previous-active))
+                           (setf previous-code code
+                                 previous-active active
+                                 previous-following (are-nfa-step active code atoms next classes fold)))
+                         ;; Sample stable transitions infrequently to bound setup work on mixed text.
+                         ;; The same nonaccepting state set must recur without evaluating assertions.
+                         (when (and (zerop (logand position 255)) *are-vector-probe*
+                                    (> (- length position) 64)
+                                    (plusp previous-following)
+                                    (zerop (logand active assertions))
+                                    (= active (if anchored previous-following
+                                                  (logior previous-following initial))))
+                           (multiple-value-bind (low high)
+                               (are-nfa-stable-range (char-code character) active previous-following
+                                                     atoms next classes fold)
+                             (let ((limit (if poll
+                                              (are-poll-chunk-end position length)
+                                              length)))
+                               (setf position
+                                     (1- (or (are-probe-characters text (1+ position) limit low high t nil)
+                                             limit))))))
+                         (setf active previous-following)))))
+          (etypecase text
+            (simple-base-string (scan))
+            ((simple-array character (*)) (scan))))))))
 
 (declaim (inline are-nfa-tag-states))
 (defun are-nfa-tag-states (bits present tag positions shorter)
@@ -1512,19 +1523,19 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
              (type (integer 0 #.most-positive-fixnum) active))
     (multiple-value-bind (leading second)
         (unless range (are-nfa-leading-literal initial atoms (when (>= length 64) classes) fold))
-      (let ((uppercase (are-nfa-leading-uppercase leading fold))
-            (other-uppercase (are-nfa-leading-uppercase second fold)))
+      (let ((uppercase (are-leading-uppercase leading fold))
+            (other-uppercase (are-leading-uppercase second fold)))
         (loop for position of-type fixnum from 0 to length
               do (when (and poll (zerop (logand position 4095))) (funcall poll))
                  (when (and leading (>= length 64) (zerop active) (< position length)
-                            (are-nfa-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
-                   (setf position (or (are-nfa-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
+                            (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
+                   (setf position (or (are-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
                                       (return))))
                  (when (and range (zerop active) (< position length))
                    (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
                                       (return))))
                  (unless (and leading (zerop active) (< position length)
-                              (are-nfa-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
+                              (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
                    (when (<= position best-start)
                      (setf active (logior active (are-nfa-tag-states initial active position origins t))))
                    (loop with pending of-type (integer 0 #.most-positive-fixnum)
@@ -1641,7 +1652,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
   (declare (type character delimiter) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))
   (if poll
-      (progn (funcall poll) (are-nfa-seek-literal delimiter text 0 (length text) poll))
+      (progn (funcall poll) (are-seek-literal delimiter text 0 (length text) poll))
       (position delimiter text)))
 
 (defun are-delimited-run-split (plan text poll)

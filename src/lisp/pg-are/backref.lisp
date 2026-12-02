@@ -854,7 +854,7 @@ The second value is true when the rewrite removes every reference."
                             ((not shorter) (if rejects-final-newline (1- text-end) text-end))
                             (line-end
                              (let ((limit (+ target (min 4096 (- text-end target)))))
-                               (or (are-nfa-seek-literal #\Newline text target limit poll) limit)))
+                               (or (are-seek-literal #\Newline text target limit poll) limit)))
                             (t target)))
          (best nil))
     (when (and anchored-end rejects-final-newline)
@@ -1178,13 +1178,13 @@ The second value is true when the rewrite removes every reference."
                                             (are-backref-capture program)
                                             (are-backref-prefix program))))
                       (are-backref-region-leading-literal first-region))))
-         (uppercase (are-nfa-leading-uppercase leading (are-backref-fold program))))
+         (uppercase (are-leading-uppercase leading (are-backref-fold program))))
     (catch 'are-backref-budget
       (loop for start of-type fixnum from 0 to (if anchored 0 size)
             do (when leading
                  (when (= start size) (return))
-                 (when (are-nfa-leading-literal-miss-p (char text start) leading uppercase)
-                   (setf start (or (are-nfa-seek-literal leading text (1+ start) size poll uppercase)
+                 (when (are-leading-literal-miss-p (char text start) leading uppercase)
+                   (setf start (or (are-seek-literal leading text (1+ start) size poll uppercase)
                                    (return)))))
                (are-backref-tick budget poll)
                (multiple-value-bind (capture-start capture-end)
@@ -2788,7 +2788,7 @@ The second value is true when the rewrite removes every reference."
                     (let ((first-region (are-capture-sequence-step-program step)))
                       (when first-region
                         (are-backref-region-leading-literal first-region)))))
-         (uppercase (are-nfa-leading-uppercase leading (are-capture-sequence-fold program))))
+         (uppercase (are-leading-uppercase leading (are-capture-sequence-fold program))))
     (catch 'are-backref-budget
       (loop for origin of-type fixnum from 0 to (if anchored 0 size)
             do (when (and search (> origin close))
@@ -2800,8 +2800,8 @@ The second value is true when the rewrite removes every reference."
                            (return (values nil t)))))
                (when leading
                  (when (= origin size) (return (values nil t)))
-                 (when (are-nfa-leading-literal-miss-p (char text origin) leading uppercase)
-                   (setf origin (or (are-nfa-seek-literal leading text (1+ origin) size poll uppercase)
+                 (when (are-leading-literal-miss-p (char text origin) leading uppercase)
+                   (setf origin (or (are-seek-literal leading text (1+ origin) size poll uppercase)
                                     (return (values nil t))))))
                (multiple-value-bind (end first last)
                    (if (are-capture-sequence-branches program)

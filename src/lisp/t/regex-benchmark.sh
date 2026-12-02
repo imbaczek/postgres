@@ -1,0 +1,29 @@
+#!/bin/sh
+# Usage: regex-benchmark.sh [MiB sizes...]
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+"${SBCL:-sbcl}" --noinform --no-userinit --no-sysinit --non-interactive \
+    --eval '(require :asdf)' \
+    --eval '(unless (asdf:find-system "cl-ppcre" nil)
+              (error "Put CL-PPCRE on ASDF’s source registry before running this benchmark."))'
+sh "$HERE/build-regex-support.sh" "$scratch/regex.so"
+
+if [ "$#" -eq 0 ]; then
+    set -- 1 10 100 1024
+fi
+printf '%s\n' 'engine,case,MiB,sample,cpu_seconds,wall_seconds,lisp_bytes,peak_rss_KiB'
+for size do
+    for workload in literal fixed dense holdout-dense holdout-span holdout-mixed \
+                    holdout-range holdout-dense-range dense-range-tail dense-range-class \
+                    dense-range-reverse dense-range-fold dense-range-reject; do
+        for engine in are ppcre c; do
+            /usr/bin/time -f '%M' -o "$scratch/rss" \
+                "${SBCL:-sbcl}" --dynamic-space-size 6400 --script "$HERE/regex-benchmark.lisp" \
+                "$scratch/regex.so" "$engine" "$workload" "$size" >"$scratch/samples"
+            awk -v rss="$(cat "$scratch/rss")" '{print $0 "," rss}' "$scratch/samples"
+        done
+    done
+done
