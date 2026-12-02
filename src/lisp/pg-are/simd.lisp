@@ -1,47 +1,118 @@
 (in-package #:pg-are)
 
-(defun are-vector-probe (text start end low high outside-p)
+(defun are-vector-probe (text start end low high outside-p &optional fold-ascii-p)
   "Return the first matching string offset, or NIL and the first unscanned offset.
-Select codes in [LOW, HIGH], or codes outside it when OUTSIDE-P is true."
-  (declare (ignorable start end low high outside-p)
+Select codes in [LOW, HIGH], or codes outside it when OUTSIDE-P is true.
+When FOLD-ASCII-P is true, [LOW, HIGH] is a lowercase ASCII letter range and
+input lanes are OR'd with #x20 before range testing."
+  (declare (ignorable start end low high outside-p fold-ascii-p)
            (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 32) low high))
   ;; The caller checks the subject bounds and the signed lane limits.
   ;; The loop issues a load only when every lane is within those bounds.
-  (macrolet ((scan (lanes load broadcast greater-than or-mask movemask)
+  (macrolet ((scan-loop (lanes load lower-init upper-init greater-than or-mask movemask
+                         outside-lit transform-op transform-arg)
                (let ((full-mask (1- (ash 1 lanes))))
-                 `(let ((lower (,broadcast low))
-                        (upper (,broadcast high)))
+                 `(let ((lower ,lower-init)
+                        (upper ,upper-init))
                     (declare (optimize (speed 3) (safety 0)))
                     (loop for index of-type fixnum from start by ,lanes
                           while (<= index (- end ,lanes))
-                          for block = ,load
-                          for outside = (,movemask (,or-mask (,greater-than lower block)
-                                                             (,greater-than block upper)))
+                          for raw = ,load
+                          for block = ,(if transform-op `(,transform-op raw ,transform-arg) 'raw)
+                          for outside of-type (unsigned-byte 32) =
+                                                                 (,movemask (,or-mask (,greater-than lower block)
+                                                                                      (,greater-than block upper)))
                           for mask of-type (unsigned-byte 32) =
-                                                              (if outside-p outside (logxor ,full-mask outside))
+                          ,(if outside-lit 'outside `(logxor ,full-mask outside))
                           when (plusp mask)
                             return (values (+ index (1- (integer-length (logand mask (- mask)))))
                                            index)
-                          finally (return (values nil index)))))))
+                          finally (return (values nil index))))))
+             (scan (lanes load lower-init upper-init greater-than or-mask movemask
+                    &optional transform-op transform-arg)
+               `(if outside-p
+                    (scan-loop ,lanes ,load ,lower-init ,upper-init ,greater-than ,or-mask ,movemask
+                               t ,transform-op ,transform-arg)
+                    (scan-loop ,lanes ,load ,lower-init ,upper-init ,greater-than ,or-mask ,movemask
+                               nil ,transform-op ,transform-arg))))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
         (etypecase text
           (simple-base-string
-           (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
-                 sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32>
-                 sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask))
+           (cond
+             (fold-ascii-p
+              (let ((bit (sb-simd-avx2:s8.32-broadcast 32)))
+                (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                      (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
+                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask
+                      sb-simd-avx2:s8.32-or bit)))
+             ((<= high 127)
+              (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                    (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
+                    sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask))
+             (t
+              (let ((bias (sb-simd-avx2:s8.32-broadcast -128)))
+                (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                      (sb-simd-avx2:s8.32-broadcast (- low 128))
+                      (sb-simd-avx2:s8.32-broadcast (- high 128))
+                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask
+                      sb-simd-avx2:s8.32-xor bias)))))
           ((simple-array character (*))
-           (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
-                 sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8>
-                 sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask)))))))
+           (if fold-ascii-p
+               (let ((bit (sb-simd-avx2:s32.8-broadcast 32)))
+                 (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+                       (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
+                       sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask
+                       sb-simd-avx2:s32.8-or bit))
+               (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+                     (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
+                     sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask))))))))
+
+(defun are-vector-probe-literals (text start end c0 c1 c2 c3)
+  "Return the first offset matching any of C0..C3, or NIL and the first unscanned offset.
+The caller checks 0 <= START <= END <= (LENGTH TEXT), C0..C3 < 256 for
+SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
+  (declare (ignorable start end c0 c1 c2 c3)
+           (type simple-string text) (type fixnum start end)
+           (type (unsigned-byte 32) c0 c1 c2 c3))
+  (macrolet ((scan (lanes load broadcast eq-op or-op movemask convert)
+               `(let ((v0 (,broadcast (,convert c0)))
+                      (v1 (,broadcast (,convert c1)))
+                      (v2 (,broadcast (,convert c2)))
+                      (v3 (,broadcast (,convert c3))))
+                  (declare (optimize (speed 3) (safety 0)))
+                  (loop for index of-type fixnum from start by ,lanes
+                        while (<= index (- end ,lanes))
+                        for block = ,load
+                        for mask of-type (unsigned-byte 32) =
+                                                            (,movemask (,or-op (,or-op (,eq-op block v0) (,eq-op block v1))
+                                                                               (,or-op (,eq-op block v2) (,eq-op block v3))))
+                        when (plusp mask)
+                          return (values (+ index (1- (integer-length (logand mask (- mask)))))
+                                         index)
+                        finally (return (values nil index))))))
+    (flet ((to-s8 (c) (if (>= c 128) (- c 256) c))
+           (to-s32 (c) c))
+      (declare (inline to-s8 to-s32) (ignorable #'to-s8 #'to-s32))
+      (sb-sys:with-pinned-objects (text)
+        (let ((data (sb-sys:vector-sap text)))
+          (etypecase text
+            (simple-base-string
+             (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                   sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
+                   sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask to-s8))
+            ((simple-array character (*))
+             (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+                   sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
+                   sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask to-s32))))))))
 
 (defun are-install-vector-probe ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
-  (let ((address (sb-sys:find-foreign-symbol-address "avx2_supported")))
-    (setf *are-vector-probe*
-          (when (and address (plusp (sb-sys:sap-ref-32 (sb-sys:int-sap address) 0)))
-            #'are-vector-probe))))
+  (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
+         (supported (and address (plusp (sb-sys:sap-ref-32 (sb-sys:int-sap address) 0)))))
+    (setf *are-vector-probe* (when supported #'are-vector-probe)
+          *are-vector-probe-literals* (when supported #'are-vector-probe-literals))))
 
 (are-install-vector-probe)
 ;; Recheck the runtime flag if an image is started on another CPU.

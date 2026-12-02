@@ -96,6 +96,11 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
   (declare (type fixnum position end))
   (+ position (min (- 4096 (logand position 4095)) (- end position))))
 
+(defvar *are-vector-probe-literals* nil
+  "The optional multi-literal vector scanner, installed only on a CPU that supports it.")
+
+(declaim (type (or null function) *are-vector-probe-literals*))
+
 (defun are-seek-literal (literal text start end poll &optional alternate uppercase other-uppercase)
   "Seek in bounded chunks so a long literal miss remains interruptible."
   (declare (type character literal) (type simple-string text) (type fixnum start end)
@@ -103,39 +108,53 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
            (type (or null function) poll) (optimize (speed 3)))
   (when (and poll (< 0 start end) (zerop (logand start 4095)))
     (funcall poll))
-  (loop for position of-type fixnum = start then limit
-        while (< position end)
-        for limit of-type fixnum = (if poll
-                                       (are-poll-chunk-end position end)
-                                       end)
-        for found = (position literal text :start position :end limit)
-        for other = (when alternate
-                      (position alternate text :start position :end (or found limit)))
-        for upper = (when uppercase
-                      (position uppercase text :start position :end (or other found limit)))
-        for other-upper = (when other-uppercase
-                            (position other-uppercase text :start position
-                                                           :end (or upper other found limit)))
-        when (or other-upper upper other found)
-          return (or other-upper upper other found)
-        do (when (and poll (< limit end)) (funcall poll))))
+  (let* ((probe (when (or alternate uppercase other-uppercase) *are-vector-probe-literals*))
+         (c0 (char-code literal))
+         (c1 (if alternate (char-code alternate) c0))
+         (c2 (if uppercase (char-code uppercase) c0))
+         (c3 (if other-uppercase (char-code other-uppercase) c0))
+         (use-probe (and probe
+                         (or (not (typep text 'simple-base-string))
+                             (and (< c0 256) (< c1 256) (< c2 256) (< c3 256))))))
+    (loop for position of-type fixnum = start then limit
+          while (< position end)
+          for limit of-type fixnum = (if poll
+                                         (are-poll-chunk-end position end)
+                                         end)
+          for tail of-type fixnum = position
+          do (when (and use-probe (>= (- limit position) 32))
+               (multiple-value-bind (hit rest) (funcall (the function probe) text position limit c0 c1 c2 c3)
+                 (when hit (return (the fixnum hit)))
+                 (setf tail (the fixnum rest))))
+             (let* ((found (position literal text :start tail :end limit))
+                    (other (when alternate
+                             (position alternate text :start tail :end (or found limit))))
+                    (upper (when uppercase
+                             (position uppercase text :start tail :end (or other found limit))))
+                    (other-upper (when other-uppercase
+                                   (position other-uppercase text :start tail
+                                                                  :end (or upper other found limit)))))
+               (when (or other-upper upper other found)
+                 (return (or other-upper upper other found))))
+             (when (and poll (< limit end)) (funcall poll)))))
 
-(defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll)
+(defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
+                         &optional (subject-start 0) (subject-end (length text)))
   "Return the half-open character offsets of a literal match, or NIL."
   ;; The local scan macro references these bindings after expansion.
-  (declare (ignorable pattern poll)
+  (declare (ignorable pattern poll ignore-case)
            (type simple-string text pattern)
-           (type fixnum first last)
+           (type fixnum first last subject-start subject-end)
            (type (or null function) poll)
            (optimize (speed 3)))
   (let* ((width (- last first))
-         (last-start (- (length text) width))
-         (start (if (and anchored-end (not anchored-start)) last-start 0))
+         (last-start (- subject-end width))
+         (start (if (and anchored-end (not anchored-start)) last-start subject-start))
          (limit (if (or anchored-start anchored-end) start last-start))
          (seek-p (>= (- limit start) 64)))
     (declare (type fixnum width last-start start limit) (ignorable seek-p))
-    (when (or (minusp last-start)
-              (and anchored-start anchored-end (plusp last-start)))
+    (when (or (< last-start subject-start)
+              (and anchored-start anchored-end (> last-start subject-start)))
       (return-from are-literal-find nil))
     (when (zerop width) (return-from are-literal-find (values start start)))
     (macrolet ((scan (fold)
@@ -151,15 +170,21 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                                                    (or (are-seek-literal leading text (1+ offset)
                                                                          (1+ limit) poll nil uppercase)
                                                        (return)))))
-                                    (loop for index of-type fixnum from (1+ first) below last
-                                          for target of-type fixnum from (1+ offset)
-                                          for expected = (char pattern index)
-                                          for actual = (char text target)
-                                          always (if ,fold
-                                                     (char= (are-fold-c expected) (are-fold-c actual))
-                                                     (char= expected actual))))
-                            return (values offset (the fixnum (+ offset width)))))))
-      (if ignore-case (scan t) (scan nil)))))
+                                    ,(if fold
+                                         `(loop for index of-type fixnum from (1+ first) below last
+                                                for target of-type fixnum from (1+ offset)
+                                                for expected = (char pattern index)
+                                                for actual = (char text target)
+                                                always (char= (are-fold-c expected) (are-fold-c actual)))
+                                         `(loop for index of-type fixnum from (1+ first) below last
+                                                for target of-type fixnum from (1+ offset)
+                                                always (char= (char pattern index) (char text target)))))
+                            return (values offset (the fixnum (+ offset width))))))
+               (dispatch ()
+                 '(if ignore-case (scan t) (scan nil))))
+      (etypecase text
+        (simple-base-string (dispatch))
+        ((simple-array character (*)) (dispatch))))))
 
 (declaim (inline are-literal-pattern))
 (defun are-literal-pattern (pattern ignore-case &optional newline-stop newline-anchor expanded)
@@ -863,6 +888,16 @@ Return its width and anchors, or NIL if another matcher must handle it."
 (defvar *are-vector-probe* nil
   "The optional vector scanner, installed only on a CPU that supports it.")
 
+(declaim (type (or null function) *are-vector-probe-literals*))
+
+(declaim (ftype (function (character simple-string fixnum fixnum (or null function)
+                                     &optional (or null character) (or null character) (or null character))
+                          (values (or null fixnum) &optional))
+                are-seek-literal)
+         (ftype (function (simple-string fixnum fixnum (unsigned-byte 32) (unsigned-byte 32) boolean t)
+                          (values (or null fixnum) &optional))
+                are-probe-characters))
+
 (declaim (type (or null function) *are-vector-probe*))
 
 (defun are-probe-characters (text start end low high outside-p fold)
@@ -870,14 +905,26 @@ Return its width and anchors, or NIL if another matcher must handle it."
   (declare (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 32) low high) (type boolean outside-p)
            (optimize (speed 3) (safety 1)))
-  (let ((probe *are-vector-probe*))
-    (when (and probe (not fold) (>= (- end start) 32)
+  ;; When fold is requested on a range that cannot intersect ASCII letters,
+  ;; case folding has no effect and SIMD can run directly.
+  (when (and fold (or (> low 122) (< high 65) (and (> low 90) (< high 97))))
+    (setf fold nil))
+  (let* ((probe *are-vector-probe*)
+         (fold-ascii-p nil)
+         (vlow low)
+         (vhigh high))
+    (declare (type (unsigned-byte 32) vlow vhigh))
+    (when (and fold (<= 65 low high 90))
+      (setf vlow (+ low 32) vhigh (+ high 32) fold-ascii-p t))
+    (when (and fold (<= 97 low high 122))
+      (setf fold-ascii-p t))
+    (when (and probe (or (not fold) fold-ascii-p) (>= (- end start) 32)
                (<= 0 start end (length text))
-               (or (<= low high 127)
-                   (and (<= low high #x7fffffff) (not (typep text 'simple-base-string)))))
-      (multiple-value-bind (found tail) (funcall probe text start end low high outside-p)
-        (when found (return-from are-probe-characters found))
-        (setf start tail))))
+               (or (<= vlow vhigh 255)
+                   (and (<= vlow vhigh #x7fffffff) (not (typep text 'simple-base-string)))))
+      (multiple-value-bind (found tail) (funcall probe text start end vlow vhigh outside-p fold-ascii-p)
+        (when found (return-from are-probe-characters (the fixnum found)))
+        (setf start (the fixnum tail)))))
   (macrolet ((scan ()
                '(loop for index of-type fixnum from start below end
                  for code = (char-code (char text index))
@@ -897,12 +944,12 @@ Return its width and anchors, or NIL if another matcher must handle it."
          (uppercase (are-leading-uppercase literal fold)))
     (flet ((probe (begin limit)
              (declare (type fixnum begin limit))
-             (let* ((first (+ begin displacement))
-                    (last (+ limit displacement))
+             (let* ((first (the fixnum (+ begin displacement)))
+                    (last (the fixnum (+ limit displacement)))
                     (found (if literal
                                (are-seek-literal literal text first last nil nil uppercase)
                                (are-probe-characters text first last low high outside-p fold))))
-               (when found (- found displacement)))))
+               (when found (the fixnum (- (the fixnum found) displacement))))))
       (declare (inline probe))
       (if poll
           (loop for index of-type fixnum = start then limit
@@ -959,20 +1006,21 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (declaim (inline are-fixed-find-core))
 
-(defun are-fixed-find-core (text atoms width fold anchored-start anchored-end poll)
+(defun are-fixed-find-core (text atoms width fold anchored-start anchored-end poll
+                            &optional (subject-start 0) (subject-end (length text)))
   "Return the first character offset accepted by the packed atom sequence."
   (declare (type simple-string text)
            (type (simple-array (unsigned-byte 32) (*)) atoms)
            (type (integer 0 #.most-positive-fixnum) width)
+           (type fixnum subject-start subject-end)
            (type (or null function) poll)
            (optimize (speed 3)))
-  (let* ((length (length text))
-         (limit (- length width))
-         (start (if (eq anchored-end :string) limit 0))
-         (stop (if (eq anchored-start :string) 0 limit))
+  (let* ((limit (- subject-end width))
+         (start (if (eq anchored-end :string) limit subject-start))
+         (stop (if (eq anchored-start :string) subject-start limit))
          (candidate-end (1+ stop))
          (poll-atoms (when (> width 4096) poll)))
-    (when (>= limit 0)
+    (when (>= limit subject-start)
       (let* ((first (when (and (plusp width) (>= (- stop start) 64)) (aref atoms 0)))
              (leading (when (and first (< first char-code-limit)) (code-char first)))
              (uppercase (are-leading-uppercase leading fold)))
@@ -991,9 +1039,9 @@ Return its width and anchors, or NIL if another matcher must handle it."
                                         (return-from candidates nil))))
                      (let ((end (+ offset width)))
                        (declare (type fixnum end))
-                       (unless (and (or (not (eq anchored-start :line)) (zerop offset)
+                       (unless (and (or (not (eq anchored-start :line)) (= offset subject-start)
                                         (char= (char text (1- offset)) #\Newline))
-                                    (or (not (eq anchored-end :line)) (= end length)
+                                    (or (not (eq anchored-end :line)) (= end subject-end)
                                         (char= (char text end) #\Newline)))
                          (return))
                        (multiple-value-bind (mismatch atom)
@@ -1020,13 +1068,14 @@ Return its width and anchors, or NIL if another matcher must handle it."
                                                               later-low later-high fold poll mismatch outside-p)
                                        (return-from candidates nil))))))))))))))
 
-(defun are-fixed-find (text atoms width fold anchored-start anchored-end poll)
+(defun are-fixed-find (text atoms width fold anchored-start anchored-end poll
+                       &optional (subject-start 0) (subject-end (length text)))
   ;; Specialize character loads once for each of SBCL's two string layouts.
   (etypecase text
     (simple-base-string
-     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll))
+     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end))
     ((simple-array character (*))
-     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll))))
+     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end))))
 
 (defstruct are-fixed-program
   (atoms (make-array 0 :element-type '(unsigned-byte 32)) :type (simple-array (unsigned-byte 32) (*)))
