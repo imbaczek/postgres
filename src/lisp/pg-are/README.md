@@ -112,11 +112,21 @@ and `rustc 1.100.0` (`regex` 1.13.2) via `src/lisp/t/regex-benchmark.sh 10`
 | `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | 8.619 | 56.570 | **0.546** | 6.482 | 23.123 |
 
 `one-more-re-nightmare` reports `N/A` on `rebar-bounded` because compiling
-`[a-q][^u-z]{13}x` exceeds its DFA state limit. Across these 21 workloads,
-`pg-are` is fastest overall on **14 / 21** (and **18 / 21** among the
-pure-Lisp engines), outperforming CL-PPCRE on every case and staying
-competitive with or ahead of Rust's `regex` crate on most large-subject
-scans while remaining within PostgreSQL ARE semantics.
+`[a-q][^u-z]{13}x` exceeds its DFA state limit. PostgreSQL's native C
+engine (`pg C`) clusters tightly around `~23.3 ms` across 20 of the 21
+cases not because of fixed startup overhead — it scales linearly at
+`~2.3 ms/MiB` (`~2.22 ns/char`, verified at 1 MiB vs 10 MiB) — but because
+Spencer's engine has no SIMD or literal/range pre-filtering: once its lazy
+DFA cache warms up, every pattern that fits in the cache executes the same
+scalar color-map + transition-table loop over 4-byte `pg_wchar`s (40 MiB
+per 10M characters). Its sole outlier (`rebar-bounded` at `674 ms`) is
+where the DFA cache thrashes on the exponential subset state space of
+`[a-q][^u-z]{13}x`.
+
+Across these 21 workloads, `pg-are` is fastest overall on **14 / 21** (and
+**18 / 21** among the pure-Lisp engines), outperforming CL-PPCRE on every
+case and staying competitive with or ahead of Rust's `regex` crate on most
+large-subject scans while remaining within PostgreSQL ARE semantics.
 
 ## CL-PPCRE-style scanning
 
