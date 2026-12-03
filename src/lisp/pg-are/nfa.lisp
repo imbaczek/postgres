@@ -1825,6 +1825,23 @@ possible edge character is strictly ASCII (< 128)."
       (walk node)
       (values lo hi (and ok (plusp (logior lo hi)))))))
 
+(defun are-tree-common-alternate-tail (tree)
+  "Return a rare ASCII literal byte that every alternative ends with."
+  ;; Restrict this to explicit literal tails: the byte is then mandatory in
+  ;; every branch and can safely reject a subject that lacks it.
+  (labels ((tail-code (node)
+             (cond ((typep node '(integer 0 127)) node)
+                   ((consp node)
+                    (case (first node)
+                      (:capture (tail-code (second node)))
+                      (:sequence (tail-code (car (last (rest node))))))))))
+    (let ((node (are-nfa-unwrap-singleton-sequences tree)))
+      (when (and (consp node) (eq :alternate (first node)) (rest node))
+        (let ((code (tail-code (second node))))
+          (when (and code (<= (aref *are-ascii-freq-rank* code) 20)
+                     (every (lambda (branch) (eql code (tail-code branch))) (cddr node)))
+            (coerce (string (code-char code)) 'simple-base-string)))))))
+
 (defun are-tree-required-char-bounds (tree req fold)
   "Prepare a rare mandatory ASCII byte and conservative bounds for its occurrence."
   (when (and (not fold) req (= (length req) 1))
@@ -1964,7 +1981,8 @@ possible edge character is strictly ASCII (< 128)."
                          (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
                                                  (not anchored-start) (not (logbitp 0 initial)))
                                         (are-tree-alt-triples tree fold)))
-                         (req-lit (are-tree-required-literal tree))
+                         (req-lit (or (are-tree-required-literal tree)
+                                      (unless fold (are-tree-common-alternate-tail tree))))
                          (dfa (when (and anchor-p wide-p (not capture-p)
                                          (zerop assertions) (not (logbitp 0 initial)))
                                 (are-build-small-dfa initial atoms next classes ascii-accept fold)))
@@ -4006,6 +4024,46 @@ A right-hand state retains only the best split reaching it at the current offset
                                           return tail)
                                   end)))))))
 
+#+(and little-endian 64-bit sb-unicode)
+(declaim (inline are-match-short-literal-run))
+
+#+(and little-endian 64-bit sb-unicode)
+(defun are-match-short-literal-run (plan text length width packed low high suffix)
+  "Scan a short record with a packed prefix and a single-byte suffix."
+  ;; Candidate starts leave room for the prefix, a nonempty range run and
+  ;; the suffix.  Verify the packed prefix and the maximal run before returning.
+  (declare (type are-literal-run plan) (type simple-base-string text)
+           (type fixnum length) (type (integer 2 4) width)
+           (type (unsigned-byte 32) packed) (type (unsigned-byte 8) low high suffix)
+           (optimize (speed 3) (safety 0)))
+  (let ((end (- length width 1))
+        (first (swar-broadcast (ldb (byte 8 0) packed)))
+        (prefix-mask (ldb (byte (* width 8) 0) #xffffffff)))
+    (declare (type fixnum end) (type (unsigned-byte 64) first)
+             (type (unsigned-byte 32) prefix-mask))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text)))
+        (flet ((verify (candidate)
+                 (declare (type fixnum candidate))
+                 (when (= packed (logand prefix-mask (sb-sys:sap-ref-32 data candidate)))
+                   (let* ((start (the fixnum (+ candidate width)))
+                          (stop (are-short-range-run-end text start length low high)))
+                     (when (and (< start stop length)
+                                (= suffix (sb-sys:sap-ref-8 data stop)))
+                       (return-from are-match-short-literal-run
+                         (if (are-literal-run-capture plan)
+                             (values start stop)
+                             (values candidate (1+ stop)))))))))
+          (declare (inline verify))
+          (if (< end 8)
+              (loop for index of-type fixnum from 0 below end
+                    when (= (sb-sys:sap-ref-8 data index) (ldb (byte 8 0) packed))
+                      do (verify index))
+              (do-swar-byte-masks (base mask text 0 end first :ascii t)
+                (do-swar-mask-hits (candidate base mask)
+                  (verify candidate))))))))
+  (values nil nil))
+
 #+(and little-endian 64-bit)
 (defun are-match-literal-run (plan text)
   "Match a required range run bounded by literal strings on a short subject."
@@ -4024,6 +4082,11 @@ A right-hand state retains only the best split reaching it at the current offset
          (packed (are-literal-run-anchor plan))
          (low (are-literal-run-low plan))
          (high (are-literal-run-high plan)))
+    #+sb-unicode
+    (when (and (= before width) (<= 2 width 4) (= after 1))
+      (return-from are-match-literal-run
+        (are-match-short-literal-run plan text length width packed low high
+                                     (char-code (char suffix 0)))))
     (flet ((seek (start limit)
              (declare (type fixnum start limit))
              (let* ((probe *are-vector-probe-short-pair*)

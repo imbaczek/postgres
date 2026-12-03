@@ -598,6 +598,15 @@ The caller checks 0 <= START <= END <= (1- (LENGTH TEXT)) and 0 <= LOW <= HIGH <
   ;; Signed s8 comparisons work directly because 0 <= LOW <= HIGH <= 127:
   ;; any byte >= 128 is negative in s8, so (s8.32> vlow b0) marks it outside.
   ;; VPANDN (u8.32-andc1) combines (NOT outside) AND (b1 == lit-code) in one op.
+  ;; Check the first delimiter directly. Dense false candidates are handled
+  ;; together by the range-and-literal probe below.
+  (when (>= (- end start) 128)
+    (let ((hit (are-byte-position (code-char lit-code) text (1+ start) (1+ end))))
+      (unless hit (return-from are-vector-probe-range-lit (values nil end)))
+      (let ((previous (the fixnum (1- hit))))
+        (when (<= low (char-code (char text previous)) high)
+          (return-from are-vector-probe-range-lit (values previous previous))))
+      (setf start hit)))
   (let ((tbl *are-byte-broadcast-table*))
     (multiple-value-prog1
         (block are-vector-probe-range-lit-body

@@ -2289,8 +2289,14 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                                           req-lit req-lit-fold req-char0 req-delta req-char1)
   "Scanner using WHOLE for match span selection and VM for single-pass capture dissection,
 with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack budget."
+  (declare (optimize (speed 3)))
   (let ((whole-slice-safe (scan-whole-slice-safe-p whole))
         (start-probe (when (are-nfa-p whole) (are-nfa-start-probe whole)))
+        (req-first (when (and req-lit req-lit-fold (plusp (length req-lit)))
+                     (let ((char (char req-lit 0)))
+                       (when (and (typep char 'base-char)
+                                  (not (<= 97 (logior 32 (char-code char)) 122)))
+                         char))))
         (minimum-width (max min-width
                             (if (are-wide-nfa-p whole) (are-wide-nfa-minimum-width whole) 0)))
         (fallback (make-lazy-scan-fallback
@@ -2310,9 +2316,14 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                        (are-start-probe-p start-probe text start end)))
           (let* ((direct (and whole-slice-safe (simple-string-p text)))
                  (subject (unless direct (scan-subject text start end))))
-            (when (and direct req-lit
-                       (not (scan-prefilter-find-folded-literal text start end req-lit req-lit-fold)))
-              (return-from hit nil))
+            (when (and direct req-lit)
+              (let ((candidate (cond ((not req-first) start)
+                                     ((typep text 'simple-base-string)
+                                      (are-byte-position req-first text start end))
+                                     (t (position req-first text :start start :end end)))))
+                (unless (and candidate
+                             (scan-prefilter-find-folded-literal text candidate end req-lit req-lit-fold))
+                  (return-from hit nil))))
             (when (and direct (not req-lit) req-char0
                        (not (scan-prefilter-find-char-pair text start end req-char0 req-delta req-char1)))
               (return-from hit nil))

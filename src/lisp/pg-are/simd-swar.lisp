@@ -130,16 +130,16 @@ non-ASCII bounds."
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
         (cond
-          ((and two-only (>= (- end start) 128))
+          ((and two-only (< c0 128) (< second 128) (>= (- end start) 128))
            (let ((first-char (code-char c0))
                  (second-char (code-char second)))
              ;; Keep the two searches of each span in the same cache.
              (loop for begin of-type fixnum from start by 16384
                    while (< begin end)
                    for limit of-type fixnum = (the fixnum (+ begin (min 16384 (- end begin))))
-                   for first = (position first-char text :start begin :end limit)
+                   for first = (are-byte-position first-char text begin limit)
                    for other = (unless (= c0 second)
-                                 (position second-char text :start begin :end (or first limit)))
+                                 (are-byte-position second-char text begin (or first limit)))
                    when (or other first) return (values (or other first) limit)
                      finally (return (values nil end)))))
           ((and two-only (= (logxor c0 second) 32))
@@ -459,8 +459,7 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
   (declare (type simple-base-string text) (type fixnum start end)
            (type (integer 0 127) low high lit-code)
            (optimize (speed 3) (safety 0)))
-  (let ((hit (position (code-char lit-code) text :start (the fixnum (1+ start))
-                                                 :end (the fixnum (1+ end)))))
+  (let ((hit (are-byte-position (code-char lit-code) text (1+ start) (1+ end))))
     (unless hit (return-from are-swar-probe-range-lit (values nil end)))
     (let ((previous (the fixnum (1- (the fixnum hit)))))
       (when (<= low (char-code (char text previous)) high)
@@ -533,6 +532,39 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
             when (match-at-p pos) return (values pos pos)
               finally (return (values nil end))))))
 
+(defun are-swar-scan-short-fields (text start end code count required single classes accept
+                                   &optional (starts nil into-p) ends)
+  "Validate a 32..63-byte field record using one bit per byte."
+  ;; The caller validates slice bounds and the field plan.  Check separator
+  ;; count and all field constraints before writing any capture output.
+  (declare (type simple-base-string text)
+           (type fixnum start end)
+           (type (integer 6 32) count)
+           (type (unsigned-byte 8) code)
+           (type (unsigned-byte 32) required single classes)
+           (type (simple-array (unsigned-byte 32) (256)) accept)
+           (type (or null simple-vector) starts ends)
+           (optimize (speed 3) (safety 0)))
+  (let* ((mask (are-swar-short-field-mask text start end code))
+         (stops (logior mask (ash 1 (the (integer 32 63) (- end start))))))
+    (declare (type (unsigned-byte 64) mask stops))
+    (unless (= count (logcount stops)) (return-from are-swar-scan-short-fields nil))
+    (loop with pending of-type (unsigned-byte 32) = (logior required single classes)
+          with from of-type fixnum = start
+          for bit of-type (unsigned-byte 64) = 1 then (ash bit 1)
+          while (plusp pending)
+          for to of-type fixnum = (+ start (are-mask-ctz64 stops))
+          do (when (logtest pending bit)
+               (when (or (and (logtest required bit) (= from to))
+                         (and (logtest single bit) (/= (1+ from) to))
+                         (and (logtest classes bit)
+                              (loop for index of-type fixnum from from below to
+                                      thereis (not (logtest bit (aref accept (char-code (char text index))))))))
+                 (return-from are-swar-scan-short-fields nil))
+               (setf pending (logandc2 pending bit)))
+             (setf stops (logand stops (1- stops)) from (1+ to)))
+    (write-short-field-captures start end count mask starts ends into-p)))
+
 (defun are-install-swar-probe ()
   ;; Keep the AVX2 table probes separate from the SWAR fingerprint scan.
   (setf *are-vector-probe* #'are-swar-probe
@@ -553,7 +585,12 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
         *are-vector-probe-wide-teddy2* nil
         *are-vector-probe-wide-teddy3* nil
         *are-vector-probe-char* #'are-swar-probe-char
-        *are-vector-collect-char* #'are-swar-collect-char))
+        *are-vector-collect-char* #'are-swar-collect-char
+        *are-vector-scan-short-fields*
+        (if (and (fboundp 'are-bmi2-scan-swar-fields)
+                 (funcall (symbol-function 'are-bmi2-field-ops-p)))
+            (symbol-function 'are-bmi2-scan-swar-fields)
+            #'are-swar-scan-short-fields)))
 
 (are-install-swar-probe)
 (pushnew 'are-install-swar-probe sb-ext:*init-hooks*)

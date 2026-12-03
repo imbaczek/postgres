@@ -95,17 +95,19 @@ of another checkout's `pg-are.asd` to run any suite against that version.
 Measured on one logical CPU of an Intel Core i7-12700K, with SBCL 2.6.11.47,
 Rust regex 1.13.2, and PCRE2 10.47 JIT. The ratio divides the pg-are median
 by the lowest available competitor median for each case. The SWAR run
-uses the same x86-64 host with AVX2 disabled.
+selects the portable pg-are backend on the same host. SBCL and libc
+can still use hardware-specific routines. Short capture records use
+scalar BMI2 validation when available.
 
-| Suite | Cases | Within 2× | Worst ratio |
-|---|---:|---:|---:|
-| AVX2, 10 MiB fixtures | 21 | 21 | 1.57× |
-| AVX2, checked-in holdouts | 12 | 12 | 1.78× |
-| AVX2, real-text rows | 8 | 8 | 1.48× |
-| AVX2, PostgreSQL C-source rows | 4 | 4 | 1.22× |
-| SWAR, checked-in fixtures and holdouts | 33 | 33 | 1.81× |
-| SWAR, real-text rows | 8 | 8 | 1.84× |
-| SWAR, PostgreSQL C-source rows | 4 | 4 | 1.22× |
+| Suite | Cases | Within 1.2× | Within 1.4× | Within 2× | Worst ratio |
+|---|---:|---:|---:|---:|---:|
+| AVX2, 10 MiB fixtures | 21 | 19 | 21 | 21 | 1.34× |
+| AVX2, checked-in holdouts | 12 | 8 | 10 | 12 | 1.51× |
+| AVX2, real-text rows | 8 | 3 | 6 | 8 | 1.42× |
+| AVX2, PostgreSQL C-source rows | 4 | 4 | 4 | 4 | 1.18× |
+| SWAR, checked-in fixtures and holdouts | 33 | 22 | 27 | 33 | 1.86× |
+| SWAR, real-text rows | 8 | 2 | 5 | 8 | 1.54× |
+| SWAR, PostgreSQL C-source rows | 4 | 2 | 4 | 4 | 1.24× |
 
 The real-text samples use CPython and Rust source, log lines, and UnicodeData
 records from the pinned Rebar checkout. The C-source samples use PostgreSQL
@@ -114,18 +116,18 @@ spans before timing. AVX2 times below are median nanoseconds per row.
 
 | Case | Rows | pg-are | Rust regex | PCRE2 JIT | Ratio |
 |---|---:|---:|---:|---:|---:|
-| `rust-error-macro` | 213,755 | 30.47 | 26.24 | 30.66 | 1.16× |
-| `python-decorator` | 760,159 | 17.63 | 28.55 | 15.90 | 1.11× |
-| `python-f-string` | 760,159 | 24.27 | 34.43 | 17.37 | 1.40× |
-| `python-def` | 760,159 | 30.84 | 43.77 | 22.85 | 1.35× |
-| `rust-test-attribute` | 213,755 | 19.39 | 32.18 | 16.68 | 1.16× |
-| `rebar-ruff` | 760,159 | 34.38 | 23.24 | 67.26 | 1.48× |
-| `rebar-log-5-captures` | 100 | 193.04 | 2246.23 | 135.81 | 1.42× |
-| `rebar-ucd-15-captures` | 34,924 | 89.11 | 165.25 | 66.71 | 1.34× |
-| `c-preprocessor` | 290,288 | 14.87 | 19.83 | 18.80 | 0.79× |
-| `c-call-error` | 290,288 | 27.20 | 24.75 | 22.35 | 1.22× |
-| `c-macro-name` | 290,288 | 20.43 | 23.00 | 19.09 | 1.07× |
-| `c-function-end` | 290,288 | 23.44 | 24.99 | 20.33 | 1.15× |
+| `rust-error-macro` | 213,755 | 26.22 | 27.21 | 31.07 | 0.96× |
+| `python-decorator` | 760,159 | 18.29 | 29.13 | 18.35 | 1.00× |
+| `python-f-string` | 760,159 | 24.31 | 34.59 | 17.36 | 1.40× |
+| `python-def` | 760,159 | 47.35 | 64.74 | 33.30 | 1.42× |
+| `rust-test-attribute` | 213,755 | 32.54 | 50.41 | 27.85 | 1.17× |
+| `rebar-ruff` | 760,159 | 47.02 | 38.14 | 90.23 | 1.23× |
+| `rebar-log-5-captures` | 100 | 192.37 | 2260.71 | 139.94 | 1.37× |
+| `rebar-ucd-15-captures` | 34,924 | 109.67 | 171.56 | 79.70 | 1.38× |
+| `c-preprocessor` | 290,288 | 15.79 | 20.00 | 18.81 | 0.84× |
+| `c-call-error` | 290,288 | 27.20 | 26.39 | 23.14 | 1.18× |
+| `c-macro-name` | 290,288 | 21.61 | 23.14 | 19.35 | 1.12× |
+| `c-function-end` | 290,288 | 24.59 | 24.78 | 21.43 | 1.15× |
 
 ### Cases investigated against PCRE2 JIT
 
@@ -136,23 +138,23 @@ subject. The UnicodeData row uses ordinary `scan`.
 
 | Case | Subjects | pg-are (ns) | PCRE2 JIT (ns) | AVX2 before | AVX2 current | SWAR before | SWAR current |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `log-capture` | 4,096 | 29.96 | 16.81 | 1.69× | 1.78× | 1.62× | 1.73× |
-| `record-backref` | 4,096 | 19.62 | 13.55 | 1.46× | 1.45× | 1.32× | 1.46× |
-| `log-lookahead` | 4,096 | 35.42 | 23.73 | 1.37× | 1.49× | 1.39× | 1.44× |
-| `sherlock-word-suffix` | 8,192 | 56.61 | 50.37 | 1.13× | 1.12× | 1.12× | 1.10× |
-| `sherlock-literal` | 8,192 | 14.70 | 11.94 | 1.12× | 1.23× | 0.95× | 1.26× |
-| `log-prefix` | 4,096 | 12.73 | 12.63 | 1.02× | 1.01× | 0.91× | 1.14× |
-| `64m-literal-tail` | 1 | 4,010,750.00 | 5,272,392.33 | 0.88× | 0.76× | 1.04× | 1.09× |
-| `rebar-date` | 1 | 288,789.68 | 356,183.32 | 0.80× | 0.81× | 1.12× | 1.18× |
-| `python-decorator` | 760,159 | 17.63 | 15.90 | 1.06× | 1.11× | 1.11× | 1.11× |
-| `python-f-string` | 760,159 | 24.27 | 17.37 | 1.49× | 1.40× | 1.48× | 1.39× |
-| `python-def` | 760,159 | 30.84 | 22.85 | 1.38× | 1.35× | 1.38× | 1.45× |
-| `rust-test-attribute` | 213,755 | 19.39 | 16.68 | 1.23× | 1.16× | 1.21× | 1.28× |
-| `rebar-log-5-captures` | 100 | 193.04 | 135.81 | 1.37× | 1.42× | 1.38× | 1.37× |
-| `rebar-ucd-15-captures` | 34,924 | 89.11 | 66.71 | 1.29× | 1.34× | 1.71× | 1.63× |
-| `c-call-error` | 290,288 | 27.20 | 22.35 | 1.23× | 1.22× | 1.26× | 1.22× |
-| `c-macro-name` | 290,288 | 20.43 | 19.09 | 1.09× | 1.07× | 1.04× | 1.08× |
-| `c-function-end` | 290,288 | 23.44 | 20.33 | 1.20× | 1.15× | 1.15× | 1.17× |
+| `log-capture` | 4,096 | 16.35 | 17.25 | 1.69× | 0.95× | 1.62× | 0.84× |
+| `record-backref` | 4,096 | 23.48 | 19.27 | 1.46× | 1.22× | 1.32× | 1.44× |
+| `log-lookahead` | 4,096 | 35.86 | 24.17 | 1.37× | 1.48× | 1.39× | 1.36× |
+| `sherlock-word-suffix` | 8,192 | 59.00 | 53.01 | 1.13× | 1.11× | 1.12× | 1.11× |
+| `sherlock-literal` | 8,192 | 15.21 | 12.08 | 1.12× | 1.26× | 0.95× | 1.20× |
+| `log-prefix` | 4,096 | 12.96 | 12.62 | 1.02× | 1.03× | 0.91× | 1.14× |
+| `64m-literal-tail` | 1 | 4,321,511.14 | 4,926,250.88 | 0.88× | 0.88× | 1.04× | 1.38× |
+| `rebar-date` | 1 | 321,711.55 | 389,953.85 | 0.80× | 0.82× | 1.12× | 1.17× |
+| `python-decorator` | 760,159 | 18.29 | 18.35 | 1.06× | 1.00× | 1.11× | 1.09× |
+| `python-f-string` | 760,159 | 24.31 | 17.36 | 1.49× | 1.40× | 1.48× | 1.45× |
+| `python-def` | 760,159 | 47.35 | 33.30 | 1.38× | 1.42× | 1.38× | 1.43× |
+| `rust-test-attribute` | 213,755 | 32.54 | 27.85 | 1.23× | 1.17× | 1.21× | 1.20× |
+| `rebar-log-5-captures` | 100 | 192.37 | 139.94 | 1.37× | 1.37× | 1.38× | 1.36× |
+| `rebar-ucd-15-captures` | 34,924 | 109.67 | 79.70 | 1.29× | 1.38× | 1.71× | 1.54× |
+| `c-call-error` | 290,288 | 27.20 | 23.14 | 1.23× | 1.18× | 1.26× | 1.24× |
+| `c-macro-name` | 290,288 | 21.61 | 19.35 | 1.09× | 1.12× | 1.04× | 1.09× |
+| `c-function-end` | 290,288 | 24.59 | 21.43 | 1.20× | 1.15× | 1.15× | 1.23× |
 
 ### UnicodeData with reusable capture buffers
 
@@ -163,10 +165,12 @@ counts Lisp heap bytes per row.
 
 | Backend | `scan` ns | `scan-into` ns | PCRE2 JIT ns | `scan` bytes | `scan-into` bytes |
 |---|---:|---:|---:|---:|---:|
-| AVX2 | 103.54 | 68.09 | 69.89 | 288 | 0 |
-| SWAR | 119.70 | 100.34 | 70.84 | 288 | 0 |
+| AVX2 | 110.30 | 69.80 | 72.90 | 288 | 0 |
+| SWAR | 157.70 | 117.41 | 98.15 | 288 | 0 |
 
 ## Large-subject benchmarks
+
+The scale tables below record the sweep at `be1ae2ced75`.
 
 From the repository root, run `src/lisp/t/regex-benchmark.sh` to compare
 pg-are, CL-PPCRE, `one-more-re-nightmare` (with `one-more-re-nightmare-simd`

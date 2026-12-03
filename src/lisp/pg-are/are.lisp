@@ -141,7 +141,7 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-collect-char* nil)
 
 (defvar *are-vector-scan-short-fields* nil
-  "Optional AVX2/BMI2 scanner for captured fields in a short byte string.")
+  "Optional scanner for captured fields in a short byte string.")
 
 (defvar *are-vector-probe-char* nil
   "Optional AVX2 single-char finder for short-to-long base and wide strings.")
@@ -158,6 +158,38 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (declaim (type (or null function) *are-vector-probe-pair* *are-swar-probe-pair*))
 
 (declaim (type (or null function) *are-vector-probe-literals*))
+
+#+linux
+(sb-alien:define-alien-routine ("memchr" are-memchr) sb-alien:system-area-pointer
+  (bytes sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))
+
+(declaim (inline are-byte-position))
+
+(defun are-byte-position (byte text start end)
+  "Seek BYTE in a validated base-string slice."
+  ;; The caller bounds the slice; pin TEXT for the foreign read and convert
+  ;; the returned pointer back to an offset before unpinning it.
+  (declare (type base-char byte) (type simple-base-string text)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  #+linux
+  (when (>= (- end start) 256)
+    (return-from are-byte-position
+      (sb-sys:with-pinned-objects (text)
+        (let* ((data (sb-sys:vector-sap text))
+               (hit (are-memchr (sb-sys:sap+ data start) (char-code byte) (- end start))))
+          (unless (zerop (sb-sys:sap-int hit))
+            (the fixnum (sb-sys:sap- hit data)))))))
+  (position byte text :start start :end end))
+
+(declaim (inline are-character-position))
+
+(defun are-character-position (char text start end)
+  (declare (type character char) (type simple-string text) (type fixnum start end)
+           (optimize (speed 3)))
+  (if (and (typep char 'base-char) (typep text 'simple-base-string))
+      (are-byte-position char text start end)
+      (position char text :start start :end end)))
 
 (defun are-seek-literal (literal text start end poll &optional alternate uppercase other-uppercase)
   "Seek in bounded chunks so a long literal miss remains interruptible."
@@ -184,14 +216,13 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                (multiple-value-bind (hit rest) (funcall (the function probe) text position limit c0 c1 c2 c3)
                  (when hit (return (the fixnum hit)))
                  (setf tail (the fixnum rest))))
-             (let* ((found (position literal text :start tail :end limit))
+             (let* ((found (are-character-position literal text tail limit))
                     (other (when alternate
-                             (position alternate text :start tail :end (or found limit))))
+                             (are-character-position alternate text tail (or found limit))))
                     (upper (when uppercase
-                             (position uppercase text :start tail :end (or other found limit))))
+                             (are-character-position uppercase text tail (or other found limit))))
                     (other-upper (when other-uppercase
-                                   (position other-uppercase text :start tail
-                                                                  :end (or upper other found limit)))))
+                                   (are-character-position other-uppercase text tail (or upper other found limit)))))
                (when (or other-upper upper other found)
                  (return (or other-upper upper other found))))
              (when (and poll (< limit end)) (funcall poll)))))
@@ -549,6 +580,69 @@ The final load stays in bounds and masks lanes already visited."
       count)))
 
 #+(and little-endian 64-bit)
+(declaim (inline write-short-field-captures))
+
+#+(and little-endian 64-bit sb-unicode)
+(declaim (inline are-swar-short-field-mask))
+
+#+(and little-endian 64-bit sb-unicode)
+(defun are-swar-short-field-mask (text start end code)
+  "Collect the separator positions in two overlapping 32-byte blocks."
+  ;; The caller supplies a valid 32..63-byte slice.  Both loads stay inside
+  ;; it, and OR merges the overlapping separator bits at the same offsets.
+  (declare (type simple-base-string text)
+           (type fixnum start end)
+           (type (unsigned-byte 8) code)
+           (optimize (speed 3) (safety 0)))
+  (let ((size (the (integer 32 63) (- end start)))
+        (separator (swar-broadcast code)))
+    (declare (type (unsigned-byte 64) separator))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text)))
+        (flet ((lanes (index)
+                 (declare (type fixnum index))
+                 (let ((bits (swar-ascii-eq (sb-sys:sap-ref-64 data index) separator)))
+                   (ldb (byte 8 56) (the (unsigned-byte 64)
+                                         (logand #xffffffffffffffff
+                                                 (* (ash bits -7) #x0102040810204080)))))))
+          (declare (inline lanes))
+          (flet ((mask32 (index)
+                   (declare (type fixnum index))
+                   (logior (lanes index)
+                           (ash (lanes (+ index 8)) 8)
+                           (ash (lanes (+ index 16)) 16)
+                           (ash (lanes (+ index 24)) 24))))
+            (declare (inline mask32))
+            (logior (mask32 start)
+                    (ash (mask32 (- end 32)) (- size 32)))))))))
+
+#+(and little-endian 64-bit)
+(defun write-short-field-captures (start end count mask starts ends into-p)
+  "Write validated field endpoints from the separator mask."
+  (declare (type fixnum start end)
+           (type (integer 6 32) count)
+           (type (unsigned-byte 64) mask)
+           (type (or null simple-vector) starts ends)
+           (optimize (speed 3) (safety 0)))
+  (let ((starts (or starts (make-array count)))
+        (ends (or ends (make-array count)))
+        (slot 0)
+        (last (1- count)))
+    (declare (type fixnum slot last))
+    (setf (svref starts 0) start (svref ends last) end)
+    (macrolet ((field (remaining delta)
+                 `(let ((position (the fixnum (+ start (are-mask-ctz64 ,remaining)))))
+                    (setf (svref ends (+ slot ,delta)) position
+                          (svref starts (+ slot ,delta 1)) (the fixnum (1+ position))
+                          ,remaining (logand ,remaining (1- ,remaining))))))
+      (loop while (<= (+ slot 4) last)
+            do (field mask 0) (field mask 1) (field mask 2) (field mask 3) (incf slot 4))
+      (loop while (< slot last) do (field mask 0) (incf slot)))
+    (if into-p
+        (values start end count)
+        (values start end starts ends))))
+
+#+(and little-endian 64-bit)
 (defun are-short-literal-find (text start end packed width)
   "Search a short base-string slice for a packed literal of up to eight bytes."
   (declare (type simple-base-string text)
@@ -673,6 +767,24 @@ The final load stays in bounds and masks lanes already visited."
                     (setf pos1 offset rank1 rank))))
     (values pos0 pos1)))
 
+#+(and linux sb-unicode)
+(sb-alien:define-alien-routine ("wmemchr" are-wmemchr) sb-alien:system-area-pointer
+  (chars sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))
+
+#+(and linux sb-unicode)
+(defun are-wide-position (char text start end)
+  "Seek a 32-bit character in a validated wide-string slice."
+  ;; WMEMCHR counts characters, while SAP offsets count bytes.  TEXT stays
+  ;; pinned until the returned pointer has been converted to a character index.
+  (declare (type character char) (type (simple-array character (*)) text)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (sb-sys:with-pinned-objects (text)
+    (let* ((data (sb-sys:vector-sap text))
+           (hit (are-wmemchr (sb-sys:sap+ data (* 4 start)) (char-code char) (- end start))))
+      (unless (zerop (sb-sys:sap-int hit))
+        (ash (the fixnum (sb-sys:sap- hit data)) -2)))))
+
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))
   "Return the half-open character offsets of a literal match, or NIL."
@@ -692,6 +804,25 @@ The final load stays in bounds and masks lanes already visited."
               (and anchored-start anchored-end (> last-start subject-start)))
       (return-from are-literal-find nil))
     (when (zerop width) (return-from are-literal-find (values start start)))
+    #+(and linux sb-unicode)
+    (when (and (not (or ignore-case poll)) (>= (- limit start) 16384)
+               (<= 2 width 32) (typep text '(simple-array character (*))))
+      ;; Use a single character absent from a short sample. On a false
+      ;; candidate the ordinary search resumes with its paired filter.
+      (let* ((sample-end (+ start 128))
+             (offset (loop for index of-type fixnum below width
+                           for char = (char pattern (+ first index))
+                           unless (position char text :start start :end sample-end)
+                             return index)))
+        (when offset
+          (let ((hit (are-wide-position (char pattern (+ first offset)) text
+                                        (+ start offset) (+ limit offset 1))))
+            (unless hit (return-from are-literal-find nil))
+            (let* ((candidate (- (the fixnum hit) (the fixnum offset)))
+                   (end (+ candidate width)))
+              (when (string= pattern text :start1 first :end1 last :start2 candidate :end2 end)
+                (return-from are-literal-find (values candidate end)))
+              (setf start (1+ candidate)))))))
     (macrolet ((scan (fold)
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
