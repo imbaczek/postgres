@@ -61,6 +61,45 @@ patterns use the regular scanner and copy its captures.
 Run the standalone smoke tests with `(asdf:test-system "pg-are")`.
 See [LICENSE](LICENSE) and the Spencer notice in [are.lisp](are.lisp).
 
+## Engine design
+
+**pg-are** compiles a pattern into a plan that selects reusable search
+routines for PostgreSQL's ARE rules on SBCL. At the earliest match position,
+it applies PostgreSQL's longest or shortest match preference. For example,
+`a|ab` on `ab` selects `ab`. The engine can skip to required text
+even in the middle or at the end of a pattern. Its general matcher uses an
+NFA, with a small lazy DFA for some Boolean searches. It can find the whole
+match before resolving the groups inside it, and some short record scanners
+write capture offsets directly into reusable buffers.
+[PostgreSQL matching rules](https://www.postgresql.org/docs/18/functions-matching.html#POSIX-MATCHING-RULES)
+
+**one-more-re-nightmare** builds a deterministic state machine up front and
+uses the Lisp compiler to turn it into native code for each supported string
+representation. State transitions can record capture offsets as the machine
+scans, following POSIX match selection. Its AVX2 path can skip to a fixed
+prefix that includes character classes. Building the machine and compiling
+it adds up-front work that repeated searches can amortize.
+[Nightmare compiler](https://applied-langua.ge/posts/omrn-compiler.html)
+
+**Rust regex** chooses among several built-in matchers. A literal can go
+straight to substring search, while a more general pattern can use a lazy
+DFA that builds states as it encounters them. For captures it often finds
+the whole-match span with a fast matcher and runs a capture-aware NFA only
+over that span. It uses leftmost-first matching, so `a|ab` on `ab` selects
+`a`. Its syntax excludes lookaround and backreferences, and a single search
+takes at most linear time in the input for a fixed pattern.
+[Rust engine composition](https://docs.rs/regex-automata/latest/regex_automata/meta/struct.Regex.html#composition)
+and [search guarantees](https://docs.rs/regex/latest/regex/#untrusted-input)
+
+**PCRE2** uses Perl-style matching in its standard engine. It tries
+alternatives in pattern order and backtracks when a choice fails. With JIT
+enabled, it compiles the pattern's search and capture logic into native code.
+Checks for required characters can rule out large parts of the input early.
+Ambiguous patterns can still make the matcher revisit the same text.
+[PCRE2 matching](https://www.pcre.org/current/doc/html/pcre2matching.html),
+[JIT](https://www.pcre.org/current/doc/html/pcre2jit.html), and
+[performance](https://www.pcre.org/current/doc/html/pcre2perform.html)
+
 ## Warm comparison with Rust and PCRE2 JIT
 
 Run `src/lisp/t/regex-competitive.sh all /path/to/rebar > regex.csv` from
