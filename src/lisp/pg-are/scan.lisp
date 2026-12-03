@@ -973,101 +973,76 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                           (probe-chars *are-vector-probe-chars8*)
                           (probe-run *are-vector-probe-run*))
                       (declare (ignorable probe-teddy3))
-                      (cond
-                        ((and (not ,base-p) probe-teddy3 teddy2 (= (length teddy2) 6) (>= (- end start) 8))
-                         (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
-                                                      (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
-                                                      (lo2 (svref teddy2 4)) (hi2 (svref teddy2 5))
-                                                      (pos start)
-                                                      (search-end (1+ last-start)))
-                           (declare (type fixnum pos search-end))
-                           (loop while (< pos search-end)
-                                 do (if (>= (- search-end pos) 8)
-                                        (multiple-value-bind (hit rest)
-                                            (funcall (the function probe-teddy3) text pos search-end lo0 hi0 lo1 hi1 lo2 hi2)
-                                          (if hit
-                                              (progn
-                                                (try-at (the fixnum hit))
-                                                (setf pos (1+ (the fixnum hit))))
-                                              (setf pos (the fixnum rest))))
-                                        (progn
-                                          (loop for p of-type fixnum from pos below search-end
-                                                do (try-at p))
-                                          (return))))))
-                        ((and probe-teddy teddy2 (>= (- end start) ,(if base-p 32 8)))
-                         (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
-                                                      (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
-                                                      (pos start)
-                                                      (search-end (1+ last-start)))
-                           (declare (type fixnum pos search-end))
-                           (loop while (< pos search-end)
-                                 do (if (>= (- search-end pos) ,(if base-p 32 8))
-                                        (multiple-value-bind (hit rest)
-                                            (funcall (the function probe-teddy) text pos search-end lo0 hi0 lo1 hi1)
-                                          (if hit
-                                              (progn
-                                                (try-at (the fixnum hit))
-                                                (setf pos (1+ (the fixnum hit))))
-                                              (setf pos (the fixnum rest))))
-                                        (progn
-                                          (loop for p of-type fixnum from pos below search-end
-                                                do (try-at p))
-                                          (return))))))
-                        ((and probe-chars start-codes
-                              (or (not ,base-p)
-                                  (loop for i below start-count always (< (aref start-codes i) 256))))
-                         (let ((pos start)
-                               (search-end (1+ last-start)))
-                           (declare (type fixnum pos search-end))
-                           (loop while (< pos search-end)
-                                 do (if (>= (- search-end pos) ,(if base-p 32 8))
-                                        (multiple-value-bind (hit rest)
-                                            (funcall (the function probe-chars)
-                                                     text pos search-end start-codes start-count start-fold-p)
-                                          (if hit
-                                              (progn
-                                                (try-at (the fixnum hit))
-                                                (setf pos (1+ (the fixnum hit))))
-                                              (setf pos (the fixnum rest))))
-                                        (progn
-                                          (loop for p of-type fixnum from pos below search-end
-                                                do (try-at p))
-                                          (return))))))
-                        ((and probe-run range-low (>= (- end start) ,(if base-p 32 8)))
-                         (let ((pos start)
-                               (lo (the (integer 0 127) range-low))
-                               (hi (the (integer 0 127) range-high)))
-                           (declare (type fixnum pos))
-                           (loop while (<= pos last-start)
-                                 do (multiple-value-bind (hit rest run)
-                                        (funcall (the function probe-run) text pos end lo hi min-len range-fold-p)
-                                      (if hit
-                                          (let ((p (the fixnum hit)))
-                                            (declare (type fixnum p))
-                                            ;; Find the end of this contiguous in-range run.
-                                            (let ((run-end (+ p min-len)))
-                                              (declare (type fixnum run-end))
-                                              (loop while (< run-end end)
-                                                    for ch = (char text run-end)
-                                                    for c of-type (unsigned-byte 32) =
-                                                                                     (char-code (if range-fold-p (are-fold-c ch) ch))
-                                                    while (<= lo c hi)
-                                                    do (incf run-end))
-                                              (let ((run-limit (- run-end min-len)))
-                                                (declare (type fixnum run-limit))
-                                                (loop for q of-type fixnum from p to run-limit
+                      (macrolet ((probe-loop (min-span call)
+                                   `(let ((pos start)
+                                          (search-end (1+ last-start)))
+                                      (declare (type fixnum pos search-end))
+                                      (loop while (< pos search-end)
+                                            do (if (>= (- search-end pos) ,min-span)
+                                                   (multiple-value-bind (hit rest) ,call
+                                                     (if hit
+                                                         (progn
+                                                           (try-at (the fixnum hit))
+                                                           (setf pos (1+ (the fixnum hit))))
+                                                         (setf pos (the fixnum rest))))
+                                                   (progn
+                                                     (loop for p of-type fixnum from pos below search-end
+                                                           do (try-at p))
+                                                     (return)))))))
+                        (cond
+                          ((and (not ,base-p) probe-teddy3 teddy2 (= (length teddy2) 6) (>= (- end start) 8))
+                           (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
+                                                        (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
+                                                        (lo2 (svref teddy2 4)) (hi2 (svref teddy2 5)))
+                             (probe-loop 8 (funcall (the function probe-teddy3)
+                                                    text pos search-end lo0 hi0 lo1 hi1 lo2 hi2))))
+                          ((and probe-teddy teddy2 (>= (- end start) ,(if base-p 32 8)))
+                           (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
+                                                        (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3)))
+                             (probe-loop ,(if base-p 32 8)
+                                         (funcall (the function probe-teddy)
+                                                  text pos search-end lo0 hi0 lo1 hi1))))
+                          ((and probe-chars start-codes
+                                (or (not ,base-p)
+                                    (loop for i below start-count always (< (aref start-codes i) 256))))
+                           (probe-loop ,(if base-p 32 8)
+                                       (funcall (the function probe-chars)
+                                                text pos search-end start-codes start-count start-fold-p)))
+                          ((and probe-run range-low (>= (- end start) ,(if base-p 32 8)))
+                           (let ((pos start)
+                                 (lo (the (integer 0 127) range-low))
+                                 (hi (the (integer 0 127) range-high)))
+                             (declare (type fixnum pos))
+                             (loop while (<= pos last-start)
+                                   do (multiple-value-bind (hit rest run)
+                                          (funcall (the function probe-run) text pos end lo hi min-len range-fold-p)
+                                        (if hit
+                                            (let ((p (the fixnum hit)))
+                                              (declare (type fixnum p))
+                                              ;; Find the end of this contiguous in-range run.
+                                              (let ((run-end (+ p min-len)))
+                                                (declare (type fixnum run-end))
+                                                (loop while (< run-end end)
+                                                      for ch = (char text run-end)
+                                                      for c of-type (unsigned-byte 32) =
+                                                                                       (char-code (if range-fold-p (are-fold-c ch) ch))
+                                                      while (<= lo c hi)
+                                                      do (incf run-end))
+                                                (let ((run-limit (- run-end min-len)))
+                                                  (declare (type fixnum run-limit))
+                                                  (loop for q of-type fixnum from p to run-limit
+                                                        do (try-at q)))
+                                                (setf pos (1+ run-end))))
+                                            (progn
+                                              ;; Scalar tail for the final < 32/8 characters.
+                                              (let ((tail-start (- (the fixnum rest) (the fixnum run))))
+                                                (declare (type fixnum tail-start))
+                                                (loop for q of-type fixnum from (max pos tail-start) to last-start
                                                       do (try-at q)))
-                                              (setf pos (1+ run-end))))
-                                          (progn
-                                            ;; Scalar tail for the final < 32/8 characters.
-                                            (let ((tail-start (- (the fixnum rest) (the fixnum run))))
-                                              (declare (type fixnum tail-start))
-                                              (loop for q of-type fixnum from (max pos tail-start) to last-start
-                                                    do (try-at q)))
-                                            (return)))))))
-                        (t
-                         (loop for position of-type fixnum from start to last-start
-                               do (try-at position)))))))
+                                              (return)))))))
+                          (t
+                           (loop for position of-type fixnum from start to last-start
+                                 do (try-at position))))))))
         (etypecase text
           (simple-base-string (scan t))
           ((simple-array character (*)) (scan nil)))))))
@@ -1236,6 +1211,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                    (direct-vm-effective-preference-bits body (or ignore-invariant (eq pref :longer))))))
         (otherwise 0))
       0))
+
+(declaim (ftype (function (t) t) direct-vm-eligible-p))
 
 (defun direct-vm-eligible-seq-p (nodes)
   "Check every element of sequence NODES and reject any non-final element with
@@ -1512,7 +1489,7 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
       (let ((has-splits nil))
         (loop for i from 0 below (fill-pointer insts) by 4
               for op = (aref insts i)
-              when (or (= op +vm-split+) (= op +vm-lazy-until-char+) (= op +vm-lazy-until-2char+) (= op +vm-capture-dot-tail+))
+              when (or (= op +vm-split+) (= op +vm-lazy-until-char+) (= op +vm-lazy-until-2char+))
                 do (setf has-splits t) (return))
         (make-direct-vm
          :code (copy-seq insts)
@@ -1523,6 +1500,31 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
          :capture-count capture-count
          :min-width (loop for n in body-nodes sum (scan-tree-minimum-width n))
          :has-splits-p has-splits)))))
+
+(defmacro direct-vm-exec-capture-dot-tail (fn-name on-fail)
+  `(let* ((last (the fixnum (1- end)))
+          (first (ldb (byte 7 0) a2))
+          (second (ldb (byte 7 8) a2))
+          (close (code-char (ldb (byte 7 16) a2)))
+          (limit (the fixnum (- last a3 1))))
+     (declare (type fixnum last limit))
+     (unless (and (< pos limit) (char= (char text last) close))
+       ,on-fail)
+     (let* ((extra (position close text :start pos :end last :from-end t))
+            (search-start (if extra (the fixnum (1+ (the fixnum extra))) pos)))
+       (declare (type fixnum search-start))
+       (unless (< search-start limit)
+         ,on-fail)
+       (let ((hit (are-seek-literal-pair text search-start limit first second
+                                         1 nil nil nil)))
+         (unless hit ,on-fail)
+         (let ((from (the fixnum (+ (the fixnum hit) 2))))
+           (setf (aref cap-starts a1) pos
+                 (aref cap-ends a1) hit
+                 (aref cap-starts (1+ a1)) from
+                 (aref cap-ends (1+ a1)) last)
+           (return-from ,fn-name
+             (direct-vm-match-result cap-count cap-starts cap-ends end)))))))
 
 (defmacro direct-vm-class-match (id code lo hi non-ascii classes)
   `(if (< ,code 128)
@@ -1667,6 +1669,10 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                                        pos (the fixnum (1+ p)))
                                  (incf pc))
                                (return-from run-direct-vm-det (values nil nil nil)))))
+                        (#.+vm-capture-dot-tail+
+                         (direct-vm-exec-capture-dot-tail
+                          run-direct-vm-det
+                          (return-from run-direct-vm-det (values nil nil nil))))
                         (#.+vm-save-start+
                          (setf (aref cap-starts a1) pos)
                          (incf pc))
@@ -1873,40 +1879,30 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                                      (setf pos found pc a3))
                                    (fail))))
                             (#.+vm-capture-dot-tail+
-                             (let* ((last (the fixnum (1- end)))
-                                    (first (ldb (byte 7 0) a2))
-                                    (second (ldb (byte 7 8) a2))
-                                    (close (code-char (ldb (byte 7 16) a2)))
-                                    (limit (the fixnum (- last a3 1))))
-                               (unless (and (< pos limit) (char= (char text last) close))
-                                 (fail))
-                               (let ((hit (are-seek-literal-pair text pos limit first second
-                                                                 1 nil nil nil)))
-                                 (unless hit (fail))
-                                 (let* ((from (the fixnum (+ (the fixnum hit) 2)))
-                                        (extra (position close text :start from :end last :from-end t)))
-                                   (when extra
-                                     (setf hit (are-seek-literal-pair
-                                                text (the fixnum (1+ (the fixnum extra)))
-                                                limit first second 1 nil nil nil))
-                                     (unless hit (fail))
-                                     (setf from (the fixnum (+ (the fixnum hit) 2))))
-                                   (setf (aref cap-starts a1) pos
-                                         (aref cap-ends a1) hit
-                                         (aref cap-starts (1+ a1)) from
-                                         (aref cap-ends (1+ a1)) last)
-                                   (return-from run-direct-vm
-                                     (direct-vm-match-result cap-count cap-starts cap-ends end))))))
+                             (direct-vm-exec-capture-dot-tail run-direct-vm (fail)))
                             (#.+vm-lazy-until-2char+
-                             (let ((from pos) (found -1) (lim (1- end)))
+                             (let ((from pos) (found -1) (lim (1- end))
+                                              (probe *are-vector-probe-pair*)
+                                              (char-probe *are-vector-probe-char*))
                                (declare (type fixnum from found lim))
-                               (when (and (= a1 +are-dot+) *are-vector-probe-pair*
-                                          (>= (- lim pos) 32)
-                                          (typep text 'simple-base-string)
-                                          (< a2 128) (< a3 128))
-                                 (multiple-value-bind (hit tail)
-                                     (funcall *are-vector-probe-pair* text pos lim a2 a3 1 nil nil)
-                                   (if hit (setf found hit) (setf from tail))))
+                               (cond
+                                 ((and (= a1 +are-dot+) probe
+                                       (>= (- lim pos) 32)
+                                       (typep text 'simple-base-string)
+                                       (< a2 128) (< a3 128))
+                                  (multiple-value-bind (hit tail)
+                                      (funcall (the function probe) text pos lim a2 a3 1 nil nil)
+                                    (if hit (setf found hit) (setf from tail))))
+                                 ((and (= a1 +are-dot+) char-probe
+                                       (>= (- lim pos) 16))
+                                  (loop while (< from lim)
+                                        for hit = (funcall (the function char-probe) text from lim a2)
+                                        while hit
+                                        do (when (= (char-code (char text (the fixnum (1+ (the fixnum hit))))) a3)
+                                             (setf found (the fixnum hit))
+                                             (return))
+                                           (setf from (the fixnum (1+ (the fixnum hit))))
+                                        finally (setf from lim))))
                                (when (minusp found)
                                  (loop for p of-type fixnum from from below lim
                                        for c of-type (unsigned-byte 32) = (char-code (char text p))
@@ -2050,6 +2046,7 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
   (declare (type (unsigned-byte 8) separator) (type fixnum count)
            (type (simple-array (unsigned-byte 8) (*)) checks)
            (type (simple-array (unsigned-byte 32) (256)) accept)
+           (type function fallback)
            (optimize (speed 3)))
   (lambda (text start end)
     (let ((probe *are-vector-collect-char*))
@@ -2253,7 +2250,7 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                      (etypecase subject
                                        (simple-base-string (ext-loop))
                                        ((simple-array character (*)) (ext-loop))))
-                                   (values (+ offset hit) (+ offset p) #() #()))))
+                                   (values (the fixnum (+ offset hit)) (the fixnum (+ offset p)) #() #()))))
                           (if (and probe (>= (- s-end s-start) 32))
                               (multiple-value-bind (hit rest run)
                                   (funcall (the function probe) subject s-start s-end rlo rhi min-len fold-p)
@@ -2376,7 +2373,7 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                                                                       do (incf cur))
                                                                                 (incf reps))
                                                                        (if (>= reps min-reps)
-                                                                           (return (values (+ offset p) (+ offset cur) #() #()))
+                                                                           (return (values (the fixnum (+ offset p)) (the fixnum (+ offset cur)) #() #()))
                                                                            (setf pos (max (1+ p) cur))))
                                                                      (setf pos (1+ p))))))))))
                                     (etypecase subject

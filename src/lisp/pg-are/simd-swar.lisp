@@ -2,79 +2,54 @@
 ;;;; little-endian SBCL targets without AVX2 (e.g. ARM64, RISC-V 64, or
 ;;;; stock SBCL builds without sb-simd).
 ;;;;
-;;;; In SBCL with :sb-unicode, SIMPLE-BASE-STRING stores ASCII bytes in [0, 127]
-;;;; (bit 7 is always 0). That invariant lets us test 8 bytes per 64-bit
-;;;; SAP-REF-64 load with zero inter-lane carries:
-;;;;   - Equality: ((x - 0x0101...) & ~x & 0x8080...) sets bit 7 iff byte == 0.
-;;;;   - Range [low, high] subset of [0, 127]:
-;;;;       ge-lo = word + (128 - low) * 0x0101...  (bit 7 = 1 iff b >= low)
-;;;;       gt-hi = word + (127 - high) * 0x0101... (bit 7 = 1 iff b > high)
-;;;;     Max byte sum is 127 + 128 = 255, so neither addition ever carries
-;;;;     into the adjacent byte lane.
-;;;;   - First matching lane on little-endian: bit 7 of lane k sits at bit
-;;;;     (8*k + 7), so (ash (1- (integer-length (logand m (- m)))) -3) yields k.
-
-;;;; 64-bit SWAR (SIMD Within A Register) probes for pg-are on 64-bit
-;;;; little-endian SBCL targets without AVX2 (e.g. ARM64, RISC-V 64, or
-;;;; stock SBCL builds without sb-simd).
-;;;;
-;;;; In SBCL with :sb-unicode, SIMPLE-BASE-STRING stores ASCII bytes in [0, 127]
-;;;; (bit 7 is always 0). That invariant lets us test 8 bytes per 64-bit
-;;;; SAP-REF-64 load with zero inter-lane carries:
-;;;;   - Carry-free zero byte test: ~(((x & 0x7f7f...) + 0x7f7f...) | x) & 0x8080...
-;;;;     sets bit 7 iff byte == 0 (safe for any byte in [0, 255], never borrows).
-;;;;   - Range [low, high] subset of [0, 127]:
-;;;;       ge-lo = word + (128 - low) * 0x0101...  (bit 7 = 1 iff b >= low)
-;;;;       gt-hi = word + (127 - high) * 0x0101... (bit 7 = 1 iff b > high)
-;;;;     Max byte sum is 127 + 128 = 255, so neither addition ever carries
-;;;;     into the adjacent byte lane.
-;;;;   - First matching lane on little-endian: bit 7 of lane k sits at bit
-;;;;     (8*k + 7), so (ash (1- (integer-length (logand m (- m)))) -3) yields k.
+;;;; Core SWAR primitives (+swar-ones+, swar-broadcast, swar-eq, swar-in-range,
+;;;; swar-outside-range, swar-first-lane, are-swar-collect-char) live in
+;;;; are.lisp so both the AVX2 and SWAR backends can share them.
 
 (in-package #:pg-are)
 
-(defconstant +swar-ones+ #x0101010101010101)
-(defconstant +swar-highs+ #x8080808080808080)
-(defconstant +swar-fold-bit+ #x2020202020202020)
-
-(declaim (inline swar-broadcast swar-has-zero swar-eq swar-in-range swar-outside-range
-                 swar-first-lane))
-
-(defun swar-broadcast (byte)
-  "Replicate BYTE across all 8 lanes of a 64-bit word."
-  (declare (type (unsigned-byte 8) byte) (optimize (speed 3) (safety 0)))
-  (logand #xffffffffffffffff (* byte +swar-ones+)))
-
-(defun swar-has-zero (x)
-  "Return a 64-bit mask with bit 7 set in each lane where X has a zero byte (carry-free)."
-  (declare (type (unsigned-byte 64) x) (optimize (speed 3) (safety 0)))
-  (let ((low-nonzero (logand #xffffffffffffffff
-                             (+ (logandc2 x +swar-highs+) #x7f7f7f7f7f7f7f7f))))
-    (logandc1 (logior x low-nonzero) +swar-highs+)))
-
-(defun swar-eq (word broadcast-byte)
-  "Return a 64-bit mask with bit 7 set in each lane matching BROADCAST-BYTE."
-  (declare (type (unsigned-byte 64) word broadcast-byte) (optimize (speed 3) (safety 0)))
-  (swar-has-zero (logxor word broadcast-byte)))
-
-(defun swar-in-range (word add-lo add-hi)
-  "Return a 64-bit mask with bit 7 set in each ASCII lane inside [LOW, HIGH]."
-  (declare (type (unsigned-byte 64) word add-lo add-hi) (optimize (speed 3) (safety 0)))
-  (let ((ge-lo (logand #xffffffffffffffff (+ word add-lo)))
-        (gt-hi (logand #xffffffffffffffff (+ word add-hi))))
-    (logand (logandc2 ge-lo gt-hi) +swar-highs+)))
-
-(defun swar-outside-range (word add-lo add-hi)
-  "Return a 64-bit mask with bit 7 set in each ASCII lane outside [LOW, HIGH]."
-  (declare (type (unsigned-byte 64) word add-lo add-hi) (optimize (speed 3) (safety 0)))
-  (let ((ge-lo (logand #xffffffffffffffff (+ word add-lo)))
-        (gt-hi (logand #xffffffffffffffff (+ word add-hi))))
-    (logand (logior gt-hi (lognot ge-lo)) +swar-highs+)))
-
-(defun swar-first-lane (mask)
-  "Return the lowest matching byte lane (0..7) from a nonzero 64-bit high-bit MASK."
-  (declare (type (unsigned-byte 64) mask) (optimize (speed 3) (safety 0)))
-  (ash (1- (integer-length (logand mask (logand #xffffffffffffffff (- mask))))) -3))
+(defmacro %swar-unroll-scan (block-name unroll index end hit-op &key (values-p t))
+  "Unrolled (2x or 4x) 64-bit SWAR scan with 8-byte tail.
+When VALUES-P is true, returns (VALUES HIT BASE) on hit and (VALUES NIL INDEX) on miss;
+otherwise returns HIT on hit and falls through with INDEX advanced past full 8-byte blocks."
+  (let* ((stride (* unroll 8))
+         (limit-u (gensym "LIMIT-U-"))
+         (limit1 (gensym "LIMIT1-"))
+         (ms (loop for k below unroll collect (gensym (format nil "M~D-" k))))
+         (m (gensym "M-"))
+         (combined (if (= unroll 4)
+                       `(logior (logior ,(first ms) ,(second ms))
+                                (logior ,(third ms) ,(fourth ms)))
+                       `(logior ,(first ms) ,(second ms)))))
+    `(let ((,limit-u (- ,end ,stride))
+           (,limit1 (- ,end 8)))
+       (declare (type fixnum ,limit-u ,limit1))
+       (loop while (<= ,index ,limit-u)
+             ,@(loop for k below unroll
+                     for sym in ms
+                     for off = (if (zerop k) index `(the fixnum (+ ,index ,(* k 8))))
+                     append `(for ,sym of-type (unsigned-byte 64) = (,hit-op ,off)))
+             when (plusp ,combined)
+               do ,@(loop for k below unroll
+                          for sym in ms
+                          for off = (if (zerop k) index `(the fixnum (+ ,index ,(* k 8))))
+                          for ret = (if values-p
+                                        `(values (the fixnum (+ ,off (swar-first-lane ,sym))) ,off)
+                                        `(the fixnum (+ ,off (swar-first-lane ,sym))))
+                          collect (if (= k (1- unroll))
+                                      `(return-from ,block-name ,ret)
+                                      `(when (plusp ,sym) (return-from ,block-name ,ret))))
+             do (incf ,index ,stride))
+       (loop while (<= ,index ,limit1)
+             for ,m of-type (unsigned-byte 64) = (,hit-op ,index)
+             when (plusp ,m)
+               do (return-from ,block-name
+                    ,(if values-p
+                         `(values (the fixnum (+ ,index (swar-first-lane ,m))) ,index)
+                         `(the fixnum (+ ,index (swar-first-lane ,m)))))
+             do (incf ,index 8)
+             ,@(when values-p
+                 `(finally (return (values nil ,index))))))))
 
 (defun are-swar-probe (text start end low high outside-p &optional fold-ascii-p)
   "SWAR 64-bit range scanner for SIMPLE-BASE-STRING (32 bytes/iter unrolled).
@@ -87,39 +62,20 @@ non-ASCII bounds."
   (unless (and (typep text 'simple-base-string) (<= low high 127))
     (return-from are-swar-probe (values nil start)))
   (let ((add-lo (swar-broadcast (the (unsigned-byte 8) (- 128 low))))
-        (add-hi (swar-broadcast (the (unsigned-byte 8) (- 127 high)))))
-    (declare (type (unsigned-byte 64) add-lo add-hi) (ignorable add-lo add-hi))
+        (add-hi (swar-broadcast (the (unsigned-byte 8) (- 127 high))))
+        (index start))
+    (declare (type (unsigned-byte 64) add-lo add-hi) (type fixnum index)
+             (ignorable add-lo add-hi index))
     (macrolet ((scan-loop (outside-lit fold-lit)
-                 (flet ((load-at (offset)
-                          (let ((raw `(sb-sys:sap-ref-64 data ,offset)))
-                            (if fold-lit `(logior ,raw +swar-fold-bit+) raw)))
-                        (test-word (w)
-                          (if outside-lit
-                              `(swar-outside-range ,w add-lo add-hi)
-                              `(swar-in-range ,w add-lo add-hi))))
-                   `(let ((index start)
-                          (limit4 (- end 32))
-                          (limit1 (- end 8)))
-                      (declare (type fixnum index limit4 limit1))
-                      (loop while (<= index limit4)
-                            for m0 of-type (unsigned-byte 64) = ,(test-word (load-at 'index))
-                            for m1 of-type (unsigned-byte 64) = ,(test-word (load-at '(the fixnum (+ index 8))))
-                            for m2 of-type (unsigned-byte 64) = ,(test-word (load-at '(the fixnum (+ index 16))))
-                            for m3 of-type (unsigned-byte 64) = ,(test-word (load-at '(the fixnum (+ index 24))))
-                            when (plusp (logior m0 m1 m2 m3))
-                              do ,@(loop for k below 4
-                                         for sym in '(m0 m1 m2 m3)
-                                         for off = (if (zerop k) 'index `(the fixnum (+ index ,(* k 8))))
-                                         collect `(when (plusp ,sym)
-                                                    (return-from are-swar-probe
-                                                      (values (+ ,off (swar-first-lane ,sym)) ,off))))
-                            do (incf index 32))
-                      (loop while (<= index limit1)
-                            for m of-type (unsigned-byte 64) = ,(test-word (load-at 'index))
-                            when (plusp m)
-                              return (values (+ index (swar-first-lane m)) index)
-                            do (incf index 8)
-                            finally (return (values nil index)))))))
+                 `(flet ((word-hit (off)
+                           (declare (type fixnum off))
+                           (let* ((raw (sb-sys:sap-ref-64 data off))
+                                  (w ,(if fold-lit '(logior raw +swar-fold-bit+) 'raw)))
+                             ,(if outside-lit
+                                  '(swar-outside-range w add-lo add-hi)
+                                  '(swar-in-range w add-lo add-hi)))))
+                    (declare (inline word-hit))
+                    (%swar-unroll-scan are-swar-probe 4 index end word-hit))))
       (sb-sys:with-pinned-objects (text)
         (let ((data (sb-sys:vector-sap text)))
           (declare (ignorable data))
@@ -127,46 +83,85 @@ non-ASCII bounds."
               (if fold-ascii-p (scan-loop t t) (scan-loop t nil))
               (if fold-ascii-p (scan-loop nil t) (scan-loop nil nil))))))))
 
+(defun are-swar-probe-char (text start end code)
+  "Return the first offset in [START, END) where (CHAR-CODE (CHAR TEXT i)) = CODE, or NIL."
+  (declare (type simple-string text) (type fixnum start end)
+           (type (unsigned-byte 32) code)
+           (optimize (speed 3) (safety 0)))
+  (etypecase text
+    (simple-base-string
+     (when (>= code 256) (return-from are-swar-probe-char nil))
+     (let ((v0 (swar-broadcast (the (unsigned-byte 8) code)))
+           (index start))
+       (declare (type (unsigned-byte 64) v0) (type fixnum index))
+       (when (<= index (- end 8))
+         (sb-sys:with-pinned-objects (text)
+           (let ((data (sb-sys:vector-sap text)))
+             (flet ((word-hit (pos)
+                      (declare (type fixnum pos))
+                      (swar-eq (sb-sys:sap-ref-64 data pos) v0)))
+               (declare (inline word-hit) (ignorable #'word-hit))
+               (%swar-unroll-scan are-swar-probe-char 4 index end word-hit :values-p nil)))))
+       (loop for p of-type fixnum from index below end
+             when (= (char-code (char text p)) code)
+               return p)))
+    ((simple-array character (*))
+     (loop for p of-type fixnum from start below end
+           when (= (char-code (char text p)) code)
+             return p))))
+
 (defun are-swar-probe-literals (text start end c0 c1 c2 c3)
-  "SWAR 64-bit 4-byte literal scanner for SIMPLE-BASE-STRING."
+  "SWAR 64-bit 2- or 4-byte literal scanner for SIMPLE-BASE-STRING."
   (declare (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 32) c0 c1 c2 c3)
            (optimize (speed 3) (safety 0)))
   (unless (and (typep text 'simple-base-string)
-               (< c0 128) (< c1 128) (< c2 128) (< c3 128))
+               (< c0 256) (< c1 256) (< c2 256) (< c3 256))
     (return-from are-swar-probe-literals (values nil start)))
-  (let ((v0 (swar-broadcast c0))
-        (v1 (swar-broadcast c1))
-        (v2 (swar-broadcast c2))
-        (v3 (swar-broadcast c3))
-        (index start)
-        (limit2 (- end 16))
-        (limit1 (- end 8)))
-    (declare (type (unsigned-byte 64) v0 v1 v2 v3)
-             (type fixnum index limit2 limit1))
+  ;; Collapse to 2 distinct bytes when possible (common for case-folded single literals).
+  (let* ((second (cond ((/= c1 c0) c1)
+                       ((/= c2 c0) c2)
+                       (t c3)))
+         (two-only (and (or (= c1 c0) (= c1 second))
+                        (or (= c2 c0) (= c2 second))
+                        (or (= c3 c0) (= c3 second))))
+         (index start))
+    (declare (type (unsigned-byte 32) second) (type fixnum index))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
-        (flet ((word-hit (pos)
-                 (declare (type fixnum pos))
-                 (let ((w (sb-sys:sap-ref-64 data pos)))
-                   (logior (swar-eq w v0) (swar-eq w v1) (swar-eq w v2) (swar-eq w v3)))))
-          (declare (inline word-hit))
-          (loop while (<= index limit2)
-                for m0 of-type (unsigned-byte 64) = (word-hit index)
-                for m1 of-type (unsigned-byte 64) = (word-hit (the fixnum (+ index 8)))
-                when (plusp (logior m0 m1))
-                  do (when (plusp m0)
-                       (return-from are-swar-probe-literals
-                         (values (+ index (swar-first-lane m0)) index)))
-                     (return-from are-swar-probe-literals
-                       (values (+ index 8 (swar-first-lane m1)) (+ index 8)))
-                do (incf index 16))
-          (loop while (<= index limit1)
-                for m of-type (unsigned-byte 64) = (word-hit index)
-                when (plusp m)
-                  return (values (+ index (swar-first-lane m)) index)
-                do (incf index 8)
-                finally (return (values nil index))))))))
+        (cond
+          ((and two-only (= (logxor c0 second) 32))
+           ;; Two bytes differing only in bit 5 (e.g. 'z'/'Z'): 1 compare, 4x unrolled.
+           (let ((v0 (swar-broadcast (the (unsigned-byte 8) (logior c0 32)))))
+             (declare (type (unsigned-byte 64) v0))
+             (flet ((hit1 (pos)
+                      (declare (type fixnum pos))
+                      (swar-eq (logior (sb-sys:sap-ref-64 data pos) +swar-fold-bit+) v0)))
+               (declare (inline hit1) (ignorable #'hit1))
+               (%swar-unroll-scan are-swar-probe-literals 4 index end hit1))))
+          (two-only
+           (let ((v0 (swar-broadcast c0))
+                 (v1 (swar-broadcast second)))
+             (declare (type (unsigned-byte 64) v0 v1))
+             (flet ((hit2 (pos)
+                      (declare (type fixnum pos))
+                      (let ((w (sb-sys:sap-ref-64 data pos)))
+                        (logior (swar-eq w v0) (swar-eq w v1)))))
+               (declare (inline hit2) (ignorable #'hit2))
+               (%swar-unroll-scan are-swar-probe-literals 4 index end hit2))))
+          (t
+           (let ((v0 (swar-broadcast c0))
+                 (v1 (swar-broadcast c1))
+                 (v2 (swar-broadcast c2))
+                 (v3 (swar-broadcast c3)))
+             (declare (type (unsigned-byte 64) v0 v1 v2 v3))
+             (flet ((word-hit (pos)
+                      (declare (type fixnum pos))
+                      (let ((w (sb-sys:sap-ref-64 data pos)))
+                        (logior (logior (swar-eq w v0) (swar-eq w v1))
+                                (logior (swar-eq w v2) (swar-eq w v3))))))
+               (declare (inline word-hit) (ignorable #'word-hit))
+               (%swar-unroll-scan are-swar-probe-literals 2 index end word-hit)))))))))
 
 (defun are-swar-probe-bytes8 (text start end b0 b1 b2 b3 b4 b5 b6 b7)
   "SWAR 64-bit 8-byte set scanner for SIMPLE-BASE-STRING."
@@ -189,9 +184,170 @@ non-ASCII bounds."
                                                (logior (logior (swar-eq w v0) (swar-eq w v1) (swar-eq w v2) (swar-eq w v3))
                                                        (logior (swar-eq w v4) (swar-eq w v5) (swar-eq w v6) (swar-eq w v7)))
               when (plusp m)
-                return (values (+ index (swar-first-lane m)) index)
+                return (values (the fixnum (+ index (swar-first-lane m))) index)
               do (incf index 8)
               finally (return (values nil index)))))))
+
+(defun are-swar-probe-chars8 (text start end codes count fold-ascii-p)
+  "SWAR 64-bit 1..8-byte set scanner for SIMPLE-BASE-STRING, with scalar scan for wide strings."
+  (declare (type simple-string text) (type fixnum start end)
+           (type (simple-array (unsigned-byte 32) (8)) codes)
+           (type (integer 1 8) count)
+           (optimize (speed 3) (safety 0)))
+  (etypecase text
+    (simple-base-string
+     (let ((v0 (swar-broadcast (the (unsigned-byte 8) (aref codes 0))))
+           (v1 (swar-broadcast (the (unsigned-byte 8) (aref codes 1))))
+           (v2 (swar-broadcast (the (unsigned-byte 8) (aref codes 2))))
+           (v3 (swar-broadcast (the (unsigned-byte 8) (aref codes 3))))
+           (index start)
+           (limit (- end 8)))
+       (declare (type (unsigned-byte 64) v0 v1 v2 v3)
+                (type fixnum index limit)
+                (ignorable index limit))
+       (sb-sys:with-pinned-objects (text)
+         (let ((data (sb-sys:vector-sap text)))
+           (declare (ignorable data))
+           (macrolet ((scan-words (match-expr)
+                        `(loop while (<= index limit)
+                               for raw = (sb-sys:sap-ref-64 data index)
+                               for w = (if fold-ascii-p (logior raw +swar-fold-bit+) raw)
+                               for m of-type (unsigned-byte 64) = ,match-expr
+                               when (plusp m)
+                                 return (values (the fixnum (+ index (swar-first-lane m))) index)
+                               do (incf index 8)
+                               finally (return (values nil index)))))
+             (if (<= count 4)
+                 (scan-words (logior (logior (swar-eq w v0) (swar-eq w v1))
+                                     (logior (swar-eq w v2) (swar-eq w v3))))
+                 (let ((v4 (swar-broadcast (the (unsigned-byte 8) (aref codes 4))))
+                       (v5 (swar-broadcast (the (unsigned-byte 8) (aref codes 5))))
+                       (v6 (swar-broadcast (the (unsigned-byte 8) (aref codes 6))))
+                       (v7 (swar-broadcast (the (unsigned-byte 8) (aref codes 7)))))
+                   (declare (type (unsigned-byte 64) v4 v5 v6 v7))
+                   (scan-words (logior (logior (swar-eq w v0) (swar-eq w v1) (swar-eq w v2) (swar-eq w v3))
+                                       (logior (swar-eq w v4) (swar-eq w v5) (swar-eq w v6) (swar-eq w v7)))))))))))
+    ((simple-array character (*))
+     (let ((c0 (aref codes 0)) (c1 (aref codes 1)) (c2 (aref codes 2)) (c3 (aref codes 3))
+                               (c4 (aref codes 4)) (c5 (aref codes 5)) (c6 (aref codes 6)) (c7 (aref codes 7)))
+       (declare (type (unsigned-byte 32) c0 c1 c2 c3 c4 c5 c6 c7))
+       (loop for pos of-type fixnum from start below end
+             for raw of-type (unsigned-byte 32) = (char-code (char text pos))
+             for code of-type (unsigned-byte 32) = (if fold-ascii-p (logior raw 32) raw)
+             when (if (<= count 4)
+                      (or (= code c0) (= code c1) (= code c2) (= code c3))
+                      (or (= code c0) (= code c1) (= code c2) (= code c3)
+                          (= code c4) (= code c5) (= code c6) (= code c7)))
+               return (values pos pos)
+             finally (return (values nil end)))))))
+
+(defun are-swar-probe-run (text start end low high min-len fold-ascii-p)
+  "SWAR 64-bit contiguous ASCII range-run scanner for SIMPLE-BASE-STRING."
+  (declare (type simple-string text) (type fixnum start end min-len)
+           (type (integer 0 127) low high)
+           (optimize (speed 3) (safety 0)))
+  (unless (typep text 'simple-base-string)
+    (return-from are-swar-probe-run (values nil start 0)))
+  (let ((add-lo (swar-broadcast (the (unsigned-byte 8) (- 128 low))))
+        (add-hi (swar-broadcast (the (unsigned-byte 8) (- 127 high))))
+        (index start)
+        (limit (- end 8))
+        (run 0))
+    (declare (type (unsigned-byte 64) add-lo add-hi)
+             (type fixnum index limit run))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text)))
+        (loop while (<= index limit)
+              for raw = (sb-sys:sap-ref-64 data index)
+              for blk = (if fold-ascii-p (logior raw +swar-fold-bit+) raw)
+              for outside of-type (unsigned-byte 64) = (swar-outside-range blk add-lo add-hi)
+              do (cond
+                   ((= outside +swar-highs+)
+                    (setf run 0))
+                   ((zerop outside)
+                    (let ((next-run (+ run 8)))
+                      (declare (type fixnum next-run))
+                      (when (>= next-run min-len)
+                        (return-from are-swar-probe-run
+                          (values (the fixnum (- index run)) index)))
+                      (setf run next-run)))
+                   (t
+                    (let ((lead (swar-first-lane outside)))
+                      (declare (type (integer 0 7) lead))
+                      (when (>= (+ run lead) min-len)
+                        (return-from are-swar-probe-run
+                          (values (the fixnum (- index run)) index)))
+                      (if (< min-len 8)
+                          (let ((cur 0))
+                            (declare (type fixnum cur))
+                            (loop for lane of-type (integer 0 8) from (1+ lead) below 8
+                                  do (if (logbitp (the (integer 7 63) (+ (ash lane 3) 7)) outside)
+                                         (setf cur 0)
+                                         (when (>= (incf cur) min-len)
+                                           (return-from are-swar-probe-run
+                                             (values (the fixnum (+ index (- (1+ lane) cur))) index)))))
+                            (setf run cur))
+                          (setf run (- 7 (ash (1- (integer-length outside)) -3)))))))
+                 (incf index 8)
+              finally (return (values nil index run)))))))
+
+(defun are-swar-probe-fixed-ranges (text start end atoms width)
+  "Check every packed ASCII range at each of 8 consecutive candidate starts using 64-bit SWAR."
+  (declare (type simple-base-string text)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type fixnum start end)
+           (type (integer 1 32) width)
+           (optimize (speed 3) (safety 0)))
+  (let ((add-lo (make-array 32 :element-type '(unsigned-byte 64)))
+        (add-hi (make-array 32 :element-type '(unsigned-byte 64))))
+    (declare (dynamic-extent add-lo add-hi))
+    (loop for offset of-type fixnum below width
+          for atom = (aref atoms offset)
+          for lo of-type (unsigned-byte 8) = (if (= atom +are-digit+) 48 (ldb (byte 7 0) atom))
+          for hi of-type (unsigned-byte 8) = (if (= atom +are-digit+) 57 (ldb (byte 7 7) atom))
+          do (setf (aref add-lo offset) (swar-broadcast (the (unsigned-byte 8) (- 128 lo)))
+                   (aref add-hi offset) (swar-broadcast (the (unsigned-byte 8) (- 127 hi)))))
+    (sb-sys:with-pinned-objects (text)
+      (let ((data (sb-sys:vector-sap text))
+            (limit (- end 8)))
+        (declare (type fixnum limit))
+        (loop for index of-type fixnum from start by 8
+              while (<= index limit)
+              do (let ((alive +swar-highs+))
+                   (declare (type (unsigned-byte 64) alive))
+                   ;; Check suffix first to reject quickly when leading ranges are dense.
+                   (loop for offset of-type fixnum downfrom (1- width) to 0
+                         for word = (sb-sys:sap-ref-64 data (the fixnum (+ index offset)))
+                         do (setf alive (logand alive (swar-in-range word (aref add-lo offset) (aref add-hi offset))))
+                            (when (zerop alive) (return)))
+                   (when (plusp alive)
+                     (return-from are-swar-probe-fixed-ranges
+                       (values (the fixnum (+ index (swar-first-lane alive))) index))))
+              finally (return (values nil index)))))))
+
+(defun are-swar-match-fixed-prefix (text ranges width)
+  "Test the first WIDTH ASCII range positions at offset 0 using 1..4 64-bit SWAR loads.
+The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
+  (declare (type simple-base-string text)
+           (type (simple-array (unsigned-byte 8) (64)) ranges)
+           (type (integer 4 32) width)
+           (optimize (speed 3) (safety 0)))
+  (sb-sys:with-pinned-objects (text ranges)
+    (let ((data (sb-sys:vector-sap text))
+          (rdata (sb-sys:vector-sap ranges)))
+      (loop for base of-type (integer 0 32) from 0 below width by 8
+            for rem of-type fixnum = (- width base)
+            for word = (sb-sys:sap-ref-64 data base)
+            for lo-w = (sb-sys:sap-ref-64 rdata base)
+            for hi-w = (sb-sys:sap-ref-64 rdata (the fixnum (+ base 32)))
+            for add-lo = (logand #xffffffffffffffff (- +swar-highs+ lo-w))
+            for add-hi = (logand #xffffffffffffffff (- +swar-lows+ hi-w))
+            for out of-type (unsigned-byte 64) = (swar-outside-range word add-lo add-hi)
+            do (when (< rem 8)
+                 (setf out (logand out (1- (ash 1 (the (integer 8 56) (ash (the (integer 1 7) rem) 3)))))))
+               (when (plusp out)
+                 (return-from are-swar-match-fixed-prefix nil)))
+      t)))
 
 (defun are-swar-probe-two-triples (text start end a0 a1 a2 da b0 b1 b2 db)
   "SWAR 64-bit 2-branch triple scanner for SIMPLE-BASE-STRING."
@@ -215,7 +371,7 @@ non-ASCII bounds."
               for mb = (logand (swar-eq s0 vb0) (swar-eq s1 vb1) (swar-eq sb2 vb2))
               for m of-type (unsigned-byte 64) = (logior ma mb)
               when (plusp m)
-                return (values (+ index (swar-first-lane m)) index)
+                return (values (the fixnum (+ index (swar-first-lane m))) index)
               do (incf index 8)
               finally (return (values nil index)))))))
 
@@ -227,11 +383,9 @@ non-ASCII bounds."
   (let ((add-lo (swar-broadcast (the (unsigned-byte 8) (- 128 low))))
         (add-hi (swar-broadcast (the (unsigned-byte 8) (- 127 high))))
         (vlit (swar-broadcast lit-code))
-        (index start)
-        (limit2 (- end 16))
-        (limit1 (- end 8)))
+        (index start))
     (declare (type (unsigned-byte 64) add-lo add-hi vlit)
-             (type fixnum index limit2 limit1))
+             (type fixnum index))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
         (flet ((word-hit (pos)
@@ -239,36 +393,30 @@ non-ASCII bounds."
                  (let ((b0 (sb-sys:sap-ref-64 data pos))
                        (b1 (sb-sys:sap-ref-64 data (the fixnum (1+ pos)))))
                    (logand (swar-in-range b0 add-lo add-hi) (swar-eq b1 vlit)))))
-          (declare (inline word-hit))
-          (loop while (<= index limit2)
-                for m0 of-type (unsigned-byte 64) = (word-hit index)
-                for m1 of-type (unsigned-byte 64) = (word-hit (the fixnum (+ index 8)))
-                when (plusp (logior m0 m1))
-                  do (when (plusp m0)
-                       (return-from are-swar-probe-range-lit
-                         (values (+ index (swar-first-lane m0)) index)))
-                     (return-from are-swar-probe-range-lit
-                       (values (+ index 8 (swar-first-lane m1)) (+ index 8)))
-                do (incf index 16))
-          (loop while (<= index limit1)
-                for m of-type (unsigned-byte 64) = (word-hit index)
-                when (plusp m)
-                  return (values (+ index (swar-first-lane m)) index)
-                do (incf index 8)
-                finally (return (values nil index))))))))
+          (declare (inline word-hit) (ignorable #'word-hit))
+          (%swar-unroll-scan are-swar-probe-range-lit 2 index end word-hit))))))
 
 (defun are-install-swar-probe ()
   ;; Leave *are-vector-probe-pair* NIL so single-literal seeks use SBCL's
   ;; built-in POSITION (which is faster than 2-load SWAR on ARM64), and
-  ;; *are-vector-probe-teddy2* NIL so multi-branch alternations fall through
-  ;; to SWAR *are-vector-probe-bytes8*.
+  ;; leave AVX2 VPSHUFB Teddy probes NIL so multi-branch alternations fall
+  ;; through cleanly to SWAR *are-vector-probe-bytes8* / scalar scans.
   (setf *are-vector-probe* #'are-swar-probe
+        *are-vector-probe-fixed-ranges* #'are-swar-probe-fixed-ranges
+        *are-vector-match-fixed-prefix* #'are-swar-match-fixed-prefix
         *are-vector-probe-literals* #'are-swar-probe-literals
         *are-vector-probe-pair* nil
         *are-vector-probe-bytes8* #'are-swar-probe-bytes8
         *are-vector-probe-two-triples* #'are-swar-probe-two-triples
         *are-vector-probe-teddy2* nil
-        *are-vector-probe-range-lit* #'are-swar-probe-range-lit))
+        *are-vector-probe-short-teddy2* nil
+        *are-vector-probe-range-lit* #'are-swar-probe-range-lit
+        *are-vector-probe-chars8* #'are-swar-probe-chars8
+        *are-vector-probe-run* #'are-swar-probe-run
+        *are-vector-probe-wide-teddy2* nil
+        *are-vector-probe-wide-teddy3* nil
+        *are-vector-probe-char* #'are-swar-probe-char
+        *are-vector-collect-char* #'are-swar-collect-char))
 
 (are-install-swar-probe)
 (pushnew 'are-install-swar-probe sb-ext:*init-hooks*)

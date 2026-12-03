@@ -139,7 +139,7 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (declaim (type (or null function) *are-vector-probe-range-lit*
                *are-vector-probe-chars8* *are-vector-probe-run*
                *are-vector-probe-wide-teddy2* *are-vector-probe-wide-teddy3*
-               *are-vector-probe-char*))
+               *are-vector-probe-char* *are-vector-collect-char*))
 
 (declaim (type (or null function) *are-vector-probe-teddy2* *are-vector-probe-short-teddy2*))
 
@@ -359,6 +359,116 @@ or NIL."
                           (values (or null fixnum) &optional))
                 are-short-literal-find))
 
+(declaim (inline are-mask-ctz are-mask-ctz64))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defmacro %are-ctz (mask type)
+    "Return the trailing zero bit count of nonzero MASK, using a hardware VOP when available."
+    (let* ((ctz (find-symbol "COUNT-TRAILING-ZEROS" "SB-KERNEL"))
+           (info (and ctz (ignore-errors (sb-int:info :function :info ctz))))
+           (has-vop (and info (sb-c::fun-info-templates info)))
+           (m (gensym "MASK-")))
+      (if has-vop
+          `(,ctz (the ,type ,mask))
+          `(let ((,m (the ,type ,mask)))
+             (1- (integer-length (logand ,m (logand #xffffffffffffffff (- ,m))))))))))
+
+(defun are-mask-ctz (mask)
+  "Return the zero-based bit index of the lowest set bit in nonzero 32-bit MASK."
+  (declare (type (unsigned-byte 32) mask) (optimize (speed 3) (safety 0)))
+  (%are-ctz mask (integer 1 #xffffffff)))
+
+(defun are-mask-ctz64 (mask)
+  "Return the zero-based bit index of the lowest set bit in nonzero 64-bit MASK."
+  (declare (type (unsigned-byte 64) mask) (optimize (speed 3) (safety 0)))
+  (%are-ctz mask (integer 1 #xffffffffffffffff)))
+
+#+(and little-endian 64-bit)
+(progn
+  (defconstant +swar-ones+ #x0101010101010101)
+  (defconstant +swar-highs+ #x8080808080808080)
+  (defconstant +swar-lows+ #x7f7f7f7f7f7f7f7f)
+  (defconstant +swar-fold-bit+ #x2020202020202020)
+
+  (declaim (inline swar-broadcast swar-has-zero swar-eq swar-in-range
+                   swar-outside-range swar-first-lane))
+
+  (defun swar-broadcast (byte)
+    "Replicate BYTE across all 8 lanes of a 64-bit word."
+    (declare (type (unsigned-byte 8) byte) (optimize (speed 3) (safety 0)))
+    (logand #xffffffffffffffff (* byte +swar-ones+)))
+
+  (defun swar-has-zero (x)
+    "Return a 64-bit mask with bit 7 set in each lane where X has a zero byte (carry-free)."
+    (declare (type (unsigned-byte 64) x) (optimize (speed 3) (safety 0)))
+    (let ((low-nonzero (logand #xffffffffffffffff
+                               (+ (logand x +swar-lows+) +swar-lows+))))
+      (logandc1 (logior x low-nonzero) +swar-highs+)))
+
+  (defun swar-eq (word broadcast-byte)
+    "Return a 64-bit mask with bit 7 set in each lane matching BROADCAST-BYTE."
+    (declare (type (unsigned-byte 64) word broadcast-byte) (optimize (speed 3) (safety 0)))
+    (swar-has-zero (logxor word broadcast-byte)))
+
+  (defun swar-in-range (word add-lo add-hi)
+    "Return a 64-bit mask with bit 7 set in each ASCII lane inside [LOW, HIGH]."
+    (declare (type (unsigned-byte 64) word add-lo add-hi) (optimize (speed 3) (safety 0)))
+    (let ((ge-lo (logand #xffffffffffffffff (+ word add-lo)))
+          (gt-hi (logand #xffffffffffffffff (+ word add-hi))))
+      (logand (logandc2 ge-lo gt-hi) +swar-highs+)))
+
+  (defun swar-outside-range (word add-lo add-hi)
+    "Return a 64-bit mask with bit 7 set in each ASCII lane outside [LOW, HIGH]."
+    (declare (type (unsigned-byte 64) word add-lo add-hi) (optimize (speed 3) (safety 0)))
+    (let ((ge-lo (logand #xffffffffffffffff (+ word add-lo)))
+          (gt-hi (logand #xffffffffffffffff (+ word add-hi))))
+      (logand (logior gt-hi (lognot ge-lo)) +swar-highs+)))
+
+  (defun swar-first-lane (mask)
+    "Return the lowest matching byte lane (0..7) from a nonzero 64-bit high-bit MASK."
+    (declare (type (unsigned-byte 64) mask) (optimize (speed 3) (safety 0)))
+    (ash (are-mask-ctz64 mask) -3))
+
+  (defun are-swar-collect-char (text start end code offsets limit)
+    "Store ordered offsets of CODE in [START, END), returning NIL if more than LIMIT are found."
+    (declare (type simple-base-string text)
+             (type (simple-array fixnum (*)) offsets)
+             (type (unsigned-byte 8) code)
+             (type fixnum start end limit)
+             (optimize (speed 3) (safety 0)))
+    (let ((index start)
+          (count 0))
+      (declare (type fixnum index count))
+      (when (>= (- end start) 8)
+        (let ((v0 (swar-broadcast code))
+              (last (- end 8)))
+          (declare (type (unsigned-byte 64) v0) (type fixnum last))
+          (sb-sys:with-pinned-objects (text)
+            (let ((data (sb-sys:vector-sap text)))
+              (flet ((collect-word (base mask-shift)
+                       (declare (type fixnum base) (type (integer 0 56) mask-shift))
+                       (let ((m (logand (swar-eq (sb-sys:sap-ref-64 data base) v0)
+                                        (logand #xffffffffffffffff (ash #xffffffffffffffff mask-shift)))))
+                         (declare (type (unsigned-byte 64) m))
+                         (loop while (plusp m)
+                               do (when (= count limit) (return-from are-swar-collect-char nil))
+                                  (setf (aref offsets count) (the fixnum (+ base (swar-first-lane m)))
+                                        m (logand m (1- m)))
+                                  (incf count)))))
+                (declare (inline collect-word))
+                (loop while (<= index last)
+                      do (collect-word index 0)
+                         (incf index 8))
+                (when (< index end)
+                  (collect-word last (the (integer 8 56) (ash (the (integer 1 7) (- index last)) 3)))
+                  (setf index end)))))))
+      (loop for pos of-type fixnum from index below end
+            when (= (char-code (char text pos)) code)
+              do (when (= count limit) (return-from are-swar-collect-char nil))
+                 (setf (aref offsets count) pos)
+                 (incf count))
+      count)))
+
 #+(and little-endian 64-bit)
 (defun are-short-literal-find (text start end packed width)
   "Search a short base-string slice for a packed literal of up to eight bytes."
@@ -377,7 +487,7 @@ or NIL."
     ;; a neighbouring byte, so compare the complete literal at every hit.
     ;; The overlapping last load stays within END; FIRST-BIT excludes lanes
     ;; already scanned, and LIMIT excludes starts without WIDTH bytes.
-    (declare (type (unsigned-byte 64) first mask)
+    (declare (type (unsigned-byte 64) ones highs first mask)
              (type fixnum limit last-word))
     (when (< end 8)
       (return-from are-short-literal-find
@@ -395,15 +505,17 @@ or NIL."
                           (logand (ldb (byte 64 0) (- block ones))
                                   (lognot block) highs
                                   (ldb (byte 64 0) (ash #xffffffffffffffff first-bit)))))
-                   (declare (type (unsigned-byte 64) candidates))
+                   (declare (type (unsigned-byte 64) block candidates))
                    (loop while (plusp candidates)
-                         for lane = (ash (1- (integer-length (logand candidates (- candidates)))) -3)
+                         for lane of-type (integer 0 7) = (swar-first-lane candidates)
                          for index of-type fixnum = (+ base lane)
                          while (<= index limit)
                          for word of-type (unsigned-byte 64) =
                                                              (if (<= index last-word)
                                                                  (sb-sys:sap-ref-64 data index)
-                                                                 (ash (sb-sys:sap-ref-64 data last-word) (* (- last-word index) 8)))
+                                                                 (ash (sb-sys:sap-ref-64 data last-word)
+                                                                      (the (integer -56 -8)
+                                                                           (* (the (integer -7 -1) (- last-word index)) 8))))
                          when (= packed (logand mask word))
                            do (return-from are-short-literal-find index)
                          do (setf candidates (logand candidates (1- candidates)))))))
@@ -413,7 +525,7 @@ or NIL."
                 while (<= index full-limit)
                 do (check-block index 0)
                 finally (when (<= index limit)
-                          (check-block last-word (* (- index last-word) 8))))))))
+                          (check-block last-word (the (integer 0 56) (* (the (integer 0 7) (- index last-word)) 8)))))))))
   nil)
 
 ;;; Approximate English/ASCII character frequency ranks (lower = rarer), modeled
@@ -529,8 +641,8 @@ or NIL."
                                                        (if fold1 (= (logior b 32) c1) (= b c1)))
                                                   (let ((hit (are-seek-literal-pair
                                                               text
-                                                              (the fixnum (+ offset 1 pos0))
-                                                              (the fixnum (+ limit 1 pos0))
+                                                              (the fixnum (+ (the fixnum (1+ offset)) pos0))
+                                                              (the fixnum (+ (the fixnum (1+ limit)) pos0))
                                                               c0 c1 delta fold0 fold1 poll)))
                                                     (unless hit (return))
                                                     (setf offset (the fixnum (- (the fixnum hit) pos0))))))
@@ -1279,8 +1391,6 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (declaim (type (or null function) *are-vector-probe-fixed-ranges* *are-vector-match-fixed-prefix*))
 
-(declaim (type (or null function) *are-vector-probe-literals*))
-
 (declaim (ftype (function (character simple-string fixnum fixnum (or null function)
                                      &optional (or null character) (or null character) (or null character))
                           (values (or null fixnum) &optional))
@@ -1430,27 +1540,28 @@ Return its width and anchors, or NIL if another matcher must handle it."
                   do (if (minusp lit1-pos)
                          (setf lit1-pos i lit1-code atom)
                          (setf lit2-pos i lit2-code atom))))
-        (when (and *are-vector-probe-fixed-ranges* seek-p (minusp lit1-pos)
-                   (not (or fold anchored-start anchored-end))
-                   (<= 3 width 32) (typep text 'simple-base-string)
-                   (loop for index of-type fixnum below width
-                         always (are-fixed-atom-range (aref atoms index))))
-          ;; The vector loop checks the whole sequence at 32 possible starts
-          ;; at once. Keep the scalar search for the last partial block.
-          (loop for begin of-type fixnum = start then chunk-end
-                for chunk-end of-type fixnum = (if poll
-                                                   (are-poll-chunk-end begin candidate-end)
-                                                   candidate-end)
-                do (when (and poll (zerop (logand begin 4095))) (funcall poll))
-                   (multiple-value-bind (hit next)
-                       (funcall *are-vector-probe-fixed-ranges* text begin chunk-end atoms width)
-                     (declare (type (or null fixnum) hit) (type fixnum next))
-                     (when hit (return-from are-fixed-find-core (values hit (+ hit width))))
-                     (loop for offset of-type fixnum from next below chunk-end
-                           unless (are-fixed-mismatch text offset atoms width nil nil)
-                             do (return-from are-fixed-find-core (values offset (+ offset width)))))
-                until (= chunk-end candidate-end))
-          (return-from are-fixed-find-core nil))
+        (let ((fixed-probe *are-vector-probe-fixed-ranges*))
+          (when (and fixed-probe seek-p (minusp lit1-pos)
+                     (not (or fold anchored-start anchored-end))
+                     (<= 3 width 32) (typep text 'simple-base-string)
+                     (loop for index of-type fixnum below width
+                           always (are-fixed-atom-range (aref atoms index))))
+            ;; The vector loop checks the whole sequence at 32 possible starts
+            ;; at once. Keep the scalar search for the last partial block.
+            (loop for begin of-type fixnum = start then chunk-end
+                  for chunk-end of-type fixnum = (if poll
+                                                     (are-poll-chunk-end begin candidate-end)
+                                                     candidate-end)
+                  do (when (and poll (zerop (logand begin 4095))) (funcall poll))
+                     (multiple-value-bind (hit next)
+                         (funcall (the function fixed-probe) text begin chunk-end atoms width)
+                       (declare (type (or null fixnum) hit) (type fixnum next))
+                       (when hit (return-from are-fixed-find-core (values hit (the fixnum (+ hit width)))))
+                       (loop for offset of-type fixnum from next below chunk-end
+                             unless (are-fixed-mismatch text offset atoms width nil nil)
+                               do (return-from are-fixed-find-core (values offset (the fixnum (+ offset width))))))
+                  until (= chunk-end candidate-end))
+            (return-from are-fixed-find-core nil)))
         (let* ((pair-p (and (>= lit2-pos 0) *are-vector-probe-pair*))
                (leading (when (>= lit1-pos 0) (code-char lit1-code)))
                (uppercase (are-leading-uppercase leading fold))
@@ -1577,7 +1688,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (defun are-fixed-prefix-ranges (atoms width)
   "Prepare the per-position ASCII bounds for an anchored vector comparison."
-  (let ((bounds (make-array 64 :element-type '(unsigned-byte 8))))
+  (let ((bounds (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
     (loop for index below width
           for atom = (aref atoms index)
           do (multiple-value-bind (low high) (are-fixed-atom-range atom)

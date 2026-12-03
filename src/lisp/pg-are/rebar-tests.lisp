@@ -210,6 +210,50 @@
     (assert (null (scan scanner "x {old} rest {}")))
     (assert (null (scan scanner "x {a}junk")))))
 
+(defun test-vector-probe-edge-cases ()
+  ;; Exercise fixed-prefix matching across 8-byte SWAR and 32-byte AVX2 word boundaries.
+  (dolist (width '(4 8 9 15 16 17 24 31 32))
+    (let* ((pat (format nil "^~A" (make-string width :initial-element #\a)))
+           (compiled (pg-are:compile-pattern pat :capture nil))
+           (good (concatenate 'simple-base-string
+                              (make-string width :element-type 'base-char :initial-element #\a)
+                              (make-string 32 :element-type 'base-char :initial-element #\b)))
+           (bad (copy-seq good)))
+      (setf (char bad (1- width)) #\b)
+      (assert (pg-are:match-p compiled good))
+      (assert (not (pg-are:match-p compiled bad)))))
+  ;; Exercise fixed-range batching with hits in every lane 0..7 and at tail boundary.
+  (let ((compiled (pg-are:compile-pattern "[a-z]{5}[0-9][a-z]{2}[0-9]" :capture nil)))
+    (dolist (pad '(0 1 2 3 4 5 6 7 8 15 31 32 63 64))
+      (let ((hit (concatenate 'simple-base-string
+                              (make-string (+ 64 pad) :element-type 'base-char :initial-element #\!)
+                              "abcde1fg2"
+                              "!!!!")))
+        (assert (pg-are:match-p compiled hit)))))
+  ;; Exercise range-run probing for min-len < 8 and >= 8, mixed words, and ASCII folding.
+  (dolist (spec '(("[a-z]{3,}" "!!!abc!!!" 3 6)
+                  ("[a-z]{6,}" "12345678abcdefgh12" 8 16)
+                  ("[a-z]{10,}" "1234567890abcdefghij12" 10 20)
+                  ("[A-Za-z]{4,}" "12345678AbCd12345678" 8 12)))
+    (destructuring-bind (pat text s e) spec
+      (assert (equalp (list s e #() #())
+                      (multiple-value-list (scan pat (coerce text 'simple-base-string)))))))
+  ;; Exercise collect-char edge cases: empty, < 8, 8, 15, 16, 20, 31, 32, 33, limit=0/exact/overflow.
+  (let ((collect pg-are::*are-vector-collect-char*))
+    (when collect
+      (let ((offsets (make-array 32 :element-type 'fixnum)))
+        (assert (eql 0 (funcall collect (coerce "" 'simple-base-string) 0 0 (char-code #\;) offsets 0)))
+        (assert (null (funcall collect (coerce ";" 'simple-base-string) 0 1 (char-code #\;) offsets 0)))
+        (dolist (len '(1 7 8 9 15 16 20 31 32 33 64))
+          (let ((s (make-string len :element-type 'base-char :initial-element #\a)))
+            (setf (char s 0) #\;)
+            (when (> len 1) (setf (char s (1- len)) #\;))
+            (let ((expected (if (= len 1) 1 2)))
+              (assert (eql expected (funcall collect s 0 len (char-code #\;) offsets expected)))
+              (assert (= 0 (aref offsets 0)))
+              (when (= expected 2) (assert (= (1- len) (aref offsets 1))))
+              (assert (null (funcall collect s 0 len (char-code #\;) offsets (1- expected)))))))))))
+
 (defun run-rebar-tests ()
   (test-rebar-collation-and-escapes)
   (test-rebar-large-alternations)
@@ -218,4 +262,5 @@
   (test-rebar-optimization-edge-cases)
   (test-short-record-plans)
   (test-anchored-lazy-tail)
+  (test-vector-probe-edge-cases)
   t)
