@@ -2102,13 +2102,16 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
         (values delimiter count (coerce checks '(simple-array (unsigned-byte 8) (*))) accept)))))
 
 (declaim (inline run-captured-fields))
-(defun run-captured-fields (text start end probe code count checks accept)
+(defun run-captured-fields (text start end probe code count checks accept &optional starts ends)
   ;; The probe must find exactly COUNT - 1 separators.  CHECKS encode the
   ;; field width and class tests; ACCEPT maps each byte to its field bits.
+  ;; STARTS and ENDS are either both absent or validated output vectors.  Do
+  ;; not write them until every field has passed, so a miss leaves them intact.
   (declare (type simple-base-string text) (type fixnum start end count)
            (type function probe) (type (unsigned-byte 8) code)
            (type (simple-array (unsigned-byte 8) (*)) checks)
            (type (simple-array (unsigned-byte 32) (256)) accept)
+           (type (or null simple-vector) starts ends)
            (optimize (speed 3) (safety 0)))
   (let ((delimiters (make-array 32 :element-type 'fixnum))
         (last (1- count)))
@@ -2135,41 +2138,79 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                     (loop for p of-type fixnum from from below to
                           unless (logtest bit (aref accept (char-code (char text p))))
                             do (return-from run-captured-fields nil))))))
-      (let ((starts (make-array count))
-            (ends (make-array count)))
+      (let ((output-starts (or starts (make-array count)))
+            (output-ends (or ends (make-array count))))
         (loop with from of-type fixnum = start
               for i of-type fixnum below count
               for to of-type fixnum = (aref delimiters i)
-              do (setf (svref starts i) from (svref ends i) to from (the fixnum (1+ to))))
-        (values start end starts ends)))))
+              do (setf (svref output-starts i) from
+                       (svref output-ends i) to
+                       from (the fixnum (1+ to))))
+        (if starts
+            (values start end count)
+            (values start end output-starts output-ends))))))
 
-(defun make-captured-fields-scanner (separator count checks accept fallback)
-  ;; The vector probe requires a simple byte string and valid bounds.  Pass
-  ;; other inputs to the regular scanner with their original bounds.
+(declaim (inline check-scan-output))
+
+(defun check-scan-output (starts ends count)
+  (declare (type fixnum count))
+  (unless (simple-vector-p starts)
+    (error 'type-error :datum starts :expected-type 'simple-vector))
+  (unless (simple-vector-p ends)
+    (error 'type-error :datum ends :expected-type 'simple-vector))
+  (when (eq starts ends)
+    (error "Capture starts and ends must use distinct vectors."))
+  (unless (and (>= (length starts) count) (>= (length ends) count))
+    (error "Capture output vectors must have room for ~D groups." count)))
+
+(defun copy-scan-captures (scanner text start end count starts ends)
+  (multiple-value-bind (first last capture-starts capture-ends)
+      (funcall scanner text start end)
+    (when first
+      (replace starts capture-starts :end1 count)
+      (replace ends capture-ends :end1 count)
+      (values first last count))))
+
+(defun make-captured-fields-scanner (separator count checks accept fallback &optional into-p)
+  ;; The vector probe requires a simple byte string and valid bounds.  Other
+  ;; inputs use the regular scanner, copying captures only after a match.
   (declare (type (unsigned-byte 8) separator) (type fixnum count)
            (type (simple-array (unsigned-byte 8) (*)) checks)
            (type (simple-array (unsigned-byte 32) (256)) accept)
            (type function fallback)
            (optimize (speed 3)))
   (let ((required 0) (single 0) (classes 0))
-    ;; The short scanner tests field widths together. A singleton also
-    ;; requires a nonempty field, as do the lower bounds of + repetitions.
+    ;; A singleton also requires a nonempty field, as do + repetitions.
     (loop for check across checks
           for bit = (ash 1 (logand check 31))
           do (when (logtest #x60 check) (setf required (logior required bit)))
              (when (logbitp 5 check) (setf single (logior single bit)))
              (when (logbitp 7 check) (setf classes (logior classes bit))))
-    (lambda (text start end)
-      (let ((probe *are-vector-collect-char*)
-            (short *are-vector-scan-short-fields*))
-        (cond
-          ((not (and probe (typep text 'simple-base-string)
-                     (typep start 'fixnum) (typep end 'fixnum)
-                     (<= 0 start end (length text))))
-           (funcall fallback text start end))
-          ((and short (<= 32 (- end start) 63))
-           (funcall short text start end separator count required single classes accept))
-          (t (run-captured-fields text start end probe separator count checks accept)))))))
+    (flet ((run (text start end starts ends)
+             (declare (type (or null simple-vector) starts ends))
+             (let ((probe *are-vector-collect-char*)
+                   (short *are-vector-scan-short-fields*))
+               (cond
+                 ((not (and probe (typep text 'simple-base-string)
+                            (typep start 'fixnum) (typep end 'fixnum)
+                            (<= 0 start end (length text))))
+                  (if starts
+                      (copy-scan-captures fallback text start end count starts ends)
+                      (funcall fallback text start end)))
+                 ((and short (<= 32 (- end start) 63))
+                  (if starts
+                      (funcall short text start end separator count required single classes accept
+                               starts ends)
+                      (funcall short text start end separator count required single classes accept)))
+                 (t
+                  (run-captured-fields text start end probe separator count checks accept
+                                       starts ends))))))
+      (declare (inline run))
+      (values (lambda (text start end) (run text start end nil nil))
+              (when into-p
+                (lambda (text start end starts ends)
+                  (check-scan-output starts ends count)
+                  (run text start end starts ends)))))))
 
 (defun make-lazy-scan-fallback (build)
   ;; Publish the fallback once, after it is fully built, for concurrent scans.
@@ -2226,7 +2267,7 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                   ((eq status :fallback)
                    (funcall fallback text start end)))))))))))
 
-(defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source)
+(defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source into-p)
   "Compile an anchored direct scanner when the VM can select the complete match."
   (when (and (not fold) (null lookarounds) (not newline-anchor) (<= count 32))
     (let ((tree (are-nfa-unwrap-singleton-sequences resolved)))
@@ -2241,7 +2282,7 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
               (multiple-value-bind (separator field-count checks accept)
                   (when require-eos (compile-captured-fields middle))
                 (if separator
-                    (make-captured-fields-scanner separator field-count checks accept scanner)
+                    (make-captured-fields-scanner separator field-count checks accept scanner into-p)
                     scanner)))))))))
 
 (defun make-direct-capture-scan-function (whole vm resolved fold count source min-width
@@ -2497,28 +2538,20 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                       (simple-base-string (run-scan))
                                       ((simple-array character (*)) (run-scan)))))))))))))))))))))
 
-(defun create-scanner (regex &key case-insensitive-mode multi-line-mode single-line-mode
-                               extended-mode destructive)
-  "Compile REGEX into a reusable CL-PPCRE-compatible scanner function following
-PostgreSQL ARE (C-collation) semantics.
-CASE-INSENSITIVE-MODE enables ASCII case folding; MULTI-LINE-MODE makes ^ and $
-match at newlines; SINGLE-LINE-MODE lets . match newlines; EXTENDED-MODE ignores
-unescaped whitespace and # comments outside bracket expressions. DESTRUCTIVE is
-accepted for CL-PPCRE call-site compatibility and ignored.
-Signals INVALID-PATTERN on syntax errors or UNSUPPORTED-PATTERN when REGEX
-exceeds pg-are's supported capture/dissection subset."
+(defun compile-scanner (regex into-p &key case-insensitive-mode multi-line-mode single-line-mode
+                                       extended-mode destructive)
   (declare (ignore destructive))
   (check-type regex string)
   (let* ((source (coerce (copy-seq regex) 'simple-string))
          (literal (compile-literal-program source case-insensitive-mode (not single-line-mode)
                                            multi-line-mode extended-mode)))
-    (when literal (return-from create-scanner (make-literal-scan-function literal)))
+    (when literal (return-from compile-scanner (values (make-literal-scan-function literal) 0)))
     (multiple-value-bind (start syntax fold newline-stop newline-anchor expanded)
         (are-prefix source case-insensitive-mode (not single-line-mode) multi-line-mode extended-mode)
       (when (and (eq syntax :advanced) (not expanded))
         (let ((choices (build-literal-choices source start fold)))
           (when choices
-            (return-from create-scanner (make-literal-choices-scanner choices)))))
+            (return-from compile-scanner (values (make-literal-choices-scanner choices) 0)))))
       (multiple-value-bind (tree has-lookarounds diagnostic depth)
           (are-parse-regular source start syntax fold newline-stop newline-anchor nil expanded nil
                              +are-scan-pattern-length-limit+)
@@ -2542,64 +2575,107 @@ exceeds pg-are's supported capture/dissection subset."
                 (error 'unsupported-pattern :pattern source)))
             ;; Recognition must see the original capture tree. An erased
             ;; empty sibling could otherwise masquerade as a whole-side capture.
-            (let ((delimited (unless fold (are-build-delimited-runs resolved))))
-              (if delimited
-                  (make-delimited-scan-function delimited)
-                  (or (scan-try-range-repeat resolved fold lookarounds count)
-                      (scan-try-group-repeat resolved fold lookarounds count)
-                      (scan-try-anchored-direct resolved fold lookarounds newline-anchor count source)
-                      (let* ((whole
-                               (or (when (zerop count)
-                                     (are-compile-fixed-program source case-insensitive-mode (not single-line-mode)
-                                                                multi-line-mode extended-mode))
-                                   (scan-program (if (zerop count) resolved (select-capture-in-tree resolved 0))
-                                                 fold lookarounds source)))
-                             (min-width (scan-tree-minimum-width resolved)))
-                        (multiple-value-bind (req-lit req-lit-fold)
-                            (unless fold (scan-tree-required-folded-literal resolved))
-                          (multiple-value-bind (req-c0 req-d req-c1)
-                              (unless req-lit (scan-tree-required-char-pair resolved fold))
-                            (or (scan-branch-captures resolved fold whole)
-                                (when (plusp count)
-                                  ;; If every capture is a fixed trim from the whole span, skip VM/NFA plans.
-                                  (let ((trims
+            (let ((delimited (unless fold (are-build-delimited-runs resolved)))
+                  (direct-into nil))
+              (values
+               (if delimited
+                   (make-delimited-scan-function delimited)
+                   (or (scan-try-range-repeat resolved fold lookarounds count)
+                       (scan-try-group-repeat resolved fold lookarounds count)
+                       (multiple-value-bind (scanner into)
+                           (scan-try-anchored-direct resolved fold lookarounds newline-anchor
+                                                     count source into-p)
+                         (setf direct-into into)
+                         scanner)
+                       (let* ((whole
+                                (or (when (zerop count)
+                                      (are-compile-fixed-program source case-insensitive-mode (not single-line-mode)
+                                                                 multi-line-mode extended-mode))
+                                    (scan-program (if (zerop count) resolved (select-capture-in-tree resolved 0))
+                                                  fold lookarounds source)))
+                              (min-width (scan-tree-minimum-width resolved)))
+                         (multiple-value-bind (req-lit req-lit-fold)
+                             (unless fold (scan-tree-required-folded-literal resolved))
+                           (multiple-value-bind (req-c0 req-d req-c1)
+                               (unless req-lit (scan-tree-required-char-pair resolved fold))
+                             (or (scan-branch-captures resolved fold whole)
+                                 (when (plusp count)
+                                   ;; If every capture is a fixed trim from the whole span, skip VM/NFA plans.
+                                   (let ((trims
+                                           (loop for index from 1 to count
+                                                 for selected = (select-capture-in-tree resolved index)
+                                                 collect (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
+                                                           (if (and (typep pre 'fixnum) (typep suf 'fixnum))
+                                                               (cons pre suf)
+                                                               (return nil))))))
+                                     (when trims
+                                       (make-scan-function whole trims source min-width req-lit req-lit-fold
+                                                           req-c0 req-d req-c1))))
+                                 (let ((direct-cap-vm
+                                         (when (and (plusp count) (not fold) (null lookarounds)
+                                                    (not newline-anchor) (<= count 32))
+                                           (compile-direct-vm (list resolved) count t))))
+                                   (when direct-cap-vm
+                                     (make-direct-capture-scan-function
+                                      whole direct-cap-vm resolved fold count source min-width
+                                      req-lit req-lit-fold req-c0 req-d req-c1)))
+                                 (if (and (are-wide-nfa-p whole) (> count 1) (null lookarounds)
+                                          ;; Only defer capture plan compilation when every capture is
+                                          ;; structurally guaranteed to compile via trim or wide capture-plan,
+                                          ;; preserving create-scanner's compile-time unsupported-pattern contract.
                                           (loop for index from 1 to count
                                                 for selected = (select-capture-in-tree resolved index)
-                                                collect (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
-                                                          (if (and (typep pre 'fixnum) (typep suf 'fixnum))
-                                                              (cons pre suf)
-                                                              (return nil))))))
-                                    (when trims
-                                      (make-scan-function whole trims source min-width req-lit req-lit-fold
-                                                          req-c0 req-d req-c1))))
-                                (let ((direct-cap-vm
-                                        (when (and (plusp count) (not fold) (null lookarounds)
-                                                   (not newline-anchor) (<= count 32))
-                                          (compile-direct-vm (list resolved) count t))))
-                                  (when direct-cap-vm
-                                    (make-direct-capture-scan-function
-                                     whole direct-cap-vm resolved fold count source min-width
-                                     req-lit req-lit-fold req-c0 req-d req-c1)))
-                                (if (and (are-wide-nfa-p whole) (> count 1) (null lookarounds)
-                                         ;; Only defer capture plan compilation when every capture is
-                                         ;; structurally guaranteed to compile via trim or wide capture-plan,
-                                         ;; preserving create-scanner's compile-time unsupported-pattern contract.
-                                         (loop for index from 1 to count
-                                               for selected = (select-capture-in-tree resolved index)
-                                               always (or (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
-                                                            (and (typep pre 'fixnum) (typep suf 'fixnum)))
-                                                          (are-capture-plan-supported-p selected))))
-                                    (make-scan-function
-                                     whole nil source min-width req-lit req-lit-fold req-c0 req-d req-c1
-                                     (lambda ()
-                                       (loop for index from 1 to count
-                                             collect (scan-capture-plan resolved index fold nil source)))
-                                     count)
-                                    (make-scan-function
-                                     whole
-                                     (loop for index from 1 to count
-                                           collect (scan-capture-plan resolved index fold lookarounds source))
-                                     source min-width req-lit req-lit-fold req-c0 req-d req-c1)))))))))))))))
+                                                always (or (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
+                                                             (and (typep pre 'fixnum) (typep suf 'fixnum)))
+                                                           (are-capture-plan-supported-p selected))))
+                                     (make-scan-function
+                                      whole nil source min-width req-lit req-lit-fold req-c0 req-d req-c1
+                                      (lambda ()
+                                        (loop for index from 1 to count
+                                              collect (scan-capture-plan resolved index fold nil source)))
+                                      count)
+                                     (make-scan-function
+                                      whole
+                                      (loop for index from 1 to count
+                                            collect (scan-capture-plan resolved index fold lookarounds source))
+                                      source min-width req-lit req-lit-fold req-c0 req-d req-c1))))))))
+               count direct-into))))))))
+
+(defun create-scanner (regex &rest options)
+  "Compile REGEX into a reusable CL-PPCRE-compatible scanner function following
+PostgreSQL ARE (C-collation) semantics.
+CASE-INSENSITIVE-MODE enables ASCII case folding; MULTI-LINE-MODE makes ^ and $
+match at newlines; SINGLE-LINE-MODE lets . match newlines; EXTENDED-MODE ignores
+unescaped whitespace and # comments outside bracket expressions. DESTRUCTIVE is
+accepted for CL-PPCRE call-site compatibility and ignored.
+Signals INVALID-PATTERN on syntax errors or UNSUPPORTED-PATTERN when REGEX
+exceeds pg-are's supported capture/dissection subset."
+  (nth-value 0 (apply #'compile-scanner regex nil options)))
+
+(defun create-scanner-into (regex &rest options)
+  "Compile REGEX for SCAN-INTO. Accept the same options as CREATE-SCANNER."
+  (multiple-value-bind (scanner count direct) (apply #'compile-scanner regex t options)
+    (or direct
+        (lambda (text start end starts ends)
+          (check-scan-output starts ends count)
+          (copy-scan-captures scanner text start end count starts ends)))))
+
+(declaim (inline scan-into))
+
+(defun scan-into (regex target-string starts ends &key (start 0) (end (length target-string)))
+  "Scan with REGEX or a function from CREATE-SCANNER-INTO.
+STARTS and ENDS are distinct, caller-owned simple vectors with room for
+each capture. On a hit, write absolute offsets or NIL for non-participating
+groups in capture order. Return the whole-match start, end and capture count.
+On a miss return NIL and leave both vectors untouched. Entries beyond the
+capture count are preserved. Callers must use separate vectors for
+concurrent scans."
+  (check-type start (integer 0))
+  (check-type end (integer 0))
+  (funcall (etypecase regex
+             (string (create-scanner-into regex))
+             (function regex))
+           target-string start end starts ends))
 
 (declaim (inline scan)
          (ftype (function ((or function string) string &key (:start integer) (:end integer))

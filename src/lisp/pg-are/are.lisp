@@ -99,6 +99,10 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-literals* nil
   "The optional multi-literal vector scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-short-pair* nil
+  "Optional SIMD probe for two packed bytes in a short base-string slice.")
+(declaim (type (or null function) *are-vector-probe-short-pair*))
+
 (defvar *are-vector-probe-pair* nil
   "The optional dual-offset vector scanner, installed only on a CPU that supports it.")
 
@@ -552,19 +556,16 @@ The final load stays in bounds and masks lanes already visited."
            (type fixnum start end)
            (type (integer 1 8) width)
            (optimize (speed 3) (safety 0)))
-  (let* ((ones #x0101010101010101)
-         (highs #x8080808080808080)
-         (first (* ones (logand packed #xff)))
+  (let* ((delta (if (= width 1) 0 1))
+         (first (swar-broadcast (ldb (byte 8 0) packed)))
+         (second (swar-broadcast (ldb (byte 8 (* delta 8)) packed)))
          (mask (ldb (byte (* width 8) 0) #xffffffffffffffff))
          (limit (- end width))
-         (last-word (- end 8)))
-    ;; The zero-byte test is a candidate filter: subtraction may also mark
-    ;; a neighbouring byte, so compare the complete literal at every hit.
-    ;; The overlapping last load stays within END; FIRST-BIT excludes lanes
-    ;; already scanned, and LIMIT excludes starts without WIDTH bytes.
-    (declare (type (unsigned-byte 64) ones highs first mask)
-             (type fixnum limit last-word))
-    (when (< end 8)
+         (last-word (- end 8))
+         (last-pair (- last-word delta)))
+    (declare (type (unsigned-byte 64) first second mask)
+             (type fixnum limit last-word last-pair))
+    (when (minusp last-pair)
       (return-from are-short-literal-find
         (loop for index of-type fixnum from start to limit
               when (loop for byte of-type fixnum below width
@@ -573,14 +574,14 @@ The final load stays in bounds and masks lanes already visited."
                 return index)))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
-        (flet ((check-block (base first-bit)
-                 (declare (type fixnum base) (type (integer 0 56) first-bit))
-                 (let* ((block (logxor (sb-sys:sap-ref-64 data base) first))
-                        (candidates
-                          (logand (ldb (byte 64 0) (- block ones))
-                                  (lognot block) highs
-                                  (ldb (byte 64 0) (ash #xffffffffffffffff first-bit)))))
-                   (declare (type (unsigned-byte 64) block candidates))
+        (flet ((check-block (base skip)
+                 (declare (type fixnum base) (type (integer 0 7) skip))
+                 (let ((candidates (logand (swar-tail-mask skip)
+                                           (swar-eq (sb-sys:sap-ref-64 data base) first))))
+                   (declare (type (unsigned-byte 64) candidates))
+                   (when (and (plusp candidates) (plusp delta))
+                     (setf candidates (logand candidates
+                                              (swar-eq (sb-sys:sap-ref-64 data (+ base delta)) second))))
                    (loop while (plusp candidates)
                          for lane of-type (integer 0 7) = (swar-first-lane candidates)
                          for index of-type fixnum = (+ base lane)
@@ -589,18 +590,17 @@ The final load stays in bounds and masks lanes already visited."
                                                              (if (<= index last-word)
                                                                  (sb-sys:sap-ref-64 data index)
                                                                  (ash (sb-sys:sap-ref-64 data last-word)
-                                                                      (the (integer -56 -8)
-                                                                           (* (the (integer -7 -1) (- last-word index)) 8))))
+                                                                      (* (the (integer -7 -1) (- last-word index)) 8)))
                          when (= packed (logand mask word))
                            do (return-from are-short-literal-find index)
                          do (setf candidates (logand candidates (1- candidates)))))))
           (declare (inline check-block))
-          (loop with full-limit of-type fixnum = (min limit last-word)
+          (loop with full-limit of-type fixnum = (min limit last-pair)
                 for index of-type fixnum from start by 8
                 while (<= index full-limit)
                 do (check-block index 0)
                 finally (when (<= index limit)
-                          (check-block last-word (the (integer 0 56) (* (the (integer 0 7) (- index last-word)) 8)))))))))
+                          (check-block last-pair (the (integer 0 7) (- index last-pair)))))))))
   nil)
 
 ;;; Approximate English/ASCII character frequency ranks (lower = rarer), modeled

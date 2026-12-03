@@ -1443,65 +1443,82 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
         ;; Two repeated pairs admit one common XOR rejection for SWAR.
         (or (collect-triples t) (collect-triples nil))))))
 
-(defun are-tree-teddy2 (tree fold)
-  "Build 2-byte AVX2 Teddy nibble LUTs for alternations of 2..16 ASCII-prefixed branches.
-Each branch k (0..15) is assigned bucket bit (ash 1 (mod k 8)) in four 32-byte
-tables (LO0 HI0 LO1 HI1), with each 16-byte nibble table duplicated across both
-128-bit lanes for AVX2 VPSHUFB. When FOLD is true, both cases of ASCII letters
-are marked so the SIMD scan handles (?i) alternations without per-byte folding."
-  (let ((node tree))
-    (loop while (and (consp node)
-                     (or (eq (first node) :capture)
-                         (and (eq (first node) :sequence)
-                              (consp (rest node)) (null (cddr node)))))
-          do (setf node (second node)))
-    (when (and (consp node) (eq (first node) :alternate)
-               (<= 2 (length (rest node)) 16))
-      (let ((lo0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-            (hi0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-            (lo1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-            (hi1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-            (first-ones 127)
-            (first-used 0))
-        (flet ((mark (lo hi code bit)
-                 (let ((l (logand code 15))
-                       (h (ash code -4)))
-                   (setf (aref lo l) (logior (aref lo l) bit)
-                         (aref lo (+ 16 l)) (logior (aref lo (+ 16 l)) bit)
-                         (aref hi h) (logior (aref hi h) bit)
-                         (aref hi (+ 16 h)) (logior (aref hi (+ 16 h)) bit)))))
-          (loop for branch in (rest node)
-                for bucket from 0
-                for bit = (ash 1 (logand bucket 7))
-                do (let ((b branch))
-                     (loop while (and (consp b)
-                                      (or (eq (first b) :capture)
-                                          (and (eq (first b) :sequence)
-                                               (consp (rest b)) (null (cddr b)))))
-                           do (setf b (second b)))
-                     (unless (and (consp b) (eq (first b) :sequence)
-                                  (consp (rest b)) (consp (cddr b))
-                                  (typep (second b) '(integer 0 127))
-                                  (typep (third b) '(integer 0 127)))
-                       (return-from are-tree-teddy2 nil))
-                     (let ((c0 (second b))
-                           (c1 (third b)))
-                       (setf first-ones (logand first-ones c0)
-                             first-used (logior first-used c0))
-                       (mark lo0 hi0 c0 bit)
-                       (when (and fold (<= 97 c0 122))
-                         (let ((upper (- c0 32)))
-                           (setf first-ones (logand first-ones upper)
-                                 first-used (logior first-used upper))
-                           (mark lo0 hi0 upper bit)))
-                       (mark lo1 hi1 c1 bit)
-                       (when (and fold (<= 97 c1 122))
-                         (mark lo1 hi1 (- c1 32) bit))))))
-        ;; Record bits common to every first byte, including both cases when
-        ;; folding.  They can reject candidates but cannot identify a branch;
-        ;; the two-byte tables and matcher still have to check the candidate.
-        (vector lo0 hi0 lo1 hi1 (cons (logior first-ones (logxor 127 first-used))
-                                      first-ones))))))
+(defun are-tree-teddy2 (tree fold &optional small-dfa-p)
+  "Build two-byte Teddy tables from mandatory ASCII prefixes.
+Each branch has one bit, reused after eight branches. The nibble tables
+are duplicated across 128-bit lanes for AVX2 VPSHUFB."
+  (labels ((unwrap (node)
+             (loop while (and (consp node)
+                              (or (eq (first node) :capture)
+                                  (and (eq (first node) :sequence) (null (cddr node)))))
+                   do (setf node (second node)))
+             node)
+           (prefix-bytes (node)
+             (let ((atom (unwrap node)))
+               (cond
+                 ((typep atom '(integer 0 127)) (list atom))
+                 ((and small-dfa-p (not fold) (consp atom)
+                       (eq (first atom) :class) (not (second atom)))
+                  (let ((ranges (third atom)))
+                    (when (and (loop for (lo . hi) across ranges always (<= 0 lo hi 127))
+                               (<= (loop for (lo . hi) across ranges sum (1+ (- hi lo))) 4))
+                      (loop for (lo . hi) across ranges
+                            append (loop for code from lo to hi collect code))))))))
+           (branch-prefix (node)
+             (let ((branch (unwrap node)))
+               (when (and (consp branch) (eq (first branch) :sequence) (consp (cddr branch)))
+                 (let ((first (prefix-bytes (second branch)))
+                       (second (prefix-bytes (third branch))))
+                   (when (and first second) (cons first second))))))
+           (mark (lo hi code bit)
+             (let ((l (logand code 15))
+                   (h (ash code -4)))
+               (setf (aref lo l) (logior (aref lo l) bit)
+                     (aref lo (+ 16 l)) (aref lo l)
+                     (aref hi h) (logior (aref hi h) bit)
+                     (aref hi (+ 16 h)) (aref hi h)))))
+    (let* ((node (unwrap tree))
+           (head (if (and small-dfa-p (consp node) (eq (first node) :sequence))
+                     (unwrap (second node))
+                     node))
+           (branches (cond
+                       ((and (consp head) (eq (first head) :alternate)
+                             (<= 2 (length (rest head)) 16))
+                        (rest head))
+                       (small-dfa-p (list node))))
+           (prefixes (mapcar #'branch-prefix branches)))
+      (when (and prefixes (every #'identity prefixes))
+        (let ((lo0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+              (hi0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+              (lo1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+              (hi1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+              (first-ones 127)
+              (first-used 0)
+              (second-ones 127)
+              (second-used 0))
+          (flet ((cases (codes)
+                   (if fold
+                       (loop for code in codes
+                             collect code
+                             when (<= 97 code 122) collect (- code 32))
+                       codes)))
+            (loop for (starts . seconds) in prefixes
+                  for bucket from 0
+                  for bit = (ash 1 (logand bucket 7))
+                  do (dolist (code (cases starts))
+                       (setf first-ones (logand first-ones code)
+                             first-used (logior first-used code))
+                       (mark lo0 hi0 code bit))
+                     (dolist (code (cases seconds))
+                       (setf second-ones (logand second-ones code)
+                             second-used (logior second-used code))
+                       (mark lo1 hi1 code bit))))
+          ;; The common bits can reject a block before the SWAR probe
+          ;; checks individual candidates against the nibble tables.
+          (flet ((shared (ones used)
+                   (cons (logior ones (logxor 127 used)) ones)))
+            (vector lo0 hi0 lo1 hi1 (shared first-ones first-used)
+                    (shared second-ones second-used))))))))
 
 (declaim (inline are-nfa-step-ascii))
 
@@ -1953,8 +1970,8 @@ possible edge character is strictly ASCII (< 128)."
                                 (are-build-small-dfa initial atoms next classes ascii-accept fold)))
                          (teddy2 (when (and anchor-p (zerop assertions) (not lookarounds)
                                             (not anchored-start) (not (logbitp 0 initial))
-                                            (not leading) (not leading-range) (not alt-triples))
-                                   (are-tree-teddy2 tree fold))))
+                                            (or dfa (and (not leading) (not leading-range) (not alt-triples))))
+                                   (are-tree-teddy2 tree fold dfa))))
                     (make-are-nfa :initial initial :atoms atoms :next next
                                   :ascii-accept ascii-accept
                                   :leading-range leading-range
@@ -1964,7 +1981,7 @@ possible edge character is strictly ASCII (< 128)."
                                   :leading-other-uppercase (are-leading-uppercase second fold)
                                   :leading-bytes leading-bytes
                                   :required-literal req-lit
-                                  :required-byte (when (and dfa (not teddy2))
+                                  :required-byte (when dfa
                                                    (are-tree-required-char-bounds tree req-lit fold))
                                   :min-width (if dfa (are-nfa-minimum-width tree) 0)
                                   :literal-anchor literal-anchor
@@ -3962,9 +3979,11 @@ A right-hand state retains only the best split reaching it at the current offset
            (type fixnum start end)
            (type (unsigned-byte 8) low high)
            (optimize (speed 3) (safety 0)))
-  (let ((bits #x8080808080808080)
-        (lower (* #x0101010101010101 low))
-        (upper (* #x0101010101010101 high)))
+  (let (#+sb-unicode (lower (swar-broadcast (- 128 low)))
+        #+sb-unicode (upper (swar-broadcast (- 127 high)))
+        #-sb-unicode (bits #x8080808080808080)
+        #-sb-unicode (lower (* #x0101010101010101 low))
+        #-sb-unicode (upper (* #x0101010101010101 high)))
     (declare (type (unsigned-byte 64) lower upper))
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
@@ -3972,13 +3991,16 @@ A right-hand state retains only the best split reaching it at the current offset
               while (<= index (- end 8))
               for word = (sb-sys:sap-ref-64 data index)
               for outside of-type (unsigned-byte 64) =
-                                                     (logand bits
-                                                             (logior word (lognot
-                                                                           (logand (- (logior word bits) lower)
-                                                                                   (- (logior upper bits)
-                                                                                      (logand word #x7f7f7f7f7f7f7f7f))))))
+              #+sb-unicode (swar-outside-range word lower upper)
+              #-sb-unicode
+               (logand bits
+                       (logior word (lognot
+                                     (logand (- (logior word bits) lower)
+                                             (- (logior upper bits)
+                                                (logand word #x7f7f7f7f7f7f7f7f))))))
               when (plusp outside)
-                return (+ index (ash (1- (integer-length (logand outside (- outside)))) -3))
+                return (+ index #+sb-unicode (swar-first-lane outside)
+                                #-sb-unicode (ash (1- (integer-length (logand outside (- outside)))) -3))
               finally (return (or (loop for tail of-type fixnum from index below end
                                         unless (<= low (char-code (char text tail)) high)
                                           return tail)
@@ -4002,16 +4024,24 @@ A right-hand state retains only the best split reaching it at the current offset
          (packed (are-literal-run-anchor plan))
          (low (are-literal-run-low plan))
          (high (are-literal-run-high plan)))
-    (flet ((found (start end)
+    (flet ((seek (start limit)
+             (declare (type fixnum start limit))
+             (let* ((probe *are-vector-probe-short-pair*)
+                    (end (1+ (- limit width))))
+               (if (and probe (<= 2 width 3) (>= (- end start) 32))
+                   (funcall probe text start end packed width)
+                   (are-short-literal-find text start limit packed width))))
+           (found (start end)
              (declare (type fixnum start end))
              (return-from are-match-literal-run
                (if (are-literal-run-capture plan)
                    (values start end)
                    (values (- start before) (+ end after))))))
+      (declare (inline seek))
       (if (are-literal-run-suffix-anchor plan)
           (loop with displacement of-type fixnum = (- after width)
                 for position of-type fixnum = (+ before displacement 1) then (1+ hit)
-                for hit of-type (or null fixnum) = (are-short-literal-find text position length packed width)
+                for hit of-type (or null fixnum) = (seek position length)
                 while hit
                 for end of-type fixnum = (- hit displacement)
                 when (or (zerop displacement)
@@ -4027,7 +4057,7 @@ A right-hand state retains only the best split reaching it at the current offset
           (loop with displacement of-type fixnum = (- before width)
                 for position of-type fixnum = displacement then (1+ hit)
                 for hit of-type (or null fixnum) =
-                                                 (are-short-literal-find text position (max 0 (- length after 1)) packed width)
+                                                 (seek position (max 0 (- length after 1)))
                 while hit
                 for start of-type fixnum = (+ hit width)
                 when (or (zerop displacement)
@@ -4109,6 +4139,10 @@ A right-hand state retains only the best split reaching it at the current offset
           (teddy (are-nfa-teddy2 program))
           (required (are-nfa-required-byte program)))
       (declare (type fixnum start))
+      (when (and required (typep text 'simple-base-string))
+        (let ((restart (are-required-byte-start required text length)))
+          (unless restart (return-from are-small-dfa-match-p nil))
+          (setf start restart)))
       (when (and teddy (typep text 'simple-base-string) (>= length 17))
         (let* ((short (< length 33))
                (probe (if short *are-vector-probe-short-teddy2* *are-vector-probe-teddy2*))
@@ -4122,11 +4156,7 @@ A right-hand state retains only the best split reaching it at the current offset
                                      (svref teddy 0) (svref teddy 1)
                                      (svref teddy 2) (svref teddy 3))))))
               (unless hit (return-from are-small-dfa-match-p nil))
-              (setf start (the fixnum hit))))))
-      (when (and required (typep text 'simple-base-string))
-        (let ((restart (are-required-byte-start required text length)))
-          (unless restart (return-from are-small-dfa-match-p nil))
-          (setf start restart)))
+              (setf start (max start (the fixnum hit)))))))
       ;; The DFA searches for any match from START; the prefilter has not
       ;; selected a match or supplied capture positions.
       (let* ((dfa (are-nfa-dfa program))

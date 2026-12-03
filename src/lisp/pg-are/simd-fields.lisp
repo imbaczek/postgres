@@ -13,17 +13,21 @@
             ((n sb-vm::unsigned-reg sb-vm::unsigned-num))
           (sb-assem:inst sb-x86-64-asm::popcnt n x))))
 
-(defun are-vector-scan-short-fields (text start end code count required single classes accept)
+(defun are-vector-scan-short-fields (text start end code count required single classes accept
+                                     &optional (starts nil into-p) ends)
   "Scan an anchored record whose fields exclude their common separator.
 The caller supplies a valid 32..63-byte slice and a validated field plan.
 Each mask uses one bit per byte, including one extra bit for the end of
-the slice. Returned capture vectors use absolute offsets."
+the slice. A supplied pair of capture vectors has room for COUNT entries.
+A successful match writes absolute offsets. A miss leaves supplied vectors
+untouched. Supply both vectors or neither."
   (declare (type simple-base-string text)
            (type (integer 6 32) count)
            (type fixnum start end)
            (type (unsigned-byte 32) required single classes)
            (type (unsigned-byte 8) code)
            (type (simple-array (unsigned-byte 32) (256)) accept)
+           (type (or null simple-vector) starts ends)
            (optimize (speed 3) (safety 0)))
   (let* ((size (the (integer 32 63) (- end start)))
          (table *are-byte-broadcast-table*)
@@ -66,8 +70,8 @@ the slice. Returned capture vectors use absolute offsets."
                      unless (logtest bit (aref accept (char-code (char text p))))
                        do (return-from are-vector-scan-short-fields nil))
                (setf fields (logand fields (1- fields))))
-      (let ((starts (make-array count)) (ends (make-array count))
-                                        (slot 0) (last (1- count)))
+      (let ((starts (or starts (make-array count))) (ends (or ends (make-array count)))
+                                                    (slot 0) (last (1- count)))
         (declare (type fixnum slot last))
         (setf (svref starts 0) start (svref ends last) end)
         (macrolet ((field (delta)
@@ -78,7 +82,9 @@ the slice. Returned capture vectors use absolute offsets."
           (loop while (<= (+ slot 4) last)
                 do (field 0) (field 1) (field 2) (field 3) (incf slot 4))
           (loop while (< slot last) do (field 0) (incf slot)))
-        (values start end starts ends)))))
+        (if into-p
+            (values start end count)
+            (values start end starts ends))))))
 
 (defun are-install-short-field-scanner ()
   ;; Recheck CPUID after a saved image starts on another machine.

@@ -496,9 +496,12 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
                                 (shared (svref tables 4))
                                 (mask (swar-broadcast (car shared)))
                                 (bits (swar-broadcast (cdr shared)))
+                                (shared-next (svref tables 5))
+                                (next-mask (swar-broadcast (car shared-next)))
+                                (next-bits (swar-broadcast (cdr shared-next)))
                                 (index start))
     (declare (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1)
-             (type (unsigned-byte 64) mask bits)
+             (type (unsigned-byte 64) mask bits next-mask next-bits)
              (type fixnum index))
     (flet ((match-at-p (pos)
              (declare (type fixnum pos))
@@ -517,7 +520,12 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
             (loop while (<= index limit)
                   for hits of-type (unsigned-byte 64) =
                                                       (swar-ascii-eq (logand (sb-sys:sap-ref-64 data index) mask) bits)
-                  do (do-swar-mask-hits (pos index hits)
+                  do (when (plusp hits)
+                       (setf hits (logand hits
+                                          (swar-ascii-eq
+                                           (logand (sb-sys:sap-ref-64 data (1+ index)) next-mask)
+                                           next-bits))))
+                     (do-swar-mask-hits (pos index hits)
                        (when (match-at-p pos)
                          (return-from are-swar-probe-teddy2 (values pos index))))
                      (incf index 8)))))
@@ -532,6 +540,7 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
         *are-vector-match-fixed-prefix* #'are-swar-match-fixed-prefix
         *are-vector-probe-literals* #'are-swar-probe-literals
         *are-vector-probe-pair* nil
+        *are-vector-probe-short-pair* nil
         *are-swar-probe-pair* #'are-swar-probe-pair
         *are-vector-probe-bytes8* #'are-swar-probe-bytes8
         *are-vector-probe-two-triples* #'are-swar-probe-two-triples

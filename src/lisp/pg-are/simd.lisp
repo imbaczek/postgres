@@ -340,6 +340,44 @@ i in [START, END), C0/C1 < 256 for SIMPLE-BASE-STRING, C0/C1 <= #x7fffffff for
                             sb-simd-avx2:u32.8-movemask nil nil)))))))))
       (sb-simd-avx:vzeroupper))))
 
+(defun are-vector-probe-short-pair (text start end packed width)
+  "Search full 32-lane windows for a packed literal of two or three bytes.
+START is inclusive and END is exclusive. The caller supplies at least 32
+candidate starts and ensures each full literal fits within TEXT. Return NIL
+on a miss."
+  (declare (type simple-base-string text)
+           (type fixnum start end)
+           (type (unsigned-byte 64) packed)
+           (type (integer 2 3) width)
+           (optimize (speed 3) (safety 0)))
+  (let ((table *are-byte-broadcast-table*))
+    (multiple-value-prog1
+        (sb-sys:with-pinned-objects (text table)
+          (let* ((data (sb-sys:vector-sap text))
+                 (broadcasts (sb-sys:vector-sap table))
+                 (first (are-u8-vec broadcasts (ldb (byte 8 0) packed)))
+                 (second (are-u8-vec broadcasts (ldb (byte 8 8) packed)))
+                 (last (- end 32)))
+            (declare (type fixnum last))
+            ;; The earlier windows have ruled out the overlapping lanes.
+            ;; Each lane can read the entire literal, including the last lane.
+            (loop for index of-type fixnum = start then (min (+ index 32) last)
+                  for a = (sb-simd-avx2:u8.32-sap-ref data index)
+                  for b = (sb-simd-avx2:u8.32-sap-ref data (1+ index))
+                  for hits of-type (unsigned-byte 32) =
+                                                      (sb-simd-avx2:u8.32-movemask
+                                                       (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32= a first)
+                                                                               (sb-simd-avx2:u8.32= b second)))
+                  do (loop while (plusp hits)
+                           for hit of-type fixnum = (+ index (are-mask-ctz hits))
+                           when (or (= width 2)
+                                    (= (sb-sys:sap-ref-8 data (+ hit 2)) (ldb (byte 8 16) packed)))
+                             do (return-from are-vector-probe-short-pair
+                                  (progn (sb-simd-avx:vzeroupper) hit))
+                           do (setf hits (logand hits (1- hits))))
+                  until (= index last))))
+      (sb-simd-avx:vzeroupper))))
+
 (defun are-vector-probe-bytes8 (text start end b0 b1 b2 b3 b4 b5 b6 b7)
   "Return the first offset in [START, END) matching any of 8 bytes B0..B7 in a SIMPLE-BASE-STRING.
 The caller checks 0 <= START <= END <= (LENGTH TEXT) and 0 <= B0..B7 < 256."
@@ -1229,6 +1267,7 @@ of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (- (LENG
           *are-vector-match-fixed-prefix* (when supported #'are-vector-match-fixed-prefix)
           *are-vector-probe-literals* (when supported #'are-vector-probe-literals)
           *are-vector-probe-pair* (when supported #'are-vector-probe-pair)
+          *are-vector-probe-short-pair* (when supported #'are-vector-probe-short-pair)
           *are-vector-probe-bytes8* (when supported #'are-vector-probe-bytes8)
           *are-vector-probe-two-triples* (when supported #'are-vector-probe-two-triples)
           *are-vector-probe-teddy2* (when supported #'are-vector-probe-teddy2)
