@@ -254,6 +254,58 @@
               (when (= expected 2) (assert (= (1- len) (aref offsets 1))))
               (assert (null (funcall collect s 0 len (char-code #\;) offsets (1- expected)))))))))))
 
+(defun test-probe-char-sliced-tails ()
+  (let ((probe pg-are::*are-vector-probe-char*)
+        (collect pg-are::*are-vector-collect-char*))
+    (dolist (width '(0 1 7 8 9 15 16 17 31 32 33 47 63 64 65))
+      (let* ((start 3)
+             (end (+ start width))
+             (text (make-string (+ end 2) :element-type 'base-char :initial-element #\x))
+             (code (char-code #\;)))
+        (setf (char text (1- start)) #\; (char text end) #\;)
+        (when probe
+          (assert (null (funcall probe text start end code)))
+          (loop for index from start below end
+                do (setf (char text index) #\;)
+                   (assert (eql index (funcall probe text start end code)))
+                   (setf (char text index) #\x)))
+        (when collect
+          ;; Adjacent hits around the overlapping load must be reported once.
+          (let ((offsets (make-array width :element-type 'fixnum)))
+            (fill text #\; :start start :end end)
+            (assert (eql width (funcall collect text start end code offsets width)))
+            (loop for index from start below end
+                  for offset across offsets
+                  do (assert (= index offset)))))))))
+
+(defun test-c-source-fast-paths ()
+  (let ((pattern (pg-are:compile-pattern "(?:elog|ereport)\\([A-Z]+," :capture nil)))
+    (dolist (text '("    elog(ERROR, \"boom\");"
+                    "    if (foo(x)) ereport(WARNING, (errcode(1)));"
+                    "    get(FOO) + ereport(WARNING, (errcode(1)));"))
+      (dolist (pad '(0 8 31 32 127 128 255 256))
+        (let ((subject (concatenate 'simple-base-string
+                                    (make-string pad :element-type 'base-char :initial-element #\Space)
+                                    text)))
+          (assert (pg-are:match-p pattern subject)))))
+    (dolist (text '("    if (foo(x) && bar(y)) return 0;"
+                    "    get(FOO) + set(BAR);"
+                    "    eog(ERROR, \"boom\");"
+                    "    elog(lowercase, 42);"))
+      (assert (not (pg-are:match-p pattern (coerce text 'simple-base-string))))))
+  (let ((scanner (create-scanner "^[ ]*(?:static )?void ([A-Za-z_][A-Za-z_0-9]*)\\(([^()]*)\\)[ ]*[;{]"
+                                 :single-line-mode t)))
+    (assert (equalp '(0 23 #(12 16) #(15 21))
+                    (multiple-value-list (scan scanner "static void foo(int x);"))))
+    (assert (equalp '(2 13 #(7 11) #(10 11))
+                    (multiple-value-list
+                     (scan scanner (coerce "xxvoid foo();more" 'simple-base-string)
+                           :start 2 :end 13))))
+    (dolist (text '("static int foo(int x);"
+                    "struct void_s { int x; };"
+                    "volatile int v = 0;"))
+      (assert (null (scan scanner (coerce text 'simple-base-string)))))))
+
 (defun run-rebar-tests ()
   (test-rebar-collation-and-escapes)
   (test-rebar-large-alternations)
@@ -263,4 +315,6 @@
   (test-short-record-plans)
   (test-anchored-lazy-tail)
   (test-vector-probe-edge-cases)
+  (test-c-source-fast-paths)
+  (test-probe-char-sliced-tails)
   t)

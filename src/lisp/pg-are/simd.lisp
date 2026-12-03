@@ -1033,8 +1033,10 @@ of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (1- (LEN
 
 (defun are-vector-probe-char (text start end code)
   "Return the first offset in [START, END) where (CHAR-CODE (CHAR TEXT i)) = CODE, or NIL.
-Uses pure-VEX AVX2 for long spans and 64-bit SWAR for short base strings (avoiding
-vzeroupper on short records), handling the scalar tail inline."
+Use AVX2 for long spans and SWAR for short base strings. Base strings use an
+overlapping final load where possible. Wide strings finish with a scalar tail."
+  ;; The caller checks 0 <= START <= END <= (LENGTH TEXT) before the
+  ;; unchecked vector and word loads below.
   (declare (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 32) code)
            (optimize (speed 3) (safety 0)))
@@ -1061,21 +1063,23 @@ vzeroupper on short records), handling the scalar tail inline."
                                                                       (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref data index) v0))
                                     when (plusp m)
                                       do (return-from probe-avx2 (the fixnum (+ index (are-mask-ctz m))))
-                                    do (incf index 32))))
+                                    do (incf index 32))
+                              (when (< index end)
+                                (let ((m (ash (sb-simd-avx2:u8.32-movemask
+                                               (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref data limit1) v0))
+                                              (the (integer -31 -1) (- limit1 index)))))
+                                  (declare (type (unsigned-byte 32) m))
+                                  (when (plusp m)
+                                    (return-from probe-avx2 (the fixnum (+ index (are-mask-ctz m)))))))
+                              (setf index end)))
                           nil)
                       (sb-simd-avx:vzeroupper))))
-              (when found (return-from are-vector-probe-char found)))))
+              (return-from are-vector-probe-char found))))
          ((>= span 8)
-          (let ((v0 (swar-broadcast (the (unsigned-byte 8) code)))
-                (limit1 (- end 8)))
-            (declare (type (unsigned-byte 64) v0) (type fixnum limit1))
-            (sb-sys:with-pinned-objects (text)
-              (let ((data (sb-sys:vector-sap text)))
-                (loop while (<= index limit1)
-                      for m of-type (unsigned-byte 64) = (swar-eq (sb-sys:sap-ref-64 data index) v0)
-                      when (plusp m)
-                        do (return-from are-vector-probe-char (the fixnum (+ index (swar-first-lane m))))
-                      do (incf index 8)))))))
+          (do-swar-byte-masks (base mask text start end (swar-broadcast code))
+            (return-from are-vector-probe-char
+              (the fixnum (+ base (swar-first-lane mask)))))
+          (return-from are-vector-probe-char nil)))
        (loop for p of-type fixnum from index below end
              when (= (char-code (char text p)) code)
                return p)))

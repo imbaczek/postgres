@@ -71,6 +71,41 @@ Run `src/lisp/t/regex-competitive.sh compile` to measure `pg-are`
 pattern compilation separately. Set `PG_ARE_ASD` to the absolute path
 of another checkout's `pg-are.asd` to run any suite against that version.
 
+### Sample warm results
+
+Measured on one logical CPU of an Intel Core i7-12700K, with SBCL 2.6.11.47,
+Rust regex 1.13.2, and PCRE2 10.47 JIT. The ratio divides the pg-are median
+by the lowest available competitor median for each case. The SWAR run
+uses the same x86-64 host with AVX2 disabled.
+
+| Suite | Cases | Within 2× | Worst ratio |
+|---|---:|---:|---:|
+| AVX2, 10 MiB fixtures | 21 | 21 | 1.66× |
+| AVX2, checked-in holdouts | 12 | 12 | 1.68× |
+| AVX2, real-text rows | 8 | 8 | 1.71× |
+| AVX2, PostgreSQL C-source rows | 4 | 4 | 1.22× |
+| SWAR, checked-in fixtures and holdouts | 33 | 26 | 7.97× |
+
+The real-text samples use CPython and Rust source, log lines, and UnicodeData
+records from the pinned Rebar checkout. The C-source samples use PostgreSQL
+backend source. The additional samples compare Boolean results or all capture
+spans before timing. Times below are median nanoseconds per row.
+
+| Case | Rows | pg-are | Rust regex | PCRE2 JIT | Ratio |
+|---|---:|---:|---:|---:|---:|
+| `rust-error-macro` | 213,755 | 30.51 | 25.85 | 30.13 | 1.18× |
+| `python-decorator` | 760,159 | 17.40 | 28.25 | 15.67 | 1.11× |
+| `python-f-string` | 760,159 | 25.11 | 34.09 | 17.32 | 1.45× |
+| `python-def` | 760,159 | 30.85 | 43.10 | 22.23 | 1.39× |
+| `rust-test-attribute` | 213,755 | 20.14 | 31.52 | 16.45 | 1.22× |
+| `rebar-ruff` | 760,159 | 34.21 | 23.00 | 67.08 | 1.49× |
+| `rebar-log-5-captures` | 100 | 192.75 | 2225.58 | 134.51 | 1.43× |
+| `rebar-ucd-15-captures` | 34,924 | 114.09 | 161.74 | 66.74 | 1.71× |
+| `c-preprocessor` | 290,288 | 14.57 | 19.78 | 19.02 | 0.77× |
+| `c-call-error` | 290,288 | 26.97 | 24.83 | 22.07 | 1.22× |
+| `c-macro-name` | 290,288 | 20.57 | 23.21 | 19.76 | 1.04× |
+| `c-function-end` | 290,288 | 23.64 | 24.38 | 19.86 | 1.19× |
+
 ## Large-subject benchmarks
 
 From the repository root, run `src/lisp/t/regex-benchmark.sh` to compare
@@ -112,81 +147,80 @@ backend use SWAR probes. Remaining configurations use scalar scans.
 
 ### Sample 10 MiB results
 
-Measured on a 12th Gen Intel Core i7-12700K (x86-64, AVX2), SBCL 2.6.11.47,
-and `rustc 1.100.0` (`regex` 1.13.2) via `src/lisp/t/regex-benchmark.sh 10`
-(median wall time in milliseconds across 3 samples of 3 executions each;
-`pg-are` conses 0 bytes per execution on all cases):
+Measured on one logical CPU of an Intel Core i7-12700K (x86-64, AVX2)
+with SBCL 2.6.11.47, Rust regex 1.13.2 (`rustc 1.100.0`), and the
+Quicklisp 2026-01-01 builds of CL-PPCRE and `one-more-re-nightmare`
+with its SIMD extension. The table shows median wall time in milliseconds
+from three samples of three executions each using `regex-benchmark.lisp`.
+Bold marks the fastest median before rounding. SBCL recorded zero bytes
+allocated during pg-are execution in these samples.
 
-| Case | Pattern | `pg-are` | `CL-PPCRE` | `nightmare+simd` | `rust (rg)` | `pg C` |
+| Case | Pattern | `pg-are` | `CL-PPCRE` | `nightmare+simd` | Rust regex | `pg C` |
 |---|---|---:|---:|---:|---:|---:|
-| `literal` | `needle` | 0.366 | 104.946 | 0.644 | **0.230** | 23.278 |
-| `fixed` | `id=[0-9][0-9]` | **0.316** | 111.021 | 0.549 | 0.377 | 23.180 |
-| `dense` | `^[a-z]+![0-9]` | **0.195** | 56.178 | 3.474 | 13.832 | 23.219 |
-| `holdout-dense` | `(a\|b)c+d` | 0.313 | 13.041 | 4.744 | **0.292** | 23.209 |
-| `holdout-span` | `(xy\|xz)[0-9]+` | **0.190** | 135.255 | 0.530 | 0.746 | 23.367 |
-| `holdout-mixed` | `^[a-z]+![0-9]` | **0.215** | 56.632 | 3.576 | 14.009 | 23.366 |
-| `holdout-range` | `[0-9]+!` | **0.207** | 62.617 | 0.627 | 0.280 | 23.317 |
-| `holdout-dense-range` | `[a-z]z` | 0.349 | 13.002 | 0.397 | **0.173** | 23.279 |
-| `dense-range-tail` | `[a-z]z` | **0.225** | 90.949 | 0.447 | 0.238 | 23.562 |
-| `dense-range-class` | `[a-z][0-9]` | **0.211** | 85.090 | 0.536 | 13.850 | 23.215 |
-| `dense-range-reverse` | `[0-9]a` | **0.241** | 80.821 | 0.407 | 0.407 | 23.264 |
-| `dense-range-fold` | `(?i)[a-z]z` | **0.315** | 150.805 | 0.607 | 0.372 | 23.415 |
-| `dense-range-reject` | `[a-z][^a][a-z]` | **0.271** | 93.235 | 0.484 | 13.889 | 23.363 |
-| `rebar-alt` | `Sherlock\|Holmes\|Watson\|Irene\|Adler` | 0.607 | 205.452 | **0.598** | 0.871 | 23.331 |
-| `rebar-words` | `[A-Za-z]+ing` | **6.901** | 516.591 | 9.532 | 13.773 | 23.397 |
-| `rebar-bounded` | `[a-q][^u-z]{13}x` | **0.205** | 311.355 | N/A | 0.206 | 674.024 |
-| `rebar-date` | `[0-9]{4}-[0-9]{2}-[0-9]{2}` | 0.626 | 65.894 | **0.603** | 0.641 | 23.229 |
-| `redux-dna` | `agggtaaa\|tttaccct` | **0.613** | 114.014 | 10.573 | 0.810 | 23.354 |
-| `redux-dna-class` | `[cgt]gggtaaa\|tttaccc[acg]` | **0.442** | 182.761 | 7.664 | 0.821 | 23.266 |
-| `mariomka-email` | `[A-Za-z0-9._%+-]+@...` | 0.322 | 541.434 | 10.575 | **0.287** | 23.224 |
-| `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | **0.284** | 56.570 | 0.546 | 6.482 | 23.123 |
+| `literal` | `needle` | 0.278 | 107.707 | 0.740 | **0.269** | 23.236 |
+| `fixed` | `id=[0-9][0-9]` | **0.254** | 109.716 | 0.565 | 0.448 | 23.177 |
+| `dense` | `^[a-z]+![0-9]` | **0.271** | 55.823 | 4.544 | 13.741 | 23.095 |
+| `holdout-dense` | `(a\|b)c+d` | **0.303** | 12.687 | 4.795 | 0.349 | 23.343 |
+| `holdout-span` | `(xy\|xz)[0-9]+` | **0.281** | 132.272 | 0.390 | 0.622 | 23.080 |
+| `holdout-mixed` | `^[a-z]+![0-9]` | **0.266** | 57.498 | 4.327 | 13.723 | 23.327 |
+| `holdout-range` | `[0-9]+!` | 0.318 | 60.784 | 0.276 | **0.223** | 23.117 |
+| `holdout-dense-range` | `[a-z]z` | 0.248 | 13.034 | 0.410 | **0.247** | 23.037 |
+| `dense-range-tail` | `[a-z]z` | 0.347 | 87.338 | 0.411 | **0.203** | 23.151 |
+| `dense-range-class` | `[a-z][0-9]` | **0.295** | 85.848 | 0.476 | 13.848 | 22.837 |
+| `dense-range-reverse` | `[0-9]a` | **0.285** | 79.919 | 0.416 | 0.390 | 23.226 |
+| `dense-range-fold` | `(?i)[a-z]z` | 0.461 | 149.066 | 0.454 | **0.230** | 23.060 |
+| `dense-range-reject` | `[a-z][^a][a-z]` | **0.263** | 89.487 | 0.432 | 13.696 | 23.088 |
+| `rebar-alt` | `Sherlock\|Holmes\|Watson\|Irene\|Adler` | **0.511** | 202.228 | 0.556 | 0.786 | 23.507 |
+| `rebar-words` | `[A-Za-z]+ing` | **0.352** | 509.699 | 10.445 | 13.681 | 23.056 |
+| `rebar-bounded` | `[a-q][^u-z]{13}x` | 0.248 | 302.110 | N/A | **0.226** | 675.110 |
+| `rebar-date` | `[0-9]{4}-[0-9]{2}-[0-9]{2}` | **0.219** | 62.268 | 0.428 | 0.509 | 23.794 |
+| `redux-dna` | `agggtaaa\|tttaccct` | **0.384** | 109.091 | 10.663 | 0.762 | 23.117 |
+| `redux-dna-class` | `[cgt]gggtaaa\|tttaccc[acg]` | **0.407** | 177.276 | 7.568 | 0.846 | 23.035 |
+| `mariomka-email` | `[A-Za-z0-9._%+-]+@...` | 0.265 | 545.671 | 10.653 | **0.231** | 23.272 |
+| `mariomka-ipv4` | `[0-9]{1,3}\.[0-9]{1,3}...` | **0.352** | 55.962 | 0.496 | 6.514 | 23.516 |
 
-`one-more-re-nightmare` reports `N/A` on `rebar-bounded` because compiling
-`[a-q][^u-z]{13}x` exceeds its DFA state limit. PostgreSQL's native C
-engine (`pg C`) clusters tightly around `~23.3 ms` across 20 of the 21
-cases not because of fixed startup overhead — it scales linearly at
-`~2.3 ms/MiB` (`~2.22 ns/char`, verified at 1 MiB vs 10 MiB) — but because
-Spencer's engine has no SIMD or literal/range pre-filtering: once its lazy
-DFA cache warms up, every pattern that fits in the cache executes the same
-scalar color-map + transition-table loop over 4-byte `pg_wchar`s (40 MiB
-per 10M characters). Its sole outlier (`rebar-bounded` at `674 ms`) is
-where the DFA cache thrashes on the exponential subset state space of
-`[a-q][^u-z]{13}x`.
+`one-more-re-nightmare` could not compile `rebar-bounded` within its DFA
+state limit. The native C engine processes four-byte `pg_wchar` values
+and took 22.8–23.8 ms on 20 of the 21 cases.
+Its DFA cache is too small for the `rebar-bounded` workload, which took
+675 ms.
 
-Across these 21 workloads, `pg-are` is fastest overall on **15 / 21** (and
-**19 / 21** among the pure-Lisp engines), outperforming CL-PPCRE on every
-case and staying competitive with or ahead of Rust's `regex` crate on most
-large-subject scans while remaining within PostgreSQL ARE semantics.
+`pg-are` posted the fastest median in **14 of 21** cases overall and
+**19 of 21** among the pure-Lisp engines. It was within 2× of the
+fastest competitor in **20 of 21** cases, with a worst ratio of
+2.01× on `dense-range-fold`.
 
-### Scaling beyond L3 cache (100 MiB, 1 GiB, 10 GiB)
+### Scaling beyond L3 cache
 
-Once the subject exceeds the i7-12700K's 25 MiB L3 cache, the SIMD pre-filtered
-paths saturate single-core DRAM bandwidth (~17–20 GiB/s) and scale linearly all
-the way to 10 GiB with 0 bytes consed per execution (~10.34 GiB peak RSS on a
-10 GiB subject with `--dynamic-space-size 16384`):
+The 10 GiB runs used the same host and engine versions. Each case
+ran directly through `regex-benchmark.lisp` with `10240` MiB and
+`--dynamic-space-size 16384`. Times are median wall seconds across three
+one-execution samples. `pg-are` scanned at 11.94–19.65 GiB/s,
+with zero bytes allocated during the measured executions and up to
+10.30 GiB peak process RSS.
+
+| Case | `pg-are` (s) | `nightmare+simd` (s) | Rust regex (s) | `pg-are` GiB/s |
+|---|---:|---:|---:|---:|
+| `literal` | **0.509** | 0.840 | 0.577 | 19.65 |
+| `dense` | **0.535** | 3.846 | 14.072 | 18.68 |
+| `holdout-range` | 0.664 | 0.578 | **0.501** | 15.05 |
+| `rebar-alt` | 0.837 | **0.790** | 1.015 | 11.94 |
+| `rebar-bounded` | 0.517 | N/A | **0.468** | 19.35 |
+| `rebar-date` | **0.539** | 0.784 | 0.676 | 18.56 |
+| `redux-dna` | **0.662** | 10.765 | 1.046 | 15.10 |
+| `mariomka-email` | 0.577 | 9.841 | **0.527** | 17.32 |
+| `mariomka-ipv4` | **0.621** | 0.861 | 6.610 | 16.09 |
+
+Earlier sweeps reported at `f2a2d23c50b` used 100 MiB and 1 GiB subjects.
 
 - **100 MiB** (full 21-case × 5-engine sweep): `pg-are` is fastest on **21 / 21**
   pure-Lisp workloads and **17 / 21** overall (5.06–8.26 ms on all SIMD cases,
   69.15 ms on `rebar-words`; `pg C` stays linear at ~230 ms, 6581 ms on
   `rebar-bounded`).
 - **1 GiB (`1024 MiB`)** (21 cases across `pg-are`, `nightmare+simd`, and
-  `rust (rg)`): `pg-are` wins **19 / 21** pure-Lisp and **12 / 21** overall,
+  Rust regex): `pg-are` wins **19 / 21** pure-Lisp and **12 / 21** overall,
   sustaining 11–20 GiB/s on all 20 SIMD cases (e.g., `dense` 50.4 ms,
   `mariomka-ipv4` 65.4 ms vs 92.7 ms `nightmare` and 103.9 ms `rust`).
-- **10 GiB (`10240 MiB`)** (median wall time in **seconds**, 3 samples each):
-
-| Case | `pg-are` (s) | `nightmare+simd` (s) | `rust (rg)` (s) | `pg-are` GiB/s |
-|---|---:|---:|---:|---:|
-| `literal` | 0.589 | 0.849 | **0.571** | 16.97 |
-| `dense` | **0.514** | 4.614 | 14.153 | 19.45 |
-| `holdout-range` | 0.585 | 0.580 | **0.493** | 17.11 |
-| `rebar-alt` | 0.870 | **0.757** | 0.987 | 11.49 |
-| `rebar-bounded` | 0.506 | N/A | **0.474** | 19.76 |
-| `rebar-date` | **0.578** | 0.820 | 0.766 | 17.30 |
-| `redux-dna` | **0.722** | 10.968 | 0.983 | 13.85 |
-| `mariomka-email` | 0.509 | 10.166 | **0.478** | 19.65 |
-| `mariomka-ipv4` | **0.564** | 0.823 | 7.242 | 17.73 |
-
 ## CL-PPCRE-style scanning
 
 `create-scanner` compiles a string to a reusable scanner function. `scan`

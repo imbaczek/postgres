@@ -390,7 +390,7 @@ or NIL."
   (defconstant +swar-lows+ #x7f7f7f7f7f7f7f7f)
   (defconstant +swar-fold-bit+ #x2020202020202020)
 
-  (declaim (inline swar-broadcast swar-has-zero swar-eq swar-in-range
+  (declaim (inline swar-broadcast swar-has-zero swar-eq swar-ascii-eq swar-in-range
                    swar-outside-range swar-first-lane))
 
   (defun swar-broadcast (byte)
@@ -409,6 +409,67 @@ or NIL."
     "Return a 64-bit mask with bit 7 set in each lane matching BROADCAST-BYTE."
     (declare (type (unsigned-byte 64) word broadcast-byte) (optimize (speed 3) (safety 0)))
     (swar-has-zero (logxor word broadcast-byte)))
+
+  (defun swar-ascii-eq (word broadcast-ascii-byte)
+    "Return a 64-bit mask with bit 7 set in each ASCII lane matching BROADCAST-ASCII-BYTE.
+Caller guarantees bit 7 is 0 in every lane of both WORD and BROADCAST-ASCII-BYTE."
+    (declare (type (unsigned-byte 64) word broadcast-ascii-byte) (optimize (speed 3) (safety 0)))
+    (let ((x (logxor word broadcast-ascii-byte)))
+      (logandc1 (logand #xffffffffffffffff (+ x +swar-lows+)) +swar-highs+)))
+
+  (declaim (inline swar-tail-mask))
+  (defun swar-tail-mask (skip)
+    (declare (type (integer 0 7) skip) (optimize (speed 3) (safety 0)))
+    (logand #xffffffffffffffff (ash +swar-highs+ (the (integer 0 56) (ash skip 3)))))
+
+  (defmacro do-swar-byte-masks ((base mask text start end broadcast &key ascii) &body body)
+    "Visit each nonempty byte equality mask of the base-string slice [START, END).
+The caller supplies valid bounds and at least eight characters. With ASCII,
+all bytes in the slice and the broadcast byte must be below 128.
+The final load stays in bounds and masks lanes already visited."
+    (let ((cursor (gensym "CURSOR"))
+          (stop (gensym "END"))
+          (last (gensym "LAST"))
+          (last-pair (gensym "LAST-PAIR"))
+          (bytes (gensym "BROADCAST"))
+          (data (gensym "DATA"))
+          (visit (gensym "VISIT"))
+          (at (gensym "MASK-AT"))
+          (low (gensym "LOW"))
+          (high (gensym "HIGH")))
+      `(let* ((,cursor ,start)
+              (,stop ,end)
+              (,last (- ,stop 8))
+              ,@(when ascii `((,last-pair (- ,stop 16))))
+              (,bytes ,broadcast))
+         (declare (type fixnum ,cursor ,stop ,last ,@(when ascii (list last-pair)))
+                  (type (unsigned-byte 64) ,bytes))
+         (sb-sys:with-pinned-objects (,text)
+           (let ((,data (sb-sys:vector-sap ,text)))
+             (flet ((,visit (,base ,mask)
+                      (declare (type fixnum ,base) (type (unsigned-byte 64) ,mask))
+                      (when (plusp ,mask) ,@body))
+                    (,at (,base)
+                      (declare (type fixnum ,base))
+                      (,(if ascii 'swar-ascii-eq 'swar-eq)
+                       (sb-sys:sap-ref-64 ,data ,base) ,bytes)))
+               (declare (inline ,visit ,at))
+               ,@(when ascii
+                   `((loop while (<= ,cursor ,last-pair)
+                           for ,low of-type (unsigned-byte 64) = (,at ,cursor)
+                           for ,high of-type (unsigned-byte 64) =
+                                                                (,at (the fixnum (+ ,cursor 8)))
+                           when (plusp (logior ,low ,high))
+                             do (,visit ,cursor ,low)
+                                (,visit (the fixnum (+ ,cursor 8)) ,high)
+                           do (incf ,cursor 16))))
+               (loop while (<= ,cursor ,last)
+                     do (,visit ,cursor (,at ,cursor))
+                        (incf ,cursor 8))
+               (when (< ,cursor ,stop)
+                 (,visit ,last
+                         (logand (,at ,last)
+                                 (swar-tail-mask (the (integer 1 7) (- ,cursor ,last))))))))))))
 
   (defun swar-in-range (word add-lo add-hi)
     "Return a 64-bit mask with bit 7 set in each ASCII lane inside [LOW, HIGH]."
@@ -429,44 +490,39 @@ or NIL."
     (declare (type (unsigned-byte 64) mask) (optimize (speed 3) (safety 0)))
     (ash (are-mask-ctz64 mask) -3))
 
+  (defmacro do-swar-mask-hits ((hit base mask) &body body)
+    "Visit the matching offsets in MASK from low lane to high lane."
+    (let ((remaining (gensym "REMAINING")))
+      `(loop with ,remaining of-type (unsigned-byte 64) = ,mask
+             while (plusp ,remaining)
+             for ,hit of-type fixnum = (the fixnum (+ ,base (swar-first-lane ,remaining)))
+             do ,@body
+                (setf ,remaining (logand ,remaining (1- ,remaining))))))
+
   (defun are-swar-collect-char (text start end code offsets limit)
     "Store ordered offsets of CODE in [START, END), returning NIL if more than LIMIT are found."
+    ;; The caller supplies valid bounds and room for LIMIT offsets.  On NIL,
+    ;; OFFSETS may contain a partial result and must not be used as a match.
     (declare (type simple-base-string text)
              (type (simple-array fixnum (*)) offsets)
              (type (unsigned-byte 8) code)
              (type fixnum start end limit)
              (optimize (speed 3) (safety 0)))
-    (let ((index start)
-          (count 0))
-      (declare (type fixnum index count))
-      (when (>= (- end start) 8)
-        (let ((v0 (swar-broadcast code))
-              (last (- end 8)))
-          (declare (type (unsigned-byte 64) v0) (type fixnum last))
-          (sb-sys:with-pinned-objects (text)
-            (let ((data (sb-sys:vector-sap text)))
-              (flet ((collect-word (base mask-shift)
-                       (declare (type fixnum base) (type (integer 0 56) mask-shift))
-                       (let ((m (logand (swar-eq (sb-sys:sap-ref-64 data base) v0)
-                                        (logand #xffffffffffffffff (ash #xffffffffffffffff mask-shift)))))
-                         (declare (type (unsigned-byte 64) m))
-                         (loop while (plusp m)
-                               do (when (= count limit) (return-from are-swar-collect-char nil))
-                                  (setf (aref offsets count) (the fixnum (+ base (swar-first-lane m)))
-                                        m (logand m (1- m)))
-                                  (incf count)))))
-                (declare (inline collect-word))
-                (loop while (<= index last)
-                      do (collect-word index 0)
-                         (incf index 8))
-                (when (< index end)
-                  (collect-word last (the (integer 8 56) (ash (the (integer 1 7) (- index last)) 3)))
-                  (setf index end)))))))
-      (loop for pos of-type fixnum from index below end
-            when (= (char-code (char text pos)) code)
-              do (when (= count limit) (return-from are-swar-collect-char nil))
-                 (setf (aref offsets count) pos)
-                 (incf count))
+    (let ((count 0))
+      (declare (type fixnum count))
+      (flet ((collect-hit (hit)
+               (declare (type fixnum hit))
+               (when (= count limit) (return-from are-swar-collect-char nil))
+               (setf (aref offsets count) hit)
+               (incf count)))
+        (declare (inline collect-hit))
+        (if (>= (- end start) 8)
+            (do-swar-byte-masks (base mask text start end (swar-broadcast code))
+              (do-swar-mask-hits (hit base mask)
+                (collect-hit hit)))
+            (loop for pos of-type fixnum from start below end
+                  when (= (char-code (char text pos)) code)
+                    do (collect-hit pos))))
       count)))
 
 #+(and little-endian 64-bit)

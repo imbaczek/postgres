@@ -560,6 +560,20 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (high 0 :type (unsigned-byte 8) :read-only t)
   suffix-anchor capture assertion)
 
+;; Widths bound the same mandatory occurrence.  NIL max-prefix means no
+;; finite bound is known.  Each neighbor mask is split at code 64; two zero
+;; halves mean that no safe restriction on that neighbor was derived.
+(defstruct are-required-byte
+  (code 0 :type (unsigned-byte 7) :read-only t)
+  (broadcast 0 :type (unsigned-byte 64) :read-only t)
+  (min-prefix 0 :type fixnum :read-only t)
+  (max-prefix nil :type (or null fixnum) :read-only t)
+  (min-suffix 0 :type fixnum :read-only t)
+  (prev-lo 0 :type (unsigned-byte 64) :read-only t)
+  (prev-hi 0 :type (unsigned-byte 64) :read-only t)
+  (next-lo 0 :type (unsigned-byte 64) :read-only t)
+  (next-hi 0 :type (unsigned-byte 64) :read-only t))
+
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
   (atoms #() :type (simple-array (unsigned-byte 32) (*)) :read-only t)
@@ -576,6 +590,8 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (leading-other-uppercase nil :type (or null character) :read-only t)
   (leading-bytes nil :type (or null (simple-array (unsigned-byte 8) (8))) :read-only t)
   (required-literal nil :type (or null simple-string) :read-only t)
+  (required-byte nil :type (or null are-required-byte) :read-only t)
+  (min-width 0 :type fixnum :read-only t)
   (literal-anchor nil :read-only t)
   (literal-run nil :type (or null are-literal-run) :read-only t)
   (alt-triples nil :type (or null simple-vector) :read-only t)
@@ -843,12 +859,18 @@ Small state sets fit in registers. WIDE-P allows larger programs."
 
 (defun are-tree-required-literal (node)
   "Return the longest mandatory literal string that every match of NODE must contain,
-plus whether NODE matches that exact literal string and nothing else."
-  (flet ((pick (a b)
-           (cond ((null a) b)
-                 ((null b) a)
-                 ((>= (length b) (length a)) b)
-                 (t a))))
+plus whether NODE matches that exact literal string and nothing else.
+Breaks length ties by preferring the rarest character (lowest frequency rank)."
+  (labels ((min-rank (s)
+             (loop for i below (length s)
+                   minimize (are-char-freq-rank (char s i) nil)))
+           (pick (a b)
+             (cond ((null a) b)
+                   ((null b) a)
+                   ((> (length b) (length a)) b)
+                   ((> (length a) (length b)) a)
+                   ((< (min-rank b) (min-rank a)) b)
+                   (t a))))
     (cond
       ((typep node '(integer 0 (#.char-code-limit)))
        (values (coerce (string (code-char node)) 'simple-string) t))
@@ -1643,13 +1665,33 @@ assertion-free greedy NFAs."
         ((and (consp node) (member (first node) '(:sequence :capture)))
          (are-leading-exact-code (second node)))))
 
+(defun are-leading-exact-codes (node &optional (limit 4))
+  "Collect up to LIMIT leading exact code points of NODE, descending into sequences and captures."
+  ;; Stop at the first nonliteral node or the limit.  The collected prefix
+  ;; is necessary for a match, but does not establish a complete match.
+  (let ((acc nil))
+    (labels ((walk (n)
+               (when (< (length acc) limit)
+                 (cond
+                   ((typep n '(integer 0 (#.char-code-limit)))
+                    (push n acc)
+                    t)
+                   ((and (consp n) (eq (first n) :capture))
+                    (walk (second n)))
+                   ((and (consp n) (eq (first n) :sequence))
+                    (loop for child in (rest n)
+                          always (walk child)))
+                   (t nil)))))
+      (walk node))
+    (when acc
+      (coerce (nreverse acc) '(simple-array (unsigned-byte 32) (*))))))
+
 (defun are-compile-start-probe (tree fold)
   ;; After BOS, the initial class run cannot consume either possible next
-  ;; literal.  The first character outside that class must therefore be one
-  ;; of those literals on any match.  Other shapes cannot use this probe.
+  ;; literal.  The first character outside that class must therefore begin
+  ;; one of those literal prefixes on any match.  Other shapes cannot use this probe.
   (when (and (not fold) (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos))
     (destructuring-bind (&optional run next following &rest tail) (cddr tree)
-      (declare (ignore tail))
       (when (and (consp run) (eq (first run) :repeat) (eql (third run) 0) (null (fourth run)))
         (let ((class (second run)))
           (when (and (consp class) (eq (first class) :class) (null (second class))
@@ -1657,33 +1699,127 @@ assertion-free greedy NFAs."
                             (third class)))
             (let* ((optional (and (consp next) (eq (first next) :repeat)
                                   (eql (third next) 0) (eql (fourth next) 1)))
-                   (first (are-leading-exact-code (if optional (second next) next)))
-                   (other (if optional (are-leading-exact-code following) first))
+                   (first-node (if optional (second next) next))
+                   (other-node (if optional (cons :sequence (cons following tail)) first-node))
+                   (first-codes (are-leading-exact-codes first-node 4))
+                   (other-codes (if optional (are-leading-exact-codes other-node 4) first-codes))
                    (mask (loop with bits = 0
                                for (lo . hi) across (third class)
                                do (setf bits (logior bits (- (ash 1 (1+ hi)) (ash 1 lo))))
                                finally (return bits))))
-              (when (and first other (not (logbitp first mask)) (not (logbitp other mask)))
-                (vector mask first other)))))))))
+              (when (and first-codes other-codes
+                         (not (logbitp (aref first-codes 0) mask))
+                         (not (logbitp (aref other-codes 0) mask)))
+                (vector mask
+                        (aref first-codes 0) (aref other-codes 0)
+                        first-codes other-codes)))))))))
 
 (defun are-start-probe-p (probe text start end)
   ;; A true result is only a possible match; the matcher still checks it.
   ;; Reaching END without a character outside the class rules out a match.
   (declare (type simple-vector probe) (type simple-string text) (type fixnum start end)
-           (ignorable start end) (optimize (speed 3)))
+           (ignorable start end) (optimize (speed 3) (safety 0)))
   (let ((mask (the fixnum (svref probe 0)))
-        (first (the fixnum (svref probe 1)))
-        (other (the fixnum (svref probe 2))))
-    (declare (ignorable mask first other))
-    (macrolet ((probe-loop ()
+        (first (the (unsigned-byte 32) (svref probe 1)))
+        (other (the (unsigned-byte 32) (svref probe 2)))
+        (first-codes (the (simple-array (unsigned-byte 32) (*)) (svref probe 3)))
+        (other-codes (the (simple-array (unsigned-byte 32) (*)) (svref probe 4))))
+    (declare (ignorable mask first other first-codes other-codes))
+    (macrolet ((prefix-ok (codes i)
+                 `(let ((n (length ,codes)))
+                    (declare (type fixnum n))
+                    (and (<= (the fixnum (+ ,i n)) end)
+                         (loop for k of-type fixnum from 1 below n
+                               always (= (char-code (char text (the fixnum (+ ,i k))))
+                                         (aref ,codes k))))))
+               (probe-loop ()
                  `(loop for i of-type fixnum from start below end
                         for code of-type (unsigned-byte 32) = (char-code (char text i))
                         unless (and (< code (integer-length most-positive-fixnum))
                                     (logbitp code mask))
-                          return (or (= code first) (= code other)))))
+                          return (or (and (= code first) (prefix-ok first-codes i))
+                                     (and (= code other) (prefix-ok other-codes i))))))
       (etypecase text
         (simple-base-string (probe-loop))
         ((simple-array character (*)) (probe-loop))))))
+
+(defun are-tree-edge-ascii-mask (node from-end-p)
+  "Return (VALUES LO HI ALL-ASCII-P) for the first (or last, if FROM-END-P) character of NODE.
+LO covers ASCII [0..63], HI covers ASCII [64..127]. ALL-ASCII-P is T only when every
+possible edge character is strictly ASCII (< 128)."
+  (let ((lo 0) (hi 0) (ok t))
+    (labels ((add-code (c)
+               (if (< c 128)
+                   (if (< c 64)
+                       (setf lo (logior lo (ash 1 c)))
+                       (setf hi (logior hi (ash 1 (- c 64)))))
+                   (setf ok nil)))
+             (walk (n)
+               (when ok
+                 (cond
+                   ((typep n '(integer 0 (#.char-code-limit)))
+                    (add-code n))
+                   ((atom n) (setf ok nil))
+                   (t
+                    (case (first n)
+                      (:class
+                       (destructuring-bind (negation ranges) (rest n)
+                         (if negation
+                             (setf ok nil)
+                             (loop for (a . b) across ranges
+                                   do (if (>= b 128)
+                                          (progn (setf ok nil) (return))
+                                          (loop for c from a to b do (add-code c)))))))
+                      (:capture (walk (second n)))
+                      (:alternate
+                       (dolist (branch (rest n))
+                         (walk branch)
+                         (unless ok (return))))
+                      (:repeat
+                       (walk (second n)))
+                      (:sequence
+                       (let ((children (if from-end-p (reverse (rest n)) (rest n))))
+                         (loop for child in children
+                               do (walk child)
+                                  (unless ok (return))
+                                  (when (plusp (are-nfa-minimum-width child)) (return)))))
+                      (otherwise (setf ok nil))))))))
+      (walk node)
+      (values lo hi (and ok (plusp (logior lo hi)))))))
+
+(defun are-tree-required-char-bounds (tree req fold)
+  "Prepare a rare mandatory ASCII byte and conservative bounds for its occurrence."
+  (when (and (not fold) req (= (length req) 1))
+    (let ((code (char-code (char req 0))))
+      (when (and (< code 128) (<= (aref *are-ascii-freq-rank* code) 20))
+        (let* ((unwrapped (are-nfa-unwrap-singleton-sequences tree))
+               (nodes (when (and (consp unwrapped) (eq (first unwrapped) :sequence))
+                        (rest unwrapped)))
+               (index (position code nodes :test #'eql))
+               (broadcast #+(and little-endian 64-bit) (swar-broadcast code)
+                          #-(and little-endian 64-bit) 0))
+          ;; Widths and neighbor masks describe the same mandatory
+          ;; occurrence. Without its position, search for the byte anywhere.
+          (if (null index)
+              (make-are-required-byte :code code :broadcast broadcast)
+              (let* ((prefix (cons :sequence (subseq nodes 0 index)))
+                     (suffix (cons :sequence (nthcdr (1+ index) nodes)))
+                     (min-prefix (are-nfa-minimum-width prefix))
+                     (max-prefix (are-nfa-maximum-width prefix))
+                     (min-suffix (are-nfa-minimum-width suffix)))
+                (multiple-value-bind (prev-lo prev-hi prev-ok)
+                    (when (plusp min-prefix)
+                      (are-tree-edge-ascii-mask prefix t))
+                  (multiple-value-bind (next-lo next-hi next-ok)
+                      (when (plusp min-suffix)
+                        (are-tree-edge-ascii-mask suffix nil))
+                    (make-are-required-byte
+                     :code code :broadcast broadcast
+                     :min-prefix min-prefix
+                     :max-prefix (and (typep max-prefix 'fixnum) max-prefix)
+                     :min-suffix min-suffix
+                     :prev-lo (if prev-ok prev-lo 0) :prev-hi (if prev-ok prev-hi 0)
+                     :next-lo (if next-ok next-lo 0) :next-hi (if next-ok next-hi 0)))))))))))
 
 (defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t) literal-run)
   (let ((states (make-array +are-nfa-states+))
@@ -1790,6 +1926,10 @@ assertion-free greedy NFAs."
                          (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
                                                  (not anchored-start) (not (logbitp 0 initial)))
                                         (are-tree-alt-triples tree fold)))
+                         (req-lit (are-tree-required-literal tree))
+                         (dfa (when (and anchor-p wide-p (not capture-p)
+                                         (zerop assertions) (not (logbitp 0 initial)))
+                                (are-build-small-dfa initial atoms next classes ascii-accept fold)))
                          (teddy2 (when (and anchor-p (zerop assertions) (not lookarounds)
                                             (not anchored-start) (not (logbitp 0 initial))
                                             (not leading) (not leading-range) (not alt-triples))
@@ -1802,16 +1942,17 @@ assertion-free greedy NFAs."
                                   :leading-uppercase (are-leading-uppercase leading fold)
                                   :leading-other-uppercase (are-leading-uppercase second fold)
                                   :leading-bytes leading-bytes
-                                  :required-literal (values (are-tree-required-literal tree))
+                                  :required-literal req-lit
+                                  :required-byte (when (and dfa (not teddy2))
+                                                   (are-tree-required-char-bounds tree req-lit fold))
+                                  :min-width (if dfa (are-nfa-minimum-width tree) 0)
                                   :literal-anchor literal-anchor
                                   :literal-run literal-run
                                   :alt-triples alt-triples
                                   :teddy2 teddy2
                                   :start-probe (when anchored-start
                                                  (are-compile-start-probe tree fold))
-                                  :dfa (when (and anchor-p wide-p (not capture-p)
-                                                  (zerop assertions) (not (logbitp 0 initial)))
-                                         (are-build-small-dfa initial atoms next classes ascii-accept fold))
+                                  :dfa dfa
                                   :start-dfa (when (and (zerop assertions) (not lookarounds)
                                                         (not (logbitp 0 initial))
                                                         (not (eq (are-nfa-preference tree) :shorter))
@@ -1819,7 +1960,7 @@ assertion-free greedy NFAs."
                                                         (not leading) (not leading-range)
                                                         (not leading-bytes) (not literal-anchor)
                                                         (not alt-triples) (not teddy2)
-                                                        (not (are-tree-required-literal tree)))
+                                                        (not req-lit))
                                                (are-build-start-dfa initial atoms next classes ascii-accept fold))
                                   :classes classes :assertions assertions :fold fold
                                   :extractable-p (or simple-span (not (null delimited)) (not (null plan)))
@@ -3879,44 +4020,104 @@ A right-hand state retains only the best split reaching it at the current offset
                          (found start end))))))
     (values nil nil)))
 
+(declaim (inline are-ascii-mask-member-p are-required-byte-start))
+
+(defun are-ascii-mask-member-p (code lo hi)
+  (declare (type (unsigned-byte 32) code)
+           (type (unsigned-byte 64) lo hi)
+           (optimize (speed 3) (safety 0)))
+  (if (< code 64)
+      (logbitp code lo)
+      (and (< code 128) (logbitp (- code 64) hi))))
+
+(defun are-required-byte-start (required text length)
+  "Return the earliest possible match start, or NIL if no candidate can match."
+  ;; LENGTH is the length of TEXT.  A neighbor mask is present only when the
+  ;; corresponding minimum width makes its character safe to read.  Subtract
+  ;; MAX-PREFIX from the first eligible byte to get a lower bound on any match
+  ;; start.  With no finite maximum the DFA must start at zero.
+  (declare (type are-required-byte required) (type simple-base-string text)
+           (type fixnum length) (optimize (speed 3) (safety 0)))
+  (let* ((from (are-required-byte-min-prefix required))
+         (to (- length (are-required-byte-min-suffix required)))
+         (max-prefix (are-required-byte-max-prefix required))
+         (prev-lo (are-required-byte-prev-lo required))
+         (prev-hi (are-required-byte-prev-hi required))
+         (next-lo (are-required-byte-next-lo required))
+         (next-hi (are-required-byte-next-hi required))
+         (has-prev (plusp (logior prev-lo prev-hi)))
+         (has-next (plusp (logior next-lo next-hi))))
+    (declare (type fixnum from to))
+    (when (< from to)
+      (flet ((accept-hit-p (hit)
+               (declare (type fixnum hit))
+               (and (or (not has-prev)
+                        (are-ascii-mask-member-p (char-code (char text (1- hit)))
+                                                 prev-lo prev-hi))
+                    (or (not has-next)
+                        (are-ascii-mask-member-p (char-code (char text (1+ hit)))
+                                                 next-lo next-hi)))))
+        (declare (inline accept-hit-p))
+        (let ((hit
+                (block find-hit
+                  #+(and little-endian 64-bit sb-unicode)
+                  (when (>= (- to from) 8)
+                    (let ((any-hit (and (not has-prev) (not has-next) (not max-prefix))))
+                      (do-swar-byte-masks
+                          (base mask text from to (are-required-byte-broadcast required) :ascii t)
+                        (when any-hit (return-from are-required-byte-start 0))
+                        (do-swar-mask-hits (hit base mask)
+                          (when (accept-hit-p hit)
+                            (return-from find-hit hit)))))
+                    (return-from find-hit nil))
+                  (let ((code (are-required-byte-code required)))
+                    (loop for hit of-type fixnum from from below to
+                          when (and (= (char-code (char text hit)) code) (accept-hit-p hit))
+                            return hit)))))
+          (when hit
+            (if max-prefix (max 0 (- (the fixnum hit) max-prefix)) 0)))))))
+
 (defun are-small-dfa-match-p (program text)
   "Search a short subject using the prepared transition table."
   (declare (type are-nfa program) (type simple-string text) (optimize (speed 3)))
-  (let* ((dfa (are-nfa-dfa program))
-         (start 0)
-         (teddy (are-nfa-teddy2 program))
-         (length (length text))
-         (last-code (1- (the fixnum (car dfa))))
-         (transitions (the (simple-array (unsigned-byte 16) (*)) (cdr dfa))))
-    (declare (type (integer 0 2047) last-code) (type fixnum start))
-    (when (and teddy (typep text 'simple-base-string) (>= length 17))
-      (let* ((short (< length 33))
-             (probe (if short *are-vector-probe-short-teddy2* *are-vector-probe-teddy2*))
-             (end (1- length)))
-        (when probe
-          (let ((hit (if short
-                         (funcall probe text end teddy)
-                         (funcall probe text 0 end
-                                  (svref teddy 0) (svref teddy 1) (svref teddy 2) (svref teddy 3)))))
-            (unless hit (return-from are-small-dfa-match-p nil))
-            (setf start (the fixnum hit))))))
-    (when (and (not teddy) (not (are-nfa-fold program)) (typep text 'simple-base-string))
-      (let ((lit (are-nfa-required-literal program)))
-        (when (and lit (= (length lit) 1))
-          (let* ((ch (char lit 0))
-                 (code (char-code ch)))
-            (when (and (< code 128) (<= (aref *are-ascii-freq-rank* code) 20)
-                       (not (position ch text)))
-              (return-from are-small-dfa-match-p nil))))))
-    (macrolet ((scan (table code)
-                 `(loop with state of-type (unsigned-byte 16) = 0
-                        for position of-type fixnum from start below length
-                        for code of-type (unsigned-byte 32) = (char-code (char text position))
-                        do (setf state (aref ,table (+ state ,code)))
-                          thereis (= state #xffff))))
-      (etypecase text
-        (simple-base-string (scan transitions code))
-        ((simple-array character (*)) (scan transitions (min code last-code)))))))
+  (let ((length (length text)))
+    (declare (type fixnum length))
+    (when (< length (are-nfa-min-width program))
+      (return-from are-small-dfa-match-p nil))
+    (let ((start 0)
+          (teddy (are-nfa-teddy2 program))
+          (required (are-nfa-required-byte program)))
+      (declare (type fixnum start))
+      (when (and teddy (typep text 'simple-base-string) (>= length 17))
+        (let* ((short (< length 33))
+               (probe (if short *are-vector-probe-short-teddy2* *are-vector-probe-teddy2*))
+               (end (1- length)))
+          (when probe
+            (let ((hit (if short
+                           (funcall probe text end teddy)
+                           (funcall probe text 0 end
+                                    (svref teddy 0) (svref teddy 1) (svref teddy 2) (svref teddy 3)))))
+              (unless hit (return-from are-small-dfa-match-p nil))
+              (setf start (the fixnum hit))))))
+      (when (and required (typep text 'simple-base-string))
+        (let ((restart (are-required-byte-start required text length)))
+          (unless restart (return-from are-small-dfa-match-p nil))
+          (setf start restart)))
+      ;; The DFA searches for any match from START; the prefilter has not
+      ;; selected a match or supplied capture positions.
+      (let* ((dfa (are-nfa-dfa program))
+             (last-code (1- (the fixnum (car dfa))))
+             (transitions (the (simple-array (unsigned-byte 16) (*)) (cdr dfa))))
+        (declare (type (integer 0 2047) last-code))
+        (macrolet ((scan (table code)
+                     `(loop with state of-type (unsigned-byte 16) = 0
+                            for position of-type fixnum from start below length
+                            for code of-type (unsigned-byte 32) = (char-code (char text position))
+                            do (setf state (aref ,table (+ state ,code)))
+                              thereis (= state #xffff))))
+          (etypecase text
+            (simple-base-string (scan transitions code))
+            ((simple-array character (*)) (scan transitions (min code last-code)))))))))
 
 (defun are-nfa-match-p (program text poll &optional lookaround-workspace assertion-frontier)
   "Test for any match in an immutable compiled program."
