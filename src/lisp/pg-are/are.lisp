@@ -159,6 +159,11 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (declaim (type (or null function) *are-vector-probe-literals*))
 
+;; Keep SAP arguments and results unboxed across the alien call.
+;; An out-of-line wrapper can allocate for them on SBCL.
+#+linux
+(declaim (inline are-memchr))
+
 #+linux
 (sb-alien:define-alien-routine ("memchr" are-memchr) sb-alien:system-area-pointer
   (bytes sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))
@@ -827,7 +832,12 @@ The final load stays in bounds and masks lanes already visited."
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
                          (uppercase (are-leading-uppercase leading ,fold))
-                         (pair-p (and seek-p (>= width 2) *are-vector-probe-pair*)))
+                         ;; Use paired SWAR probes for short base-string
+                         ;; literals that can have dense single-byte candidates.
+                         (pair-p (and seek-p (>= width 2)
+                                      (or *are-vector-probe-pair*
+                                          (and (<= width 4) (typep text 'simple-base-string)
+                                               *are-swar-probe-pair*)))))
                     (if pair-p
                         (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last ,fold)
                           (declare (type fixnum pos0 pos1))

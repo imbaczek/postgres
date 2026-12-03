@@ -82,6 +82,28 @@
         (assert (null (scan scanner line :start 5))))
       (assert (< (- (sb-ext:get-bytes-consed) before) 65536)))))
 
+(defun test-rebar-word-suffix-allocation ()
+  ;; The repeated prose produces many false single-byte candidates.  Check
+  ;; allocation for both a complete miss and a match near the end.
+  (let* ((pattern (pg-are:compile-pattern "[A-Za-z]+ing" :capture nil))
+         (filler "The fog rolled slowly over the quiet street of London. ")
+         (suffix " running")
+         (size (+ (* 20000 (length filler)) (length suffix)))
+         (text (make-string size :element-type 'base-char :initial-element #\Space))
+         (workspace (pg-are:make-workspace pattern size)))
+    (loop for start from 0 below (- size (length suffix)) by (length filler)
+          do (replace text filler :start1 start))
+    (flet ((check (expected)
+             (pg-are:match-p pattern text :workspace workspace)
+             (let ((before (sb-ext:get-bytes-consed)))
+               (dotimes (trial 8)
+                 (assert (eq expected
+                             (not (null (pg-are:match-p pattern text :workspace workspace))))))
+               (assert (< (- (sb-ext:get-bytes-consed) before) 65536)))))
+      (check nil)
+      (replace text suffix :start1 (- size (length suffix)))
+      (check t))))
+
 (defun test-rebar-scan-allocation ()
   ;; Use a wide NFA that cannot take the pure-literal shortcut. Repeated
   ;; bounded scans must not copy the subject, even when it contains Unicode.
@@ -327,6 +349,7 @@
 (defun run-rebar-tests ()
   (test-rebar-collation-and-escapes)
   (test-rebar-large-alternations)
+  (test-rebar-word-suffix-allocation)
   (test-rebar-capture-workloads)
   (test-rebar-scan-allocation)
   (test-rebar-optimization-edge-cases)
