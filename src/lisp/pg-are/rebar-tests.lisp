@@ -118,9 +118,52 @@
       (assert (= start (scan lookbehind text)))
       (assert (null (scan lookbehind text :start start :end end))))))
 
+(defun test-rebar-optimization-edge-cases ()
+  ;; 1. Unbounded range-repeat {min,} matching at offset >= 1 (no fixnum overflow).
+  (let ((sc (create-scanner "[a-z]{2,}")))
+    (assert (equalp '(1 4 #() #()) (multiple-value-list (scan sc "!aaa"))))
+    (assert (equalp '(1 4 #() #()) (multiple-value-list (scan sc "!aaa" :start 1)))))
+  ;; 2. Direct-VM capture fallback when backtrack depth exceeds 32.
+  (let* ((sc (create-scanner "([a-z]{1,40})([a-z])"))
+         (s (make-string 40 :initial-element #\a)))
+    (assert (equalp '(0 40 #(0 39) #(39 40)) (multiple-value-list (scan sc s)))))
+  ;; 3. Lazy-until delimiter mismatches must not backtrack past non-matching atom.
+  (assert (null (scan "^\\D*?5b$" "5a5b")))
+  (assert (null (scan (format nil "^.*?~Cb$" #\Newline) (format nil "~Cb~Cb" #\Newline #\Newline))))
+  (assert (null (scan (format nil "^.*?~Cab$" #\Newline) (format nil "~Ca~Cab" #\Newline #\Newline))))
+  ;; 4. Nested/grouped opposite-preference quantifiers must preserve PostgreSQL ARE dissection.
+  (assert (equalp '(0 3 #(0 2) #(2 3)) (multiple-value-list (scan "^([a-z]+?)?([a-z]+)$" "abc"))))
+  (assert (equalp '(0 4 #(0 1) #(1 4)) (multiple-value-list (scan "^([a-z]+){1,2}?([a-z]+)$" "abcd"))))
+  (assert (equalp '(0 3 #(0 1) #(1 3)) (multiple-value-list (scan "^((?:a+)+?)(a+)$" "aaa"))))
+  (assert (equalp '(0 4 #(0) #(2)) (multiple-value-list (scan "^((?:[a-z]+?)[a-z]+)[a-z]+$" "abcd"))))
+  (assert (equalp '(0 4 #(0 0 1 2) #(2 1 2 4)) (multiple-value-list (scan "^(([a-z]+?)([a-z]+))([a-z]+)$" "abcd"))))
+  (assert (equalp '(0 6 #(0 4) #(4 6)) (multiple-value-list (scan "^(\\[[^\\]]*?\\][a-z]+)([a-z]+)$" "[x]abc"))))
+  ;; 5. Wide NFA req-window must not break assertions or overlapping/adjacent REQ occurrences.
+  (let ((sc (create-scanner "\\yNEEDLE(?:aa|bb){35}"))
+        (s (concatenate 'string (make-string 260 :initial-element #\x) "NEEDLE"
+                        (make-string 70 :initial-element #\a))))
+    (assert (null (scan sc s))))
+  (let ((sc (create-scanner "\\d*000(?:aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk|ll|mm|nn|oo|pp|qq|rr|ss|tt|uu|vv)"))
+        (s (concatenate 'string (make-string 250 :initial-element #\x) "00000aa")))
+    (assert (equalp '(250 257 #() #()) (multiple-value-list (scan sc s)))))
+  ;; 6. Branch-capture scanner on empty slice start == end with a nullable branch.
+  (let ((sc (create-scanner (format nil "(a*)|(~A)" (make-string 64 :initial-element #\b)))))
+    (assert (equalp '(0 0 #(0 nil) #(0 nil)) (multiple-value-list (scan sc ""))))
+    (assert (equalp '(2 2 #(2 nil) #(2 nil)) (multiple-value-list (scan sc "xx" :start 2 :end 2)))))
+  ;; 7. Wide-NFA multi-capture with non-capture-plan capture falls back eagerly and extracts accurately.
+  (let* ((sc (create-scanner "(?:a|b){70}(a)(?:(c+)){0,2}"))
+         (s (concatenate 'string (make-string 70 :initial-element #\a) "acc")))
+    (assert (equalp '(0 73 #(70 71) #(71 73)) (multiple-value-list (scan sc s)))))
+  ;; 8. Negative-delta rarest-pair literal find on base and wide strings > 64 chars.
+  (let ((base (concatenate 'string (make-string 100 :initial-element #\a) "ezt!"))
+        (wide (concatenate 'string (make-string 100 :initial-element #\a) "éa!" (string #\λ))))
+    (assert (equalp '(100 103 #() #()) (multiple-value-list (scan "ezt" base))))
+    (assert (equalp '(100 102 #() #()) (multiple-value-list (scan "éa" wide))))))
+
 (defun run-rebar-tests ()
   (test-rebar-collation-and-escapes)
   (test-rebar-large-alternations)
   (test-rebar-capture-workloads)
   (test-rebar-scan-allocation)
+  (test-rebar-optimization-edge-cases)
   t)

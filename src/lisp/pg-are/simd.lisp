@@ -26,6 +26,46 @@
   (declare (type (unsigned-byte 32) byte) (optimize (speed 3) (safety 0)))
   (if (>= byte 128) (- byte 256) byte))
 
+;;; Pre-filled 256 x 32-byte broadcast table and 32-byte u32(4) constant table.
+;;; Loading YMM broadcast vectors via VMOVDQU (s8.32-sap-ref / u8.32-sap-ref)
+;;; completely avoids SBCL's legacy non-VEX MOVQ XMM broadcasts and out-of-line
+;;; SB-SIMD:S8/S32 calls, eliminating AVX-SSE state transition stalls on Intel CPUs.
+(declaim (type (simple-array (signed-byte 8) (8192)) *are-byte-broadcast-table*)
+         (type (simple-array (unsigned-byte 32) (8)) *are-u32-4-table* *are-u32-lowbyte-table*))
+
+(defvar *are-byte-broadcast-table*
+  (let ((table (make-array 8192 :element-type '(signed-byte 8))))
+    (dotimes (b 256 table)
+      (fill table (if (>= b 128) (- b 256) b) :start (ash b 5) :end (ash (1+ b) 5)))))
+
+(defvar *are-u32-4-table*
+  (make-array 8 :element-type '(unsigned-byte 32) :initial-element 4))
+
+(defvar *are-u32-lowbyte-table*
+  (make-array 8 :element-type '(unsigned-byte 32) :initial-element #xff))
+
+(defmacro are-s8-vec (table-sap byte)
+  `(sb-simd-avx2:s8.32-sap-ref ,table-sap (ash (logand (the fixnum ,byte) 255) 5)))
+
+(defmacro are-u8-vec (table-sap byte)
+  `(sb-simd-avx2:u8.32-sap-ref ,table-sap (ash (logand (the fixnum ,byte) 255) 5)))
+
+(declaim (inline are-fill-s32-slot))
+(defun are-fill-s32-slot (buf slot value)
+  "Store 8 copies of 32-bit VALUE into BUF at 32-byte slot SLOT (4 u64 words)."
+  (declare (type (simple-array (unsigned-byte 64) (*)) buf)
+           (type fixnum slot)
+           (type (unsigned-byte 32) value)
+           (optimize (speed 3) (safety 0)))
+  (let ((pair (logior value (ash value 32)))
+        (base (ash slot 2)))
+    (declare (type (unsigned-byte 64) pair) (type fixnum base))
+    (setf (aref buf base) pair
+          (aref buf (+ base 1)) pair
+          (aref buf (+ base 2)) pair
+          (aref buf (+ base 3)) pair))
+  (values))
+
 (defun are-vector-probe (text start end low high outside-p &optional fold-ascii-p)
   "Return the first matching string offset, or NIL and the first unscanned offset.
 Select codes in [LOW, HIGH], or codes outside it when OUTSIDE-P is true.
@@ -74,7 +114,7 @@ input lanes are OR'd with #x20 before range testing."
                                          collect `(let ((m ,(hit-mask sym)))
                                                     (declare (type (unsigned-byte 32) m))
                                                     (when (plusp m)
-                                                      (return-from are-vector-probe
+                                                      (return-from are-vector-probe-body
                                                         (values (+ ,off (are-mask-ctz m)) ,off)))))
                             do (incf index ,stride))
                       (loop while (<= index limit1)
@@ -95,44 +135,60 @@ input lanes are OR'd with #x20 before range testing."
                                t ,transform-op ,transform-arg)
                     (scan-loop ,lanes ,sap-ref ,lower-init ,upper-init ,greater-than ,or-mask ,and-mask ,movemask
                                nil ,transform-op ,transform-arg))))
-    (sb-sys:with-pinned-objects (text)
-      (let ((data (sb-sys:vector-sap text)))
-        (declare (ignorable data))
-        (etypecase text
-          (simple-base-string
-           (cond
-             (fold-ascii-p
-              (let ((bit (sb-simd-avx2:s8.32-broadcast 32)))
-                (scan 32 sb-simd-avx2:s8.32-sap-ref
-                      (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
-                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
-                      sb-simd-avx2:u8.32-movemask
-                      sb-simd-avx2:s8.32-or bit)))
-             ((<= high 127)
-              (scan 32 sb-simd-avx2:s8.32-sap-ref
-                    (sb-simd-avx2:s8.32-broadcast low) (sb-simd-avx2:s8.32-broadcast high)
-                    sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
-                    sb-simd-avx2:u8.32-movemask))
-             (t
-              (let ((bias (sb-simd-avx2:s8.32-broadcast -128)))
-                (scan 32 sb-simd-avx2:s8.32-sap-ref
-                      (sb-simd-avx2:s8.32-broadcast (- low 128))
-                      (sb-simd-avx2:s8.32-broadcast (- high 128))
-                      sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
-                      sb-simd-avx2:u8.32-movemask
-                      sb-simd-avx2:s8.32-xor bias)))))
-          ((simple-array character (*))
-           (if fold-ascii-p
-               (let ((bit (sb-simd-avx2:s32.8-broadcast 32)))
-                 (scan 8 sb-simd-avx2:s32.8-sap-ref
-                       (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
-                       sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
-                       sb-simd-avx2:u32.8-movemask
-                       sb-simd-avx2:s32.8-or bit))
-               (scan 8 sb-simd-avx2:s32.8-sap-ref
-                     (sb-simd-avx2:s32.8-broadcast low) (sb-simd-avx2:s32.8-broadcast high)
-                     sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
-                     sb-simd-avx2:u32.8-movemask))))))))
+    (multiple-value-prog1
+        (block are-vector-probe-body
+          (etypecase text
+            (simple-base-string
+             (let ((tbl *are-byte-broadcast-table*))
+               (sb-sys:with-pinned-objects (text tbl)
+                 (let ((data (sb-sys:vector-sap text))
+                       (tsap (sb-sys:vector-sap tbl)))
+                   (declare (ignorable data))
+                   (cond
+                     (fold-ascii-p
+                      (let ((bit (are-s8-vec tsap 32)))
+                        (scan 32 sb-simd-avx2:s8.32-sap-ref
+                              (are-s8-vec tsap low) (are-s8-vec tsap high)
+                              sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                              sb-simd-avx2:u8.32-movemask
+                              sb-simd-avx2:s8.32-or bit)))
+                     ((<= high 127)
+                      (scan 32 sb-simd-avx2:s8.32-sap-ref
+                            (are-s8-vec tsap low) (are-s8-vec tsap high)
+                            sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                            sb-simd-avx2:u8.32-movemask))
+                     (t
+                      (let ((bias (are-s8-vec tsap 128)))
+                        (scan 32 sb-simd-avx2:s8.32-sap-ref
+                              (are-s8-vec tsap (logand (- low 128) 255))
+                              (are-s8-vec tsap (logand (- high 128) 255))
+                              sb-simd-avx2:s8.32> sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-and
+                              sb-simd-avx2:u8.32-movemask
+                              sb-simd-avx2:s8.32-xor bias))))))))
+            ((simple-array character (*))
+             (let ((buf (make-array 12 :element-type '(unsigned-byte 64))))
+               (declare (dynamic-extent buf))
+               (are-fill-s32-slot buf 0 low)
+               (are-fill-s32-slot buf 1 high)
+               (are-fill-s32-slot buf 2 32)
+               (sb-sys:with-pinned-objects (text buf)
+                 (let ((data (sb-sys:vector-sap text))
+                       (bsap (sb-sys:vector-sap buf)))
+                   (declare (ignorable data))
+                   (if fold-ascii-p
+                       (let ((bit (sb-simd-avx2:s32.8-sap-ref bsap 16)))
+                         (scan 8 sb-simd-avx2:s32.8-sap-ref
+                               (sb-simd-avx2:s32.8-sap-ref bsap 0)
+                               (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                               sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
+                               sb-simd-avx2:u32.8-movemask
+                               sb-simd-avx2:s32.8-or bit))
+                       (scan 8 sb-simd-avx2:s32.8-sap-ref
+                             (sb-simd-avx2:s32.8-sap-ref bsap 0)
+                             (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                             sb-simd-avx2:s32.8> sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-and
+                             sb-simd-avx2:u32.8-movemask))))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-literals (text start end c0 c1 c2 c3)
   "Return the first offset matching any of C0..C3, or NIL and the first unscanned offset.
@@ -141,11 +197,11 @@ SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
   (declare (ignorable start end c0 c1 c2 c3)
            (type simple-string text) (type fixnum start end)
            (type (unsigned-byte 32) c0 c1 c2 c3))
-  (macrolet ((scan (lanes load broadcast eq-op or-op movemask convert)
-               `(let ((v0 (,broadcast (,convert c0)))
-                      (v1 (,broadcast (,convert c1)))
-                      (v2 (,broadcast (,convert c2)))
-                      (v3 (,broadcast (,convert c3))))
+  (macrolet ((scan (lanes load v0-expr v1-expr v2-expr v3-expr eq-op or-op movemask)
+               `(let ((v0 ,v0-expr)
+                      (v1 ,v1-expr)
+                      (v2 ,v2-expr)
+                      (v3 ,v3-expr))
                   (declare (optimize (speed 3) (safety 0)))
                   (loop for index of-type fixnum from start by ,lanes
                         while (<= index (- end ,lanes))
@@ -156,28 +212,43 @@ SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
                         when (plusp mask)
                           return (values (+ index (are-mask-ctz mask)) index)
                         finally (return (values nil index))))))
-    (sb-sys:with-pinned-objects (text)
-      (let ((data (sb-sys:vector-sap text)))
+    (multiple-value-prog1
         (etypecase text
           (simple-base-string
-           (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
-                 sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
-                 sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask are-u8->s8))
+           (let ((tbl *are-byte-broadcast-table*))
+             (sb-sys:with-pinned-objects (text tbl)
+               (let ((data (sb-sys:vector-sap text))
+                     (tsap (sb-sys:vector-sap tbl)))
+                 (scan 32 (sb-simd-avx2:s8.32-sap-ref data index)
+                       (are-s8-vec tsap c0) (are-s8-vec tsap c1)
+                       (are-s8-vec tsap c2) (are-s8-vec tsap c3)
+                       sb-simd-avx2:s8.32= sb-simd-avx2:u8.32-or sb-simd-avx2:u8.32-movemask)))))
           ((simple-array character (*))
-           (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
-                 sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
-                 sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask identity)))))))
+           (let ((buf (make-array 16 :element-type '(unsigned-byte 64))))
+             (declare (dynamic-extent buf))
+             (are-fill-s32-slot buf 0 c0)
+             (are-fill-s32-slot buf 1 c1)
+             (are-fill-s32-slot buf 2 c2)
+             (are-fill-s32-slot buf 3 c3)
+             (sb-sys:with-pinned-objects (text buf)
+               (let ((data (sb-sys:vector-sap text))
+                     (bsap (sb-sys:vector-sap buf)))
+                 (scan 8 (sb-simd-avx2:s32.8-sap-ref data index)
+                       (sb-simd-avx2:s32.8-sap-ref bsap 0) (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                       (sb-simd-avx2:s32.8-sap-ref bsap 16) (sb-simd-avx2:s32.8-sap-ref bsap 24)
+                       sb-simd-avx2:s32.8= sb-simd-avx2:u32.8-or sb-simd-avx2:u32.8-movemask))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-pair (text start end c0 c1 delta fold0 fold1)
   "Return the first offset in [START, END) where TEXT[i] matches C0 and TEXT[i+DELTA] matches C1,
 or NIL and the first unscanned offset.
-The caller checks 0 <= START <= END <= (- (LENGTH TEXT) DELTA), DELTA >= 1,
-C0/C1 < 256 for SIMPLE-BASE-STRING, C0/C1 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*)),
-and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
+The caller checks 0 <= START <= END <= (LENGTH TEXT), with both i and i+DELTA in bounds for all
+i in [START, END), C0/C1 < 256 for SIMPLE-BASE-STRING, C0/C1 <= #x7fffffff for
+(SIMPLE-ARRAY CHARACTER (*)), and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
   (declare (ignorable start end c0 c1 delta fold0 fold1)
            (type simple-string text) (type fixnum start end delta)
            (type (unsigned-byte 32) c0 c1))
-  (macrolet ((scan (lanes sap-ref broadcast eq-op and-op or-op mask-or movemask convert folded-p)
+  (macrolet ((scan (lanes sap-ref v0-expr v1-expr m0-expr m1-expr eq-op and-op or-op mask-or movemask folded-p &optional guard-p)
                (flet ((prefix-at (offset)
                         `(,eq-op ,(if folded-p
                                       `(,or-op (,sap-ref data ,offset) m0)
@@ -187,21 +258,19 @@ and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
                         `(let* ((raw1 (,sap-ref data (the fixnum (+ ,offset delta))))
                                 (b1 ,(if folded-p `(,or-op raw1 m1) 'raw1)))
                            (,and-op ,prefix (,eq-op b1 v1)))))
-                 `(let ((v0 (,broadcast (,convert c0)))
-                        (v1 (,broadcast (,convert c1)))
+                 `(let ((v0 ,v0-expr)
+                        (v1 ,v1-expr)
                         (index start)
                         ,@(when folded-p
-                            `((m0 (,broadcast (if fold0 32 0)))
-                              (m1 (,broadcast (if fold1 32 0))))))
+                            `((m0 ,m0-expr)
+                              (m1 ,m1-expr))))
                     (declare (type fixnum index) (optimize (speed 3) (safety 0)))
                     (loop while (<= index (- end ,(* 4 lanes)))
                           for pa = ,(prefix-at 'index)
                           for pb = ,(prefix-at `(the fixnum (+ index ,lanes)))
                           for pc = ,(prefix-at `(the fixnum (+ index ,(* 2 lanes))))
                           for pd = ,(prefix-at `(the fixnum (+ index ,(* 3 lanes))))
-                          ;; Wide strings have fewer lanes per vector. Skip the
-                          ;; second set of loads on groups with no prefix hit.
-                          ,@(when (= lanes 8)
+                          ,@(when guard-p
                               `(when (plusp (,movemask (,mask-or (,mask-or pa pb) (,mask-or pc pd))))))
                           do (let ((a ,(match-at 'index 'pa))
                                    (b ,(match-at `(the fixnum (+ index ,lanes)) 'pb))
@@ -212,7 +281,7 @@ and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
                                          for distance from 0 by lanes
                                          collect `(let ((mask (,movemask ,vector)))
                                                     (when (plusp mask)
-                                                      (return-from are-vector-probe-pair
+                                                      (return-from are-vector-probe-pair-body
                                                         (values (+ index ,distance (are-mask-ctz mask))
                                                                 (+ index ,distance))))))))
                           do (incf index ,(* 4 lanes)))
@@ -223,103 +292,139 @@ and 97 <= C <= 122 whenever FOLD0/FOLD1 is true."
                             return (values (+ index (are-mask-ctz mask)) index)
                           do (incf index ,lanes)
                           finally (return (values nil index)))))))
-    (sb-sys:with-pinned-objects (text)
-      (let ((data (sb-sys:vector-sap text)))
-        (declare (ignorable data))
-        (etypecase text
-          (simple-base-string
-           (if (or fold0 fold1)
-               (scan 32 sb-simd-avx2:s8.32-sap-ref
-                     sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
-                     sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or sb-simd-avx2:u8.32-or
-                     sb-simd-avx2:u8.32-movemask are-u8->s8 t)
-               (scan 32 sb-simd-avx2:s8.32-sap-ref
-                     sb-simd-avx2:s8.32-broadcast sb-simd-avx2:s8.32=
-                     sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or sb-simd-avx2:u8.32-or
-                     sb-simd-avx2:u8.32-movemask are-u8->s8 nil)))
-          ((simple-array character (*))
-           (if (or fold0 fold1)
-               (scan 8 sb-simd-avx2:s32.8-sap-ref
-                     sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
-                     sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or sb-simd-avx2:u32.8-or
-                     sb-simd-avx2:u32.8-movemask identity t)
-               (scan 8 sb-simd-avx2:s32.8-sap-ref
-                     sb-simd-avx2:s32.8-broadcast sb-simd-avx2:s32.8=
-                     sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or sb-simd-avx2:u32.8-or
-                     sb-simd-avx2:u32.8-movemask identity nil))))))))
+    (multiple-value-prog1
+        (block are-vector-probe-pair-body
+          (etypecase text
+            (simple-base-string
+             (let ((tbl *are-byte-broadcast-table*))
+               (sb-sys:with-pinned-objects (text tbl)
+                 (let ((data (sb-sys:vector-sap text))
+                       (tsap (sb-sys:vector-sap tbl)))
+                   (declare (ignorable data))
+                   (if (or fold0 fold1)
+                       (scan 32 sb-simd-avx2:s8.32-sap-ref
+                             (are-s8-vec tsap c0) (are-s8-vec tsap c1)
+                             (are-s8-vec tsap (if fold0 32 0)) (are-s8-vec tsap (if fold1 32 0))
+                             sb-simd-avx2:s8.32= sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or sb-simd-avx2:u8.32-or
+                             sb-simd-avx2:u8.32-movemask t)
+                       (scan 32 sb-simd-avx2:s8.32-sap-ref
+                             (are-s8-vec tsap c0) (are-s8-vec tsap c1) nil nil
+                             sb-simd-avx2:s8.32= sb-simd-avx2:u8.32-and sb-simd-avx2:s8.32-or sb-simd-avx2:u8.32-or
+                             sb-simd-avx2:u8.32-movemask nil))))))
+            ((simple-array character (*))
+             (let ((buf (make-array 16 :element-type '(unsigned-byte 64))))
+               (declare (dynamic-extent buf))
+               (are-fill-s32-slot buf 0 c0)
+               (are-fill-s32-slot buf 1 c1)
+               (when (or fold0 fold1)
+                 (are-fill-s32-slot buf 2 (if fold0 32 0))
+                 (are-fill-s32-slot buf 3 (if fold1 32 0)))
+               (sb-sys:with-pinned-objects (text buf)
+                 (let ((data (sb-sys:vector-sap text))
+                       (bsap (sb-sys:vector-sap buf)))
+                   (declare (ignorable data))
+                   (cond
+                     ((or fold0 fold1)
+                      (scan 8 sb-simd-avx2:s32.8-sap-ref
+                            (sb-simd-avx2:s32.8-sap-ref bsap 0) (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                            (sb-simd-avx2:s32.8-sap-ref bsap 16) (sb-simd-avx2:s32.8-sap-ref bsap 24)
+                            sb-simd-avx2:s32.8= sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or sb-simd-avx2:u32.8-or
+                            sb-simd-avx2:u32.8-movemask t))
+                     ((>= c0 128)
+                      ;; Non-ASCII codepoints are sparse per-block; skip the second set of loads on miss.
+                      (scan 8 sb-simd-avx2:s32.8-sap-ref
+                            (sb-simd-avx2:s32.8-sap-ref bsap 0) (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                            nil nil
+                            sb-simd-avx2:s32.8= sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or sb-simd-avx2:u32.8-or
+                            sb-simd-avx2:u32.8-movemask nil t))
+                     (t
+                      (scan 8 sb-simd-avx2:s32.8-sap-ref
+                            (sb-simd-avx2:s32.8-sap-ref bsap 0) (sb-simd-avx2:s32.8-sap-ref bsap 8)
+                            nil nil
+                            sb-simd-avx2:s32.8= sb-simd-avx2:u32.8-and sb-simd-avx2:s32.8-or sb-simd-avx2:u32.8-or
+                            sb-simd-avx2:u32.8-movemask nil nil)))))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-bytes8 (text start end b0 b1 b2 b3 b4 b5 b6 b7)
   "Return the first offset in [START, END) matching any of 8 bytes B0..B7 in a SIMPLE-BASE-STRING.
 The caller checks 0 <= START <= END <= (LENGTH TEXT) and 0 <= B0..B7 < 256."
   (declare (type simple-base-string text) (type fixnum start end)
            (type (unsigned-byte 8) b0 b1 b2 b3 b4 b5 b6 b7))
-  (sb-sys:with-pinned-objects (text)
-    (let ((data (sb-sys:vector-sap text))
-          (v0 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b0)))
-          (v1 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b1)))
-          (v2 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b2)))
-          (v3 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b3)))
-          (v4 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b4)))
-          (v5 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b5)))
-          (v6 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b6)))
-          (v7 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b7)))
-          (index start)
-          (limit (- end 32)))
-      (declare (type fixnum index limit) (optimize (speed 3) (safety 0)))
-      (loop while (<= index limit)
-            for block = (sb-simd-avx2:s8.32-sap-ref data index)
-            for m01 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v0)
-                                             (sb-simd-avx2:s8.32= block v1))
-            for m23 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v2)
-                                             (sb-simd-avx2:s8.32= block v3))
-            for m45 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v4)
-                                             (sb-simd-avx2:s8.32= block v5))
-            for m67 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v6)
-                                             (sb-simd-avx2:s8.32= block v7))
-            for mask of-type (unsigned-byte 32) =
-                                                (sb-simd-avx2:u8.32-movemask
-                                                 (sb-simd-avx2:u8.32-or (sb-simd-avx2:u8.32-or m01 m23)
-                                                                        (sb-simd-avx2:u8.32-or m45 m67)))
-            when (plusp mask)
-              return (values (+ index (are-mask-ctz mask)) index)
-            do (incf index 32)
-            finally (return (values nil index))))))
+  (let ((tbl *are-byte-broadcast-table*))
+    (multiple-value-prog1
+        (sb-sys:with-pinned-objects (text tbl)
+          (let* ((data (sb-sys:vector-sap text))
+                 (tsap (sb-sys:vector-sap tbl))
+                 (v0 (are-s8-vec tsap b0))
+                 (v1 (are-s8-vec tsap b1))
+                 (v2 (are-s8-vec tsap b2))
+                 (v3 (are-s8-vec tsap b3))
+                 (v4 (are-s8-vec tsap b4))
+                 (v5 (are-s8-vec tsap b5))
+                 (v6 (are-s8-vec tsap b6))
+                 (v7 (are-s8-vec tsap b7))
+                 (index start)
+                 (limit (- end 32)))
+            (declare (type fixnum index limit) (optimize (speed 3) (safety 0)))
+            (loop while (<= index limit)
+                  for block = (sb-simd-avx2:s8.32-sap-ref data index)
+                  for m01 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v0)
+                                                   (sb-simd-avx2:s8.32= block v1))
+                  for m23 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v2)
+                                                   (sb-simd-avx2:s8.32= block v3))
+                  for m45 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v4)
+                                                   (sb-simd-avx2:s8.32= block v5))
+                  for m67 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= block v6)
+                                                   (sb-simd-avx2:s8.32= block v7))
+                  for mask of-type (unsigned-byte 32) =
+                                                      (sb-simd-avx2:u8.32-movemask
+                                                       (sb-simd-avx2:u8.32-or (sb-simd-avx2:u8.32-or m01 m23)
+                                                                              (sb-simd-avx2:u8.32-or m45 m67)))
+                  when (plusp mask)
+                    return (values (+ index (are-mask-ctz mask)) index)
+                  do (incf index 32)
+                  finally (return (values nil index)))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-two-triples (text start end a0 a1 a2 da b0 b1 b2 db)
   "Return the first offset in [START, END) matching either (A0,A1,A2@+DA) or (B0,B1,B2@+DB).
 The caller checks 0 <= START <= END <= (- (LENGTH TEXT) (MAX DA DB)) and DA, DB >= 2."
   (declare (type simple-base-string text) (type fixnum start end da db)
            (type (unsigned-byte 8) a0 a1 a2 b0 b1 b2))
-  (sb-sys:with-pinned-objects (text)
-    (let ((data (sb-sys:vector-sap text))
-          (va0 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 a0)))
-          (va1 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 a1)))
-          (va2 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 a2)))
-          (vb0 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b0)))
-          (vb1 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b1)))
-          (vb2 (sb-simd-avx2:s8.32-broadcast (are-u8->s8 b2)))
-          (index start)
-          (limit (- end 32)))
-      (declare (type fixnum index limit) (optimize (speed 3) (safety 0)))
-      (loop while (<= index limit)
-            for s0 = (sb-simd-avx2:s8.32-sap-ref data index)
-            for s1 = (sb-simd-avx2:s8.32-sap-ref data (the fixnum (1+ index)))
-            for sa2 = (sb-simd-avx2:s8.32-sap-ref data (the fixnum (+ index da)))
-            for sb2 = (if (= da db) sa2 (sb-simd-avx2:s8.32-sap-ref data (the fixnum (+ index db))))
-            for ma = (sb-simd-avx2:u8.32-and
-                      (sb-simd-avx2:u8.32-and (sb-simd-avx2:s8.32= s0 va0)
-                                              (sb-simd-avx2:s8.32= s1 va1))
-                      (sb-simd-avx2:s8.32= sa2 va2))
-            for mb = (sb-simd-avx2:u8.32-and
-                      (sb-simd-avx2:u8.32-and (sb-simd-avx2:s8.32= s0 vb0)
-                                              (sb-simd-avx2:s8.32= s1 vb1))
-                      (sb-simd-avx2:s8.32= sb2 vb2))
-            for mask of-type (unsigned-byte 32) =
-                                                (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32-or ma mb))
-            when (plusp mask)
-              return (values (+ index (are-mask-ctz mask)) index)
-            do (incf index 32)
-            finally (return (values nil index))))))
+  (let ((tbl *are-byte-broadcast-table*))
+    (multiple-value-prog1
+        (sb-sys:with-pinned-objects (text tbl)
+          (let* ((data (sb-sys:vector-sap text))
+                 (tsap (sb-sys:vector-sap tbl))
+                 (va0 (are-s8-vec tsap a0))
+                 (va1 (are-s8-vec tsap a1))
+                 (va2 (are-s8-vec tsap a2))
+                 (vb0 (are-s8-vec tsap b0))
+                 (vb1 (are-s8-vec tsap b1))
+                 (vb2 (are-s8-vec tsap b2))
+                 (index start)
+                 (limit (- end 32)))
+            (declare (type fixnum index limit) (optimize (speed 3) (safety 0)))
+            (loop while (<= index limit)
+                  for s0 = (sb-simd-avx2:s8.32-sap-ref data index)
+                  for s1 = (sb-simd-avx2:s8.32-sap-ref data (the fixnum (1+ index)))
+                  for sa2 = (sb-simd-avx2:s8.32-sap-ref data (the fixnum (+ index da)))
+                  for sb2 = (if (= da db) sa2 (sb-simd-avx2:s8.32-sap-ref data (the fixnum (+ index db))))
+                  for ma = (sb-simd-avx2:u8.32-and
+                            (sb-simd-avx2:u8.32-and (sb-simd-avx2:s8.32= s0 va0)
+                                                    (sb-simd-avx2:s8.32= s1 va1))
+                            (sb-simd-avx2:s8.32= sa2 va2))
+                  for mb = (sb-simd-avx2:u8.32-and
+                            (sb-simd-avx2:u8.32-and (sb-simd-avx2:s8.32= s0 vb0)
+                                                    (sb-simd-avx2:s8.32= s1 vb1))
+                            (sb-simd-avx2:s8.32= sb2 vb2))
+                  for mask of-type (unsigned-byte 32) =
+                                                      (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32-or ma mb))
+                  when (plusp mask)
+                    return (values (+ index (are-mask-ctz mask)) index)
+                  do (incf index 32)
+                  finally (return (values nil index)))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-teddy2 (text start end lo0 hi0 lo1 hi1)
   "Return the first offset in [START, END) matching a 2-byte Teddy nibble-LUT in SIMPLE-BASE-STRING.
@@ -332,81 +437,84 @@ The caller checks 0 <= START <= END <= (1- (LENGTH TEXT))."
   ;; TEXT[i] and TEXT[i+1] and ANDs all four masks; a nonzero byte flags a
   ;; candidate bucket. High nibbles are extracted with 256-bit VPSRLVD
   ;; (u32.8-shiftr) rather than 128-bit XMM shifts to avoid AVX-SSE stalls.
-  (multiple-value-prog1
-      (block are-vector-probe-teddy2
-        (sb-sys:with-pinned-objects (text lo0 hi0 lo1 hi1)
-          (let ((data (sb-sys:vector-sap text))
-                (vlo0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo0) 0))
-                (vhi0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi0) 0))
-                (vlo1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo1) 0))
-                (vhi1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi1) 0))
-                (shift4 (sb-simd-avx2:u32.8-broadcast 4))
-                (nibble (sb-simd-avx2:u8.32-broadcast #x0f))
-                (zero (sb-simd-avx2:u8.32-broadcast 0))
-                (index start)
-                (limit2 (- end 64))
-                (limit1 (- end 32)))
-            (declare (type fixnum index limit2 limit1) (optimize (speed 3) (safety 0)))
-            (flet ((chunk-hit (pos)
-                     (declare (type fixnum pos))
-                     (let* ((b0 (sb-simd-avx2:u8.32-sap-ref data pos))
-                            (b1 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (1+ pos))))
-                            (b0-lo (sb-simd-avx2:u8.32-and b0 nibble))
-                            (b0-hi (sb-simd-avx2:u8.32-and
-                                    (sb-simd-avx2:u8.32!
-                                     (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b0) shift4))
-                                    nibble))
-                            (b1-lo (sb-simd-avx2:u8.32-and b1 nibble))
-                            (b1-hi (sb-simd-avx2:u8.32-and
-                                    (sb-simd-avx2:u8.32!
-                                     (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b1) shift4))
-                                    nibble))
-                            (m0 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo0 b0-lo)
-                                                        (sb-simd-avx2:u8.32-shuffle vhi0 b0-hi)))
-                            (m1 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo1 b1-lo)
-                                                        (sb-simd-avx2:u8.32-shuffle vhi1 b1-hi))))
-                       (sb-simd-avx2:u8.32-and m0 m1))))
-              (declare (inline chunk-hit))
-              (loop while (<= index limit2)
-                    for h0 = (chunk-hit index)
-                    for h1 = (chunk-hit (the fixnum (+ index 32)))
-                    for combined of-type (unsigned-byte 32) =
-                                                            (sb-simd-avx2:u8.32-movemask
-                                                             (sb-simd-avx2:u8.32= (sb-simd-avx2:u8.32-or h0 h1) zero))
-                    when (/= combined #xffffffff)
-                      do (let ((m0 (logxor #xffffffff
-                                           (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h0 zero)))))
-                           (declare (type (unsigned-byte 32) m0))
-                           (when (plusp m0)
+  (let ((tbl *are-byte-broadcast-table*)
+        (u32-4 *are-u32-4-table*))
+    (multiple-value-prog1
+        (block are-vector-probe-teddy2
+          (sb-sys:with-pinned-objects (text lo0 hi0 lo1 hi1 tbl u32-4)
+            (let* ((data (sb-sys:vector-sap text))
+                   (tsap (sb-sys:vector-sap tbl))
+                   (vlo0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo0) 0))
+                   (vhi0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi0) 0))
+                   (vlo1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo1) 0))
+                   (vhi1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi1) 0))
+                   (shift4 (sb-simd-avx2:u32.8-sap-ref (sb-sys:vector-sap u32-4) 0))
+                   (nibble (are-u8-vec tsap #x0f))
+                   (zero (are-u8-vec tsap 0))
+                   (index start)
+                   (limit2 (- end 64))
+                   (limit1 (- end 32)))
+              (declare (type fixnum index limit2 limit1) (optimize (speed 3) (safety 0)))
+              (flet ((chunk-hit (pos)
+                       (declare (type fixnum pos))
+                       (let* ((b0 (sb-simd-avx2:u8.32-sap-ref data pos))
+                              (b1 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (1+ pos))))
+                              (b0-lo (sb-simd-avx2:u8.32-and b0 nibble))
+                              (b0-hi (sb-simd-avx2:u8.32-and
+                                      (sb-simd-avx2:u8.32!
+                                       (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b0) shift4))
+                                      nibble))
+                              (b1-lo (sb-simd-avx2:u8.32-and b1 nibble))
+                              (b1-hi (sb-simd-avx2:u8.32-and
+                                      (sb-simd-avx2:u8.32!
+                                       (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b1) shift4))
+                                      nibble))
+                              (m0 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo0 b0-lo)
+                                                          (sb-simd-avx2:u8.32-shuffle vhi0 b0-hi)))
+                              (m1 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo1 b1-lo)
+                                                          (sb-simd-avx2:u8.32-shuffle vhi1 b1-hi))))
+                         (sb-simd-avx2:u8.32-and m0 m1))))
+                (declare (inline chunk-hit))
+                (loop while (<= index limit2)
+                      for h0 = (chunk-hit index)
+                      for h1 = (chunk-hit (the fixnum (+ index 32)))
+                      for combined of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u8.32-movemask
+                                                               (sb-simd-avx2:u8.32= (sb-simd-avx2:u8.32-or h0 h1) zero))
+                      when (/= combined #xffffffff)
+                        do (let ((m0 (logxor #xffffffff
+                                             (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h0 zero)))))
+                             (declare (type (unsigned-byte 32) m0))
+                             (when (plusp m0)
+                               (return-from are-vector-probe-teddy2
+                                 (values (+ index (are-mask-ctz m0)) index))))
+                           (let ((m1 (logxor #xffffffff
+                                             (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h1 zero)))))
+                             (declare (type (unsigned-byte 32) m1))
                              (return-from are-vector-probe-teddy2
-                               (values (+ index (are-mask-ctz m0)) index))))
-                         (let ((m1 (logxor #xffffffff
-                                           (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h1 zero)))))
-                           (declare (type (unsigned-byte 32) m1))
-                           (return-from are-vector-probe-teddy2
-                             (values (+ index 32 (are-mask-ctz m1)) (+ index 32))))
-                    do (incf index 64))
-              (loop while (<= index limit1)
-                    for h = (chunk-hit index)
-                    for mask of-type (unsigned-byte 32) =
-                                                        (logxor #xffffffff (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h zero)))
-                    when (plusp mask)
-                      return (values (+ index (are-mask-ctz mask)) index)
-                    do (incf index 32)
-                    finally
-                       (when (and (< index end) (>= end 32))
-                         ;; Read an overlapping final block. Mask out positions
-                         ;; before the current search start.
-                         (let* ((base (- end 32))
-                                (mask (logxor #xffffffff
-                                              (sb-simd-avx2:u8.32-movemask
-                                               (sb-simd-avx2:u8.32= (chunk-hit base) zero))))
-                                (remaining (logand mask (lognot (1- (ash 1 (- index base)))))))
-                           (return (values (when (plusp remaining)
-                                             (+ base (are-mask-ctz remaining)))
-                                           end))))
-                       (return (values nil index)))))))
-    (sb-simd-avx:vzeroupper)))
+                               (values (+ index 32 (are-mask-ctz m1)) (+ index 32))))
+                      do (incf index 64))
+                (loop while (<= index limit1)
+                      for h = (chunk-hit index)
+                      for mask of-type (unsigned-byte 32) =
+                                                          (logxor #xffffffff (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32= h zero)))
+                      when (plusp mask)
+                        return (values (+ index (are-mask-ctz mask)) index)
+                      do (incf index 32)
+                      finally
+                         (when (and (< index end) (>= end 32))
+                           ;; Read an overlapping final block. Mask out positions
+                           ;; before the current search start.
+                           (let* ((base (- end 32))
+                                  (mask (logxor #xffffffff
+                                                (sb-simd-avx2:u8.32-movemask
+                                                 (sb-simd-avx2:u8.32= (chunk-hit base) zero))))
+                                  (remaining (logand mask (lognot (1- (ash 1 (- index base)))))))
+                             (return (values (when (plusp remaining)
+                                               (+ base (are-mask-ctz remaining)))
+                                             end))))
+                         (return (values nil index)))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-short-teddy2 (text end tables)
   "Search up to 31 candidate starts using two overlapping 16-lane blocks."
@@ -455,46 +563,51 @@ The caller checks 0 <= START <= END <= (1- (LENGTH TEXT)) and 0 <= LOW <= HIGH <
   ;; Signed s8 comparisons work directly because 0 <= LOW <= HIGH <= 127:
   ;; any byte >= 128 is negative in s8, so (s8.32> vlow b0) marks it outside.
   ;; VPANDN (u8.32-andc1) combines (NOT outside) AND (b1 == lit-code) in one op.
-  (sb-sys:with-pinned-objects (text)
-    (let ((data (sb-sys:vector-sap text))
-          (vlow (sb-simd-avx2:s8.32-broadcast low))
-          (vhigh (sb-simd-avx2:s8.32-broadcast high))
-          (vlit (sb-simd-avx2:s8.32-broadcast lit-code))
-          (index start)
-          (limit2 (- end 64))
-          (limit1 (- end 32)))
-      (declare (type fixnum index limit2 limit1))
-      (flet ((chunk-hit (pos)
-               (declare (type fixnum pos))
-               (let* ((b0 (sb-simd-avx2:s8.32-sap-ref data pos))
-                      (b1 (sb-simd-avx2:s8.32-sap-ref data (the fixnum (1+ pos))))
-                      (outside (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32> vlow b0)
-                                                      (sb-simd-avx2:s8.32> b0 vhigh)))
-                      (lit-eq (sb-simd-avx2:s8.32= b1 vlit)))
-                 (sb-simd-avx2:u8.32-andc1 outside lit-eq))))
-        (declare (inline chunk-hit))
-        (loop while (<= index limit2)
-              for h0 = (chunk-hit index)
-              for h1 = (chunk-hit (the fixnum (+ index 32)))
-              for combined of-type (unsigned-byte 32) =
-                                                      (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32-or h0 h1))
-              when (plusp combined)
-                do (let ((m0 (sb-simd-avx2:u8.32-movemask h0)))
-                     (declare (type (unsigned-byte 32) m0))
-                     (when (plusp m0)
-                       (return-from are-vector-probe-range-lit
-                         (values (+ index (are-mask-ctz m0)) index))))
-                   (let ((m1 (sb-simd-avx2:u8.32-movemask h1)))
-                     (declare (type (unsigned-byte 32) m1))
-                     (return-from are-vector-probe-range-lit
-                       (values (+ index 32 (are-mask-ctz m1)) (+ index 32))))
-              do (incf index 64))
-        (loop while (<= index limit1)
-              for mask of-type (unsigned-byte 32) = (sb-simd-avx2:u8.32-movemask (chunk-hit index))
-              when (plusp mask)
-                return (values (+ index (are-mask-ctz mask)) index)
-              do (incf index 32)
-              finally (return (values nil index)))))))
+  (let ((tbl *are-byte-broadcast-table*))
+    (multiple-value-prog1
+        (block are-vector-probe-range-lit-body
+          (sb-sys:with-pinned-objects (text tbl)
+            (let* ((data (sb-sys:vector-sap text))
+                   (tsap (sb-sys:vector-sap tbl))
+                   (vlow (are-s8-vec tsap low))
+                   (vhigh (are-s8-vec tsap high))
+                   (vlit (are-s8-vec tsap lit-code))
+                   (index start)
+                   (limit2 (- end 64))
+                   (limit1 (- end 32)))
+              (declare (type fixnum index limit2 limit1))
+              (flet ((chunk-hit (pos)
+                       (declare (type fixnum pos))
+                       (let* ((b0 (sb-simd-avx2:s8.32-sap-ref data pos))
+                              (b1 (sb-simd-avx2:s8.32-sap-ref data (the fixnum (1+ pos))))
+                              (outside (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32> vlow b0)
+                                                              (sb-simd-avx2:s8.32> b0 vhigh)))
+                              (lit-eq (sb-simd-avx2:s8.32= b1 vlit)))
+                         (sb-simd-avx2:u8.32-andc1 outside lit-eq))))
+                (declare (inline chunk-hit))
+                (loop while (<= index limit2)
+                      for h0 = (chunk-hit index)
+                      for h1 = (chunk-hit (the fixnum (+ index 32)))
+                      for combined of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u8.32-movemask (sb-simd-avx2:u8.32-or h0 h1))
+                      when (plusp combined)
+                        do (let ((m0 (sb-simd-avx2:u8.32-movemask h0)))
+                             (declare (type (unsigned-byte 32) m0))
+                             (when (plusp m0)
+                               (return-from are-vector-probe-range-lit-body
+                                 (values (+ index (are-mask-ctz m0)) index))))
+                           (let ((m1 (sb-simd-avx2:u8.32-movemask h1)))
+                             (declare (type (unsigned-byte 32) m1))
+                             (return-from are-vector-probe-range-lit-body
+                               (values (+ index 32 (are-mask-ctz m1)) (+ index 32))))
+                      do (incf index 64))
+                (loop while (<= index limit1)
+                      for mask of-type (unsigned-byte 32) = (sb-simd-avx2:u8.32-movemask (chunk-hit index))
+                      when (plusp mask)
+                        return (values (+ index (are-mask-ctz mask)) index)
+                      do (incf index 32)
+                      finally (return (values nil index)))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-probe-fixed-ranges (text start end atoms width)
   "Check every packed range at each of 32 consecutive candidate starts.
@@ -505,7 +618,8 @@ characters for the displaced loads. Return the first match or the scalar tail."
            (type fixnum start end width)
            (optimize (speed 3) (safety 0)))
   (let ((lows (make-array 1024 :element-type '(unsigned-byte 8)))
-        (highs (make-array 1024 :element-type '(unsigned-byte 8))))
+        (highs (make-array 1024 :element-type '(unsigned-byte 8)))
+        (tbl *are-byte-broadcast-table*))
     (declare (dynamic-extent lows highs))
     ;; Each lane represents one candidate start, rather than one pattern
     ;; position.  The caller limits WIDTH to 32 and chunks the candidate
@@ -520,33 +634,37 @@ characters for the displaced loads. Return the first match or the scalar tail."
                    :start base :end (+ base 32))
              (fill highs (if (= atom +are-digit+) 57 (ldb (byte 7 7) atom))
                    :start base :end (+ base 32)))
-    (sb-sys:with-pinned-objects (text lows highs)
-      (let ((data (sb-sys:vector-sap text))
-            (low-data (sb-sys:vector-sap lows))
-            (high-data (sb-sys:vector-sap highs)))
-        (loop for index of-type fixnum from start by 32
-              while (<= index (- end 32))
-              do (let ((rejected (sb-simd-avx2:u8.32-broadcast 0)))
-                   (declare (type sb-simd-avx2:u8.32 rejected))
-                   ;; Check the suffix first. The scalar path already handles
-                   ;; workloads where the first range alone rejects most starts.
-                   (loop for offset of-type fixnum downfrom (1- width) to 0
-                         for base of-type fixnum = (ash offset 5)
-                         for low = (sb-simd-avx2:s8.32-sap-ref low-data base)
-                         for high = (sb-simd-avx2:s8.32-sap-ref high-data base)
-                         for codes = (sb-simd-avx2:s8.32-sap-ref data (+ index offset))
-                         do (setf rejected
-                                  (sb-simd-avx2:u8.32-or
-                                   rejected
-                                   (sb-simd-avx2:u8.32-or
-                                    (sb-simd-avx2:s8.32> low codes)
-                                    (sb-simd-avx2:s8.32> codes high))))
-                            (let ((mask (sb-simd-avx2:u8.32-movemask rejected)))
-                              (when (= mask #xffffffff) (return))
-                              (when (zerop offset)
-                                (return-from are-vector-probe-fixed-ranges
-                                  (values (+ index (are-mask-ctz (logxor mask #xffffffff))) index))))))
-              finally (return (values nil index)))))))
+    (multiple-value-prog1
+        (block are-vector-probe-fixed-ranges-body
+          (sb-sys:with-pinned-objects (text lows highs tbl)
+            (let ((data (sb-sys:vector-sap text))
+                  (low-data (sb-sys:vector-sap lows))
+                  (high-data (sb-sys:vector-sap highs))
+                  (zero (are-u8-vec (sb-sys:vector-sap tbl) 0)))
+              (loop for index of-type fixnum from start by 32
+                    while (<= index (- end 32))
+                    do (let ((rejected zero))
+                         (declare (type sb-simd-avx2:u8.32 rejected))
+                         ;; Check the suffix first. The scalar path already handles
+                         ;; workloads where the first range alone rejects most starts.
+                         (loop for offset of-type fixnum downfrom (1- width) to 0
+                               for base of-type fixnum = (ash offset 5)
+                               for low = (sb-simd-avx2:s8.32-sap-ref low-data base)
+                               for high = (sb-simd-avx2:s8.32-sap-ref high-data base)
+                               for codes = (sb-simd-avx2:s8.32-sap-ref data (+ index offset))
+                               do (setf rejected
+                                        (sb-simd-avx2:u8.32-or
+                                         rejected
+                                         (sb-simd-avx2:u8.32-or
+                                          (sb-simd-avx2:s8.32> low codes)
+                                          (sb-simd-avx2:s8.32> codes high))))
+                                  (let ((mask (sb-simd-avx2:u8.32-movemask rejected)))
+                                    (when (= mask #xffffffff) (return))
+                                    (when (zerop offset)
+                                      (return-from are-vector-probe-fixed-ranges-body
+                                        (values (+ index (are-mask-ctz (logxor mask #xffffffff))) index))))))
+                    finally (return (values nil index))))))
+      (sb-simd-avx:vzeroupper))))
 
 (defun are-vector-match-fixed-prefix (text ranges width)
   "Test the first WIDTH positions. The caller guarantees 32 readable bytes."
@@ -565,6 +683,509 @@ characters for the displaced loads. Return the first match or the scalar tail."
                                                     (sb-simd-avx2:s8.32> codes high)))))
         (sb-simd-avx:vzeroupper)))))
 
+(defun are-vector-probe-chars8 (text start end codes count fold-ascii-p)
+  "Return the first offset in [START, END) matching any of COUNT (1..8) codepoints in CODES.
+CODES is a (SIMPLE-ARRAY (UNSIGNED-BYTE 32) (8)) padded with valid entries.
+Callers must ensure all CODES entries are < 256 when TEXT is a SIMPLE-BASE-STRING.
+When FOLD-ASCII-P is true, all entries in CODES are lowercase ASCII letters [97, 122]
+and input lanes are OR'd with 32 before comparing."
+  (declare (type simple-string text) (type fixnum start end)
+           (type (simple-array (unsigned-byte 32) (8)) codes)
+           (type (integer 1 8) count)
+           (optimize (speed 3) (safety 0)))
+  (multiple-value-prog1
+      (block are-vector-probe-chars8-body
+        (etypecase text
+          (simple-base-string
+           (let ((tbl *are-byte-broadcast-table*))
+             (sb-sys:with-pinned-objects (text tbl)
+               (let* ((data (sb-sys:vector-sap text))
+                      (tsap (sb-sys:vector-sap tbl))
+                      (v0 (are-s8-vec tsap (aref codes 0)))
+                      (v1 (are-s8-vec tsap (aref codes 1)))
+                      (v2 (are-s8-vec tsap (aref codes 2)))
+                      (v3 (are-s8-vec tsap (aref codes 3)))
+                      (bit (are-s8-vec tsap (if fold-ascii-p 32 0)))
+                      (index start)
+                      (limit (- end 32)))
+                 (declare (type fixnum index limit))
+                 (if (<= count 4)
+                     (loop while (<= index limit)
+                           for raw = (sb-simd-avx2:s8.32-sap-ref data index)
+                           for blk = (if fold-ascii-p (sb-simd-avx2:s8.32-or raw bit) raw)
+                           for m of-type (unsigned-byte 32) =
+                                                            (sb-simd-avx2:u8.32-movemask
+                                                             (sb-simd-avx2:u8.32-or
+                                                              (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v0)
+                                                                                     (sb-simd-avx2:s8.32= blk v1))
+                                                              (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v2)
+                                                                                     (sb-simd-avx2:s8.32= blk v3))))
+                           when (plusp m)
+                             return (values (+ index (are-mask-ctz m)) index)
+                           do (incf index 32)
+                           finally (return (values nil index)))
+                     (let ((v4 (are-s8-vec tsap (aref codes 4)))
+                           (v5 (are-s8-vec tsap (aref codes 5)))
+                           (v6 (are-s8-vec tsap (aref codes 6)))
+                           (v7 (are-s8-vec tsap (aref codes 7))))
+                       (loop while (<= index limit)
+                             for raw = (sb-simd-avx2:s8.32-sap-ref data index)
+                             for blk = (if fold-ascii-p (sb-simd-avx2:s8.32-or raw bit) raw)
+                             for m01 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v0)
+                                                              (sb-simd-avx2:s8.32= blk v1))
+                             for m23 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v2)
+                                                              (sb-simd-avx2:s8.32= blk v3))
+                             for m45 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v4)
+                                                              (sb-simd-avx2:s8.32= blk v5))
+                             for m67 = (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32= blk v6)
+                                                              (sb-simd-avx2:s8.32= blk v7))
+                             for m of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u8.32-movemask
+                                                               (sb-simd-avx2:u8.32-or (sb-simd-avx2:u8.32-or m01 m23)
+                                                                                      (sb-simd-avx2:u8.32-or m45 m67)))
+                             when (plusp m)
+                               return (values (+ index (are-mask-ctz m)) index)
+                             do (incf index 32)
+                             finally (return (values nil index)))))))))
+          ((simple-array character (*))
+           (let ((buf (make-array 36 :element-type '(unsigned-byte 64))))
+             (declare (dynamic-extent buf))
+             (dotimes (i 8) (are-fill-s32-slot buf i (aref codes i)))
+             (are-fill-s32-slot buf 8 (if fold-ascii-p 32 0))
+             (sb-sys:with-pinned-objects (text buf)
+               (let* ((data (sb-sys:vector-sap text))
+                      (bsap (sb-sys:vector-sap buf))
+                      (v0 (sb-simd-avx2:s32.8-sap-ref bsap 0))
+                      (v1 (sb-simd-avx2:s32.8-sap-ref bsap 8))
+                      (v2 (sb-simd-avx2:s32.8-sap-ref bsap 16))
+                      (v3 (sb-simd-avx2:s32.8-sap-ref bsap 24))
+                      (bit (sb-simd-avx2:s32.8-sap-ref bsap 64))
+                      (index start)
+                      (limit2 (- end 16))
+                      (limit1 (- end 8)))
+                 (declare (ignorable data v0 v1 v2 v3 bit)
+                          (type fixnum index limit2 limit1))
+                 (if (<= count 4)
+                     (macrolet ((match4 (pos)
+                                  `(let* ((raw (sb-simd-avx2:s32.8-sap-ref data ,pos))
+                                          (blk (if fold-ascii-p (sb-simd-avx2:s32.8-or raw bit) raw)))
+                                     (sb-simd-avx2:u32.8-or
+                                      (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v0)
+                                                             (sb-simd-avx2:s32.8= blk v1))
+                                      (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v2)
+                                                             (sb-simd-avx2:s32.8= blk v3))))))
+                       (loop while (<= index limit2)
+                             for h0 = (match4 index)
+                             for h1 = (match4 (the fixnum (+ index 8)))
+                             when (plusp (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8-or h0 h1)))
+                               do (let ((m0 (sb-simd-avx2:u32.8-movemask h0)))
+                                    (when (plusp m0)
+                                      (return-from are-vector-probe-chars8-body
+                                        (values (+ index (are-mask-ctz m0)) index))))
+                                  (let ((m1 (sb-simd-avx2:u32.8-movemask h1)))
+                                    (return-from are-vector-probe-chars8-body
+                                      (values (+ index 8 (are-mask-ctz m1)) (+ index 8))))
+                             do (incf index 16))
+                       (loop while (<= index limit1)
+                             for m of-type (unsigned-byte 32) = (sb-simd-avx2:u32.8-movemask (match4 index))
+                             when (plusp m)
+                               return (values (+ index (are-mask-ctz m)) index)
+                             do (incf index 8)
+                             finally (return (values nil index))))
+                     (let ((v4 (sb-simd-avx2:s32.8-sap-ref bsap 32))
+                           (v5 (sb-simd-avx2:s32.8-sap-ref bsap 40))
+                           (v6 (sb-simd-avx2:s32.8-sap-ref bsap 48))
+                           (v7 (sb-simd-avx2:s32.8-sap-ref bsap 56)))
+                       (declare (ignorable v4 v5 v6 v7))
+                       (macrolet ((match8 (pos)
+                                    `(let* ((raw (sb-simd-avx2:s32.8-sap-ref data ,pos))
+                                            (blk (if fold-ascii-p (sb-simd-avx2:s32.8-or raw bit) raw))
+                                            (m01 (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v0)
+                                                                        (sb-simd-avx2:s32.8= blk v1)))
+                                            (m23 (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v2)
+                                                                        (sb-simd-avx2:s32.8= blk v3)))
+                                            (m45 (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v4)
+                                                                        (sb-simd-avx2:s32.8= blk v5)))
+                                            (m67 (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8= blk v6)
+                                                                        (sb-simd-avx2:s32.8= blk v7))))
+                                       (sb-simd-avx2:u32.8-or (sb-simd-avx2:u32.8-or m01 m23)
+                                                              (sb-simd-avx2:u32.8-or m45 m67)))))
+                         (loop while (<= index limit2)
+                               for h0 = (match8 index)
+                               for h1 = (match8 (the fixnum (+ index 8)))
+                               when (plusp (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8-or h0 h1)))
+                                 do (let ((m0 (sb-simd-avx2:u32.8-movemask h0)))
+                                      (when (plusp m0)
+                                        (return-from are-vector-probe-chars8-body
+                                          (values (+ index (are-mask-ctz m0)) index))))
+                                    (let ((m1 (sb-simd-avx2:u32.8-movemask h1)))
+                                      (return-from are-vector-probe-chars8-body
+                                        (values (+ index 8 (are-mask-ctz m1)) (+ index 8))))
+                               do (incf index 16))
+                         (loop while (<= index limit1)
+                               for m of-type (unsigned-byte 32) = (sb-simd-avx2:u32.8-movemask (match8 index))
+                               when (plusp m)
+                                 return (values (+ index (are-mask-ctz m)) index)
+                               do (incf index 8)
+                               finally (return (values nil index))))))))))))
+    (sb-simd-avx:vzeroupper)))
+
+(defun are-vector-probe-run (text start end low high min-len fold-ascii-p)
+  "Return the first offset in [START, END) beginning a contiguous run of >= MIN-LEN
+characters in [LOW, HIGH] (with ASCII case folding if FOLD-ASCII-P is true, where
+97 <= LOW <= HIGH <= 122; otherwise 0 <= LOW <= HIGH <= 127).
+Returns (VALUES HIT-START NEXT-INDEX) on a hit, or (VALUES NIL NEXT-INDEX RUN) on miss
+where RUN is the count of matching characters immediately preceding NEXT-INDEX."
+  (declare (type simple-string text) (type fixnum start end min-len)
+           (type (integer 0 127) low high)
+           (optimize (speed 3) (safety 0)))
+  (multiple-value-prog1
+      (block are-vector-probe-run-body
+        (etypecase text
+          (simple-base-string
+           (let ((tbl *are-byte-broadcast-table*))
+             (sb-sys:with-pinned-objects (text tbl)
+               (let* ((data (sb-sys:vector-sap text))
+                      (tsap (sb-sys:vector-sap tbl))
+                      (vlow (are-s8-vec tsap low))
+                      (vhigh (are-s8-vec tsap high))
+                      (bit (are-s8-vec tsap 32))
+                      (index start)
+                      (limit (- end 32))
+                      (run 0))
+                 (declare (type fixnum index limit run))
+                 (loop while (<= index limit)
+                       for raw = (sb-simd-avx2:s8.32-sap-ref data index)
+                       for blk = (if fold-ascii-p (sb-simd-avx2:s8.32-or raw bit) raw)
+                       for outside of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u8.32-movemask
+                                                               (sb-simd-avx2:u8.32-or (sb-simd-avx2:s8.32> vlow blk)
+                                                                                      (sb-simd-avx2:s8.32> blk vhigh)))
+                       do (cond
+                            ((= outside #xffffffff)
+                             (setf run 0))
+                            ((zerop outside)
+                             (let ((next-run (+ run 32)))
+                               (declare (type fixnum next-run))
+                               (when (>= next-run min-len)
+                                 (return-from are-vector-probe-run-body
+                                   (values (- index run) index)))
+                               (setf run next-run)))
+                            (t
+                             (let ((lead (are-mask-ctz outside)))
+                               (declare (type fixnum lead))
+                               (when (>= (+ run lead) min-len)
+                                 (return-from are-vector-probe-run-body
+                                   (values (- index run) index))))
+                             (let ((inside (logxor #xffffffff outside)))
+                               (declare (type (unsigned-byte 32) inside))
+                               (when (and (< min-len 32) (>= (logcount inside) min-len))
+                                 (let ((m inside)
+                                       (bit-pos 0))
+                                   (declare (type (unsigned-byte 32) m) (type fixnum bit-pos))
+                                   (loop while (plusp m)
+                                         for tz of-type fixnum = (are-mask-ctz m)
+                                         do (incf bit-pos tz)
+                                            (setf m (ash m (- tz)))
+                                            (let* ((inv (logand #xffffffff (lognot m)))
+                                                   (ones (if (zerop inv) (- 32 bit-pos) (are-mask-ctz inv))))
+                                              (declare (type fixnum ones))
+                                              (when (>= ones min-len)
+                                                (return-from are-vector-probe-run-body
+                                                  (values (+ index bit-pos) index)))
+                                              (incf bit-pos ones)
+                                              (setf m (if (>= ones 32) 0 (ash m (- ones))))))))
+                               (setf run (- 32 (integer-length outside))))))
+                          (incf index 32)
+                       finally (return (values nil index run)))))))
+          ((simple-array character (*))
+           (let ((buf (make-array 12 :element-type '(unsigned-byte 64))))
+             (declare (dynamic-extent buf))
+             (are-fill-s32-slot buf 0 low)
+             (are-fill-s32-slot buf 1 high)
+             (are-fill-s32-slot buf 2 32)
+             (sb-sys:with-pinned-objects (text buf)
+               (let* ((data (sb-sys:vector-sap text))
+                      (bsap (sb-sys:vector-sap buf))
+                      (vlow (sb-simd-avx2:s32.8-sap-ref bsap 0))
+                      (vhigh (sb-simd-avx2:s32.8-sap-ref bsap 8))
+                      (bit (sb-simd-avx2:s32.8-sap-ref bsap 16))
+                      (index start)
+                      (limit (- end 8))
+                      (run 0))
+                 (declare (type fixnum index limit run))
+                 (loop while (<= index limit)
+                       for raw = (sb-simd-avx2:s32.8-sap-ref data index)
+                       for blk = (if fold-ascii-p (sb-simd-avx2:s32.8-or raw bit) raw)
+                       for outside of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u32.8-movemask
+                                                               (sb-simd-avx2:u32.8-or (sb-simd-avx2:s32.8> vlow blk)
+                                                                                      (sb-simd-avx2:s32.8> blk vhigh)))
+                       do (cond
+                            ((= outside #xff)
+                             (setf run 0))
+                            ((zerop outside)
+                             (let ((next-run (+ run 8)))
+                               (declare (type fixnum next-run))
+                               (when (>= next-run min-len)
+                                 (return-from are-vector-probe-run-body
+                                   (values (- index run) index)))
+                               (setf run next-run)))
+                            (t
+                             (let ((lead (are-mask-ctz outside)))
+                               (declare (type fixnum lead))
+                               (when (>= (+ run lead) min-len)
+                                 (return-from are-vector-probe-run-body
+                                   (values (- index run) index))))
+                             (when (< min-len 8)
+                               (let ((m (logxor #xff outside))
+                                     (bit-pos 0))
+                                 (declare (type (unsigned-byte 32) m) (type fixnum bit-pos))
+                                 (loop while (plusp m)
+                                       for tz of-type fixnum = (are-mask-ctz m)
+                                       do (incf bit-pos tz)
+                                          (setf m (ash m (- tz)))
+                                          (let* ((inv (logand #xff (lognot m)))
+                                                 (ones (if (zerop inv) (- 8 bit-pos) (are-mask-ctz inv))))
+                                            (declare (type fixnum ones))
+                                            (when (>= ones min-len)
+                                              (return-from are-vector-probe-run-body
+                                                (values (+ index bit-pos) index)))
+                                            (incf bit-pos ones)
+                                            (setf m (if (>= ones 8) 0 (ash m (- ones))))))))
+                             (setf run (- 8 (integer-length outside)))))
+                          (incf index 8)
+                       finally (return (values nil index run)))))))))
+    (sb-simd-avx:vzeroupper)))
+
+(defun are-vector-probe-wide-teddy2 (text start end lo0 hi0 lo1 hi1)
+  "Return the first offset in [START, END) matching a 2-char Teddy nibble-LUT on low bytes
+of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (1- (LENGTH TEXT))."
+  (declare (type (simple-array character (*)) text) (type fixnum start end)
+           (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1))
+  (let ((tbl *are-byte-broadcast-table*)
+        (u32-4 *are-u32-4-table*)
+        (lowbyte *are-u32-lowbyte-table*))
+    (multiple-value-prog1
+        (block are-vector-probe-wide-teddy2-body
+          (sb-sys:with-pinned-objects (text lo0 hi0 lo1 hi1 tbl u32-4 lowbyte)
+            (let* ((data (sb-sys:vector-sap text))
+                   (tsap (sb-sys:vector-sap tbl))
+                   (vlo0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo0) 0))
+                   (vhi0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi0) 0))
+                   (vlo1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo1) 0))
+                   (vhi1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi1) 0))
+                   (shift4 (sb-simd-avx2:u32.8-sap-ref (sb-sys:vector-sap u32-4) 0))
+                   (lmask (sb-simd-avx2:u32.8-sap-ref (sb-sys:vector-sap lowbyte) 0))
+                   (nibble (are-u8-vec tsap #x0f))
+                   (zero (sb-simd-avx2:u32.8! (are-u8-vec tsap 0)))
+                   (index start)
+                   (limit2 (- end 16))
+                   (limit1 (- end 8)))
+              (declare (type fixnum index limit2 limit1) (optimize (speed 3) (safety 0)))
+              (flet ((chunk-hit (pos)
+                       (declare (type fixnum pos))
+                       (let* ((boff (the fixnum (ash pos 2)))
+                              (b0 (sb-simd-avx2:u8.32-sap-ref data boff))
+                              (b1 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (+ boff 4))))
+                              (b0-lo (sb-simd-avx2:u8.32-and b0 nibble))
+                              (b0-hi (sb-simd-avx2:u8.32-and
+                                      (sb-simd-avx2:u8.32!
+                                       (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b0) shift4))
+                                      nibble))
+                              (b1-lo (sb-simd-avx2:u8.32-and b1 nibble))
+                              (b1-hi (sb-simd-avx2:u8.32-and
+                                      (sb-simd-avx2:u8.32!
+                                       (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b1) shift4))
+                                      nibble))
+                              (m0 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo0 b0-lo)
+                                                          (sb-simd-avx2:u8.32-shuffle vhi0 b0-hi)))
+                              (m1 (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-shuffle vlo1 b1-lo)
+                                                          (sb-simd-avx2:u8.32-shuffle vhi1 b1-hi))))
+                         (sb-simd-avx2:u32.8-and (sb-simd-avx2:u32.8! (sb-simd-avx2:u8.32-and m0 m1)) lmask))))
+                (declare (inline chunk-hit))
+                (loop while (<= index limit2)
+                      for h0 = (chunk-hit index)
+                      for h1 = (chunk-hit (the fixnum (+ index 8)))
+                      for combined of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u32.8-movemask
+                                                               (sb-simd-avx2:u32.8= (sb-simd-avx2:u32.8-or h0 h1) zero))
+                      when (/= combined #xff)
+                        do (let ((m0 (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h0 zero)))))
+                             (declare (type (unsigned-byte 32) m0))
+                             (when (plusp m0)
+                               (return-from are-vector-probe-wide-teddy2-body
+                                 (values (+ index (are-mask-ctz m0)) index))))
+                           (let ((m1 (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h1 zero)))))
+                             (declare (type (unsigned-byte 32) m1))
+                             (return-from are-vector-probe-wide-teddy2-body
+                               (values (+ index 8 (are-mask-ctz m1)) (+ index 8))))
+                      do (incf index 16))
+                (loop while (<= index limit1)
+                      for h = (chunk-hit index)
+                      for mask of-type (unsigned-byte 32) =
+                                                          (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h zero)))
+                      when (plusp mask)
+                        return (values (+ index (are-mask-ctz mask)) index)
+                      do (incf index 8)
+                      finally (return (values nil index)))))))
+      (sb-simd-avx:vzeroupper))))
+
+(defun are-vector-probe-char (text start end code)
+  "Return the first offset in [START, END) where (CHAR-CODE (CHAR TEXT i)) = CODE, or NIL.
+Uses pure-VEX AVX2 on both SIMPLE-BASE-STRING and (SIMPLE-ARRAY CHARACTER (*)),
+handling the scalar tail inline for minimal per-line overhead."
+  (declare (type simple-string text) (type fixnum start end)
+           (type (unsigned-byte 32) code)
+           (optimize (speed 3) (safety 0)))
+  (multiple-value-prog1
+      (block are-vector-probe-char-body
+        (etypecase text
+          (simple-base-string
+           (when (>= code 256) (return-from are-vector-probe-char-body nil))
+           (let ((tbl *are-byte-broadcast-table*)
+                 (index start))
+             (declare (type fixnum index))
+             (when (<= index (- end 32))
+               (sb-sys:with-pinned-objects (text tbl)
+                 (let* ((data (sb-sys:vector-sap text))
+                        (v0 (are-s8-vec (sb-sys:vector-sap tbl) code))
+                        (limit1 (- end 32)))
+                   (declare (type fixnum limit1))
+                   (loop while (<= index limit1)
+                         for m of-type (unsigned-byte 32) =
+                                                          (sb-simd-avx2:u8.32-movemask
+                                                           (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref data index) v0))
+                         when (plusp m)
+                           do (return-from are-vector-probe-char-body (+ index (are-mask-ctz m)))
+                         do (incf index 32)))))
+             (loop for p of-type fixnum from index below end
+                   when (= (char-code (char text p)) code)
+                     return p)))
+          ((simple-array character (*))
+           (let ((index start))
+             (declare (type fixnum index))
+             (when (<= index (- end 8))
+               (let ((buf (make-array 4 :element-type '(unsigned-byte 64))))
+                 (declare (dynamic-extent buf))
+                 (are-fill-s32-slot buf 0 code)
+                 (sb-sys:with-pinned-objects (text buf)
+                   (let* ((data (sb-sys:vector-sap text))
+                          (v0 (sb-simd-avx2:s32.8-sap-ref (sb-sys:vector-sap buf) 0))
+                          (limit4 (- end 32))
+                          (limit1 (- end 8)))
+                     (declare (type fixnum limit4 limit1))
+                     (loop while (<= index limit4)
+                           for m0 = (sb-simd-avx2:s32.8= (sb-simd-avx2:s32.8-sap-ref data index) v0)
+                           for m1 = (sb-simd-avx2:s32.8= (sb-simd-avx2:s32.8-sap-ref data (the fixnum (+ index 8))) v0)
+                           for m2 = (sb-simd-avx2:s32.8= (sb-simd-avx2:s32.8-sap-ref data (the fixnum (+ index 16))) v0)
+                           for m3 = (sb-simd-avx2:s32.8= (sb-simd-avx2:s32.8-sap-ref data (the fixnum (+ index 24))) v0)
+                           when (plusp (sb-simd-avx2:u32.8-movemask
+                                        (sb-simd-avx2:u32.8-or (sb-simd-avx2:u32.8-or m0 m1)
+                                                               (sb-simd-avx2:u32.8-or m2 m3))))
+                             do (let ((b0 (sb-simd-avx2:u32.8-movemask m0)))
+                                  (when (plusp b0) (return-from are-vector-probe-char-body (+ index (are-mask-ctz b0)))))
+                                (let ((b1 (sb-simd-avx2:u32.8-movemask m1)))
+                                  (when (plusp b1) (return-from are-vector-probe-char-body (+ index 8 (are-mask-ctz b1)))))
+                                (let ((b2 (sb-simd-avx2:u32.8-movemask m2)))
+                                  (when (plusp b2) (return-from are-vector-probe-char-body (+ index 16 (are-mask-ctz b2)))))
+                                (let ((b3 (sb-simd-avx2:u32.8-movemask m3)))
+                                  (return-from are-vector-probe-char-body (+ index 24 (are-mask-ctz b3))))
+                           do (incf index 32))
+                     (loop while (<= index limit1)
+                           for m of-type (unsigned-byte 32) =
+                                                            (sb-simd-avx2:u32.8-movemask
+                                                             (sb-simd-avx2:s32.8= (sb-simd-avx2:s32.8-sap-ref data index) v0))
+                           when (plusp m)
+                             do (return-from are-vector-probe-char-body (+ index (are-mask-ctz m)))
+                           do (incf index 8))))))
+             (loop for p of-type fixnum from index below end
+                   when (= (char-code (char text p)) code)
+                     return p)))))
+    (sb-simd-avx:vzeroupper)))
+
+(defun are-vector-probe-wide-teddy3 (text start end lo0 hi0 lo1 hi1 lo2 hi2)
+  "Return the first offset in [START, END) matching a 3-char Teddy nibble-LUT on low bytes
+of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (- (LENGTH TEXT) 2)."
+  (declare (type (simple-array character (*)) text) (type fixnum start end)
+           (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1 lo2 hi2))
+  (let ((tbl *are-byte-broadcast-table*)
+        (u32-4 *are-u32-4-table*)
+        (lowbyte *are-u32-lowbyte-table*))
+    (multiple-value-prog1
+        (block are-vector-probe-wide-teddy3-body
+          (sb-sys:with-pinned-objects (text lo0 hi0 lo1 hi1 lo2 hi2 tbl u32-4 lowbyte)
+            (let* ((data (sb-sys:vector-sap text))
+                   (tsap (sb-sys:vector-sap tbl))
+                   (vlo0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo0) 0))
+                   (vhi0 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi0) 0))
+                   (vlo1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo1) 0))
+                   (vhi1 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi1) 0))
+                   (vlo2 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap lo2) 0))
+                   (vhi2 (sb-simd-avx2:u8.32-sap-ref (sb-sys:vector-sap hi2) 0))
+                   (shift4 (sb-simd-avx2:u32.8-sap-ref (sb-sys:vector-sap u32-4) 0))
+                   (lmask (sb-simd-avx2:u32.8-sap-ref (sb-sys:vector-sap lowbyte) 0))
+                   (nibble (are-u8-vec tsap #x0f))
+                   (zero (sb-simd-avx2:u32.8! (are-u8-vec tsap 0)))
+                   (index start)
+                   (limit2 (- end 16))
+                   (limit1 (- end 8)))
+              (declare (type fixnum index limit2 limit1) (optimize (speed 3) (safety 0)))
+              (flet ((chunk-hit (pos)
+                       (declare (type fixnum pos))
+                       (let* ((boff (the fixnum (ash pos 2)))
+                              (b0 (sb-simd-avx2:u8.32-sap-ref data boff))
+                              (b1 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (+ boff 4))))
+                              (b2 (sb-simd-avx2:u8.32-sap-ref data (the fixnum (+ boff 8))))
+                              (m0 (sb-simd-avx2:u8.32-and
+                                   (sb-simd-avx2:u8.32-shuffle vlo0 (sb-simd-avx2:u8.32-and b0 nibble))
+                                   (sb-simd-avx2:u8.32-shuffle vhi0
+                                                               (sb-simd-avx2:u8.32-and
+                                                                (sb-simd-avx2:u8.32! (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b0) shift4))
+                                                                nibble))))
+                              (m1 (sb-simd-avx2:u8.32-and
+                                   (sb-simd-avx2:u8.32-shuffle vlo1 (sb-simd-avx2:u8.32-and b1 nibble))
+                                   (sb-simd-avx2:u8.32-shuffle vhi1
+                                                               (sb-simd-avx2:u8.32-and
+                                                                (sb-simd-avx2:u8.32! (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b1) shift4))
+                                                                nibble))))
+                              (m2 (sb-simd-avx2:u8.32-and
+                                   (sb-simd-avx2:u8.32-shuffle vlo2 (sb-simd-avx2:u8.32-and b2 nibble))
+                                   (sb-simd-avx2:u8.32-shuffle vhi2
+                                                               (sb-simd-avx2:u8.32-and
+                                                                (sb-simd-avx2:u8.32! (sb-simd-avx2:u32.8-shiftr (sb-simd-avx2:u32.8! b2) shift4))
+                                                                nibble)))))
+                         (sb-simd-avx2:u32.8-and
+                          (sb-simd-avx2:u32.8! (sb-simd-avx2:u8.32-and (sb-simd-avx2:u8.32-and m0 m1) m2))
+                          lmask))))
+                (declare (inline chunk-hit))
+                (loop while (<= index limit2)
+                      for h0 = (chunk-hit index)
+                      for h1 = (chunk-hit (the fixnum (+ index 8)))
+                      for combined of-type (unsigned-byte 32) =
+                                                              (sb-simd-avx2:u32.8-movemask
+                                                               (sb-simd-avx2:u32.8= (sb-simd-avx2:u32.8-or h0 h1) zero))
+                      when (/= combined #xff)
+                        do (let ((m0 (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h0 zero)))))
+                             (declare (type (unsigned-byte 32) m0))
+                             (when (plusp m0)
+                               (return-from are-vector-probe-wide-teddy3-body
+                                 (values (+ index (are-mask-ctz m0)) index))))
+                           (let ((m1 (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h1 zero)))))
+                             (declare (type (unsigned-byte 32) m1))
+                             (return-from are-vector-probe-wide-teddy3-body
+                               (values (+ index 8 (are-mask-ctz m1)) (+ index 8))))
+                      do (incf index 16))
+                (loop while (<= index limit1)
+                      for h = (chunk-hit index)
+                      for mask of-type (unsigned-byte 32) =
+                                                          (logxor #xff (sb-simd-avx2:u32.8-movemask (sb-simd-avx2:u32.8= h zero)))
+                      when (plusp mask)
+                        return (values (+ index (are-mask-ctz mask)) index)
+                      do (incf index 8)
+                      finally (return (values nil index)))))))
+      (sb-simd-avx:vzeroupper))))
+
 (defun are-install-vector-probe ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
   (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
@@ -578,7 +1199,12 @@ characters for the displaced loads. Return the first match or the scalar tail."
           *are-vector-probe-two-triples* (when supported #'are-vector-probe-two-triples)
           *are-vector-probe-teddy2* (when supported #'are-vector-probe-teddy2)
           *are-vector-probe-short-teddy2* (when supported #'are-vector-probe-short-teddy2)
-          *are-vector-probe-range-lit* (when supported #'are-vector-probe-range-lit))))
+          *are-vector-probe-range-lit* (when supported #'are-vector-probe-range-lit)
+          *are-vector-probe-chars8* (when supported #'are-vector-probe-chars8)
+          *are-vector-probe-run* (when supported #'are-vector-probe-run)
+          *are-vector-probe-wide-teddy2* (when supported #'are-vector-probe-wide-teddy2)
+          *are-vector-probe-wide-teddy3* (when supported #'are-vector-probe-wide-teddy3)
+          *are-vector-probe-char* (when supported #'are-vector-probe-char))))
 
 (are-install-vector-probe)
 ;; Recheck the runtime flag if an image is started on another CPU.

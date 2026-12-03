@@ -119,7 +119,25 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-range-lit* nil
   "The optional AVX2 range+literal pair scanner, installed only on a CPU that supports it.")
 
-(declaim (type (or null function) *are-vector-probe-range-lit*))
+(defvar *are-vector-probe-chars8* nil
+  "Optional AVX2 probe for up to 8 codepoints (base and wide strings, optional ASCII fold).")
+
+(defvar *are-vector-probe-run* nil
+  "Optional AVX2 probe for a contiguous run of >= MIN-LEN chars in [LOW, HIGH].")
+
+(defvar *are-vector-probe-wide-teddy2* nil
+  "Optional 2-char AVX2 Teddy nibble-LUT scanner for (SIMPLE-ARRAY CHARACTER (*)).")
+
+(defvar *are-vector-probe-wide-teddy3* nil
+  "Optional 3-char AVX2 Teddy nibble-LUT scanner for (SIMPLE-ARRAY CHARACTER (*)).")
+
+(defvar *are-vector-probe-char* nil
+  "Optional AVX2 single-char finder for short-to-long base and wide strings.")
+
+(declaim (type (or null function) *are-vector-probe-range-lit*
+               *are-vector-probe-chars8* *are-vector-probe-run*
+               *are-vector-probe-wide-teddy2* *are-vector-probe-wide-teddy3*
+               *are-vector-probe-char*))
 
 (declaim (type (or null function) *are-vector-probe-teddy2* *are-vector-probe-short-teddy2*))
 
@@ -396,6 +414,76 @@ or NIL."
                           (check-block last-word (* (- index last-word) 8))))))))
   nil)
 
+;;; Approximate English/ASCII character frequency ranks (lower = rarer), modeled
+;;; on memchr::memmem's byte frequency table. Non-ASCII characters are ranked
+;;; rarest (0) since they are sparse in mixed text and uniform in single-script text.
+(declaim (type (simple-array (unsigned-byte 8) (128)) *are-ascii-freq-rank*))
+(defvar *are-ascii-freq-rank*
+  (let ((table (make-array 128 :element-type '(unsigned-byte 8) :initial-element 20)))
+    ;; Space and common punctuation
+    (setf (aref table 32) 255  ; space
+          (aref table 10) 240  ; newline
+          (aref table 13) 180
+          (aref table 9)  170
+          (aref table 46) 150  ; .
+          (aref table 44) 150  ; ,
+          (aref table 45) 140  ; -
+          (aref table 39) 130  ; '
+          (aref table 34) 120) ; "
+    ;; Digits
+    (loop for c from 48 to 57 do (setf (aref table c) 110))
+    ;; Lowercase letters (approximate English frequency; rare lowercase letters
+    ;; like z/q/x/j/k are rarer than common sentence-initial uppercase letters).
+    (loop for (ch . rank) in '((#\e . 250) (#\t . 245) (#\a . 240) (#\o . 235)
+                               (#\i . 230) (#\n . 225) (#\s . 220) (#\h . 215)
+                               (#\r . 210) (#\d . 200) (#\l . 195) (#\c . 185)
+                               (#\u . 180) (#\m . 175) (#\w . 170) (#\f . 165)
+                               (#\g . 160) (#\y . 155) (#\p . 150) (#\b . 145)
+                               (#\v . 105) (#\k . 65)  (#\j . 55)  (#\x . 50)
+                               (#\q . 45)  (#\z . 40))
+          do (setf (aref table (char-code ch)) rank))
+    ;; Uppercase letters are much rarer than lowercase in prose
+    (loop for (ch . rank) in '((#\T . 85) (#\A . 82) (#\S . 80) (#\I . 78)
+                               (#\O . 75) (#\H . 72) (#\W . 70) (#\C . 68)
+                               (#\M . 66) (#\P . 64) (#\B . 62) (#\E . 60)
+                               (#\N . 58) (#\R . 56) (#\D . 54) (#\F . 52)
+                               (#\L . 50) (#\G . 48) (#\U . 46) (#\Y . 44)
+                               (#\K . 42) (#\V . 40) (#\J . 38) (#\Q . 36)
+                               (#\X . 34) (#\Z . 32))
+          do (setf (aref table (char-code ch)) rank))
+    table))
+
+(declaim (inline are-char-freq-rank))
+(defun are-char-freq-rank (char fold)
+  (declare (type character char) (optimize (speed 3) (safety 0)))
+  (let* ((c (if fold (are-fold-c char) char))
+         (code (char-code c)))
+    (if (< code 128)
+        (aref *are-ascii-freq-rank* code)
+        10)))
+
+(defun are-literal-rare-pair (pattern first last fold)
+  "Pick two distinct offsets POS0 (rarest) and POS1 (second rarest) in [0, LAST-FIRST)."
+  (declare (type simple-string pattern) (type fixnum first last)
+           (optimize (speed 3)))
+  (let* ((width (- last first))
+         (pos0 0)
+         (rank0 (are-char-freq-rank (char pattern first) fold))
+         (pos1 (1- width))
+         (rank1 (are-char-freq-rank (char pattern (1- last)) fold)))
+    (declare (type fixnum width pos0 pos1) (type (unsigned-byte 8) rank0 rank1))
+    (when (< rank1 rank0)
+      (rotatef pos0 pos1)
+      (rotatef rank0 rank1))
+    (loop for offset of-type fixnum from 1 below (1- width)
+          for rank of-type (unsigned-byte 8) = (are-char-freq-rank (char pattern (+ first offset)) fold)
+          do (cond ((< rank rank0)
+                    (setf pos1 pos0 rank1 rank0
+                          pos0 offset rank0 rank))
+                   ((< rank rank1)
+                    (setf pos1 offset rank1 rank))))
+    (values pos0 pos1)))
+
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))
   "Return the half-open character offsets of a literal match, or NIL."
@@ -419,43 +507,60 @@ or NIL."
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
                          (uppercase (are-leading-uppercase leading ,fold))
-                         (pair-p (and seek-p (>= width 2) *are-vector-probe-pair*))
-                         (last-char (when pair-p (char pattern (1- last))))
-                         (trailing (when pair-p (if ,fold (are-fold-c last-char) last-char)))
-                         (c0 (char-code leading))
-                         (c1 (if trailing (char-code trailing) 0))
-                         (fold0 (and ,fold (<= 97 c0 122)))
-                         (fold1 (and ,fold (<= 97 c1 122)))
-                         (delta (1- width)))
-                    (declare (type (unsigned-byte 32) c0 c1) (type fixnum delta))
-                    (loop for offset of-type fixnum from start to limit
-                          do (when (and poll (zerop (logand offset 4095))) (funcall poll))
-                          when (and (if pair-p
-                                        (let ((a (char-code (char text offset)))
-                                              (b (char-code (char text (the fixnum (+ offset delta))))))
-                                          (or (and (if fold0 (= (logior a 32) c0) (= a c0))
-                                                   (if fold1 (= (logior b 32) c1) (= b c1)))
-                                              (setf offset
-                                                    (or (are-seek-literal-pair text (1+ offset) (1+ limit)
-                                                                               c0 c1 delta fold0 fold1 poll)
-                                                        (return)))))
-                                        (or (not (are-leading-literal-miss-p (char text offset)
+                         (pair-p (and seek-p (>= width 2) *are-vector-probe-pair*)))
+                    (if pair-p
+                        (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last ,fold)
+                          (declare (type fixnum pos0 pos1))
+                          (let* ((ch0 (char pattern (+ first pos0)))
+                                 (ch1 (char pattern (+ first pos1)))
+                                 (c0 (char-code (if ,fold (are-fold-c ch0) ch0)))
+                                 (c1 (char-code (if ,fold (are-fold-c ch1) ch1)))
+                                 (fold0 (and ,fold (<= 97 c0 122)))
+                                 (fold1 (and ,fold (<= 97 c1 122)))
+                                 (delta (- pos1 pos0)))
+                            (declare (type (unsigned-byte 32) c0 c1) (type fixnum delta))
+                            (loop for offset of-type fixnum from start to limit
+                                  do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+                                  when (and (let ((a (char-code (char text (the fixnum (+ offset pos0)))))
+                                                  (b (char-code (char text (the fixnum (+ offset pos1))))))
+                                              (or (and (if fold0 (= (logior a 32) c0) (= a c0))
+                                                       (if fold1 (= (logior b 32) c1) (= b c1)))
+                                                  (let ((hit (are-seek-literal-pair
+                                                              text
+                                                              (the fixnum (+ offset 1 pos0))
+                                                              (the fixnum (+ limit 1 pos0))
+                                                              c0 c1 delta fold0 fold1 poll)))
+                                                    (unless hit (return))
+                                                    (setf offset (the fixnum (- (the fixnum hit) pos0))))))
+                                            ,(if fold
+                                                 `(loop for index of-type fixnum from first below last
+                                                        for target of-type fixnum from offset
+                                                        for expected = (char pattern index)
+                                                        for actual = (char text target)
+                                                        always (char= (are-fold-c expected) (are-fold-c actual)))
+                                                 `(loop for index of-type fixnum from first below last
+                                                        for target of-type fixnum from offset
+                                                        always (char= (char pattern index) (char text target)))))
+                                    return (values offset (the fixnum (+ offset width))))))
+                        (loop for offset of-type fixnum from start to limit
+                              do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+                              when (and (or (not (are-leading-literal-miss-p (char text offset)
                                                                              leading nil uppercase))
                                             (and seek-p
                                                  (setf offset
                                                        (or (are-seek-literal leading text (1+ offset)
                                                                              (1+ limit) poll nil uppercase)
-                                                           (return))))))
-                                    ,(if fold
-                                         `(loop for index of-type fixnum from (1+ first) below (if pair-p (1- last) last)
-                                                for target of-type fixnum from (1+ offset)
-                                                for expected = (char pattern index)
-                                                for actual = (char text target)
-                                                always (char= (are-fold-c expected) (are-fold-c actual)))
-                                         `(loop for index of-type fixnum from (1+ first) below (if pair-p (1- last) last)
-                                                for target of-type fixnum from (1+ offset)
-                                                always (char= (char pattern index) (char text target)))))
-                            return (values offset (the fixnum (+ offset width))))))
+                                                           (return)))))
+                                        ,(if fold
+                                             `(loop for index of-type fixnum from (1+ first) below last
+                                                    for target of-type fixnum from (1+ offset)
+                                                    for expected = (char pattern index)
+                                                    for actual = (char text target)
+                                                    always (char= (are-fold-c expected) (are-fold-c actual)))
+                                             `(loop for index of-type fixnum from (1+ first) below last
+                                                    for target of-type fixnum from (1+ offset)
+                                                    always (char= (char pattern index) (char text target)))))
+                                return (values offset (the fixnum (+ offset width)))))))
                (dispatch ()
                  '(if ignore-case (scan t) (scan nil))))
       (etypecase text
