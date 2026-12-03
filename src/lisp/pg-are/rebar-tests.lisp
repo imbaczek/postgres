@@ -306,6 +306,24 @@
                     "volatile int v = 0;"))
       (assert (null (scan scanner (coerce text 'simple-base-string)))))))
 
+(defun test-swar-sliced-fingerprints ()
+  (when pg-are::*are-swar-probe-pair*
+    (let ((text (make-string 86 :element-type 'base-char :initial-element #\x)))
+      (loop for index from 4 below 80 by 7 do (setf (char text index) #\A))
+      (setf (char text 80) #\! (char text 81) #\A)
+      (assert (eql 81 (pg-are::are-seek-literal-pair
+                       text 4 82 (char-code #\a) (char-code #\!) -1 t nil nil)))
+      (assert (null (pg-are::are-seek-literal-pair
+                     text 4 81 (char-code #\a) (char-code #\!) -1 t nil nil)))))
+  (when pg-are::*are-swar-probe-teddy2*
+    (let ((pattern (pg-are:compile-pattern "(?i)Amber|Brown|Clear|Dark" :capture nil)))
+      (dolist (width '(16 17 31 32 63 64 127 128 255 256 271))
+        (let ((text (make-string width :element-type 'base-char :initial-element #\x)))
+          (replace text "BxCl" :start1 0)
+          (assert (null (pg-are:match-p pattern text)))
+          (replace text "dARk" :start1 (- width 4))
+          (assert (pg-are:match-p pattern text)))))))
+
 (defun run-rebar-tests ()
   (test-rebar-collation-and-escapes)
   (test-rebar-large-alternations)
@@ -317,4 +335,5 @@
   (test-vector-probe-edge-cases)
   (test-c-source-fast-paths)
   (test-probe-char-sliced-tails)
+  (test-swar-sliced-fingerprints)
   t)

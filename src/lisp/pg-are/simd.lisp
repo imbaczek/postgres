@@ -1217,10 +1217,13 @@ of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (- (LENG
           count)
       (sb-simd-avx:vzeroupper))))
 
-(defun are-install-vector-probe ()
+(defun are-avx2-supported-p ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
-  (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
-         (supported (and address (plusp (sb-sys:sap-ref-32 (sb-sys:int-sap address) 0)))))
+  (let ((address (sb-sys:find-foreign-symbol-address "avx2_supported")))
+    (and address (plusp (sb-sys:sap-ref-32 (sb-sys:int-sap address) 0)))))
+
+(defun are-install-vector-probe ()
+  (let ((supported (are-avx2-supported-p)))
     (setf *are-vector-probe* (when supported #'are-vector-probe)
           *are-vector-probe-fixed-ranges* (when supported #'are-vector-probe-fixed-ranges)
           *are-vector-match-fixed-prefix* (when supported #'are-vector-match-fixed-prefix)

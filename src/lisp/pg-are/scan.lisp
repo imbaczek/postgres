@@ -2151,13 +2151,25 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
            (type (simple-array (unsigned-byte 32) (256)) accept)
            (type function fallback)
            (optimize (speed 3)))
-  (lambda (text start end)
-    (let ((probe *are-vector-collect-char*))
-      (if (and probe (typep text 'simple-base-string)
-               (typep start 'fixnum) (typep end 'fixnum)
-               (<= 0 start end (length text)))
-          (run-captured-fields text start end probe separator count checks accept)
-          (funcall fallback text start end)))))
+  (let ((required 0) (single 0) (classes 0))
+    ;; The short scanner tests field widths together. A singleton also
+    ;; requires a nonempty field, as do the lower bounds of + repetitions.
+    (loop for check across checks
+          for bit = (ash 1 (logand check 31))
+          do (when (logtest #x60 check) (setf required (logior required bit)))
+             (when (logbitp 5 check) (setf single (logior single bit)))
+             (when (logbitp 7 check) (setf classes (logior classes bit))))
+    (lambda (text start end)
+      (let ((probe *are-vector-collect-char*)
+            (short *are-vector-scan-short-fields*))
+        (cond
+          ((not (and probe (typep text 'simple-base-string)
+                     (typep start 'fixnum) (typep end 'fixnum)
+                     (<= 0 start end (length text))))
+           (funcall fallback text start end))
+          ((and short (<= 32 (- end start) 63))
+           (funcall short text start end separator count required single classes accept))
+          (t (run-captured-fields text start end probe separator count checks accept)))))))
 
 (defun make-lazy-scan-fallback (build)
   ;; Publish the fallback once, after it is fully built, for concurrent scans.

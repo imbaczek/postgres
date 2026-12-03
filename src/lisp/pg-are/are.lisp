@@ -102,6 +102,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-pair* nil
   "The optional dual-offset vector scanner, installed only on a CPU that supports it.")
 
+(defvar *are-swar-probe-pair* nil
+  "Optional dual-offset probe for base strings.")
+
 (defvar *are-vector-probe-bytes8* nil
   "The optional 8-byte set vector scanner, installed only on a CPU that supports it.")
 
@@ -133,19 +136,22 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (defvar *are-vector-collect-char* nil)
 
+(defvar *are-vector-scan-short-fields* nil
+  "Optional AVX2/BMI2 scanner for captured fields in a short byte string.")
+
 (defvar *are-vector-probe-char* nil
   "Optional AVX2 single-char finder for short-to-long base and wide strings.")
 
 (declaim (type (or null function) *are-vector-probe-range-lit*
                *are-vector-probe-chars8* *are-vector-probe-run*
                *are-vector-probe-wide-teddy2* *are-vector-probe-wide-teddy3*
-               *are-vector-probe-char* *are-vector-collect-char*))
+               *are-vector-probe-char* *are-vector-collect-char* *are-vector-scan-short-fields*))
 
 (declaim (type (or null function) *are-vector-probe-teddy2* *are-vector-probe-short-teddy2*))
 
 (declaim (type (or null function) *are-vector-probe-two-triples*))
 
-(declaim (type (or null function) *are-vector-probe-pair*))
+(declaim (type (or null function) *are-vector-probe-pair* *are-swar-probe-pair*))
 
 (declaim (type (or null function) *are-vector-probe-literals*))
 
@@ -229,7 +235,8 @@ or NIL."
   (declare (type simple-string text) (type fixnum start end delta)
            (type (unsigned-byte 32) c0 c1) (type (or null function) poll)
            (optimize (speed 3)))
-  (let* ((probe *are-vector-probe-pair*)
+  (let* ((probe (or *are-vector-probe-pair*
+                    (and (typep text 'simple-base-string) *are-swar-probe-pair*)))
          (use-probe (and probe
                          (or (not (typep text 'simple-base-string))
                              (and (< c0 256) (< c1 256))))))
@@ -309,19 +316,31 @@ or NIL."
                                   (= (char-code (char text (the fixnum (+ idx db)))) b2)))
                       return idx)))))))
 
-(defun are-seek-teddy2 (text start end lo0 hi0 lo1 hi1 poll)
+(defvar *are-swar-probe-teddy2* nil
+  "Optional SWAR two-byte fingerprint scanner using the complete prefix plan.")
+
+(declaim (type (or null function) *are-swar-probe-teddy2*))
+
+(defun are-seek-teddy2 (text start end tables poll)
   "Seek the first offset in [START, END) matching a 2-byte Teddy nibble-LUT fingerprint."
   (declare (type simple-string text) (type fixnum start end)
-           (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1)
+           (type simple-vector tables)
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((probe *are-vector-probe-teddy2*)
+         (swar *are-swar-probe-teddy2*)
+         (lo0 (svref tables 0)) (hi0 (svref tables 1))
+         (lo1 (svref tables 2)) (hi1 (svref tables 3))
          (scan-end (min (1- end) (the fixnum (1- (length text))))))
-    (declare (type fixnum scan-end))
+    (declare (type fixnum scan-end)
+             (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1)
+             (ignorable swar))
     (when (<= scan-end start) (return-from are-seek-teddy2 nil))
     (are-seek-chunks (text start scan-end poll
                            :position-var position :limit-var limit :tail-var tail
-                           :probe-cond (and probe (typep text 'simple-base-string))
-                           :probe-call (funcall (the function probe) text position limit lo0 hi0 lo1 hi1))
+                           :probe-cond (and (or probe swar) (typep text 'simple-base-string))
+                           :probe-call (if probe
+                                           (funcall probe text position limit lo0 hi0 lo1 hi1)
+                                           (funcall (the function swar) text position limit tables)))
       (loop for idx of-type fixnum from tail below limit
             for a = (char-code (char text idx))
             for b = (char-code (char text (the fixnum (1+ idx))))
@@ -1618,7 +1637,9 @@ Return its width and anchors, or NIL if another matcher must handle it."
                                do (return-from are-fixed-find-core (values offset (the fixnum (+ offset width))))))
                   until (= chunk-end candidate-end))
             (return-from are-fixed-find-core nil)))
-        (let* ((pair-p (and (>= lit2-pos 0) *are-vector-probe-pair*))
+        (let* ((pair-p (and (>= lit2-pos 0)
+                            (or *are-vector-probe-pair*
+                                (and (typep text 'simple-base-string) *are-swar-probe-pair*))))
                (leading (when (>= lit1-pos 0) (code-char lit1-code)))
                (uppercase (are-leading-uppercase leading fold))
                (fold0 (and pair-p fold (<= 97 lit1-code 122)))

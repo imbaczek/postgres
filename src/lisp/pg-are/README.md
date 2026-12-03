@@ -80,31 +80,33 @@ uses the same x86-64 host with AVX2 disabled.
 
 | Suite | Cases | Within 2× | Worst ratio |
 |---|---:|---:|---:|
-| AVX2, 10 MiB fixtures | 21 | 21 | 1.66× |
-| AVX2, checked-in holdouts | 12 | 12 | 1.68× |
-| AVX2, real-text rows | 8 | 8 | 1.71× |
-| AVX2, PostgreSQL C-source rows | 4 | 4 | 1.22× |
-| SWAR, checked-in fixtures and holdouts | 33 | 26 | 7.97× |
+| AVX2, 10 MiB fixtures | 21 | 21 | 1.67× |
+| AVX2, checked-in holdouts | 12 | 12 | 1.69× |
+| AVX2, real-text rows | 8 | 8 | 1.49× |
+| AVX2, PostgreSQL C-source rows | 4 | 4 | 1.23× |
+| SWAR, checked-in fixtures and holdouts | 33 | 33 | 1.98× |
+| SWAR, real-text rows | 8 | 8 | 1.93× |
+| SWAR, PostgreSQL C-source rows | 4 | 4 | 1.26× |
 
 The real-text samples use CPython and Rust source, log lines, and UnicodeData
 records from the pinned Rebar checkout. The C-source samples use PostgreSQL
 backend source. The additional samples compare Boolean results or all capture
-spans before timing. Times below are median nanoseconds per row.
+spans before timing. AVX2 times below are median nanoseconds per row.
 
 | Case | Rows | pg-are | Rust regex | PCRE2 JIT | Ratio |
 |---|---:|---:|---:|---:|---:|
-| `rust-error-macro` | 213,755 | 30.51 | 25.85 | 30.13 | 1.18× |
-| `python-decorator` | 760,159 | 17.40 | 28.25 | 15.67 | 1.11× |
-| `python-f-string` | 760,159 | 25.11 | 34.09 | 17.32 | 1.45× |
-| `python-def` | 760,159 | 30.85 | 43.10 | 22.23 | 1.39× |
-| `rust-test-attribute` | 213,755 | 20.14 | 31.52 | 16.45 | 1.22× |
-| `rebar-ruff` | 760,159 | 34.21 | 23.00 | 67.08 | 1.49× |
-| `rebar-log-5-captures` | 100 | 192.75 | 2225.58 | 134.51 | 1.43× |
-| `rebar-ucd-15-captures` | 34,924 | 114.09 | 161.74 | 66.74 | 1.71× |
-| `c-preprocessor` | 290,288 | 14.57 | 19.78 | 19.02 | 0.77× |
-| `c-call-error` | 290,288 | 26.97 | 24.83 | 22.07 | 1.22× |
-| `c-macro-name` | 290,288 | 20.57 | 23.21 | 19.76 | 1.04× |
-| `c-function-end` | 290,288 | 23.64 | 24.38 | 19.86 | 1.19× |
+| `rust-error-macro` | 213,755 | 31.26 | 25.71 | 30.36 | 1.22× |
+| `python-decorator` | 760,159 | 16.47 | 28.05 | 15.51 | 1.06× |
+| `python-f-string` | 760,159 | 24.98 | 33.77 | 16.81 | 1.49× |
+| `python-def` | 760,159 | 30.16 | 42.71 | 21.86 | 1.38× |
+| `rust-test-attribute` | 213,755 | 19.89 | 31.27 | 16.16 | 1.23× |
+| `rebar-ruff` | 760,159 | 33.56 | 23.78 | 66.71 | 1.41× |
+| `rebar-log-5-captures` | 100 | 186.40 | 2262.69 | 136.51 | 1.37× |
+| `rebar-ucd-15-captures` | 34,924 | 85.10 | 159.96 | 65.90 | 1.29× |
+| `c-preprocessor` | 290,288 | 14.51 | 19.44 | 18.26 | 0.79× |
+| `c-call-error` | 290,288 | 26.20 | 24.49 | 21.36 | 1.23× |
+| `c-macro-name` | 290,288 | 20.19 | 22.80 | 18.49 | 1.09× |
+| `c-function-end` | 290,288 | 22.62 | 23.65 | 18.80 | 1.20× |
 
 ## Large-subject benchmarks
 
