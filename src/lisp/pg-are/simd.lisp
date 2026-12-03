@@ -1186,6 +1186,62 @@ of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (- (LENG
                       finally (return (values nil index)))))))
       (sb-simd-avx:vzeroupper))))
 
+(defmacro are-collect-char-ctz (mask)
+  (let ((ctz (find-symbol "COUNT-TRAILING-ZEROS" "SB-KERNEL")))
+    (if (and ctz (fboundp ctz))
+        `(,ctz (the (integer 1 #xffffffff) ,mask))
+        `(are-mask-ctz ,mask))))
+
+(defun are-vector-collect-char (text start end code offsets limit)
+  ;; Store ordered offsets in [START, END), returning NIL if more than LIMIT
+  ;; are found.  The caller supplies valid bounds and room for LIMIT offsets.
+  ;; The final vector load overlaps the preceding one but masks its old bytes;
+  ;; every load stays within the requested interval.
+  (declare (type simple-base-string text)
+           (type (simple-array fixnum (*)) offsets)
+           (type (unsigned-byte 8) code)
+           (type fixnum start end limit)
+           (optimize (speed 3) (safety 0)))
+  (multiple-value-prog1
+      (block collect-char
+        (let ((table *are-byte-broadcast-table*)
+              (index start)
+              (count 0))
+          (declare (type fixnum index count))
+          (when (>= (- end start) 32)
+            (sb-sys:with-pinned-objects (text table)
+              (let* ((data (sb-sys:vector-sap text))
+                     (byte (are-s8-vec (sb-sys:vector-sap table) code))
+                     (last (- end 32)))
+                (declare (type fixnum last))
+                (flet ((mask-at (base)
+                         (declare (type fixnum base))
+                         (sb-simd-avx2:u8.32-movemask
+                          (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref data base) byte)))
+                       (collect-mask (mask)
+                         (declare (type (unsigned-byte 32) mask))
+                         (let ((next (+ count (logcount mask))))
+                           (declare (type fixnum next))
+                           (when (> next limit) (return-from collect-char nil))
+                           (loop while (< count next)
+                                 do (setf (aref offsets count) (+ index (are-collect-char-ctz mask))
+                                          mask (logand mask (1- mask)))
+                                    (incf count)))))
+                  (declare (inline mask-at collect-mask))
+                  (loop while (<= index last)
+                        do (collect-mask (mask-at index))
+                           (incf index 32))
+                  (when (< index end)
+                    (collect-mask (ash (mask-at last) (the (integer -31 -1) (- last index))))
+                    (setf index end))))))
+          (loop for pos of-type fixnum from index below end
+                when (= (char-code (char text pos)) code)
+                  do (when (= count limit) (return-from collect-char nil))
+                     (setf (aref offsets count) pos)
+                     (incf count))
+          count))
+    (sb-simd-avx:vzeroupper)))
+
 (defun are-install-vector-probe ()
   ;; SBCL's runtime flag includes OS support for saving XMM/YMM state.
   (let* ((address (sb-sys:find-foreign-symbol-address "avx2_supported"))
@@ -1204,7 +1260,8 @@ of (SIMPLE-ARRAY CHARACTER (*)). The caller checks 0 <= START <= END <= (- (LENG
           *are-vector-probe-run* (when supported #'are-vector-probe-run)
           *are-vector-probe-wide-teddy2* (when supported #'are-vector-probe-wide-teddy2)
           *are-vector-probe-wide-teddy3* (when supported #'are-vector-probe-wide-teddy3)
-          *are-vector-probe-char* (when supported #'are-vector-probe-char))))
+          *are-vector-probe-char* (when supported #'are-vector-probe-char)
+          *are-vector-collect-char* (when supported #'are-vector-collect-char))))
 
 (are-install-vector-probe)
 ;; Recheck the runtime flag if an image is started on another CPU.

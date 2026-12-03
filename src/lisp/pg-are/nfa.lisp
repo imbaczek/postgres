@@ -581,6 +581,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (alt-triples nil :type (or null simple-vector) :read-only t)
   (teddy2 nil :type (or null simple-vector) :read-only t)
   (dfa nil :read-only t)
+  (start-probe nil :type (or null simple-vector) :read-only t)
   (start-dfa nil :read-only t)
   (extractable-p nil :read-only t)
   (capture-plan nil :read-only t)
@@ -1637,6 +1638,53 @@ assertion-free greedy NFAs."
         ((simple-array character (*)) (run nil)))))
   nil)
 
+(defun are-leading-exact-code (node)
+  (cond ((typep node '(integer 0 (#.char-code-limit))) node)
+        ((and (consp node) (member (first node) '(:sequence :capture)))
+         (are-leading-exact-code (second node)))))
+
+(defun are-compile-start-probe (tree fold)
+  ;; After BOS, the initial class run cannot consume either possible next
+  ;; literal.  The first character outside that class must therefore be one
+  ;; of those literals on any match.  Other shapes cannot use this probe.
+  (when (and (not fold) (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos))
+    (destructuring-bind (&optional run next following &rest tail) (cddr tree)
+      (declare (ignore tail))
+      (when (and (consp run) (eq (first run) :repeat) (eql (third run) 0) (null (fourth run)))
+        (let ((class (second run)))
+          (when (and (consp class) (eq (first class) :class) (null (second class))
+                     (every (lambda (range) (< (cdr range) (integer-length most-positive-fixnum)))
+                            (third class)))
+            (let* ((optional (and (consp next) (eq (first next) :repeat)
+                                  (eql (third next) 0) (eql (fourth next) 1)))
+                   (first (are-leading-exact-code (if optional (second next) next)))
+                   (other (if optional (are-leading-exact-code following) first))
+                   (mask (loop with bits = 0
+                               for (lo . hi) across (third class)
+                               do (setf bits (logior bits (- (ash 1 (1+ hi)) (ash 1 lo))))
+                               finally (return bits))))
+              (when (and first other (not (logbitp first mask)) (not (logbitp other mask)))
+                (vector mask first other)))))))))
+
+(defun are-start-probe-p (probe text start end)
+  ;; A true result is only a possible match; the matcher still checks it.
+  ;; Reaching END without a character outside the class rules out a match.
+  (declare (type simple-vector probe) (type simple-string text) (type fixnum start end)
+           (ignorable start end) (optimize (speed 3)))
+  (let ((mask (the fixnum (svref probe 0)))
+        (first (the fixnum (svref probe 1)))
+        (other (the fixnum (svref probe 2))))
+    (declare (ignorable mask first other))
+    (macrolet ((probe-loop ()
+                 `(loop for i of-type fixnum from start below end
+                        for code of-type (unsigned-byte 32) = (char-code (char text i))
+                        unless (and (< code (integer-length most-positive-fixnum))
+                                    (logbitp code mask))
+                          return (or (= code first) (= code other)))))
+      (etypecase text
+        (simple-base-string (probe-loop))
+        ((simple-array character (*)) (probe-loop))))))
+
 (defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t) literal-run)
   (let ((states (make-array +are-nfa-states+))
         (count 1)
@@ -1759,6 +1807,8 @@ assertion-free greedy NFAs."
                                   :literal-run literal-run
                                   :alt-triples alt-triples
                                   :teddy2 teddy2
+                                  :start-probe (when anchored-start
+                                                 (are-compile-start-probe tree fold))
                                   :dfa (when (and anchor-p wide-p (not capture-p)
                                                   (zerop assertions) (not (logbitp 0 initial)))
                                          (are-build-small-dfa initial atoms next classes ascii-accept fold))
@@ -3850,6 +3900,14 @@ A right-hand state retains only the best split reaching it at the current offset
                                   (svref teddy 0) (svref teddy 1) (svref teddy 2) (svref teddy 3)))))
             (unless hit (return-from are-small-dfa-match-p nil))
             (setf start (the fixnum hit))))))
+    (when (and (not teddy) (not (are-nfa-fold program)) (typep text 'simple-base-string))
+      (let ((lit (are-nfa-required-literal program)))
+        (when (and lit (= (length lit) 1))
+          (let* ((ch (char lit 0))
+                 (code (char-code ch)))
+            (when (and (< code 128) (<= (aref *are-ascii-freq-rank* code) 20)
+                       (not (position ch text)))
+              (return-from are-small-dfa-match-p nil))))))
     (macrolet ((scan (table code)
                  `(loop with state of-type (unsigned-byte 16) = 0
                         for position of-type fixnum from start below length

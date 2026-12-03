@@ -221,6 +221,9 @@ must use separate workspaces."
     ;; Validate a supplied workspace first, even though neither path uses it.
     (when (and (not (or poll span)) (< (length subject) 128))
       (let ((program (car plan)))
+        (when (and (are-nfa-p program) (are-nfa-start-probe program)
+                   (not (are-start-probe-p (are-nfa-start-probe program) subject 0 (length subject))))
+          (return-from run-pattern nil))
         #+(and little-endian 64-bit)
         (when (and (literal-program-p program) (typep subject 'simple-base-string)
                    (literal-program-packed program))

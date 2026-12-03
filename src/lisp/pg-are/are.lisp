@@ -131,6 +131,8 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-wide-teddy3* nil
   "Optional 3-char AVX2 Teddy nibble-LUT scanner for (SIMPLE-ARRAY CHARACTER (*)).")
 
+(defvar *are-vector-collect-char* nil)
+
 (defvar *are-vector-probe-char* nil
   "Optional AVX2 single-char finder for short-to-long base and wide strings.")
 
