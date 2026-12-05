@@ -38,22 +38,28 @@
                                  (getf ast :constraint-name)))
       (let* ((new-name (or (getf ast :constraint-name)
                            (pg-index-name idx))))
-        (when (table-constraint-name-used-p table new-name)
-          (ereport "23505" "constraint ~s already exists" new-name))
         (unless (string= new-name (pg-index-name idx))
           (check-new-relation-name db new-name))
         (with-catalog-mutation-rollback (db)
           (when primary
             (dolist (attnum (pg-index-columns idx))
-              (setf (pg-column-notnull
-                     (aref (pg-class-columns table) (1- attnum)))
-                    t))
+              (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum)) t))
             (setf (pg-index-primary-p idx) t))
-          (setf (pg-index-constraint-p idx) t)
+          (when (table-constraint-name-used-p table new-name db)
+            (ereport "23505" "constraint ~s already exists" new-name))
+          (setf (pg-index-constraint-p idx) t
+                (pg-index-constraint-oid idx) (allocate-oid))
           (unless (string= new-name (pg-index-name idx))
             (rename-index* db (pg-index-name idx) new-name))
           (save-catalog :final-ddl-p t :logical-event
                         (logical-catalog-event-for-ast ast)))))))
+
+(defun find-not-null-constraint-column (table name)
+  (find-if (lambda (column)
+             (and (not (pg-column-dropped-p column))
+                  (pg-column-notnull column)
+                  (equal name (getf (pg-column-not-null-constraint column) :name))))
+           (pg-class-columns table)))
 
 (defun exec-alter-table-constraint (stream db table ast)
   (let* ((name (getf ast :constraint-name))
@@ -64,6 +70,7 @@
     (with-table-ddl (table :ast ast :indexes (when original (list original))
                            :wait-readers t)
       (let* ((idx (gethash name (database-indexes db)))
+             (column (find-not-null-constraint-column table name))
              (belongs-to-table
                (and idx
                     (= (pg-index-table-oid idx) (pg-class-oid table))
@@ -71,7 +78,7 @@
         (unless (eq original idx)
           (ereport "55000" "constraint \"~a\" changed while waiting for lock"
                    name))
-        (unless belongs-to-table
+        (unless (or column belongs-to-table)
           (if (and (eq action :drop-constraint) if-exists)
               (progn
                 (send-notice stream
@@ -84,10 +91,29 @@
         (with-catalog-mutation-rollback (db)
           (case action
             (:rename-constraint
-             (rename-index* db name (getf ast :new-name)))
+             (let ((new-name (getf ast :new-name)))
+               (when (table-constraint-name-used-p table new-name db)
+                 (ereport "42710" "constraint ~s for relation ~s already exists"
+                          new-name (pg-class-name table)))
+               (if column
+                   (let ((identity (copy-list (pg-column-not-null-constraint column))))
+                     (setf (getf identity :name) new-name
+                           (pg-column-not-null-constraint column) identity))
+                   (rename-index* db name new-name))))
             (:drop-constraint
-             (check-no-dependent-view idx (database-tables db))
-             (drop-index* db name)))
+             (if column
+                 (progn
+                   (when (some (lambda (index)
+                                 (and (pg-index-primary-p index)
+                                      (member (pg-column-attnum column)
+                                              (pg-index-columns index))))
+                               (table-indexes table))
+                     (ereport "42P16" "column ~s is in a primary key"
+                              (pg-column-name column)))
+                   (catalog-set-column-not-null table column nil))
+                 (progn
+                   (check-no-dependent-view idx (database-tables db))
+                   (drop-index* db name)))))
           (save-catalog :final-ddl-p t :logical-event
                         (logical-catalog-event-for-ast ast)))))
     t))
@@ -164,18 +190,17 @@
                          (not (eq named old-constraint))
                          (not (eq named new-idx)))))
           (ereport "42P07" "relation \"~a\" already exists" new-name))
-        (when (find new-name (pg-class-checks table) :key (lambda (check) (getf check :name)) :test #'string=)
-          (ereport "42710" "constraint ~s already exists" new-name))
         (with-catalog-mutation-rollback (db)
           (when old-constraint
             (check-no-dependent-view old-constraint (database-tables db))
             (drop-index* db old-name))
-          (setf (pg-index-primary-p new-idx) t
-                (pg-index-constraint-p new-idx) t)
           (dolist (attnum (pg-index-columns new-idx))
-            (setf (pg-column-notnull
-                   (aref (pg-class-columns table) (1- attnum)))
-                  t))
+            (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum)) t))
+          (when (table-constraint-name-used-p table new-name db)
+            (ereport "23505" "constraint ~s already exists" new-name))
+          (setf (pg-index-primary-p new-idx) t
+                (pg-index-constraint-p new-idx) t
+                (pg-index-constraint-oid new-idx) (allocate-oid))
           (unless (string= new-name (pg-index-name new-idx))
             (rename-index* db (pg-index-name new-idx) new-name))
           (save-catalog :final-ddl-p t :logical-event
@@ -257,10 +282,9 @@
                   (previous-notnull
                     (when primary
                       (mapcar (lambda (attnum)
-                                (cons attnum
-                                      (pg-column-notnull
-                                       (aref (pg-class-columns table)
-                                             (1- attnum)))))
+                                (let ((column (aref (pg-class-columns table) (1- attnum))))
+                                  (list column (pg-column-notnull column)
+                                        (pg-column-not-null-constraint column))))
                               attnums)))
                   (reserved-names
                     (append (mapcar (lambda (check) (getf check :name)) (pg-class-checks table))
@@ -273,29 +297,24 @@
                           (constraint-name)
                           (primary (generate-index-name db name "pkey" reserved-names))
                           (t (generate-unique-index-name db name table attnums reserved-names))))
-                  (idx (create-index*
-                        db index-name
-                        table attnums :unique t :primary primary
-                        :constraint t
-                        :nulls-not-distinct
-                        (getf ast :nulls-not-distinct))))
+                  (idx nil))
              (with-error-cleanup
                  (e (unless (or *catalog-save-error-after-durable-p*
                                 (> *catalog-durable-generation* durable-generation))
-                      (progn
-                        (drop-index* db (pg-index-name idx))
-                        (dolist (entry previous-notnull)
-                          (setf (pg-column-notnull
-                                 (aref (pg-class-columns table)
-                                       (1- (car entry))))
-                                (cdr entry))))))
-               (build-unique-index idx table (pg-index-name idx))
+                      (when idx
+                        (drop-index* db (pg-index-name idx)))
+                      (dolist (entry previous-notnull)
+                        (destructuring-bind (column required-p identity) entry
+                          (setf (pg-column-notnull column) required-p
+                                (pg-column-not-null-constraint column) identity)))))
                (when primary
                  (dolist (attnum attnums)
-                   (setf (pg-column-notnull
-                          (aref (pg-class-columns table)
-                                (1- attnum)))
-                         t)))
+                   (catalog-set-column-not-null
+                    table (aref (pg-class-columns table) (1- attnum)) t nil nil db)))
+               (setf idx (create-index* db index-name table attnums
+                                        :unique t :primary primary :constraint t
+                                        :nulls-not-distinct (getf ast :nulls-not-distinct)))
+               (build-unique-index idx table (pg-index-name idx))
                (fsync-index idx)
                (save-catalog :final-ddl-p t :logical-event
                              (logical-catalog-event-for-ast ast))))))))
@@ -326,17 +345,34 @@
       (if (member language '("sql" "c" "internal") :test #'string=)
           (ereport "0A000" "language ~a does not support inline code execution" language)
           (ereport "42704" "language ~a does not exist" language)))
+    (check-language-usage :plpgsql)
     (compile-do-source source)))
+
+(defun role-change-statement-p (ast)
+  "Recognize utilities staged by the cluster-wide role transaction."
+  (member (getf ast :type)
+          '(:create-role :alter-role :grant-role-function :grant-role-membership :revoke-role-membership)))
 
 (defun exec-role-change (stream ast)
   (when (backend-transaction-read-only-p)
     (ereport "25006" "cannot change roles in a read-only transaction"))
   (unless (string= (backend-startup-user *backend*) "postgres")
     (ereport "42501" "permission denied to change roles"))
-  (when (or (backend-xid *backend*) (backend-final-ddl-committed-p *backend*))
+  (when (or (backend-xid *backend*) (backend-final-ddl-committed-p *backend*)
+            (catalog-transaction-has-changes-p (backend-catalog-transaction *backend*)))
     (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
-  (stage-catalog-role-change *backend* ast)
+  (if (member (getf ast :type) '(:grant-role-membership :revoke-role-membership))
+      (let ((revoke-p (eq (getf ast :type) :revoke-role-membership)))
+        (dolist (unchanged (stage-role-membership-change *backend* ast))
+          (destructuring-bind (member role) unchanged
+            (send-notice stream
+                         (format nil "role \"~a\" has ~a been granted membership in role \"~a\" by role \"postgres\""
+                                 member (if revoke-p "not" "already") role)
+                         (if revoke-p "WARNING" "NOTICE") (if revoke-p "01000" "00000")))))
+      (stage-catalog-role-change *backend* ast))
   (send-command-complete stream (ecase (getf ast :type)
                                   (:create-role "CREATE ROLE")
                                   (:alter-role "ALTER ROLE")
-                                  (:grant-role-function "GRANT"))))
+                                  (:grant-role-function "GRANT")
+                                  (:grant-role-membership "GRANT ROLE")
+                                  (:revoke-role-membership "REVOKE ROLE"))))

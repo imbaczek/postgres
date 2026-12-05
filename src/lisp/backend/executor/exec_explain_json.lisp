@@ -40,6 +40,14 @@
        (let ((join-type (getf (second node) :type)))
          (format stream "~s:~s,~s:~s" "Node Type" "Nested Loop" "Join Type"
                  (if (eq join-type :cross) "Inner" (string-capitalize (symbol-name join-type))))))
+      (:set-op
+       (destructuring-bind (operation strategy keys) (second node)
+         (declare (ignore keys))
+         (format stream "~s:~s,~s:~s,~s:~s" "Node Type" "SetOp" "Strategy"
+                 (if (eq strategy :hashed) "Hashed" "Sorted")
+                 "Command" (explain-set-operation-command operation))))
+      (:hash-distinct-on
+       (write-string "\"Node Type\":\"Aggregate\",\"Strategy\":\"Hashed\"" stream))
       (otherwise
        (format stream "~s:~a" "Node Type"
                (sql-typed-to-json :text (physical-plan-node-label node relations)))))))
@@ -47,7 +55,8 @@
 (defun format-query-plan-json (plan relations analyze-p timing-p execution-time &optional planning-time resources query-id temp-peak)
   "Encode the selected physical plan and its available execution statistics."
   (with-output-to-string (stream)
-    (labels ((write-node (node plan relations &optional root-p relationship label)
+    (labels ((write-node (tree plan relations &optional root-p relationship label
+                          &aux (node (car tree)))
                (write-char #\{ stream)
                (write-explain-json-node-identity stream node relations)
                (when relationship
@@ -114,7 +123,7 @@
                                 (setf opened-p t)))
                           (write-node child child-plan child-relations
                                       child-root-p child-relationship child-label)))
-                   (loop for child in (physical-plan-node-children node)
+                   (loop for child in (cdr tree)
                          for position from 0
                          for role = (cond ((eq (first node) :append) "Member")
                                           ((eq (first node) :subquery-scan) "Subquery")
@@ -124,13 +133,14 @@
                    (when root-p
                      (map-explain-dependent-plans
                       (lambda (child-plan child-relations child-relationship child-label)
-                        (write-child (query-plan-physical child-plan) child-plan child-relations
+                        (write-child (explain-execution-tree (query-plan-physical child-plan))
+                                    child-plan child-relations
                                      t child-relationship child-label))
                       plan relations)))
                  (when opened-p (write-char #\] stream)))
                (write-char #\} stream)))
       (format stream "[{~s:" "Plan")
-      (write-node (query-plan-physical plan) plan relations t)
+      (write-node (explain-execution-tree (query-plan-physical plan)) plan relations t)
       (when query-id
         (format stream ",\"Query Identifier\":~d,\"Plan Identifier\":~d"
                 query-id (explain-plan-shape-id plan relations)))
@@ -144,7 +154,8 @@
         (format stream ",\"Native Peak Temp Bytes\":~d" temp-peak))
       (write-string "}]" stream))))
 
-(defun exec-explain (stream ast)
+(defun render-explain (ast)
+  "Plan the SELECT and render the requested EXPLAIN output."
   (let* ((analyze-p (getf ast :analyze-p))
          (timing-p (getf ast :timing-p t))
          (json-p (eq (getf ast :format) :json))
@@ -153,11 +164,12 @@
          (query-id nil)
          (plan (let ((*statement-resource-usage* (if analyze-p *statement-resource-usage* resources))
                      (*explain-estimates-p* (getf ast :costs-p json-p)))
-                 (if (and json-p *statement-statistics-store*)
-                     (let ((prepared (prepare-select (getf ast :statement))))
-                       (setf query-id (statement-select-fingerprint prepared))
-                       (plan-prepared-select prepared))
-                     (plan-select-query (getf ast :statement)))))
+                 (let ((prepared
+                         (multiple-value-call #'bind-select-portal-inline-routines
+                           (prepare-select (getf ast :statement) :explain))))
+                   (when (and json-p *statement-statistics-store*)
+                     (setf query-id (statement-select-fingerprint prepared)))
+                   (plan-prepared-select prepared))))
          (planning-time (when planning-start
                           (internal-time-ticks->milliseconds
                            (- (get-internal-real-time) planning-start))))
@@ -194,11 +206,30 @@
                                    (format output "~%Native Peak Temp Bytes: ~d" temp-peak)))
                                text))))))
       (call-with-admitted-select-plan plan #'prepare-explain))
-    (send-row-description
-     stream
-     (list (make-result-column :name "QUERY PLAN"
-                               :type-oid (if json-p (type-oid :json) +textoid+)
-                               :typlen -1
-                               :typmod -1)))
-    (send-data-row-text stream (list description))
+    description))
+
+(defun explain-result-column (ast)
+  "Describe the single column shared by simple and extended EXPLAIN."
+  (make-result-column :name "QUERY PLAN"
+                      :type-oid (if (eq (getf ast :format) :json) (type-oid :json) +textoid+)
+                      :typlen -1 :typmod -1))
+
+(defun send-explain-output (stream ast output start limit)
+  "Send up to LIMIT output rows and return the next offset and completion status."
+  (let ((json-p (eq (getf ast :format) :json))
+        (length (length output)))
+    (loop while (< start length)
+          for end = (and (not json-p) (position #\Newline output :start start))
+          for count from 1
+          do ;; Both wire formats encode text and json as UTF-8 bytes.
+             (send-data-row-text stream (list (if json-p output (subseq output start end))))
+             (setf start (if end (1+ end) length))
+             (when (= count limit)
+               (return (values start nil)))
+          finally (return (values start t)))))
+
+(defun exec-explain (stream ast)
+  (let ((description (render-explain ast)))
+    (send-row-description stream (list (explain-result-column ast)))
+    (send-explain-output stream ast description 0 0)
     (send-command-complete stream "EXPLAIN")))

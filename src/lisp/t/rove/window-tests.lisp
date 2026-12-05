@@ -23,6 +23,33 @@
                (setf rank next-rank dense next-dense))
           always (and (= rank start) (= dense groups)))))
 
+(rove:deftest moving-window-small-integer-sum-checks-each-input
+  (flet ((transition (start type direction &rest input)
+           (let* ((totals (vector start))
+                  (reader (make-sql-iterator
+                           (lambda ()
+                             (if input
+                                 (values (cons nil (vector (pop input))) t)
+                                 (values nil nil))))))
+             (unwind-protect
+                  (progn
+                    (adjust-integer-window-frame reader (length input)
+                                                 #((:col 1 :type :int4))
+                                                 (vector type) (vector 1) totals direction)
+                    (aref totals 0))
+               (close-sql-iterator reader)))))
+    (let ((maximum #x7fffffffffffffff)
+          (minimum (- #x8000000000000000)))
+      (rove:ok (equal "22003"
+                      (handler-case (transition maximum :int8 1 1 -1)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (equal "22003"
+                      (handler-case (transition minimum :int8 1 -1 1)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (= (transition maximum :numeric 1 1) (1+ maximum)))
+      (rove:ok (= (transition maximum :int8 -1 -1) minimum))
+      (rove:ok (= (transition minimum :int8 -1 1) maximum)))))
+
 (rove:deftest window-sort-key-invariance-keeps-query-boundaries
     (let* ((outer '(:outer-ref 1 (:func "random" nil :type :float8) :type :float8))
            (fixed (list :subplan (make-sql-subplan :kind :scalar :plan '(:result))))
@@ -87,6 +114,23 @@
     (rove:ok (not (analyzed-expression-contains-set-p
                    (list :const record :type :text) :include-single-record t)))))
 
+(rove:deftest window-free-queries-retain-only-required-key-slots
+  (let* ((key '(:const 3 :type :int4 :typmod -1))
+         (order (list (list key)))
+         (*select-window-functions* #())
+         (*select-window-specifications* (vector (list :order order)))
+         (*window-key-targets* (list (list :expr key))))
+    (let ((*cte-definition-analysis-p* nil))
+      (multiple-value-bind (result width keys unused)
+          (finalize-query-windows nil order nil nil nil 2)
+        (rove:ok (eq result order))
+        (rove:ok (and (= width 2) (null keys) (null unused)))))
+    (let ((*cte-definition-analysis-p* t))
+      (multiple-value-bind (result width keys unused)
+          (finalize-query-windows nil nil nil nil nil 2)
+        (rove:ok (null result))
+        (rove:ok (and (= width 3) (equal keys (list key)) (equal unused '(0))))))))
+
 (rove:deftest window-key-slots-replace-operands-without-changing-payloads
     (let* ((key (aggregate-output-ref 2 :int4))
            (literal (list :const key :type :text))
@@ -140,6 +184,22 @@
                  (pg-error (condition) (string= (pg-error-sqlstate condition)
                                                 (if (equal sql "SELECT sum(row_number() OVER ())") "42803" "42P20")))) sql)))
 
+(rove:deftest window-frame-inheritance-hint
+  (dolist (case '(("SELECT count(*) OVER (w) WINDOW w AS (ROWS UNBOUNDED PRECEDING)"
+                   "Omit the parentheses in this OVER clause.")
+                  ("SELECT count(*) OVER w2 WINDOW w AS (ROWS UNBOUNDED PRECEDING), w2 AS (w)"
+                   nil)
+                  ("SELECT count(*) OVER (w ORDER BY 1) WINDOW w AS (ROWS UNBOUNDED PRECEDING)"
+                   nil)))
+    (destructuring-bind (sql hint) case
+      (rove:ok (equal (handler-case (prepare-select (first (parse-statements sql)))
+                        (pg-error (condition)
+                          (list (pg-error-sqlstate condition)
+                                (pg-error-message condition)
+                                (pg-error-hint condition))))
+                      (list "42P20" "cannot copy window \"w\" because it has a frame clause" hint))
+               sql))))
+
 (rove:deftest window-array-results-are-owned
     (let ((rows (subquery-test-rows
                  "SELECT array_agg(d.x) OVER (ORDER BY d.x ROWS UNBOUNDED PRECEDING) FROM (SELECT 'a' AS x UNION ALL SELECT 'b' UNION ALL SELECT 'c') d ORDER BY d.x")))
@@ -147,6 +207,40 @@
                        '(#("a") #("a" "b") #("a" "b" "c"))))
       (setf (aref (sql-array-elements (caar (last rows))) 0) "changed")
       (rove:ok (equalp (sql-array-elements (caar rows)) #("a")))))
+
+(rove:deftest window-stage-normalization-preserves-frame-identity
+  (flet ((stages (sql)
+           (window-plan-stages (prepare-select (first (parse-statements sql))))))
+    (let ((merged (stages "SELECT sum(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING), ntile(2) OVER (ORDER BY x) FROM generate_series(1,3) t(x)")))
+      (rove:ok (= 1 (length merged)))
+      (rove:ok (equal '(:sum :ntile) (mapcar (lambda (f) (getf f :kind))
+                                    (getf (first merged) :functions))) "retains both window descriptors"))
+    (rove:ok (= 2 (length (stages "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), ntile(2) OVER (ORDER BY x) FROM generate_series(1,3) t(x)")))
+             "an explicit BETWEEN frame keeps its identity")
+    (rove:ok (= 2 (length (stages "SELECT sum(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING), ntile(2) OVER (ORDER BY x RANGE 1 PRECEDING) FROM generate_series(1,3) t(x)")))
+             "retained offset distinguishes the normalized frame")
+    (rove:ok (= 1 (length (stages "SELECT ntile(2) OVER (ORDER BY x RANGE 1 PRECEDING), rank() OVER (ORDER BY x RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM generate_series(1,3) t(x)")))
+             "equivalent retained offsets can share the normalized frame")
+    (rove:ok (= 1 (length (stages "SELECT ntile(2) OVER (ORDER BY x RANGE (1 + 0) PRECEDING), rank() OVER (ORDER BY x RANGE 1 PRECEDING) FROM generate_series(1,3) t(x)")))
+             "constant arithmetic folds before retained offsets are compared")
+    (rove:ok (= 2 (length (stages "SELECT sum(x) OVER a, ntile(2) OVER b FROM generate_series(1,3) t(x) WINDOW a AS (ORDER BY x), b AS (ORDER BY x)")))
+             "distinct named clauses normalize independently")))
+
+(rove:deftest window-view-deparse-preserves-frame-style
+  (dolist (clause '("" "ROWS UNBOUNDED PRECEDING"
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+                    "ROWS CURRENT ROW" "RANGE CURRENT ROW" "RANGE UNBOUNDED PRECEDING" "RANGE 1 PRECEDING"
+                    "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW"))
+    (let* ((specification (if (equal clause "") "ORDER BY x" (format nil "ORDER BY x ~a" clause)))
+           (sql (format nil "SELECT sum(x) OVER (~a) FROM generate_series(1,3) t(x)" specification))
+           (prepared (prepare-select (first (parse-statements sql))))
+           (descriptor (first (getf prepared :windows)))
+           (deparsed (render-view-window-call descriptor
+                                             (lambda (expr)
+                                               (if (eq (first expr) :const)
+                                                   (princ-to-string (second expr))
+                                                   "x")))))
+      (rove:ok (equal (format nil "sum(x) OVER (~a)" specification) deparsed) clause))))
 
 (rove:deftest window-streaming-limit
     (dolist (frame '("ROWS UNBOUNDED PRECEDING" ""))
@@ -162,6 +256,78 @@
             (close-sql-iterator iterator)))
         (rove:ok (= visited 1) "a prefix/ranking consumer stops its source"))))
 
+(rove:deftest relative-windows-pull-only-through-target
+  (dolist (case '((:lead 2 7) (:lag 1 -1)))
+    (destructuring-bind (kind expected-pulls expected-value) case
+      (let* ((pulls 0)
+             (descriptor (list :kind kind :slot 0 :type :int4
+                               :input (list '(:const 7 :type :int4 :typmod -1)
+                                            '(:const 1 :type :int4 :typmod -1)
+                                            '(:const -1 :type :int4 :typmod -1))))
+             (stage (list :partition nil :order nil :frame '(:range :current)
+                          :width 1 :functions (list descriptor)))
+             (iterator (make-window-plan-iterator
+                        (make-sql-iterator (lambda () (incf pulls) (values #() t)))
+                        stage)))
+        (unwind-protect
+             (progn
+               (rove:ok (equalp (sql-iterator-next iterator) (vector expected-value)))
+               (rove:ok (= pulls expected-pulls)))
+          (close-sql-iterator iterator))))))
+
+(rove:deftest frame-value-windows-pull-only-as-needed
+  (dolist (case '((:first-value (:range :current) 1 7)
+                  (:nth-value (:rows :current :current) 3 :null)
+                  (:last-value (:rows :unbounded-following) 9 7)))
+    (destructuring-bind (kind frame expected-pulls expected-value) case
+      (let* ((pulls 0)
+             (descriptor (list :kind kind :slot 0 :type :int4
+                               :input (cons '(:const 7 :type :int4 :typmod -1)
+                                            (when (eq kind :nth-value)
+                                              (list '(:const 3 :type :int4 :typmod -1))))))
+             (stage (list :partition nil :order nil :frame frame :width 1
+                          :functions (list descriptor)))
+             (iterator (make-window-plan-iterator
+                        (make-sql-iterator
+                         (lambda () (when (<= (incf pulls) 8) (values #() t))))
+                        stage)))
+        (unwind-protect
+             (progn
+               (rove:ok (equalp (sql-iterator-next iterator)
+                                (vector (if (eq expected-value :null) +null+ expected-value))))
+               (rove:ok (= pulls expected-pulls)))
+          (close-sql-iterator iterator))))))
+
+(rove:deftest window-nullness-cache-spills-and-skips-known-rows
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (*query-temp-file-limit-bytes* nil))
+    (with-query-temp-files
+      (let ((cache (make-query-match-map 2))
+            (rows (vector +null+ 10 +null+ 20))
+            (fetched nil)
+            (evaluated nil)
+            (path nil))
+        (flet ((fetch (index)
+                 (push index fetched)
+                 (when (< index (length rows)) (values index t)))
+               (eval-row (index origins presence)
+                 (declare (ignore origins presence))
+                 (push index evaluated)
+                 (aref rows index)))
+          (unwind-protect
+               (progn
+                 (rove:ok (= 20 (scan-window-nonnull-values cache 0 1 2 #'fetch nil #'eval-row)))
+                 (rove:ok (equal fetched '(3 2 1 0)))
+                 (rove:ok (equal evaluated fetched))
+                 (setf path (query-match-map-pathname cache) fetched nil evaluated nil)
+                 (rove:ok (probe-file path))
+                 (rove:ok (= 20 (scan-window-nonnull-values cache 0 1 2 #'fetch nil #'eval-row)))
+                 (rove:ok (equal fetched '(3)))
+                 (rove:ok (equal evaluated '(3))))
+            (close-query-match-map cache)
+            (when path (delete-query-temp-file path))))
+        (rove:ok (not (probe-file path)))))))
+
 (rove:deftest window-spilled-array-prefix
     (let* ((directory (merge-pathnames
                        (format nil "pg-window-spill-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -176,6 +342,11 @@
                               (subquery-test-rows
                                "SELECT array_agg(d.x) OVER (ORDER BY d.x) FROM (SELECT 'b' AS x UNION ALL SELECT 'a' UNION ALL SELECT 'b') d ORDER BY d.x"))
                       '(#("a") #("a" "b" "b") #("a" "b" "b"))))
+             (rove:ok
+              (equalp (mapcar (lambda (row) (sql-array-elements (first row)))
+                              (subquery-test-rows
+                               "SELECT array_agg(ARRAY[i,i+1]) OVER (ORDER BY i) FROM generate_series(1,4) v(i) ORDER BY i"))
+                      '(#(1 2) #(1 2 2 3) #(1 2 2 3 3 4) #(1 2 2 3 3 4 4 5))))
              (rove:ok (null (uiop:directory-files directory))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
@@ -206,7 +377,7 @@
     (rove:ok (search "WindowAgg" (format-query-plan plan)))))
 
 (rove:deftest window-unsupported-features-are-explicit
-    (dolist (sql '("SELECT sum(DISTINCT 1) OVER()" "SELECT sum(1) FILTER(WHERE true) OVER()"
+    (dolist (sql '("SELECT sum(DISTINCT 1) OVER()" "SELECT rank() FILTER(WHERE true) OVER()"
                    "SELECT lag(1) OVER()" "SELECT sum(1) OVER(ROWS 1 PRECEDING)"
                    "SELECT rank() OVER(GROUPS UNBOUNDED PRECEDING)"
                    "SELECT rank() OVER(ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)"))

@@ -16,6 +16,7 @@ from pathlib import Path
 
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp, Connection = fixture["OwnedLisp"], fixture["Connection"]
+from parking_wire import explain_text
 
 
 def populate(connection):
@@ -34,13 +35,13 @@ def populate(connection):
 def verify_bounds(connection):
     base = "SELECT seq FROM bounds WHERE tenant = 12"
     bounded = base + " AND 30 <= seq AND seq < 35"
-    assert "Index Scan using bounds_ix" in connection.query("EXPLAIN " + bounded)[0][0]
+    assert "Index Scan using bounds_ix" in explain_text(connection, "EXPLAIN " + bounded)
     assert sorted(connection.query(bounded)) == [[str(n)] for n in range(30, 35)]
     assert connection.query(bounded + " AND seq <= 29") == []
 
     for direction, expected in (("ASC", [["30"], ["31"]]), ("DESC", [["34"], ["33"]])):
         query = bounded + f" ORDER BY seq {direction} LIMIT 2"
-        plan = connection.query("EXPLAIN " + query)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + query)
         assert "Index Scan using bounds_ix" in plan and plan.startswith("Limit"), plan
         assert connection.query(query) == expected
         scan = json.loads(connection.query("EXPLAIN (FORMAT JSON) " + query)[0][0])[0]["Plan"]
@@ -50,14 +51,14 @@ def verify_bounds(connection):
 
     nullable = base + " ORDER BY seq DESC LIMIT 2"
     assert connection.query(nullable) == [[None], ["99"]]
-    assert not connection.query("EXPLAIN " + nullable)[0][0].startswith("Limit")
+    assert not explain_text(connection, "EXPLAIN " + nullable).startswith("Limit")
 
     for order, expected in (
         ("ASC NULLS FIRST", [[None], ["0"]]),
         ("DESC NULLS LAST", [["99"], ["98"]]),
     ):
         query = base + f" ORDER BY seq {order} LIMIT 2"
-        plan = connection.query("EXPLAIN " + query)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + query)
         assert "Index Scan using bounds_ix" in plan and plan.startswith("Limit"), plan
         assert connection.query(query) == expected
 
@@ -137,10 +138,10 @@ def verify_split_ranges(connection):
             )[:7]]
             query = (f"SELECT seq FROM range_changes WHERE tenant = 2 AND seq >= {lower} AND seq < {upper} "
                      f"ORDER BY seq {direction} LIMIT 7")
-            plan = connection.query("EXPLAIN " + query)[0][0]
+            plan = explain_text(connection, "EXPLAIN " + query)
             assert plan.startswith("Limit") and "Index Scan using range_changes_ix" in plan, plan
             heap_query = query.replace("tenant = 2", "tenant + 0 = 2").replace("ORDER BY seq", "ORDER BY seq + 0")
-            assert "Seq Scan" in connection.query("EXPLAIN " + heap_query)[0][0]
+            assert "Seq Scan" in explain_text(connection, "EXPLAIN " + heap_query)
             assert connection.query(query) == connection.query(heap_query) == expected, query
 
 
@@ -157,7 +158,7 @@ def verify_timestamp_acceptance(connection):
     connection.query("ANALYZE events")
     query = ("SELECT id, created_at FROM events WHERE tenant_id = 42 "
              "AND created_at >= '2026-11-01'::timestamp ORDER BY created_at LIMIT 100")
-    plan = connection.query("EXPLAIN " + query)[0][0]
+    plan = explain_text(connection, "EXPLAIN " + query)
     assert plan.startswith("Limit") and "Index Scan using events_tenant_time" in plan, plan
     expected = [[str(i), str(epoch + datetime.timedelta(seconds=i - 1200))] for i in range(1200, 2000, 8)]
     assert connection.query(query) == expected

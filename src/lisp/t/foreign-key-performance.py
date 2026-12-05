@@ -22,6 +22,8 @@ import time
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name("foreign-key-concurrency.py")))
+from test_disk_space import require_test_disk_space
+
 OwnedLisp, Connection, WireError = (
     fixture["OwnedLisp"], fixture["Connection"], fixture["WireError"]
 )
@@ -116,8 +118,48 @@ def resources(pid):
             thread_cpu[thread.parent.name] = int(thread.read_text().split()[0])
         except FileNotFoundError:
             continue
-    peak_kib = int(re.search(r"^VmHWM:\s+(\d+)", (proc / "status").read_text(), re.M)[1])
-    return thread_cpu, peak_kib
+    status = (proc / "status").read_text()
+    peak_kib = int(re.search(r"^VmHWM:\s+(\d+)", status, re.M)[1])
+    resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
+    return thread_cpu, peak_kib, resident_kib
+
+
+def process_io(pid):
+    keys = ("syscr", "syscw", "rchar", "wchar", "read_bytes", "write_bytes")
+    values = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/io").read_text().splitlines())
+    return {key: int(values[key]) for key in keys}
+
+
+def server_process_snapshot(leader_pid, capture_io):
+    """Sample the leader and its direct children, including the C checkpointer."""
+    task = Path(f"/proc/{leader_pid}/task/{leader_pid}")
+    children = tuple(map(int, (task / "children").read_text().split()))
+    snapshot = {}
+    for pid in (leader_pid, *children):
+        try:
+            cpu, _, _ = resources(pid)
+            snapshot[pid] = cpu, process_io(pid) if capture_io else None
+        except FileNotFoundError:
+            if pid == leader_pid:
+                raise
+    return snapshot
+
+
+def server_process_delta(before, after, capture_io):
+    """Count only processes and CPU threads present at both boundaries."""
+    persistent = before.keys() & after.keys()
+    cpu = sum(
+        after[pid][0][thread] - before[pid][0][thread]
+        for pid in persistent for thread in before[pid][0].keys() & after[pid][0].keys()
+    )
+    result = {"cluster_cpu_ns": cpu}
+    if capture_io:
+        keys = next(iter(after.values()))[1]
+        result["cluster_io"] = {
+            key: sum(after[pid][1][key] - before[pid][1][key] for pid in persistent)
+            for key in keys
+        }
+    return result
 
 
 def bytes_consed(server):
@@ -125,22 +167,52 @@ def bytes_consed(server):
     return int(re.search(r"FK-BYTES=(\d+)", output)[1])
 
 
-def measure(connection, pid, server, sample, name, phase, sql, capture_allocations):
+def allocation_and_gc_cpu(server):
+    output = server.control(
+        '(format t "~&ALLOC-GC=~d:~d~%" (sb-ext:get-bytes-consed) '
+        '(round (* sb-ext:*gc-run-time* 1000000000) internal-time-units-per-second))'
+    )
+    return tuple(map(int, re.search(r"ALLOC-GC=(\d+):(\d+)", output).groups()))
+
+
+def measure(connection, pid, server, sample, name, phase, sql, capture_allocations,
+            *, capture_wal=False, capture_gc=False, capture_io=False, cluster_pid=None):
+    def insert_position():
+        [[lsn]] = connection.query("SELECT pg_current_wal_insert_lsn()")
+        high, low = lsn.split("/")
+        return (int(high, 16) << 32) + int(low, 16)
+
+    before_wal = insert_position() if capture_wal else None
     capture = server is not None and capture_allocations
-    before_bytes = bytes_consed(server) if capture else None
-    before_cpu, before_peak = resources(pid)
+    snapshot = allocation_and_gc_cpu if capture_gc else lambda server: (bytes_consed(server), None)
+    before_bytes, before_gc = snapshot(server) if capture else (None, None)
+    before_cluster = server_process_snapshot(cluster_pid, capture_io) if cluster_pid else None
+    before_cpu, before_peak, before_resident = resources(pid)
+    before_io = process_io(pid) if capture_io else None
     started = time.monotonic_ns()
-    connection.query(sql)
+    if callable(sql):
+        sql(connection)
+    else:
+        connection.query(sql)
     wall_ns = time.monotonic_ns() - started
-    after_cpu, after_peak = resources(pid)
-    after_bytes = bytes_consed(server) if capture else None
+    after_io = process_io(pid) if capture_io else None
+    after_cpu, after_peak, after_resident = resources(pid)
+    cluster = (server_process_delta(before_cluster, server_process_snapshot(cluster_pid, capture_io), capture_io)
+               if cluster_pid else {})
+    after_bytes, after_gc = snapshot(server) if capture else (None, None)
+    wal = {"wal_insert_bytes": insert_position() - before_wal} if capture_wal else {}
+    gc = {"gc_cpu_ns": after_gc - before_gc if capture else None} if capture_gc else {}
+    io = {"process_io": {key: value - before_io[key]
+                         for key, value in after_io.items()}} if capture_io else {}
     # Backend and WAL writer threads persist across these statements. A control
     # thread can exit between samples, and its earlier CPU must not be subtracted.
     cpu_ns = sum(value - before_cpu.get(tid, 0) for tid, value in after_cpu.items())
     print(json.dumps(dict(engine="lisp" if server else "c", sample=sample, case=name,
                           phase=phase, cpu_ns=cpu_ns, wall_ns=wall_ns,
+                            rss_before_kib=before_resident, rss_after_kib=after_resident,
                           peak_before_kib=before_peak, peak_after_kib=after_peak,
-                          allocated_bytes=after_bytes - before_bytes if capture else None)), flush=True)
+                           allocated_bytes=after_bytes - before_bytes if capture else None,
+                          **wal, **gc, **io, **cluster)), flush=True)
 
 
 def run_suite(port, server, workload, samples, capture_allocations=True):
@@ -172,6 +244,7 @@ def run_suite(port, server, workload, samples, capture_allocations=True):
 
 
 def run_c(binaries, workload, samples):
+    require_test_disk_space(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix="pg-fk-reference-") as root:
         data = Path(root) / "data"
         with socket.socket() as reservation:

@@ -19,7 +19,9 @@
                              'pg-error))))
 
 (rove:deftest foreign-key-definition-binds-column-and-index-identities
-    (let* ((child (make-pg-class :oid 100 :name "child" :columns
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "foreign_key_test"))
+           (child (make-pg-class :oid 100 :name "child" :columns
                                  (vector (make-pg-column :name "x" :attnum 1 :type :int8)
                                          (make-pg-column :name "y" :attnum 2 :type :int4))))
            (parent (make-pg-class :oid 101 :name "parent" :columns
@@ -28,7 +30,10 @@
            (index (make-pg-index :oid 102 :valid-p t :unique-p t :columns '(1 2)))
            (definition '(:columns ("x" "y") :referenced-columns ("b" "a") :not-valid t
                          :delete-action :cascade))
-           (key (cook-foreign-key child parent definition 103 (list index))))
+           (key (progn
+                  (setf (gethash "foreign_key_test" (catalog-databases *catalog*))
+                        (make-database :name "foreign_key_test"))
+                  (cook-foreign-key child parent definition 103 (list index)))))
       (rove:ok (equal (list (pg-foreign-key-oid key)
                             (pg-foreign-key-name key)
                             (pg-foreign-key-columns key)
@@ -64,7 +69,8 @@
                                      :columns '(1 3) :referenced-columns '(2 1)
                                      :referenced-table-oid 12001 :referenced-index-oid 12002
                                      :delete-action :cascade :deferrable-p t
-                                     :initially-deferred-p t :validated-p t))
+                                     :initially-deferred-p t :validated-p t
+                                     :trigger-oids '(12004 12005 12006 12007)))
            (table (make-pg-class :oid 12003 :name "child" :columns #()
                                  :foreign-keys (list key)))
            (encoded (class-to-sexp table))
@@ -72,6 +78,10 @@
       (rove:ok (equal encoded (class-to-sexp decoded)))
       (rove:ok (equal '(2 1) (pg-foreign-key-referenced-columns
                               (first (pg-class-foreign-keys decoded)))))
+      (rove:ok (equal '(12004 12005 12006 12007)
+                      (pg-foreign-key-trigger-oids (first (pg-class-foreign-keys decoded)))))
+      (rove:ok (null (pg-foreign-key-trigger-oids
+                      (foreign-key-from-sexp '(:oid 12000 :name "legacy")))))
       (rove:ok (null (pg-class-foreign-keys
                       (class-from-sexp (class-to-sexp (make-pg-class :columns #()))))))))
 
@@ -95,6 +105,17 @@
       (setf (pg-column-dropped-p parent-column) nil)
       (remhash "parent_key" (database-indexes database))
       (rove:ok (rove:signals (validate-catalog-foreign-key-dependencies database) 'pg-error))))
+
+(rove:deftest relation-deadlock-deadline-belongs-to-acquisition
+  (let* ((*backend* (make-backend))
+         (*relation-acquisition-deadlock-check-at* :unarmed)
+         (delay internal-time-units-per-second))
+    (setf (gethash "deadlock_timeout" (backend-settings *backend*)) 1000)
+    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 100)))
+    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 200)))
+    (let ((*relation-acquisition-deadlock-check-at* :unarmed))
+      (rove:ok (= (+ 300 delay) (relation-acquisition-deadlock-check-at 300))))
+    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 400)))))
 
 (rove:deftest parse-foreign-key-definitions
     (let* ((create (first (parse-statements
@@ -240,3 +261,33 @@
       (rove:ok (equal '(:savepoint :rollback-to-savepoint :release-savepoint)
                       (mapcar (lambda (statement) (getf statement :type)) statements)))
       (rove:ok (every (lambda (statement) (string= "p" (getf statement :name))) statements))))
+
+(rove:deftest parse-sql-cursor-statements
+    (destructuring-bind (declare-cursor fetch move close close-all)
+        (parse-statements
+         "DECLARE \"Query Cursor\" NO SCROLL CURSOR WITHOUT HOLD FOR SELECT $1::integer;
+        FETCH FORWARD 2 FROM \"Query Cursor\";
+        MOVE RELATIVE -1 IN \"Query Cursor\";
+        CLOSE \"Query Cursor\";
+        CLOSE ALL")
+      (rove:ok (eq :declare-cursor (getf declare-cursor :type)))
+      (rove:ok (equal "Query Cursor" (getf declare-cursor :name)))
+      (rove:ok (equal '(:no-scroll) (getf declare-cursor :options)))
+      (rove:ok (null (getf declare-cursor :hold-p)))
+      (rove:ok (eq :select (getf (getf declare-cursor :query) :type)))
+      (rove:ok (equal '(:type :fetch-cursor :name "Query Cursor" :direction :forward :count 2) fetch))
+      (rove:ok (equal '(:type :move-cursor :name "Query Cursor" :direction :relative :count -1) move))
+      (rove:ok (equal '(:type :close-cursor :name "Query Cursor") close))
+      (rove:ok (equal '(:type :close-cursor :name nil) close-all)))
+  (let ((declare-cursor (first (parse-statements "DECLARE foo CURSOR WITH HOLD FOR VALUES (1)")))
+        (fetch (first (parse-statements "FETCH BACKWARD ALL FROM foo"))))
+    (rove:ok (getf declare-cursor :hold-p))
+    (rove:ok (eq :backward (getf fetch :direction)))
+    (rove:ok (eq :all (getf fetch :count))))
+  (rove:ok (= 2147483647
+              (getf (first (parse-statements "FETCH 2147483647 FROM c")) :count)))
+  (dolist (sql '("FETCH 2147483648 FROM c" "FETCH -2147483648 FROM c"
+                 "FETCH FORWARD 1.5 FROM c" "DECLARE c SCROLL NO SCROLL CURSOR FOR 42"))
+    (rove:ok (equal "42601"
+                    (handler-case (progn (parse-statements sql) nil)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))))

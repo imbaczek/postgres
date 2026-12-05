@@ -4,7 +4,7 @@ import sys
 import time
 
 from binary_values import frame, parse
-from parking_wire import RawConnection
+from parking_wire import RawConnection, WireError
 
 
 def bind(formats, values=(), portal=b'', statement=b''):
@@ -70,6 +70,42 @@ def expect_kinds(result, expected):
     assert [kind for kind, _ in result] == expected, result
 
 
+def deallocate_bound_portals(peers):
+    for peer in peers:
+        peer.query('BEGIN')
+    result = compare(peers, [parse('SELECT id FROM generate_series(1,3) AS rows(id)', name=b'kept'),
+                             bind((), portal=b'kept', statement=b'kept'), execute(1, b'kept')],
+                     'suspend portal before SQL DEALLOCATE')
+    expect_kinds(result, [b'1', b'2', b'D', b's', b'Z'])
+    result = compare(peers, [parse('SELECT 7'), parse('DEALLOCATE ALL', name=b'drop_plans'),
+                             bind((), portal=b'drop_plans', statement=b'drop_plans'),
+                             execute(0, b'drop_plans')], 'execute SQL DEALLOCATE ALL')
+    expect_kinds(result, [b'1', b'1', b'2', b'C', b'Z'])
+    assert result[-2][1] == b'DEALLOCATE ALL\0'
+    result = compare(peers, [bind((), portal=b'from_unnamed'), execute(0, b'from_unnamed'),
+                             execute(0, b'kept')], 'reuse unnamed statement and suspended portal')
+    expect_kinds(result, [b'2', b'D', b'C', b'D', b'D', b'C', b'Z'])
+    assert [body[6:] for kind, body in result if kind == b'D'] == [b'7', b'2', b'3']
+    # Error message wording for failed Bind may differ; SQLSTATE is contractual.
+    for peer in peers:
+        result = cycle(peer, [bind((), portal=b'new_portal', statement=b'kept')])
+        expect_kinds(result, [b'E', b'Z'])
+        assert result[0][1][0] == '26000', result
+        peer.query('ROLLBACK')
+
+
+def simple_deallocate_during_extended_cycle(peers):
+    for peer in peers:
+        name = b'pending_plan'
+        peer.socket.sendall(parse('SELECT 1', name=name) + bind((), statement=name) +
+                            execute() + frame(b'H', b''))
+        assert [peer.receive()[0] for _ in range(4)] == [b'1', b'2', b'D', b'C']
+        peer.query('DEALLOCATE ALL')
+        result = cycle(peer, [bind((), statement=name)])
+        expect_kinds(result, [b'E', b'Z'])
+        assert result[0][1][0] == '26000', result
+
+
 def select_plan_cases(peers):
     padding = "x" * 256
     for peer in peers:
@@ -78,8 +114,9 @@ def select_plan_cases(peers):
         peer.query('CREATE INDEX portal_plans_grp ON portal_plans(grp)')
         peer.query('ANALYZE portal_plans')
         peer.query('CREATE TABLE portal_index_plan (id int PRIMARY KEY, v int, pad text)')
+        # Keep the index path cheaper even if ANALYZE samples the key into its MCV list.
         peer.query('INSERT INTO portal_index_plan VALUES ' +
-                   ','.join(f'({i},{i // 3})' for i in range(1000)))
+                   ','.join(f"({i},{i // 3},'{padding}')" for i in range(1000)))
         peer.query('CREATE INDEX portal_index_plan_v ON portal_index_plan(v)')
         peer.query('ANALYZE portal_index_plan')
         peer.query('CREATE PUBLICATION portal_plan_pub FOR TABLE portal_plans')
@@ -545,6 +582,39 @@ def select_plan_cases(peers):
     for peer in peers:
         peer.query('ROLLBACK')
     print('returning-portals: resumed SELECT plan cases PASS', flush=True)
+
+
+def fetch_with_ties_spilled_portal(peers):
+    name = b'spill_ties'
+    prefix = 'x' * 500
+    sql = ('SELECT i % 3 FROM generate_series(1,3072) AS g(i) '
+           f"ORDER BY '{prefix}' || (i % 3)::text FETCH FIRST 2 ROWS WITH TIES")
+    for peer in peers:
+        peer.query('BEGIN')
+        peer.query("SET LOCAL work_mem = '64kB'")
+        peer.query('SET LOCAL temp_file_limit = 0')
+        result = cycle(peer, [parse(sql), bind(()), execute(1)])
+        expect_kinds(result, [b'1', b'2', b'E', b'Z'])
+        assert result[-2][1][0] == '53400', result
+        peer.query('ROLLBACK')
+        peer.query('BEGIN')
+        peer.query("SET LOCAL work_mem = '64kB'")
+    try:
+        initial = [parse(sql, name=name), bind((1,), portal=name, statement=name)]
+        row = (b'D', struct.pack('!Hii', 1, 4, 0))
+        for frames, length in ((initial, 1), ([], 1), ([], 1022)):
+            result = compare(peers, frames + [execute(length, name)], ('spilled ties', length))
+            setup = [b'1', b'2'] if frames else []
+            expect_kinds(result, setup + [b'D'] * length + [b's', b'Z'])
+            assert [item for item in result if item[0] == b'D'] == [row] * length
+        result = compare(peers, [execute(1, name)], 'spilled ties completion')
+        expect_kinds(result, [b'C', b'Z'])
+        assert result[0][1] == b'SELECT 0\0', result
+    finally:
+        for peer in peers:
+            peer.query('ROLLBACK')
+    compare(peers, [frame(b'C', b'S' + name + b'\0')], 'close spilled ties statement')
+    print('returning-portals: spilled FETCH WITH TIES continuation PASS', flush=True)
 
 
 def select_portal_edges(peers):
@@ -1030,6 +1100,246 @@ def toasted_array_portals(peers, values):
     print('returning-portals: TOASTable array continuation PASS', flush=True)
 
 
+def call_portal_identity(peers):
+    for action, expected in (("rename", "13"), ("replace", "23"), ("drop", None)):
+        name = f"call_{action}".encode()
+        for peer in peers:
+            peer.query("BEGIN")
+            peer.query("CREATE PROCEDURE portal_call(OUT n int, IN v int DEFAULT 3) "
+                       "LANGUAGE sql AS $$ SELECT 10 + v $$")
+        result = compare(peers, [parse("CALL portal_call(NULL)", name=name),
+                                 bind((), portal=name, statement=name)], action)
+        expect_kinds(result, [b'1', b'2', b'Z'])
+        for peer in peers:
+            if action == "rename":
+                peer.query("ALTER PROCEDURE portal_call(int) RENAME TO portal_call_old")
+            elif action == "drop":
+                peer.query("DROP PROCEDURE portal_call(int)")
+            peer.query("CREATE OR REPLACE PROCEDURE portal_call(OUT n int, IN v int DEFAULT 9) "
+                       "LANGUAGE sql AS $$ SELECT 20 + v $$")
+        if expected is None:
+            for peer in peers:
+                result = cycle(peer, [execute(0, name)])
+                expect_kinds(result, [b'E', b'Z'])
+                sqlstate, message = result[0][1]
+                assert sqlstate == "XX000" and message.startswith("cache lookup failed for function "), result
+        else:
+            result = compare(peers, [execute(0, name)], action)
+            expect_kinds(result, [b'D', b'C', b'Z'])
+            assert peers[0].data_row(result[0][1]) == [expected], result
+            rebound = name + b'_rebound'
+            result = compare(peers, [bind((), portal=rebound, statement=name),
+                                     execute(0, rebound)], (action, 'rebind'))
+            expect_kinds(result, [b'2', b'D', b'C', b'Z'])
+            assert peers[0].data_row(result[1][1]) == ["29"], result
+        for peer in peers:
+            peer.query("ROLLBACK")
+
+    name = b'call_operand'
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("CREATE FUNCTION portal_operand() RETURNS int LANGUAGE sql AS $$ SELECT 3 $$")
+        peer.query("CREATE PROCEDURE portal_call(IN v int, OUT n int) "
+                   "LANGUAGE sql AS $$ SELECT 10 + v $$")
+    result = compare(peers, [parse("CALL portal_call(portal_operand(), NULL)", name=name),
+                             bind((), portal=name, statement=name)], 'bind operand')
+    expect_kinds(result, [b'1', b'2', b'Z'])
+    for peer in peers:
+        peer.query("SAVEPOINT call_operand_saved")
+        peer.query("DROP FUNCTION portal_operand()")
+        peer.query("CREATE FUNCTION portal_operand() RETURNS int LANGUAGE sql AS $$ SELECT 9 $$")
+        result = cycle(peer, [execute(0, name)])
+        expect_kinds(result, [b'E', b'Z'])
+        sqlstate, message = result[0][1]
+        assert sqlstate == "XX000" and message.startswith("cache lookup failed for function "), result
+        peer.query("ROLLBACK TO SAVEPOINT call_operand_saved")
+    result = compare(peers, [execute(0, name)], 'failed CALL after rollback to savepoint')
+    expect_kinds(result, [b'E', b'Z'])
+    assert result[0][1] == ("55000", 'portal "call_operand" cannot be run'), result
+    for peer in peers:
+        peer.query("ROLLBACK TO SAVEPOINT call_operand_saved")
+    rebound = name + b'_rebound'
+    result = compare(peers, [bind((), portal=rebound, statement=name),
+                             execute(0, rebound)], 'rebind after rollback to savepoint')
+    expect_kinds(result, [b'2', b'D', b'C', b'Z'])
+    assert peers[0].data_row(result[1][1]) == ["13"], result
+    for peer in peers:
+        peer.query("ROLLBACK")
+
+    name = b'rowless_call'
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("CREATE PROCEDURE portal_rowless() LANGUAGE sql AS $$ SELECT 1 $$")
+    result = compare(peers, [parse("CALL portal_rowless()", name=name),
+                             bind((), portal=name, statement=name),
+                             execute(0, name)], 'rowless CALL')
+    expect_kinds(result, [b'1', b'2', b'C', b'Z'])
+    result = compare(peers, [execute(0, name)], 'repeated rowless CALL')
+    expect_kinds(result, [b'E', b'Z'])
+    assert result[0][1] == ("55000", 'portal "rowless_call" cannot be run'), result
+    for peer in peers:
+        peer.query("ROLLBACK")
+
+
+def procedural_transactions(peers):
+    for peer in peers:
+        peer.query("CREATE TABLE procedural_log(n int)")
+        peer.query("""
+            CREATE PROCEDURE procedural_inner(INOUT n int) LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO procedural_log VALUES (n);
+                COMMIT AND CHAIN;
+                n := n + 1;
+                INSERT INTO procedural_log VALUES (n);
+                ROLLBACK AND NO CHAIN;
+                n := n + 1;
+                INSERT INTO procedural_log VALUES (n);
+            END $$
+        """)
+        peer.query("""
+            CREATE PROCEDURE procedural_outer(INOUT n int) LANGUAGE plpgsql AS $$
+            BEGIN CALL procedural_inner(n); END $$
+        """)
+        peer.query("""
+            CREATE PROCEDURE procedural_dynamic() LANGUAGE plpgsql AS $$
+            BEGIN EXECUTE 'CALL procedural_inner(70)'; END $$
+        """)
+        peer.query("""
+            CREATE PROCEDURE procedural_do() LANGUAGE plpgsql AS $$
+            BEGIN
+                DO $inner$ DECLARE n int := 25; BEGIN CALL procedural_inner(n); END $inner$;
+            END $$
+        """)
+        peer.query("""
+            CREATE PROCEDURE procedural_late_error() LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO procedural_log VALUES (90);
+                COMMIT;
+                INSERT INTO procedural_log VALUES (91);
+                RAISE EXCEPTION 'discard this segment';
+            END $$
+        """)
+        peer.query("""
+            CREATE FUNCTION procedural_stable_do() RETURNS int LANGUAGE plpgsql STABLE AS $$
+            BEGIN DO $inner$ BEGIN NULL; END $inner$; RETURN 1; END $$
+        """)
+        peer.query("""
+            CREATE PROCEDURE procedural_isolation(INOUT mode text) LANGUAGE plpgsql AS $$
+            BEGIN
+                COMMIT;
+                SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+                COMMIT AND CHAIN;
+                mode := current_setting('transaction_isolation');
+            END $$
+        """)
+        peer.query("CREATE PROCEDURE procedural_commit() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$")
+        peer.query("""
+            CREATE FUNCTION procedural_sql_set() RETURNS SETOF int LANGUAGE sql AS $$
+            CALL procedural_commit(); SELECT 1
+            $$
+        """)
+        assert peer.query("CALL procedural_outer(10)") == [["12"]]
+        assert peer.query("CALL procedural_isolation(NULL)") == [["repeatable read"]]
+        peer.query("DO $$ DECLARE n int := 20; BEGIN CALL procedural_inner(n); END $$")
+        peer.query("CALL procedural_do()")
+    result = compare(peers, [parse("CALL procedural_outer($1)", (23,)),
+                             bind((), (b'30',)), execute(1), execute(1)],
+                     'CALL transaction boundaries and output suspension')
+    expect_kinds(result, [b'1', b'2', b'D', b's', b'C', b'Z'])
+    assert peers[0].data_row(result[2][1]) == ["32"], result
+    result = compare(peers, [parse("SELECT 1"), bind(()), execute(),
+                             parse("CALL procedural_outer(60)"), bind(()), execute()],
+                     'CALL transaction control after a prior Execute')
+    expect_kinds(result, [b'1', b'2', b'D', b'C', b'1', b'2', b'E', b'Z'])
+    assert result[-2][1] == ("2D000", "invalid transaction termination"), result
+
+    def rejected(peer, sql, message, sqlstate="2D000"):
+        try:
+            peer.query(sql)
+        except WireError as error:
+            assert (error.fields.get('C'), error.fields.get('M')) == (sqlstate, message), error
+        else:
+            raise AssertionError(f"transaction control was allowed for {sql}")
+
+    for peer in peers:
+        rejected(peer, "CALL procedural_dynamic()", "invalid transaction termination")
+        rejected(peer, """DO $$ BEGIN EXECUTE 'DO $inner$ BEGIN COMMIT; END $inner$'; END $$""",
+                 "invalid transaction termination")
+        rejected(peer, """DO $$ BEGIN EXECUTE 'COMMIT'; END $$""",
+                 "EXECUTE of transaction commands is not implemented", "0A000")
+        rejected(peer, """DO $$ BEGIN PERFORM procedural_sql_set(); END $$""",
+                 "invalid transaction termination")
+        rejected(peer, """
+            DO $$ BEGIN
+                COMMIT;
+                BEGIN
+                    SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+                EXCEPTION WHEN division_by_zero THEN NULL;
+                END;
+            END $$
+        """, "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction", "25001")
+        rejected(peer, "SELECT procedural_stable_do()", "DO is not allowed in a non-volatile function", "0A000")
+        rejected(peer, "CALL procedural_outer(40); SELECT 1", "invalid transaction termination")
+        rejected(peer, """DO $$ BEGIN COMMIT; EXCEPTION WHEN division_by_zero THEN NULL; END $$""",
+                 "cannot commit while a subtransaction is active")
+        for end in ("COMMIT", "ROLLBACK"):
+            rejected(peer, f"""
+                DO $$ BEGIN
+                    SET TRANSACTION READ ONLY;
+                    {end} AND CHAIN;
+                    INSERT INTO procedural_log VALUES (80);
+                END $$
+            """, "cannot execute INSERT in a read-only transaction", "25006")
+        peer.query("""
+            DO $$ BEGIN
+                SET TRANSACTION READ ONLY;
+                ROLLBACK AND NO CHAIN;
+                INSERT INTO procedural_log VALUES (80);
+            END $$
+        """)
+        peer.query("""
+            DO $$ BEGIN
+                INSERT INTO procedural_log VALUES (84);
+                RAISE EXCEPTION 'discard the protected block';
+            EXCEPTION WHEN raise_exception THEN
+                INSERT INTO procedural_log VALUES (85);
+                COMMIT;
+            END $$
+        """)
+        peer.query("BEGIN")
+        rejected(peer, "CALL procedural_inner(50)", "invalid transaction termination")
+        peer.query("ROLLBACK")
+        try:
+            peer.query("CALL procedural_late_error()")
+        except WireError as error:
+            assert error.fields.get('C') == "P0001", error
+        else:
+            raise AssertionError("late procedural error was lost")
+        assert peer.query("SELECT n FROM procedural_log ORDER BY n") == [
+            ["10"], ["12"], ["20"], ["22"], ["25"], ["27"], ["30"], ["32"], ["80"], ["85"], ["90"],
+        ]
+
+
+def unbounded_fetch_frames(peers):
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("SET LOCAL work_mem = '64kB'")
+        large_payload = "é" * 3000
+        peer.query(f"""
+            DECLARE mixed_frames NO SCROLL CURSOR FOR
+            SELECT id, CASE WHEN id <= 200 AND id % 13 = 0 THEN '{large_payload}'
+                            ELSE 'aé' || id::text END AS payload,
+                   CASE WHEN id % 7 = 0 THEN NULL ELSE id::bigint END AS optional
+            FROM generate_series(1, 400) AS rows(id) ORDER BY id
+        """)
+    result = compare(peers, [parse("FETCH ALL FROM mixed_frames"), bind((1, 0, 1)), execute()],
+                     'unbounded FETCH with mixed row formats and large frames')
+    expect_kinds(result, [b'1', b'2'] + [b'D'] * 400 + [b'C', b'Z'])
+    assert result[-2][1] == b'FETCH 400\0', result[-2:]
+    for peer in peers:
+        peer.query("ROLLBACK")
+
+
 def main(ports):
     peers = [RawConnection(port, 'returning-portals') for port in ports]
     try:
@@ -1078,6 +1388,12 @@ def main(ports):
         toasted_array_portals(peers, values)
         select_plan_cases(peers)
         select_portal_edges(peers)
+        fetch_with_ties_spilled_portal(peers)
+        deallocate_bound_portals(peers)
+        simple_deallocate_during_extended_cycle(peers)
+        call_portal_identity(peers)
+        procedural_transactions(peers)
+        unbounded_fetch_frames(peers)
     finally:
         for peer in peers:
             peer.close()

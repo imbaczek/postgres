@@ -1243,7 +1243,10 @@
                                (:name "payload" :type :jsonb :typmod -1)))
                     (target (pg::create-table* database "whole_target" columns)))
                (pg::create-table* database "whole_source" columns)
-               (pg::create-index* database "whole_target_key" target '(1) :unique t)
+               ;; The fixture created an empty table, so its unique index needs no backfill.
+                (setf (pg::pg-index-valid-p
+                       (pg::create-index* database "whole_target_key" target '(1) :unique t))
+                      t)
                (pg::register-active-snapshot snapshot registration)
                (labels ((advance-command ()
                           (setf (pg::snapshot-curcid snapshot)
@@ -1360,7 +1363,12 @@
                     (parent-offset nil))
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
-                   (setf pointer (pg::toast-store-value-unlocked toast bytes #xffffffff 42 0))))
+                   (setf pointer (pg::toast-store-value-unlocked toast bytes #xffffffff 42 0))
+                   (ok (handler-case
+                           (progn (pg::toast-store-value-unlocked toast bytes #xffffffff 42 0)
+                                  nil)
+                         (simple-error (condition)
+                           (search "TOAST value ID is already in use" (princ-to-string condition)))))))
                (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
                  (pg::with-write-lock
                    (dotimes (i 600)
@@ -1380,7 +1388,16 @@
                      ;; Simulate restart: the hint resets but the index retains IDs.
                      (setf pg::*toast-next-value-id* #xffffffff)
                      (let ((second (pg::toast-store-value-unlocked toast one-byte nil 42 0)))
-                       (ok (= 2 (pg::heap-external-varlena-value-id second)))))))
+                       (ok (= 2 (pg::heap-external-varlena-value-id second))))
+                       ;; A remaining noninitial chunk still reserves its value ID.
+                       (multiple-value-bind (block offset)
+                           (pg::heapam-insert (pg::pg-toast-relfilenode toast) pg::*toast-chunk-columns*
+                                              (vector 850 2 one-byte) 42 0)
+                         (pg::btree-insert-unlocked (pg::pg-toast-index-relfilenode toast)
+                                                    (pg::toast-chunk-key 850 2) block offset))
+                       (setf pg::*toast-next-value-id* 850)
+                       (let ((next (pg::toast-store-value-unlocked toast one-byte nil 42 0)))
+                         (ok (= 851 (pg::heap-external-varlena-value-id next)))))))
                (ok (intake-fails-p (lambda () (pg::toast-fetch-value toast pointer snapshot))))
                (pg::register-active-snapshot snapshot registration)
                (ok (equalp bytes (pg::toast-fetch-value toast pointer snapshot)))

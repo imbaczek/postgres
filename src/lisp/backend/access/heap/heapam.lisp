@@ -38,9 +38,13 @@
 (defconstant +heap-fsm-category-count+ 256)
 (defconstant +heap-fsm-category-size+ (/ +blcksz+ +heap-fsm-category-count+))
 
+(defstruct heap-fsm-page
+  block capacity previous next)
+
 (defstruct heap-fsm
   (buckets (make-hash-table :test #'eql))
-  (page-space (make-hash-table :test #'eql))
+  (pages (make-hash-table :test #'eql))
+  spare-page
   (nonempty-categories (make-array +heap-fsm-category-count+
                                    :initial-element 0)))
 
@@ -62,28 +66,49 @@
     (remhash relfilenode *heap-fsms*))
   (values))
 
+(defun heap-fsm-unlink-page (fsm page)
+  "Detach PAGE from its exact-space bucket, keeping the block lookup intact.
+The in-memory FSM keeps candidates in most-recent order within each bucket.
+Back-links avoid a linear search on removal. PostgreSQL's on-disk FSM uses
+a max tree over approximate categories instead of these exact-space buckets."
+  (let ((space (heap-fsm-page-capacity page))
+        (previous (heap-fsm-page-previous page))
+        (next (heap-fsm-page-next page))
+        (buckets (heap-fsm-buckets fsm)))
+    (cond (previous (setf (heap-fsm-page-next previous) next))
+          (next (setf (gethash space buckets) next))
+          (t (remhash space buckets)
+             (decf (aref (heap-fsm-nonempty-categories fsm) (heap-fsm-category space)))))
+    (when next
+      (setf (heap-fsm-page-previous next) previous))
+    (setf (heap-fsm-page-previous page) nil
+          (heap-fsm-page-next page) nil)))
+
+(defun heap-fsm-drop-page (fsm page)
+  "Remove the block lookup and keep one detached page entry for reuse."
+  (remhash (heap-fsm-page-block page) (heap-fsm-pages fsm))
+  (setf (heap-fsm-spare-page fsm) page))
+
 (defun heap-fsm-record-page-unlocked (fsm block space)
-  (multiple-value-bind (old-space present-p)
-      (gethash block (heap-fsm-page-space fsm))
-    (when present-p
-      (let* ((pages (gethash old-space (heap-fsm-buckets fsm)))
-             (remaining (delete block pages :test #'eql)))
-        (if remaining
-            (setf (gethash old-space (heap-fsm-buckets fsm)) remaining)
-            (progn
-              (remhash old-space (heap-fsm-buckets fsm))
-              (decf (aref (heap-fsm-nonempty-categories fsm)
-                          (heap-fsm-category old-space))))))
-      (remhash block (heap-fsm-page-space fsm))))
-  (when (plusp space)
-    (multiple-value-bind (pages present-p)
-        (gethash space (heap-fsm-buckets fsm))
-      (unless present-p
-        (incf (aref (heap-fsm-nonempty-categories fsm)
-                    (heap-fsm-category space))))
-      (push block pages)
-      (setf (gethash space (heap-fsm-buckets fsm)) pages
-            (gethash block (heap-fsm-page-space fsm)) space)))
+  (let* ((pages (heap-fsm-pages fsm))
+         (buckets (heap-fsm-buckets fsm))
+         (page (gethash block pages)))
+    (when page
+      (heap-fsm-unlink-page fsm page))
+    (cond ((plusp space)
+           (unless page
+             (setf page (or (heap-fsm-spare-page fsm) (make-heap-fsm-page))
+                   (heap-fsm-spare-page fsm) nil
+                   (gethash block pages) page
+                   (heap-fsm-page-block page) block))
+           (let ((head (gethash space buckets)))
+             (if head
+                 (setf (heap-fsm-page-previous head) page)
+                 (incf (aref (heap-fsm-nonempty-categories fsm) (heap-fsm-category space))))
+             (setf (heap-fsm-page-capacity page) space
+                   (heap-fsm-page-next page) head
+                   (gethash space buckets) page)))
+          (page (heap-fsm-drop-page fsm page))))
   (values))
 
 (defun heap-fsm-record-page (fsm block space)
@@ -103,18 +128,11 @@
                                           (* category +heap-fsm-category-size+))
                          to (min +blcksz+
                                  (1- (* (1+ category) +heap-fsm-category-size+)))
-                       for candidates = (gethash space (heap-fsm-buckets fsm))
-                       when candidates
-                         do (let ((block (pop candidates)))
-                              (if candidates
-                                  (setf (gethash space (heap-fsm-buckets fsm))
-                                        candidates)
-                                  (progn
-                                    (remhash space (heap-fsm-buckets fsm))
-                                    (decf (aref (heap-fsm-nonempty-categories fsm)
-                                                category))))
-                              (remhash block (heap-fsm-page-space fsm))
-                              (return-from heap-fsm-take-page block)))))))
+                       for page = (gethash space (heap-fsm-buckets fsm))
+                       when page
+                         do (heap-fsm-unlink-page fsm page)
+                            (heap-fsm-drop-page fsm page)
+                            (return-from heap-fsm-take-page (heap-fsm-page-block page)))))))
 
 (defun heap-fsm-for-relation (relfilenode)
   (or (sb-thread:with-mutex (*heap-fsm-lock*)
@@ -158,19 +176,53 @@
          (ecase type
            ,@(loop for (element nil oid) in entries collect (list element oid)))))))
 
-(define-heap-array-types :bytea :json :jsonb :bool :int2 :int4 :int8 :text :varchar :uuid)
+(define-heap-array-types :bytea :json :jsonb :bool :int2 :int4 :int8 :text :varchar :uuid :bit :varbit :inet :oid :xid :oid8 :xid8 :pg-lsn :regcollation :name)
 
 (defun heap-varlena-type-p (type)
   "Recognize the variable-width types implemented by the physical heap codec."
-  (or (member type '(:varchar :text :json :jsonb :bytea :numeric))
+  (or (member type '(:varchar :text :json :jsonb :bytea :inet :numeric :bit :varbit))
       (heap-varlena-array-element-type type)))
+
+(defun heap-encode-bit-payload (bits)
+  "Store the little-endian bit count followed by PostgreSQL's MSB-first bytes."
+  (let* ((count (length bits))
+         (payload (make-array (+ 4 (ceiling count 8)) :element-type '(unsigned-byte 8)
+                                                      :initial-element 0)))
+    (page-set-u32 payload 0 count)
+    (pack-sql-bit-bytes bits payload 4)))
+
+(defun heap-decode-bit-payload (payload)
+  (let ((count (when (>= (length payload) 4) (page-u32 payload 0))))
+    (unless (and count (<= count +sql-bit-max-input-length+)
+                 (= (length payload) (+ 4 (ceiling count 8))))
+      (ereport "XX001" "invalid stored bit string length"))
+    (unpack-sql-bit-bytes payload 4 count)))
+
+(defun heap-encode-inet-payload (value)
+  "Encode PostgreSQL's family, prefix length and address varlena payload."
+  (multiple-value-bind (address prefix) (sql-inet-parts value)
+    (let ((payload (make-array (+ 2 (length address)) :element-type '(unsigned-byte 8))))
+      (setf (aref payload 0) (if (= (length address) 4) 2 3)
+            (aref payload 1) prefix)
+      (replace payload address :start1 2))))
+
+(defun heap-decode-inet-payload (payload)
+  "Validate and decode an IPv4 or IPv6 heap value."
+  (let ((width (and (>= (length payload) 2)
+                    (case (aref payload 0) (2 4) (3 16)))))
+    (unless (and width (= (length payload) (+ 2 width))
+                 (<= (aref payload 1) (* 8 width)))
+      (ereport "XX001" "invalid stored inet payload"))
+    (make-sql-inet :address (subseq payload 2) :prefix (aref payload 1))))
 
 (defun heap-decode-varlena-payload (payload type)
   "Interpret already validated inline or detoasted bytes for a stored type."
   (case type
     (:bytea payload)
+    (:inet (heap-decode-inet-payload payload))
     (:jsonb (sql-jsonb-from-octets payload))
     (:numeric (sql-numeric-from-varlena-payload payload))
+    ((:bit :varbit) (heap-decode-bit-payload payload))
     ((:varchar :text :json) (bytes->string payload))
     (otherwise
      (let ((element (heap-varlena-array-element-type type)))
@@ -195,7 +247,7 @@
          ,@(loop for type in types collect (list type (sql-expression-type-length type)))))))
 
 (define-heap-column-layout
-    (:bool :uuid :int2 :int4 :int8 :oid :float4 :float8 :date :time :timetz :timestamp :timestamptz :interval))
+    (:bool :uuid :int2 :int4 :int8 :oid :xid :oid8 :xid8 :pg-lsn :regcollation :float4 :float8 :date :time :timetz :timestamp :timestamptz :interval :name))
 
 (defconstant +vartag-ondisk-oid+ 18)
 
@@ -269,7 +321,9 @@ caller-owned offset and varlena vectors that can be overwritten next time."
                                   (case type
                                     (:bytea (check-type v (vector (unsigned-byte 8))) v)
                                     (:jsonb (sql-jsonb-to-octets v))
+                                    (:inet (heap-encode-inet-payload v))
                                     (:numeric (sql-numeric-to-varlena-payload v))
+                                    ((:bit :varbit) (heap-encode-bit-payload v))
                                     (otherwise
                                      (let ((element (heap-varlena-array-element-type type)))
                                        (if element (sql-varlena-array-encode v element)
@@ -287,6 +341,19 @@ caller-owned offset and varlena vectors that can be overwritten next time."
     (when (some (lambda (column) (heap-varlena-type-p (pg-column-type column))) columns)
       (setf infomask (logior infomask +heap-hasvarwidth+)))
     (values cursor offsets varlena-data infomask)))
+
+(defun heap-write-name (value bytes start)
+  "Copy a normalized name into a zero-filled NameData field."
+  (let ((data (string->bytes value)))
+    (unless (< (length data) (sql-expression-type-length :name))
+      (ereport "XX000" "unclipped name datum"))
+    (replace bytes data :start1 start)))
+
+(defun heap-read-name (bytes start)
+  "Read a bounded NameData field whose enclosing layout has validated its width."
+  (let ((end (position 0 bytes :start start :end (+ start (sql-expression-type-length :name)))))
+    (unless end (ereport "XX001" "unterminated name datum"))
+    (bytes->string bytes :start start :end end)))
 
 (defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
@@ -338,11 +405,15 @@ LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads."
                    (:float8 (page-set-u64 bytes off (sql-float-bits v :float8)))
                    (:bool (setf (aref bytes off) (if v 1 0)))
                    (:uuid (sql-uuid-copy-octets v bytes off))
+                   (:name (heap-write-name v bytes off))
                    (:int2
                     (page-set-u16 bytes off (logand v #xffff)))
-                   (:oid
+                   ((:oid :xid :regcollation)
                     (check-type v (unsigned-byte 32))
                     (page-set-u32 bytes off v))
+                   ((:oid8 :xid8 :pg-lsn)
+                    (check-type v (unsigned-byte 64))
+                    (page-set-u64 bytes off v))
                    ((:int4 :date)
                     (page-set-u32 bytes off (logand v #xFFFFFFFF)))
                    ((:int8 :time :timestamp :timestamptz)
@@ -442,8 +513,9 @@ returns NIL, and does not allocate the result vector."
                                 chunk-size)))
         (unless (and (eql sequence expected) (<= expected last)
                      (vectorp data)
-                     (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)
-                     (= (length data) expected-size))
+                     (= (length data) expected-size)
+                     (or (typep data '(vector (unsigned-byte 8)))
+                         (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)))
           (ereport "XX001" "invalid TOAST chunk ~a" sequence))
         (incf expected)))
     (unless (= expected (1+ last))
@@ -458,6 +530,9 @@ returns NIL, and does not allocate the result vector."
                                         :start2 (- copy-start chunk-start)
                                         :end2 (- copy-end chunk-start))))
         result))))
+
+#+sbcl
+(declaim (sb-ext:maybe-inline heap-inline-varlena-range))
 
 (defun heap-inline-varlena-range (bytes offset &optional (limit (length bytes)))
   "Return inclusive start and exclusive end offsets into BYTES, without copying.
@@ -500,6 +575,25 @@ reject external and compressed datums and lengths outside BYTES."
       (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
         (values (subseq bytes start end) end))))
 
+(defstruct (heap-inline-octet-count (:constructor make-heap-inline-octet-count (size)))
+  "A scan-private result for a varlena slot proven to have only octet-count consumers."
+  (size 0 :type fixnum :read-only t))
+
+(defparameter +short-heap-inline-octet-counts+
+  (map 'simple-vector #'make-heap-inline-octet-count
+       (loop for size below 256 collect size))
+  "Reuse the immutable scan value for common inline lengths.")
+
+(declaim (inline heap-inline-octet-count-for-size))
+
+(defun heap-inline-octet-count-for-size (size)
+  (if (typep size '(unsigned-byte 8))
+      (svref +short-heap-inline-octet-counts+ size)
+      (make-heap-inline-octet-count size)))
+
+#+sbcl
+(declaim (sb-ext:maybe-inline heap-varlena-physical-end-and-raw-size))
+
 (defun heap-varlena-physical-end-and-raw-size (bytes offset &optional (limit (length bytes)))
   "Return an inline or external datum's physical end and uncompressed datum size."
   (cond ((= (aref bytes offset) 1)
@@ -517,18 +611,25 @@ reject external and compressed datums and lengths outside BYTES."
         (t (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
              (values end (+ 4 (- end start)))))))
 
-(defmacro heap-decode-case (type cursor limit &body clauses)
-  "Decode fixed-width values and advance by the width declared in the SQL type registry."
+(defmacro heap-decode-case (type cursor start limit &body clauses)
+  "Use the SQL registry's alignment and width for each fixed heap datum."
   `(case ,type
      ,@(loop for (key . forms) in clauses
              collect
              (if (eq key 'otherwise)
                  (cons key forms)
                  (let* ((types (if (listp key) key (list key)))
-                        (width (sql-expression-type-length (first types))))
+                        (width (sql-expression-type-length (first types)))
+                        (alignment-code (sql-type-alignment-code (first types)))
+                        (alignment (ecase alignment-code (#\c 1) (#\s 2) (#\i 4) (#\d 8))))
                    (assert (and (plusp width)
-                                (every (lambda (item) (= width (sql-expression-type-length item))) types)))
+                                (every (lambda (item)
+                                         (and (= width (sql-expression-type-length item))
+                                              (char= alignment-code (sql-type-alignment-code item))))
+                                       types)))
                    `(,key
+                     ,@(unless (= alignment 1)
+                         `((setf ,cursor (+ ,start (align-up (- ,cursor ,start) ,alignment)))))
                      (when (> (+ ,cursor ,width) ,limit)
                        (ereport "XX001" "truncated heap attribute"))
                      ,@forms
@@ -603,7 +704,8 @@ reject external and compressed datums and lengths outside BYTES."
              (reader (case (pg-column-type column)
                        ((:int4 :date) #'heap-read-int4)
                        ((:int8 :time :timestamp :timestamptz) #'heap-read-int8)
-                       (:oid #'page-u32)
+                       ((:oid :xid :regcollation) #'page-u32)
+                       ((:oid8 :xid8 :pg-lsn) #'page-u64)
                        (:uuid #'sql-uuid-from-octets))))
         (unless reader (return-from make-fixed-heap-row-layout nil))
         (setf cursor (align-up cursor (column-align column))
@@ -653,41 +755,40 @@ reject external and compressed datums and lengths outside BYTES."
       values)))
 
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
-                                          (start 0) (limit (length bytes)) destination)
+                                          (start 0) (limit (length bytes)) destination octet-slots wire-text-slots decode-through)
   "Return values, XIDs, command ID, infomask, and successor TID.
-Inline compressed attributes are decompressed, and inline :bytea values are
-fresh octet vectors independent of BYTES. External :varchar, :text, :json,
-:jsonb, :bytea and :numeric attributes remain physical descriptors; TOAST fetching and
-external decompression are deferred. START and LIMIT give the inclusive start and
+Inline compressed attributes are decompressed. Inline :bytea values own their bytes.
+External attributes remain physical descriptors for deferred TOAST fetching. START and LIMIT give the inclusive start and
 exclusive end of the tuple. Use the physical attribute count to locate its
-bitmap and decode the descriptor prefix. Attributes added after tuple
-formation use the descriptor's missing values. Decoded values do not retain
-the input page. METADATA :NONE returns only values. :COMPRESSION also returns
-compressed-datum provenance as its second value, without reading identity fields.
-DESTINATION, when supplied, is a caller-owned row vector with one slot per column."
+bitmap and decode the descriptor prefix; later attributes use missing values.
+Decoded values never retain the page. METADATA :NONE returns only values.
+:COMPRESSION also returns compressed-datum provenance and a flag indicating
+that external values may need materialization.
+DESTINATION, when supplied, is a caller-owned row vector with one slot per column.
+OCTET-SLOTS requests private inline size results for proven zero-based slots.
+WIRE-TEXT-SLOTS requests owned UTF-8 bytes at zero-based terminal output slots.
+DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length bytes))
     (ereport "XX001" "invalid heap tuple bounds"))
   (let* ((natts (length columns))
+         (required-natts (if decode-through (min natts (1+ decode-through)) natts))
          (physical-natts (page-u16 bytes (+ start +heap-tuple-natts-off+)))
          (infomask (page-u16 bytes (+ start +heap-tuple-infomask-off+)))
-         (values (if destination
-                     (fill destination +null+)
-                     (make-array natts :initial-element +null+)))
+         (has-nulls-p (logtest infomask +heap-hasnull+))
+         (bitmap-start (+ start +size-of-heap-tuple-header+))
+         (values (typecase destination
+                   (simple-vector (fill destination +null+))
+                   (null (make-array natts :initial-element +null+))
+                   (t (fill destination +null+))))
          (physical-compressed nil)
+         (may-have-external-values-p (< physical-natts required-natts))
          (cursor (heap-tuple-data-offset bytes start limit physical-natts infomask)))
-    (loop for i from 0 below (min natts physical-natts)
+    (loop for i from 0 below (min required-natts physical-natts)
           for col = (aref columns i)
-          do (let ((is-null
-                     (and (logtest infomask +heap-hasnull+)
-                          (logbitp (mod i 8)
-                                   (aref bytes (+ start +size-of-heap-tuple-header+
-                                                  (floor i 8)))))))
-               (unless is-null
-                 (let* ((type (pg-column-type col))
-                        (varlena-p (heap-varlena-type-p type)))
-                   (unless (and varlena-p (< cursor limit) (not (zerop (aref bytes cursor))))
-                     (setf cursor (+ start (align-up (- cursor start) (column-align col)))))
-                   (heap-decode-case type cursor limit
+          unless (and has-nulls-p
+                      (logbitp (logand i 7) (aref bytes (+ bitmap-start (ash i -3)))))
+            do (let ((type (pg-column-type col)))
+                 (heap-decode-case type cursor start limit
                      (:timetz
                       (setf (aref values i)
                             (make-sql-timetz (heap-read-int8 bytes cursor)
@@ -703,38 +804,52 @@ DESTINATION, when supplied, is a caller-owned row vector with one slot per colum
                       (setf (aref values i) (sql-float-from-bits (page-u64 bytes cursor) :float8)))
                      (:bool (setf (aref values i) (not (zerop (aref bytes cursor)))))
                      (:uuid (setf (aref values i) (sql-uuid-from-octets bytes cursor)))
+                     (:name (setf (aref values i) (heap-read-name bytes cursor)))
                      (:int2
                       (let ((v (page-u16 bytes cursor)))
                         (when (>= v #x8000) (decf v #x10000))
                         (setf (aref values i) v)))
-                     (:oid
+                     ((:oid :xid :regcollation)
                       (setf (aref values i) (page-u32 bytes cursor)))
+                     ((:oid8 :xid8 :pg-lsn)
+                      (setf (aref values i) (page-u64 bytes cursor)))
                      ((:int4 :date)
                       (setf (aref values i) (heap-read-int4 bytes cursor)))
                      ((:int8 :time :timestamp :timestamptz)
                       (setf (aref values i) (heap-read-int8 bytes cursor)))
                      (otherwise
-                      (when varlena-p
+                      (when (heap-varlena-type-p type)
+                        (unless (and (< cursor limit) (not (zerop (aref bytes cursor))))
+                          (setf cursor (+ start (align-up (- cursor start) (heap-varlena-alignment type)))))
                         (when (>= cursor limit) (ereport "XX001" "truncated heap attribute"))
-                        (if (and (null demand) (null max-varlena-size)
-                                 (member type '(:text :varchar :json :numeric))
-                                 (/= 1 (aref bytes cursor))
-                                 (/= 2 (logand 3 (aref bytes cursor))))
-                            (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
-                              (setf (aref values i)
-                                    (if (eq type :numeric)
-                                        (sql-numeric-from-varlena-payload bytes :start start :end end)
-                                        (bytes->string bytes :start start :end end :compact-ascii-p t))
-                                    cursor end))
+                         (if (and (or (null demand) (= i demand)) (null max-varlena-size)
+                                  (member type '(:text :varchar :json :numeric :bytea))
+                                  (/= 1 (aref bytes cursor))
+                                  (/= 2 (logand 3 (aref bytes cursor))))
+                             (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
+                               (setf (aref values i)
+                                     (cond ((and octet-slots (member i octet-slots))
+                                            (heap-inline-octet-count-for-size (- end start)))
+                                           ((eq type :bytea) (subseq bytes start end))
+                                           ((eq type :numeric)
+                                            (sql-numeric-from-varlena-payload bytes :start start :end end))
+                                           (t (or (and wire-text-slots (member i wire-text-slots)
+                                                       (member type '(:text :varchar))
+                                                       (copy-validated-utf8-span bytes start end))
+                                                  (bytes->string bytes :start start :end end :compact-ascii-p t))))
+                                     cursor end))
                             (multiple-value-bind (physical-end raw-size)
                                 (heap-varlena-physical-end-and-raw-size bytes cursor limit)
                               (cond ((and demand (/= i demand)) (setf cursor physical-end))
                                     ((and max-varlena-size (> raw-size max-varlena-size))
                                      (setf (aref values i) wide-value cursor physical-end))
+                                    ((and (member i octet-slots) (/= (aref bytes cursor) 1))
+                                     (setf (aref values i) (heap-inline-octet-count-for-size (- raw-size 4))
+                                           cursor physical-end))
                                     (t (if (= (aref bytes cursor) 1)
                                            (multiple-value-bind (pointer end)
                                                (heap-decode-external-varlena bytes cursor limit)
-                                             (setf (aref values i) pointer cursor end))
+                                             (setf (aref values i) pointer cursor end may-have-external-values-p t))
                                            (multiple-value-bind (payload end)
                                                (heap-inline-varlena-bytes bytes cursor limit)
                                              (when (and (not (eq metadata :none))
@@ -744,12 +859,12 @@ DESTINATION, when supplied, is a caller-owned row vector with one slot per colum
                                                (setf (aref physical-compressed i)
                                                      (make-heap-compressed-varlena :payload (subseq bytes (+ cursor 4) end))))
                                              (setf (aref values i) (heap-decode-varlena-payload payload type)
-                                                   cursor end))))))))))))))
-    (loop for i from physical-natts below natts
+                                                   cursor end))))))))))))
+    (loop for i from physical-natts below required-natts
           do (setf (aref values i) (pg-column-missing-value (aref columns i))))
     (ecase metadata
       (:none values)
-      (:compression (values values physical-compressed))
+      (:compression (values values physical-compressed may-have-external-values-p))
       (:full
        (values values
                (page-u32 bytes (+ start +heap-tuple-xmin-off+))
@@ -799,19 +914,26 @@ visibility and protect the lifetime of the owning parent separately."
   (and *backend* (backend-savepoints *backend*) (not *heap-savepoint-undoing-p*)))
 
 (defmacro publish-heap-page (relfilenode block page &optional owned-p)
-  "Stage a heap page and its visibility-map clear in the same WAL publication."
+  "Stage a heap page and its visibility-map clear in the same WAL publication.
+OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
   (let ((node (gensym "RELFILENODE-"))
         (number (gensym "BLOCK-")))
     `(let ((,node ,relfilenode)
            (,number ,block))
        (with-wal-page-batch
-         (buf-write ,node ,number ,page ,@(when owned-p '(:main :take-ownership)))
+         (buf-write ,node ,number ,page
+                     ,@(when owned-p
+                         (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
          (visibilitymap-clear ,node ,number)))))
 
-(defun publish-heap-insert-page (relfilenode block page offsets xmin)
+(defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p)
   "Publish a page and record one offset or a newest-first list of offsets."
   (flet ((publish ()
-           (publish-heap-page relfilenode block page t)))
+           (if (and maintenance-p *maintenance-statement-writes*)
+               (sb-sys:without-interrupts
+                 (publish-heap-page relfilenode block page :recycle)
+                 (note-maintenance-heap-publish relfilenode (if (integerp offsets) 1 (length offsets))))
+               (publish-heap-page relfilenode block page :recycle))))
     (if (heap-savepoint-recording-p)
         (sb-sys:without-interrupts
           (let* ((xid (xid32-of xmin))
@@ -836,7 +958,7 @@ visibility and protect the lifetime of the owning parent separately."
         (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum)))
     (values offnum reused-p)))
 
-(defun heapam-insert (relfilenode columns values xmin cid)
+(defun heapam-insert (relfilenode columns values xmin cid &key maintenance-p)
   "Insert a tuple; return (values block offnum)."
   (let* ((tuple (form-heap-tuple values columns xmin 0 cid 0 0))
          (fsm (heap-fsm-for-relation relfilenode))
@@ -847,7 +969,7 @@ visibility and protect the lifetime of the owning parent separately."
                  (when offnum
                    (let ((capacity (if reused-p (heap-page-insert-capacity page)
                                        (page-free-space page))))
-                     (publish-heap-insert-page relfilenode block page offnum xmin)
+                     (publish-heap-insert-page relfilenode block page offnum xmin maintenance-p)
                      (heap-fsm-record-page fsm block capacity)))
                  offnum)))
       (loop for block = (heap-fsm-take-page fsm required)
@@ -864,7 +986,7 @@ visibility and protect the lifetime of the owning parent separately."
       ;; Tuple TIDs remain stable for concurrent update-chain rechecks. If the
       ;; FSM has no reusable page with enough space, extend the relation.
       (let* ((block (buf-nblocks relfilenode))
-             (page (page-init (make-page)))
+             (page (page-init))
              (offnum (add-to-page page block nil)))
         (unless offnum
           (ereport "54000" "row is too large for a heap page"))
@@ -892,7 +1014,7 @@ copy and publication are shared across rows, while each row gets a stable TID."
                           (push (cons block offnum) tids))
                  (let ((capacity (heap-page-insert-capacity page)))
                    (when offsets
-                     (publish-heap-insert-page relfilenode block page offsets xmin))
+                     (publish-heap-insert-page relfilenode block page offsets xmin t))
                    (heap-fsm-record-page fsm block capacity))
                  offsets)))
         (loop while tuples
@@ -902,7 +1024,7 @@ copy and publication are shared across rows, while each row gets a stable TID."
                      (let ((page (buf-read relfilenode block)))
                        (when page (fill-page page block t)))
                      (let ((new-block (buf-nblocks relfilenode))
-                           (page (page-init (make-page))))
+                           (page (page-init)))
                        (unless (fill-page page new-block nil)
                          (ereport "54000" "row is too large for a heap page"))))))
       (nreverse tids))))
@@ -969,6 +1091,38 @@ With OWNED-P, BODY must keep the private page local to the edit."
   (with-heap-tuple-edit (page offset relfilenode block offnum :take-ownership)
     (write-heap-delete-header page offset xmax cid)))
 
+(defun publish-heap-delete-items (relfilenode block page items xid cid)
+  "Apply validated (offnum . offset) pairs to a private page and publish it.
+Keep undo entries local until publication succeeds so savepoint rollback only
+sees page edits that reached the buffer manager."
+  (let* ((recording (heap-savepoint-recording-p))
+         (journal (and recording (backend-heap-undo-log *backend*))))
+    (dolist (item items)
+      (when recording
+        (push (heap-savepoint-header-entry relfilenode block (car item) page (cdr item))
+              journal))
+      (write-heap-delete-header page (cdr item) xid cid))
+    (sb-sys:without-interrupts
+      (publish-heap-page relfilenode block page t)
+      (when recording (setf (backend-heap-undo-log *backend*) journal))
+      (mark-dirty relfilenode)))
+  t)
+
+(defun heapam-set-page-xmax (relfilenode block offnums xmax cid)
+  "Mark prevalidated tuples under the heap writer lock in one page publication.
+The caller must abort on a missing tuple, including across page boundaries."
+  (let ((page (buf-read relfilenode block))
+        (items nil))
+    (unless page (return-from heapam-set-page-xmax nil))
+    (dolist (offnum offnums)
+      (unless (with-live-page-item (page offnum offset length)
+                (unless (and (>= length +size-of-heap-tuple-header+)
+                             (<= (+ offset length) (length page)))
+                  (ereport "XX001" "invalid heap tuple bounds"))
+                (push (cons offnum offset) items))
+        (return-from heapam-set-page-xmax nil)))
+    (publish-heap-delete-items relfilenode block page (nreverse items) xmax cid)))
+
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
   (heap-tuple-visible-p
    (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))
@@ -1000,18 +1154,7 @@ Its writer admission and logical capture decision must precede this call."
                                                          committed-xid-cache))
                       (push (cons offnum offset) items)))
             (return-from heapam-delete-page-candidates nil))))
-      (let* ((recording (heap-savepoint-recording-p))
-             (journal (and recording (backend-heap-undo-log *backend*))))
-        (dolist (item (nreverse items))
-          (when recording
-            (push (heap-savepoint-header-entry relfilenode block (car item) page (cdr item))
-                  journal))
-          (write-heap-delete-header page (cdr item) xid cid))
-        (sb-sys:without-interrupts
-          (publish-heap-page relfilenode block page t)
-          (when recording (setf (backend-heap-undo-log *backend*) journal))
-          (mark-dirty relfilenode)))
-      t)))
+      (publish-heap-delete-items relfilenode block page (nreverse items) xid cid))))
 
 (defun heapam-set-ctid-unlocked (relfilenode block offnum ctid-block ctid-offnum)
   (unless (sb-thread:holding-mutex-p *write-lock*)
@@ -1118,7 +1261,8 @@ xmax. It requires OUTSIDE-LOCK-RECHECK-P."
   ;; QUALIFIED-TUPLE identifies an already qualified version for TID revalidation.
   (when before-claim (assert outside-lock-recheck-p))
   (register-relation-writer relfilenode xid)
-  (let ((target-block block)
+  (let ((*relation-acquisition-deadlock-check-at* :unarmed)
+        (target-block block)
         (target-offnum offnum)
         (snapshot *current-snapshot*)
         (expected-xmin nil)

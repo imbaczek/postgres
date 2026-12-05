@@ -80,13 +80,14 @@
                (ereport "22003" "sequence restart value is out of bounds"))
              (setf (pg-sequence-last-value sequence) restart
                    (pg-sequence-called-p sequence) nil)))
+         (incf (pg-sequence-definition-revision sequence))
          (save-catalog :final-ddl-p t :logical-event
                        (logical-catalog-event-for-ast ast)))))
     (send-command-complete stream "ALTER SEQUENCE")))
 
 (defun sequence-default-references (db sequence-name)
   (loop for table being the hash-values of (database-tables db)
-        when (member sequence-name (catalog-table-sequence-names table) :test #'string=)
+        when (member sequence-name (catalog-table-sequence-names table :static-only-p t) :test #'string=)
           collect (list (pg-class-name table) sequence-name)))
 
 (defun exec-drop-sequence (stream ast)
@@ -116,8 +117,18 @@
                                                    (pg-view-definition-sequence-dependencies view)
                                                    :test #'eql))))
              (ereport "2BP01" "cannot drop sequence \"~a\" because a view depends on it" name))
+           (when (and sequence
+                      (loop for routine being the hash-values of (database-routines db)
+                            thereis (catalog-sql-routine-body-uses-sequence-p routine (pg-sequence-oid sequence))))
+             (ereport "2BP01" "cannot drop sequence \"~a\" because a function depends on it" name))
            (when (and sequence (sequence-default-references db name))
              (ereport "2BP01" "cannot drop sequence \"~a\" because a column default depends on it"
+                      name))
+           (when (and sequence
+                      (loop for routine being the hash-values of (database-routines db)
+                            thereis (member name (catalog-routine-default-sequence-names routine)
+                                            :test #'string=)))
+             (ereport "2BP01" "cannot drop sequence \"~a\" because a function default depends on it"
                       name))))
        (dolist (name names)
          (let ((sequence (gethash name (database-sequences db))))

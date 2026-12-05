@@ -41,6 +41,9 @@
 (defconstant +wal-record-catalog-transaction-commit+ 19
   "Commit one XID with a chunked catalog image and its deferred file deletions.")
 
+(defconstant +wal-record-vacuum-pages+ 20
+  "Compact main-fork vacuum edits that require a qualified predecessor.")
+
 (defconstant +wal-record-relation-reset+ 15)
 
 (defconstant +wal-record-end-of-recovery+ 13)
@@ -108,6 +111,25 @@
 #+(or x86-64 arm64)
 (defparameter *wal-crc32c-reference-table* (make-wal-crc32-table))
 
+#+x86-64
+(defun wal-crc32c-canonical-table-p (table)
+  "Recognize the canonical Castagnoli recurrence, including after table mutation.
+Linux uses a byte comparison for the two packed, equally typed tables to avoid
+walking each entry in EQUALP on the native checksum path."
+  (declare (type (simple-array (unsigned-byte 32) (256)) table))
+  (let ((reference *wal-crc32c-reference-table*))
+    #+linux
+    (when (typep reference '(simple-array (unsigned-byte 32) (256)))
+      (return-from wal-crc32c-canonical-table-p
+        (sb-sys:with-pinned-objects (table reference)
+          (zerop (sb-alien:alien-funcall
+                  (sb-alien:extern-alien "memcmp"
+                    (function sb-alien:int sb-alien:system-area-pointer
+                              sb-alien:system-area-pointer sb-alien:size-t))
+                  (sb-sys:vector-sap table) (sb-sys:vector-sap reference)
+                  (* 4 (length table)))))))
+    (equalp table reference)))
+
 (defun wal-crc32-typed-range (bytes start end table &optional (seed #xffffffff))
   "Return final CRC32C for a validated slice and raw SEED.
 Canonical tables permit CPU-qualified native kernels; custom tables retain
@@ -118,7 +140,7 @@ their scalar recurrence. Inputs are read only."
            (type (unsigned-byte 32) seed))
   #+x86-64
   (when (and *native-crc32c-sse42-available-p*
-             (equalp table *wal-crc32c-reference-table*))
+             (wal-crc32c-canonical-table-p table))
     (return-from wal-crc32-typed-range
       (if (and *native-crc32c-pclmul-available-p* (>= (- end start) 64))
           (%wal-crc32c-pclmul-octets bytes start end table
@@ -149,22 +171,35 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
                 do (setf crc (logxor (ash crc -8) (aref *wal-crc32-table* slot))))
           (logxor crc #xFFFFFFFF)))))
 
-(defun wal-encode-record (type xid start payload)
-  (let* ((length (+ +wal-header-size+ (length payload)))
-         (record (make-array length :element-type '(unsigned-byte 8)
-                                    :initial-element 0)))
-    (setf (aref record 0) (char-code #\P)
-          (aref record 1) (char-code #\G)
-          (aref record 2) (char-code #\W)
-          (aref record 3) (char-code #\L))
-    (wal-set-u16 record 4 +wal-version+)
-    (wal-set-u16 record 6 type)
-    (wal-set-u32 record 8 length)
-    (wal-set-u64 record 12 start)
-    (wal-set-u64 record 20 xid)
-    (replace record payload :start1 +wal-header-size+)
+(defun wal-put-record-header (bytes type xid start length)
+  "Write a WAL header with its checksum field cleared for CRC calculation."
+  (setf (aref bytes 0) (char-code #\P)
+        (aref bytes 1) (char-code #\G)
+        (aref bytes 2) (char-code #\W)
+        (aref bytes 3) (char-code #\L))
+  (wal-set-u16 bytes 4 +wal-version+)
+  (wal-set-u16 bytes 6 type)
+  (wal-set-u32 bytes 8 length)
+  (wal-set-u64 bytes 12 start)
+  (wal-set-u64 bytes 20 xid)
+  (wal-set-u32 bytes 28 0))
+
+(defun wal-encode-record (type xid start payload &optional (payload-start 0) (payload-end (length payload)))
+  (let* ((length (+ +wal-header-size+ (- payload-end payload-start)))
+         (record (make-array length :element-type '(unsigned-byte 8))))
+    (wal-put-record-header record type xid start length)
+    (replace record payload :start1 +wal-header-size+ :start2 payload-start :end2 payload-end)
     (wal-set-u32 record 28 (wal-crc32 record))
     record))
+
+(defun wal-encode-record-header (type xid start length payload payload-start &optional (payload-end (length payload)))
+  "Encode a complete WAL header for a payload that will be written separately."
+  (let ((header (make-array +wal-header-size+ :element-type '(unsigned-byte 8))))
+    (wal-put-record-header header type xid start length)
+    (wal-set-u32 header 28
+                 (wal-crc32 payload payload-start payload-end
+                            (logxor #xffffffff (wal-crc32 header))))
+    header))
 
 (defun wal-valid-type-p (type)
   (member type
@@ -176,7 +211,7 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
                  +wal-record-xid-reservation+ +wal-record-end-of-recovery+ +wal-record-running-xacts+
                  +wal-record-relation-reset+ +wal-record-parameter-change+
                  +wal-record-full-page-writes-change+ +wal-record-logical-decoding-status-change+
-                 +wal-record-catalog-transaction-commit+)
+                 +wal-record-catalog-transaction-commit+ +wal-record-vacuum-pages+)
            t)))
 
 (defun wal-record-header-valid-p (bytes version expected-lsn)

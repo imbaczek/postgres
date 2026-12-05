@@ -27,23 +27,28 @@
    (make-startup-setting-descriptor "check_function_bodies" :user :boolean "on")
    (make-startup-setting-descriptor "statement_timeout" :user :integer 0 0 2147483647 :milliseconds)
    (make-startup-setting-descriptor "work_mem" :user :integer 4096 64 2147483647 :kilobytes)
+   (make-startup-setting-descriptor "temp_file_limit" :superuser :integer -1 -1 2147483647 :kilobytes)
    (make-startup-setting-descriptor "pg_stat_statements.track" :superuser :statement-tracking "top")
    (make-startup-setting-descriptor "pg_stat_statements.track_planning" :superuser :boolean "off")
    (make-startup-setting-descriptor "application_name" :user :string "")))
 
 (defun find-session-setting (name)
-  "Resolve session-only descriptors and the shared synchronous commit setting."
+  "Resolve session-only descriptors and server defaults with a session override."
   (or (find name *session-setting-specs* :key #'startup-setting-descriptor-name :test #'string=)
-      (when (string= name "synchronous_commit")
+      (when (member name '("synchronous_commit" "deadlock_timeout") :test #'string=)
         (find-startup-setting name))))
 
-(defun session-setting-descriptor-row (spec)
+(defun session-setting-descriptor-row (spec &optional configuration)
   "Report a session descriptor with the effective value and its client or SQL provenance."
   (let* ((name (startup-setting-descriptor-name spec))
          (settings (and *backend* (backend-settings *backend*)))
          (boot (startup-setting-descriptor-boot spec))
          (value (or (and settings (gethash name settings)) boot))
          (source (if settings (gethash (list :source name) settings "default") "default")))
+    (when (and configuration (not (and settings (nth-value 1 (gethash name settings)))))
+      (let ((entry (gethash name (startup-configuration-settings configuration))))
+        (when entry
+          (return-from session-setting-descriptor-row (startup-settings-row name entry configuration)))))
     (vector name (princ-to-string value)
             (setting-descriptor-unit-label spec)
             (string-downcase (symbol-name (startup-setting-descriptor-context spec)))
@@ -145,10 +150,20 @@ Return the escaped value, whether clipping occurred, and the clipped input text.
      (guc-clean-ascii-octets (string->bytes clipped))
      (not (equal text clipped)) clipped)))
 
+(defun session-effective-application-name ()
+  "Resolve a session override or the current server default."
+  (or (and *backend* (gethash "application_name" (backend-settings *backend*)))
+      (let ((configuration (startup-capture-configuration)))
+        (when configuration
+          (getf (gethash "application_name" (startup-configuration-settings configuration))
+                :value)))
+      ""))
+
 (defun session-publish-application-name ()
   "Copy the setting to the 63-byte activity slot without changing its GUC value."
-  (let ((value (gethash "application_name" (backend-settings *backend*) "")))
-    (setf (backend-application-name *backend*) (sql-name-input value))
+  (let ((value (session-effective-application-name)))
+    (unless (equal (backend-application-name *backend*) value)
+      (setf (backend-application-name *backend*) (sql-name-input value)))
     value))
 
 (defun session-report-parameter (stream name value)
@@ -168,7 +183,7 @@ Search-path reporting is an existing native extension."
                               (gethash "timezone" (backend-settings *backend*) "UTC"))
     (session-report-parameter stream "search_path" (session-search-path))
     (session-report-parameter stream "application_name"
-                              (gethash "application_name" (backend-settings *backend*) ""))))
+                              (session-publish-application-name))))
 
 (defun session-normalize-synchronous-commit (value)
   "Normalize supported synchronous_commit values.
@@ -205,6 +220,64 @@ Treat the four-field snapshot as immutable; transaction undo copies are shallow.
     (setf (backend-settings-transaction-start *backend*)
           (copy-session-settings (backend-settings *backend*)))))
 
+(defparameter *savepoint-session-setting-keys*
+  (loop for name in *session-local-setting-names*
+        append (list name (list :source name) (list :local name))))
+
+(defvar +savepoint-setting-absent+ (gensym "SAVEPOINT-SETTING-ABSENT-"))
+
+(defun session-capture-savepoint-settings (settings)
+  "Capture restorable values, sources, and LOCAL markers in key order.
+The shared key list avoids building composite keys per savepoint, and
+the absence marker preserves present NIL entries in one allocated vector."
+  (when settings
+    (let* ((keys *savepoint-session-setting-keys*)
+           (bindings (make-array (1+ (length keys)))))
+      (setf (svref bindings 0) keys)
+      (loop for key in keys
+            for index from 1
+            do (setf (svref bindings index)
+                     (gethash key settings +savepoint-setting-absent+)))
+      bindings)))
+
+(defun session-restore-savepoint-settings (backend bindings)
+  "Restore captured settings and refresh their externally visible state."
+  (when (and bindings (not (eq bindings :deferred)))
+    (let* ((*backend* backend)
+           (settings (backend-settings backend))
+           (application-name (gethash "application_name" settings))
+           (temp-file-limit (gethash "temp_file_limit" settings)))
+      (sb-sys:without-interrupts
+        (etypecase bindings
+          (simple-vector
+           (loop for key in (svref bindings 0)
+                 for index from 1
+                 for value = (svref bindings index)
+                 do (if (eq value +savepoint-setting-absent+)
+                        (remhash key settings)
+                        (setf (gethash key settings) value))))
+          (list
+           ;; An idle transaction can retain savepoints across a live reload.
+           (loop for (name value local) in bindings
+                 for key = (list :local name)
+                 do (session-install-raw-binding settings name value)
+                    (if local (setf (gethash key settings) local) (remhash key settings)))))
+        (unless (equal application-name (gethash "application_name" settings))
+          (session-publish-application-name))
+        (unless (eql temp-file-limit (gethash "temp_file_limit" settings))
+          (refresh-backend-query-temp-quota backend))))))
+
+(defun session-checkpoint-settings-before-change (backend)
+  "Save the current settings for all active checkpoints awaiting a first change.
+Each pending checkpoint saw these same settings on entry and can share the snapshot."
+  (let ((bindings nil))
+    (dolist (checkpoint (backend-savepoints backend))
+      (when (eq (backend-savepoint-session-setting-bindings checkpoint) :deferred)
+        (setf (backend-savepoint-session-setting-bindings checkpoint)
+              (or bindings
+                  (setf bindings
+                        (session-capture-savepoint-settings (backend-settings backend)))))))))
+
 (defun session-assign-setting-binding (name value reset-p local-p)
   "Assign a validated setting with interrupts masked.
 The first LOCAL captures the prior binding once; ordinary SET clears that marker.
@@ -212,6 +285,7 @@ Snapshot, marker, value and source updates remain in the same masked section."
   (let ((settings (backend-settings *backend*))
         (local-key (list :local name)))
     (sb-sys:without-interrupts
+      (session-checkpoint-settings-before-change *backend*)
       (session-remember-settings)
       (if local-p
           (unless (nth-value 1 (gethash local-key settings))
@@ -314,20 +388,23 @@ This changes in-memory state only; client reporting occurs later."
           (remhash key settings)))
       (session-publish-application-name))))
 
-(defun session-application-name-settings-row ()
-  (session-setting-descriptor-row (find-session-setting "application_name")))
+(defun session-application-name-settings-row (&optional configuration)
+  (session-setting-descriptor-row (find-session-setting "application_name") configuration))
 
-(defun session-set-work-memory (value &optional local-p)
-  (let ((reset-p (or (eq value :default) (eq value +null+))))
-    (session-assign-setting-binding
-     "work_mem" (unless reset-p (session-normalize-extra-setting "work_mem" value))
-     reset-p local-p)))
+(defun session-set-resource-setting (name value &optional local-p)
+  "Assign a transaction-aware resource bound using its integer descriptor."
+  (let* ((reset-p (or (eq value :default) (eq value +null+)))
+         (setting (unless reset-p (session-normalize-extra-setting name value))))
+    (sb-sys:without-interrupts
+      (session-assign-setting-binding name setting reset-p local-p)
+      (when (string= name "temp_file_limit")
+        (refresh-backend-query-temp-quota *backend*)))))
 
 (defun session-set-extra-setting (name value)
   "Set or reset a session setting, saving the transaction's settings before changes.
 The saved settings allow an abort to restore the values in effect at transaction start."
-  (when (string= name "work_mem")
-    (return-from session-set-extra-setting (session-set-work-memory value)))
+  (when (member name '("work_mem" "temp_file_limit") :test #'string=)
+    (return-from session-set-extra-setting (session-set-resource-setting name value)))
   (when (string= name "application_name")
     (return-from session-set-extra-setting (session-set-application-name value)))
   (when (string= name "synchronous_commit")
@@ -367,6 +444,10 @@ The saved settings allow an abort to restore the values in effect at transaction
           (cond
             ((and spec (eq :synchronous-commit (startup-setting-descriptor-kind spec)))
              (values (session-synchronous-commit-value) t))
+            ((string= name "application_name")
+             (values (session-effective-application-name) t))
+            ((string= name "deadlock_timeout")
+             (values (startup-format-unit (session-deadlock-timeout-ms *backend*) :milliseconds) t))
             (spec
              (let ((value (if present-p value (startup-setting-descriptor-boot spec)))
                    (unit (startup-setting-descriptor-unit spec)))
@@ -433,8 +514,11 @@ The saved settings allow an abort to restore the values in effect at transaction
 
 (defun session-reset-all-settings ()
   (session-remember-settings)
-  (setf (backend-settings *backend*) (copy-session-settings (backend-settings-reset *backend*)))
-  (session-publish-application-name))
+  (sb-sys:without-interrupts
+    (session-checkpoint-settings-before-change *backend*)
+    (setf (backend-settings *backend*) (copy-session-settings (backend-settings-reset *backend*)))
+    (refresh-backend-query-temp-quota *backend*)
+    (session-publish-application-name)))
 
 (defun session-timeout-settings-row ()
   (session-setting-descriptor-row (find-session-setting "statement_timeout")))

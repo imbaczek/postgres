@@ -11,12 +11,12 @@
 (defconstant +vm-all-frozen-bit+ #b10)
 
 (defun visibilitymap-location (heap-block)
-  (let* ((vm-block (floor heap-block +vm-heap-blocks-per-page+))
-         (index (mod heap-block +vm-heap-blocks-per-page+))
-         (byte-offset (+ +size-of-page-header+
-                         (floor index +vm-heap-blocks-per-byte+)))
-         (bit-shift (* +vm-bits-per-heap-block+ (mod index 4))))
-    (values vm-block byte-offset bit-shift)))
+  (multiple-value-bind (vm-block index)
+      (floor heap-block +vm-heap-blocks-per-page+)
+    (multiple-value-bind (byte-index slot)
+        (floor index +vm-heap-blocks-per-byte+)
+      (values vm-block (+ +size-of-page-header+ byte-index)
+              (* +vm-bits-per-heap-block+ slot)))))
 
 (defun visibilitymap-status (relfilenode heap-block)
   "Return the two-bit visibility status for HEAP-BLOCK, or zero if unset."
@@ -26,6 +26,83 @@
       (if page
           (logand (ash (aref page byte-offset) (- bit-shift)) #b11)
           0))))
+
+(defun map-visibilitymap-range (relfilenode start end function)
+  "Visit [START, END) with one borrowed visibility page per map block."
+  (loop while (< start end)
+        do (multiple-value-bind (vm-block index)
+               (floor start +vm-heap-blocks-per-page+)
+             (let ((finish (min end (+ start (- +vm-heap-blocks-per-page+ index)))))
+               (with-buf-read-page (page relfilenode vm-block :visibility)
+                 (loop for block from start below finish
+                       for slot of-type fixnum from index
+                       do (funcall function block
+                                   (if page
+                                       (multiple-value-bind (byte-index byte-slot)
+                                           (floor slot +vm-heap-blocks-per-byte+)
+                                         (ldb (byte +vm-bits-per-heap-block+
+                                                    (* +vm-bits-per-heap-block+ byte-slot))
+                                              (aref page (+ +size-of-page-header+ byte-index))))
+                                       0))))
+               (setf start finish)))))
+
+(defun visibilitymap-page-range-all-frozen-p (page start end)
+  "Check the nonempty page-local range [START, END), excluding adjacent slots."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type fixnum start end))
+  (multiple-value-bind (first-byte first-slot) (floor start +vm-heap-blocks-per-byte+)
+    (multiple-value-bind (last-byte last-slot) (floor (1- end) +vm-heap-blocks-per-byte+)
+      (let* ((first (+ +size-of-page-header+ first-byte))
+             (last (+ +size-of-page-header+ last-byte))
+             (first-mask (logand #xff (ash #xff (* +vm-bits-per-heap-block+ first-slot))))
+             (last-mask (1- (ash 1 (* +vm-bits-per-heap-block+ (1+ last-slot))))))
+        (flet ((complete-p (offset mask)
+                 (= (logand (aref page offset) mask) mask)))
+          (if (= first last)
+              (complete-p first (logand first-mask last-mask))
+              (and (complete-p first first-mask)
+                   (complete-p last last-mask)
+                   (loop for offset of-type fixnum from (1+ first) below last
+                         always (= (aref page offset) #xff)))))))))
+
+(defun visibilitymap-range-all-frozen-p (relfilenode start end)
+  "Check both visibility bits for [START, END), borrowing each map page once.
+Concurrent writes can clear the bits. A vacuum can still skip the sampled
+all-frozen range because new XIDs cannot precede its removal horizon."
+  (loop while (< start end)
+        do (multiple-value-bind (vm-block index)
+               (floor start +vm-heap-blocks-per-page+)
+             (let* ((count (min (- end start) (- +vm-heap-blocks-per-page+ index)))
+                    (finish (+ index count)))
+               (with-buf-read-page (page relfilenode vm-block :visibility)
+                 (unless (and page (visibilitymap-page-range-all-frozen-p page index finish))
+                   (return-from visibilitymap-range-all-frozen-p nil)))
+               (incf start count))))
+  t)
+
+(defun visibilitymap-count (relfilenode heap-pages)
+  "Count visible and frozen pages, masking bits beyond the sampled heap."
+  (let ((visible 0)
+        (frozen 0)
+        (end (min heap-pages (* +vm-heap-blocks-per-page+
+                                (buf-nblocks relfilenode :visibility)))))
+    (flet ((count-byte (bits)
+             (incf visible (logcount (logand bits #x55)))
+             (incf frozen (logcount (logand bits #xaa)))))
+      (loop for start from 0 below end by +vm-heap-blocks-per-page+
+            for vm-block from 0
+            for blocks = (min (- end start) +vm-heap-blocks-per-page+)
+            do (with-buf-read-page (page relfilenode vm-block :visibility)
+                 (when page
+                   (multiple-value-bind (bytes remainder)
+                       (floor blocks +vm-heap-blocks-per-byte+)
+                     (let ((last (+ +size-of-page-header+ bytes)))
+                       (loop for offset from +size-of-page-header+ below last
+                             do (count-byte (aref page offset)))
+                       (when (plusp remainder)
+                         (count-byte (ldb (byte (* +vm-bits-per-heap-block+ remainder) 0)
+                                          (aref page last))))))))))
+    (values visible frozen)))
 
 (defun visibilitymap-clear (relfilenode heap-block)
   "Clear set visibility bits without replacing absent or already clear pages."
@@ -43,8 +120,9 @@
           (buf-write relfilenode vm-block replacement :visibility :take-ownership)))))
   (values))
 
-(defun visibilitymap-set-status (relfilenode heap-block status)
-  "Set the visibility bits after the heap page has been checked and updated."
+(defun visibilitymap-set-status (relfilenode heap-block status &optional workspace)
+  "Set the visibility bits after checking the heap page.
+WORKSPACE is a private page buffer whose contents WAL copies before retaining them."
   (unless (and (<= 0 status #b11)
                (or (zerop (logand status +vm-all-frozen-bit+))
                    (not (zerop (logand status +vm-all-visible-bit+)))))
@@ -52,25 +130,32 @@
   (with-wal-page-batch
     (multiple-value-bind (vm-block byte-offset bit-shift)
         (visibilitymap-location heap-block)
-      (let* ((nblocks (buf-nblocks relfilenode :visibility))
-             (page (if (< vm-block nblocks)
-                       (buf-read relfilenode vm-block :visibility)
-                       (page-init (make-page)))))
-        (unless page
-          (error "visibility map page ~a is missing" vm-block))
-        (if (< vm-block nblocks)
+      (let ((page (if workspace
+                      (with-buf-read-page (source relfilenode vm-block :visibility workspace)
+                        (when source
+                          (unless (eq source workspace)
+                            (replace workspace source))
+                          workspace))
+                      (buf-read relfilenode vm-block :visibility))))
+        (if page
             (let ((mask (ash #b11 bit-shift)))
               (setf (aref page byte-offset)
-                    (logior (logand (aref page byte-offset)
-                                    (logxor #xFF mask))
+                    (logior (logandc2 (aref page byte-offset) mask)
                             (ash status bit-shift)))
-              (buf-write relfilenode vm-block page :visibility :take-ownership))
-            (progn
-              (unless (= vm-block nblocks)
-                (error "visibility map pages must be extended in order"))
-              (setf (aref page byte-offset) (ash status bit-shift))
-              (unless (= (buf-extend relfilenode page :visibility :take-ownership) vm-block)
-                (error "visibility map fork changed while extending")))))))
+              (buf-write relfilenode vm-block page :visibility
+                          (unless workspace :take-ownership) (not (null workspace))))
+            (let ((nblocks (buf-nblocks relfilenode :visibility)))
+              (when (< vm-block nblocks)
+                (error "visibility map page ~a is missing" vm-block))
+              ;; Earlier map pages can be absent when no heap page in their range was visible.
+              ;; The WAL batch serializes extension. Explicit block numbers avoid
+              ;; rescanning the growing batch to find the fork size for each page.
+              (loop for map-block from nblocks to vm-block
+                    do (check-for-interrupts)
+                       (let ((new-page (page-init)))
+                         (when (= map-block vm-block)
+                           (setf (aref new-page byte-offset) (ash status bit-shift)))
+                         (buf-write relfilenode map-block new-page :visibility :take-ownership))))))))
   (values))
 
 (defun visibilitymap-mark-visible (relfilenode heap-block &optional all-frozen)

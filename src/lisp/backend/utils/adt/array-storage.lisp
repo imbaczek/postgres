@@ -13,23 +13,29 @@
     (:bytea (check-type value (vector (unsigned-byte 8))) value)
     (:json (sql-json-input value) (string->bytes value))
     ((:text :varchar) (string->bytes value))
-    (:jsonb (sql-jsonb-to-octets value))))
+    (:jsonb (sql-jsonb-to-octets value))
+    (:inet (heap-encode-inet-payload value))
+    ((:bit :varbit) (heap-encode-bit-payload value))))
 
 (defun sql-array-write-fixed-element (value type bytes offset)
   (ecase type
     (:bool (setf (aref bytes offset) (if value 1 0)))
     (:int2 (page-set-u16 bytes offset (ldb (byte 16 0) value)))
-    (:int4 (page-set-u32 bytes offset (ldb (byte 32 0) value)))
-    (:int8 (page-set-u64 bytes offset (ldb (byte 64 0) value)))
-    (:uuid (sql-uuid-copy-octets value bytes offset))))
+    ((:int4 :oid :xid :regcollation) (page-set-u32 bytes offset (ldb (byte 32 0) value)))
+    ((:int8 :oid8 :xid8 :pg-lsn) (page-set-u64 bytes offset (ldb (byte 64 0) value)))
+    (:uuid (sql-uuid-copy-octets value bytes offset))
+    (:name (heap-write-name value bytes offset))))
 
 (defun sql-array-read-fixed-element (bytes offset type)
   (ecase type
     (:bool (not (zerop (aref bytes offset))))
     (:int2 (- (logxor (page-u16 bytes offset) #x8000) #x8000))
     (:int4 (heap-read-int4 bytes offset))
+    ((:oid :xid :regcollation) (page-u32 bytes offset))
+    ((:oid8 :xid8 :pg-lsn) (page-u64 bytes offset))
     (:int8 (- (logxor (page-u64 bytes offset) #x8000000000000000) #x8000000000000000))
-    (:uuid (sql-uuid-from-octets bytes offset))))
+    (:uuid (sql-uuid-from-octets bytes offset))
+    (:name (heap-read-name bytes offset))))
 
 (defun sql-varlena-array-encode (array element-type)
   "Encode an ArrayType payload, excluding its outer four-byte varlena header."
@@ -121,6 +127,8 @@
          (ecase type
            (:bytea payload)
            (:jsonb (sql-jsonb-from-octets payload))
+           (:inet (heap-decode-inet-payload payload))
+           ((:bit :varbit) (heap-decode-bit-payload payload))
            ((:text :varchar :json)
             (handler-case
                 (let ((text (bytes->string payload)))
@@ -146,6 +154,7 @@
            (oid (page-u32 bytes 8))
            (fixed-width (sql-array-fixed-element-width element-type)))
       (unless (and (<= ndim 6) (= oid (sql-varlena-array-element-oid element-type))
+                   (or (plusp ndim) (zerop offset))
                    (<= (+ 12 (* ndim 8)) length))
         (bad))
       (let ((dimensions nil) (bounds nil) (count (if (zerop ndim) 0 1)))

@@ -134,10 +134,20 @@ Invalid or ambiguous catalog metadata fails closed instead of proving a drop."
   "Validate native batch ordering and payloads without applying any storage."
   (wal-require-fpw-physical-replay-supported record)
   (wal-require-logical-status-physical-replay-supported record)
-  (unless (wal-recovery-stage-batch-record record #'physical-history-validate-pages)
-    (if (wal-terminal-record-type-p (wal-record-type record))
-        (physical-history-accept-terminal record identity removed)
-        (error "unsupported record in catalog history"))))
+  (cond
+    ((and (= (wal-record-type record) +wal-record-vacuum-pages+)
+          *wal-recovery-vacuum-anchor-reader*)
+     (wal-note-recovery-batch-record record)
+     (wal-recovery-note-page-record)
+     (unless (eql (wal-record-xid record) 0)
+       (error "compact vacuum WAL record has a transaction ID"))
+     (wal-decode-vacuum-page-record *wal-recovery-vacuum-anchor-reader*
+                                   (wal-record-payload record) (wal-record-end record))
+     (setf *wal-recovery-vacuum-pages-seen-p* t))
+    ((wal-recovery-stage-batch-record record #'physical-history-validate-pages) nil)
+    ((wal-terminal-record-type-p (wal-record-type record))
+     (physical-history-accept-terminal record identity removed))
+    (t (error "unsupported record in catalog history"))))
 
 (declaim (ftype function physical-replay-check-selected-eor
                 physical-replay-check-child-initialization physical-recovery-check-store-point))
@@ -203,6 +213,19 @@ A scan that cannot establish its starting stage and XID passes NIL."
   (setf (getf *physical-recovery-state* :replay-timeline)
         (physical-replay-check-selected-eor store record raw terminal timeline)))
 
+(defun physical-make-vacuum-anchor-scope (store history-provider policy-provider)
+  "Advance one scan's predecessor limit and rebuild its reader on timeline changes."
+  (let ((limit nil)
+        (timeline nil)
+        (reader nil))
+    (lambda (record current-timeline)
+      (setf limit (wal-record-start record))
+      (unless (and reader (eql timeline current-timeline))
+        (setf timeline current-timeline
+              reader (physical-make-vacuum-anchor-reader
+                      store timeline (funcall history-provider) (lambda () limit) (funcall policy-provider))))
+      reader)))
+
 (defun physical-recovery-proven-drops (store identity
                                        &key (start-lsn (physical-store-floor-lsn store))
                                          required-lsn (policy (getf *physical-recovery-state* :timeline-policy))
@@ -240,10 +263,14 @@ may use scratch files. The scan applies no database changes."
                 (removed (make-hash-table :test #'eql))
                 (terminal start-lsn)
                 (clog-reset nil)
-                (required-found (eql required-lsn start-lsn)))
+                (required-found (eql required-lsn start-lsn))
+                (anchor-scope (physical-make-vacuum-anchor-scope store (lambda () (physical-recovery-resource-history store state)) (lambda () policy)))
+                (*wal-recovery-vacuum-anchor-reader* nil))
             (physical-recovery-map-permitted-records
              store
              (lambda (record raw)
+               (when (= (wal-record-type record) +wal-record-vacuum-pages+)
+                 (setf *wal-recovery-vacuum-anchor-reader* (funcall anchor-scope record timeline)))
                (if (= (wal-record-type record) +wal-record-end-of-recovery+)
                    (setf timeline (physical-history-cross-eor
                                    store record raw terminal timeline (and stage-proven-p next)))

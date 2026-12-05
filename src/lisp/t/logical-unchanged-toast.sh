@@ -118,8 +118,16 @@ until [ "$(sql "$TARGET_PORT" 'SELECT count(*) FROM unchanged_toast' 2>/dev/null
 done
 [ "$(sql "$TARGET_PORT" 'SELECT marker, v FROM unchanged_toast WHERE id=5')" = '5|resume barrier' ]
 [ "$(sql "$TARGET_PORT" 'SELECT count(*) FROM unchanged_toast WHERE id=4 AND marker=2')" = 1 ]
-stop_worker
 awk 'BEGIN { for (i=0;i<41943040;i++) printf "x"; printf "\n" }' >"$TMP/expected"
 sql "$TARGET_PORT" 'SELECT v FROM unchanged_toast WHERE id=4' >"$TMP/actual"
 cmp "$TMP/expected" "$TMP/actual"
+sql "$SOURCE_PORT" 'DELETE FROM unchanged_toast WHERE id=4' >/dev/null
+i=0
+until [ "$(sql "$TARGET_PORT" 'SELECT count(*) FROM unchanged_toast WHERE id=4' 2>/dev/null || true)" = 0 ]; do
+    kill -0 "$WORKER_PID" 2>/dev/null || { cat "$TMP/worker.log" >&2; exit 1; }
+    i=$((i + 1)); [ "$i" -lt 1200 ] || { echo 'logical-unchanged-toast: delete apply timed out' >&2; exit 1; }
+    sleep 0.25
+done
+[ "$(sql "$TARGET_PORT" 'SELECT count(*) FROM unchanged_toast')" = 3 ]
+stop_worker
 echo 'logical-unchanged-toast: PASS'

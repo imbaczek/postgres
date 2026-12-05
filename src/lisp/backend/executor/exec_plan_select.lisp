@@ -55,7 +55,7 @@
                        (if unknown-p (values nil nil) (values value value-known))))))))
             (multiple-value-bind (value known) (having-gate-value (third expression))
               (if unknown-p (values nil nil) (values value known)))))
-      ((:not :is-null :is-bool :cast :join-relabel :unary :binop :any :all
+      ((:not :is-null :is-bool :is-json :cast :join-relabel :unary :binop :any :all
              :concat :array-length :join-coalesce :in)
        (fold-operands #'map-local-expression-operands))
       ((:array-slice :array-subscript)
@@ -101,7 +101,7 @@
                    (not (or (getf child :set-operation) (getf child :aggregate-p)
                             (getf child :has-having) (getf child :windows)
                             (getf child :window-keys) (getf child :set-functions)
-                            (getf child :distinct) (getf child :limit)
+                            (getf child :distinct) (getf child :limit) (getf child :offset)
                             (getf child :joins) (getf child :order)))
                    (every (lambda (target) (eq (first (getf target :expr)) :col))
                           (getf child :targets))
@@ -121,6 +121,203 @@
             (when all-pushed-p
               (setf (getf prepared :where) nil)
               (return))))))))
+
+(defvar *inline-from-sql-set-routines-p* t)
+
+(defun inline-from-sql-set-argument-p (expression)
+  "Allow caller expressions that retain their scope in a simple SELECT body."
+  (and (not (analyzed-expression-volatile-p expression))
+       (not (some-local-plan-expression
+             (lambda (form walk)
+               (declare (ignore walk))
+               (case (first form)
+                 (:outer-ref (values nil t))
+                 ((:col :whole-row :tableoid :subplan :set-func) t)))
+             expression))))
+
+(defun substitute-inline-from-sql-set-arguments (prepared arguments)
+  "Replace formal parameters without walking the inserted caller expressions."
+  (when arguments
+    (let ((slots (coerce arguments 'vector)))
+      (map-prepared-query-expressions
+       (lambda (form depth) (declare (ignore depth)) form)
+       prepared 0 (make-hash-table :test #'eq)
+       (lambda (form depth)
+         (declare (ignore depth))
+         (when (eq (first form) :parameter)
+           (copy-tree (query-parameter-slot (second form) slots)))))))
+  prepared)
+
+(defun inline-from-sql-set-body-volatile-p (prepared)
+  "Check every executable root, including the body's order and row counts."
+  (visit-prepared-query-local-expressions
+   (lambda (expression)
+     (when (analyzed-expression-volatile-p expression)
+       (return-from inline-from-sql-set-body-volatile-p t)))
+   prepared)
+  nil)
+
+(defun prepare-inline-from-sql-set (relation)
+  "Prepare a scalar SETOF body in the caller's admission domain.
+Keep the analyzed FROM call for descriptors, view output, and routine identity."
+  (let* ((original (getf relation :subquery-prepared))
+         (call (first (getf original :set-functions)))
+         (arguments (third call))
+         (routine (getf relation :from-set-routine)))
+    (when (and *inline-from-sql-set-routines-p* (not *use-portal-routine-catalog*)
+               routine (every #'inline-from-sql-set-argument-p arguments))
+      (with-write-lock
+        (when (eq routine (visible-stored-routine (pg-routine-signature routine)))
+          (when (and (eq (pg-routine-language routine) :sql)
+                     (pg-routine-returns-set-p routine) (not (pg-routine-strict-p routine))
+                     (member (pg-routine-volatility routine) '(:stable :immutable))
+                     (= (length arguments) (length (pg-routine-argument-types routine)))
+                     (not (eq (pg-routine-result-type routine) :record)))
+            (handler-case-noninterrupt
+                (let* ((statements (parsed-stored-routine-body routine))
+                       (body (first statements)))
+                  (when (and (null (rest statements)) (eq (getf body :type) :select)
+                             (getf body :from)
+                             (not (sql-derived-relation-p (getf body :from)))
+                             (notany (lambda (key) (getf body key))
+                                     '(:with :set-operation :windows)))
+                    (let* ((*plpgsql-execution-p* nil)
+                           (*sql-routine-parse-context* routine)
+                           (*sql-routine-input-collation* (getf (cdddr call) :routine-input-collation))
+                           (*select-cte-environment* nil)
+                           (*prepared-routine-bindings* nil)
+                           (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
+                           (*query-parameter-values* nil)
+                           (*reuse-prepared-select-relation-locks-p* nil)
+                           (prepared (prepare-select-internal body (make-select-scope)))
+                           (sources (getf prepared :relations))
+                           (targets (getf prepared :targets)))
+                      (when (and (consp sources)
+                                 (notany (lambda (source) (getf source :virtual-p)) sources)
+                                 (consp targets) (null (rest targets))
+                                 (eq (getf (first targets) :type) (pg-routine-result-type routine))
+                                 (not (or (getf prepared :windows) (getf prepared :set-functions)
+                                          (getf prepared :sublinks)))
+                                 (not (inline-from-sql-set-body-volatile-p prepared)))
+                        (clear-query-analysis-contexts
+                         (substitute-inline-from-sql-set-arguments prepared arguments))))))
+              (condition
+                (unless (typep condition 'pg-error) (error condition))
+                nil))))))))
+
+(defun inline-set-output-unused-p (prepared)
+  "Recognize callers of a single source that need its row count but no values."
+  (and (null (rest (getf prepared :relations)))
+       (notany (lambda (key) (getf prepared key))
+               '(:joins :group-keys :has-having :sublinks :set-functions :windows))
+       (if (getf prepared :aggregate-p)
+           (and (not (expression-contains-column-p (getf prepared :where)))
+                (consp (getf prepared :aggregates))
+                (every (lambda (aggregate)
+                         (and (eq (getf aggregate :kind) :count)
+                              (null (getf aggregate :input))
+                              (null (getf aggregate :aggregate-sort))
+                                (null (getf aggregate :aggregate-filter))))
+                       (getf prepared :aggregates)))
+           (block unused
+             (visit-prepared-query-local-expressions
+              (lambda (expression)
+                (when (expression-contains-column-p expression)
+                  (return-from unused nil)))
+              prepared)
+             t))))
+
+(defun prune-inline-set-output (body)
+  "Retain the scalar slot shape while omitting its unused expression."
+  (let ((target (first (getf body :targets))))
+    (setf (getf target :expr)
+          (list :const +null+ :type (getf target :type) :typmod (getf target :typmod))))
+  body)
+
+(defun pull-up-inline-set-sum-input (expression output origin)
+  "Replace the sole function column through eager, single-input operations."
+  (case (first expression)
+    (:col
+     (when (and (= (second expression) 1) (eql (getf (cddr expression) :table-oid) (if origin (getf origin :table-oid) 0))
+                (eql (getf (cddr expression) :attnum) (if origin (getf origin :attnum) 0))
+                (eq (expr-type expression) (expr-type output))
+                (eql (expr-collation expression) (expr-collation output)))
+       output))
+    (:cast
+     (let ((child (pull-up-inline-set-sum-input (second expression) output origin)))
+       (when child
+         (let ((copy (copy-list expression)))
+           (setf (second copy) child)
+           copy))))
+    (:func
+     (when (and (member (second expression) '("length" "octet_length") :test #'equal)
+                (not (getf (cdddr expression) :routine-signature))
+                (consp (third expression)) (null (rest (third expression))))
+       (let ((child (pull-up-inline-set-sum-input (first (third expression)) output origin)))
+         (when child
+           (let ((copy (copy-list expression)))
+             (setf (third copy) (list child))
+             copy)))))))
+
+(defun pull-up-inline-set-sum (prepared source body)
+  "Expose a simple heap projection to an eager SUM without changing its SQL source."
+  (let* ((aggregates (getf prepared :aggregates))
+         (aggregate (first aggregates))
+         (relations (getf body :relations)))
+    (when (and (null (rest (getf prepared :relations)))
+               (not (getf source :lateral-dependent))
+               (notany (lambda (key) (getf prepared key))
+                       '(:where :joins :group-keys :distinct :has-having :sublinks
+                         :set-functions :windows :ctes))
+               (eq (getf aggregate :kind) :sum) (null (rest aggregates))
+               (null (getf aggregate :aggregate-sort))
+               (null (getf aggregate :aggregate-filter))
+               (consp relations) (null (rest relations))
+               (notany (lambda (key) (getf body key))
+                       '(:joins :group-keys :order :limit :offset :aggregate-p :distinct :has-having))
+               (null (prepared-query-outer-depths body)))
+      (let ((input (pull-up-inline-set-sum-input (getf aggregate :input)
+                                                (getf (first (getf body :targets)) :expr)
+                                                (when (getf source :ordinary-derived-p)
+                                                  (first (getf source :origins))))))
+        (when input
+          (let ((copy (copy-list prepared))
+                (descriptor (copy-list aggregate)))
+            (setf (getf descriptor :input) input
+                  (getf copy :aggregates) (list descriptor)
+                  (getf copy :relations) relations
+                  (getf copy :table) (getf body :table)
+                  (getf copy :scope) (getf body :scope)
+                  (getf copy :where) (getf body :where))
+            copy))))))
+
+(defun plain-derived-sum-expression-p (expression)
+  "Recognize direct columns and safe scalar projections for eager SUM pull-up."
+  (case (first expression)
+    (:col t)
+    (:concat
+     (and (plain-derived-sum-expression-p (second expression))
+          (plain-derived-sum-expression-p (third expression))))
+    (:cast
+     (or (and (eq (expr-type expression) :text)
+              (eq (expr-type (second expression)) :varchar)
+              (plain-derived-sum-expression-p (second expression)))
+         (simple-routine-expression-p expression t t)))
+    (otherwise (simple-routine-expression-p expression t t))))
+
+(defun plain-derived-sum-body (source)
+  "Recognize a derived heap projection that can be evaluated inside an eager SUM."
+  (when (getf source :ordinary-derived-p)
+    (let* ((body (getf source :subquery-prepared))
+           (targets (getf body :targets))
+           (expression (getf (first targets) :expr))
+           (base (first (getf body :relations))))
+      (when (and (consp targets) (null (rest targets))
+                 (plain-derived-sum-expression-p expression)
+                 base (not (getf base :virtual-p)) (not (getf base :row-source))
+                 (notany (lambda (key) (getf body key))
+                         '(:ctes :set-operation :sublinks :set-functions :windows)))
+        body))))
 
 (defun plan-prepared-select (prepared)
   "Build child plans without the catalog lock, then flatten their registration."
@@ -155,8 +352,17 @@
   (push-view-reference-filters prepared)
   (dolist (relation (getf prepared :relations))
     (when (getf relation :subquery-prepared)
-      (setf (getf relation :subquery-plan)
-            (plan-prepared-select (getf relation :subquery-prepared)))))
+      (let* ((body (prepare-inline-from-sql-set relation))
+             (pull-up-body (or body (plain-derived-sum-body relation)))
+             (pulled (and pull-up-body (pull-up-inline-set-sum prepared relation pull-up-body))))
+        (when pulled
+          (return-from plan-prepared-select (plan-prepared-select pulled)))
+        (when (and body
+                   (notany (lambda (key) (getf body key)) '(:order :aggregate-p :distinct :has-having))
+                   (inline-set-output-unused-p prepared))
+          (prune-inline-set-output body))
+        (setf (getf relation :subquery-plan)
+              (plan-prepared-select (or body (getf relation :subquery-prepared)))))))
   (multiple-value-bind (selected-paths alternatives) (select-plan-path-candidates prepared)
     (setf (getf prepared :relations)
           (loop for relation in (getf prepared :relations)
@@ -185,6 +391,12 @@
     ((sql-decimal-p value) (sql-numeric-rational value))
     ((floatp value) (sql-float-group-key value))
     ((sql-uuid-p value) (list :uuid (coerce (sql-uuid-bytes value) 'list)))
+    ((typep value 'sql-inet)
+     (multiple-value-bind (address prefix) (sql-inet-parts value)
+       (list :inet prefix (coerce address 'list))))
+    ((sql-aclitem-p value)
+     (list :aclitem (sql-aclitem-grantee value) (sql-aclitem-grantor value)
+           (sql-aclitem-privileges value) (sql-aclitem-grant-options value)))
     ((sql-interval-p value) (sql-interval-comparison-value value))
     ((sql-timetz-p value) (multiple-value-list (sql-timetz-comparison-values value)))
     ((sql-array-p value)

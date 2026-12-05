@@ -3,6 +3,7 @@
 (defpackage #:pg
   (:use #:cl)
   (:intern #:ereport #:+sql-expression-types+
+           #:sql-inet #:make-sql-inet #:sql-inet-parts
            #:type-oid #:sql-type-from-oid #:sql-expression-type-description
            #:sql-expression-type-length #:sql-varchar-assignment-value
            #:sql-varchar-cast-value #:sql-varchar-typmod #:sql-varchar-typmod-length
@@ -64,7 +65,8 @@
    #:snapshot #:sql-array-dimensions #:sql-array-element-type #:sql-array-element-type-id #:sql-array-elements
    #:sql-array-input #:sql-array-jsonb-count-limit #:sql-array-jsonb-count-stream #:sql-array-lower-bounds
    #:sql-array-output #:sql-array-p #:sql-array-space-p #:sql-bit-input #:sql-bit-resize #:sql-bit-to-integer
-   #:sql-bytea-concat #:sql-bytea-concat-size #:sql-bytea-input #:sql-bytea-output #:sql-bytea-to-integer
+   #:sql-bytea-concat #:sql-bytea-concat-size #:sql-bytea-input #:sql-bytea-output
+                 #:fill-sql-bytea-hex-span #:write-sql-bytea-escape #:sql-integer-byte-width #:sql-bytea-to-integer
    #:sql-cast-allowed-p #:sql-cast-boolean-input #:sql-cast-container-value #:sql-cast-integer-input
    #:sql-cast-string-value #:sql-cast-temporal-value #:sql-cast-value #:sql-char-input #:sql-char-output
    #:sql-current-local-microseconds #:sql-date-input #:sql-date-output #:sql-date-to-timestamp #:sql-decimal-p
@@ -80,7 +82,7 @@
    #:sql-timestamp-input #:sql-timestamp-output #:sql-timestamp-to-date #:sql-timestamptz-output
    #:sql-timetz-input #:sql-timetz-microseconds #:sql-timetz-output #:sql-timetz-zone-west
    #:sql-timezone-instant-to-local #:sql-timezone-local-to-instant #:sql-uuid-input #:sql-uuid-output #:sql-uuid-from-bytea #:sql-uuid-to-bytea
-   #:sql-varchar-cast-value #:string->bytes
+   #:sql-text-format #:sql-varchar-cast-value #:string->bytes
    #:timeline-check-resource-origin #:timeline-read-history #:type-name #:value->text
    #:wal-actual-publication-pressure #:wal-apply-relation-resets #:wal-check-healthy
    #:wal-check-page-publication-owner-under-lock #:wal-check-page-publication-queue-under-lock
@@ -95,6 +97,7 @@
    #:wal-page-publication-contributors #:wal-page-publication-incarnation #:wal-page-publication-kind
    #:wal-page-publication-next #:wal-page-publication-p #:wal-page-publication-pages
    #:wal-page-publication-prepared-p #:wal-page-publication-pressure-ticket
+   #:wal-page-publication-receipt-source
    #:wal-page-publication-replacement-contributors #:wal-page-publication-replacement-pages
    #:wal-page-publication-resets #:wal-page-publication-split-p #:wal-page-publication-spool
    #:wal-page-publication-state #:wal-page-publication-terminal-end #:wal-page-publication-timeline
@@ -112,6 +115,7 @@
   ;; Keep the server-facing identities across reload. The OID index is private
   ;; to this package, and SQLSTATE reporting comes from the server's condition API.
   (:import-from #:pg #:ereport #:+sql-expression-types+
+                #:sql-inet #:make-sql-inet #:sql-inet-parts
                 #:type-oid #:sql-type-from-oid #:sql-expression-type-description
                 #:sql-expression-type-length #:sql-varchar-assignment-value
                 #:sql-varchar-cast-value #:sql-varchar-typmod #:sql-varchar-typmod-length
@@ -189,6 +193,7 @@
                 #:wal-page-publication-contributors #:wal-page-publication-incarnation
                 #:wal-page-publication-kind #:wal-page-publication-next #:wal-page-publication-p
                 #:wal-page-publication-pages #:wal-page-publication-prepared-p
+                #:wal-page-publication-receipt-source
                 #:wal-page-publication-pressure-ticket #:wal-page-publication-replacement-contributors
                 #:wal-page-publication-replacement-pages #:wal-page-publication-resets
                 #:wal-page-publication-split-p #:wal-page-publication-spool #:wal-page-publication-state
@@ -255,7 +260,8 @@
                 #:sql-array-input #:sql-array-jsonb-count-limit #:sql-array-jsonb-count-stream
                 #:sql-array-lower-bounds #:sql-array-output #:sql-array-p #:sql-array-space-p #:sql-bit-input
                 #:sql-bit-resize #:sql-bit-to-integer #:sql-bytea-concat #:sql-bytea-concat-size
-                #:sql-bytea-input #:sql-bytea-output #:sql-bytea-to-integer #:sql-cast-allowed-p
+                #:sql-bytea-input #:sql-bytea-output #:fill-sql-bytea-hex-span #:write-sql-bytea-escape
+                              #:sql-integer-byte-width #:sql-bytea-to-integer #:sql-cast-allowed-p
                 #:sql-cast-boolean-input #:sql-cast-container-value #:sql-cast-integer-input
                 #:sql-cast-string-value #:sql-cast-temporal-value #:sql-cast-value #:sql-char-input
                 #:sql-char-output #:sql-current-local-microseconds #:sql-date-input #:sql-date-output
@@ -268,12 +274,12 @@
                 #:sql-oid-input #:sql-oid8-input #:sql-pg-lsn-input #:sql-record-fields #:sql-record-output
                 #:sql-record-values #:sql-session-date-order #:sql-session-date-style
                 #:sql-session-local-microseconds #:sql-session-timezone #:sql-session-unix-microseconds
-                #:sql-setting-value #:sql-text-array-element #:sql-text-array-input #:sql-text-array-output
+                #:sql-setting-value #:sql-text-format #:sql-text-array-element #:sql-text-array-input #:sql-text-array-output
                 #:sql-time-adjust-typmod #:sql-time-input #:sql-time-output #:sql-timestamp-input
                 #:sql-timestamp-output #:sql-timestamp-to-date #:sql-timestamptz-output #:sql-timetz-input
                 #:sql-timetz-microseconds #:sql-timetz-output #:sql-timetz-zone-west
                 #:sql-timezone-instant-to-local #:sql-timezone-local-to-instant
                 #:sql-uuid-input #:sql-uuid-output #:sql-uuid-from-bytea #:sql-uuid-to-bytea #:sql-varchar-cast-value
-                #:string->bytes #:type-name #:value->text #:wal-format-lsn)
+                #:string->bytes #:type-name #:value->text #:wal-format-lsn #:sql-inet-parts #:make-sql-inet)
   (:export
-   #:sql-cast-value #:sql-array-input #:value->text #:sql-text-array-output #:sql-name-input))
+   #:check-sql-integer-width #:sql-cast-value #:sql-array-input #:value->text #:sql-text-array-output #:sql-name-input))

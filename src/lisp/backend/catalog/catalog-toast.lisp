@@ -48,7 +48,7 @@ ownership durable; table rollback or drop handles their eventual removal."
            (index-oid (second oids))
            (toast (make-pg-toast :oid heap-oid :relfilenode heap-oid
                                  :index-oid index-oid :index-relfilenode index-oid
-                                 :relfrozenxid (next-full-xid)))
+                                 :relfrozenxid (oldest-xmin)))
            (completed nil))
       (when private-p
         (catalog-transaction-create-storage heap-oid :heap)
@@ -100,6 +100,13 @@ The OID encoding alone is a byte prefix of every key for that value."
     (- space (mod space +maxalign+)))
   "Largest heap tuple target used before externalizing MAIN attributes.")
 
+(defun toast-index-value-id-in-use-p (index-node value-id)
+  "Check whether any chunk reserves VALUE-ID, including invisible chunks."
+  (let* ((prefix (encode-index-key (list value-id) '(:oid)))
+         (bound (make-btree-scan-bound :prefix prefix))
+         (cursor (open-btree-scan-cursor-unlocked index-node bound bound)))
+    (not (null (btree-scan-next-tid cursor)))))
+
 (defun toast-allocate-value-id-unlocked (toast)
   "Choose an unused nonzero OID in TOAST while its index and *WRITE-LOCK* are held.
 Index entries, including dead or aborted entries, reserve their ID until vacuum
@@ -109,12 +116,11 @@ removes them. The in-memory candidate is only a hint and need not survive restar
          (candidate start))
     (unless (typep start '(integer 1 4294967295))
       (error "Invalid TOAST value ID candidate"))
-    (when (< (buf-nblocks index-node) 2)
+    (unless (buf-has-at-least-nblocks-p index-node 2)
       (ereport "XX001" "TOAST index is missing"))
     (loop
       (setf *toast-next-value-id* (if (= candidate #xffffffff) 1 (1+ candidate)))
-      (unless (btree-prefix-entries-unlocked index-node
-                                             (encode-index-key (list candidate) '(:oid)))
+      (unless (toast-index-value-id-in-use-p index-node candidate)
         (return candidate))
       (setf candidate *toast-next-value-id*)
       (when (= candidate start)
@@ -164,24 +170,28 @@ chunks are copied. Abort the transaction after any partial write."
   (unless (and (<= 1 (length bytes) 1073741819)
                (or (null value-id) (typep value-id '(integer 1 4294967295))))
     (error "Invalid TOAST value or ID"))
-  (unless value-id (setf value-id (toast-allocate-value-id-unlocked toast)))
-  (let* ((raw-size (length bytes))
+  (let* ((automatic-p (null value-id))
+         (value-id (or value-id (toast-allocate-value-id-unlocked toast)))
+         (raw-size (length bytes))
          (payload (or (and compress (toast-compressed-payload bytes)) bytes))
          (index-node (pg-toast-index-relfilenode toast))
          (heap-node (pg-toast-relfilenode toast)))
-    (when (< (buf-nblocks index-node) 2)
-      (ereport "XX001" "TOAST index is missing"))
-    (when (btree-prefix-entries-unlocked index-node
-                                         (encode-index-key (list value-id) '(:oid)))
-      (error "TOAST value ID is already in use"))
+    ;; The allocator already checked this ID under the same writer locks.
+    (unless automatic-p
+      (unless (buf-has-at-least-nblocks-p index-node 2)
+        (ereport "XX001" "TOAST index is missing"))
+      (when (toast-index-value-id-in-use-p index-node value-id)
+        (error "TOAST value ID is already in use")))
     (loop for start from 0 below (length payload) by +toast-oid-chunk-size+
           for sequence from 0
           for end = (min (length payload) (+ start +toast-oid-chunk-size+))
           do (multiple-value-bind (block offset)
                  (heapam-insert heap-node *toast-chunk-columns*
-                                (vector value-id sequence (subseq payload start end)) xid cid)
+                                (vector value-id sequence (subseq payload start end))
+                                xid cid :maintenance-p t)
                (btree-insert-unlocked index-node (toast-chunk-key value-id sequence)
                                       block offset)))
+    (note-maintenance-changes heap-node (ceiling (length payload) +toast-oid-chunk-size+) 0 0)
     (make-heap-external-varlena :raw-size (+ 4 raw-size)
                                 :external-info (length payload) :value-id value-id
                                 :relation-id (pg-toast-oid toast) :id-width 4)))
@@ -243,13 +253,18 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
                                                  :value-id 1 :relation-id 1 :id-width 4))))
       ;; Phase 1: EXTENDED compression, with immediate externalization of an
       ;; individual value that still exceeds the normal data target.
-      (loop while (> (layout) +toast-tuple-target+)
+      (loop for size = (layout)
+            while (> size +toast-tuple-target+)
             for best = (candidate nil t)
             while best
             do (compress-value best)
                (layout)
                (when (and external-p (> (size-at best) max-data))
-                 (externalize best)))
+                 (externalize best))
+            ;; The later phases run only for rows above this target.
+            finally (when (<= size +toast-tuple-target+)
+                      (return-from toast-plan-tuple
+                        (values physical (nreverse selected) compressed-selected))))
       ;; Phase 2: move remaining EXTENDED values to TOAST.
       (when external-p
         (loop while (> (layout) +toast-tuple-target+)
@@ -565,7 +580,13 @@ partial deletion cannot commit."
             (push (cons sequence (aref values 2)) chunks)
             (unless (= old-xmax xid) (push (cons (second entry) (third entry)) tids))))))
     (toast-assemble-chunks (nreverse chunks) size +toast-oid-chunk-size+ :validate-only t)
-    (dolist (tid tids)
-      (unless (heapam-set-xmax heap-node (car tid) (cdr tid) xid cid)
-        (ereport "XX001" "TOAST chunk disappeared during deletion")))
+    (let ((deleted
+            (loop while tids
+                  for block = (caar tids)
+                  for offsets = (loop while (and tids (= block (caar tids)))
+                                      collect (cdr (pop tids)))
+                  unless (heapam-set-page-xmax heap-node block offsets xid cid)
+                    do (ereport "XX001" "TOAST chunk disappeared during deletion")
+                  sum (length offsets))))
+      (note-maintenance-changes heap-node 0 0 deleted))
     (values)))

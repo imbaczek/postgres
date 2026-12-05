@@ -107,16 +107,19 @@ comparison, and output tuple. A required internal sort is blocking."
              (pg-column-statistics-distinct-count statistics)
              (min 200 (or rows (table-row-estimate table))))))
 
-(defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p)
+(defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p hash-keys)
   "Estimate typed equality without applying a full-table distribution to a filtered input."
-  (let ((offsets (equality-join-key-offsets
-                  join (getf join :qual)
-                  (lambda (left right)
-                    (or (and (eq left right) (hash-join-key-type-p left))
-                        (and (member left '(:int2 :int4 :int8))
-                             (member right '(:int2 :int4 :int8)))
-                        (and (member left '(:text :varchar))
-                             (member right '(:text :varchar))))))))
+  (let ((offsets (if (and hash-keys (= (length (first hash-keys)) 1))
+                     ;; A residual ON clause does not change a single hash key's distribution.
+                     (cons (aref (first hash-keys) 0) (aref (second hash-keys) 0))
+                     (equality-join-key-offsets
+                      join (getf join :qual)
+                      (lambda (left right)
+                        (or (and (eq left right) (hash-join-key-type-p left))
+                            (and (member left '(:int2 :int4 :int8))
+                                 (member right '(:int2 :int4 :int8)))
+                            (and (member left '(:text :varchar))
+                                 (member right '(:text :varchar)))))))))
     (when offsets
       (let* ((left-scan (planner-join-base-scan left))
              (right-scan (planner-join-base-scan right))
@@ -144,6 +147,21 @@ comparison, and output tuple. A required internal sort is blocking."
                    (max (planner-join-distinct-estimate left-stats left-rows left-table)
                         (planner-join-distinct-estimate right-stats right-rows right-table))))))))))
 
+(defun hash-join-inequality-count (join)
+  "Count bare cross-input scalar inequalities using C's scalar join default."
+  (let ((left-width (getf join :left-width))
+        (width (+ (getf join :left-width) (getf join :right-width))))
+    (count-if
+     (lambda (qual)
+       (when (and (eq (first qual) :binop)
+                  (member (second qual) '("<" "<=" ">" ">=") :test #'equal))
+         (let ((left (third qual)) (right (fourth qual)))
+           (when (and (eq (first left) :col) (eq (first right) :col))
+             (let ((a (second left)) (b (second right)))
+               (when (> a b) (rotatef a b))
+               (and (<= 1 a left-width) (< left-width b (1+ width))))))))
+     (where-conjuncts (getf join :qual)))))
+
 (defun explain-hash-join-estimates (node outer inner relations)
   "Estimate input, hash and match work, including spill before the first output."
   (let* ((join (second node))
@@ -153,12 +171,24 @@ comparison, and output tuple. A required internal sort is blocking."
          (inner-cost (plan-node-metadata-estimated-cost inner)))
     (when (and outer-rows inner-rows)
       (let* ((selectivity (or (explain-equality-join-selectivity
-                               join (third node) (fourth node) relations outer-rows inner-rows) 0.01d0))
-             (rows (max (case (getf join :type)
-                          (:left outer-rows) (:right inner-rows) (:full (max outer-rows inner-rows)) (t 1))
-                        (round (* outer-rows inner-rows selectivity))))
+                               join (third node) (fourth node) relations outer-rows inner-rows
+                               nil (getf join :hash-keys)) 0.01d0))
+             (candidates (* outer-rows inner-rows selectivity))
+             (candidate-count (max 1 (round candidates)))
+             (inequalities (hash-join-inequality-count join))
+             (row-floor (case (getf join :type)
+                          (:left outer-rows) (:right inner-rows) (:full (max outer-rows inner-rows)) (t 1)))
+             (qual (getf join :qual))
+             (routine-selectivity (loop with selectivity = 1.0d0
+                                        for term in (where-conjuncts qual)
+                                        for factor = (explain-routine-qual-selectivity term)
+                                        when factor do (setf selectivity (* selectivity factor))
+                                        finally (return selectivity)))
+             (rows (max row-floor (round (* candidates (expt (/ 1.0d0 3) inequalities)
+                                             routine-selectivity))))
+             (routine-cost (explain-stored-scalar-cost (list qual)))
              (spill-pages (getf join :hash-spill-pages)))
-        (if (and outer-cost inner-cost)
+        (if (and outer-cost inner-cost routine-cost)
             (let* ((input-cost (+ outer-cost inner-cost (* 0.02d0 (+ outer-rows inner-rows))))
                    (build-left-p (getf join :build-left-p))
                    (probe (if build-left-p inner outer))
@@ -169,37 +199,109 @@ comparison, and output tuple. A required internal sort is blocking."
                           (+ input-cost spill-pages)
                           (+ build-cost (* 0.02d0 build-rows)
                              (or (plan-node-metadata-estimated-startup-cost probe) 0.0d0)))
-                      (+ input-cost (* 2 (or spill-pages 0)) (* 0.01d0 rows))))
+                      (+ input-cost (* 2 (or spill-pages 0))
+                         (* (+ 0.01d0 (* 0.0025d0 inequalities) routine-cost)
+                            candidate-count))))
             rows)))))
 
 (defun explain-nested-loop-estimates (node outer inner relations)
-  "Estimate independent Cartesian and simple equality nested loops."
+  "Estimate independent nested loops with Cartesian, equality or routine predicates."
   (let* ((join (second node))
          (qual (getf join :qual))
+         (routine-selectivity (explain-routine-qual-selectivity qual))
          (left (third node))
          (right (fourth node))
          (outer-rows (plan-node-metadata-estimated-rows outer))
          (inner-rows (plan-node-metadata-estimated-rows inner)))
     (when (and outer-rows inner-rows
-               (member (getf join :type) '(:inner :cross))
+               (or (member (getf join :type) '(:inner :cross))
+                   (and routine-selectivity (eq (getf join :type) :left)))
                (not (physical-join-rescans-inner-p join right)))
       (let* ((cartesian-p (or (null qual) (and (eq (first qual) :bool) (eq (second qual) t))))
-             (selectivity (if cartesian-p 1 (explain-equality-join-selectivity join left right relations outer-rows inner-rows))))
+             (selectivity (or (when cartesian-p 1)
+                              routine-selectivity
+                              (explain-equality-join-selectivity join left right relations outer-rows inner-rows))))
         (when selectivity
           (let* ((candidates (* outer-rows inner-rows))
-                 (rows (if cartesian-p candidates (max 1 (round (* candidates selectivity)))))
+                 (rows (if cartesian-p candidates
+                           (max (if (eq (getf join :type) :left) outer-rows 1)
+                                (round (* candidates selectivity)))))
+                 (routine-cost (if routine-selectivity (explain-stored-scalar-cost (list qual)) 0.0d0))
                  (relation (when (member (first right) '(:seq-scan :index-scan))
                              (nth (second right) relations)))
                  (outer-total (plan-node-metadata-estimated-cost outer)))
-            (if (and outer-total (plan-node-metadata-estimated-cost inner)
+            (if (and outer-total routine-cost (plan-node-metadata-estimated-cost inner)
                      (getf relation :table) (getf relation :path))
                 (values rows
                         (+ (plan-node-metadata-estimated-startup-cost outer)
                            (plan-node-metadata-estimated-startup-cost inner))
                         (+ outer-total
                            (nested-loop-inner-path-cost (getf relation :table) (getf relation :path) outer-rows)
-                           (* (if cartesian-p 0.01d0 0.0125d0) candidates)))
+                           (* (+ (if (or cartesian-p routine-selectivity) 0.01d0 0.0125d0)
+                                 routine-cost)
+                              candidates)))
                 rows)))))))
+
+(defun explain-stored-scalar-cost (expressions)
+  "Sum declared per-call costs in local scalar expressions, or return NIL for infinity."
+  (let ((cost 0.0d0))
+    (dolist (expression expressions)
+      (some-local-plan-expression
+       (lambda (node walk)
+         (declare (ignore walk))
+         (let* ((oid (when (eq (first node) :func) (getf (cdddr node) :routine-oid)))
+                (routine (when oid (or (getf (cdddr node) :portal-inline-routine)
+                                       (sql-stored-routine-by-oid oid)))))
+           (when routine
+             (let ((value (pg-routine-effective-cost routine)))
+               (when (sb-ext:float-infinity-p value)
+                 (return-from explain-stored-scalar-cost nil))
+               (incf cost value))))
+         nil)
+       expression))
+    (* 0.0025d0 cost)))
+
+(defun explain-projection-estimates (targets rows startup total)
+  "Charge retained scalar calls per projected row."
+  (if (and rows total)
+      (let ((cost (explain-stored-scalar-cost (mapcar (lambda (target) (getf target :expr)) targets))))
+        (if cost (values rows startup (+ total (* rows cost))) rows))
+      (values rows startup total)))
+
+(defun explain-routine-qual-selectivity (qual)
+  "Estimate Boolean trees whose leaves are stored routine calls."
+  (case (first qual)
+    (:func (when (getf (cdddr qual) :routine-oid) (/ 1.0d0 3)))
+    (:not (let ((child (explain-routine-qual-selectivity (second qual))))
+            (when child (- 1.0d0 child))))
+    ((:and :or)
+     (let ((left (explain-routine-qual-selectivity (second qual)))
+           (right (explain-routine-qual-selectivity (third qual))))
+       (when (and left right)
+         (if (eq (first qual) :and)
+             (* left right)
+             (- (+ left right) (* left right))))))))
+
+(defun planner-filter-selectivity-with-routines (table conjuncts)
+  "Combine column statistics with the default estimates for routine predicates."
+  (let ((routine-selectivity 1.0d0)
+        (column-quals nil))
+    (dolist (qual conjuncts)
+      (let ((factor (explain-routine-qual-selectivity qual)))
+        (if factor
+            (setf routine-selectivity (* routine-selectivity factor))
+            (push qual column-quals))))
+    (let ((column-selectivity (planner-filter-selectivity table (nreverse column-quals))))
+      (when column-selectivity (* column-selectivity routine-selectivity)))))
+
+(defun planner-routine-filter-cost-adjustment (conjuncts index-quals)
+  "Add residual routine costs and remove the generic charge for routine-only quals."
+  (let* ((uncovered (if index-quals
+                        (remove-if (lambda (qual) (member qual index-quals :test #'equal)) conjuncts)
+                        conjuncts))
+         (routine-cost (explain-stored-scalar-cost uncovered)))
+    (when routine-cost
+      (- routine-cost (planner-filter-cpu-cost 1 (count-if #'explain-routine-qual-selectivity uncovered))))))
 
 (defun explain-scan-filter-estimates (node rows startup total relations)
   "Estimate the separate filter on a base scan and charge its CPU cost."
@@ -213,15 +315,36 @@ comparison, and output tuple. A required internal sort is blocking."
              (input-rows (if (and table indexed-p (getf relation :path))
                              (select-scan-path-row-estimate table (getf relation :path))
                              rows))
+             (index-quals (when indexed-p (where-conjuncts (fifth child))))
              (covered-p (and indexed-p conjuncts
-                             (subsetp conjuncts (where-conjuncts (fifth child)) :test #'equal)))
-             (selectivity (when (and table (not covered-p))
-                            (planner-filter-selectivity table conjuncts)))
-             (output-rows (cond (covered-p rows)
-                                (selectivity
-                                 (let ((base-rows (if indexed-p (table-row-estimate table) rows)))
-                                   (min rows (max 1 (round (* base-rows selectivity)))))))))
-        (values output-rows startup (+ total (planner-filter-cpu-cost input-rows (length conjuncts))))))))
+                             (subsetp conjuncts index-quals :test #'equal)))
+             (output-rows
+               (cond (covered-p rows)
+                     (table
+                      (let ((selectivity (planner-filter-selectivity-with-routines table conjuncts))
+                            (base-rows (if indexed-p (table-row-estimate table) rows)))
+                        (when selectivity (min rows (max 1 (round (* base-rows selectivity)))))))))
+             (adjustment (planner-routine-filter-cost-adjustment conjuncts index-quals)))
+        (if adjustment
+            (values output-rows startup
+                    (+ total (* input-rows adjustment)
+                       (planner-filter-cpu-cost input-rows (length conjuncts))))
+            output-rows)))))
+
+(defun explain-filter-estimates (node rows startup total relations)
+  "Cost base filters and routine predicates evaluated on another node's output."
+  (let ((child (third node))
+        (qual (second node)))
+    (if (member (first child) '(:seq-scan :index-scan))
+        (explain-scan-filter-estimates node rows startup total relations)
+        (when rows
+          (let ((selectivity (explain-routine-qual-selectivity qual)))
+            (when selectivity
+              (let ((output-rows (max 1 (round (* rows selectivity))))
+                    (cost (explain-stored-scalar-cost (list qual))))
+                (if (and total cost)
+                    (values output-rows startup (+ total (* rows cost)))
+                    output-rows))))))))
 
 (defun explain-group-row-estimate (node rows relations)
   "Use the analyzed distinct count for one grouping column of a full heap scan."
@@ -318,10 +441,31 @@ afterward. Assume uniform groups and use heap width as a spill-volume proxy."
           (let ((startup (+ total (* per-row rows))))
             (values groups startup (+ startup output-cost)))))))
 
+(defun explain-stored-project-set-estimates (node rows startup total)
+  "Cost admitted stored SETOF calls following C's FunctionScan and ProjectSet paths."
+  (let ((calls (second node)))
+    (unless (and rows calls (every (lambda (call) (getf (cdddr call) :routine-rows)) calls))
+      (return-from explain-stored-project-set-estimates nil))
+    (let* ((multiplier
+             (clamp-routine-row-estimate (reduce #'max calls :key (lambda (call) (getf (cdddr call) :routine-rows)))))
+           (out-rows (max 1 (round (* rows multiplier))))
+           (costs (mapcar (lambda (call) (getf (cdddr call) :routine-cost)) calls))
+           (argument-cost (explain-stored-scalar-cost (mapcar #'third calls)))
+           (call-cost (when (and argument-cost (notany #'sb-ext:float-infinity-p costs))
+                        (+ argument-cost (* 0.0025d0 (reduce #'+ costs :initial-value 0.0d0))))))
+      (cond ((null call-cost) out-rows)
+            ((and (eq (first (third node)) :result)
+                  (every (lambda (call) (getf (cdddr call) :materialize-routine-set-p)) calls))
+             (values out-rows call-cost (+ call-cost (* 0.01d0 out-rows))))
+            (total
+             (values out-rows startup
+                     (+ total (* rows (+ 0.01d0 call-cost)) (* 0.005d0 (- out-rows rows)))))
+            (t out-rows)))))
+
 (defun propagate-explain-plan-estimates (plan)
   "Propagate row estimates and modeled child costs for EXPLAIN.
-Projection and subquery wrappers carry the input cost until expression CPU
-costs are modeled. Nodes with unmodeled work do not publish a total cost."
+Projections add declared routine CPU costs. Subquery wrappers carry the
+input cost. Nodes with unmodeled work do not publish a total cost."
   (labels ((visit (node)
              (let* ((metadata (gethash node (query-plan-metadata plan)))
                     (children (mapcar #'visit (physical-plan-node-children node)))
@@ -338,10 +482,12 @@ costs are modeled. Nodes with unmodeled work do not publish a total cost."
                    (total (and input (plan-node-metadata-estimated-cost input))))
                (case (first node)
                  (:result (values 1 0.0d0 0.01d0))
-                 ((:project :subquery-scan) (values rows startup total))
+                 (:project (explain-projection-estimates (second node) rows startup total))
+                 (:subquery-scan (values rows startup total))
+                 (:project-set (explain-stored-project-set-estimates node rows startup total))
                  (:with-ctes rows)
                  (:filter
-                  (explain-scan-filter-estimates
+                  (explain-filter-estimates
                    node rows startup total (getf (query-plan-prepared plan) :relations)))
                  (:hash-join
                   (explain-hash-join-estimates node input (second children)
@@ -367,13 +513,17 @@ costs are modeled. Nodes with unmodeled work do not publish a total cost."
                    node rows total (getf (query-plan-prepared plan) :relations)))
                  (:limit
                   (when rows
-                    (let ((count (min rows (max 1 (second node)))))
+                    (let* ((offset (if (integerp (fifth node)) (max 0 (fifth node)) 0))
+                           (available (max 0 (- rows offset)))
+                           (count (if (integerp (second node))
+                                      (min available (max 1 (second node)))
+                                      available)))
                       ;; preprocess_limit floors the requested estimate at
                       ;; one. adjust_limit_rows_costs prorates the run cost.
                       (values (max 1 count) startup
                               (when total
                                 (if (plusp rows)
-                                    (+ startup (* (- total startup) (/ count rows)))
+                                    (+ startup (* (- total startup) (/ (min rows (+ count offset)) rows)))
                                     total))))))
                  ((:sort :top-n)
                   (when rows
@@ -447,25 +597,49 @@ costs are modeled. Nodes with unmodeled work do not publish a total cost."
   "Add final ordering and limit nodes to INPUT.
 For sorted DISTINCT, omit ORDER BY keys pruned as constant from the final sort
 as well. A physical ordered limit can use the bounded top-N node."
-  (let ((order (unless ordered-input-p (getf prepared :order))))
-    (when (and (getf prepared :distinct)
-               (eq (select-distinct-plan-kind (getf prepared :targets) t) :sorted-distinct))
+  (let* ((with-ties-p (getf prepared :with-ties-p))
+         (distinct-on (getf prepared :distinct-on-indices))
+         (order (when (or distinct-on with-ties-p (not ordered-input-p)) (getf prepared :order))))
+    (when (and (not distinct-on) (not with-ties-p) (getf prepared :distinct)
+               (eq (select-distinct-plan-kind prepared t) :sorted-distinct))
       (let ((keys (select-distinct-keys prepared)))
         (setf order (remove-if-not
                      (lambda (entry) (find (second (car entry)) keys :key #'second))
                      order))))
     (when order
-      (setf input (list :sort order input)))
-    (when (getf prepared :limit)
-      (setf input
-            (if (and physical-p order)
-                (list :top-n order (getf prepared :limit) (third input))
-                (list* :limit (getf prepared :limit) input
-                       (when ordered-input-p (list (getf prepared :order)))))))
+      (setf input (list :sort order input))
+      (when distinct-on
+        (setf input (list (if (getf prepared :distinct-on-hash-p) :hash-distinct-on :distinct-on)
+                          distinct-on input (getf prepared :explicit-order-count)))))
+    (let ((limit (getf prepared :limit))
+          (offset (getf prepared :offset)))
+      (when (or limit offset)
+        (setf input
+              (cond (with-ties-p (list :limit limit input nil offset :with-ties))
+                    (offset (list :limit limit input (when ordered-input-p (getf prepared :order)) offset))
+                    ((and physical-p order (not distinct-on) (integerp limit)
+                           (not (postponable-sort-project-set input (third input))))
+                     (list :top-n order limit (third input)))
+                    (t (list* :limit limit input
+                              (when ordered-input-p (list (getf prepared :order)))))))))
     input))
 
+(defun set-operation-plan-specification (prepared)
+  "Match PostgreSQL's available sort and hash strategies for the output keys."
+  (let* ((kind (getf prepared :set-operation))
+         (keys (mapcar (lambda (target) (getf target :expr)) (getf prepared :targets)))
+         (types (mapcar #'expr-type keys))
+         (sort-p (some (lambda (type) (member type '(:record :record-array))) types)))
+    (when (and sort-p (some #'sql-hash-only-type-p types))
+      (ereport "0A000" "could not implement ~a" (sql-set-operation-name kind)
+               :detail "Some of the datatypes only support hashing, while others only support sorting."))
+    (list kind (if sort-p :sorted :hashed) keys)))
+
 (defun plan-prepared-union (prepared)
-  (let ((relations nil) (logical-arms nil) (physical-arms nil))
+  (let* ((relations nil) (logical-arms nil) (physical-arms nil)
+         (kind (getf prepared :set-operation))
+         (spec (when (member kind '(:intersect :intersect-all :except :except-all))
+                 (set-operation-plan-specification prepared))))
     (loop for arm in (list (getf prepared :left) (getf prepared :right))
           for coercions in (getf prepared :coercions)
           for child = (plan-prepared-select arm)
@@ -475,6 +649,8 @@ as well. A physical ordered limit can use the bounded top-N node."
              (push (list coercions (rebase-select-plan-tree (query-plan-physical child) offset))
                    physical-arms)
              (setf relations (append relations (getf (query-plan-prepared child) :relations))))
+    (plan-expression-subqueries prepared)
+    (setf relations (append relations (expression-subquery-relations prepared)))
     (labels ((union-tree (arms physical-p)
                (let* ((arms (nreverse arms))
                       (definition (getf prepared :recursive-cte))
@@ -482,11 +658,11 @@ as well. A physical ordered limit can use the bounded top-N node."
                                 (list :recursive-union definition
                                       (second (first arms)) (second (second arms))
                                       (mapcar #'first arms))
-                                (list :append arms))))
-                 (when (and (not definition) (eq (getf prepared :set-operation) :union))
-                   (setf tree (list (select-distinct-plan-kind (getf prepared :targets) physical-p)
+                                (if spec (list :set-op spec (list :append arms t)) (list :append arms)))))
+                 (when (and (not definition) (eq kind :union))
+                   (setf tree (list (select-distinct-plan-kind prepared physical-p)
                                     (select-distinct-keys prepared)
                                     tree)))
-                 (finish-select-plan-tree tree prepared physical-p))))
+                  (finish-select-plan-tree tree prepared physical-p))))
       (finish-query-plan prepared relations (union-tree logical-arms nil)
                          (union-tree physical-arms t) nil))))

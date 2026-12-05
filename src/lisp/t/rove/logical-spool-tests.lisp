@@ -200,6 +200,83 @@
       (rove:ok (equalp (logical-change-new-values (logical-decode-change actual))
                        (vector 3 4 text)))))
 
+(rove:deftest logical-encoding-checksum-composes-across-block-boundaries
+  (let* ((bytes (make-array 6150 :element-type '(unsigned-byte 8)))
+         (split '(0 1 4 1027 2051 6150)))
+    (dotimes (index (length bytes))
+      (setf (aref bytes index) (logand (+ index (ash index -4)) #xff)))
+    (multiple-value-bind (sink metrics) (logical-encoding-sink (length bytes))
+      (funcall sink (aref bytes 0))
+      (loop for (start end) on (cdr split) while end
+            do (funcall sink (subseq bytes start end)))
+      (multiple-value-bind (size crc) (funcall metrics)
+        (rove:ok (= size (length bytes)))
+        (rove:ok (= crc (wal-crc32 bytes)))))))
+
+(rove:deftest logical-utf8-stream-bulk-writes-preserve-chunk-boundaries
+  (let* ((body (make-string 12319 :initial-element #\a))
+         (start 7)
+         (end (- (length body) 11)))
+    (loop for index from start below end by 97
+          do (setf (char body index) #\🙂))
+    (loop for index in (list (+ start 4094) (+ start 4095) (+ start 8191))
+          do (setf (char body index) #\é))
+    (labels ((encode (bulk-p)
+               (let* ((blocks nil)
+                      (stream (make-instance 'logical-utf8-output-stream
+                                             :buffer (lambda (octets) (push octets blocks)))))
+                 (write-char #\あ stream)
+                 (if bulk-p
+                     (rove:ok (eq body (write-string body stream :start start :end end)))
+                     (loop for index from start below end
+                           do (write-char (char body index) stream)))
+                 (write-string "" stream)
+                 (write-char #\! stream)
+                 (logical-flush-utf8-output stream)
+                 (values (nreverse blocks) (logical-utf8-size stream)))))
+      (multiple-value-bind (bulk bulk-size) (encode t)
+        (multiple-value-bind (single single-size) (encode nil)
+          (rove:ok (equalp bulk single))
+          (rove:ok (= bulk-size single-size (reduce #'+ bulk :key #'length)))
+          (rove:ok (> (length bulk) 3)))))))
+
+(rove:deftest logical-utf8-string-writes-retain-subclass-validation
+  (let ((query (make-instance 'pg-client-query-output-stream :buffer nil))
+        (array (make-instance 'sql-array-jsonb-count-stream :buffer nil :limit 1)))
+    (rove:ok (rove:signals (write-string (concatenate 'string "SELECT " (string (code-char 0))) query)
+                           'error))
+    (rove:ok (equal "54000"
+                    (handler-case
+                        (write-string (make-string 5000 :initial-element #\x) array)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest bytea-text-streaming-preserves-hex-and-escape-frames
+  (let ((bytes (make-array 5003 :element-type '(unsigned-byte 8))))
+    (dotimes (index (length bytes))
+      (setf (aref bytes index) (logand index #xff)))
+    (dolist (mode '("hex" "escape"))
+      (let* ((expected
+               (with-output-to-string (out)
+                 (unless (equal mode "escape") (write-string "\\x" out))
+                 (loop for byte across bytes
+                       do (cond ((equal mode "hex")
+                                 (write-string (string-downcase (format nil "~2,'0X" byte)) out))
+                                ((= byte 92) (write-string "\\\\" out))
+                                ((<= 32 byte 126) (write-char (code-char byte) out))
+                                (t (format out "\\~3,'0O" byte))))))
+             (octets (string->bytes expected))
+             (received (make-array 0 :element-type '(unsigned-byte 8)
+                                   :adjustable t :fill-pointer 0)))
+        (rove:ok (string= expected (sql-bytea-output bytes mode)))
+        (multiple-value-bind (size crc)
+            (select-row-utf8-write
+             (lambda (stream) (select-write-bytea-text stream bytes mode))
+             (lambda (chunk)
+               (loop for byte across chunk do (vector-push-extend byte received))))
+          (rove:ok (= size (length octets)))
+          (rove:ok (= crc (wal-crc32 octets)))
+          (rove:ok (equalp received octets)))))))
+
 (rove:deftest test-logical-spool-append-change-boundaries
     (let* ((directory (merge-pathnames
                        (format nil "pg-logical-encode-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -357,6 +434,43 @@
                                                                  (lambda ()) :block-size 127) nil)
                         (error (condition) (search "checksum mismatch" (princ-to-string condition)))))
              (rove:ok (logical-spool-failed-p spool)))
+        (close-logical-spool spool)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest test-logical-spool-borrowed-event-buffer
+    (let* ((directory (merge-pathnames
+                       (format nil "pg-borrowed-spool-~d-~d/" (sb-posix:getpid) (random 1000000))
+                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*logical-capture-memory-bytes* 1)
+           (contents '((1 2) (3 4) (5 6) (7)))
+           (spool (make-logical-spool))
+           (previous nil)
+           (reused nil)
+           (observed nil)
+           (owned nil))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (dolist (bytes contents)
+               (logical-spool-append
+                spool (make-array (length bytes) :element-type '(unsigned-byte 8)
+                                  :initial-contents bytes)))
+             (logical-spool-seal spool)
+             (rove:ok (streamp (logical-spool-stream spool)))
+             (logical-spool-map-events
+              spool
+              (lambda (event)
+                (push (coerce event 'list) observed)
+                (push (eq previous event) reused)
+                (setf previous event))
+              :reuse-buffer-p t)
+             (rove:ok (equal (nreverse observed) contents))
+             (rove:ok (equal (nreverse reused) '(nil t t nil)))
+             (logical-spool-map-events spool (lambda (event) (push event owned)))
+             (rove:ok (equal (mapcar (lambda (event) (coerce event 'list))
+                                     (nreverse owned))
+                             contents)))
         (close-logical-spool spool)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 

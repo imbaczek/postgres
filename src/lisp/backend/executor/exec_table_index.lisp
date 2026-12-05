@@ -228,12 +228,24 @@ before this removal horizon is captured."
                      (pg-column-name col)
                      (or constraint-name (pg-class-name table)))))))))
 
+(defun table-not-null-reserved-names (columns constraints)
+  "Names installed in the table catalog pass, before key indexes exist."
+  (remove nil
+          (append (loop for constraint in constraints
+                        when (eq (getf constraint :kind) :check)
+                          collect (getf constraint :name))
+                  (loop for column in columns
+                        append (cons (getf column :notnull-name)
+                                     (mapcar (lambda (check) (getf check :name))
+                                             (getf column :checks)))))))
+
 (defun table-constraint-reserved-names (columns constraints)
   "Collect explicit names that must be preserved during default index naming."
   (remove nil
           (append (mapcar (lambda (constraint) (getf constraint :name)) constraints)
                   (loop for column in columns
-                        append (list* (getf column :primary-name)
+                        append (list* (getf column :notnull-name)
+                                      (getf column :primary-name)
                                       (getf column :unique-name)
                                       (mapcar (lambda (check) (getf check :name))
                                               (getf column :checks)))))))
@@ -272,7 +284,8 @@ before this removal horizon is captured."
       (with-logical-ddl-publication (ast)
         (let* ((*catalog-save-error-after-durable-p* nil)
                (reserved-names (table-constraint-reserved-names cols constraints))
-               (class (create-table* db name cols reserved-names))
+               (class (create-table* db name cols reserved-names (getf ast :autovacuum-options)
+                                      (table-not-null-reserved-names cols constraints)))
                (durable-generation *catalog-durable-generation*)
                (terminal-appended nil))
           ;; Once the terminal catalog WAL record is appended, recovery owns the
@@ -295,9 +308,7 @@ before this removal horizon is captured."
                 (case (getf c :kind)
                   (:primary
                    (dolist (attnum attnums)
-                     (setf (pg-column-notnull
-                            (aref (pg-class-columns class) (1- attnum)))
-                           t))
+                     (catalog-set-column-not-null class (aref (pg-class-columns class) (1- attnum)) t))
                    (let ((idx (create-index*
                                db
                                (or (getf c :name)
@@ -343,16 +354,23 @@ before this removal horizon is captured."
          (if-exists (getf ast :if-exists))
          (db nil)
          (relations nil)
-         (relfilenodes nil))
+         (relfilenodes nil)
+         (dropped-names nil))
     (with-write-lock
       (setf db (current-database)
             relations
-            (mapcar (lambda (name)
-                      (let ((class (lookup-sql-user-relation name)))
-                        (unless (or class if-exists)
-                          (ereport "42P01" "table \"~a\" does not exist" name))
-                        (cons name class)))
-                    names)
+            (remove-duplicates
+             (mapcar (lambda (reference)
+                       (let ((class (lookup-sql-user-relation reference))
+                             (name (sql-relation-base-name reference)))
+                         (unless (or class if-exists)
+                           (ereport "42P01" "table \"~a\" does not exist" name))
+                         (cons name class)))
+                     names)
+             :test (lambda (left right)
+                     (and (eq (cdr left) (cdr right))
+                          (equal (car left) (car right))))
+             :from-end t)
             relfilenodes
             (loop for entry in relations
                   for class = (cdr entry)
@@ -372,6 +390,11 @@ before this removal horizon is captured."
                   (ereport "55000" "table \"~a\" changed while waiting for lock"
                            name)
                   (ereport "42P01" "table \"~a\" does not exist" name)))))
+        (let ((tables (loop for (name . original) in relations
+                            when (and original (eq original (gethash name (database-tables db))))
+                              collect original)))
+          (check-stored-regclass-drop-dependencies
+           db (append tables (loop for table in tables append (table-indexes table)))))
         (with-catalog-mutation-rollback (db)
           (dolist (entry relations)
             (let* ((name (car entry))
@@ -382,12 +405,19 @@ before this removal horizon is captured."
                     (check-no-dependent-view current (database-tables db))
                     (dolist (index (table-indexes current))
                       (check-no-dependent-view index (database-tables db)))
-                    (drop-table* db name))
+                    (drop-table* db name)
+                    (push name dropped-names))
                   (send-notice stream
                                (format nil "table \"~a\" does not exist, skipping"
                                        name)))))
-          (save-catalog :final-ddl-p t :logical-event
-                        (logical-catalog-event-for-ast ast)))))
+          (cond (dropped-names
+                 (let ((replay (copy-list ast)))
+                   (setf (getf replay :names) (nreverse dropped-names))
+                   (save-catalog :final-ddl-p t :logical-event
+                                 (logical-catalog-event-for-ast replay))))
+                (*logical-event-schema-contract*
+                 (logical-validate-schema-contract-under-write-lock
+                  (getf *logical-event-schema-contract* :schema-after) :after))))))
     (send-command-complete stream "DROP TABLE")))
 
 (defun drop-index-relation-lock-set (entries table-lookup)
@@ -455,6 +485,7 @@ Release these locks before waiting for commit or sending replies."
     (with-relation-build-lock ((pg-class-relfilenode table))
       (let ((*current-snapshot* (refresh-statement-snapshot))
             (idx nil)
+              (routine-bindings nil)
             (preserve-relfile nil))
         ;; The table gate prevents schema changes and writers while the build
         ;; runs. Resolve the columns and reserve the OID only after the gate is
@@ -469,7 +500,8 @@ Release these locks before waiting for commit or sending replies."
                   (ereport "42P07" "relation \"~a\" already exists" name)))
             (unless advanced-p (check-index-definition table attnums))
             (unless skipped
-              (setf idx (allocate-index-definition table ast attnums))
+              (setf idx (allocate-index-definition table ast attnums)
+                    routine-bindings (index-build-routine-bindings idx))
               (save-catalog :applied-logical-event-id nil))))
         (unless skipped
           (handler-case
@@ -485,6 +517,9 @@ Release these locks before waiting for commit or sending replies."
                     (if if-not-exists
                         (setf skipped t)
                         (ereport "42P07" "relation \"~a\" already exists" name)))
+                  (unless skipped
+                    (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
+                    (validate-index-build-logical-capture routine-bindings db))
                   (let ((durable-generation *catalog-durable-generation*))
                     (handler-case
                         (progn
@@ -589,6 +624,7 @@ Release these locks before waiting for commit or sending replies."
                      (ereport "2BP01"
                               "cannot drop index \"~a\" because constraint \"~a\" on table \"~a\" requires it"
                               name name (if table (pg-class-name table) "?"))))
+        (check-stored-regclass-drop-dependencies database (remove nil (mapcar #'cdr entries)))
         (let ((logical-ast (logical-index-drop-ast database ast entries)))
           (with-catalog-mutation-rollback (database)
             (loop for (name . index) in entries

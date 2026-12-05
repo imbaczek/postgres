@@ -260,6 +260,22 @@
     (multiple-value-bind (b bz) (sql-timetz-comparison-values right)
       (cond ((< a b) -1) ((> a b) 1) ((< az bz) -1) ((> az bz) 1) (t 0)))))
 
+(defun sql-wrap-signed-int64 (number)
+  "Interpret the low 64 bits as the signed result of temporal arithmetic in C."
+  (let ((value (ldb (byte 64 0) number)))
+    (if (logbitp 63 value) (- value (ash 1 64)) value)))
+
+(defun sql-timetz-compare-wrapping (left right)
+  "Compare physical or range-bound fields using C's wrapping int64 UTC key.
+Zone-west breaks ties after comparing time plus zone-west in microseconds."
+  (flet ((key (value)
+           (sql-wrap-signed-int64 (sql-timetz-comparison-values value))))
+    (let ((a (key left)) (b (key right)))
+      (cond ((< a b) -1) ((> a b) 1)
+            ((< (sql-timetz-zone-west left) (sql-timetz-zone-west right)) -1)
+            ((> (sql-timetz-zone-west left) (sql-timetz-zone-west right)) 1)
+            (t 0)))))
+
 (defun sql-iso-displacement (text start)
   "Read the complete numeric or Z suffix at START, or return NIL for fallback."
   (let ((width (- (length text) start)))
@@ -1179,12 +1195,20 @@ SESSION-ZONE and UNIX-MICROSECONDS can be providers for the session defaults."
                (ereport "22008" "interval out of range"))
              (multiple-value-bind (days micros) (truncate difference +sql-microseconds-per-day+)
                (make-sql-interval 0 days micros))))
-          ((and (eq left-type :time) (eq right-type :interval))
-           (when (sql-interval-infinity-sign right) (ereport "22008" "cannot add infinite interval to time"))
-           (mod (+ left (* (if subtract-p -1 1) (sql-interval-microseconds right))) +sql-microseconds-per-day+))
-          ((and (eq left-type :interval) (eq right-type :time))
-           (when (sql-interval-infinity-sign left) (ereport "22008" "cannot add infinite interval to time"))
-           (mod (+ right (sql-interval-microseconds left)) +sql-microseconds-per-day+))
+          ((and (member left-type '(:time :timetz)) (eq right-type :interval))
+           (when (sql-interval-infinity-sign right)
+             (ereport "22008" (if subtract-p
+                                  "cannot subtract infinite interval from time"
+                                  "cannot add infinite interval to time")))
+           (let* ((zoned-p (eq left-type :timetz))
+                  (time (if zoned-p (sql-timetz-microseconds left) left))
+                  (delta (sql-interval-microseconds right))
+                  (adjusted (mod (sql-wrap-signed-int64
+                                  (if subtract-p (- time delta) (+ time delta)))
+                                 +sql-microseconds-per-day+)))
+             (if zoned-p (make-sql-timetz adjusted (sql-timetz-zone-west left)) adjusted)))
+          ((and (eq left-type :interval) (member right-type '(:time :timetz)))
+           (sql-temporal-arithmetic operator right left right-type left-type))
           ((eq right-type :interval)
            (if (and (eq left-type :timestamptz) zone)
                (sql-timestamptz-add-interval left right subtract-p zone)

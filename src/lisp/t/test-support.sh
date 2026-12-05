@@ -1,5 +1,9 @@
 # Shared helpers for server-backed shell tests.
 
+test_require_disk_space() {
+    "${PYTHON:-python3}" "$BASE/t/interop/test_disk_space.py" "$@"
+}
+
 # A successful psql probe alone can hit an unrelated server on an occupied port.
 # Verify the launched PID owns the TCP listener before sending even a SQL probe.
 test_wait_owned_sql_server() {

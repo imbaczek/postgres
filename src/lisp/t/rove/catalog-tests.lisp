@@ -1,6 +1,157 @@
 ;;;; catalog-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest native-catalog-integer-argument-default
+  (let ((builtin (find-scalar-builtin-signature "pg_promote" '(:bool :int4))))
+    (rove:ok (equal '(("wait" :bool t) ("wait_seconds" :int4 60))
+                    (native-catalog-named-signature builtin)))))
+
+(rove:deftest ranking-window-procedure-identities
+  (let ((rows (sql-native-procedure-rows nil)))
+    (dolist (entry '(("row_number" 3100 "row number within partition")
+                     ("rank" 3101 "integer rank with gaps")
+                     ("dense_rank" 3102 "integer rank without gaps")))
+      (destructuring-bind (name oid description) entry
+        (rove:ok (equal description (cdr (assoc oid +native-procedure-descriptions+))))
+        (rove:ok (eq (sql-native-procedure-by-oid oid)
+                     (sql-native-catalog-descriptor name nil)))
+        (let ((row (find oid rows :key (lambda (item) (aref item 0)))))
+          (rove:ok (and row
+                        (string= name (aref row 1))
+                        (= (+ 6233 (- oid 3100)) (aref row 8))
+                        (= (char-code #\w) (aref row 9))
+                        (not (aref row 12))
+                        (= 20 (aref row 18)))))
+        (rove:ok (eq :int8 (scalar-builtin-result-type
+                             (sql-native-procedure-by-oid oid))))
+        (rove:ok (null (find-scalar-builtin-signature name nil)))
+        (let* ((support-oid (+ 6233 (- oid 3100)))
+               (support-name (format nil "window_~a_support" name))
+               (support (sql-native-procedure-by-oid support-oid)))
+          (rove:ok (and support
+                        (string= support-name (scalar-builtin-name support))
+                        (equal '(:internal) (scalar-builtin-argument-types support))))
+          (rove:ok (null (find-scalar-builtin-signature support-name '(:internal)))))))))
+
+(rove:deftest native-sql-routines-have-deparsed-bodies
+  (let ((sql-oids (loop for metadata in +native-procedure-metadata+
+                        for oid = (third metadata)
+                        when (and (eq (seventh metadata) :sql)
+                                  (sql-native-procedure-by-oid oid))
+                          collect oid))
+        (body-oids (mapcar #'car +native-function-deparsed-bodies+)))
+    (rove:ok (equal (sort sql-oids #'<) (sort body-oids #'<)))))
+
+(rove:deftest public-storage-ddl-keeps-base-catalog-names
+  (flet ((statement (sql) (first (parse-statements sql))))
+    (let ((create (statement "CREATE TABLE public.\"Migration Table\" (id integer)")))
+      (rove:ok (equal "Migration Table" (getf create :name)))
+      (rove:ok (equal "public" (getf create :schema))))
+    (let* ((alter (statement "ALTER TABLE public.t1 ADD COLUMN n integer"))
+           (target (getf alter :table)))
+      (rove:ok (equal "public" (sql-relation-name-schema target)))
+      (rove:ok (equal "t1" (getf (logical-storage-ddl-replay-ast alter) :table)))
+      (rove:ok (eq target (getf alter :table))))
+    (rove:ok (equal '("i1" "i2") (getf (statement "DROP INDEX public.i1, i2") :names)))
+    (let ((create (statement "CREATE SEQUENCE public.s1 START WITH 8")))
+      (rove:ok (equal "s1" (getf create :name)))
+      (rove:ok (equal "public" (getf create :schema)))
+      (rove:ok (null (getf (logical-storage-ddl-replay-ast create) :schema))))
+    (rove:ok (equal "s1" (getf (statement "ALTER SEQUENCE public.s1 RESTART WITH 9") :name)))
+    (rove:ok (equal '("s1") (getf (statement "DROP SEQUENCE public.s1") :names)))
+    (let ((vacuum (statement "VACUUM (FREEZE, ANALYZE) public.t1, public.t2"))
+          (analyze (statement "ANALYZE public.t1, t2")))
+      (rove:ok (equal '("t2") (mapcar #'sql-relation-base-name (getf vacuum :other-tables))))
+      (rove:ok (equal '("t2") (getf analyze :other-tables)))
+      (rove:ok (and (getf vacuum :freeze-p) (getf vacuum :analyze-p)))
+      (rove:ok (equal "public" (sql-relation-name-schema (getf vacuum :table))))
+      (rove:ok (equal "public" (sql-relation-name-schema (getf analyze :table)))))
+    (let ((rename (statement "ALTER INDEX public.i1 RENAME TO i2")))
+      (rove:ok (equal (list (getf rename :name) (getf rename :new-name)) '("i1" "i2"))))
+    (let ((create (statement "CREATE TABLE child (id integer REFERENCES public.parent)")))
+      (let ((reference (getf (first (getf create :constraints)) :referenced-table)))
+        (rove:ok (equal "parent" (sql-relation-base-name reference)))
+        (rove:ok (equal "public" (sql-relation-name-schema reference)))))
+    (rove:ok (rove:signals (statement "DROP TABLE pg_catalog.t1") 'pg-error))
+    (rove:ok (rove:signals (statement "DROP TABLE \"public.t1\"") 'pg-error))))
+
+(rove:deftest plpgsql-loop-expression-bindings
+  (rove:ok
+   (progn
+     (run-plpgsql-block nil
+      (compile-do-source
+       "DECLARE n integer := 0; total bigint := 0; BEGIN
+          WHILE n < 3 LOOP
+            n := n + 1;
+            DECLARE n bigint := 10; BEGIN
+              WHILE n > 8 LOOP
+                n := n - 1;
+                total := total + n;
+              END LOOP;
+            END;
+            total := total + n;
+          END LOOP;
+          IF n <> 3 OR total <> 57 THEN RAISE 'wrong loop bindings'; END IF;
+        END"))
+     t))
+  (rove:ok
+   (equal "22012"
+          (handler-case
+              (run-plpgsql-block nil
+               (compile-do-source
+                "DECLARE n integer := 2; BEGIN
+                   WHILE n > 0 LOOP n := n / (n - 1) - 1; END LOOP;
+                 END"))
+            (pg-error (error) (pg-error-sqlstate error))))))
+
+(rove:deftest plpgsql-loop-copy-reads-the-live-lexical-binding
+  (let* ((outer (make-plpgsql-variable :name "source" :type :text :typmod -1 :value "outer"))
+         (inner (make-plpgsql-variable :name "source" :type :int4 :typmod -1))
+         (target (make-plpgsql-variable :name "target" :type :text :typmod -1))
+         (*plpgsql-variables* (list inner target outer))
+         (*plpgsql-execution-p* t)
+         (*plpgsql-loop-tag* (cons nil nil))
+         (statements '((:type :do-assign :name "target" :expression (:column "source"))))
+         (assignments (vector nil)))
+    (dolist (pair (list (cons 42 "42") (cons +null+ +null+) (cons -7 "-7")))
+      (setf (plpgsql-variable-value inner) (car pair))
+      (execute-plpgsql-loop-body nil statements assignments)
+      (rove:ok (equal (cdr pair) (plpgsql-variable-value target))))
+    (rove:ok (eq inner (cdr (svref assignments 0))))
+    (rove:ok (equal "outer" (plpgsql-variable-value outer)))))
+
+(rove:deftest plpgsql-assignment-preserves-integer-width-and-argument-slot
+  (dolist (entry '((:int2 16) (:int4 32) (:int8 64)))
+    (destructuring-bind (type bits) entry
+      (let* ((limit (ash 1 (1- bits)))
+             (variable (make-plpgsql-variable :type type :typmod -1 :argument-slot 0))
+             (*plpgsql-argument-values* (vector +null+)))
+        (dolist (value (list (- limit) (1- limit) +null+))
+          (assign-plpgsql-variable variable value type)
+          (rove:ok (eql value (plpgsql-variable-value variable)))
+          (rove:ok (eql value (svref *plpgsql-argument-values* 0))))
+        (loop for source in '(:int2 :int4 :int8)
+              for value from 5
+              do (assign-plpgsql-variable variable value source)
+                 (rove:ok (eql value (plpgsql-variable-value variable)))
+                 (rove:ok (eql value (svref *plpgsql-argument-values* 0))))
+        (dolist (source (if (eq type :int8) (list type) (list type :int8)))
+          (dolist (value (list limit (1- (- limit))))
+            (rove:ok (equal "22003"
+                            (handler-case (assign-plpgsql-variable variable value source)
+                              (pg-error (error) (pg-error-sqlstate error)))))))
+        (rove:ok (eql 7 (plpgsql-variable-value variable)))
+        (rove:ok (eql 7 (svref *plpgsql-argument-values* 0)))))))
+
+(rove:deftest plpgsql-transaction-end-parses-chain
+  (let* ((block (compile-do-source
+                 "DECLARE commit integer := 0; BEGIN commit := 1; COMMIT AND CHAIN; ROLLBACK AND NO CHAIN; END"))
+         (statements (getf block :statements)))
+    (rove:ok (equal '(:do-assign :do-commit :do-rollback)
+                    (mapcar (lambda (statement) (getf statement :type)) statements)))
+    (rove:ok (getf (second statements) :chain-p))
+    (rove:ok (not (getf (third statements) :chain-p)))))
+
 (rove:deftest function-ddl-parses-overload-signatures-and-options
     (destructuring-bind (create drop)
         (parse-statements
@@ -23,6 +174,207 @@
       (rove:ok (equal '(t (:int4 :text)) (rest (first (getf drop :signatures)))))
       (rove:ok (equal '("f" t nil) (second (getf drop :signatures))))))
 
+(rove:deftest leakproof-declaration-requires-superuser
+  (let* ((*backend* (make-backend :startup-user "routine_owner"))
+         (database (make-database :name "postgres" :oid 5))
+         (transaction (make-catalog-transaction database))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "answer"
+                                   :result-type :int4 :language :sql :owner "routine_owner"
+                                   :source "SELECT 1" :leakproof-p t))
+         (signature (pg-routine-signature routine))
+         (create (first (parse-statements
+                         "CREATE FUNCTION public.new_answer() RETURNS int LEAKPROOF RETURN 1"))))
+    (setf (gethash signature (database-routines database)) routine)
+    (flet ((denied (action)
+             (equal '("42501" "only superuser can define a leakproof function")
+                    (handler-case (funcall action)
+                      (pg-error (error)
+                        (list (pg-error-sqlstate error) (pg-error-message error)))))))
+      (rove:ok (denied (lambda () (prepare-scalar-sql-routine-ddl transaction create))))
+      (rove:ok (denied (lambda () (stage-routine-option-changes transaction routine '((:leakproof . t))))))
+      (rove:ok (eq routine (catalog-transaction-lookup transaction :routine signature)))
+      (stage-routine-option-changes transaction routine '((:leakproof)))
+      (let ((replacement (catalog-transaction-lookup transaction :routine signature)))
+        (rove:ok (not (pg-routine-leakproof-p replacement)))
+        (rove:ok (= 1 (pg-routine-generation replacement))))))
+  (let ((*backend* (make-backend :startup-user "postgres")))
+    (rove:ok (check-routine-leakproof-option t))))
+
+(rove:deftest aclitem-retains-role-identity-through-rendering
+  (let* ((*catalog* (make-catalog))
+         (*backend* nil)
+         (roles (catalog-roles *catalog*))
+         (role (make-pg-role :oid 17000 :name "acl role")))
+    (setf (gethash "acl role" roles) role)
+    (let ((value (sql-cast-value "\"acl role\"=w*r/postgres" :text :aclitem -1)))
+      (rove:ok (string= "\"acl role\"=rw*/postgres" (value->text value :aclitem)))
+      (remhash "acl role" roles)
+      (rove:ok (string= "17000=rw*/postgres" (value->text value :aclitem)))
+      (setf (pg-role-name role) "renamed"
+            (gethash "renamed" roles) role)
+      (rove:ok (string= "renamed=rw*/postgres" (value->text value :aclitem))))))
+
+(rove:deftest aclitem-equality-includes-all-acl-fields
+  (let ((item (sql-makeaclitem 10 20 "SELECT, UPDATE" nil)))
+    (rove:ok (sql-aclitem-equal-p item (sql-makeaclitem 10 20 "update, select" nil)))
+    (rove:ok (not (sql-aclitem-equal-p item (sql-makeaclitem 11 20 "SELECT, UPDATE" nil))))
+    (rove:ok (not (sql-aclitem-equal-p item (sql-makeaclitem 10 21 "SELECT, UPDATE" nil))))
+    (rove:ok (not (sql-aclitem-equal-p item (sql-makeaclitem 10 20 "SELECT" nil))))
+    (rove:ok (not (sql-aclitem-equal-p item (sql-makeaclitem 10 20 "SELECT, UPDATE" t))))))
+
+(rove:deftest language-grantor-prefers-nearest-inherited-option
+  (let* ((owner +bootstrap-role-oid+)
+         (member 30101)
+         (near 30102)
+         (bridge 30103)
+         (far 30104)
+         (set-only 30105)
+         (acl (merge-language-acl (sql-acldefault (char-code #\l) owner)
+                                  (list far set-only near) nil t))
+         (items (sql-array-elements acl))
+         (memberships (list (list 1 set-only member owner nil nil t)
+                            (list 2 bridge member owner nil t t)
+                            (list 3 near member owner nil t t)
+                            (list 4 far bridge owner nil t t))))
+    (rove:ok (= near (select-language-grantor items member nil memberships)))
+    (let ((same-depth (cons (list 5 far member owner nil t t) memberships)))
+      (rove:ok (= near (select-language-grantor items member nil same-depth)))
+      (rove:ok (= far (second (first same-depth)))))
+    (rove:ok (= member (select-language-grantor items member nil (subseq memberships 0 1))))
+    (rove:ok (= owner (select-language-grantor items member t memberships)))
+    (let ((direct (merge-language-acl acl (list member) nil t)))
+      (rove:ok (= member (select-language-grantor (sql-array-elements direct)
+                                                 member nil memberships))))))
+
+(rove:deftest dependent-language-grants-follow-revoke-policy
+  (let* ((owner +bootstrap-role-oid+)
+         (first-role 30001)
+         (second-role 30002)
+         (reader 30003)
+         (base (sql-acldefault (char-code #\l) owner))
+         (first-option (merge-language-acl base (list first-role) nil t))
+         (second-option (merge-language-acl first-option (list second-role) nil t
+                                            :grantor first-role))
+         (chain (merge-language-acl second-option (list reader) nil nil
+                                    :grantor second-role)))
+    (rove:ok (handler-case
+                 (progn (merge-language-acl chain (list first-role) t t) nil)
+               (pg-error (condition) (string= "2BP01" (pg-error-sqlstate condition)))))
+    (rove:ok (handler-case
+                 (progn (merge-language-acl chain (list first-role) nil t :grantor second-role) nil)
+               (pg-error (condition) (string= "0LP01" (pg-error-sqlstate condition)))))
+    (let ((revoked (merge-language-acl chain (list first-role) t t :cascade-p t)))
+      (rove:ok (equal (list 0 owner first-role)
+                      (map 'list #'sql-aclitem-grantee (sql-array-elements revoked))))
+      (rove:ok (zerop (sql-aclitem-grant-options (aref (sql-array-elements revoked) 2)))))
+    (let* ((alternate (merge-language-acl chain (list second-role) nil t))
+           (revoked (merge-language-acl alternate (list first-role) t nil :cascade-p t)))
+      (rove:ok (equal (list 0 owner reader second-role)
+                      (map 'list #'sql-aclitem-grantee (sql-array-elements revoked)))))
+    (rove:ok (= 5 (length (sql-array-elements chain))))))
+
+(rove:deftest language-acl-codec-and-use-permissions
+  (rove:testing "Language revoke retains its dependency policy"
+    (flet ((parse-revoke (suffix)
+             (first (parse-statements
+                     (concatenate 'string "REVOKE GRANT OPTION FOR USAGE ON LANGUAGE sql FROM reader"
+                                  suffix)))))
+      (let ((cascade (parse-revoke " CASCADE")))
+        (rove:ok (eq :language-acl (getf cascade :type)))
+        (rove:ok (getf cascade :grant-option-p))
+        (rove:ok (getf cascade :cascade-p)))
+      (rove:ok (null (getf (parse-revoke " RESTRICT") :cascade-p)))
+      (rove:ok (null (getf (parse-revoke "") :cascade-p)))))
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :database "postgres" :startup-user "reader"))
+         (database (make-database :name "postgres" :oid 5))
+         (owner +bootstrap-role-oid+)
+         (reader 30001)
+         (sql-oid (sql-routine-language-oid :sql))
+         (plpgsql-oid (sql-routine-language-oid :plpgsql)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database
+          (gethash "reader" (catalog-roles *catalog*)) (make-pg-role :name "reader" :oid reader))
+    (rove:ok (null (sql-language-acl sql-oid)))
+    (rove:ok (sql-has-language-privilege "sql" "USAGE"))
+    (setf (gethash sql-oid (database-language-acls database))
+          (merge-language-acl (sql-language-acl-or-default sql-oid) '(0) t nil)
+          (gethash plpgsql-oid (database-language-acls database))
+          (merge-language-acl (sql-language-acl-or-default plpgsql-oid) (list 0 owner) t nil))
+    (setf (gethash "postgres" (catalog-databases *catalog*))
+          (database-from-sexp (database-to-sexp database)))
+    (rove:ok (zerop (length (sql-array-elements (sql-language-acl plpgsql-oid)))))
+    (rove:ok (not (sql-has-language-privilege "plpgsql" "USAGE")))
+    (rove:ok
+     (equal "42501"
+            (handler-case
+                (progn (do-statement-block (first (parse-statements "DO $$BEGIN NULL; END$$"))) nil)
+              (pg-error (condition) (pg-error-sqlstate condition)))))
+    (rove:ok
+     (equal "42501"
+            (handler-case
+                (progn (check-language-usage :sql) nil)
+              (pg-error (condition) (pg-error-sqlstate condition)))))
+    (let ((restored (current-database)))
+      (setf (gethash sql-oid (database-language-acls restored))
+            (merge-language-acl (sql-language-acl-or-default sql-oid) (list reader) nil nil)))
+    (rove:ok (sql-has-language-privilege "sql" "USAGE, USAGE WITH GRANT OPTION"))
+    (rove:ok (not (sql-has-language-privilege "sql" "USAGE WITH GRANT OPTION")))))
+
+(rove:deftest role-membership-checks-follow-the-selected-grant-options
+  (let ((+bootstrap-role-memberships+
+          '((100 20 10 1 nil t nil)
+            (101 30 20 1 t nil t)
+            (102 10 30 1 nil t t))))
+    (rove:ok (sql-role-membership-p 10 20 :usage))
+    (rove:ok (not (sql-role-membership-p 10 20 :set)))
+    (rove:ok (sql-role-membership-p 10 30 :member))
+    (rove:ok (not (sql-role-membership-p 10 30 :usage)))
+    (rove:ok (sql-role-membership-p 10 30 :admin))
+    (rove:ok (not (sql-role-membership-p 10 20 :admin)))
+    (rove:ok (not (sql-role-membership-p 10 40 :member)))))
+
+(rove:deftest role-inheritance-default-in-catalog-images
+  (let* ((legacy '(10 "postgres" t t t nil nil nil))
+         (role (catalog-role-from-sexp legacy)))
+    (rove:ok (pg-role-inherit-p role))
+    (rove:ok (equal (catalog-role-to-sexp role) legacy))
+    (setf (pg-role-inherit-p role) nil)
+    (rove:ok (not (pg-role-inherit-p (catalog-role-from-sexp (catalog-role-to-sexp role)))))))
+
+(rove:deftest aclexplode-holds-catalog-role-identities-across-pulls
+  (let* ((*catalog* (make-catalog))
+         (*backend* nil)
+         (roles (catalog-roles *catalog*)))
+    (setf (gethash "acl role" roles) (make-pg-role :oid 17000 :name "acl role"))
+    (let ((next (make-aclexplode-iterator
+                 (make-sql-array :element-type-id :aclitem
+                                 :elements (vector "=X/postgres" "\"acl role\"=r*/postgres")
+                                 :dimensions '(2) :lower-bounds '(-1)))))
+      (rove:ok (equalp (sql-record-values (funcall next)) #(10 0 "EXECUTE" nil)))
+      (remhash "acl role" roles)
+      (rove:ok (equalp (sql-record-values (funcall next)) #(10 17000 "SELECT" t)))
+      (rove:ok (not (nth-value 1 (funcall next)))))))
+
+(rove:deftest rewind-binary-file-overloads-keep-grants-separate
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :startup-user "rewind"))
+         (role (make-pg-role :name "rewind" :login-p t :native-rewind-p t))
+         (calls (list (list :read-binary-file #'sql-rewind-read-binary-file +null+)
+                      (list :read-binary-file-range #'sql-rewind-read-binary-file +null+ 0 1 nil)
+                      (list :read-binary-file-all-missing #'sql-rewind-read-binary-file-all-missing +null+ t)
+                      (list :read-binary-file-off-len #'sql-rewind-read-binary-file-off-len +null+ 0 1))))
+    (setf (gethash "rewind" (catalog-roles *catalog*)) role)
+    (dolist (entry calls)
+      (setf (pg-role-function-grants role) (list (first entry)))
+      (loop for (grant evaluator . arguments) in calls
+            do (if (eq (first entry) grant)
+                   (rove:ok (eq +null+ (apply evaluator arguments)))
+                   (rove:ok (equal "42501"
+                                   (handler-case (apply evaluator arguments)
+                                     (pg-error (error) (pg-error-sqlstate error))))))))
+    (setf (pg-role-function-grants role) '(:ls-dir :stat-file :read-binary-file :read-binary-file-range))
+    (rove:ok (role-can-rewind-native-p role))))
+
 (rove:deftest routine-catalog-preserves-distinct-overload-signatures
     (let* ((original '(:name "postgres" :oid 5 :tables nil :indexes nil
                        :sequences nil :publications nil :applied-logical-event-ids nil))
@@ -34,15 +386,311 @@
                                            :language :sql :source "SELECT $1" :owner "postgres"
                                            :returns-set-p (eq type :text)
                                            :result-fields (when (eq type :text) '(("output" :text)))
-                                           :generation 2 :volatility :immutable :strict-p t)
+                                           :generation 2 :volatility :immutable :strict-p t
+                                           :leakproof-p (eq type :int4))
             do (setf (gethash (pg-routine-signature routine) (database-routines database)) routine))
       (let ((restored (database-routines
                        (database-from-sexp (database-to-sexp database)))))
         (rove:ok (= 2 (hash-table-count restored)))
         (loop for type in '(:int4 :text)
               for signature = (list "public" "identity" (list type))
-              do (rove:ok (equal (routine-to-sexp (gethash signature restored))
+              do (rove:ok (eq (eq type :int4)
+                              (pg-routine-leakproof-p (gethash signature restored))))
+                 (rove:ok (equal (routine-to-sexp (gethash signature restored))
                                  (routine-to-sexp (gethash signature (database-routines database)))))))))
+
+(rove:deftest parsed-routine-body-respects-descriptor-and-observation-mode
+  (let* ((*parsed-routine-bodies* (make-hash-table :test #'eq :weakness :key))
+         (*select-plpgsql-body-cache* :empty)
+         (*statement-statistics-store* nil)
+         (old (make-pg-routine :oid 10000 :language :plpgsql
+                               :source "BEGIN PERFORM 1; RETURN 1; END"))
+         (replacement (make-pg-routine :oid 10000 :language :plpgsql
+                                       :source "BEGIN PERFORM 2; RETURN 2; END"))
+         (original (parsed-stored-routine-body old))
+         (detached (parsed-stored-routine-body old)))
+    (flet ((perform-text (block)
+             (getf (getf (first (getf block :statements)) :query)
+                   :normalized-statement-text)))
+      (rove:ok (eq (cached-stored-routine-body old) (cached-stored-routine-body old)))
+      (rove:ok (null (perform-text original)))
+      (rove:ok (equal original detached))
+      (setf (getf detached :statements) nil)
+      (rove:ok (equal original (parsed-stored-routine-body old)))
+      (rove:ok (not (equal original (parsed-stored-routine-body replacement))))
+      (let ((*statement-statistics-store* t))
+        (rove:ok (stringp (perform-text (parsed-stored-routine-body old)))))
+      (rove:ok (null (perform-text (parsed-stored-routine-body old))))
+      (let ((body (select-plpgsql-routine-body old)))
+        (rove:ok (eq body (select-plpgsql-routine-body old)))
+        (rove:ok (eq (cached-stored-routine-body replacement) (select-plpgsql-routine-body replacement)))
+        (rove:ok (null (perform-text (select-plpgsql-routine-body old))))
+        (let ((*statement-statistics-store* t))
+          (rove:ok (stringp (perform-text (select-plpgsql-routine-body old)))))
+        (rove:ok (eq body (select-plpgsql-routine-body old)))
+        (let ((*parsed-routine-bodies* (make-hash-table :test #'eq :weakness :key)))
+          (let ((reloaded (select-plpgsql-routine-body old)))
+            (rove:ok (not (eq body reloaded)))
+            (rove:ok (eq (cached-stored-routine-body old) reloaded))))))))
+
+(rove:deftest parsed-routine-body-detaches-derived-relation-syntax
+  (let* ((*parsed-routine-bodies* (make-hash-table :test #'eq :weakness :key))
+         (routine (make-pg-routine :language :sql
+                                   :source "SELECT d.n FROM (SELECT x.n FROM public.x) AS d"))
+         (body (parsed-stored-routine-body routine))
+         (nested (sql-derived-relation-query (getf (first body) :from))))
+    (setf (getf nested :targets) nil
+          (char (sql-relation-name-name (getf nested :from)) 0) #\y)
+    (let* ((fresh (parsed-stored-routine-body routine))
+           (query (sql-derived-relation-query (getf (first fresh) :from))))
+      (rove:ok (getf query :targets))
+      (rove:ok (string= "x" (sql-relation-name-name (getf query :from)))))))
+
+(rove:deftest parsed-routine-body-does-not-cache-invalid-procedural-blocks
+  (let* ((*parsed-routine-bodies* (make-hash-table :test #'eq :weakness :key))
+         (routine (make-pg-routine :language :plpgsql
+                                   :source "BEGIN missing := 1; RETURN 2; END")))
+    (rove:ok (rove:signals (parsed-stored-routine-body routine) 'pg-error))
+    (rove:ok (not (nth-value 1 (gethash routine *parsed-routine-bodies*))))))
+
+(rove:deftest cached-plpgsql-raise-keeps-diagnostics-owned
+  (let* ((*parsed-routine-bodies* (make-hash-table :test #'eq :weakness :key))
+         (routine (make-pg-routine :language :plpgsql
+                                   :source "BEGIN RAISE SQLSTATE '22012' USING DETAIL = 'original'; END"))
+         (body (cached-stored-routine-body routine)))
+    (flet ((raised-condition ()
+             (handler-case (run-plpgsql-block nil body routine)
+               (pg-error (condition) condition))))
+      (let ((condition (raised-condition)))
+        (rove:ok (string= "22012" (pg-error-sqlstate condition)))
+        (rove:ok (string= "original" (pg-error-detail condition)))
+        (setf (char (pg-error-sqlstate condition) 0) #\X
+              (char (pg-error-detail condition) 0) #\X))
+      (let ((condition (raised-condition)))
+        (rove:ok (string= "22012" (pg-error-sqlstate condition)))
+        (rove:ok (string= "original" (pg-error-detail condition)))))))
+
+(rove:deftest plpgsql-raise-owns-resolved-sqlstate
+  (dolist (example '(("BEGIN RAISE USING ERRCODE = 'division_by_zero'; END" "22012")
+                     ("BEGIN RAISE 'failure'; END" "P0001")))
+    (destructuring-bind (source expected) example
+      (let* ((routine (make-pg-routine :language :plpgsql :source source))
+             (body (cached-stored-routine-body routine)))
+        (flet ((state ()
+                 (handler-case (run-plpgsql-block nil body routine)
+                   (pg-error (condition) (pg-error-sqlstate condition)))))
+          (let ((first (state)) (second (state)))
+            (rove:ok (and (string= expected first) (string= expected second)))
+            (rove:ok (not (eq first second)))))))))
+
+(rove:deftest stored-plpgsql-expression-templates-rebind-live-values
+  (let* ((*plpgsql-value-expression-templates* (make-hash-table :test #'eq))
+         (*plpgsql-condition-expression-templates* (make-hash-table :test #'eq))
+         (routine (make-pg-routine :name "increment" :language :plpgsql
+                                   :argument-names '("n") :argument-types '(:int4)
+                                   :result-type :int4
+                                   :source "BEGIN WHILE n < 3 LOOP n := n + 1; END LOOP; RETURN n + 1; END"))
+         (body (cached-stored-routine-body routine)))
+    (rove:ok (= 4 (run-plpgsql-block nil body routine '(0))))
+    (rove:ok (= 8 (run-plpgsql-block nil body routine '(7))))
+    (rove:ok (= 4 (run-plpgsql-block nil body routine '(2))))
+    (rove:ok (= 2 (hash-table-count *plpgsql-value-expression-templates*)))
+    (rove:ok (= 1 (hash-table-count *plpgsql-condition-expression-templates*)))))
+
+(rove:deftest stored-plpgsql-expression-templates-preserve-positional-aliases
+  (let* ((routine (make-pg-routine :name "increment" :language :plpgsql
+                                   :argument-names '("n") :argument-types '(:int4)
+                                   :result-type :int4
+                                   :source "DECLARE n integer := 42; BEGIN RETURN \"$1\" + n; END"))
+         (body (cached-stored-routine-body routine)))
+    (rove:ok (= 47 (run-plpgsql-block nil body routine '(5))))
+    (rove:ok (= 51 (run-plpgsql-block nil body routine '(9))))))
+
+(rove:deftest stored-plpgsql-transient-expressions-use-current-values-across-buffer-sizes
+  (dolist (width '(1 32 33))
+    (let* ((routine (make-pg-routine :name "sum_arguments" :language :plpgsql
+                                     :argument-names '("n") :argument-types '(:int4)
+                                     :result-type :int4
+                                     :source (format nil "BEGIN RETURN ~{~a~^ + ~}; END"
+                                                     (make-list width :initial-element "n"))))
+           (body (cached-stored-routine-body routine)))
+      (rove:ok (= (* 5 width) (run-plpgsql-block nil body routine '(5))))
+      (rove:ok (= (* -7 width) (run-plpgsql-block nil body routine '(-7))))
+      (rove:ok (eq +null+ (run-plpgsql-block nil body routine (list +null+)))))))
+
+(rove:deftest stored-plpgsql-integer-for-rebinds-across-assignment-cache-sizes
+  (dolist (width '(1 32 33))
+    (let* ((routine (make-pg-routine
+                     :name "sum_iterations" :language :plpgsql
+                     :argument-names '("n") :argument-types '(:int4)
+                     :result-type :int4
+                     :source (format nil "DECLARE total integer := 0;
+                       BEGIN FOR i IN 1..n LOOP ~{~a~}
+                       END LOOP; RETURN total; END"
+                                     (make-list width :initial-element "total := total + i;"))))
+           (body (cached-stored-routine-body routine)))
+      (rove:ok (= (* 6 width) (run-plpgsql-block nil body routine '(3))))
+      (rove:ok (= (* 3 width) (run-plpgsql-block nil body routine '(2))))
+      (rove:ok (zerop (run-plpgsql-block nil body routine '(0)))))))
+
+(rove:deftest stored-direct-integer-for-updates-positional-argument
+  (let* ((routine (make-pg-routine
+                   :name "direct_for" :language :plpgsql
+                   :argument-names '("n") :argument-types '(:int4)
+                   :result-type :int4
+                   :source "BEGIN
+                     FOR i IN REVERSE n..1 LOOP n := i; END LOOP;
+                     IF FOUND THEN RETURN $1; END IF;
+                     RETURN $1 + 100;
+                   END"))
+         (body (cached-stored-routine-body routine)))
+    (rove:ok (= 1 (run-plpgsql-block nil body routine '(3))))
+    (rove:ok (= 100 (run-plpgsql-block nil body routine '(0))))))
+
+(rove:deftest compiled-integer-routine-comparisons-preserve-null-and-errors
+  (let* ((condition '(:binop "<" (:parameter 1 :type :int4)
+                              (:parameter 2 :type :int4) :type :bool))
+         (evaluate (make-simple-routine-expression-evaluator condition :vector))
+         (fallback (make-simple-routine-expression-evaluator condition)))
+    (dolist (values (list #(1 2) #(2 2) #(3 2) (vector +null+ 2) (vector 3 +null+)))
+      (let ((*query-parameter-values* values))
+        (rove:ok (eq (funcall evaluate values) (eval-expr condition #())))
+        (rove:ok (eq (funcall evaluate values) (funcall fallback (coerce values 'list)))))))
+  (let* ((condition '(:binop "<" (:parameter 1 :type :int4)
+                              (:binop "/" (:const 1 :type :int4)
+                                          (:parameter 2 :type :int4) :type :int4)
+                              :type :bool))
+         (evaluate (make-simple-routine-expression-evaluator condition :vector)))
+    (rove:ok (equal "22012"
+                    (handler-case (funcall evaluate (vector +null+ 0))
+                      (pg-error (condition) (pg-error-sqlstate condition))))))
+  (let* ((expression '(:binop "+" (:parameter 1 :type :int8) (:const 1 :type :int8) :type :int8))
+         (evaluate (make-simple-routine-expression-evaluator expression :vector)))
+    (rove:ok (equal "22003"
+                    (handler-case (funcall evaluate (vector +int8-max+))
+                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest simple-sql-routine-expression-reuses-types-and-current-values
+  (let* ((*simple-sql-routine-evaluators* (make-hash-table :test #'eq :weakness :key))
+         (*statement-statistics-store* nil)
+         (*select-routine-evaluator-cache* :empty)
+         (routine (make-pg-routine :name "increment" :oid 1 :language :sql
+                                   :argument-names '("n") :argument-types '(:int8)
+                                   :result-type :int8 :volatility :immutable
+                                   :source "SELECT n + 1"))
+         (replacement (copy-pg-routine routine))
+         (evaluator (simple-sql-routine-evaluator routine)))
+    (rove:ok (functionp evaluator))
+    (rove:ok (eq evaluator (simple-sql-routine-evaluator routine)))
+    (let ((*simple-sql-routine-evaluators* (make-hash-table :test #'eq :weakness :key)))
+      (setf (gethash routine *simple-sql-routine-evaluators*) nil)
+      (rove:ok (null (simple-sql-routine-evaluator routine))))
+    (rove:ok (= 9 (evaluate-scalar-sql-routine routine '(8) nil)))
+    (rove:ok (= 43 (evaluate-scalar-sql-routine routine '(42) nil)))
+    (rove:ok (= 43 (evaluate-scalar-sql-routine routine #(42) nil)))
+    (rove:ok (equal "42P02"
+                    (handler-case (evaluate-scalar-sql-routine routine nil nil)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))
+    (rove:ok (eq +null+ (evaluate-scalar-sql-routine routine (list +null+) nil)))
+    (rove:ok (equal "22003"
+                    (handler-case (evaluate-scalar-sql-routine routine (list +int8-max+) nil)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))
+    (setf (pg-routine-source replacement) "SELECT n - 1")
+    (rove:ok (= 7 (evaluate-scalar-sql-routine replacement '(8) nil)))
+    (let ((filtered (copy-pg-routine routine)))
+      (setf (pg-routine-source filtered) "SELECT n + 1 WHERE false")
+      (rove:ok (null (simple-sql-routine-evaluator filtered))))
+    (let ((text-routine (make-pg-routine :language :sql :argument-types '(:text)
+                                         :result-type :text :volatility :stable
+                                         :source "SELECT $1 || 'z'")))
+      (rove:ok (functionp (simple-sql-routine-evaluator text-routine)))
+      (rove:ok (string= "éz" (evaluate-scalar-sql-routine text-routine '("é") nil)))
+      (rove:ok (eq +null+ (evaluate-scalar-sql-routine text-routine (list +null+) nil))))
+    (let* ((argument (copy-seq "source"))
+           (identity-routine (make-pg-routine :language :sql :argument-types '(:text)
+                                              :result-type :text :volatility :stable
+                                              :source "SELECT $1"))
+           (literal-routine (make-pg-routine :language :sql
+                                             :result-type :text :volatility :stable
+                                             :source "SELECT 'literal'"))
+           (identity-result (evaluate-scalar-sql-routine identity-routine (list argument) nil))
+           (literal-result (evaluate-scalar-sql-routine literal-routine nil nil)))
+      (rove:ok (functionp (simple-sql-routine-evaluator identity-routine)))
+      (rove:ok (functionp (simple-sql-routine-evaluator literal-routine)))
+      (setf (char identity-result 0) #\X (char literal-result 0) #\X)
+      (rove:ok (string= "source" argument))
+      (rove:ok (string= "literal" (evaluate-scalar-sql-routine literal-routine nil nil))))
+    (rove:ok (eq evaluator (simple-sql-routine-evaluator routine)))
+    (let ((*statement-statistics-store* t))
+      (rove:ok (null (simple-sql-routine-evaluator routine))))))
+
+(rove:deftest portal-unary-integer-routine-keeps-strictness-and-width
+  (let* ((*statement-statistics-store* nil)
+         (routine (make-pg-routine :language :sql :argument-types '(:int4)
+                                   :result-type :int4 :strict-p t :volatility :immutable
+                                   :source "SELECT $1 + 1"))
+         (expression (prepare-simple-sql-routine-expression routine))
+         (evaluate (make-portal-unary-routine-evaluator routine expression)))
+    (rove:ok (= (funcall evaluate 42) 43))
+    (rove:ok (equal "22003"
+                    (handler-case (funcall evaluate 2147483647)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))
+    (let ((*sql-routine-call-depth* 64))
+      (rove:ok (eq (funcall evaluate +null+) +null+))
+      (rove:ok (equal "54001"
+                      (handler-case (funcall evaluate 1)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))
+    (let ((*statement-statistics-store* t))
+      (rove:ok (null (make-portal-unary-routine-evaluator routine expression))))))
+
+(rove:deftest portal-unary-text-routine-preserves-collation-and-result-ownership
+  (dolist (type '(:text :varchar))
+    (dolist (collation (list (sql-type-collation-oid :text) 950))
+      (let* ((*statement-statistics-store* nil)
+             (routine (make-pg-routine :name "portal_text" :oid 20001 :language :sql
+                                       :argument-types (list type)
+                                       :result-type type :strict-p t :volatility :immutable
+                                       :source "SELECT $1"))
+             (expression (prepare-simple-sql-routine-expression routine collation))
+             (input (copy-seq "żółć"))
+             (signature (pg-routine-signature routine))
+             (routine-map (make-hash-table :test #'equal))
+             (call (list :func "portal_text"
+                         (list (list :const input :type type :collation collation))
+                         :type type :routine-signature signature :routine-oid 20001
+                         :routine-input-collation collation)))
+        (setf (gethash signature routine-map) routine)
+        (bind-select-portal-inline-routines (list :targets (list (list :expr call))) routine-map)
+        (rove:ok (eql collation (expr-collation expression)))
+        (let ((evaluate (getf (cdddr call) :portal-unary-routine-evaluator)))
+          (rove:ok evaluate)
+          (when evaluate
+            (let ((result (eval-expr call nil)))
+              (rove:ok (string= input result))
+              (rove:ok (not (eq input result))))
+            (rove:ok (eq +null+ (funcall evaluate +null+)))))
+        (let ((*statement-statistics-store* t))
+          (rove:ok (null (make-portal-unary-routine-evaluator routine expression))))))))
+
+(rove:deftest compiled-routine-arithmetic-checks-each-integer-width
+  (loop for (width minimum maximum name) in
+        (list (list :int2 -32768 32767 "smallint")
+              (list :int4 +int4-min+ +int4-max+ "integer")
+              (list :int8 +int8-min+ +int8-max+ "bigint"))
+        do (loop for (operator edge interior) in
+                 (list (list "+" maximum (1- maximum))
+                       (list "-" minimum (1+ minimum)))
+                 for expression = (list :binop operator
+                                        (list :parameter 1 :type width)
+                                        (list :const 1 :type width) :type width)
+                 for evaluate = (make-simple-routine-expression-evaluator expression :scalar)
+                 do (rove:ok (= (funcall evaluate interior) edge))
+                    (rove:ok (eq (funcall evaluate +null+) +null+))
+                    (rove:ok (equal (handler-case (funcall evaluate edge)
+                                      (pg-error (condition)
+                                        (list (pg-error-sqlstate condition)
+                                              (pg-error-message condition))))
+                                    (list "22003" (format nil "~a out of range" name)))))))
 
 (rove:deftest routine-catalog-overlay-keeps-replacement-private
     (let* ((database (make-database :name "postgres" :oid 5))
@@ -54,13 +702,817 @@
       (setf (gethash signature (database-routines database)) routine
             (pg-routine-source replacement) "SELECT 42"
             (pg-routine-generation replacement) 1)
+      (index-database-routines database)
+      (rove:ok (eq routine (catalog-transaction-find-by-oid transaction :routine 10001)))
+      (rove:ok (null (catalog-transaction-find-by-oid transaction :routine 10001 t)))
       (catalog-transaction-stage transaction :routine signature replacement)
       (rove:ok (eq replacement (catalog-transaction-lookup transaction :routine signature)))
       (rove:ok (eq replacement (catalog-transaction-find-by-oid transaction :routine 10001)))
+      (rove:ok (eq replacement (catalog-transaction-find-by-oid transaction :routine 10001 t)))
       (let ((prepared (catalog-transaction-prepare-database transaction database)))
         (rove:ok (eq routine (gethash signature (database-routines database))))
         (rove:ok (eq replacement (gethash signature (database-routines prepared))))
+        (rove:ok (eq replacement (gethash 10001 (database-routine-oid-index prepared))))
+        (let ((restored (database-from-sexp (database-to-sexp prepared))))
+          (rove:ok (eq (gethash signature (database-routines restored))
+                       (gethash 10001 (database-routine-oid-index restored))))
+          (rove:ok (equal "SELECT 42"
+                          (pg-routine-source (gethash 10001 (database-routine-oid-index restored))))))
         (rove:ok (null (catalog-transaction-deferred-deletes transaction prepared))))))
+
+(rove:deftest extended-catalog-ddl-requires-rollbackable-execution
+  (let* ((*backend* (make-backend :state :in-progress :implicit-query-block t))
+         (ast (first (parse-statements "ALTER TABLE migration ALTER COLUMN payload SET STORAGE EXTERNAL")))
+         (failure (handler-case
+                      (progn (execute-statement nil ast :require-staged-ddl-p t) nil)
+                    (pg-error (condition) condition))))
+    (rove:ok (and failure (string= "0A000" (pg-error-sqlstate failure))))
+    (rove:ok (search "cannot be staged" (princ-to-string failure)))))
+
+(rove:deftest routine-oid-registry-resolves-native-and-staged-descriptors
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "answer"
+                                   :result-type :int4 :language :sql :source "SELECT 41"))
+         (replacement (copy-pg-routine routine))
+         (signature (pg-routine-signature routine))
+         (transaction (make-catalog-transaction database)))
+    (setf (gethash signature (database-routines database)) routine
+          (pg-routine-generation replacement) 1)
+    (index-database-routines database)
+    (multiple-value-bind (native metadata) (sql-routine-by-oid 605)
+      (rove:ok (and (typep native 'scalar-builtin)
+                    (equal (subseq metadata 0 3) '("set_masklen" (:inet :int4) 605)))))
+    (rove:ok (equal (multiple-value-list (sql-routine-by-oid 10001)) (list routine)))
+    (setf (backend-catalog-transaction *backend*) transaction)
+    (catalog-transaction-stage transaction :routine signature replacement)
+    (rove:ok (eq (sql-routine-by-oid 10001) replacement))
+    (rove:ok (equal '(10001) (sql-regproc-candidates "answer" '("public"))))
+    (rove:ok (eq replacement (find-routine-ddl-target transaction "answer" nil nil)))
+    (multiple-value-bind (found oid) (sql-routine-by-signature "answer" '("public") nil transaction)
+      (rove:ok (and (eq found replacement) (= oid 10001))))
+    (catalog-transaction-stage transaction :routine signature nil)
+    (rove:ok (null (sql-routine-by-oid 10001)))
+    (rove:ok (null (sql-regproc-candidates "answer" '("public"))))
+    (rove:ok (null (find-routine-ddl-target transaction "answer" nil nil)))
+    (rove:ok (null (sql-routine-by-signature "answer" '("public") nil transaction)))
+    (setf (backend-catalog-transaction *backend*) nil)
+    (rove:ok (eq (sql-routine-by-oid 10001) routine))))
+
+(rove:deftest routine-name-index-respects-accepted-map-and-private-overlay
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (old (make-pg-routine :oid 10001 :schema "public" :name "answer"
+                               :argument-types '(:int4) :result-type :int4))
+         (signature (pg-routine-signature old))
+         (accepted (database-routines database))
+         (current (copy-pg-routine old))
+         (staged (copy-pg-routine old)))
+    (setf (gethash signature accepted) old
+          (pg-routine-generation current) 1
+          (pg-routine-generation staged) 2
+          (database-routines database) (make-hash-table :test #'equal)
+          (gethash signature (database-routines database)) current)
+    (index-database-routines database)
+    (flet ((find-answer (&optional committed)
+             (let ((matches nil))
+               (catalog-map-visible-routines-named
+                (lambda (key routine)
+                  (rove:ok (equal signature key))
+                  (push routine matches))
+                database "answer" committed)
+               matches)))
+      (rove:ok (equal (find-answer) (list current)))
+      (rove:ok (equal (find-answer accepted) (list old)))
+      (let ((transaction (make-catalog-transaction database)))
+        (setf (backend-catalog-transaction *backend*) transaction)
+        (catalog-transaction-stage transaction :routine signature staged)
+        (rove:ok (equal (find-answer) (list staged)))
+        (rove:ok (equal (find-answer accepted) (list staged)))
+        (catalog-transaction-stage transaction :routine signature nil)
+        (rove:ok (null (find-answer)))
+        (rove:ok (null (find-answer accepted)))))))
+
+(rove:deftest prepared-routine-binding-distinguishes-private-descriptors
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (transaction (make-catalog-transaction database))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "pick"
+                                   :argument-types '(:int8) :generation 1))
+         (signature (pg-routine-signature routine))
+         (calls (make-hash-table :test #'eq))
+         (bindings (make-prepared-routine-bindings :search-path (effective-sql-search-path) :calls calls)))
+    (setf (gethash :call calls) routine
+          (gethash signature (database-routines database)) routine
+          (backend-catalog-transaction *backend*) transaction)
+    (rove:ok (prepared-routine-bindings-current-p bindings))
+    (catalog-transaction-stage transaction :routine signature (copy-pg-routine routine))
+    (rove:ok (not (prepared-routine-bindings-current-p bindings)))
+    (setf (backend-catalog-transaction *backend*) nil)
+    (rove:ok (prepared-routine-bindings-current-p bindings))))
+
+(rove:deftest stored-routine-cache-follows-published-map
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (*select-stored-routine-cache* :empty)
+         (database (current-database))
+         (first (make-pg-routine :oid 10001 :schema "public" :name "pick" :result-type :int4))
+         (second (make-pg-routine :oid 10002 :schema "public" :name "choose" :result-type :int4))
+         (replacement (copy-pg-routine first))
+         (signature (pg-routine-signature first))
+         (pick (list :func "pick" nil :routine-signature signature :routine-oid 10001))
+         (choose (list :func "choose" nil :routine-signature (pg-routine-signature second) :routine-oid 10002)))
+    (flet ((publish (pick-routine)
+             (let ((map (make-hash-table :test #'equal)))
+               (setf (gethash signature map) pick-routine
+                     (gethash (pg-routine-signature second) map) second
+                     (database-routines database) map))))
+      (publish first)
+      (rove:ok (eq first (lookup-stored-routine-for-call pick)))
+      (rove:ok (eq second (lookup-stored-routine-for-call choose)))
+      (rove:ok (eq first (lookup-stored-routine-for-call pick)))
+      (publish replacement)
+      (rove:ok (eq replacement (lookup-stored-routine-for-call pick)))
+      (let ((transaction (make-catalog-transaction database)))
+        (setf (backend-catalog-transaction *backend*) transaction)
+        (catalog-transaction-stage transaction :routine signature first)
+        (rove:ok (eq first (lookup-stored-routine-for-call pick)))
+        (setf (backend-catalog-transaction *backend*) nil))
+      (dotimes (index 40)
+        (let ((resolved (lookup-stored-routine-for-call (copy-list pick))))
+          (rove:ok (eq resolved replacement))
+          (rove:ok (<= (hash-table-count (select-stored-routine-cache-others *select-stored-routine-cache*))
+                       8))))
+      (let ((recreated (copy-pg-routine first)))
+        (setf (pg-routine-oid recreated) 10003)
+        (publish recreated))
+      (rove:ok (handler-case (progn (lookup-stored-routine-for-call pick) nil)
+                 (pg-error (condition) (equal (pg-error-sqlstate condition) "42883")))))))
+
+(rove:deftest startup-database-creation-serializes-catalog-publication
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (original-save (symbol-function 'save-catalog))
+         (saved nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'save-catalog)
+                 (lambda ()
+                   (push (list (sb-thread:holding-mutex-p *write-lock*)
+                               (sb-thread:holding-mutex-p *catalog-lock*))
+                         saved)))
+           (let ((created (startup-database "startup_probe")))
+             (rove:ok (string= (database-name created) "startup_probe"))
+             (rove:ok (eq created (startup-database "startup_probe")))
+             (rove:ok (equal saved '((t t))))))
+      (setf (symbol-function 'save-catalog) original-save))))
+
+(rove:deftest startup-database-creation-respects-durability-boundary
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (original-save (symbol-function 'save-catalog))
+         (failure :before)
+         (saves 0))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'save-catalog)
+                 (lambda ()
+                   (incf saves)
+                   (when failure
+                     (setf *catalog-save-error-after-durable-p* (eq failure :after))
+                     (error "injected startup catalog save error"))))
+           (flet ((fails-as-injected-p (name)
+                    (handler-case (progn (startup-database name) nil)
+                      (error (condition)
+                        (string= "injected startup catalog save error" (princ-to-string condition))))))
+             (rove:ok (fails-as-injected-p "retry_probe"))
+             (rove:ok (null (gethash "retry_probe" (catalog-databases *catalog*))))
+             (setf failure nil)
+             (rove:ok (string= "retry_probe" (database-name (startup-database "retry_probe"))))
+             (setf failure :after)
+             (rove:ok (fails-as-injected-p "durable_probe"))
+             (let ((durable (gethash "durable_probe" (catalog-databases *catalog*))))
+               (rove:ok (and durable (eq durable (startup-database "durable_probe")))))
+             (rove:ok (= saves 3))))
+      (setf (symbol-function 'save-catalog) original-save))))
+
+(rove:deftest routine-default-dependency-validates-commit-image
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (callee (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+         (signature (pg-routine-signature callee))
+         (call (list :func "seed" nil :type :int4 :routine-signature signature :routine-oid 10001))
+         (caller (make-pg-routine :oid 10002 :schema "public" :name "dependent"
+                                  :argument-types '(:int4)
+                                  :argument-defaults (list (list :bound-default call))))
+         (transaction (make-catalog-transaction database)))
+    (setf (gethash signature (database-routines database)) callee)
+    (catalog-transaction-stage transaction :routine (pg-routine-signature caller) caller)
+    (rove:ok (null (catalog-transaction-validate transaction database)))
+    (catalog-transaction-stage transaction :routine signature nil)
+    (rove:ok (string= "40001"
+                      (handler-case (catalog-transaction-validate transaction database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest index-routine-dependency-validates-commit-image
+  (dolist (placement '(:key :predicate))
+    (let* ((*backend* nil)
+           (database (make-database :name "postgres" :oid 5))
+           (callee (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+           (signature (pg-routine-signature callee))
+           (call (list :func "seed" nil :type :bool :routine-signature signature :routine-oid 10001))
+           (table (make-pg-class :oid 10002 :name "source" :relfilenode 10002
+                                 :columns (vector (make-pg-column :attnum 1 :name "v" :type :int4))))
+           (index (make-pg-index :oid 10003 :name "dependent" :relfilenode 10003 :table-oid 10002
+                                 :expression-keys (when (eq placement :key) (list 1 call))
+                                 :predicate (when (eq placement :predicate) call)))
+           (creation (make-catalog-transaction database))
+           (drop (make-catalog-transaction database)))
+      (setf (gethash signature (database-routines database)) callee
+            (gethash "source" (database-tables database)) table)
+      (catalog-transaction-stage creation :index "dependent" index)
+      (rove:ok (null (catalog-transaction-validate creation database)))
+      ;; A concurrently dropped callee invalidates an index staged earlier.
+      (remhash signature (database-routines database))
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-validate creation database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (setf (gethash signature (database-routines database)) callee
+            (gethash "dependent" (database-indexes database)) index)
+      (catalog-transaction-stage drop :routine signature nil)
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-validate drop database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (catalog-transaction-stage drop :index "dependent" nil)
+      (rove:ok (null (catalog-transaction-validate drop database))))))
+
+(rove:deftest routine-index-cascade-follows-bound-oids
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (root (make-pg-routine :oid 10001 :schema "public" :name "seed"
+                               :argument-types '(:int4)))
+         (overload (make-pg-routine :oid 10002 :schema "public" :name "seed"
+                                   :argument-types '(:int8)))
+         (call (list :func "seed" (list '(:col 1 :type :int4)) :type :bool
+                     :routine-signature (pg-routine-signature root) :routine-oid 10001))
+         (index (make-pg-index :oid 10003 :name "dependent" :table-oid 10004 :predicate call))
+         (follower (make-pg-routine :oid 10005 :schema "public" :name "follower"
+                                   :argument-types '(:regclass)
+                                   :argument-defaults
+                                   '((:bound-default (:const 10003 :type :regclass
+                                                      :stored-relation-literal-oid 10003)))))
+         (transaction (make-catalog-transaction database)))
+    (dolist (routine (list root overload follower))
+      (setf (gethash (pg-routine-signature routine) (database-routines database)) routine))
+    (setf (gethash "dependent" (database-indexes database)) index)
+    (rove:ok (null (routine-dependent-indexes transaction (list overload))))
+    (multiple-value-bind (routines views expressions indexes)
+        (plan-stored-regclass-cascade transaction nil :routine-roots (list root))
+      (rove:ok (equal indexes (list index)))
+      (rove:ok (and (= 2 (length routines)) (member root routines) (member follower routines)))
+      (rove:ok (and (null views) (null expressions))))
+    (catalog-transaction-stage transaction :index "dependent" nil)
+    (rove:ok (null (routine-dependent-indexes transaction (list root))))))
+
+(rove:deftest sql-routine-body-catalog-round-trip-and-callee-validation
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (callee (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+         (signature (pg-routine-signature callee))
+         (reference (make-view-relation-reference :oid 10003 :name "source" :attributes '(1)))
+         (body (make-pg-sql-routine-body
+                :syntax (list :atomic (list (list :type :select :from reference)))
+                :relation-dependencies '(10003) :attribute-dependencies '((10003 1))
+                :routine-dependencies '(10001) :sequence-dependencies '(10004)))
+         (caller (make-pg-routine :oid 10002 :schema "public" :name "dependent"
+                                  :language :sql :sql-body body :source ""))
+         (encoded (routine-to-sexp caller))
+         (restored (with-standard-io-syntax
+                     (let ((*read-eval* nil))
+                       (routine-from-sexp (read-from-string (prin1-to-string encoded))))))
+         (restored-body (pg-routine-sql-body restored))
+         (transaction (make-catalog-transaction database)))
+    (rove:ok (equal encoded (routine-to-sexp restored)))
+    (rove:ok (= 10003 (view-relation-reference-oid
+                       (getf (first (second (pg-sql-routine-body-syntax restored-body))) :from))))
+    (let ((legacy (routine-to-sexp callee)))
+      (rove:ok (not (member :sql-body legacy)))
+      (rove:ok (null (pg-routine-sql-body (routine-from-sexp legacy)))))
+    (setf (gethash signature (database-routines database)) callee
+          (gethash "source" (database-tables database))
+          (make-pg-class :oid 10003 :name "source"
+                         :columns (vector (make-pg-column :attnum 1 :name "n" :type :int4)))
+          (gethash "counter" (database-sequences database))
+          (make-pg-sequence :oid 10004 :name "counter"))
+    (let ((caller-signature (pg-routine-signature restored)))
+      (setf (gethash caller-signature (database-routines database)) restored)
+      (rove:ok (equal (routine-dependents transaction (list callee)) (list restored)))
+      (remhash caller-signature (database-routines database))
+      (catalog-transaction-stage transaction :routine caller-signature restored))
+    (rove:ok (null (catalog-transaction-validate transaction database)))
+    (catalog-transaction-stage transaction :routine signature nil)
+    (rove:ok (equal "40001"
+                    (handler-case (catalog-transaction-validate transaction database)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest sql-routine-body-validates-bound-relation-columns-and-sequences
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (column (make-pg-column :attnum 1 :name "n" :type :int4 :typmod -1))
+         (table (make-pg-class :oid 10001 :name "source" :columns (vector column)))
+         (sequence (make-pg-sequence :oid 10002 :name "counter"))
+         (routine (make-pg-routine :oid 10003 :schema "public" :name "reader"
+                                   :sql-body (make-pg-sql-routine-body
+                                              :relation-dependencies '(10001)
+                                              :attribute-dependencies '((10001 1 :int4 -1))
+                                              :sequence-dependencies '(10002))))
+         (signature (pg-routine-signature routine))
+         (create (make-catalog-transaction database))
+         (drop-table (make-catalog-transaction database))
+         (drop-column (make-catalog-transaction database))
+         (drop-sequence (make-catalog-transaction database))
+         (rename (make-catalog-transaction database))
+         (change-type (make-catalog-transaction database))
+         (changed-table (copy-pg-class table))
+         (without-column (copy-pg-class table))
+         (renamed (copy-pg-class table)))
+    (flet ((rejected (transaction detail)
+             (handler-case (progn (catalog-transaction-validate transaction database) nil)
+               (pg-error (condition)
+                 (and (equal (pg-error-sqlstate condition) "40001")
+                      (search detail (pg-error-message condition)))))))
+      (setf (gethash "source" (database-tables database)) table
+            (gethash "counter" (database-sequences database)) sequence
+            (pg-class-name renamed) "renamed"
+            (pg-class-columns without-column) #()
+            (pg-class-columns changed-table)
+            (vector (make-pg-column :attnum 1 :name "n" :type :int8 :typmod -1)))
+      (catalog-transaction-stage create :routine signature routine)
+      (catalog-transaction-stage drop-table :table "source" nil)
+      (catalog-transaction-stage drop-column :table "source" without-column)
+      (catalog-transaction-stage drop-sequence :sequence "counter" nil)
+      (catalog-transaction-stage rename :table "source" nil)
+      (catalog-transaction-stage rename :table "renamed" renamed)
+      (catalog-transaction-stage change-type :table "source" changed-table)
+      (rove:ok (null (catalog-transaction-validate create database)))
+      (setf (gethash signature (database-routines database)) routine)
+      (rove:ok (rejected drop-table "relation with OID 10001 referenced by function reader"))
+      (rove:ok (rejected drop-column "column of relation with OID 10001 referenced by function reader"))
+      (rove:ok (rejected drop-sequence "sequence with OID 10002 referenced by function reader"))
+      (rove:ok (null (catalog-transaction-validate rename database)))
+      (rove:ok (rejected change-type "type of column of relation with OID 10001 referenced by function reader"))
+      (remhash signature (database-routines database))
+      (setf (gethash "source" (database-tables database)) changed-table)
+      (rove:ok (rejected create "type of column of relation with OID 10001 referenced by function reader"))
+      (setf (gethash "source" (database-tables database)) without-column)
+      (rove:ok (rejected create "column of relation with OID 10001 referenced by function reader"))
+      (setf (gethash "source" (database-tables database)) table
+            (gethash "counter" (database-sequences database))
+            (make-pg-sequence :oid 10004 :name "counter"))
+      (rove:ok (rejected create "sequence with OID 10002 referenced by function reader")))))
+
+(rove:deftest routine-default-rejects-recreated-sequence-at-commit
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (sequence (make-pg-sequence :name "seed" :oid 10001))
+         (routine (make-pg-routine :oid 10002 :schema "public" :name "dependent"
+                                   :argument-types '(:int8)
+                                   :argument-defaults
+                                   '((:bound-default
+                                      (:func "nextval" ((:const "seed" :type :text))
+                                       :type :int8)))))
+         (transaction (make-catalog-transaction database)))
+    (setf (gethash "seed" (database-sequences database)) sequence)
+    (let ((dependencies (catalog-routine-sequence-dependencies database routine)))
+      (rove:ok (equal '(("seed" . 10001)) dependencies))
+      (catalog-transaction-stage transaction :routine (pg-routine-signature routine) routine
+                                 :routine-sequence-dependencies dependencies)
+      (rove:ok (null (catalog-transaction-validate transaction database)))
+      (remhash "seed" (database-sequences database))
+      (rove:ok (string= "40001"
+                        (handler-case (catalog-transaction-validate transaction database)
+                          (pg-error (condition) (pg-error-sqlstate condition)))))
+      (setf (gethash "seed" (database-sequences database))
+            (make-pg-sequence :name "seed" :oid 10003))
+      (rove:ok (string= "40001"
+                        (handler-case (catalog-transaction-validate transaction database)
+                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+
+(rove:deftest native-routine-namespaces-survive-catalog-publication
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (oid 1397)
+         (writer (make-catalog-transaction database))
+         (rival (make-catalog-transaction database))
+         (creator (make-catalog-transaction database))
+         (conflicting (make-pg-routine :oid 19999 :schema "public" :name "abs"
+                                      :argument-types '(:int4) :result-type :int4)))
+    (rove:ok (= 11 (sql-native-routine-namespace-oid oid database)))
+    (catalog-transaction-stage writer :native-routine-namespace oid 2200)
+    (catalog-transaction-stage rival :native-routine-namespace oid 2200)
+    (catalog-transaction-stage creator :routine (pg-routine-signature conflicting) conflicting)
+    (rove:ok (= 2200 (sql-native-routine-namespace-oid oid database writer)))
+    (rove:ok (= 11 (sql-native-routine-namespace-oid oid database)))
+    (rove:ok (= oid (nth-value 1 (sql-routine-by-signature "abs" '("public") '(:int4) writer))))
+    (rove:ok (null (sql-routine-by-signature "abs" '("pg_catalog") '(:int4) writer)))
+    (let ((*catalog* (make-catalog :next-oid 20000))
+          (*backend* (make-backend)))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (backend-catalog-transaction *backend*) writer)
+      (rove:ok (equal "public" (nth-value 2 (sql-routine-identity-by-oid oid))))
+      (rove:ok (equal (list oid) (sql-regproc-candidates "abs" '("public") '(:int4))))
+      (rove:ok (search "CREATE OR REPLACE FUNCTION public.abs(integer)" (sql-get-functiondef oid)))
+      (rove:ok (find (vector 1255 oid 0 2615 2200 0 (char-code #\n))
+                     (sql-dependency-rows) :test #'equalp))
+      (let ((row (find oid (sql-native-procedure-rows nil) :key (lambda (item) (aref item 0)))))
+        (rove:ok (= 2200 (aref row 2))))
+      (let ((checkpoint (capture-catalog-savepoint writer)))
+        (catalog-transaction-stage writer :native-routine-namespace oid nil)
+        (rove:ok (= 11 (sql-native-routine-namespace-oid oid)))
+        (restore-catalog-savepoint *backend* checkpoint)
+        (rove:ok (= 2200 (sql-native-routine-namespace-oid oid)))))
+    (let* ((created (catalog-transaction-prepare-database creator database))
+           (later-move (make-catalog-transaction created)))
+      (catalog-transaction-stage later-move :native-routine-namespace oid 2200)
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database later-move created)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))
+    (let* ((image (catalog-transaction-prepare-database writer database))
+           (restored (database-from-sexp (database-to-sexp image)))
+           (move-back (make-catalog-transaction restored)))
+      (rove:ok (null (catalog-transaction-deferred-deletes writer image)))
+      (rove:ok (= 2200 (sql-native-routine-namespace-oid oid restored)))
+      (setf (database-native-routine-namespaces database)
+            (database-native-routine-namespaces image))
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database rival database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database creator database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (catalog-transaction-stage move-back :native-routine-namespace oid nil)
+      (let ((bootstrap (catalog-transaction-prepare-database move-back restored)))
+        (rove:ok (= 11 (sql-native-routine-namespace-oid oid bootstrap)))
+        (rove:ok (null (getf (database-to-sexp bootstrap) :native-routine-namespaces)))))))
+
+(rove:deftest native-routine-name-overrides-survive-catalog-publication
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (make-database :name "postgres" :oid 5))
+         (writer (make-catalog-transaction database))
+         (creator (make-catalog-transaction database))
+         (oid 1397)
+         (name "visible_abs")
+         (conflicting (make-pg-routine :oid 19999 :schema "public" :name name
+                                      :argument-types '(:int4) :result-type :int4)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database)
+    (catalog-transaction-stage writer :native-routine-namespace oid (cons 2200 name))
+    (catalog-transaction-stage creator :routine (pg-routine-signature conflicting) conflicting)
+    (rove:ok (null (sql-routine-by-signature name '("public") '(:int4))))
+    (let ((checkpoint (capture-catalog-savepoint writer)))
+      (setf (backend-catalog-transaction *backend*) writer)
+      (rove:ok (= oid (nth-value 1 (sql-routine-by-signature name '("public") '(:int4)))))
+      (rove:ok (null (sql-routine-by-signature "abs" '("pg_catalog") '(:int4))))
+      (rove:ok (equal (list oid) (sql-regproc-candidates name '("public"))))
+      (rove:ok (equal name (sql-routine-identity-by-oid oid)))
+      (rove:ok (search "FUNCTION public.visible_abs(integer)" (sql-get-functiondef oid)))
+      (let ((row (find oid (sql-native-procedure-rows nil) :key (lambda (item) (aref item 0)))))
+        (rove:ok (equal name (aref row 1)))
+        (rove:ok (= 2200 (aref row 2))))
+      (let* ((ast (first (parse-statements "SELECT public.visible_abs(-7::int4)")))
+             (raw (getf (first (getf ast :targets)) :expr))
+             (analyzed (analyze-function-expression raw nil))
+             (binding (analyzed-native-call-binding raw analyzed (cdddr analyzed))))
+        (rove:ok (= 7 (eval-expr analyzed nil)))
+        (rove:ok (search "public.visible_abs"
+                         (catalog-render-expression-call analyzed (constantly "argument") t)))
+        (catalog-transaction-stage writer :native-routine-namespace oid nil)
+        (rove:ok (= 7 (eval-expr (analyze-function-expression raw nil binding) nil))))
+      (rove:ok (equal "abs" (sql-routine-identity-by-oid oid)))
+      (restore-catalog-savepoint *backend* checkpoint))
+    (let* ((created (catalog-transaction-prepare-database creator database))
+           (image (catalog-transaction-prepare-database writer database))
+           (restored (database-from-sexp (database-to-sexp image))))
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database writer created)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database creator image)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (equal name (sql-native-routine-visible-name oid "abs" restored nil)))
+      (rove:ok (= 2200 (sql-native-routine-namespace-oid oid restored nil)))
+      (let ((rename (make-catalog-transaction restored))
+            (reset (make-catalog-transaction restored)))
+        (catalog-transaction-stage rename :native-routine-namespace oid (cons 2200 "second_abs"))
+        (catalog-transaction-stage reset :native-routine-namespace oid nil)
+        (catalog-transaction-stage rename :native-routine-namespace oid (cons 2200 "final_abs"))
+        (let ((renamed (catalog-transaction-prepare-database rename restored))
+              (bootstrap (catalog-transaction-prepare-database reset restored)))
+          (rove:ok (equal "final_abs" (sql-native-routine-visible-name oid "abs" renamed nil)))
+          (rove:ok (equal "abs" (sql-native-routine-visible-name oid "abs" bootstrap nil)))
+          (rove:ok (equal "40001"
+                          (handler-case (catalog-transaction-prepare-database reset renamed)
+                            (pg-error (condition) (pg-error-sqlstate condition)))))
+          (let* ((created (make-pg-routine :oid 19998 :schema "pg_catalog" :name "abs"
+                                           :argument-types '(:int4) :result-type :int4))
+                 (creator (make-catalog-transaction restored)))
+            (catalog-transaction-stage creator :routine (pg-routine-signature created) created)
+            (rove:ok (equal "40001"
+                            (handler-case (catalog-transaction-prepare-database creator bootstrap)
+                              (pg-error (condition) (pg-error-sqlstate condition)))))
+            (let ((created-image (catalog-transaction-prepare-database creator restored)))
+              (rove:ok (equal "40001"
+                              (handler-case (catalog-transaction-prepare-database reset created-image)
+                                (pg-error (condition) (pg-error-sqlstate condition))))))))))))
+
+(rove:deftest native-routine-replacement-catalog-identity
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (oid 1397)
+         (signature '("public" "abs" (:int4)))
+         (writer (make-catalog-transaction database))
+         (replacement (make-pg-routine :oid oid :schema "public" :name "abs"
+                                       :argument-types '(:int4) :result-type :int4
+                                       :language :sql :owner "postgres" :source "SELECT 19")))
+    (catalog-transaction-stage writer :routine signature replacement)
+    (rove:ok (equal "40001"
+                    (handler-case (catalog-transaction-prepare-database writer database)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))
+    (catalog-transaction-stage writer :native-routine-namespace oid 2200)
+    (let ((malformed (make-catalog-transaction database)))
+      (catalog-transaction-stage malformed :native-routine-namespace oid 2200)
+      (catalog-transaction-stage malformed :routine signature replacement)
+      (catalog-transaction-stage malformed :routine '("public" "abs_alias" (:int4)) replacement)
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database malformed database)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))
+    (rove:ok (scalar-builtin-p (sql-routine-by-oid oid)))
+    (let ((checkpoint (capture-catalog-savepoint writer)))
+      (setf (backend-catalog-transaction *backend*) writer)
+      (rove:ok (eq replacement (sql-routine-by-oid oid)))
+      (rove:ok (eq replacement (sql-routine-by-signature "abs" '("public") '(:int4) writer)))
+      (let ((fresh (with-write-lock
+                     (analyze-expr '(:func "abs" ((:cast (:numeric-literal "7") :int4 -1)) :schema "public") nil)))
+            (saved (with-write-lock
+                     (analyze-expr '(:func "abs" ((:cast (:numeric-literal "7") :int4 -1)) :schema "pg_catalog"
+                                     :view-routine-binding (:native-scalar :int4))
+                                   nil))))
+        (rove:ok (equal signature (getf (cdddr fresh) :routine-signature)))
+        (rove:ok (equal signature (getf (cdddr saved) :routine-signature)))
+        (rove:ok (= 19 (eval-expr fresh #())))
+        (rove:ok (= 19 (eval-expr saved #())))
+        (let ((noninline (copy-pg-routine replacement)))
+          (setf (pg-routine-source noninline) "SELECT 1; SELECT 41")
+          (catalog-transaction-stage writer :routine signature noninline)
+          (let ((fresh (analyze-expr '(:func "abs" ((:cast (:numeric-literal "7") :int4 -1))
+                                       :schema "public") nil)))
+            (rove:ok (= 7 (eval-expr fresh #()))))
+          (catalog-transaction-stage writer :routine signature replacement))
+        (let ((immutable (copy-pg-routine replacement)))
+          (setf (pg-routine-volatility immutable) :immutable)
+          (catalog-transaction-stage writer :routine signature immutable)
+          (let ((literal (analyze-expr '(:func "abs" ((:cast (:numeric-literal "7") :int4 -1))
+                                         :schema "public") nil)))
+            (rove:ok (= 7 (eval-expr literal #()))))
+          (catalog-transaction-stage writer :routine signature replacement)))
+      (rove:ok (null (sql-routine-by-signature "abs" '("pg_catalog") '(:int4) writer)))
+      (let ((descriptors nil))
+        (map-routine-signature-candidates
+         (lambda (descriptor candidate-oid types schema)
+           (declare (ignore types schema))
+           (when (= candidate-oid oid) (push descriptor descriptors)))
+         "abs" '("public" "pg_catalog") writer t)
+        (rove:ok (equal (list replacement) descriptors)))
+      (rove:ok (= 1 (count oid (sql-procedure-rows) :key (lambda (row) (aref row 0)))))
+      (rove:ok (= 1 (count (vector 1255 oid 0 2615 2200 0 (char-code #\n))
+                           (sql-dependency-rows) :test #'equalp)))
+      (catalog-transaction-stage writer :routine signature nil)
+      (rove:ok (scalar-builtin-p (sql-routine-by-oid oid)))
+      (restore-catalog-savepoint *backend* checkpoint)
+      (rove:ok (eq replacement (sql-routine-by-oid oid))))
+    (let* ((image (catalog-transaction-prepare-database writer database))
+           (restored (database-from-sexp (database-to-sexp image)))
+           (move (make-catalog-transaction restored)))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) restored
+            (backend-catalog-transaction *backend*) nil)
+      (rove:ok (equal "SELECT 19" (pg-routine-source (sql-routine-by-oid oid))))
+      (catalog-transaction-stage move :native-routine-namespace oid nil)
+      (rove:ok (equal "40001"
+                      (handler-case (catalog-transaction-prepare-database move restored)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))))
+
+(rove:deftest stored-variadic-call-packs-only-expanded-operands
+  (let ((routine (make-pg-routine :oid 19999 :schema "public" :name "variadic_probe"
+                                  :argument-types '(:int4 :int4-array)
+                                  :argument-names '("fixed" "rest")
+                                  :argument-defaults '(nil nil)
+                                  :parameter-modes '(:in :variadic)
+                                  :result-type :int4)))
+    (flet ((arguments (sql)
+             (let* ((ast (first (parse-statements sql)))
+                    (raw (getf (first (getf ast :targets)) :expr))
+                    (call (analyze-stored-routine-call (second raw) (third raw) nil
+                                                        (list routine) (cdddr raw))))
+               (rove:ok (getf (cdddr call) :variadic))
+               (third call))))
+      (let* ((inputs (arguments "SELECT variadic_probe(10, 20, NULL, 40)"))
+             (array (eval-expr (second inputs) #())))
+        (rove:ok (= (length inputs) 2))
+        (rove:ok (equalp (sql-array-elements array) (vector 20 +null+ 40))))
+      (let* ((inputs (arguments "SELECT variadic_probe(10, VARIADIC '[0:1]={20,40}'::integer[])"))
+             (array (eval-expr (second inputs) #())))
+        (rove:ok (equal (sql-array-lower-bounds array) '(0)))
+        (rove:ok (equalp (sql-array-elements array) #(20 40))))
+      (let ((inputs (arguments "SELECT variadic_probe(10, VARIADIC NULL::integer[])")))
+        (rove:ok (eq +null+ (eval-expr (second inputs) #())))))
+    (rove:ok (null (stored-routine-argument-layout routine '((:const 10)))))
+    (rove:ok (null (stored-routine-argument-layout routine '((:const 10) (:named-arg "rest" (:const 20))))))))
+
+(rove:deftest stored-variadic-ranking-uses-effective-call-types
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (variadic (make-pg-routine :oid 19998 :schema "public" :name "variadic_probe"
+                                    :argument-types '(:int4 :int4-array)
+                                    :parameter-modes '(:in :variadic)))
+         (fixed (make-pg-routine :oid 19999 :schema "public" :name "variadic_probe"
+                                 :argument-types '(:int4 :int4)))
+         (supplied '((:const 10 :type :int4) (:const 20 :type :int4))))
+    (multiple-value-bind (stored native)
+        (visible-positional-routine-overloads (list variadic fixed) nil 2 "public")
+      (rove:ok (equal (list fixed) stored))
+      (rove:ok (equal (list fixed)
+                      (rank-positional-callable-candidates supplied supplied stored native t))))
+    (let ((three (append supplied '((:const 30 :type :int4)))))
+      (rove:ok (equal '(:int4 :int4 :int4) (positional-routine-parameter-types variadic three)))
+      (rove:ok (equal (list variadic)
+                      (rank-positional-callable-candidates three three (list variadic fixed) nil t))))
+    (let ((explicit '((:const 10 :type :int4) (:const nil :type :int4-array))))
+      (rove:ok (equal (list variadic)
+                      (rank-positional-callable-candidates explicit explicit (list variadic fixed) nil t t))))
+    (let ((earlier (copy-pg-routine variadic)))
+      (setf (pg-routine-schema earlier) "pg_catalog")
+      (rove:ok (equal (list earlier)
+                      (visible-positional-routine-overloads (list earlier fixed) nil 2))))))
+
+(rove:deftest legacy-view-native-variadic-binding-keeps-its-array
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (*select-set-functions-allowed-p* t)
+         (database (current-database))
+         (transaction (make-catalog-transaction database))
+         (native (sql-native-procedure-by-oid 6119))
+         (replacement (make-pg-routine :oid 6119 :schema "pg_catalog" :name "pg_get_publication_tables"
+                                       :argument-types '(:text-array) :result-type :record
+                                       :result-fields (native-builtin-output-fields native)
+                                       :returns-set-p t))
+         (raw '(:func "pg_get_publication_tables" ((:const "first_pub") (:const "second_pub"))
+                :schema "pg_catalog" :view-routine-binding (:native-scalar :text-array)))
+         (definition (make-pg-view-definition
+                      :query (list :type :select :targets (list (list :expr raw)))))
+         (restored (view-definition-from-sexp (view-definition-to-sexp definition)))
+         (target (getf (first (getf (pg-view-definition-query restored) :targets)) :expr)))
+    (catalog-transaction-stage transaction :routine (pg-routine-signature replacement) replacement)
+    (setf (gethash "postgres" (catalog-databases *catalog*))
+          (catalog-transaction-prepare-database transaction database))
+    (let* ((call (analyze-expr target nil))
+           (arguments (third call))
+           (array (eval-expr (first arguments) #())))
+      (rove:ok (= 6119 (getf (cdddr call) :routine-oid)))
+      (rove:ok (= 1 (length arguments)))
+      (rove:ok (equalp #("first_pub" "second_pub") (sql-array-elements array))))))
+
+(rove:deftest legacy-view-stored-call-recovers-array-when-the-shape-proves-it
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (oid 19998)
+         (signature '("public" "legacy_array" (:int4-array)))
+         (routine (make-pg-routine :oid oid :schema "public" :name "legacy_array"
+                                   :argument-types '(:int4-array) :result-type :int4))
+         (transaction (make-catalog-transaction database)))
+    (setf (backend-catalog-transaction *backend*) transaction)
+    (catalog-transaction-stage transaction :routine signature routine)
+    (flet ((saved-array (operands)
+             (let* ((raw (list :func "legacy_array" operands :schema "public"
+                               :view-routine-binding (cons oid signature)))
+                    (definition (make-pg-view-definition
+                                 :query (list :type :select :targets (list (list :expr raw)))))
+                    (restored (view-definition-from-sexp (view-definition-to-sexp definition)))
+                    (target (getf (first (getf (pg-view-definition-query restored) :targets)) :expr))
+                    (call (analyze-expr target nil)))
+               (eval-expr (first (third call)) #()))))
+      (rove:ok (equalp #(10 20) (sql-array-elements (saved-array '((:const 10) (:const 20))))))
+      (rove:ok (equalp #(10) (sql-array-elements (saved-array '((:const 10))))))
+      (let ((variadic (copy-pg-routine routine)))
+        (setf (pg-routine-parameter-modes variadic) '(:variadic))
+        (catalog-transaction-stage transaction :routine signature variadic)
+        (let ((array (saved-array '((:cast (:const "[0:1]={10,20}") :int4-array -1)))))
+          (rove:ok (equal '(0) (sql-array-lower-bounds array)))
+          (rove:ok (equalp #(10 20) (sql-array-elements array))))))))
+
+(rove:deftest sequence-drop-catalog-image-keeps-other-sequence-state-live
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (doomed (make-pg-sequence :name "doomed" :oid 10001))
+         (retained (make-pg-sequence :name "retained" :oid 10002 :last-value 11))
+         (transaction (make-catalog-transaction database))
+         (sequences (database-sequences database)))
+    (setf (gethash "doomed" sequences) doomed
+          (gethash "retained" sequences) retained)
+    (catalog-transaction-stage transaction :sequence "doomed" nil)
+    (rove:ok (null (catalog-transaction-lookup transaction :sequence "doomed")))
+    (rove:ok (eq doomed (gethash "doomed" sequences)))
+    (let* ((image (catalog-transaction-prepare-database transaction database))
+           (remaining (database-sequences image)))
+      (rove:ok (null (gethash "doomed" remaining)))
+      (rove:ok (eq retained (gethash "retained" remaining)))
+      (setf (pg-sequence-last-value retained) 12)
+      (rove:ok (= 12 (pg-sequence-last-value (gethash "retained" remaining))))
+      (rove:ok (null (catalog-transaction-deferred-deletes transaction image))))))
+
+(rove:deftest sequence-drop-validates-concurrent-publication-membership
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (sequence (make-pg-sequence :name "doomed" :oid 10001))
+         (publication (make-pg-publication :name "publisher" :sequences '("doomed") :generation 0))
+         (transaction (make-catalog-transaction database)))
+    (setf (gethash "doomed" (database-sequences database)) sequence)
+    (catalog-transaction-stage transaction :sequence "doomed" nil)
+    (setf (gethash "publisher" (database-publications database)) publication)
+    (rove:ok (string= "40001"
+                      (handler-case (catalog-transaction-prepare-database transaction database)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+    (catalog-transaction-remove-publication-sequences transaction '("doomed"))
+    (let* ((image (catalog-transaction-prepare-database transaction database))
+           (replacement (gethash "publisher" (database-publications image))))
+      (rove:ok (null (pg-publication-sequences replacement)))
+      (rove:ok (equal '("doomed") (pg-publication-sequences publication))))))
+
+(rove:deftest cascade-rejects-stale-table-expression-plan
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (transaction (make-catalog-transaction database))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+         (call (list :func "seed" nil :type :int4 :routine-oid 10001))
+         (column (make-pg-column :name "x" :type :int4 :attnum 1 :default-expression call))
+         (table (make-pg-class :name "dependent" :oid 10002 :relfilenode 10002
+                              :columns (vector column))))
+    (setf (backend-catalog-transaction *backend*) transaction
+          (gethash "dependent" (database-tables database)) table)
+    (let ((dependency (first (table-expression-drop-dependencies transaction (list routine)))))
+      (rove:ok dependency)
+      (let ((replacement (copy-pg-column column)))
+        (setf (pg-column-default-expression replacement) '(:const 42 :type :int4)
+              (pg-class-columns table) (vector replacement))
+        (rove:ok (string= "40001"
+                          (handler-case (stage-dependent-table-expression-drop transaction dependency)
+                            (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (eq replacement (aref (pg-class-columns table) 0)))))))
+
+(rove:deftest legacy-routine-default-retains-native-resolution
+  (let* ((*catalog* (make-catalog :next-oid 20000))
+         (*backend* (make-backend))
+         (database (current-database))
+         (transaction (make-catalog-transaction database))
+         (shadow (make-pg-routine :oid 10001 :schema "public" :name "length"
+                                 :argument-types '(:text) :result-type :int4))
+         (select (first (parse-statements "SELECT length('a')")))
+         (raw (getf (first (getf select :targets)) :expr)))
+    (setf (backend-catalog-transaction *backend*) transaction)
+    (set-config-value "search_path" "public, pg_catalog" nil)
+    (catalog-transaction-stage transaction :routine (pg-routine-signature shadow) shadow)
+    (rove:ok (= 10001 (catalog-routine-call-oid (analyze-expr raw nil))))
+    (rove:ok (= 1 (eval-expr (analyze-routine-argument-default raw) #())))))
+
+(rove:deftest table-routine-dependency-validates-both-commit-orders
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+         (signature (pg-routine-signature routine))
+         (call (list :func "seed" nil :type :int4 :routine-signature signature :routine-oid 10001))
+         (table (make-pg-class :oid 10002 :name "dependent"
+                               :columns (vector (make-pg-column :name "x" :type :int4
+                                                                :default-expression call))))
+         (create (make-catalog-transaction database))
+         (drop (make-catalog-transaction database)))
+    (flet ((rejected (transaction)
+             (handler-case (catalog-transaction-validate transaction database)
+               (pg-error (condition) (string= "40001" (pg-error-sqlstate condition))))))
+      (setf (gethash signature (database-routines database)) routine)
+      (catalog-transaction-stage create :table "dependent" table)
+      (catalog-transaction-stage drop :routine signature nil)
+      (rove:ok (null (catalog-transaction-validate create database)))
+      (rove:ok (null (catalog-transaction-validate drop database)))
+      (remhash signature (database-routines database))
+      (rove:ok (rejected create))
+      (setf (gethash signature (database-routines database)) routine
+            (gethash "dependent" (database-tables database)) table)
+      (rove:ok (rejected drop)))))
 
 (rove:deftest routine-ddl-staging-retains-oid-and-input-metadata
     (let* ((*backend* nil)
@@ -83,16 +1535,50 @@
         (rove:ok (= 1 (pg-routine-generation replacement)))
         (rove:ok (pg-routine-strict-p replacement))
         (rove:ok (eq :immutable (pg-routine-volatility replacement)))
-        (rove:ok (equal '(("n") ((:const 42)))
+        (rove:ok (equal '(("n") ((:bound-default (:const 42 :type :int4 :typmod -1))))
                         (list (pg-routine-argument-names replacement)
                               (pg-routine-argument-defaults replacement))))
-        (rove:ok (= 23 (evaluate-scalar-sql-routine replacement '(23))))
-        (rove:ok (eq +null+ (evaluate-scalar-sql-routine replacement (list +null+))))
+        (rove:ok (= 23 (evaluate-stored-scalar-routine replacement '(23))))
+        (rove:ok (eq +null+ (evaluate-stored-scalar-routine replacement (list +null+))))
         (rove:ok (eq replacement (catalog-transaction-lookup transaction :routine signature)))
         (rove:ok (equal (list replacement) (collect-sql-routines-to-drop transaction drop #'identity)))
         (catalog-transaction-stage transaction :routine signature nil))
       (rove:ok (null (catalog-transaction-lookup transaction :routine signature)))
       (rove:ok (eq routine (gethash signature (database-routines database))))))
+
+(rove:deftest routine-ddl-rejects-a-changed-staging-baseline
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (transaction (make-catalog-transaction database))
+         (original (make-pg-routine :oid 10001 :schema "public" :name "answer"
+                                    :result-type :int4 :language :sql :owner "postgres"
+                                    :source "SELECT 1"))
+         (signature (pg-routine-signature original))
+         (routines (database-routines database))
+         (create (first (parse-statements
+                         "CREATE OR REPLACE FUNCTION answer() RETURNS integer LANGUAGE sql AS $$SELECT 2$$"))))
+    (setf (gethash signature routines) original)
+    (multiple-value-bind (candidate statements prior)
+        (prepare-scalar-sql-routine-ddl transaction create)
+      (validate-scalar-sql-routine-body candidate statements)
+      (rove:ok (eq original prior))
+      (let ((published (copy-pg-routine original)))
+        (setf (pg-routine-generation published) 1
+              (pg-routine-source published) "SELECT 3"
+              (gethash signature routines) published)
+        (dolist (stale-baseline (list nil original))
+          (rove:ok (equal "40001"
+                           (handler-case
+                               (stage-validated-sql-routine transaction candidate stale-baseline nil)
+                             (pg-error (condition) (pg-error-sqlstate condition)))))
+          (rove:ok (eq published (catalog-transaction-lookup transaction :routine signature))))
+        (multiple-value-bind (retry statements prior)
+            (prepare-scalar-sql-routine-ddl transaction create)
+          (validate-scalar-sql-routine-body retry statements)
+          (stage-validated-sql-routine transaction retry prior nil)
+          (rove:ok (= (pg-routine-oid retry) (pg-routine-oid published)))
+          (rove:ok (= 2 (pg-routine-generation retry)))
+          (rove:ok (eq retry (catalog-transaction-lookup transaction :routine signature))))))))
 
 (rove:deftest expression-index-uses-typed-parameter-after-independent-predicate-proof
     (let* ((*query-parameter-types* #(:text :int4))
@@ -119,6 +1605,20 @@
             (let ((*query-parameter-values* (vector +null+)))
               (rove:ok (null (resolve-select-index-range table path range #()))))))
         (rove:ok (null (path "SELECT label FROM events WHERE active = $2 AND lower(label) = $1"))))))
+
+(rove:deftest inet-index-key-orders-family-prefix-and-host
+  (let ((values (mapcar (lambda (text) (sql-cast-value text :text :inet -1))
+                        '("0.0.0.0/0" "10.0.1.1/0" "10.0.1.1/7" "10.0.1.1/8"
+                          "10.0.1.2/8" "10.0.1.1/14" "10.0.1.1/15" "10.0.1.1"
+                          "11.0.0.0/8" "::/0" "2001:db8::1/63" "2001:db8::1/64"
+                          "2001:db8::2/64" "2001:db8::1"))))
+    (dolist (left values)
+      (dolist (right values)
+        (let ((comp (compare-sql-inet left right))
+              (encoded (compare-integer-vectors
+                        (encode-index-key (list left 2) '(:inet :int4))
+                        (encode-index-key (list right 1) '(:inet :int4)))))
+          (rove:ok (= (signum encoded) (if (zerop comp) 1 (signum comp)))))))))
 
 (rove:deftest terminated-index-components-retain-their-byte-layout
     (let* ((text (make-string 127 :initial-element #\x))
@@ -159,8 +1659,12 @@
            (index (make-analyzed-index-object 102 "idx" table ast))
            (decoded (index-from-sexp (index-to-sexp index)))
            (snapshot (catalog-mutation-copy-index index))
-           (legacy (make-index-object 103 "legacy" table '(1))))
+           (legacy (index-from-sexp '(:oid 103 :name "legacy" :columns (1)))))
       (rove:ok (equalp (pg-index-expression-keys decoded) (pg-index-expression-keys index)))
+      (rove:ok (equal '("id" "lower_label" "id1") (pg-index-key-names decoded)))
+      (rove:ok (equal (pg-index-key-names snapshot) (pg-index-key-names decoded)))
+      (rove:ok (not (eq (pg-index-key-names snapshot) (pg-index-key-names index))))
+      (rove:ok (not (getf (index-to-sexp legacy) :key-names)))
       (rove:ok (equalp (pg-index-predicate decoded) (pg-index-predicate index)))
       (rove:ok (equal '(1 2 3) (pg-index-referenced-columns decoded)))
       (rove:ok (pg-index-unique-p decoded))
@@ -482,7 +1986,15 @@
               (rove:ok (equalp expected (btree-equal-page-children page (key probe))))
               (rove:ok (equalp (if (= (length expected) 1) (aref expected 0) expected)
                                scalar-or-vector)))))
-        (page-set-lp page 3 0 +lp-unused+ 0)
+        (dolist (probe '("a" "b" "c" "d" "e" "z" "zz"))
+        (let* ((encoded (key probe))
+               (logical (btree-logical-key encoded))
+               (last (nth-value 1 (btree-equal-child-range entries encoded)))
+               (bound (btree-page-key-lower-bound page logical 2 (1+ (length entries)) 4 t))
+               (position (nth-value 1 (btree-compare-page-key page (1- bound) logical 4))))
+          (rove:ok (= (cdr (nth last entries)) (page-u32 page position))
+                   "insertion selects the last matching child")))
+      (page-set-lp page 3 0 +lp-unused+ 0)
         ;; The unused slot forces a scan through an equal run with a greater suffix.
         (rove:ok (equalp #(40 41 43) (btree-equal-page-children page (key "b"))))
         (rove:ok (equalp #(40 41 43) (btree-equal-page-children page (key "b") t))))))
@@ -501,6 +2013,29 @@
                               (loop for slot from 1 to (page-lp-count input)
                                     for tid = (btree-scan-leaf-tid input slot nil nil key)
                                     when tid collect tid)))))))))
+
+(rove:deftest page-item-walk-matches-point-reads
+  (let* ((page (make-page))
+         (backing (make-array (+ (length page) 3) :element-type '(unsigned-byte 8)))
+         (displaced (make-array (length page) :element-type '(unsigned-byte 8)
+                                :displaced-to backing :displaced-index-offset 3)))
+    (page-init page)
+    (dotimes (index 512)
+      (page-set-lp page (1+ index) (+ 7000 index) (mod index 4) (mod (* 11 index) 256)))
+    (setf (page-lower page) (+ +size-of-page-header+ (* 512 +size-of-item-id+)))
+    (replace displaced page)
+    (dolist (source (list page displaced))
+      (let ((evaluations 0)
+            (observed nil)
+            (expected (loop for slot from 1 to 512
+                            collect (multiple-value-list (page-get-lp source slot)))))
+        (do-page-items ((progn (incf evaluations) source) slot offset flags size)
+          (push (list offset flags size) observed))
+        (rove:ok (= 1 evaluations))
+        (rove:ok (equal expected (nreverse observed)))
+        (rove:ok (eql :stop
+                      (do-live-page-items (source slot offset size t)
+                        (when (= slot 6) (return :stop)))))))))
 
 (rove:deftest btree-long-key-order-uses-octets-and-length
     (let* ((key (make-array 65 :element-type '(unsigned-byte 8) :initial-element 128))
@@ -714,13 +2249,38 @@
                             "skipped candidates keep their positions across replay and spill"))
               (close-sql-iterator iterator)))))))
 
+(rove:deftest relation-definition-revision-round-trips
+  (let* ((class (make-pg-class :oid 10001 :name "options_probe" :relfilenode 10001 :columns #()))
+         (legacy (class-to-sexp class)))
+    (rove:ok (null (member :reloptions-revision legacy)))
+    (rove:ok (= 0 (pg-class-definition-revision (class-from-sexp legacy))))
+    (setf (pg-class-definition-revision class) 2)
+    (let ((recovered (class-from-sexp (class-to-sexp class))))
+      (rove:ok (= 2 (pg-class-definition-revision (catalog-mutation-copy-class recovered))))
+      (rove:ok (equal (catalog-relation-definition-version class)
+                      (catalog-relation-definition-version recovered))))))
+
+(rove:deftest sequence-definition-revision-round-trips
+  (let* ((sequence (make-pg-sequence :oid 10001 :name "sequence_probe"))
+         (legacy (sequence-to-sexp sequence)))
+    (rove:ok (null (member :definition-revision legacy)))
+    (rove:ok (= 0 (pg-sequence-definition-revision (sequence-from-sexp legacy))))
+    (setf (pg-sequence-definition-revision sequence) 2)
+    (let ((recovered (sequence-from-sexp (sequence-to-sexp sequence))))
+      (rove:ok (= 2 (pg-sequence-definition-revision (catalog-mutation-copy-sequence recovered))))
+      (setf (pg-sequence-last-value recovered) 42
+            (pg-sequence-called-p recovered) t)
+      (rove:ok (equal (regclass-definition-version sequence)
+                      (regclass-definition-version recovered))))))
+
 (rove:deftest view-catalog-roundtrip-preserves-storage-free-class
     (let* ((reference (make-view-relation-reference
                        :oid 70 :name "base" :attributes '(("id" . 3))))
            (source "CREATE VIEW persisted AS SELECT id FROM base")
            (definition (make-pg-view-definition
                         :query (list :from reference) :source source
-                        :dependencies '(70) :attribute-dependencies '((70 . 3))))
+                        :dependencies '(70) :attribute-dependencies '((70 . 3))
+                        :routine-dependencies '(10001)))
            (class (make-pg-class
                    :oid 71 :name "persisted"
                    :columns (vector (make-pg-column :name "id"))
@@ -735,7 +2295,65 @@
       (rove:ok (string= source (pg-view-definition-source recovered)))
       (rove:ok (equal '(70) (pg-view-definition-dependencies recovered)))
       (rove:ok (equal '((70 . 3)) (pg-view-definition-attribute-dependencies recovered)))
+      (rove:ok (equal '(10001) (pg-view-definition-routine-dependencies recovered)))
+      (let ((legacy (view-definition-to-sexp definition)))
+        (remf legacy :routine-dependencies)
+        (rove:ok (null (pg-view-definition-routine-dependencies
+                        (view-definition-from-sexp legacy)))))
       (rove:ok (equalp reference (getf (pg-view-definition-query recovered) :from)))))
+
+(rove:deftest view-column-collation-catalog-roundtrip
+  (let* ((column (make-pg-column :name "v" :type :text :typmod -1 :attnum 1
+                                 :collation-oid (sql-type-collation-oid :name)))
+         (encoded (column-to-sexp column)))
+    (rove:ok (= (sql-type-collation-oid :name)
+                (sql-column-collation-oid (column-from-sexp encoded))))
+    (remf encoded :collation-oid)
+    (rove:ok (= (sql-type-collation-oid :text)
+                (sql-column-collation-oid (column-from-sexp encoded))))))
+
+(rove:deftest legacy-view-replacement-uses-stored-query-collation
+  (let* ((column (make-pg-column :name "v" :type :text :typmod -1 :attnum 1))
+         (view (make-pg-class
+                :oid 900001 :name "legacy_view" :columns (vector column)
+                :view-definition
+                (make-pg-view-definition
+                 :query (first (parse-statements "SELECT 'x'::text COLLATE \"C\" AS v")))))
+         (replacement (copy-pg-column column))
+         (*expanding-view-oids* (list (pg-class-oid view))))
+    (setf (pg-column-collation-oid replacement) (sql-type-collation-oid :name))
+    (check-view-replacement-columns view (vector replacement))
+    (rove:ok (null (pg-column-collation-oid column)) "the legacy descriptor stays immutable")
+    (setf (pg-column-collation-oid replacement) (sql-type-collation-oid :text))
+    (rove:ok
+     (equal "42P16"
+            (handler-case
+                (progn (check-view-replacement-columns view (vector replacement)) nil)
+              (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest view-routine-dependency-validates-both-commit-orders
+  (let* ((*backend* nil)
+         (database (make-database :name "postgres" :oid 5))
+         (routine (make-pg-routine :oid 10001 :schema "public" :name "seed"))
+         (signature (pg-routine-signature routine))
+         (view (make-pg-class :oid 10002 :name "dependent"
+                              :view-definition (make-pg-view-definition
+                                                :routine-dependencies '(10001))))
+         (create (make-catalog-transaction database))
+         (drop (make-catalog-transaction database)))
+    (flet ((rejected (transaction)
+             (handler-case (catalog-transaction-validate transaction database)
+               (pg-error (condition) (string= "40001" (pg-error-sqlstate condition))))))
+      (setf (gethash signature (database-routines database)) routine)
+      (catalog-transaction-stage create :table "dependent" view)
+      (catalog-transaction-stage drop :routine signature nil)
+      (rove:ok (null (catalog-transaction-validate create database)))
+      (rove:ok (null (catalog-transaction-validate drop database)))
+      (remhash signature (database-routines database))
+      (rove:ok (rejected create))
+      (setf (gethash signature (database-routines database)) routine
+            (gethash "dependent" (database-tables database)) view)
+      (rove:ok (rejected drop)))))
 
 (rove:deftest test-toast-catalog-ownership-roundtrip
     (let* ((toast (make-pg-toast :oid 100 :relfilenode 101 :index-oid 102
@@ -926,11 +2544,11 @@
         (let ((row (find (first case) rows :key (lambda (row) (aref row 0)))))
           (rove:ok row)
           (when row
-            (rove:ok (equal (coerce row 'list)
+            (rove:ok (equal (coerce (subseq row 0 6) 'list)
                             (list (first case) (second case) 11 (third case)
                                   (char-code (fourth case)) (char-code (fifth case)))))))))
   (rove:ok (= (sql-result-column-attnum 1259 7) 14))
-  (rove:ok (= (sql-result-column-attnum 1249 9) 10))
+  (rove:ok (= (sql-result-column-attnum 1249 9) 11))
   (rove:ok (= (sql-result-column-attnum 1247 6) 24)))
 
 (rove:deftest test-toast-ownership-horizon-and-drop
@@ -1041,6 +2659,38 @@
                  (error (condition)
                    (search "invalid or missing cluster identity" (princ-to-string condition)))))))
 
+(rove:deftest table-not-null-declarations-merge-into-column-definitions
+  (let* ((ast (first (parse-statements
+                      "CREATE TABLE policy (CONSTRAINT explicit_nn NOT NULL a, a integer, b integer NOT NULL, NOT NULL b)")))
+         (definitions (getf ast :columns)))
+    (rove:ok (every (lambda (definition) (getf definition :notnull)) definitions))
+    (rove:ok (equal (mapcar (lambda (definition) (getf definition :notnull-name)) definitions)
+                    '("explicit_nn" nil)))
+    (rove:ok (null (getf ast :constraints)))))
+
+(rove:deftest generated-not-null-names-clip-before-collision-suffix
+  (let* ((table (make-string 40 :initial-element #\t))
+         (column (make-string 20 :initial-element #\é))
+         (first (catalog-not-null-constraint-name table column 0))
+         (second (catalog-not-null-constraint-name table column 1)))
+    (rove:ok (= 63 (length (string->bytes first))))
+    (rove:ok (<= (length (string->bytes second)) 63))
+    (rove:ok (string= first "_not_null" :start1 (- (length first) 9)))
+    (rove:ok (string= second "_not_null1" :start1 (- (length second) 10)))))
+
+(rove:deftest column-catalog-preserves-not-null-identity
+  (let* ((identity '(:oid 16400 :name "explicit_not_null"))
+         (column (make-pg-column :name "payload" :type :text :typmod -1 :attnum 1
+                                 :notnull t :not-null-constraint identity))
+         (encoded (column-to-sexp column))
+         (decoded (column-from-sexp encoded)))
+    (rove:ok (pg-column-notnull decoded))
+    (rove:ok (equal identity (pg-column-not-null-constraint decoded)))
+    (remf encoded :not-null-constraint)
+    (let ((legacy (column-from-sexp encoded)))
+      (rove:ok (pg-column-notnull legacy))
+      (rove:ok (null (pg-column-not-null-constraint legacy))))))
+
 (rove:deftest test-index-catalog-roundtrip
     (let* ((catalog (make-catalog))
            (identity (catalog-cluster-identity catalog))
@@ -1102,7 +2752,8 @@
               (vector (make-pg-column-statistics
                        :null-fraction 0.25d0 :distinct-count 3
                        :most-common-values '((1 . 0.5d0))
-                       :histogram-bounds '(-9223372036854775808 5 9223372036854775807)))))
+                       :correlation -0.75d0
+                        :histogram-bounds '(-9223372036854775808 5 9223372036854775807)))))
            (table (make-pg-class :oid 55 :name "stats" :relfilenode 56
                                  :columns #() :statistics statistics))
            (copy (class-from-sexp (class-to-sexp table)))
@@ -1118,6 +2769,10 @@
       (rove:ok (equal (pg-column-statistics-histogram-bounds
                        (aref (pg-table-statistics-columns restored) 0))
                       '(-9223372036854775808 5 9223372036854775807)))
+      (rove:ok (= -0.75d0 (pg-column-statistics-correlation
+                           (aref (pg-table-statistics-columns restored) 0))))
+      (rove:ok (null (pg-column-statistics-correlation
+                      (column-statistics-from-sexp '(:null-fraction 0.0d0 :distinct-count 1)))))
       (rove:ok (null (pg-column-statistics-histogram-bounds
                       (column-statistics-from-sexp '(:null-fraction 0.0d0 :distinct-count 1
                                                      :most-common-values ((1 . 1.0d0)))))))))
@@ -1148,6 +2803,45 @@
       (setf (pg-column-statistics-histogram-bounds distribution) nil)
       (rove:ok (= (round (* 1000 (planner-scalar-range-selectivity table 1 ">" 1000 :int4))) 50))))
 
+(rove:deftest mixed-datetime-runtime-index-range
+  (let* ((column (make-pg-column :name "d" :type :date :attnum 1))
+         (table (make-pg-class :columns (vector column)))
+         (index (make-pg-index :columns '(1) :valid-p t))
+         (qual '(:binop ">=" (:col 1 :type :date) (:parameter 1 :type :timestamp)))
+         (path (index-path-for-range table index (index-range-comparisons (list qual) 0)))
+         (range (and path (select-scan-path-range path))))
+    (rove:ok (and range (select-index-range-runtime-terms range)))
+    (when range
+      (flet ((resolve-bound (value)
+               (let ((*query-parameter-values* (vector value)))
+                 (resolve-select-index-range table path range #()))))
+        (let ((midnight (select-index-range-lower (resolve-bound 0)))
+              (before-midnight (select-index-range-lower (resolve-bound -1)))
+              (after-midnight (select-index-range-lower (resolve-bound 1))))
+          (rove:ok (equalp (btree-scan-bound-prefix midnight) (encode-index-key '(0) '(:date))))
+          (rove:ok (btree-scan-bound-inclusive-p midnight))
+          (rove:ok (equalp (btree-scan-bound-prefix before-midnight) (encode-index-key '(-1) '(:date))))
+          (rove:ok (not (btree-scan-bound-inclusive-p before-midnight)))
+          (rove:ok (equalp (btree-scan-bound-prefix after-midnight) (encode-index-key '(0) '(:date))))
+          (rove:ok (not (btree-scan-bound-inclusive-p after-midnight))))
+        (rove:ok (null (resolve-bound +null+)))))))
+
+(rove:deftest mixed-datetime-runtime-index-equality
+  (let* ((column (make-pg-column :name "d" :type :date :attnum 1))
+         (table (make-pg-class :columns (vector column)))
+         (index (make-pg-index :columns '(1) :valid-p t))
+         (qual '(:binop "=" (:col 1 :type :date) (:parameter 1 :type :timestamp)))
+         (path (index-path-for-range table index (index-range-comparisons (list qual) 0)))
+         (range (and path (select-scan-path-range path))))
+    (rove:ok (and range (= 1 (select-index-range-equality-count range))))
+    (when range
+      (let* ((*query-parameter-values* #(0))
+             (resolved (resolve-select-index-range table path range #())))
+        (rove:ok (equalp (btree-scan-bound-prefix (select-index-range-lower resolved))
+                         (encode-index-key '(0) '(:date)))))
+      (let ((*query-parameter-values* #(1)))
+        (rove:ok (null (resolve-select-index-range table path range #())))))))
+
 (rove:deftest float-range-histogram-interpolates-across-extreme-values
     (let* ((limit (rational most-positive-double-float))
            (stats (make-pg-column-statistics :null-fraction 0.0d0
@@ -1156,6 +2850,16 @@
                                  :statistics (make-pg-table-statistics :columns (vector stats)))))
       (rove:ok (= 0.5d0 (planner-scalar-range-selectivity table 1 "<" 0.0d0 :float8)))
       (rove:ok (= 0.5d0 (planner-scalar-range-selectivity table 1 ">" 0.0d0 :float8)))))
+
+(rove:deftest analyze-histogram-excludes-only-accepted-mcv-entries
+  (let* ((values #(1 2 4 9))
+         (entries (list (cons 0 20) (cons 1 2) (cons 2 1) (cons 3 2))))
+    (flet ((value-at (index) (aref values index)))
+      (rove:ok (equal '(2 2 4 9 9)
+                       (analyze-scalar-histogram entries #'value-at (list (first entries)) 25)))
+      (rove:ok (null (analyze-scalar-histogram entries #'value-at
+                                              (list (first entries) (second entries) (fourth entries))
+                                              25))))))
 
 (rove:deftest histogram-equality-correction-is-monotone-at-bucket-edges
     (let* ((stats (make-pg-column-statistics :null-fraction 0.0d0
@@ -1185,6 +2889,149 @@
       (rove:ok (= 0.1875d0 (explain-equality-join-selectivity
                             join '(:index-scan 0 1) '(:seq-scan 1 2) relations 4 1000)))))
 
+(rove:deftest analyzed-native-scalars-retain-canonical-signature
+  (let* ((name "pg_get_viewdef")
+         (candidates (gethash name *scalar-builtin-descriptors*))
+         (oid '(:const 100 :type :oid)))
+    (dolist (argument '((:const t :type :bool) (:const 40 :type :int4)))
+      (let* ((call (analyze-scalar-builtin name candidates (list oid argument) nil))
+             (signature (getf (cdddr call) :builtin-argument-types)))
+        (rove:ok (equal signature (list :oid (expr-type argument))))
+        (rove:ok (eq (find-scalar-builtin-signature name signature)
+                     (resolve-scalar-builtin name candidates (list oid argument)))))))
+  (let* ((name "pg_terminate_backend")
+         (call (analyze-scalar-builtin name (gethash name *native-default-call-candidates*)
+                                       '((:const 100 :type :int4)) nil)))
+    (rove:ok (= (length (third call)) 2))
+    (rove:ok (equal (getf (cdddr call) :builtin-argument-types) '(:int4 :int8)))))
+
+(rove:deftest stored-procedure-parameter-mode-roundtrip
+  (let* ((original (make-pg-routine :oid 12021 :schema "public" :name "p12_demo"
+                                    :procedure-p t :language :sql :result-type :record
+                                    :argument-types '(:int4 :int8)
+                                    :argument-names '("seed" "running")
+                                    :parameter-modes '(:in :out :inout :out)
+                                    :result-fields '(("out_number" :int4) ("running" :int8) ("label" :text))))
+         (routine (routine-from-sexp (routine-to-sexp original)))
+         (row (sql-stored-procedure-row routine 10)))
+    (rove:ok (equal (pg-routine-signature routine) '("public" "p12_demo" (:int4 :int8))))
+    (rove:ok (equal (sql-routine-arguments-sql routine nil t)
+                    "IN seed integer, OUT out_number integer, INOUT running bigint, OUT label text"))
+    (rove:ok (= 2 (aref row 16)))
+    (rove:ok (equalp (sql-array-elements (aref row 20)) #(23 23 20 25)))
+    (rove:ok (equalp (sql-array-elements (aref row 21)) (map 'vector #'char-code "iobo")))
+    (rove:ok (equalp (sql-array-elements (aref row 22)) #("seed" "out_number" "running" "label"))))
+  (let* ((legacy '(:oid 12022 :schema "public" :name "p12_legacy" :argument-types (:int4)
+                   :argument-names ("n") :procedure t :language :sql :result-type :void))
+         (routine (routine-from-sexp legacy))
+         (row (sql-stored-procedure-row routine 10)))
+    (rove:ok (equal (sql-routine-arguments-sql routine nil t) "IN n integer"))
+    (rove:ok (eq +null+ (aref row 21)))
+    (rove:ok (not (member :parameter-modes (routine-to-sexp routine))))))
+
+(rove:deftest procedure-call-binds-output-positions-without-evaluating-them
+  (let ((routine (make-pg-routine :oid 12023 :schema "public" :name "p12_demo"
+                                  :procedure-p t :language :sql :result-type :record
+                                  :argument-types '(:int4 :int8) :argument-names '("seed" "running")
+                                  :parameter-modes '(:in :out :inout :out)
+                                  :result-fields '(("out_number" :int4) ("running" :int8) ("label" :text)))))
+    (dolist (sql '("CALL p12_demo(4, 1/0, 11::bigint, (1/0)::text)"
+                   "CALL p12_demo(label => NULL, seed => 4, running => 11::bigint, out_number => NULL)"))
+      (let* ((call (analyze-call-statement (first (parse-statements sql)) routine))
+             (values (mapcar (lambda (value) (eval-expr value nil)) (third call))))
+        (rove:ok (equal (getf (cdddr call) :routine-signature) (pg-routine-signature routine)))
+        (rove:ok (equal values '(4 11)))))
+    (let* ((*query-parameter-types* (vector nil))
+           (*unresolved-query-parameter-occurrences* nil)
+           (call (analyze-call-statement
+                  (first (parse-statements "CALL p12_demo(4, $1, 11::bigint, NULL)")) routine)))
+      (rove:ok (eq :int4 (aref *query-parameter-types* 0)))
+      (rove:ok (= 2 (length (third call)))))))
+
+(rove:deftest native-procedure-registry-indexes-preserve-metadata
+  (rove:ok (= (length +native-procedure-metadata+)
+              (hash-table-count *native-procedures-by-oid*)))
+  (rove:ok
+   (loop for entry in +native-procedure-metadata+
+         for (name types oid) = entry
+         always (and (multiple-value-bind (builtin metadata) (sql-native-procedure-by-oid oid)
+                       (and (eq entry metadata)
+                            (eq builtin (sql-native-catalog-descriptor name types))))
+                     (eq entry (native-procedure-entry name types)))))
+  (rove:ok
+   (loop for name being each hash-key of *native-procedure-entries-by-name* using (hash-value entries)
+         always (equal entries (remove-if-not (lambda (entry) (equal (first entry) name))
+                                              +native-procedure-metadata+)))))
+
+(rove:deftest access-method-handlers-are-catalog-only
+  (loop for (oid name result-oid) in '((3 "heap_tableam_handler" 269)
+                                      (330 "bthandler" 325))
+        for descriptor = (sql-native-procedure-by-oid oid)
+        do (rove:ok descriptor)
+           (rove:ok (= (sql-native-signature-type-oid (scalar-builtin-result-type descriptor))
+                       result-oid))
+           (rove:ok (equal (scalar-builtin-name descriptor) name))
+           (rove:ok (null (gethash name *scalar-builtin-descriptors*)))))
+
+(rove:deftest regexp-like-normalizes-external-options-without-reinterpreting-the-body
+  (rove:ok (sql-regexp-like "a+b" "a+b" "q"))
+  (rove:ok (not (sql-regexp-like "ab" "***=ab" "q")))
+  (rove:ok (sql-regexp-like "ab" "***=ab" "x"))
+  (rove:ok (sql-regexp-like "A" "***:(?i)a" "b"))
+  (rove:ok (not (sql-regexp-like "A" "(?c)a" "i")))
+  (rove:ok (sql-regexp-like (format nil "a~%b") "^b" "w"))
+  (rove:ok (not (sql-regexp-like (format nil "a~%b") "a.b" "p"))))
+
+(rove:deftest catalog-identifier-quoting-preserves-keyword-and-character-rules
+  (dolist (name '("n" "ordinary_2" "_x" "abort"))
+    (rove:ok (eq name (catalog-display-identifier name))))
+  (dolist (name '("select" "between" "Mixed" "2first" "élan" ""))
+    (rove:ok (equal (catalog-display-identifier name) (format nil "~s" name))))
+  (rove:ok (equal (catalog-display-identifier "a\"b") "\"a\"\"b\"")))
+
+(rove:deftest exact-regprocedure-catalog-type-identity
+  (let* ((types (remove-duplicates
+                 (append (mapcar #'first +sql-expression-types+)
+                         (mapcar #'first +sql-catalog-pseudotypes+) '(:any))))
+         (canonical (remove :any types))
+         (oids (mapcar #'sql-native-signature-type-oid canonical)))
+    (rove:ok (= (length oids) (length (remove-duplicates oids))))
+    (rove:ok (= (sql-native-signature-type-oid :any)
+                (sql-native-signature-type-oid :variadic-any)))))
+
+(rove:deftest native-call-metadata-controls-defaults-and-plpgsql-snapshots
+  (let ((strict '(:func "array_to_string" ((:col 1 :type :int4-array) (:const "," :type :text))
+                  :type :text :builtin-argument-types (:anyarray :text)))
+        (non-strict '(:func "array_to_string"
+                      ((:col 1 :type :int4-array) (:const "," :type :text) (:const nil :type :text))
+                      :type :text :builtin-argument-types (:anyarray :text :text))))
+    (rove:ok (default-strict-function-p strict))
+    (rove:ok (not (default-strict-function-p non-strict)))
+    (let ((unavailable (copy-list strict)))
+      (setf (getf (cdddr unavailable) :builtin-argument-types) '(:text :text))
+      (rove:ok (not (default-strict-function-p unavailable)))))
+  (let* ((*backend* (make-backend))
+        (*plpgsql-routine* nil)
+        (immutable '(:func "timezone" ((:const "UTC" :type :text) (:col 1 :type :timestamp))
+                     :type :timestamptz :builtin-argument-types (:text :timestamp)))
+        (stable '(:func "timezone" ((:const "UTC" :type :text) (:col 1 :type :timetz))
+                  :type :timetz :builtin-argument-types (:text :timetz)))
+        (legacy (list :func "timezone" (third immutable) :type :timestamptz)))
+    (rove:ok (not (plpgsql-expression-needs-snapshot-p immutable)))
+    (rove:ok (plpgsql-expression-needs-snapshot-p stable))
+    (rove:ok (plpgsql-expression-needs-snapshot-p legacy))))
+
+(rove:deftest native-signature-expression-identity-preserves-compatible-legacy-keys
+  (let* ((legacy '(:func "lower" ((:col 1 :type :text)) :type :text :typmod -1))
+         (bound (append legacy '(:builtin-argument-types (:text)))))
+    (rove:ok (analyzed-expression-identical-p legacy bound))
+    (rove:ok (analyzed-expression-identical-p bound legacy)))
+  (let* ((legacy '(:func "pg_get_viewdef"
+                   ((:const 100 :type :oid) (:const t :type :bool))
+                   :type :text :typmod -1))
+         (bound (append legacy '(:builtin-argument-types (:oid :bool)))))
+    (rove:ok (not (analyzed-expression-identical-p legacy bound)))))
+
 (rove:deftest aggregate-toast-demand-proofs
     (let* ((table (make-pg-class :oid 9001 :columns (vector (make-pg-column :name "id" :type :int4)
                                                             (make-pg-column :name "v" :type :text))))
@@ -1211,6 +3058,76 @@
       (rove:ok (null (aggregate-toast-demand
                       (funcall project (list :sorted-aggregate nil (list '(:kind :sum :input (:subplan x))) scan))
                       relations)))))
+
+(rove:deftest inline-varchar-octet-count-requires-exact-native-binding
+  (let* ((column '(:col 1 :type :varchar))
+         (argument (list :cast column :type :text))
+         (native (list :func "octet_length" (list argument)
+                       :type :int4 :builtin-argument-types '(:text)))
+         (legacy (list :func "octet_length" (list argument) :type :int4))
+         (characters (list :func "length" (list argument)
+                           :type :int4 :builtin-argument-types '(:text)))
+         (slices (list nil (cons native 1))))
+    (rove:ok (equal '(0) (select-toast-inline-octet-slots slices)))
+    (rove:ok (null (select-toast-inline-octet-slots (list nil (cons legacy 1)))))
+    (rove:ok (null (select-toast-inline-octet-slots (append slices (list (cons characters 1))))))
+    (rove:ok (= 253 (eval-expr native (vector (heap-inline-octet-count-for-size 253)))))
+    (rove:ok (= 4 (eval-expr native #("éø"))))
+    (rove:ok (= 2 (eval-expr characters #("éø"))))))
+
+(rove:deftest aggregate-toast-length-source-demand
+  (let* ((table (make-pg-class :oid 9001 :columns
+                               (vector (make-pg-column :name "v" :type :bytea))))
+         (relations (list (list :table table)))
+         (column '(:col 1 :type :bytea))
+         (length-call (list :func "length" (list column) :type :int4))
+         (sum (list :kind :sum :input length-call))
+         (plan (list :project nil (list :sorted-aggregate nil (list sum)
+                                       '(:seq-scan 0 9001)))))
+    (multiple-value-bind (demand slices) (select-plan-toast-access plan relations)
+      (rove:ok (equal demand (list table)))
+      (rove:ok (eq table (car slices)))
+      (rove:ok (eq length-call (caar (cdr slices))))
+      (rove:ok (eql 1 (cdar (cdr slices))))
+      (rove:ok (equal (select-toast-inline-octet-slots slices) '(0)))
+      (let ((substring (list :func "substr" (list column '(:const 1 :type :int4))
+                             :type :bytea)))
+        (rove:ok (null (select-toast-inline-octet-slots
+                         (append slices (list (cons substring 1))))))))
+    (setf (third (third plan)) (list sum (list :kind :count-expr :input column)))
+    (multiple-value-bind (demand slices) (select-plan-toast-access plan relations)
+      (rove:ok (equal demand (list table 1)))
+      (rove:ok (null slices)))
+    (setf (third (third plan))
+          (list (list :kind :array-agg :input length-call
+                      :aggregate-sort (list :order-inputs (list column)))))
+    (multiple-value-bind (demand slices) (select-plan-toast-access plan relations)
+      (rove:ok (equal demand (list table 1)))
+      (rove:ok (null slices)))
+    (setf (third (third plan)) (list sum)
+          (getf (cdddr length-call) :routine-signature) :user-defined)
+    (multiple-value-bind (demand slices) (select-plan-toast-access plan relations)
+      (rove:ok (equal demand (list table 1)))
+      (rove:ok (null slices)))))
+
+(rove:deftest analyze-integer-correlation-follows-physical-order
+  (let ((sample (vector 20 +null+ 10 20 30)))
+    (rove:ok (= 1.0d0 (analyze-integer-correlation sample #(2 0 1 3 4))))
+    (rove:ok (= -1.0d0 (analyze-integer-correlation #(1 2 3) #(2 1 0))))
+    (rove:ok (= 0.0d0 (analyze-integer-correlation #(2 4 1 3) #(0 1 2 3))))
+    (rove:ok (null (analyze-integer-correlation (vector +null+ 1) #(0 1))))))
+
+(rove:deftest ordered-index-heap-cost-uses-correlation-magnitude
+  (let* ((column (make-pg-column-statistics))
+         (table (make-pg-class :statistics
+                               (make-pg-table-statistics :columns (vector column))))
+         (index (make-pg-index :columns '(1))))
+    (flet ((cost (correlation)
+             (setf (pg-column-statistics-correlation column) correlation)
+             (planner-ordered-index-heap-cost table index 100 2000 0.5d0)))
+      (rove:ok (= (cost nil) (cost 0.0d0) 400.0d0))
+      (rove:ok (= (cost 1.0d0) (cost -1.0d0) 53.0d0))
+      (rove:ok (< (cost 1.0d0) (cost 0.5d0) (cost 0.0d0))))))
 
 (rove:deftest test-analyze-physical-column-width-and-distinct
     (let* ((column (make-pg-column :name "v" :type :text))
@@ -1322,6 +3239,10 @@
            (collided
              (analyze-column-statistics
               sample 0 5 :value-hash (lambda (value) (declare (ignore value)) 0)))
+           (mixed
+             (analyze-column-statistics (vector (vector first) (vector (copy-seq first))
+                                                #("A") #("a"))
+                                        0 4 :value-hash (constantly 0)))
            (text-column
              (analyze-column-statistics (vector #("A") #("a") #("A")) 0 3)))
       (rove:ok (= (pg-column-statistics-distinct-count collided) 3)
@@ -1331,6 +3252,8 @@
                               :test #'analyze-statistics-value-equal-p))
                   (/ 2.0d0 5))
                "colliding byte-vector buckets retain the correct repeated count")
+      (rove:ok (= (pg-column-statistics-distinct-count mixed) 3)
+               "shared hash buckets distinguish byte vectors and case-sensitive text")
       (rove:ok (= (pg-column-statistics-distinct-count text-column) 2)
                "ANALYZE preserves case-sensitive EQUAL semantics for strings")))
 
@@ -1378,13 +3301,17 @@
                                           (rove:ok (= limit expected))
                                           slot)))
            (sample (make-array 1 :adjustable t :fill-pointer 0))
+           (positions (make-array 1))
            (page (make-array 4 :element-type '(unsigned-byte 8)
                                :initial-contents '(99 1 2 99))))
-      (analyze-add-reservoir-tuple page 1 2 1 sample 1)
+      (analyze-add-reservoir-tuple page 1 2 1 sample 1 positions)
+      (rove:ok (= (aref positions 0) 1))
       (setf (aref page 1) 3)
-      (analyze-add-reservoir-tuple page 1 2 2 sample 1)
+      (analyze-add-reservoir-tuple page 1 2 2 sample 1 positions)
+      (rove:ok (= (aref positions 0) 1))
       (rove:ok (equalp #(1 2) (aref sample 0)) "A rejected tuple leaves the owned copy intact")
-      (analyze-add-reservoir-tuple page 1 2 3 sample 1)
+      (analyze-add-reservoir-tuple page 1 2 3 sample 1 positions)
+      (rove:ok (= (aref positions 0) 3))
       (fill page 0)
       (rove:ok (equalp #(3 2) (aref sample 0)) "A replacement owns exactly its selected page slice")
       (rove:ok (null draws))))

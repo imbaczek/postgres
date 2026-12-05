@@ -73,6 +73,6 @@ validation, scaling, rounding and range checks."
       (setf number (coerce number 'double-float))
       (when (or (sb-ext:float-nan-p number) (sb-ext:float-infinity-p number))
         (error "nonfinite configuration value"))
-      (values number (string-trim '(#\Space #\Tab #\Newline #\Return #\Page)
+      (values number (string-trim '(#\Space #\Tab #\Newline #\Return #\Page #.(code-char 11))
                                   (sb-ext:octets-to-string bytes :start offset :end (1- (length bytes))
                                                                  :external-format :utf-8))))))

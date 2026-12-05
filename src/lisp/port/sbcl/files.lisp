@@ -353,21 +353,133 @@ callers needing a coherent view across publications must compare control images.
   (let ((len (file-length stream)))
     (floor len +blcksz+)))
 
+(defvar *port-positional-relation-io-p* nil)
+
+(sb-alien:define-alien-routine ("pread" %port-relation-pread) sb-alien:long
+  (fd sb-alien:int) (buffer sb-alien:system-area-pointer)
+  (length sb-alien:unsigned-long) (offset sb-alien:long))
+
+(sb-alien:define-alien-routine ("pwrite" %port-relation-pwrite) sb-alien:long
+  (fd sb-alien:int) (buffer sb-alien:system-area-pointer)
+  (length sb-alien:unsigned-long) (offset sb-alien:long))
+
+(defun port-transfer-relation-bytes (stream bytes size offset write-p)
+  "Transfer up to SIZE bytes at OFFSET without changing the relation descriptor position."
+  (let* ((fd (sb-sys:fd-stream-fd stream))
+         (buffer (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
+                     bytes
+                     (make-array size :element-type '(unsigned-byte 8))))
+         (done 0))
+    (when (and write-p (not (eq buffer bytes)))
+      (replace buffer bytes :end2 size))
+    (sb-sys:with-pinned-objects (buffer)
+      (let ((address (sb-sys:vector-sap buffer)))
+        (loop while (< done size)
+              for count = (if write-p
+                              (%port-relation-pwrite fd (sb-sys:sap+ address done)
+                                                     (- size done) (+ offset done))
+                              (%port-relation-pread fd (sb-sys:sap+ address done)
+                                                    (- size done) (+ offset done)))
+              do (cond ((plusp count) (incf done count))
+                       ((zerop count)
+                        (when write-p (error "short positional relation write"))
+                        (return))
+                       (t
+                        (let ((errno (sb-alien:get-errno)))
+                          (unless (= errno sb-posix:eintr)
+                            (error "positional relation ~a failed at byte ~d (errno ~d)"
+                                   (if write-p "write" "read") (+ offset done) errno))))))))
+    (when (and (not write-p) (not (eq buffer bytes)))
+      (replace bytes buffer :end2 done))
+    done))
+
+(sb-alien:define-alien-type port-relation-iovec
+  (sb-alien:struct port-relation-iovec
+    (base sb-alien:system-area-pointer)
+    (length sb-alien:unsigned-long)))
+
+(sb-alien:define-alien-routine ("pwritev" %port-relation-pwritev) sb-alien:long
+  (fd sb-alien:int)
+  (iov sb-alien:system-area-pointer)
+  (count sb-alien:int)
+  (offset sb-alien:long))
+
+(sb-alien:define-alien-type port-relation-iovec-array
+  (sb-alien:array port-relation-iovec 16))
+
+(defconstant +port-relation-write-vector-limit+
+  (/ (sb-alien:alien-size port-relation-iovec-array :bytes)
+     (sb-alien:alien-size port-relation-iovec :bytes)))
+
+(defun port-write-relation-vector (stream block bytes offsets)
+  "Write full pages from one pinned vector without changing STREAM's position."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
+  (let ((fd (sb-sys:fd-stream-fd stream))
+        (count (length offsets))
+        (position (* block +blcksz+))
+        (first 0))
+    (assert (<= 1 count +port-relation-write-vector-limit+))
+    (sb-sys:with-pinned-objects (bytes)
+      (sb-alien:with-alien ((entries port-relation-iovec-array))
+        (loop for offset in offsets
+              for index from 0
+              for entry = (sb-alien:deref entries index)
+              do (assert (<= 0 offset (+ offset +blcksz+) (length bytes)))
+                 (setf (sb-alien:slot entry 'base) (sb-sys:sap+ (sb-sys:vector-sap bytes) offset)
+                       (sb-alien:slot entry 'length) +blcksz+))
+        (loop while (< first count)
+              for transferred = (%port-relation-pwritev
+                                 fd (sb-alien:alien-sap (sb-alien:addr (sb-alien:deref entries first)))
+                                 (- count first) position)
+              do (cond ((plusp transferred)
+                        (incf position transferred)
+                        (loop while (plusp transferred)
+                              for entry = (sb-alien:deref entries first)
+                              for size = (sb-alien:slot entry 'length)
+                              do (if (>= transferred size)
+                                     (progn (decf transferred size) (incf first))
+                                     (setf (sb-alien:slot entry 'base)
+                                           (sb-sys:sap+ (sb-alien:slot entry 'base) transferred)
+                                           (sb-alien:slot entry 'length) (- size transferred)
+                                           transferred 0))))
+                       ((zerop transferred) (error "short vectored relation write"))
+                       (t (let ((errno (sb-alien:get-errno)))
+                            (unless (= errno sb-posix:eintr)
+                              (error "vectored relation write failed at byte ~d (errno ~d)"
+                                     position errno)))))))))
+  (values))
+
+(defun port-write-relation-span (stream block bytes size)
+  "Write SIZE bytes starting at BLOCK, preserving the selected I/O mode."
+  (if *port-positional-relation-io-p*
+      (port-transfer-relation-bytes stream bytes size (* block +blcksz+) t)
+      (progn
+        (unless (file-position stream (* block +blcksz+))
+          (error "could not position relation for writing"))
+        (write-sequence bytes stream :end size)
+        (finish-output stream)))
+  (values))
+
+(defun port-read-relation-span (stream block bytes size)
+  "Read up to SIZE bytes starting at BLOCK and return the actual byte count."
+  (if *port-positional-relation-io-p*
+      (port-transfer-relation-bytes stream bytes size (* block +blcksz+) nil)
+      (progn
+        (unless (file-position stream (* block +blcksz+))
+          (error "could not position relation for reading"))
+        (read-sequence bytes stream :end size))))
+
 (defun read-page (stream block &optional scratch)
   "Read BLOCK into SCRATCH or a fresh page. Return NIL on a short read."
   (let ((buf (or scratch (make-array +blcksz+ :element-type '(unsigned-byte 8)))))
     (assert (= (length buf) +blcksz+))
-    (file-position stream (* block +blcksz+))
-    (let ((n (read-sequence buf stream)))
+    (let ((n (port-read-relation-span stream block buf +blcksz+)))
       (if (< n +blcksz+)
           nil
           buf))))
 
 (defun write-page (stream block page)
-  (file-position stream (* block +blcksz+))
-  (write-sequence page stream)
-  (finish-output stream)
-  (values))
+  (port-write-relation-span stream block page (length page)))
 
 (defun fsync-stream (stream)
   (finish-output stream)

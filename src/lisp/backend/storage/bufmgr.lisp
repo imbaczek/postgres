@@ -84,6 +84,13 @@
   (when (fboundp 'heap-fsm-forget) (funcall 'heap-fsm-forget relfilenode))
   (values))
 
+(defun backend-main-fork-replacement-nodes (backend)
+  "Return main forks with private replacements owned by the committing backend."
+  (let ((replacements (gethash backend *transaction-relation-replacements*)))
+    (when replacements
+      (loop for (node fork) being the hash-keys of replacements
+            when (eq fork :main) collect node))))
+
 (defun transaction-has-relation-replacements-p (backend)
   "Check BACKEND's private reset work while the caller holds WAL lock."
   (let ((replacements (gethash backend *transaction-relation-replacements*)))
@@ -172,11 +179,18 @@ staged cache, but does not scan the old physical relation."
 ;; can also occupy a handle, but needs no registry entry.
 (defstruct buf-page-handle
   page
-  borrow-registry)
+  borrow-registry
+  clean-key
+  clean-generation)
 
 (defvar *buf-borrow-lock* (sb-thread:make-mutex :name "pg borrowed pages"))
 (defvar *buf-borrowed-pages* (make-hash-table :test #'eq))
 (defvar *buf-borrow-limit-pages* 512)
+
+(defun buf-page-borrowed-p (page)
+  "Check whether a retired dirty page still has a registered reader."
+  (sb-thread:with-mutex (*buf-borrow-lock*)
+    (not (null (gethash page *buf-borrowed-pages*)))))
 
 (defun buf-borrow-page (handle page)
   (sb-sys:without-interrupts
@@ -204,16 +218,25 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
                   (remhash page registry)
                   (setf (gethash page registry) (1- readers))))))))
     (setf (buf-page-handle-page handle) nil
-          (buf-page-handle-borrow-registry handle) nil))
+          (buf-page-handle-borrow-registry handle) nil
+          (buf-page-handle-clean-key handle) nil
+          (buf-page-handle-clean-generation handle) nil))
   (values))
 
 (defun buf-read-clean-page (handle relfilenode block fork &optional scratch)
   (sb-thread:with-mutex (*smgr-lock*)
-    (multiple-value-bind (page cached)
+    (multiple-value-bind (page cached clean-key)
         (smgr-read-clean-page-locked relfilenode block fork *wal-storage-incarnation*
                                      #'buf-verify-page *buf-borrow-lock* *buf-borrowed-pages* scratch)
-      ;; Register the borrow before eviction can select this entry.
-      (values page (and cached (not (buf-borrow-page handle page))) t))))
+      (when clean-key
+        (setf (buf-page-handle-clean-key handle) clean-key
+              (buf-page-handle-clean-generation handle) *smgr-page-generation*))
+      ;; Register the borrow or finish the owned copy before eviction can
+      ;; recycle the cached vector.
+      (values (if (and cached (not (buf-borrow-page handle page)))
+                  (copy-seq page)
+                  page)
+              nil t))))
 
 (defun buf-acquire-read-page (handle relfilenode block &optional (fork :main) scratch)
   "Fill an empty, already owned HANDLE and return the page for read-only use.
@@ -240,7 +263,8 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
                   (let ((resident (wal-dirty-read-reference key reference)))
                     (if (buf-borrow-page handle resident)
                         resident
-                        (values resident t))))
+                        ;; A retired dirty vector may be reused once its WAL lock is released.
+                        (copy-seq resident))))
                  ((wal-dirty-reference-p reference)
                   (wal-dirty-read-reference key reference))
                  (reference (values reference t))
@@ -249,14 +273,35 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
             (buf-page-handle-page handle) page)
       (if validated-p page (buf-verify-page page relfilenode block fork)))))
 
-(defmacro with-buf-read-page ((page relfilenode block &optional (fork :main)) &body body)
-  "Bind PAGE to a read-only vector for the dynamic extent of BODY."
-  (let ((handle (gensym "PAGE-HANDLE-")))
-    `(let ((,handle (make-buf-page-handle)))
+(defun buf-clean-source-current-p (handle page relfilenode block fork)
+  "Check a scratch read held by HANDLE while the write and WAL locks are held.
+The caller's relation maintenance lock excludes dropping or replacing its file."
+  (when (and *wal-ready* handle (eq page (buf-page-handle-page handle)))
+    (let ((key (buf-page-handle-clean-key handle)))
+      (and key
+           (= relfilenode (first key))
+           (eq fork (second key))
+           (= block (third key))
+           (not (current-relation-replacement relfilenode fork))
+           (not (wal-visible-page-reference-under-lock key))
+           (sb-thread:with-mutex (*smgr-lock*)
+             (and (= *smgr-page-generation* (buf-page-handle-clean-generation handle))
+                  (eq *wal-storage-incarnation* *smgr-clean-incarnation*)
+                  (eq *relation-streams* *smgr-clean-streams*)
+                  (equal *pgdata* *smgr-clean-pgdata*)))))))
+
+(defmacro with-buf-read-page ((page relfilenode block &optional (fork :main) scratch handle) &body body)
+  "Bind PAGE to a read-only vector for the dynamic extent of BODY.
+SCRATCH can receive a clean cache miss and must remain private until BODY exits.
+Supply an empty, caller-owned HANDLE for exclusive use across acquisitions."
+  (let ((lease (gensym "PAGE-HANDLE-")))
+    `(let ((,lease (or ,handle (make-buf-page-handle))))
+       ;; Reject a busy handle before installing cleanup for this borrow.
+       ,@(when handle `((assert (null (buf-page-handle-page ,lease)))))
        (unwind-protect
-            (let ((,page (buf-acquire-read-page ,handle ,relfilenode ,block ,fork)))
+            (let ((,page (buf-acquire-read-page ,lease ,relfilenode ,block ,fork ,scratch)))
               ,@body)
-         (sb-sys:without-interrupts (buf-release-page ,handle))))))
+         (sb-sys:without-interrupts (buf-release-page ,lease))))))
 
 (defun call-with-buf-read-page-cache (relfilenode function)
   "Call FUNCTION with a reader retaining one borrowed page of RELFILENODE.
@@ -276,11 +321,15 @@ visibility and locking requirements. Readers and pages stay within FUNCTION."
            (funcall function #'read-page)
         (buf-release-page handle)))))
 
-(defun buf-write (relfilenode block page &optional (fork :main) owned-p)
-  "Stage PAGE. OWNED-P gives up the private vector at the call boundary."
+(defun buf-write (relfilenode block page &optional (fork :main) owned-p reusable-p (certified-zero-gap 0))
+  "Stage PAGE. OWNED-P gives up the private vector at the call boundary.
+REUSABLE-P lets WAL normalize a private workspace and retain only a copy.
+OWNED-P of :RECYCLE also allows WAL to recycle the vector after retirement.
+CERTIFIED-ZERO-GAP is the number of bytes the builder guarantees are zero
+between the line pointers and tuples of this exact page version."
   (let ((replacement (current-relation-replacement relfilenode fork)))
-    (if replacement (replacement-write-page replacement block page owned-p)
-        (wal-buffer-write relfilenode block page fork owned-p))))
+    (if replacement (replacement-write-page replacement block page (and owned-p (not reusable-p)))
+        (wal-buffer-write relfilenode block page fork owned-p reusable-p certified-zero-gap))))
 
 (defun buf-extend (relfilenode page &optional (fork :main) owned-p)
   "Append PAGE. OWNED-P gives up the private vector at the call boundary."
@@ -295,6 +344,13 @@ visibility and locking requirements. Readers and pages stay within FUNCTION."
   (let ((replacement (current-relation-replacement relfilenode fork)))
     (if replacement (relation-replacement-nblocks replacement)
         (wal-buffer-nblocks relfilenode fork))))
+
+(defun buf-has-at-least-nblocks-p (relfilenode minimum &optional (fork :main))
+  "Test a minimum extent in the same relation and replacement scope as BUF-NBLOCKS."
+  (let ((replacement (current-relation-replacement relfilenode fork)))
+    (if replacement
+        (>= (relation-replacement-nblocks replacement) minimum)
+        (wal-buffer-has-at-least-nblocks-p relfilenode minimum fork))))
 
 (defun buf-fsync (relfilenode &optional (fork :main))
   (smgr-fsync relfilenode fork))

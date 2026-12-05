@@ -222,8 +222,15 @@ An omitted column list uses the primary key's order."
                             (not (foreign-key-child-visible-p child parent constraint index key retained)))))
           (ereport "40001" "could not serialize access due to concurrent update"))
         (unless (and latest-parent (or (null retained) (null child-tid) retained-parent))
-          (ereport "23503" "foreign key constraint ~s on table ~s has no referenced row in ~s"
-                   (pg-foreign-key-name constraint) (pg-class-name child) (pg-class-name parent)))))))
+          (let ((name (with-write-lock
+                        (let* ((table (find-table-by-oid (pg-class-oid child)))
+                               (current (when table
+                                          (find (pg-foreign-key-oid constraint)
+                                                (pg-class-foreign-keys table)
+                                                :key #'pg-foreign-key-oid))))
+                          (pg-foreign-key-name (or current constraint))))))
+            (ereport "23503" "foreign key constraint ~s on table ~s has no referenced row in ~s"
+                     name (pg-class-name child) (pg-class-name parent))))))))
 
 (defmacro with-fresh-foreign-key-snapshot ((snapshot command-id) &body body)
   "Read the current visibility horizon at COMMAND-ID, with registered cleanup."

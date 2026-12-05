@@ -248,6 +248,8 @@ synchronous configuration plan against the same source and generation."
    (make-startup-setting-descriptor "primary_slot_name" :sighup :slot "")
    (make-startup-setting-descriptor "synchronous_standby_names" :sighup :standby-names "")
    (make-startup-setting-descriptor "synchronous_commit" :user :synchronous-commit "on")
+   (make-startup-setting-descriptor "application_name" :user :string "")
+   (make-startup-setting-descriptor "deadlock_timeout" :superuser :integer "1000" 1 2147483647 :milliseconds)
    (make-startup-setting-descriptor "recovery_target_timeline" :postmaster :timeline "latest")
    (make-startup-setting-descriptor "hot_standby" :postmaster :boolean "on")
    (make-startup-setting-descriptor "hot_standby_feedback" :sighup :boolean "off")
@@ -260,9 +262,19 @@ synchronous configuration plan against the same source and generation."
    (make-startup-setting-descriptor "pg_stat_statements.max" :postmaster :integer "5000" 1 2147483647 nil)
    (make-startup-setting-descriptor "pg_stat_statements.max_text_bytes"
                                     :postmaster :integer "1048576" 0 2147483647 nil)
+   (make-startup-setting-descriptor "authentication_timeout" :sighup :integer "60" 1 600 :seconds)
    (make-startup-setting-descriptor "max_connections" :postmaster :integer "100" 1 262143 nil)
    (make-startup-setting-descriptor "max_wal_senders" :postmaster :integer "10" 0 262143 nil)
    (make-startup-setting-descriptor "max_worker_processes" :postmaster :integer "8" 0 262143 nil)
+   (make-startup-setting-descriptor "log_hostname" :sighup :boolean "off")
+   (make-startup-setting-descriptor "autovacuum" :sighup :boolean "on")
+   (make-startup-setting-descriptor "autovacuum_freeze_max_age"
+                                    :postmaster :integer "200000000" 100000 2000000000 nil)
+   (make-startup-setting-descriptor "autovacuum_vacuum_scale_factor" :sighup :real "0.2" 0 100 nil)
+   (make-startup-setting-descriptor "autovacuum_vacuum_insert_scale_factor" :sighup :real "0.2" 0 100 nil)
+   (make-startup-setting-descriptor "autovacuum_vacuum_threshold" :sighup :integer "50" 0 2147483647 nil)
+   (make-startup-setting-descriptor "autovacuum_vacuum_insert_threshold" :sighup :integer "1000" -1 2147483647 nil)
+   (make-startup-setting-descriptor "autovacuum_vacuum_max_threshold" :sighup :integer "100000000" -1 2147483647 nil)
    (make-startup-setting-descriptor "max_prepared_transactions" :postmaster :integer "0" 0 262143 nil)
    (make-startup-setting-descriptor "track_commit_timestamp" :postmaster :boolean "off")
    (make-startup-setting-descriptor "recovery_target" :postmaster :string "")
@@ -347,6 +359,7 @@ synchronous configuration plan against the same source and generation."
   (let ((spec (find-startup-setting name)))
     (case (and spec (startup-setting-descriptor-kind spec))
       (:boolean (if value "on" "off"))
+      (:real (sql-float-output value :float8))
       (:conninfo (startup-render-conninfo value))
       (t (princ-to-string value)))))
 
@@ -411,6 +424,13 @@ original spelling. Synchronous commit values use the session normalizer."
                    name text (startup-setting-descriptor-minimum spec)
                    (startup-setting-descriptor-maximum spec)
                    (startup-setting-descriptor-unit spec)))
+        (:real
+         (let ((value (sql-float-input text :float8)))
+           (unless (and (floatp value)
+                        (<= (startup-setting-descriptor-minimum spec) value
+                            (startup-setting-descriptor-maximum spec)))
+             (error "value ~s is out of range for parameter ~a" text name))
+           value))
         (:wal-level (startup-parse-wal-level text))
         (:archive-mode
          (let ((value (string-downcase text)))
@@ -423,6 +443,9 @@ original spelling. Synchronous commit values use the session normalizer."
         (:standby-names (parse-sync-standby-names text) text)
         (:synchronous-commit (session-normalize-synchronous-commit text))
         (:string
+         (when (string= name "application_name")
+           (return-from startup-normalize-setting
+             (nth-value 0 (session-normalize-application-name text))))
          (unless (or (member name '("archive_command" "restore_command" "hba_file" "ident_file"
                                     "pg_lisp.build_revision") :test #'string=)
                      (member name *startup-recovery-target-settings* :test #'string=)
@@ -668,6 +691,11 @@ other values request configuration output. The last -C selects between these use
 
 (defun startup-setting-value (settings name)
   (getf (gethash name settings) :value))
+
+(defun autovacuum-enabled-p ()
+  "Report the active ordinary autovacuum setting; mandatory freeze ignores it."
+  (or (null *startup-server-settings*)
+      (startup-setting-value *startup-server-settings* "autovacuum")))
 
 (defun startup-recovery-timeline-goal ()
   "Return the active cold-start timeline goal, defaulting to latest.
@@ -1088,7 +1116,7 @@ This configuration path does not take live admission or the code reload lock."
   (call-with-reload-definitions 'startup-reload-settings-under-definition-lock))
 
 (defun startup-format-unit (value kind)
-  (when (eq kind :kilobytes)
+  (when (and (plusp value) (eq kind :kilobytes))
     (return-from startup-format-unit (startup-format-unit (* 1024 value) :bytes)))
   (if (<= value 0) (princ-to-string value)
       (let ((units (ecase kind
@@ -1103,8 +1131,13 @@ This configuration path does not take live admission or the code reload lock."
 
 (defun startup-check-session-setting (name)
   "Reject SQL changes to POSTMASTER, SIGHUP and internal settings with 55P02."
+  (when (and *backend* (string= name "temp_file_limit"))
+    (let* ((user (backend-startup-user *backend*))
+           (role (and user (authentication-committed-role user))))
+      (unless (if role (pg-role-superuser-p role) (equal user "postgres"))
+        (ereport "42501" "permission denied to set parameter ~s" name))))
   (let ((spec (find-startup-setting name)))
-    (when (or (and spec (not (eq (startup-setting-descriptor-context spec) :user)))
+    (when (or (and spec (not (member (startup-setting-descriptor-context spec) '(:user :superuser))))
               (member name '("config_file" "effective_wal_level") :test #'string=))
       (ereport "55P02" "parameter ~s cannot be changed~a"
                name (if (or (string= name "config_file")
@@ -1150,7 +1183,7 @@ SELECT current_setting or pg_settings may first wait while settling a snapshot."
 
 (defun setting-descriptor-kind-label (spec)
   (case (and spec (startup-setting-descriptor-kind spec))
-    (:integer "integer") (:boolean "bool")
+    (:integer "integer") (:real "real") (:boolean "bool")
     (t (if (setting-descriptor-enum-choices spec) "enum" "string"))))
 
 (defun setting-descriptor-enum-values (spec)
@@ -1203,14 +1236,16 @@ Without an installed root, return session rows."
     (append
      (when settings
        (loop for name in (sort (loop for name being the hash-keys of settings collect name) #'string<)
-             unless (string= name "synchronous_commit")
+             unless (member name '("synchronous_commit" "deadlock_timeout" "application_name") :test #'string=)
                collect (startup-settings-row name (gethash name settings) configuration)))
      (when configuration (list (startup-effective-wal-level-settings-row configuration)))
      (let ((row (session-synchronous-commit-settings-row configuration)))
        (when row (list row)))
      (list (session-timeout-settings-row)
-           (session-application-name-settings-row)
+           (session-setting-descriptor-row (find-session-setting "deadlock_timeout") configuration)
+           (session-application-name-settings-row configuration)
            (session-setting-descriptor-row (find-session-setting "work_mem"))
+           (session-setting-descriptor-row (find-session-setting "temp_file_limit"))
            (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track"))
            (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track_planning"))))))
 

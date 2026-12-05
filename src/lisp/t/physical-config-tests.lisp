@@ -1055,13 +1055,17 @@
                  (ok (null (pg::backend-settings-transaction-start pg::*backend*)))))
           (setf (symbol-function 'pg::reset-backend-transaction) original)))))
 
-(deftest implicit-query-block-whitelist-excludes-nontransactional-operations
-    (ok (pg::implicit-query-block-statements-p
-         (pg::parse-statements "SET LOCAL application_name='packet'; SELECT current_setting('application_name')")))
-  (dolist (sql '("SELECT 1" "CREATE TABLE x (id integer); INSERT INTO x VALUES (1)"
+(deftest implicit-query-block-statement-eligibility
+  (dolist (sql '("SET LOCAL application_name='packet'; SELECT current_setting('application_name')"
+                 "CREATE TABLE x (id integer); INSERT INTO x VALUES (1)"
                  "BEGIN; SELECT 1" "TRUNCATE x; SELECT 1" "CHECKPOINT; SELECT 1"
-                 "VACUUM x; SELECT 1" "INSERT INTO x VALUES (9); SET TRANSACTION READ ONLY; SELECT 1"
+                 "VACUUM x; SELECT 1" "EXPLAIN SELECT 1; SELECT 1"
+                 "BEGIN; SAVEPOINT x; ROLLBACK TO x; COMMIT"
+                 "INSERT INTO x VALUES (1); SET TRANSACTION SNAPSHOT 'missing'"
+                 "INSERT INTO x VALUES (9); SET TRANSACTION READ ONLY; SELECT 1"
                  "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT 1"))
+    (ok (pg::implicit-query-block-statements-p (pg::parse-statements sql)) sql))
+  (dolist (sql '("SELECT 1" "CREATE SEQUENCE x; SELECT 1"))
     (ok (not (pg::implicit-query-block-statements-p (pg::parse-statements sql))) sql)))
 
 (deftest implicit-query-block-withholds-final-command-complete-on-commit-error

@@ -120,35 +120,54 @@ physical two-way nested loop can apply a supported integer equality at the join.
     (setf (getf prepared :join-order) order)
     (values (coerce paths 'list) order)))
 
+(defun right-preserving-from-item-tail (join following)
+  "Return the joins of a later comma item that must preserve right-hand rows."
+  (when (getf join :from-item-start)
+    (let ((item (loop for part in following
+                      until (getf part :from-item-start) collect part)))
+      (when (some (lambda (part) (member (getf part :type) '(:right :full))) item)
+        item))))
+
+(defun selected-function-source-rows (relation)
+  "Use the retained child plan's row estimate only for a materialized routine in FROM."
+  (let* ((plan (getf relation :subquery-plan))
+         (calls (when plan (getf (query-plan-prepared plan) :set-functions)))
+         (options (when (and calls (not (rest calls))) (cdddr (first calls)))))
+    (when (getf options :materialize-routine-set-p)
+      (let ((rows (getf options :routine-rows)))
+        (when rows (clamp-routine-row-estimate rows))))))
+
 (defun choose-source-order-select-paths (prepared)
-  (let* ((relations (getf prepared :relations))
-         (joins (getf prepared :joins))
-         (paths '())
-         (outer-rows 1.0d0))
+  (let ((relations (getf prepared :relations))
+        (joins (getf prepared :joins))
+        (paths nil)
+        (forced-sequential 0)
+        (outer-rows 1.0d0))
     (with-write-lock
       (loop for relation in relations
             for index from 0
+            for remaining on (cons nil joins)
+            for item = (right-preserving-from-item-tail (first remaining) (rest remaining))
             for table = (getf relation :table)
             for offset = (getf relation :offset)
-            for path =
-                     (cond
-                       ((getf relation :virtual-p)
-                        (make-select-scan-path :kind :seq-scan))
-                       ((zerop index)
-                        (choose-select-scan-path table (getf prepared :where) offset))
-                       (t
-                        (choose-join-inner-path table (nth (1- index) joins)
-                                                outer-rows offset)))
-            do (push path paths)
-               (setf outer-rows
-                     (min 1.0d12
-                          (max 1.0d0
-                               (* outer-rows
-                                  (max 1.0d-6
-                                       (if (getf relation :virtual-p)
-                                           100.0d0
-                                           (select-scan-path-row-estimate
-                                            table path)))))))))
+            do (when item (setf forced-sequential (1+ (length item))))
+               (let ((path
+                       (cond
+                         ((or (plusp forced-sequential) (getf relation :virtual-p))
+                          (make-select-scan-path :kind :seq-scan))
+                         ((zerop index)
+                          (choose-select-scan-path table (getf prepared :where) offset))
+                         (t (choose-join-inner-path table (first remaining) outer-rows offset)))))
+                 (push path paths)
+                 (when (plusp forced-sequential) (decf forced-sequential))
+                 (setf outer-rows
+                       (min 1.0d12
+                            (max 1.0d0
+                                 (* outer-rows
+                                    (max 1.0d-6
+                                         (if (getf relation :virtual-p)
+                                             (or (selected-function-source-rows relation) 100.0d0)
+                                             (select-scan-path-row-estimate table path))))))))))
     (nreverse paths)))
 
 (defun select-plan-path-candidates (prepared)
@@ -170,8 +189,10 @@ physical two-way nested loop can apply a supported integer equality at the join.
               (list (make-select-scan-path :kind :seq-scan)))
              ((null (getf prepared :joins))
               (list (with-write-lock
-                      (choose-ordered-limit-scan-path
-                       table prepared (choose-select-scan-path table (getf prepared :where))))))
+                      (let ((fallback (choose-select-scan-path table (getf prepared :where))))
+                        (if (getf prepared :aggregate-p)
+                            (choose-select-path-for-aggregate-order table prepared fallback)
+                            (choose-ordered-select-scan-path table prepared fallback))))))
              (t (choose-source-order-select-paths prepared))))
          (seq-paths (loop repeat (length relations)
                           collect (make-select-scan-path :kind :seq-scan)))
@@ -243,7 +264,7 @@ physical two-way nested loop can apply a supported integer equality at the join.
   (let ((limit (getf prepared :limit)))
     (when (and (typep limit '(integer 0))
                (not (or (getf prepared :order) (getf prepared :where)
-                        (getf prepared :aggregate-p) (getf prepared :distinct)
+                        (getf prepared :aggregate-p) (getf prepared :distinct) (getf prepared :offset)
                         (getf prepared :has-having) (getf prepared :windows)
                         (getf prepared :set-functions))))
       limit)))
@@ -268,6 +289,22 @@ Use a simple equality with statistics so the estimate has a match rate."
         (and (< candidates (* left-rows right-rows))
              (< (* 0.0225d0 candidates) (+ spill-pages (* 0.02d0 (+ left-rows right-rows)))))))))
 
+(defun hash-join-qual-reorderable-p (qual)
+  "Allow stored calls only when execution uses the nonvolatile body pinned to the plan."
+  (not
+   (some-local-plan-expression
+    (lambda (node walk)
+      (declare (ignore walk))
+      (case (first node)
+        (:subplan t)
+        (:func
+         (let ((routine (getf (cdddr node) :portal-inline-routine)))
+           (not (member (cond (routine (pg-routine-volatility routine))
+                              ((not (getf (cdddr node) :routine-oid))
+                               (analyzed-native-call-volatility node)))
+                        '(:immutable :stable)))))))
+    qual)))
+
 (defun select-two-table-hash-input (relations joins paths prepared)
   "Choose a two-way hash join when full scans make repeated probing costly."
   (let ((join (first joins)))
@@ -280,7 +317,7 @@ Use a simple equality with statistics so the estimate has a match rate."
                              (not (getf relation :lateral-dependent))))
                       relations)
                (every (lambda (path) (eq (select-scan-path-kind path) :seq-scan)) paths)
-               (not (analyzed-expression-volatile-p (getf join :qual))))
+               (hash-join-qual-reorderable-p (getf join :qual)))
       (multiple-value-bind (keys covered-p) (hash-join-key-slots join)
         (when keys
           (with-write-lock
@@ -304,8 +341,50 @@ Use a simple equality with statistics so the estimate has a match rate."
                                                             spill-pages left-rows right-rows)
                       (list :hash-join (list* :hash-keys keys :hash-qual-covered-p covered-p
                                               :build-left-p build-left-p
+                                              :estimated-build-bytes (min left-bytes right-bytes)
                                               :hash-spill-pages spill-pages join)
                             left-node right-node))))))))))))
+
+(defun select-unreordered-input (relations joins paths physical-p)
+  "Build independently right-preserving comma items before taking their product."
+  (let ((tag (if physical-p :nested-loop-join :join))
+        (pending joins)
+        (index 0))
+    (labels ((scan ()
+               (let ((i (prog1 index (incf index))))
+                 (select-scan-plan-form
+                  i (nth i relations)
+                  (or (nth i paths)
+                      (make-select-scan-path :kind :seq-scan))
+                  physical-p))))
+      (let ((input (scan)))
+        (loop while pending
+              for join = (pop pending)
+              for item = (right-preserving-from-item-tail join pending)
+              do (if item
+                     (let* ((prefix (getf join :left-width))
+                            (width (getf join :right-width))
+                            (dependent-p (some (lambda (part) (getf part :lateral-dependent))
+                                               (cons join item)))
+                            (right (scan)))
+                       (dolist (part item)
+                         (pop pending)
+                         (let ((local (copy-list part)))
+                           (setf (getf local :left-width) width
+                                 (getf local :qual-prefix-width) prefix
+                                 right (list tag local right (scan)))
+                           ;; Analyzer legality rules ensure that a right-preserving RHS
+                           ;; can only refer to the fixed prefix, so it never rescans per local-left row.
+                           (when (member (getf local :type) '(:right :full))
+                             (setf (getf local :lateral-dependent) nil))
+                           (incf width (getf local :right-width))))
+                       (let ((cross (copy-list join)))
+                         (setf (getf cross :right-width) width
+                               (getf cross :lateral-dependent) dependent-p
+                               (getf cross :from-item-boundary) t
+                               input (list tag cross input right))))
+                     (setf input (list tag join input (scan)))))
+        input))))
 
 (defun select-plan-input-form (prepared physical-p paths)
   (let* ((relations (getf prepared :relations))
@@ -336,22 +415,7 @@ Use a simple equality with statistics so the estimate has a match rate."
                       (setf input right))
                   (incf left-width (getf relation :width))))
               input)
-            (let ((input
-                    (select-scan-plan-form
-                     0 (first relations) (or (first paths)
-                                             (make-select-scan-path
-                                              :kind :seq-scan)) physical-p)))
-              (loop for join in joins
-                    for relation-index from 1
-                    for relation = (nth relation-index relations)
-                    for path = (or (nth relation-index paths)
-                                   (make-select-scan-path :kind :seq-scan))
-                    for right = (select-scan-plan-form
-                                 relation-index relation path physical-p)
-                    do (setf input
-                             (list (if physical-p :nested-loop-join :join)
-                                   join input right)))
-              input)))))
+            (select-unreordered-input relations joins paths physical-p)))))
 
 (defun select-reordered-join-qual (prepared)
   (let ((quals (remove '(:bool t) (mapcar (lambda (join) (getf join :qual))
@@ -366,17 +430,27 @@ Use a simple equality with statistics so the estimate has a match rate."
   "Choose sorted aggregation for non-count transitions or record group keys.
 Anonymous records lack hash support in C. Adjacent SQL equality also permits a
 record comparison to stop before an unsupported later field."
-  (or (some (lambda (descriptor) (not (eq (getf descriptor :kind) :count)))
+  (or (some (lambda (descriptor)
+                (or (getf descriptor :aggregate-filter)
+                    (not (eq (getf descriptor :kind) :count))))
             (getf prepared :aggregates))
       (some (lambda (key) (eq (expr-type key) :record))
             (getf prepared :group-keys))))
 
-(defun select-distinct-plan-kind (targets physical-p)
-  "Choose the DISTINCT implementation for the projected target types.
-Anonymous records have ordering support but no hash support in C typcache, so a
-physical plan containing one must sort and compare adjacent rows."
+(defun select-distinct-plan-kind (prepared physical-p)
+  "Choose the DISTINCT implementation for the projected keys.
+Anonymous records lack hash support in C. For ordered DISTINCT with an
+indeterminate key, use PostgreSQL's sort path so comparison support checks
+the collation before the first input row."
   (cond ((not physical-p) :distinct)
-        ((some (lambda (target) (eq (expr-type (getf target :expr)) :record)) targets)
+        ((some (lambda (target)
+                 (let* ((key (getf target :expr))
+                        (type (expr-type key)))
+                   (or (eq type :record)
+                       (and (getf prepared :order)
+                            (plusp (sql-type-collation-oid type))
+                            (zerop (expr-collation key))))))
+               (getf prepared :targets))
          :sorted-distinct)
         (t :hash-distinct)))
 
@@ -455,7 +529,7 @@ of C's is_simple_subquery, rather than claiming a complete equivalent."
 Remove duplicate target positions and prune proven constant record keys before
 sorting and adjacent equality. The remaining key order controls sort priority."
   (let* ((targets (getf prepared :targets))
-         (sorted-p (eq (select-distinct-plan-kind targets t) :sorted-distinct))
+         (sorted-p (eq (select-distinct-plan-kind prepared t) :sorted-distinct))
          (keys (remove-duplicates
                 (append (when sorted-p (mapcar #'car (getf prepared :order)))
                         (loop for target in targets for position from 1
@@ -472,7 +546,8 @@ sorting and adjacent equality. The remaining key order controls sort priority."
   "Return the two input offsets for a bare column equality with compatible types."
   (declare (dynamic-extent compatible-types-p))
   (multiple-value-bind (a b equality-p) (equality-column-references qual)
-    (when (and equality-p (funcall compatible-types-p (expr-type a) (expr-type b)))
+    (when (and equality-p (not (getf join :qual-prefix-width))
+               (funcall compatible-types-p (expr-type a) (expr-type b)))
       (let* ((start (if (getf join :reordered)
                         (getf join :right-offset)
                         (getf join :left-width)))
@@ -522,6 +597,13 @@ sorting and adjacent equality. The remaining key order controls sort priority."
       ;; With no transitions or grouping keys, HAVING alone generates one row;
       ;; neither the FROM input nor its WHERE clause can change that group.
       (setf input '(:result) where nil))
+    (when (and where (eq (first input) :index-scan) (null (rest paths)))
+      (let* ((conjuncts (where-conjuncts where))
+             (residual (partial-index-residual-conjuncts (first paths) conjuncts)))
+        (unless (eq residual conjuncts)
+          (setf where (when residual
+                        (reduce (lambda (left right) (list :and left right :type :bool :typmod -1))
+                                residual))))))
     (when where
       (when (and (window-constant-expression-p where) (not (true-p (eval-expr where #()))))
         (setf input '(:result)))
@@ -551,13 +633,13 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                           (+ (getf prepared :window-input-width)
                              (length (getf prepared :windows)))))))
     (setf input (list :project (getf prepared :targets) input))
-    (when (getf prepared :distinct)
-      (setf input (list (select-distinct-plan-kind (getf prepared :targets) physical-p)
+    (when (and (getf prepared :distinct) (not (getf prepared :distinct-on-indices)))
+      (setf input (list (select-distinct-plan-kind prepared physical-p)
                         (select-distinct-keys prepared)
                         input)))
     (finish-select-plan-tree
      input prepared physical-p
-     (and physical-p (null (rest paths))
+     (and physical-p (not aggregate-p) (null (rest paths))
           (let ((range (and (first paths) (select-scan-path-range (first paths)))))
             (and range (select-index-range-ordered-p range)))))))
 
@@ -570,7 +652,7 @@ sorting and adjacent equality. The remaining key order controls sort priority."
       (:subquery-scan (values :fourth t))
       (:result :leaf)
       ((:with-ctes :window-input :window :filter :project :sort :limit
-         :distinct :hash-distinct :sorted-distinct :project-set)
+         :distinct :hash-distinct :sorted-distinct :distinct-on :hash-distinct-on :project-set :set-op)
        :third)
       ((:top-n :aggregate :hash-aggregate :sorted-aggregate) :fourth)
       ((:join :nested-loop-join :hash-join :recursive-union) :pair)

@@ -1,7 +1,8 @@
 ;;;; Persisted scalar expressions and CHECK enforcement.
 (in-package #:pg)
 
-(defun validate-stored-expression (form context &optional table)
+(defun analyze-stored-expression (form context scope)
+  "Analyze a stored expression after checking syntax restrictions."
   (labels ((walk (node)
              (when (consp node)
                (case (first node)
@@ -10,27 +11,27 @@
                  (:column
                   (when (eq context :default)
                     (ereport "0A000" "cannot use column reference in DEFAULT expression"))
-                  (when (and table (third node)
-                             (not (string= (second node) (pg-class-name table))))
+                  (when (and scope (third node)
+                             (not (string= (second node) (pg-class-name scope))))
                     (ereport "42P01" "missing FROM-clause entry for table ~s" (second node)))))
-               (when (raw-aggregate-kind node)
-                 (ereport "42803" "aggregate functions are not allowed in ~a" context))
-               ;; Scalar call ORDER BY is rejected after argument resolution, before
-               ;; its expressions are transformed.  Aggregate calls were rejected above.
                (if (eq (first node) :func)
+                   ;; Analyze decorated arguments only after resolving the call.
                    (walk (third node))
                    (progn (walk (car node)) (walk (cdr node)))))))
-    (walk form)))
+    (walk form))
+  (let ((*aggregate-disallowed-context* context)
+        (*select-aggregate-analysis* nil))
+    (analyze-expr form scope)))
 
-(defun default-strict-function-p (name arguments)
-  "Use the analyzed signature's strictness when folding a demanded default."
-  (let ((builtins (gethash name *scalar-builtin-descriptors*)))
+(defun default-strict-function-p (call)
+  "Use the selected native descriptor's strictness when folding a demanded default."
+  (let ((name (second call))
+        (arguments (third call)))
     (cond
-      ;; Stored defaults have historically folded NULL for these commands,
-      ;; while ordinary execution converts it to PID or timeout zero.
+      ;; Stored defaults historically fold NULL for these commands.
       ((member name '("pg_cancel_backend" "pg_terminate_backend") :test #'string=) t)
-      (builtins
-       (let ((builtin (scalar-builtin-for-evaluation builtins (length arguments) (first arguments))))
+      (t
+       (let ((builtin (executable-native-builtin name arguments (first arguments) call)))
          (and builtin (scalar-builtin-strict-p builtin)))))))
 
 (defun fold-column-default (expression)
@@ -66,6 +67,11 @@ those arguments therefore occur before any row execution or sequence effects."
                      (let ((copy (copy-list node)))
                        (setf (second copy) (nreverse branches) (third copy) (fold default))
                        (if branches copy (third copy)))))
+               (:nullif
+                (let ((copy (map-local-expression-operands #'fold node)))
+                  (if (and (constant-p (second copy)) (constant-p (third copy)))
+                      (constant (eval-nullif-expression copy #()) copy)
+                      copy)))
                (:coalesce
                 (let ((arguments nil))
                   (dolist (argument (second node))
@@ -89,19 +95,22 @@ those arguments therefore occur before any row execution or sequence effects."
                     (finish copy))))
                (otherwise
                 (unless (member (first node)
-                                '(:cast :unary :not :binop :concat :array-length :is-null :is-bool
+                                '(:cast :unary :not :binop :concat :array-length :is-null :is-bool :is-json
                                   :array :func :any :all :in))
                   (return-from fold (map-local-expression-operands #'fold node)))
                 (let* ((copy (map-local-expression-operands #'fold node))
                        (strict-inputs
                          (case (first copy)
-                           (:binop (list (third copy) (fourth copy)))
-                           ((:concat :array-length) (list (second copy) (third copy)))
+                           (:binop (unless (distinctness-operator-p (second copy))
+                                     (list (third copy) (fourth copy))))
+                           (:concat (unless (sql-array-element-type (expr-type copy))
+                                       (list (second copy) (third copy))))
+                            (:array-length (list (second copy) (third copy)))
                            ((:cast :not) (list (second copy)))
                            (:unary (list (third copy)))
                            (:func
                             (when (and (not (getf (cdddr node) :routine-oid))
-                                       (default-strict-function-p (second node) (third node)))
+                                       (default-strict-function-p node))
                               (third copy))))))
                   (if (some #'null-p strict-inputs) (constant +null+ copy)
                       (finish copy)))))))
@@ -123,9 +132,13 @@ those arguments therefore occur before any row execution or sequence effects."
       (when (eq (getf ast :type) :insert)
         (let ((omitted (loop for column across columns for attnum from 1
                              unless (member attnum (getf prepared :attnums)) collect column))
-              (explicit (loop for row in (getf prepared :rows)
-                              append (loop for expression in row for attnum in (getf prepared :attnums)
-                                           when (eq expression :default) collect (aref columns (1- attnum))))))
+               (explicit
+                 (if (getf prepared :indirect-input-rows)
+                     (loop for row in (getf prepared :indirect-input-rows)
+                           append (loop for cell across row when (eq (cdr cell) :default) collect (car cell)))
+                     (loop for row in (getf prepared :rows)
+                           append (loop for expression in row for attnum in (getf prepared :attnums)
+                                        when (eq expression :default) collect (aref columns (1- attnum)))))))
           ;; A multi-row VALUES is a source RTE, planned after outer omitted
           ;; defaults. Its explicit DEFAULT expressions retain source order.
           (if (cdr (getf prepared :rows))
@@ -150,7 +163,7 @@ those arguments therefore occur before any row execution or sequence effects."
              (target (and (= (length statements) 1) (first (getf (first statements) :targets))))
              (parsed (and target (getf target :expr))))
         (unless parsed (ereport "0A000" "cannot replay stored expression"))
-        (let* ((*defining-persistent-expression-p* nil)
+        (let* ((*persistent-expression-context* :table-expression)
                (*select-aggregate-analysis* nil)
                (*select-set-functions-allowed-p* nil)
                (reanalyzed (analyze-expr parsed table))
@@ -167,51 +180,48 @@ those arguments therefore occur before any row execution or sequence effects."
     (ereport "0A000" "routine-backed stored expressions are unsupported during logical capture")))
 
 (defun cook-column-default (raw column)
-  (validate-stored-expression raw :default)
-  (let* ((*defining-persistent-expression-p* nil)
+  (let* ((*persistent-expression-context* :table-expression)
          (*select-aggregate-analysis* nil)
          (*select-set-functions-allowed-p* nil)
-         (expression (analyze-expr raw nil)))
+         (expression (analyze-stored-expression raw :default nil)))
     (when (analyzed-expression-contains-set-p expression)
       (ereport "0A000" "set-returning functions are not allowed in DEFAULT"))
     (check-stored-routine-expression-publication expression)
-    (catalog-expression-sequence-names expression :validate-p t)
+    (catalog-expression-sequence-names expression :validate-p t :static-only-p t)
     (analyze-subquery-assignment expression column)))
 
-(defun table-constraint-name-used-p (table name)
-  (or (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'string=)
+(defun table-constraint-name-used-p (table name &optional (database (current-database)))
+  (or (find name (pg-class-columns table)
+            :test #'equal
+            :key (lambda (column)
+                   (and (not (pg-column-dropped-p column))
+                        (getf (pg-column-not-null-constraint column) :name))))
+      (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'string=)
       (find name (pg-class-checks table) :key (lambda (check) (getf check :name)) :test #'string=)
-      (find name (remove-if-not #'pg-index-constraint-owned-p (table-indexes table))
+      (find name (remove-if-not #'pg-index-constraint-owned-p (table-indexes table database))
             :key #'pg-index-name :test #'string=)))
 
 (defun check-constraint-default-name (table expression)
-  (let ((columns nil))
-    (labels ((walk (node)
-               (when (consp node)
-                 (when (eq (first node) :col)
-                   (pushnew (second node) columns))
-                 (walk (car node)) (walk (cdr node)))))
-      (walk expression))
-    (let* ((base (if (= 1 (length columns))
-                     (format nil "~a_~a_check" (pg-class-name table)
-                             (pg-column-name (aref (pg-class-columns table) (1- (first columns)))))
-                     (format nil "~a_check" (pg-class-name table)))))
-      (loop for suffix from 0
-            for name = (if (zerop suffix) base (format nil "~a~d" base suffix))
-            unless (table-constraint-name-used-p table name) return name))))
+  (let* ((columns (catalog-check-expression-attnums expression))
+         (base (if (= 1 (length columns))
+                   (format nil "~a_~a_check" (pg-class-name table)
+                           (pg-column-name (aref (pg-class-columns table) (1- (first columns)))))
+                   (format nil "~a_check" (pg-class-name table)))))
+    (loop for suffix from 0
+          for name = (if (zerop suffix) base (format nil "~a~d" base suffix))
+          unless (table-constraint-name-used-p table name) return name)))
 
 (defun cook-check-constraint (table raw)
-  (validate-stored-expression (getf raw :expression) :check table)
-  (let* ((*defining-persistent-expression-p* nil)
+  (let* ((*persistent-expression-context* :table-expression)
          (*select-set-functions-allowed-p* nil)
-         (expression (coerce-boolean-expression (analyze-expr (getf raw :expression) table) "CHECK"))
+         (expression (coerce-boolean-expression (analyze-stored-expression (getf raw :expression) :check table) "CHECK"))
          (name (or (getf raw :name) (check-constraint-default-name table expression))))
     (when (analyzed-expression-contains-set-p expression)
       (ereport "0A000" "set-returning functions are not allowed in CHECK"))
     (when (table-constraint-name-used-p table name)
       (ereport "42710" "constraint ~a for relation ~a already exists" name (pg-class-name table)))
     (check-stored-routine-expression-publication expression)
-    (catalog-expression-sequence-names expression :validate-p t)
+    (catalog-expression-sequence-names expression :validate-p t :static-only-p t)
     (multiple-value-bind (sql parsed)
         (canonical-stored-expression expression (getf raw :sql) (getf raw :expression) table)
       (setf (getf raw :sql) sql (getf raw :expression) parsed)
@@ -239,7 +249,9 @@ NOT VALID checks still apply to new row versions, after their NOT NULL checks."
                        (getf definition :default-sql) sql))))
   (dolist (raw (append (loop for definition in column-definitions append (getf definition :checks))
                        (remove-if-not (lambda (raw) (eq (getf raw :kind) :check)) constraints)))
-    (push (cook-check-constraint table raw) (pg-class-checks table))))
+    (let ((check (cook-check-constraint table raw)))
+      (setf (getf check :oid) (allocate-oid))
+      (push check (pg-class-checks table)))))
 
 (defmacro with-stored-expression-barrier ((table action) &body body)
   (let ((run (gensym "CHANGE-")))
@@ -308,7 +320,9 @@ schema precondition under the write and catalog locks."
                        (pg-column-default-sequence-name replacement) nil
                        (aref columns (1- (pg-column-attnum column))) replacement
                        (pg-class-columns table) columns)))
-              (:add-check (setf (pg-class-checks table) (cons check (pg-class-checks table))))
+              (:add-check
+               (setf (getf check :oid) (allocate-oid)
+                     (pg-class-checks table) (cons check (pg-class-checks table))))
               (:drop-constraint
                (setf (pg-class-checks table) (remove check (pg-class-checks table))))
               ((:validate-constraint :rename-constraint)
@@ -318,5 +332,10 @@ schema precondition under the write and catalog locks."
                      (setf (getf replacement :name) (getf ast :new-name)))
                  (setf (pg-class-checks table)
                        (substitute replacement check (pg-class-checks table))))))
+            (unless (or (and (eq action :drop-default)
+                             (not (or (pg-column-default-expression column)
+                                      (pg-column-default-sequence-name column))))
+                        (and (eq action :validate-constraint) (getf check :validated)))
+              (incf (pg-class-definition-revision table)))
             (save-catalog :final-ddl-p t :logical-event (logical-catalog-event-for-ast ast)))))))
   t)

@@ -90,3 +90,13 @@
                    (and (logbitp 20 ecx) (logbitp 1 ecx))))
       (refresh-native-crc32c-support)
       (rove:ok (= 1 (count 'refresh-native-crc32c-support sb-ext:*init-hooks*)))))
+
+#+x86-64
+(rove:deftest native-crc32c-reference-table-comparison-preserves-array-semantics
+  (let* ((table (make-wal-crc32-table))
+         (boxed (map 'vector #'identity table))
+         (short (subseq table 0 255)))
+    (dolist (reference (list (copy-seq table) boxed short))
+      (let ((*wal-crc32c-reference-table* reference))
+        (rove:ok (eql (wal-crc32c-canonical-table-p table)
+                      (equalp table reference)))))))

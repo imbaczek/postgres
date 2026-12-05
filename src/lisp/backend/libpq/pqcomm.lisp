@@ -38,8 +38,8 @@
 (defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p)
   "Decode UTF-8 from the byte span [START, END) into a new string.
 BYTES must remain stable during decoding; the returned string owns its contents.
-A validated simple octet span uses the fast path only when all bytes are ASCII.
-Other inputs, including invalid spans, go through the SBCL UTF-8 decoder.
+Simple ASCII spans use the direct copy. Bounded compact spans can decode valid
+UTF-8 into a single allocation. SBCL handles invalid spans and other inputs.
 COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept it."
   (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
              (typep start 'fixnum)
@@ -50,7 +50,11 @@ COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept i
         (return-from bytes->string
           (%octet-span-copy-ascii bytes start limit
                                   (make-string (- limit start) :element-type
-                                               (if compact-ascii-p 'base-char 'character)))))))
+                                               (if compact-ascii-p 'base-char 'character)))))
+      (when (and compact-ascii-p (<= 0 start limit (length bytes))
+                 (<= (- limit start) 4096))
+        (let ((decoded (%decode-short-utf8-octets bytes start limit)))
+          (when decoded (return-from bytes->string decoded))))))
   (sb-ext:octets-to-string bytes :start start :end end :external-format :utf-8))
 
 ;;; ---- reading ----
@@ -69,55 +73,29 @@ COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept i
 (defun malformed-protocol-message (message)
   (ereport-fatal "08P01" message))
 
-(defun read-startup-packet (stream &optional (operation-wrapper #'funcall)
-                            &rest options)
+(defun read-startup-packet (stream &key before-body bypass-code)
   "Read an untyped startup packet and optionally classify its request code.
 
-BEFORE-BODY runs after the request code is read and before the rest of the
-packet. A packet whose code equals BYPASS-CODE skips BEFORE-BODY and returns T
-as a second value. Blocking reads stay outside OPERATION-WRAPPER."
-  (let ((before-body (getf options :before-body))
-        (bypass-code (getf options :bypass-code)))
-    (multiple-value-bind (lenb got) (read-exact-bytes stream 4)
-      (unless lenb
-        (if (zerop got)
-            (return-from read-startup-packet nil)
-            (funcall operation-wrapper
-                     (lambda ()
-                       (malformed-protocol-message
-                        "incomplete startup packet length")))))
-      (let ((len (bytes-to-u32 lenb 0)))
-        (unless (<= 8 len +max-startup-message-size+)
-          (funcall operation-wrapper
-                   (lambda ()
-                     (if (< len 8)
-                         (malformed-protocol-message
-                          "startup packet length is too short")
-                         (malformed-protocol-message
-                          "startup packet exceeds the size limit")))))
-        (multiple-value-bind (code-bytes code-got) (read-exact-bytes stream 4)
-          (unless code-bytes
-            (funcall operation-wrapper
-                     (lambda ()
-                       (if (zerop code-got)
-                           (malformed-protocol-message
-                            "incomplete startup packet body")
-                           (malformed-protocol-message
-                            "truncated startup packet body")))))
+BEFORE-BODY runs after reading the code except for BYPASS-CODE, which returns
+a true second value. Incomplete packets and invalid lengths close without a
+wire error, as in PostgreSQL's ProcessStartupPacket."
+  (flet ((reject (message)
+           (admin-log "~a" message)
+           (return-from read-startup-packet nil)))
+    (multiple-value-bind (length-bytes got) (read-exact-bytes stream 4)
+      (unless length-bytes
+        (when (plusp got) (reject "incomplete startup packet"))
+        (return-from read-startup-packet nil))
+      (let ((length (bytes-to-u32 length-bytes 0)))
+        (unless (<= 8 length +max-startup-message-size+)
+          (reject "invalid length of startup packet"))
+        (let ((code-bytes (read-exact-bytes stream 4)))
+          (unless code-bytes (reject "incomplete startup packet"))
           (let ((bypass-p (and bypass-code
                                (= (bytes-to-u32 code-bytes 0) bypass-code))))
-            (when (and before-body (not bypass-p))
-              (funcall before-body))
-            (multiple-value-bind (tail tail-got)
-                (read-exact-bytes stream (- len 8))
-              (unless tail
-                (funcall operation-wrapper
-                         (lambda ()
-                           (if (zerop tail-got)
-                               (malformed-protocol-message
-                                "incomplete startup packet body")
-                               (malformed-protocol-message
-                                "truncated startup packet body")))))
+            (when (and before-body (not bypass-p)) (funcall before-body))
+            (let ((tail (read-exact-bytes stream (- length 8))))
+              (unless tail (reject "incomplete startup packet"))
               (values (concatenate '(vector (unsigned-byte 8)) code-bytes tail)
                       bypass-p))))))))
 

@@ -726,7 +726,7 @@ The slot is dropped on every exit; a verified origin remains after cancellation.
            (lambda (directory)
              (if (rewind-readable-directory-p name)
                  (sb-posix:fstat (rewind-image-directory-fd name))
-                 (with-physical-image-input (stream (merge-pathnames name directory)
+                 (with-physical-image-input (stream (rewind-file-image-path name directory)
                                                     :element-type '(unsigned-byte 8)
                                                     :if-does-not-exist nil)
                    (when stream (sb-posix:fstat (sb-sys:fd-stream-fd stream)))))))))
@@ -805,24 +805,39 @@ The slot is dropped on every exit; a verified origin remains after cancellation.
            (ereport "55000" "logical slot state differs from the registered slot"))
          bytes)))))
 
-(defun sql-rewind-read-binary-file (name &optional (offset 0 ranged-p) length missing-ok)
-  (require-rewind-function-grant (if ranged-p :read-binary-file-range :read-binary-file))
+(defun rewind-file-image-path (name directory)
+  "Resolve an admitted file name through its held parent descriptor."
+  (let ((separator (position #\/ name)))
+    (if separator
+        (merge-pathnames (subseq name (1+ separator))
+                         (physical-image-fd-path
+                          (rewind-image-directory-fd (subseq name 0 separator))))
+        (merge-pathnames name directory))))
+
+(defun read-authorized-rewind-binary-file (grant name offset length missing-ok ranged-p)
+  "Read within the rewind file scope after checking the exact overload's grant."
+  (require-rewind-function-grant grant)
   (when (member +null+ (list name offset length missing-ok))
-    (return-from sql-rewind-read-binary-file +null+))
+    (return-from read-authorized-rewind-binary-file +null+))
   (unless ranged-p
     (let ((slot-name (patroni-slot-state-file-name name)))
       (when slot-name
-        (return-from sql-rewind-read-binary-file (sql-read-logical-slot-state slot-name)))))
+        (return-from read-authorized-rewind-binary-file
+          (handler-case (sql-read-logical-slot-state slot-name)
+            (pg-error (condition)
+              (if (and missing-ok (equal (pg-error-sqlstate condition) "58P01"))
+                  +null+
+                  (error condition))))))))
   (unless (rewind-readable-file-p name)
     (ereport "42501" "file is outside the rewind read scope"))
   (when (and ranged-p (minusp length))
     (ereport "22023" "requested length cannot be negative"))
   (call-with-rewind-file-image
    (lambda (directory)
-     (with-physical-image-input (stream (merge-pathnames name directory)
+     (with-physical-image-input (stream (rewind-file-image-path name directory)
                                         :element-type '(unsigned-byte 8) :if-does-not-exist nil)
        (unless stream
-         (if missing-ok (return-from sql-rewind-read-binary-file +null+)
+         (if missing-ok (return-from read-authorized-rewind-binary-file +null+)
              (ereport "58P01" "rewind source file does not exist")))
        (let* ((size (sb-posix:stat-size (sb-posix:fstat (sb-sys:fd-stream-fd stream))))
               (start (if (minusp offset) (+ size offset) offset))
@@ -836,6 +851,17 @@ The slot is dropped on every exit; a verified origin remains after cancellation.
              (ereport "58030" "could not seek rewind source file"))
            (let ((read (read-sequence result stream)))
              (if (= read count) result (subseq result 0 read)))))))))
+
+(defun sql-rewind-read-binary-file (name &optional (offset 0 ranged-p) length missing-ok)
+  (read-authorized-rewind-binary-file
+   (if ranged-p :read-binary-file-range :read-binary-file)
+   name offset length missing-ok ranged-p))
+
+(defun sql-rewind-read-binary-file-all-missing (name missing-ok)
+  (read-authorized-rewind-binary-file :read-binary-file-all-missing name 0 nil missing-ok nil))
+
+(defun sql-rewind-read-binary-file-off-len (name offset length)
+  (read-authorized-rewind-binary-file :read-binary-file-off-len name offset length nil t))
 
 (defun physical-backup-file-header-image (entry tag)
   (destructuring-bind (name size digest) entry

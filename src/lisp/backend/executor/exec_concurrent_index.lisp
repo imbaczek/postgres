@@ -22,13 +22,17 @@
         (when (eq (backend-state *backend*) :in-progress)
           (abort-transaction))))))
 
-(defun write-concurrent-index-state (database old new &optional logical-ast)
+(defun write-concurrent-index-state (database old new &optional logical-ast routine-bindings)
   "Replace the catalog object so admitted writers keep their original index state."
+  (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
+  (when logical-ast
+    (validate-index-build-logical-capture routine-bindings database))
   (let* ((indexes (database-indexes database))
          (name (pg-index-name old)))
     (unless (eq old (gethash name indexes))
       (error "concurrent index phase lost catalog ownership"))
     (when (and (pg-index-logical-visible-p old) (not (pg-index-logical-visible-p new)))
+      (check-stored-regclass-drop-dependencies database (list old))
       (check-no-dependent-view old (database-tables database)))
     (call-with-catalog-durability-rollback-under-lock
      (lambda () (setf (gethash name indexes) old))
@@ -45,7 +49,7 @@
            (after (logical-table-replica-identity table (substitute new old indexes :test #'eq))))
       (not (equal (sort before #'<) (sort after #'<))))))
 
-(defun publish-concurrent-index-state (database table old new logical-ast)
+(defun publish-concurrent-index-state (database table old new logical-ast &optional routine-bindings)
   "Keep old logical row keys ordered before the catalog event that changes them.
 When the identity changes, block new writers and drain those admitted under the
 old identity before publishing the event and replacement catalog object."
@@ -55,12 +59,12 @@ old identity before publishing the event and replacement catalog object."
          (with-schema-write-lock
            (flet ((publish ()
                     (with-logical-ddl-publication (logical-ast)
-                      (write-concurrent-index-state database old new logical-ast))))
+                      (write-concurrent-index-state database old new logical-ast routine-bindings))))
              (if (concurrent-index-identity-changes-p table old new)
                  (call-with-concurrent-index-writer-fence (pg-class-relfilenode table) #'publish)
                  (publish))))
          (with-write-catalog-locks
-           (write-concurrent-index-state database old new))))))
+           (write-concurrent-index-state database old new nil routine-bindings))))))
 
 (defun set-concurrent-drop-state (database table index &key dead)
   (let* ((new (copy-pg-index index))
@@ -92,6 +96,7 @@ old identity before publishing the event and replacement catalog object."
          (ensure-current-table table)
          (unless (eq index (lookup-index (pg-index-name index)))
            (error "concurrent index drop lost catalog ownership"))
+         (check-stored-regclass-drop-dependencies database (list index))
          (check-no-dependent-view index (database-tables database))
          (with-catalog-mutation-rollback (database)
            (drop-index* database (pg-index-name index))
@@ -146,14 +151,15 @@ old identity before publishing the event and replacement catalog object."
           (setf (pg-index-ready-p index) nil
                 (pg-index-logical-visible-p index) nil)
           (save-catalog :applied-logical-event-id nil)
-          index)))))
+          (values index (index-build-routine-bindings index)))))))
 
-(defun publish-concurrent-index-definition (database table index if-not-exists)
+(defun publish-concurrent-index-definition (database table index if-not-exists routine-bindings)
   (let ((published nil))
     (call-with-concurrent-index-phase
      (lambda ()
        (with-write-catalog-locks
          (ensure-current-table table)
+        (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
          (let ((name (pg-index-name index))
                (old-indexes (pg-class-indexes table)))
            (when (concurrent-index-name-available-p database name if-not-exists)
@@ -175,27 +181,27 @@ old identity before publishing the event and replacement catalog object."
         (wal-defer-relation-delete (pg-index-relfilenode index))
         (save-catalog :applied-logical-event-id nil)))))
 
-(defun install-concurrent-index-definition (database table index ast)
+(defun install-concurrent-index-definition (database table index ast routine-bindings)
   (let ((published nil))
     (unwind-protect
          (progn
            (btree-init (pg-index-relfilenode index))
            (setf published
                  (publish-concurrent-index-definition
-                  database table index (getf ast :if-not-exists))))
+                  database table index (getf ast :if-not-exists) routine-bindings)))
       (unless published
         (cleanup-unpublished-concurrent-index database index)))))
 
-(defun set-concurrent-create-state (database table index &optional logical-ast)
+(defun set-concurrent-create-state (database table index routine-bindings &optional logical-ast)
   (let ((new (copy-pg-index index)))
     (setf (pg-index-ready-p new) t)
     (when logical-ast
       (setf (pg-index-valid-p new) t
             (pg-index-logical-visible-p new) t))
-    (publish-concurrent-index-state database table index new logical-ast)
+    (publish-concurrent-index-state database table index new logical-ast routine-bindings)
     new))
 
-(defun run-concurrent-index-create (database table index ast)
+(defun run-concurrent-index-create (database table index ast routine-bindings)
   ;; Wait out writers that did not see the definition, build, then make writers
   ;; maintain the index.  After those using the unready state have finished,
   ;; validate against a fresh snapshot and drain older snapshots before making
@@ -213,7 +219,7 @@ old identity before publishing the event and replacement catalog object."
               (build-concurrent-index index table snapshot)
               snapshot)))
       (wal-test-pause :after-concurrent-index-build)
-      (setf index (set-concurrent-create-state database table index))
+      (setf index (set-concurrent-create-state database table index routine-bindings))
       (wal-test-pause :after-concurrent-index-ready)
       (wait-for-concurrent-index-users heap)
       (let ((reference
@@ -224,7 +230,7 @@ old identity before publishing the event and replacement catalog object."
                 snapshot)))
         (wal-test-pause :after-concurrent-index-validation)
         (wait-for-concurrent-index-snapshots reference)))
-    (set-concurrent-create-state database table index logical-ast)))
+    (set-concurrent-create-state database table index routine-bindings logical-ast)))
 
 (defun exec-create-index-concurrently (stream ast)
   (let* ((database (current-database))
@@ -232,9 +238,9 @@ old identity before publishing the event and replacement catalog object."
          (built nil))
     (check-index-key-count (or (getf ast :index-keys) (getf ast :columns)))
     (with-relation-maintenance-locks ((list (pg-class-relfilenode table)) :concurrent-index)
-      (let ((index (reserve-concurrent-index database table ast)))
-        (when (and index (install-concurrent-index-definition database table index ast))
-          (run-concurrent-index-create database table index ast)
+      (multiple-value-bind (index routine-bindings) (reserve-concurrent-index database table ast)
+        (when (and index (install-concurrent-index-definition database table index ast routine-bindings))
+          (run-concurrent-index-create database table index ast routine-bindings)
           (setf built t))))
     (unless built
       (send-notice stream

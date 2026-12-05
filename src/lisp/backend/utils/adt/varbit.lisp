@@ -40,6 +40,83 @@
                      (setf (char result index) character))))
       result)))
 
+(defun sql-bitwise-logical (operator left right)
+  "Combine equally sized bit strings, retaining their logical length."
+  (let ((operation (cond ((string= operator "&") :and)
+                         ((string= operator "|") :or)
+                         (t :xor)))
+        (length (length left)))
+    (unless (= length (length right))
+      (ereport "22026" "cannot ~a bit strings of different sizes" operation))
+    (map 'base-string
+         (lambda (a b)
+           (if (ecase operation
+                 (:and (and (char= a #\1) (char= b #\1)))
+                 (:or (or (char= a #\1) (char= b #\1)))
+                 (:xor (char/= a b)))
+               #\1 #\0))
+         left right)))
+
+(defun check-sql-bit-result-length (length)
+  "Reject bit-string results that cannot be represented in PostgreSQL."
+  (when (> length +sql-bit-max-input-length+)
+    (ereport "54000" "bit string length exceeds the maximum allowed (~d)" +sql-bit-max-input-length+)))
+
+(defun sql-bit-concat (left right)
+  "Join bit strings without padding between their logical boundaries."
+  (check-sql-bit-result-length (+ (length left) (length right)))
+  (concatenate 'base-string left right))
+
+(defun sql-bit-complement (bits)
+  (map 'base-string (lambda (bit) (if (char= bit #\0) #\1 #\0)) bits))
+
+(defun sql-bit-shift (bits count left-p)
+  "Shift a fixed-width bit string, reversing direction for a negative count."
+  (if (zerop count)
+      bits
+      (let* ((length (length bits))
+             (amount (min (abs count) length))
+             (result (make-string length :element-type 'base-char :initial-element #\0)))
+        (if (if (minusp count) (not left-p) left-p)
+            (replace result bits :start2 amount)
+            (replace result bits :start1 amount))
+        result)))
+
+(defun sql-bit-support-compare (left right)
+  "Compare the padded octets used by C bit_cmp without packing both strings."
+  (let* ((left-length (length left))
+         (right-length (length right))
+         (first (mismatch left right)))
+    (unless first
+      (return-from sql-bit-support-compare 0))
+    (let* ((start (logandc2 first 7))
+           (delta (when (< start (min left-length right-length))
+                    (loop for index from first below (+ start 8)
+                          for weight = (ash 128 (- start first)) then (ash weight -1)
+                          sum (- (if (and (< index left-length)
+                                          (char= (char left index) #\1)) weight 0)
+                                 (if (and (< index right-length)
+                                          (char= (char right index) #\1)) weight 0))))))
+      (if (and delta (not (zerop delta)))
+          delta
+          (signum (- left-length right-length))))))
+
+(defun pack-sql-bit-bytes (bits bytes start)
+  "Write MSB-first bits into a zero-initialized region."
+  (loop for bit across bits for index from 0
+        when (char= bit #\1)
+          do (setf (ldb (byte 1 (- 7 (logand index 7)))
+                        (aref bytes (+ start (ash index -3))))
+                   1))
+  bytes)
+
+(defun unpack-sql-bit-bytes (bytes start count)
+  "Decode COUNT bits from a bounds-checked payload, ignoring padding."
+  (let ((bits (make-string count :element-type 'base-char :initial-element #\0)))
+    (dotimes (index count bits)
+      (when (logbitp (- 7 (logand index 7)) (aref bytes (+ start (ash index -3))))
+        (setf (char bits index) #\1)))))
+
 (defun sql-bit-resize (bits typmod)
   "Explicit bit casts preserve leftmost bits and zero-pad on the right."
   (if (or (<= typmod 0) (= typmod (length bits))) bits

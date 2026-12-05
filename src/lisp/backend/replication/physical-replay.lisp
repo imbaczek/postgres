@@ -32,7 +32,10 @@ explicit NIL. Otherwise preserve the two-value interface."
                (physical-recovery-scan-stage store start state checkpoint next
                                              :stage-proven-p stage-proven-p :timeline timeline))
              (*physical-history-reset-forks* nil)
-             (removed (make-hash-table :test #'eql)))
+             (removed (make-hash-table :test #'eql))
+              (anchor-scope (physical-make-vacuum-anchor-scope store (lambda () (physical-recovery-resource-history store state))
+                                  (lambda () (getf state :timeline-policy))))
+              (*wal-recovery-vacuum-anchor-reader* nil))
         (when fact
           (unless (<= (getf fact :resource-lsn) start)
             (error "resource seed is newer than its replay position"))
@@ -53,6 +56,8 @@ explicit NIL. Otherwise preserve the two-value interface."
              (lambda (record raw)
                (when (> (wal-record-end record) end)
                  (error "resource proof boundary is not a complete terminal"))
+               (when (= (wal-record-type record) +wal-record-vacuum-pages+)
+                 (setf *wal-recovery-vacuum-anchor-reader* (funcall anchor-scope record timeline)))
                (if (= (wal-record-type record) +wal-record-end-of-recovery+)
                    (setf timeline (physical-history-cross-eor
                                    store record raw terminal timeline (and stage-proven-p next)))
@@ -411,6 +416,9 @@ Check resource limits after the durable terminal and its fact are published."
     (apply #'physical-replay-publish-progress record next-xid reservation source-xids
            (physical-replay-fact-arguments resource-fact fpw-fact logical-fact))
     (setf *catalog* catalog)
+    ;; Idle standby connections survive the closed replay admission gate.
+    (when (wal-catalog-terminal-type-p (wal-record-type record))
+      (incf *catalog-durable-generation*))
     (catalog-refresh-oldest-relfrozenxid)
     (wal-clear-page-cache))
   (when *physical-replay-test-hook*
@@ -466,12 +474,45 @@ Cold restart replay defers this check to startup admission."
                         :shortfalls (copy-tree shortfalls) :resume-requested nil))))
         (when *physical-resource-pause* :resource-paused)))))
 
+(defun physical-make-vacuum-anchor-reader (store timeline history limit-function
+                                            &optional (policy (getf *physical-recovery-state* :timeline-policy)))
+  "Read compact predecessors inside the replay owner's already validated receive store.
+The caller holds the store mutex through the outer replay traversal."
+  (let* ((floor (physical-store-floor-lsn store))
+         (reader
+           (wal-make-completed-page-anchor-reader
+            (lambda (visitor batch-start)
+              (block anchor-scan
+                (physical-store-validate-prefix
+                 store
+                 :on-record (lambda (record raw)
+                              (declare (ignore raw))
+                              (when (>= (wal-record-start record) batch-start)
+                                (when (> (wal-record-end record) (funcall limit-function))
+                                  (return-from anchor-scan nil))
+                                (unless (eq :permitted
+                                            (physical-recovery-policy-record-disposition store record policy))
+                                  (error "vacuum WAL predecessor crosses physical replay policy"))
+                                (physical-policy-check-record-owner
+                                 (wal-record-start record) (wal-record-end record) timeline history)
+                                (when (eq :stop (funcall visitor record))
+                                  (return-from anchor-scan nil))))))))))
+    (lambda (batch-start start end node fork block)
+      (unless (and (eq store *physical-receive-store*)
+                   (= floor (physical-store-floor-lsn store))
+                   (= timeline (physical-recovery-replay-timeline))
+                   (<= floor batch-start)
+                   (< batch-start start end)
+                   (<= end (funcall limit-function) (physical-store-flushed-lsn store)))
+        (error "vacuum WAL predecessor is outside authorized physical replay"))
+      (funcall reader batch-start start end node fork block))))
+
 (defun physical-replay-from (start-lsn)
   "Called only before listeners or under operation quiescence, with no old readers.
 Stop before the next record when a published terminal causes a resource pause."
   (physical-recovery-control-frontier *physical-recovery-state* start-lsn)
   (with-physical-replay-staging ()
-    (let ((next-xid *next-xid*)
+    (let* ((next-xid *next-xid*)
           (resource-fact (wal-copy-control-resource-fields (getf *physical-recovery-state* :source-resource-fact)))
           (fpw-fact (physical-fpw-copy-fact (getf *physical-recovery-state* :source-fpw-fact)))
           (logical-fact (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact)))
@@ -479,7 +520,10 @@ Stop before the next record when a published terminal causes a resource pause."
                               (physical-recovery-resource-history
                                *physical-receive-store* *physical-recovery-state*)))
           (source-xids (copy-tree (getf *physical-recovery-state* :source-xids)))
-          (reservation (copy-list (getf *physical-recovery-state* :source-reservation))))
+          (reservation (copy-list (getf *physical-recovery-state* :source-reservation)))
+          (anchor-scope (physical-make-vacuum-anchor-scope *physical-receive-store* resource-history
+                           (lambda () (getf *physical-recovery-state* :timeline-policy))))
+          (*wal-recovery-vacuum-anchor-reader* nil))
       (when (or fpw-fact logical-fact)
         (physical-replay-check-policy-seeds
          fpw-fact logical-fact (funcall resource-history) start-lsn (physical-recovery-replay-timeline)))
@@ -507,6 +551,8 @@ Stop before the next record when a published terminal causes a resource pause."
                        (physical-recovery-replay-timeline)
                        (physical-replay-resolve-boundary-history
                         resource-history record resource-fact fpw-fact logical-fact t)))
+                  (when (= (wal-record-type record) +wal-record-vacuum-pages+)
+                    (setf *wal-recovery-vacuum-anchor-reader* (funcall anchor-scope record (physical-recovery-replay-timeline))))
                   (wal-replay-record record)
                   (unless *wal-recovery-group-active*
                     (setf resource-fact candidate fpw-fact fpw-candidate logical-fact logical-candidate)

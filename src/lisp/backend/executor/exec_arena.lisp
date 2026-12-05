@@ -118,11 +118,14 @@ budget failure unwinds and releases storage before allocating the SQL error."
 
 (defun copy-query-sort-value (value)
   "Copy compound row data into the current allocation region.
+Packed sequences can be copied without visiting their immutable elements.
 Immutable scalar values are borrowed from the ordinary heap. This function
 is used only for heap-produced SQL rows and copies of those same rows;
 expression evaluation must never run in the arena. Arenas remain visible to
 SBCL's GC so borrowed heap scalars remain live and their pointers are updated."
   (cond
+    ((sql-oidvector-p value)
+     (make-sql-oidvector (copy-query-sort-value (sql-array-elements value))))
     ((sql-array-p value)
      (make-sql-array :element-type-id (copy-query-sort-value (sql-array-element-type-id value))
                      :elements (copy-query-sort-value (sql-array-elements value))
@@ -143,8 +146,10 @@ SBCL's GC so borrowed heap scalars remain live and their pointers are updated."
        head))
     ((stringp value) (copy-seq value))
     ((vectorp value)
-     (let ((copy (make-array (length value)
-                             :element-type (array-element-type value))))
-       (dotimes (index (length value) copy)
-         (setf (aref copy index) (copy-query-sort-value (aref value index))))))
+     (if (or (bit-vector-p value) (typep value '(vector (unsigned-byte 8))))
+         (copy-seq value)
+         (let ((copy (make-array (length value)
+                                 :element-type (array-element-type value))))
+           (dotimes (index (length value) copy)
+             (setf (aref copy index) (copy-query-sort-value (aref value index)))))))
     (t value)))

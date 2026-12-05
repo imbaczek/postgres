@@ -122,7 +122,7 @@
                                 collect (pg-column-attnum column)))))
       (values table columns attnums))))
 
-(defun exec-copy-from (stream ast)
+(defun exec-copy-from-body (stream ast)
   "Import text rows under one command and validate references before reporting success."
   (multiple-value-bind (table columns attnums) (copy-from-target ast)
     (let* ((prepared (prepare-dml-column-defaults
@@ -133,7 +133,7 @@
       (call-with-dml-subqueries
        prepared
        (lambda (table node xid)
-         (declare (ignore node xid))
+         (declare (ignore xid))
          (let ((child-probes (prepare-child-foreign-key-probes table)))
            (send-copy-in-response stream (length attnums))
            (map-copy-in-text-rows
@@ -161,8 +161,12 @@
                                              table child-probes row (list block off (backend-command-id *backend*)))
                                             references))))
                 (incf count))))
-           (check-foreign-key-child-references table references))))
+           (check-foreign-key-child-references table references)
+           (note-maintenance-changes node count 0 0))))
       count)))
+
+(defun exec-copy-from (stream ast)
+  (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast))))
 
 (defun exec-copy-to (stream ast)
   "Stream a SELECT plan's snapshot rows using C's default text COPY format."

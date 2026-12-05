@@ -2,50 +2,127 @@
 
 (in-package #:pg)
 
-(defun materialize-routine-set (source)
-  "Finish a FROM routine's body before exposing its first row."
-  (let ((spool nil) (store nil) (complete nil))
+(defun materialize-routine-set (produce)
+  "Finish a FROM routine's body before exposing its first row.
+PRODUCE transfers an independently owned SQL value to the spool on each call."
+  ;; EXEC_ITERATOR is loaded after this file.
+  (declare (notinline sql-iterator-next-after-poll))
+  (let ((spool nil) (store nil) (complete nil)
+        (output-owner *query-temp-cleanup-owner*)
+        (output-quota *query-temp-quota*))
     (unwind-protect
          (progn
-           (setf spool (make-query-row-spool))
-           (map-sql-iterator source
-                             (lambda (value)
-                               (query-row-spool-append spool value)
-                               nil))
+           (setf spool (make-compact-query-row-spool))
+           (flet ((spill (spool)
+                    ;; Retain the output file after the routine body owner closes.
+                    (unless output-owner
+                      (error "Query spill files must be created inside WITH-QUERY-TEMP-FILES"))
+                    (call-with-query-temp-owner output-owner
+                                                (lambda () (query-row-spool-spill spool)) nil)))
+             (declare (dynamic-extent #'spill))
+             (funcall produce
+                      (lambda (value)
+                        (let ((*query-temp-quota* output-quota))
+                          (query-row-spool-append spool value #'spill)))))
            (query-row-spool-seal spool)
-           (setf store (adopt-sealed-query-row-spool spool))
-           (let ((reader (make-query-replay-reader store)))
-             (prog1
-                 (make-sql-iterator (lambda () (sql-iterator-next reader))
-                                    (lambda () (close-query-replay-store store)))
-               (setf complete t))))
-      (unwind-protect (close-sql-iterator source)
-        (unless complete
-          (cond (store (close-query-replay-store store))
-                (spool
-                 (unwind-protect (close-query-row-spool spool)
-                   (when (query-row-spool-pathname spool)
-                     (delete-query-temp-file (query-row-spool-pathname spool)))))))))))
+           (prog1
+               (if (query-row-spool-pathname spool)
+                   (progn
+                     (sb-sys:without-interrupts
+                       (setf store (adopt-sealed-query-row-spool spool)))
+                     (let ((reader (make-query-replay-reader store)))
+                       (make-sql-iterator (lambda () (sql-iterator-next-after-poll reader))
+                                          (lambda () (close-query-replay-store store)))))
+                   ;; The body already detached each value. This reader alone
+                   ;; owns the private spool, so it can transfer rows as it pops them.
+                   (let ((rows (nreverse (shiftf (query-row-spool-rows spool) nil))))
+                     (make-sql-iterator
+                      (lambda () (when rows (values (pop rows) t)))
+                      (lambda () (setf rows nil)))))
+             (setf complete t)))
+      (unless complete
+        (cond (store (close-query-replay-store store))
+              (spool
+               (unwind-protect (close-query-row-spool spool)
+                 (when (query-row-spool-pathname spool)
+                   (delete-query-temp-file (query-row-spool-pathname spool))))))))))
+
+(defun make-integer-series-iterator (start finish &optional (step 1))
+  "Stream the inclusive integer range with PostgreSQL's NULL and step behavior."
+  (let ((present-p (not (member +null+ (list start finish step)))))
+    (when (and present-p (zerop step))
+      (ereport "22023" "step size cannot equal zero"))
+    (lambda ()
+      (if (and present-p (if (plusp step) (<= start finish) (>= start finish)))
+          (let ((value start))
+            ;; A successor beyond the input width is also beyond FINISH.
+            (incf start step)
+            (values value t))
+          (values nil nil)))))
+
+(defun make-numeric-series-iterator (start finish &optional (step 1))
+  "Stream exact numeric values, retaining the start scale and then the addition scale."
+  (when (member +null+ (list start finish step))
+    (return-from make-numeric-series-iterator (lambda () (values nil nil))))
+  (loop for value in (list start finish step)
+        for label in '("start value" "stop value" "step size")
+        when (sql-numeric-special-p value)
+          do (ereport "22023" "~a cannot be ~a" label
+                      (if (eq value :numeric-nan) "NaN" "infinity")))
+  (let* ((current (sql-numeric-rational start))
+         (stop (sql-numeric-rational finish))
+         (increment (sql-numeric-rational step))
+         (scale (max (sql-numeric-scale start) (sql-numeric-scale step)))
+         (factor (expt 10 scale))
+         (first-p t))
+    (when (zerop increment)
+      (ereport "22023" "step size cannot equal zero"))
+    (lambda ()
+      (if (if (plusp increment) (<= current stop) (>= current stop))
+          (let ((value (if first-p start (sql-numeric-result (* current factor) scale))))
+            (incf current increment)
+            (setf first-p nil)
+            (values value t))
+          (values nil nil)))))
+
+(defun make-array-unnest-iterator (array)
+  "Yield array elements in storage order, including SQL NULL elements."
+  (let* ((elements (if (eq array +null+) #() (sql-array-elements array)))
+         (index 0))
+    (lambda ()
+      (if (< index (length elements))
+          (values (aref elements (prog1 index (incf index))) t)
+          (values nil nil)))))
 
 (defun make-sql-set-function-iterator (call environment)
   (let* ((arguments (mapcar (lambda (argument) (eval-expr argument environment)) (third call)))
-         (iterator
-           (when (and (eq (first call) :set-func)
-                      (not (getf (cdddr call) :routine-signature)))
-             (scalar-builtin-iterator
-              (scalar-builtin-for-call (second call) arguments (first (third call)))))))
+         (properties (cdddr call))
+         (signature (getf properties :routine-signature))
+         (fixed-p (getf properties :bootstrap-fixed-p))
+         (builtin
+           (when (eq (first call) :set-func)
+             (cond (fixed-p (sql-native-procedure-by-oid (getf properties :bootstrap-routine-oid)))
+                   ((null signature)
+                    (executable-native-builtin (second call) arguments (first (third call)) call)))))
+         (iterator (when builtin (scalar-builtin-iterator builtin))))
     (cond ((eq (first call) :single-record)
-           (let ((value (eval-func (second call) arguments)) (pending t))
+           (let ((value (eval-func (second call) arguments (first (third call)) call)) (pending t))
              (lambda ()
                (if pending (progn (setf pending nil) (values value t))
                    (values nil nil)))))
-          ((getf (cdddr call) :routine-signature)
-           (let ((source (make-stored-routine-set-iterator
-                          (lookup-stored-routine-for-call call) arguments)))
-             (if (getf (cdddr call) :materialize-routine-set-p)
-                 (materialize-routine-set source)
-                 source)))
-          (iterator (apply iterator arguments))
+          (iterator
+           (let ((input (apply iterator arguments)))
+             ;; A bootstrap replacement can enter a stored FROM plan, whose
+             ;; owner closes SQL iterators rather than bare pull functions.
+             (if (and fixed-p (functionp input))
+                 (make-sql-iterator input)
+                 input)))
+          ((and signature (not fixed-p))
+           (make-stored-routine-set-iterator
+            (lookup-stored-routine-for-call call signature) arguments
+            (getf properties :materialize-routine-set-p)
+            (getf properties :routine-input-collation)
+            (getf properties :expected-record-fields)))
           (t (ereport "0A000" "unsupported set-returning function ~a" (second call))))))
 
 (defun project-set-row-origins (origins input-width output-width)
@@ -85,11 +162,12 @@ ATTEMPT-FUNCTION lets fused projection advance sets in target-list order."
       (dotimes (index width) (step-set index)))
     (when any-row-p values)))
 
-(defun project-append-row (coercions environment input-origins)
-  "Apply one UNION ALL arm's coercions and return its owned output row and origins."
+(defun project-append-row (coercions environment input-origins &optional arm-index)
+  "Apply an append arm's coercions, optionally tagging its owned row for a set operation."
   (let* ((width (length coercions))
-         (values (make-array width))
-         (origins (and *datum-origin-capture* (make-array width :initial-element nil))))
+         (size (if arm-index (1+ width) width))
+         (values (make-array size))
+         (origins (and *datum-origin-capture* (make-array size :initial-element nil))))
     (loop for expression in coercions for i from 0
           do (multiple-value-bind (value origin)
                  (if *datum-origin-capture*
@@ -97,13 +175,14 @@ ATTEMPT-FUNCTION lets fused projection advance sets in target-list order."
                      (values (eval-expr expression environment) nil))
                (setf (aref values i) value)
                (when origins (setf (aref origins i) origin))))
+    (when arm-index (setf (aref values width) arm-index))
     (values (cons values values) origins)))
 
 (defun simple-datum-origin-plan-p (node &optional relations iterator-p worktable seen)
   "Recognize plans whose execution retains detached row origins."
   (case (first node)
     ((:result :seq-scan :index-scan) t)
-    ((:filter :project :project-set :limit :window-input)
+    ((:filter :project :project-set :limit :window-input :set-op)
      (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen))
     ((:sort :top-n)
      (simple-datum-origin-plan-p
@@ -111,7 +190,7 @@ ATTEMPT-FUNCTION lets fused projection advance sets in target-list order."
       relations iterator-p worktable seen))
     (:window
      (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen))
-    ((:hash-distinct :sorted-distinct) (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen))
+    ((:hash-distinct :sorted-distinct :distinct-on :hash-distinct-on) (simple-datum-origin-plan-p (third node) relations iterator-p worktable seen))
     (:append
      (every (lambda (arm)
               (simple-datum-origin-plan-p (second arm) relations iterator-p worktable seen))
@@ -193,6 +272,23 @@ Expressions wrapping a set result must remain in a separate projection."
               (funcall walk (getf (nth (1- slot) targets) :expr))
               t)))))
    expression))
+
+(defun postponable-sort-project-set (node child &optional distinct-node)
+  "Return the ProjectSet, input width and calls when sort keys can run first."
+  (when (and (not (and distinct-node (eql (fourth distinct-node) 0)))
+             (member (first node) '(:sort :top-n))
+             (eq (first child) :project) (eq (first (third child)) :project-set))
+    (let* ((set-node (third child))
+           (width (fourth set-node))
+           (calls (second set-node))
+           (targets (second child))
+           (call-count (length calls)))
+      (when (and (integerp width) (not (minusp width)) calls
+                 (notany (lambda (entry)
+                           (project-set-expression-dependent-p
+                            (car entry) width call-count targets))
+                         (second node)))
+        (values set-node width calls)))))
 
 (defun sort-projection-deferred-slots (node child)
   "Choose volatile targets to evaluate after sorting in either executor.

@@ -1,0 +1,189 @@
+name: pg-lisp client compatibility
+
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'configure*'
+      - 'config/**'
+      - 'GNUmakefile.in'
+      - '.github/workflows/pg-lisp-client.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'configure*'
+      - 'config/**'
+      - 'GNUmakefile.in'
+      - '.github/workflows/pg-lisp-client.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  client-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check free space on the build and test filesystems
+        shell: bash
+        run: |
+          python3 src/lisp/t/interop/test_disk_space.py \
+            "$GITHUB_WORKSPACE/sbcl-source" "$RUNNER_TEMP/pg-c-build" \
+            "$RUNNER_TEMP/pg-lisp-cache" /tmp
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y bison flex iproute2 liblz4-1 postgresql-client-16 python3-venv sbcl
+      - name: Check out the qualified SBCL revision
+        uses: actions/checkout@v6
+        with:
+          repository: sbcl/sbcl
+          ref: ab08801404d5a2546d741fbb8517e390a8d324e6
+          fetch-depth: 0
+          path: sbcl-source
+          persist-credentials: false
+      - name: Build SBCL
+        working-directory: sbcl-source
+        run: |
+          sh make.sh --prefix="$RUNNER_TEMP/sbcl"
+          sh install.sh --prefix="$RUNNER_TEMP/sbcl"
+          printf 'SBCL=%s/sbcl/bin/sbcl\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'XDG_CACHE_HOME=%s/pg-lisp-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the C PostgreSQL reference
+        run: |
+          mkdir "$RUNNER_TEMP/pg-c-build"
+          cd "$RUNNER_TEMP/pg-c-build"
+          "$GITHUB_WORKSPACE/configure" --without-icu --without-readline --without-zlib \
+            --prefix="$RUNNER_TEMP/pg-c"
+          make -j"$(nproc)"
+          make install
+      - name: Compile pg-lisp before starting readiness timers
+        shell: bash
+        run: |
+          src/lisp/t/compile.sh 2>&1 | tee "$RUNNER_TEMP/pg-lisp-build.log"
+          src/lisp/pg-lisp.sh --version 2>&1 | tee -a "$RUNNER_TEMP/pg-lisp-build.log"
+      - name: Run Common Lisp regex tests
+        shell: bash
+        run: |
+          "$SBCL" --no-userinit --non-interactive --eval '(require :asdf)' \
+            --eval '(asdf:load-asd (truename "src/lisp/pg-are/pg-are.asd"))' \
+            --eval '(asdf:test-system "pg-are")' 2>&1 | tee "$RUNNER_TEMP/pg-lisp-regex.log"
+      - name: Install pinned Python clients
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pg-client-venv"
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -m pip install \
+            'psycopg2-binary==2.9.11' 'psycopg[binary]==3.2.9'
+      - name: Run the paired client matrix
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/client-capabilities.py \
+            --require-parity --psql "$RUNNER_TEMP/pg-c/bin/psql" \
+            --owned-c-bin "$RUNNER_TEMP/pg-c/bin" --output "$RUNNER_TEMP/pg-client-evidence" \
+            2>&1 | tee "$RUNNER_TEMP/pg-client-matrix.log"
+      - name: Run the paired client matrix with psql 16
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/client-capabilities.py \
+            --require-parity --psql /usr/lib/postgresql/16/bin/psql \
+            --owned-c-bin "$RUNNER_TEMP/pg-c/bin" --output "$RUNNER_TEMP/pg-client-16-evidence" \
+            2>&1 | tee "$RUNNER_TEMP/pg-client-16-matrix.log"
+      - name: Run paired extended-protocol checks
+        shell: bash
+        run: |
+          artifacts="$RUNNER_TEMP/pg-wire/postgresql-reference-and-pg-lisp-owned-server-artifacts"
+          mkdir -p "$artifacts"
+          TMPDIR="$artifacts" \
+            PYTHON="$RUNNER_TEMP/pg-client-venv/bin/python" \
+            PG_C_BINDIR="$RUNNER_TEMP/pg-c/bin" PSQL="$RUNNER_TEMP/pg-c/bin/psql" \
+            src/lisp/t/defaults-checks-aggregates.sh 2>&1 | tee "$RUNNER_TEMP/pg-wire/wire.log"
+      - name: Run paired DML and RETURNING portals
+        shell: bash
+        run: |
+          artifacts="$RUNNER_TEMP/pg-dml/postgresql-reference-and-pg-lisp-owned-server-artifacts"
+          mkdir -p "$artifacts"
+          TMPDIR="$artifacts" \
+            PYTHON="$RUNNER_TEMP/pg-client-venv/bin/python" \
+            PG_C_BINDIR="$RUNNER_TEMP/pg-c/bin" PSQL="$RUNNER_TEMP/pg-c/bin/psql" \
+            src/lisp/t/dml.sh 2>&1 | tee "$RUNNER_TEMP/pg-dml/dml.log"
+      - name: Run suspended portal lifecycle and spill checks
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/pg-portals"
+          TMPDIR="$RUNNER_TEMP/pg-portals" \
+            PYTHON="$RUNNER_TEMP/pg-client-venv/bin/python" PSQL="$RUNNER_TEMP/pg-c/bin/psql" \
+            src/lisp/t/portal-lifecycle.sh 2>&1 | tee "$RUNNER_TEMP/pg-portals/portals.log"
+      - name: Run paired window functions and spill checks
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/pg-windows"
+          TMPDIR="$RUNNER_TEMP/pg-windows" \
+            PYTHON="$RUNNER_TEMP/pg-client-venv/bin/python" \
+            PG_C_BINDIR="$RUNNER_TEMP/pg-c/bin" PSQL="$RUNNER_TEMP/pg-c/bin/psql" \
+            src/lisp/t/windows.sh 2>&1 | tee "$RUNNER_TEMP/pg-windows/windows.log"
+      - name: Run transactional catalog and routine recovery checks
+        shell: bash
+        run: |
+          artifacts="$RUNNER_TEMP/pg-catalog"
+          mkdir "$artifacts"
+          # Keep the protected Unix-domain socket below its pathname limit.
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/test_disk_space.py /tmp
+          catalog_workspace=$(mktemp -d /tmp/pg-catalog.XXXXXX)
+          trap 'rm -rf -- "$catalog_workspace"' EXIT
+          TMPDIR=$catalog_workspace
+          export TMPDIR
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -u src/lisp/t/transactional-catalog.py \
+            --server-log "$artifacts/server.log" 2>&1 | tee "$artifacts/catalog.log"
+      - name: Run autovacuum and freeze checks
+        shell: bash
+        run: |
+          artifacts="$RUNNER_TEMP/pg-maintenance"
+          mkdir "$artifacts"
+          "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/test_disk_space.py /tmp
+          maintenance_workspace=$(mktemp -d /tmp/pg-maintenance.XXXXXX)
+          TMPDIR=$maintenance_workspace
+          export TMPDIR
+          collect_server_logs() {
+            local archive_status=0
+            (cd "$maintenance_workspace" && find . -name '*.log' -type f -exec cp --parents -t "$artifacts" -- {} +) || archive_status=$?
+            rm -rf -- "$maintenance_workspace"
+            return "$archive_status"
+          }
+          trap collect_server_logs EXIT
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -u src/lisp/t/autovacuum-freeze.py \
+            2>&1 | tee "$artifacts/freeze.log"
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -u src/lisp/t/autovacuum-freeze.py \
+            --check-reloptions-with "$RUNNER_TEMP/pg-c/bin" 2>&1 | tee "$artifacts/reloptions.log"
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -u src/lisp/t/autovacuum-freeze.py \
+            --check-spill-lz4-promotion 2>&1 | tee "$artifacts/spill-lz4-promotion.log"
+      - name: Check segmented and unsigned index cleanup against C PostgreSQL
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pg-client-venv/bin/python" -u src/lisp/t/vacuum-performance.py \
+            --postgres-bin "$RUNNER_TEMP/pg-c/bin" --samples 1 --rows 501 \
+            --case segmented_text --case segmented_bytea --case unsigned64_multi_index \
+            --checkpoint-before-vacuum --freeze --repeat-freeze --measure-wal \
+            2>&1 | tee "$RUNNER_TEMP/pg-maintenance/segmented-index.log"
+      - name: Upload test reports and traces
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pg-lisp-client-evidence
+          path: |
+            ${{ runner.temp }}/pg-client-evidence
+            ${{ runner.temp }}/pg-client-16-evidence
+            ${{ runner.temp }}/pg-lisp-build.log
+            ${{ runner.temp }}/pg-lisp-regex.log
+            ${{ runner.temp }}/pg-client-matrix.log
+            ${{ runner.temp }}/pg-client-16-matrix.log
+            ${{ runner.temp }}/pg-wire/wire.log
+            ${{ runner.temp }}/pg-wire/**/pg-defaults-checks-aggregates.*/*.log
+            ${{ runner.temp }}/pg-dml/dml.log
+            ${{ runner.temp }}/pg-dml/**/pg-dml.*/*.log
+            ${{ runner.temp }}/pg-portals/portals.log
+            ${{ runner.temp }}/pg-portals/pg-portal-lifecycle.*/*.log
+            ${{ runner.temp }}/pg-windows/windows.log
+            ${{ runner.temp }}/pg-windows/pg-windows.*/*.log
+            ${{ runner.temp }}/pg-catalog/*.log
+            ${{ runner.temp }}/pg-maintenance/**/*.log

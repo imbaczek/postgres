@@ -2,7 +2,63 @@
 
 (in-package #:pg)
 
-(defun make-table-definition (database name columns)
+(defun catalog-not-null-constraint-name (table-name column-name suffix)
+  "Fit the generated constraint name in NAMEDATALEN-1 UTF-8 bytes."
+  (let* ((label (if (zerop suffix) "not_null" (format nil "not_null~d" suffix)))
+         (available (- 63 2 (length label)))
+         (table-bytes (length (string->bytes table-name)))
+         (column-bytes (length (string->bytes column-name))))
+    (loop while (> (+ table-bytes column-bytes) available)
+          do (if (> table-bytes column-bytes) (decf table-bytes) (decf column-bytes)))
+    (format nil "~a_~a_~a"
+            (sql-name-input table-name table-bytes)
+            (sql-name-input column-name column-bytes) label)))
+
+(defun catalog-set-column-not-null (table column required-p &optional name reserved-names
+                              (database (and *backend* (current-database))))
+  "Keep the column's enforcement flag and durable constraint identity in sync."
+  (setf (pg-column-notnull column) required-p)
+  (cond
+    ((not required-p) (setf (pg-column-not-null-constraint column) nil))
+    ((not (pg-column-not-null-constraint column))
+     (let* ((used (lambda (candidate)
+                    (or (some (lambda (peer)
+                                (equal candidate (getf (pg-column-not-null-constraint peer) :name)))
+                              (pg-class-columns table))
+                        (find candidate (pg-class-checks table)
+                              :key (lambda (check) (getf check :name)) :test #'equal)
+                        (find candidate (pg-class-foreign-keys table)
+                              :key #'pg-foreign-key-name :test #'equal)
+                        (and (or database (and *backend* (backend-catalog-transaction *backend*)))
+                             (some (lambda (index)
+                                     (and (pg-index-constraint-owned-p index)
+                                          (equal candidate (pg-index-name index))))
+                                   (table-indexes table database))))))
+            (chosen (or name
+                        (loop for suffix from 0
+                              for candidate = (catalog-not-null-constraint-name
+                                               (pg-class-name table) (pg-column-name column) suffix)
+                              unless (or (member candidate reserved-names :test #'equal)
+                                         (funcall used candidate))
+                                return candidate))))
+       (when (funcall used chosen)
+         (ereport "42710" "constraint ~s already exists" chosen))
+       (setf (pg-column-not-null-constraint column)
+             (list :oid (allocate-oid) :name chosen)))))
+  column)
+
+(defun column-definition-collation-oid (definition)
+  "Resolve an explicit column collation. NIL lets older catalogs use the type default."
+  (when (getf definition :collation)
+    (destructuring-bind (name schema) (getf definition :collation)
+      (let ((oid (resolve-sql-collation name schema))
+            (type (getf definition :type)))
+        (when (zerop (sql-type-collation-oid type))
+          (ereport "42804" "collations are not supported by type ~a"
+                   (sql-format-type-name type -1)))
+        oid))))
+
+(defun make-table-definition (database name columns &optional autovacuum-options reserved-names)
   "Reserve a table identity and build its metadata before creating storage."
   (dolist (definition columns)
     (let ((sequence (getf definition :default-sequence-name)))
@@ -11,25 +67,36 @@
           (ereport "42P01" "sequence ~s does not exist" sequence))
         (unless (member (getf definition :type) '(:int4 :int8))
           (ereport "42804" "sequence default requires an integer column")))))
-  (let ((oid (allocate-oid)))
-    (make-pg-class
-     :oid oid :name name :relfilenode oid :relfrozenxid (next-full-xid)
-     :columns (coerce
-               (loop for definition in columns for attnum from 1
-                     collect (make-pg-column
-                              :name (getf definition :name)
-                              :type (getf definition :type)
-                              :typmod (getf definition :typmod)
-                              :attnum attnum
-                              :notnull (getf definition :notnull)
-                              :default-sequence-name (getf definition :default-sequence-name)))
-               'vector))))
+  (let* ((oid (allocate-oid))
+         (table (make-pg-class
+                 :oid oid :name name :relfilenode oid :relfrozenxid (oldest-xmin)
+                 :autovacuum-options autovacuum-options
+                 :columns (coerce
+                           (loop for definition in columns for attnum from 1
+                                 collect (make-pg-column
+                                          :name (getf definition :name)
+                                          :type (getf definition :type)
+                                          :typmod (getf definition :typmod)
+                                          :attnum attnum
+                                          :collation-oid (column-definition-collation-oid definition)
+                                          :notnull (getf definition :notnull)
+                                          :default-sequence-name (getf definition :default-sequence-name)))
+                           'vector))))
+    (loop for definition in columns
+          for column across (pg-class-columns table)
+          when (pg-column-notnull column)
+            do (let ((name (getf definition :notnull-name)))
+                 (when (and name (> (count name reserved-names :test #'equal) 1))
+                   (ereport "42710" "constraint ~s already exists" name))
+                 (catalog-set-column-not-null table column t name reserved-names database)))
+    table))
 
-(defun create-table* (db name columns &optional reserved-names)
+(defun create-table* (db name columns &optional reserved-names autovacuum-options
+                                                (not-null-reserved-names reserved-names))
   "COLUMNS is a list of plists with :name :type :typmod :notnull :primary,
 :unique, and :nulls-not-distinct. Returns the new pg-class."
   (check-new-relation-name db name)
-  (let* ((class (make-table-definition db name columns))
+  (let* ((class (make-table-definition db name columns autovacuum-options not-null-reserved-names))
          (cols (pg-class-columns class)))
     (setf (gethash name (database-tables db)) class)
     (handler-case
@@ -41,7 +108,7 @@
                 for col across cols
                 do (cond
                      ((getf def :primary)
-                      (setf (pg-column-notnull col) t)
+                      (catalog-set-column-not-null class col t)
                       (setf (pg-index-valid-p
                              (create-index*
                               db

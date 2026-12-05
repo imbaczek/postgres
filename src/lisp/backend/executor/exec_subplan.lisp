@@ -10,16 +10,23 @@
              (zerop (getf prepared :aggregate-count 0))
              (not (getf prepared :set-functions))
              (not (getf prepared :windows))
-             (or (null (getf prepared :limit)) (<= 1 (getf prepared :limit) +int8-max+)))
+             (not (getf prepared :offset))
+             (or (null (getf prepared :limit))
+                 (and (integerp (getf prepared :limit))
+                      (<= 1 (getf prepared :limit) +int8-max+))))
     (setf (getf prepared :targets) nil
           (getf prepared :order) nil
           (getf prepared :distinct) nil
+          (getf prepared :distinct-on-indices) nil
+          (getf prepared :explicit-order-count) nil
           (getf prepared :group-keys) nil
           (getf prepared :aggregate-p) nil
-          (getf prepared :limit) nil))
+          (getf prepared :limit) nil
+          (getf prepared :with-ties-p) nil))
   prepared)
 
 (defun plan-expression-subqueries (prepared)
+  "Plan subqueries in this query's own expressions. SELECT arms plan their own."
   (let ((descriptors nil))
     (labels ((visit (form walk)
                (case (first form)
@@ -30,14 +37,9 @@
                     (pushnew descriptor descriptors :test #'eq))
                   (values nil t))))
              (expression (form)
-               (some-local-plan-expression #'visit form))
-             (query (state)
-               (when (getf state :set-operation)
-                 (query (getf state :left))
-                 (query (getf state :right)))
-               (visit-prepared-query-local-expressions #'expression state)))
+               (some-local-plan-expression #'visit form)))
       (declare (dynamic-extent #'visit #'expression))
-      (query prepared))
+      (visit-prepared-query-local-expressions #'expression prepared))
     (setf (getf prepared :sublinks) (nreverse descriptors)))
   (dolist (descriptor (getf prepared :sublinks))
     (let ((child (sql-subplan-prepared descriptor)))
@@ -95,7 +97,7 @@
 ;; worktable-dependent results are additionally scoped to its generation.
 (defun subquery-cache-for (descriptor)
   "Return the dependency owner's cache, additionally scoped by worktable generation."
-  (when (member (sql-subplan-kind descriptor) '(:scalar :exists :array))
+  (when (member (sql-subplan-kind descriptor) '(:scalar :exists :array :multi-assignment))
     (let* ((depths (sql-subplan-depths descriptor))
            (owner (cond ((null depths) *subquery-result-cache*)
                         ((member 1 depths) nil)
@@ -113,6 +115,20 @@
 (defun copy-owned-datum-origin (origin)
   (when origin
     (aref (datum-origins-from-spill (datum-origins-for-spill (vector origin))) 0)))
+
+(defvar *multi-assignment-row-results* nil)
+
+(defun eval-sublink-result (expression environment)
+  "Read one field from the result shared by a row assignment's destinations."
+  (let ((descriptor (second expression))
+        (index (getf (cddr expression) :output-index)))
+    (if index
+        (let ((row (or (cdr (assoc descriptor *multi-assignment-row-results*))
+                       (let ((value (eval-subquery-expression descriptor environment)))
+                         (push (cons descriptor value) *multi-assignment-row-results*)
+                         value))))
+          (if (eq row +null+) +null+ (aref row index)))
+        (eval-subquery-expression descriptor environment))))
 
 (defun eval-subquery-expression (descriptor environment)
   (let* ((cache (subquery-cache-for descriptor))
@@ -133,7 +149,7 @@
            (frame (make-subquery-parameter-frame environment :copy-p t))
            (found nil)
            (origin nil)
-           (result (case kind (:all t) (:scalar +null+) (t nil)))
+           (result (case kind (:all t) ((:scalar :multi-assignment) +null+) (t nil)))
            (array (when (eq kind :array) (make-array 0 :adjustable t :fill-pointer 0))))
       (reconcile-query-plan-access-paths plan registered)
       (let ((*subquery-outer-frames* (cons frame caller-frames))
@@ -148,9 +164,12 @@
                 (check-for-interrupts)
                 (case kind
                   (:exists (setf result t) :stop)
-                  (:scalar
+                  ((:scalar :multi-assignment)
                    (when found (ereport "21000" "more than one row returned by a subquery used as an expression"))
-                   (setf found t result (copy-subquery-value (aref (car row) 0))
+                   (setf found t
+                         result (if (eq kind :scalar)
+                                    (copy-subquery-value (aref (car row) 0))
+                                    (map 'simple-vector #'copy-subquery-value (car row)))
                          origin (and *datum-origin-capture* *query-row-origins*
                                      (copy-owned-datum-origin (aref *query-row-origins* 0))))
                    nil)

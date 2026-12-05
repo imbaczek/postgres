@@ -19,6 +19,8 @@
 
 (defun get-current-xid ()
   "Return the backend's XID, allocating and publishing one to it if needed."
+  (when (backend-role-changes *backend*)
+    (ereport "0A000" "role changes cannot share a transaction with data or other catalog changes"))
   (or (backend-xid *backend*) (assign-xid *backend*)))
 
 (defvar *recovery-reader-xid-counter* 0)
@@ -210,7 +212,10 @@ so no interrupt can discard the owner of a virtual ID or its relation locks."
     (setf (backend-deferred-foreign-key-checks b) nil
           (backend-foreign-key-constraint-modes b) nil
           (backend-savepoints b) nil
-          (backend-heap-undo-log b) nil)
+          (backend-virtual-relation-reads b) nil
+          (backend-heap-undo-log b) nil
+          (backend-maintenance-changes b) nil
+          (backend-maintenance-aborted-changes b) nil)
     (when (backend-logical-spool b)
       (close-logical-spool (backend-logical-spool b))
       (setf (backend-logical-spool b) nil))
@@ -236,6 +241,9 @@ so no interrupt can discard the owner of a virtual ID or its relation locks."
           (backend-dirty-relations b) '()
           (backend-role-changes b) nil
           (backend-catalog-transaction b) nil
+          (backend-portal-routine-catalog b) nil
+          (backend-portal-routine-accept-pending-p b) nil
+          (backend-last-invoked-routine-descriptor b) nil
           (backend-wal-obligation b) nil
           (backend-logical-change-bytes b) 0)
     (set-backend-state b :idle))
@@ -246,9 +254,15 @@ so no interrupt can discard the owner of a virtual ID or its relation locks."
 (defun prepare-backend-portal-transaction-end (backend &optional commit-p)
   ;; Retire portals before transaction resources; incomplete cleanup prevents
   ;; commit, while abort can continue with the remaining cleanup paths.
+  (when (and commit-p (fboundp 'prepare-extended-holdable-portals))
+    (handler-case (funcall 'prepare-extended-holdable-portals backend)
+      (error (condition)
+        (unless (fatal-error-p condition) (abort-transaction))
+        (error condition))))
   (when (fboundp 'extended-clear-portals-for-backend)
     (let ((pending (funcall 'extended-clear-portals-for-backend backend
-                            :discard-observations-p (not commit-p))))
+                            :discard-observations-p (not commit-p)
+                            :retain-pending-hold-p commit-p)))
       (when (and pending commit-p)
         (ereport "58030" "query execution cleanup remains incomplete"))))
   (values))
@@ -262,6 +276,8 @@ On commit, retire the saved settings snapshot; abort leaves it for whole-table u
       ;; Portal resources retire before COMMIT enters WAL or ABORT releases XID locks.
       (session-finish-transaction-settings commit-p)
       (when commit-p
+        (when (fboundp 'publish-extended-held-portals)
+          (funcall 'publish-extended-held-portals backend))
         (setf (backend-settings-transaction-start backend) nil))))
   (values))
 
@@ -503,6 +519,7 @@ Run outside publication locks, clean up the transaction, then handle the outcome
                             (validate-wal-commit-receipt
                              receipt accepted xid source end durable-end wal-ready-at-entry-p
                              local-durability)
+                            (publish-maintenance-changes b t)
                             (setf outcome (wait-for-committed-wal-obligation
                                            b obligation (commit-policy-remote-wait policy)))
                             (setf completion-safe t))
@@ -528,6 +545,8 @@ Run outside publication locks, clean up the transaction, then handle the outcome
         (when (backend-xid b)
           (when (= (clog-get (backend-xid b)) +clog-in-progress+)
             (clog-set (backend-xid b) +clog-aborted+ :fsync t))
+          (when (= (clog-get (backend-xid b)) +clog-aborted+)
+            (publish-maintenance-changes b nil))
           (release-xid (backend-xid b)))
         (finish-backend-transaction b nil))))
   (values))
@@ -552,10 +571,12 @@ Run outside publication locks, clean up the transaction, then handle the outcome
 A backend that vanishes mid-transaction must not leave its XID in
 *active-xids*; otherwise another session waiting on a conflicting unique
 key would block forever, and aborted heap changes would never be
-reclaimable."
+reclaimable. Idle maintenance readers must also release their virtual XID
+and relation registrations."
   (when *backend*
     (unwind-protect
          (when (or (backend-xid *backend*)
+                   (backend-virtual-reader-xid *backend*)
                    (not (eq (backend-state *backend*) :idle)))
            (abort-transaction))
       (wal-cleanup-backend-physical-slots *backend*))))

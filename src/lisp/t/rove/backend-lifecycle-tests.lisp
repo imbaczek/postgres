@@ -1,6 +1,82 @@
 ;;;; Isolated backend lifecycle regression.
 (in-package #:pg)
 
+(rove:deftest vacuum-clog-cache-keys-terminal-status-by-full-xid
+  (let* ((raw-reader (symbol-function 'clog-get))
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (old-xid 42)
+         (new-xid (+ old-xid +xid-cycle+))
+         (new-status +clog-in-progress+)
+         (reads nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'clog-get)
+                 (lambda (xid)
+                   (push xid reads)
+                   (if (= xid old-xid) +clog-aborted+ new-status)))
+           (rove:ok (= (clog-get-for-visibility old-xid) +clog-aborted+))
+           (rove:ok (= (clog-get-for-visibility new-xid) +clog-in-progress+))
+           (setf new-status +clog-committed+)
+           (rove:ok (= (clog-get-for-visibility new-xid) +clog-committed+))
+           (rove:ok (= (clog-get-for-visibility old-xid) +clog-aborted+))
+           (rove:ok (= (clog-get-for-visibility new-xid) +clog-committed+))
+           (rove:ok (equal reads (list new-xid new-xid old-xid))
+                    "Both hot statuses are cached, without aliasing equal low XID bits")
+           (rove:ok (= (clog-get-for-visibility 43) +clog-committed+))
+           (rove:ok (= (clog-get-for-visibility 44) +clog-committed+))
+           (rove:ok (= (clog-get-for-visibility new-xid) +clog-committed+))
+           (rove:ok (equal reads (list 44 43 new-xid new-xid old-xid))
+                    "The hashed pair survives eviction from the hot pairs")
+           (rove:ok (= (clog-get-for-visibility old-xid) +clog-aborted+))
+           (rove:ok (eql (first reads) old-xid)
+                    "A collision does not reuse a status from a different epoch"))
+      (setf (symbol-function 'clog-get) raw-reader))))
+
+(rove:deftest xid-abort-status-recheck-after-release
+  (let ((status-reader (symbol-function 'clog-get-for-visibility))
+        (active-reader (symbol-function 'xid-active-p)))
+    (unwind-protect
+         (loop for (statuses active expected)
+                 in (list (list (list +clog-aborted+) nil t)
+                          (list (list +clog-committed+) nil nil)
+                          (list (list +clog-in-progress+) t nil)
+                          (list (list +clog-in-progress+ +clog-committed+) nil nil)
+                          (list (list +clog-in-progress+ +clog-aborted+) nil t)
+                          (list (list +clog-in-progress+ +clog-in-progress+) nil t)
+                          (list (list +clog-in-progress+ 3) nil nil))
+               do (setf (symbol-function 'xid-active-p) (constantly active)
+                        (symbol-function 'clog-get-for-visibility)
+                        (lambda (xid)
+                          (declare (ignore xid))
+                          (assert statuses)
+                          (pop statuses)))
+                  (rove:ok (eql (xid-aborted-p 100) expected))
+                  (rove:ok (null statuses)))
+      (setf (symbol-function 'clog-get-for-visibility) status-reader
+            (symbol-function 'xid-active-p) active-reader))))
+
+(rove:deftest vacuum-removes-aborted-inserts-across-horizon
+  (let ((status-reader (symbol-function 'clog-get-for-visibility))
+        (active-reader (symbol-function 'xid-active-p)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'clog-get-for-visibility)
+                 (lambda (xid)
+                   (case xid
+                     ((102 105) +clog-aborted+)
+                     ((103 104) +clog-in-progress+)
+                     (otherwise +clog-committed+)))
+                 (symbol-function 'xid-active-p)
+                 (lambda (xid) (member xid '(103 105))))
+           (rove:ok (tuple-prunable-p 102 0 100) "aborted insert newer than horizon")
+           (rove:ok (not (tuple-prunable-p 103 0 100)) "active insert is protected")
+           (rove:ok (tuple-prunable-p 104 0 100) "crash-left insert is removable")
+           (rove:ok (not (tuple-prunable-p 105 0 100)) "abort published before XID release")
+           (rove:ok (not (tuple-prunable-p 98 100 100)) "delete at horizon is protected")
+           (rove:ok (tuple-prunable-p 98 99 100) "older committed delete is removable"))
+      (setf (symbol-function 'clog-get-for-visibility) status-reader
+            (symbol-function 'xid-active-p) active-reader))))
+
 (rove:deftest test-unregister-backend-clears-query-state
     (let* ((backend (make-backend))
            (*live-operation-backend-query-tokens*
@@ -138,21 +214,58 @@
              (rove:ok (reload-request-p +reload-request-configuration+)))
         (close-query-execution-owner owner))))
 
-(rove:deftest query-owner-close-inside-callback-does-not-save-state
-    (let ((owner (make-query-execution-owner)) (closed 0))
+(rove:deftest query-owner-resumes-current-and-older-binding-layouts
+  (dolist (older-layout-p '(nil t))
+    (let* ((*query-parameter-values* :outer)
+           (owner (make-query-execution-owner
+                   :bindings (list (cons '*query-parameter-values* :saved)))))
       (unwind-protect
            (progn
-             (call-with-query-execution-owner
-              owner (lambda ()
-                      (make-sql-iterator (lambda () (values nil nil))
-                                         (lambda () (incf closed)))
-                      (close-query-execution-owner owner)
-                      (setf *subquery-result-cache* (make-hash-table :test #'eq))))
-             (rove:ok (= closed 1))
-             (rove:ok (query-execution-owner-closed-p owner))
-             (rove:ok (null (query-execution-owner-bindings owner)))
-             (rove:ok (close-query-execution-owner owner)))
-        (close-query-execution-owner owner))))
+             (when older-layout-p
+               (setf (query-execution-owner-bindings owner)
+                     (reverse (query-execution-owner-bindings owner))))
+             (rove:ok
+              (equal (multiple-value-list
+                      (call-with-query-execution-owner
+                       owner (lambda ()
+                               (values *query-parameter-values*
+                                       (setf *query-parameter-values* :updated)))))
+                     '(:saved :updated)))
+             (rove:ok (eq *query-parameter-values* :outer))
+             (rove:ok
+              (eq (catch 'exit-pull
+                    (call-with-query-execution-owner
+                     owner (lambda ()
+                             (let ((previous *query-parameter-values*))
+                               (setf *query-parameter-values* :unwound)
+                               (throw 'exit-pull previous)))))
+                  :updated))
+             (rove:ok (eq *query-parameter-values* :outer))
+             (rove:ok
+              (eq (call-with-query-execution-owner
+                   owner (lambda () *query-parameter-values*))
+                  :unwound)))
+        (close-query-execution-owner owner)))))
+
+(rove:deftest query-owner-close-inside-callback-does-not-save-state
+  (let* ((owner (make-query-execution-owner))
+         (cache-entry (assoc '*subquery-result-cache* (query-execution-owner-bindings owner)))
+         (original-cache (cdr cache-entry))
+         (closed 0))
+    (unwind-protect
+         (progn
+           (call-with-query-execution-owner
+            owner (lambda ()
+                    (make-sql-iterator (lambda () (values nil nil))
+                                       (lambda () (incf closed)))
+                    (close-query-execution-owner owner)
+                    (setf *subquery-result-cache* (make-hash-table :test #'eq))))
+           (rove:ok (= closed 1))
+           (rove:ok (query-execution-owner-closed-p owner))
+           (rove:ok (null (query-execution-owner-bindings owner)))
+           (rove:ok (eq (cdr cache-entry) original-cache))
+           (rove:ok (close-query-execution-owner owner)))
+      (close-query-execution-owner owner))))
 
 (rove:deftest query-owner-failed-closer-retains-snapshot-and-census
     (let ((*active-snapshot-set* (make-hash-table :test #'eq))
@@ -252,6 +365,58 @@
              (rove:ok (null (query-execution-owner-backend owner)))
              (rove:ok (zerop *active-snapshots*)))
         (close-query-execution-owner owner))))
+
+(rove:deftest savepoint-setting-restore-refreshes-backend-state
+  (let* ((*backend* (make-backend :settings (make-hash-table :test #'equal)))
+         (settings (backend-settings *backend*)))
+    (session-set-application-name "outer")
+    (session-set-resource-setting "temp_file_limit" "64kB")
+    (setf (gethash '(:source "synchronous_commit") settings) nil)
+    (let ((quota (backend-query-temp-quota *backend*))
+          (bindings (session-capture-savepoint-settings settings)))
+      (session-set-application-name "inner" t)
+      (session-set-synchronous-commit "off" t)
+      (session-set-resource-setting "temp_file_limit" "0" t)
+      (rove:ok (zerop (query-temp-quota-limit quota)))
+      (rove:ok (equal "inner" (backend-application-name *backend*)))
+      (session-restore-savepoint-settings *backend* bindings)
+      (rove:ok (= 65536 (query-temp-quota-limit quota)))
+      (rove:ok (equal "outer" (backend-application-name *backend*)))
+      (rove:ok (equal '(nil t)
+                      (multiple-value-list (gethash '(:source "synchronous_commit") settings))))
+      (rove:ok (not (nth-value 1 (gethash "synchronous_commit" settings))))
+      (rove:ok (not (nth-value 1 (gethash '(:local "temp_file_limit") settings)))))))
+
+(rove:deftest savepoint-setting-restore-accepts-pre-reload-bindings
+  (let* ((*backend* (make-backend :settings (make-hash-table :test #'equal)))
+         (settings (backend-settings *backend*)))
+    (session-set-application-name "outer")
+    (let ((bindings (list (list "application_name"
+                                (session-capture-raw-binding settings "application_name")
+                                nil))))
+      (session-set-application-name "inner" t)
+      (session-restore-savepoint-settings *backend* bindings)
+      (rove:ok (equal "outer" (backend-application-name *backend*)))
+      (rove:ok (not (nth-value 1 (gethash '(:local "application_name") settings)))))))
+
+(rove:deftest savepoint-settings-capture-first-change-at-each-level
+  (let* ((*backend* (make-backend :settings (make-hash-table :test #'equal)))
+         (outer (make-backend-savepoint :session-setting-bindings :deferred))
+         (middle (make-backend-savepoint :session-setting-bindings :deferred))
+         (inner (make-backend-savepoint :session-setting-bindings :deferred)))
+    (session-set-application-name "initial")
+    (setf (backend-savepoints *backend*) (list middle outer))
+    (session-restore-savepoint-settings *backend* :deferred)
+    (rove:ok (eq :deferred (backend-savepoint-session-setting-bindings outer)))
+    (session-set-application-name "middle" t)
+    (rove:ok (eq (backend-savepoint-session-setting-bindings outer)
+                 (backend-savepoint-session-setting-bindings middle)))
+    (push inner (backend-savepoints *backend*))
+    (session-set-application-name "inner")
+    (session-restore-savepoint-settings *backend* (backend-savepoint-session-setting-bindings inner))
+    (rove:ok (equal "middle" (backend-application-name *backend*)))
+    (session-restore-savepoint-settings *backend* (backend-savepoint-session-setting-bindings outer))
+    (rove:ok (equal "initial" (backend-application-name *backend*)))))
 
 (rove:deftest query-owner-quota-includes-ordinary-scopes
     (let* ((*backend* (make-backend))
@@ -353,7 +518,8 @@
                                     :validate t :if-does-not-exist :ignore))))
 
 (defun call-with-select-portal-test (function)
-  (let* ((*backend* (make-backend :explicit t))
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :explicit t))
          (*extended-query-state* (extended-query-state-for-backend *backend*))
          (*active-snapshot-set* (make-hash-table :test #'eq))
          (*active-snapshots* 0)
@@ -718,6 +884,188 @@ DROP VIEW IF EXISTS v, w CASCADE")
         (rove:ok (equal '(81) dependencies))
         (rove:ok (equal '((81 1) (81 2)) attributes)))))
 
+(rove:deftest sql-routine-select-binder-retains-object-and-argument-identities
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :database "routine_bind"))
+         (database (make-database :oid 80 :name "routine_bind"))
+         (base (make-pg-class :oid 81 :name "base" :relfilenode 91
+                              :columns (vector (make-pg-column :attnum 1 :name "n" :type :int4))))
+         (routine (make-pg-routine :oid 83 :schema "public" :name "bound"
+                                   :argument-types '(:int4) :argument-names '("delta")
+                                   :result-type :int4))
+         (seed (make-pg-routine :oid 84 :schema "public" :name "seed"
+                               :language :sql :source "SELECT 1" :result-type :int4))
+         (statement (first (parse-statements
+                            "CREATE FUNCTION bound(delta int) RETURNS int BEGIN ATOMIC
+                             SELECT nextval('counter'), seed();
+                             SELECT n + delta FROM base;
+                             END"))))
+    (setf (gethash "routine_bind" (catalog-databases *catalog*)) database
+          (gethash "base" (database-tables database)) base
+          (gethash (pg-routine-signature seed) (database-routines database)) seed
+          (gethash "counter" (database-sequences database)) (make-pg-sequence :oid 82 :name "counter"))
+    (let* ((body (bind-sql-routine-body routine (getf statement :sql-body)))
+           (bound (second (second (pg-sql-routine-body-syntax body))))
+           (found nil))
+      (rove:ok (equal '(81) (pg-sql-routine-body-relation-dependencies body)))
+      (rove:ok (equal '((81 1 :int4 -1)) (pg-sql-routine-body-attribute-dependencies body)))
+      (rove:ok (equal '(82) (pg-sql-routine-body-sequence-dependencies body)))
+      (rove:ok (equal '(84) (pg-sql-routine-body-routine-dependencies body)))
+      (map-view-query-syntax
+       (lambda (node)
+         (when (equal node '(:parameter 1 :routine-argument-name "delta")) (setf found t))
+         node)
+       bound)
+      (rove:ok found))
+    (let* ((body (bind-sql-routine-body routine '(:return (:column nil "delta"))))
+           (return (first (second (pg-sql-routine-body-syntax body)))))
+      (rove:ok (eq :return (getf return :type)))
+      (rove:ok (equal '(:parameter 1 :routine-argument-name "delta")
+                      (getf (first (getf (getf return :query) :targets)) :expr))))
+    (rove:ok (equal "42P13"
+                    (handler-case
+                        (progn
+                          (bind-sql-routine-body routine '(:return (:cast (:const "x") :text -1)))
+                          nil)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))))
+
+(rove:deftest sql-routine-dml-binder-retains-target-source-and-attributes
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :database "routine_bind"))
+         (database (make-database :oid 80 :name "routine_bind"))
+         (*sql-routine-parse-context* (make-pg-routine :name "bound"
+                                                      :argument-types '(:int4)
+                                                      :argument-names '("delta")))
+         (*query-parameter-types* #(:int4))
+         (statement (first (parse-statements
+                            "INSERT INTO dest(n) SELECT n + delta FROM src RETURNING dest.n"))))
+    (setf (gethash "routine_bind" (catalog-databases *catalog*)) database)
+    (loop for (name oid) in '(("src" 81) ("dest" 82))
+          do (setf (gethash name (database-tables database))
+                   (make-pg-class :oid oid :name name :relfilenode (+ oid 10)
+                                  :columns (vector (make-pg-column :attnum 1 :name "n" :type :int4)
+                                                   (make-pg-column :attnum 2 :name "untouched" :type :text)))))
+    (multiple-value-bind (prepared bound relations attributes) (analyze-bound-routine-dml statement)
+      (declare (ignore prepared))
+      (rove:ok (= (view-relation-reference-oid (getf bound :table)) 82))
+      (rove:ok (equal (sort relations #'<) '(81 82)))
+      (rove:ok (and (= (length attributes) 2)
+                    (member '(81 1 :int4 -1) attributes :test #'equal)
+                    (member '(82 1 :int4 -1) attributes :test #'equal)))
+      (let ((found nil))
+        (map-view-query-syntax
+         (lambda (node)
+           (when (equal node '(:parameter 1)) (setf found t))
+           node)
+         bound)
+        (rove:ok found)))
+    (dolist (sql '("UPDATE dest SET n = src.n + delta FROM src WHERE dest.n = src.n"
+                   "DELETE FROM dest USING src WHERE dest.n = src.n + delta"))
+      (multiple-value-bind (prepared bound relations attributes)
+          (analyze-bound-routine-dml (first (parse-statements sql)))
+        (declare (ignore prepared))
+        (rove:ok (= (view-relation-reference-oid (getf bound :table)) 82))
+        (rove:ok (equal (sort relations #'<) '(81 82)))
+        (rove:ok (and (= (length attributes) 2)
+                      (member '(81 1 :int4 -1) attributes :test #'equal)
+                      (member '(82 1 :int4 -1) attributes :test #'equal))
+                 (format nil "~a attributes: ~s" sql attributes))))))
+
+(rove:deftest bound-routine-dml-target-resolves-by-oid
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :database "routine_bind"))
+         (database (make-database :oid 80 :name "routine_bind"))
+         (column (make-pg-column :attnum 1 :name "n" :type :int4 :typmod -1))
+         (renamed (make-pg-class :oid 81 :name "renamed" :columns (vector column)))
+         (replacement (make-pg-class :oid 82 :name "original" :columns (vector column)))
+         (reference (make-view-relation-reference :oid 81 :name "original"
+                                                  :attributes '((1 "n" :int4 -1)))))
+    (setf (gethash "routine_bind" (catalog-databases *catalog*)) database
+          (gethash "renamed" (database-tables database)) renamed
+          (gethash "original" (database-tables database)) replacement)
+    (rove:ok (eq renamed (lookup-sql-user-relation reference)))
+    (let ((changed (copy-pg-column column)))
+      (setf (pg-column-name changed) "other"
+            (pg-class-columns renamed) (vector changed))
+      (rove:ok (equal "0A000"
+                      (handler-case (progn (lookup-sql-user-relation reference) nil)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))
+    (remhash "renamed" (database-tables database))
+    (rove:ok (null (lookup-sql-user-relation reference)))))
+
+(rove:deftest bound-view-retains-native-scalar-overloads-through-catalog-codec
+  (let* ((*catalog* (make-catalog))
+         (*backend* (make-backend :database "view_test"))
+         (query (first (parse-statements
+                        "SELECT substring('alphabet'::text, 2), pg_backend_pid(),
+                                format('%s', 'value'), jsonb_build_object(), jsonb_build_array(2),
+                                width_bucket(2, ARRAY[1, 3]), unnest(ARRAY[1, 2])")))
+         (bindings nil))
+    (setf (gethash "view_test" (catalog-databases *catalog*))
+          (make-database :oid 80 :name "view_test"))
+    (multiple-value-bind (prepared bound relations attributes sequences routines) (analyze-view-query query)
+      (declare (ignore prepared relations attributes sequences))
+      (rove:ok (null routines))
+      (let* ((view (make-pg-view-definition :query bound))
+             (loaded (view-definition-from-sexp (view-definition-to-sexp view))))
+        (map-view-query-syntax
+         (lambda (node) node) (pg-view-definition-query loaded)
+         (lambda (node copy)
+           (when (and (consp node) (eq (first node) :func))
+             (push (cons (second node) (getf (cdddr node) :view-routine-binding)) bindings))
+           copy))
+        (rove:ok (equal (cdr (assoc "substring" bindings :test #'equal)) '(:native-scalar :text :int4)))
+        (dolist (expected '(("pg_backend_pid" :native-scalar)
+                            ("format" :native-scalar :text :variadic-any)
+                            ("jsonb_build_object" :native-scalar)
+                            ("jsonb_build_array" :native-scalar :variadic-any)
+                            ("width_bucket" :native-scalar :anycompatible :anycompatiblearray)
+                            ("unnest" :native-scalar :anyarray)))
+          (rove:ok (equal (assoc (car expected) bindings :test #'equal) expected)))))
+    (let* ((raw (list :func "substring" '((:const "alphabet") (:const "2"))
+                      :view-routine-binding '(:native-scalar :text :int4)))
+           (call (analyze-scalar-call-site raw nil)))
+      (rove:ok (equal (eval-expr call #()) "lphabet")))))
+
+(rove:deftest bound-view-retains-native-aggregate-window-oids-through-catalog-codec
+  (let ((*catalog* (make-catalog))
+        (*backend* (make-backend :database "view_test")))
+    (setf (gethash "view_test" (catalog-databases *catalog*))
+          (make-database :oid 80 :name "view_test"))
+    (dolist (test '(("SELECT count(*)" "count" 2803)
+                    ("SELECT count(*) OVER ()" "count" 2803)
+                    ("SELECT count(7) OVER ()" "count" 2147)
+                    ("SELECT row_number() OVER ()" "row_number" 3100)
+                    ("SELECT array_agg(7)" "array_agg" 2335)
+                    ("SELECT array_agg(ARRAY[7])" "array_agg" 4053)))
+      (destructuring-bind (sql name oid) test
+        (multiple-value-bind (prepared bound relations attributes sequences routines)
+            (analyze-view-query (first (parse-statements sql)))
+          (declare (ignore prepared relations attributes sequences))
+          (rove:ok (null routines))
+          (let* ((view (make-pg-view-definition :query bound))
+                 (loaded (view-definition-from-sexp (view-definition-to-sexp view)))
+                 (bindings nil))
+            (map-view-query-syntax
+             #'identity (pg-view-definition-query loaded)
+             (lambda (node copy)
+               (when (and (consp node) (eq (first node) :func) (equal (second node) name))
+                 (push (getf (cdddr node) :view-routine-binding) bindings))
+               copy))
+            (rove:ok (equal bindings (list (list :native-aggregate-window oid))))))))))
+
+(rove:deftest native-set-execution-requires-the-saved-signature
+  (let* ((legacy '(:set-func "generate_series"
+                    ((:const 2 :type :int4) (:const 3 :type :int4))
+                    :type :int4 :typmod -1))
+         (bound (append legacy '(:builtin-argument-types (:int4 :int4))))
+         (unavailable (append legacy '(:builtin-argument-types (:int2 :int2)))))
+    (dolist (call (list bound legacy))
+      (let ((next (make-sql-set-function-iterator call #())))
+        (rove:ok (equal (multiple-value-list (funcall next)) '(2 t)))
+        (rove:ok (equal (multiple-value-list (funcall next)) '(3 t)))))
+    (rove:ok (rove:signals (make-sql-set-function-iterator unavailable #()) 'pg-error))))
+
 (rove:deftest page-visibility-cache-does-not-hide-tuple-state
     (dolist (base '(0 #xf0000000))
       (let* ((*next-xid* (+ base 110))
@@ -737,6 +1085,32 @@ DROP VIEW IF EXISTS v, w CASCADE")
           (rove:ok (null (funcall reader (* 2 width) delete-xid)))
           (let ((*next-xid* (1+ *next-xid*)))
             (rove:ok (funcall reader 0 nil)))))))
+
+(rove:deftest scan-terminal-status-cache-preserves-page-visibility
+  (let* ((*next-xid* 110)
+         (columns (vector (make-pg-column :type :int4)))
+         (snapshot (make-snapshot-struct :xmin 102 :xmax *next-xid* :xip '(102) :curcid 2))
+         (cache (make-clog-terminal-status-cache))
+         (read-status (symbol-function 'clog-get))
+         (reads nil))
+    (flet ((visible (xmin xmax)
+             (let* ((tuple (form-heap-tuple #(7) columns xmin xmax 0 0 1))
+                    (reader (make-heap-page-visibility-reader tuple snapshot cache)))
+               (funcall reader 0 nil))))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'clog-get)
+                   (lambda (xid)
+                     (push xid reads)
+                     (if (= xid 103) +clog-aborted+ +clog-committed+)))
+             (rove:ok (visible 100 0))
+             (rove:ok (not (visible 100 101)))
+             (rove:ok (visible 100 0))
+             (rove:ok (not (visible 102 0)))
+             (rove:ok (not (visible 103 0)))
+             (rove:ok (not (visible 103 0)))
+             (rove:ok (equal (reverse reads) '(100 101 103))))
+        (setf (symbol-function 'clog-get) read-status)))))
 
 (rove:deftest inline-text-projection-reads-canonical-join-key
     (dolist (layout '(((:int4 :varchar) 1 0 -17 -17)

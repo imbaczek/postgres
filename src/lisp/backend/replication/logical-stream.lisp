@@ -322,13 +322,18 @@ Discard the cursor after a read error; the stream may have advanced."
                :reader logical-utf8-characters)
    (size :initform 0 :accessor logical-utf8-size)))
 
+(defun logical-emit-utf8-span (stream string start end)
+  "Count a bounded UTF-8 block after the sink accepts it."
+  (let ((octets (sb-ext:string-to-octets string :start start :end end :external-format :utf-8))
+        (buffer (logical-utf8-buffer stream)))
+    (when buffer
+      (logical-write-octets buffer octets))
+    (incf (logical-utf8-size stream) (length octets))))
+
 (defun logical-flush-utf8-output (stream)
   (let ((characters (logical-utf8-characters stream)))
     (unless (zerop (length characters))
-      (let ((octets (sb-ext:string-to-octets characters :external-format :utf-8)))
-        (incf (logical-utf8-size stream) (length octets))
-        (when (logical-utf8-buffer stream)
-          (logical-write-octets (logical-utf8-buffer stream) octets)))
+      (logical-emit-utf8-span stream characters 0 (length characters))
       (setf (fill-pointer characters) 0))))
 
 (defmethod sb-gray:stream-write-char ((stream logical-utf8-output-stream) character)
@@ -337,6 +342,28 @@ Discard the cursor after a read error; the stream may have advanced."
     (when (= (length characters) (array-total-size characters))
       (logical-flush-utf8-output stream)))
   character)
+
+(defmethod sb-gray:stream-write-string ((stream logical-utf8-output-stream) string
+                                        &optional (start 0) end)
+  ;; Subclasses can validate characters or check limits in STREAM-WRITE-CHAR.
+  (unless (eq (class-of stream) (load-time-value (find-class 'logical-utf8-output-stream)))
+    (return-from sb-gray:stream-write-string (call-next-method)))
+  (let* ((end (or end (length string)))
+         (characters (logical-utf8-characters stream))
+         (capacity (array-total-size characters)))
+    (loop while (< start end)
+          do (let* ((used (fill-pointer characters))
+                    (count (min (- capacity used) (- end start)))
+                    (next (+ start count)))
+               (if (and (zerop used) (= count capacity))
+                   (logical-emit-utf8-span stream string start next)
+                   (let ((filled (+ used count)))
+                     (setf (fill-pointer characters) filled)
+                     (replace characters string :start1 used :start2 start :end2 next)
+                     (when (= filled capacity)
+                       (logical-flush-utf8-output stream))))
+               (setf start next))))
+  string)
 
 (defun logical-write-jsonb-u32 (buffer value)
   "Count canonical UTF-8 bytes, then emit them in bounded blocks."
@@ -421,7 +448,12 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
      (unless (sql-jsonb-p value) (error "invalid jsonb logical row value"))
      (logical-write-u8 buffer 17)
      (logical-write-jsonb-u32 buffer value))
-    ((eq type :bytea)
+    ((eq type :inet)
+      (let ((payload (heap-encode-inet-payload value)))
+        (logical-write-u8 buffer 25)
+        (logical-write-u8 buffer (length payload))
+        (logical-write-octets buffer payload)))
+     ((eq type :bytea)
      (check-type value (vector (unsigned-byte 8)))
      (logical-write-u8 buffer 15)
      (logical-write-u32 buffer (length value))
@@ -570,7 +602,8 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
       (decf remaining count))))
 
 (defun logical-encode-change (change &optional (buffer (make-array 0 :element-type '(unsigned-byte 8)
-                                                                     :adjustable t :fill-pointer 0)))
+                                                                     :adjustable t :fill-pointer 0))
+                                              event-payload-writer)
   (logical-validate-change-publications change)
   (logical-validate-unchanged-toast change)
   (let ((*sql-varlena-array-element-reserver* (logical-array-element-reserver))
@@ -586,7 +619,9 @@ remain distinct. Bytea uses tag 15 followed by a u32 length and raw octets."
       (when (and (eq (logical-change-kind change) :truncate)
                  (not (eq (logical-change-publication-selection change) :unknown)))
         (logical-write-publication-selection buffer (logical-change-publication-selection change)))
-      (logical-write-string-u32 buffer (logical-change-event-payload change))
+      (if event-payload-writer
+          (funcall event-payload-writer buffer)
+          (logical-write-string-u32 buffer (logical-change-event-payload change)))
       (return-from logical-encode-change buffer))
     ;; Row format 5 carries a publication-selection presence flag and supports
     ;; the unchanged external value marker.
@@ -960,7 +995,9 @@ revalidated by this codec."
                ((and *logical-event-lease* (eq cursor (logical-event-lease-cursor *logical-event-lease*)))
                 (logical-make-event-slice cursor length type))
                (t (logical-read-octets cursor length)))))
-      (23 (unless (eq type :uuid) (error "logical value tag does not match its column type"))
+      (25 (unless (eq type :inet) (error "logical value tag does not match its column type"))
+        (heap-decode-inet-payload (logical-read-octets cursor (logical-read-u8 cursor))))
+       (23 (unless (eq type :uuid) (error "logical value tag does not match its column type"))
        (sql-uuid-from-octets (logical-read-octets cursor +sql-uuid-size+)))
       (22 (unless (eq type :bool) (error "logical value tag does not match its column type"))
        (case (logical-read-u8 cursor)
@@ -1029,6 +1066,50 @@ revalidated by this codec."
                       (when (consp (car node)) (push (cons nil (car node)) pending))))))
     t))
 
+(defun logical-ddl-autovacuum-options-p (options)
+  "Accept only the typed table options emitted by CREATE TABLE and ALTER TABLE SET."
+  (or (null options)
+      (and (logical-proper-nonempty-list-p options)
+           (evenp (length options))
+           (let ((seen nil))
+             (loop for (key value) on options by #'cddr
+                   always (and (not (member key seen))
+                               (progn (push key seen) t)
+                               (case (or (car (rassoc key +toast-autovacuum-option-keys+)) key)
+                                 (:autovacuum_enabled (member value '(nil t)))
+                                 (:autovacuum_freeze_max_age
+                                  (and (integerp value) (<= 100000 value 2000000000)))
+                                 ((:autovacuum_vacuum_scale_factor :autovacuum_vacuum_insert_scale_factor)
+                                  (and (floatp value) (<= 0 value 100)))
+                                 ((:autovacuum_vacuum_threshold :autovacuum_vacuum_max_threshold
+                                   :autovacuum_vacuum_insert_threshold)
+                                  (and (integerp value)
+                                       (<= (if (member key '(:autovacuum_vacuum_threshold :toast.autovacuum_vacuum_threshold)) 0 -1)
+                                           value 2147483647))))))))))
+
+(defun logical-alter-table-replay-fields (ast)
+  (declare (special +autovacuum-table-option-keys+))
+  (when (stringp (getf ast :table))
+    (case (getf ast :action)
+      (:alter-column-type
+       (when (and (stringp (getf ast :column))
+                  (member (getf ast :target-type) '(:int4 :int8))
+                  (eql (getf ast :target-typmod) -1)
+                  (or (null (getf ast :using)) (logical-proper-nonempty-list-p (getf ast :using))))
+         '(:type :table :action :column :target-type :target-typmod :using)))
+      (:set-autovacuum-options
+       (let ((options (getf ast :autovacuum-options)))
+         (when (and options (logical-ddl-autovacuum-options-p options))
+           '(:type :table :action :autovacuum-options))))
+      (:reset-autovacuum-options
+       (let ((keys (getf ast :autovacuum-options)))
+         (when (and (logical-proper-nonempty-list-p keys)
+                    (every (lambda (key)
+                             (or (rassoc key +toast-autovacuum-option-keys+)
+                                 (member key +autovacuum-table-option-keys+)))
+                           keys))
+           '(:type :table :action :autovacuum-options)))))))
+
 (defun logical-transaction-ddl-ast-p (ast)
   "Check the statement kind, fields and object names before staging a replay operation."
   (when (and (logical-proper-nonempty-list-p ast)
@@ -1037,8 +1118,10 @@ revalidated by this codec."
     (let ((allowed
             (case (getf ast :type)
               (:create-table
-               (when (and (stringp (getf ast :name)) (logical-proper-nonempty-list-p (getf ast :columns)))
-                 '(:type :name :columns :constraints :if-not-exists)))
+               (when (and (stringp (getf ast :name))
+                          (logical-proper-nonempty-list-p (getf ast :columns))
+                          (logical-ddl-autovacuum-options-p (getf ast :autovacuum-options)))
+                 '(:type :name :columns :constraints :if-not-exists :autovacuum-options)))
               (:create-index
                (let ((columns (getf ast :columns)) (keys (getf ast :index-keys)))
                  (when (and (stringp (getf ast :name)) (stringp (getf ast :table))
@@ -1049,15 +1132,7 @@ revalidated by this codec."
                             (member (getf ast :nulls-not-distinct) '(nil t)))
                    '(:type :name :table :columns :index-keys :predicate :unique
                      :if-not-exists :concurrently :nulls-not-distinct))))
-              (:alter-table
-               (when (and (eq (getf ast :action) :alter-column-type)
-                          (stringp (getf ast :table))
-                          (stringp (getf ast :column))
-                          (member (getf ast :target-type) '(:int4 :int8))
-                          (eql (getf ast :target-typmod) -1)
-                          (or (null (getf ast :using))
-                              (logical-proper-nonempty-list-p (getf ast :using))))
-                 '(:type :table :action :column :target-type :target-typmod :using)))
+              (:alter-table (logical-alter-table-replay-fields ast))
               ((:drop-table :drop-index)
                (let ((names (getf ast :names)))
                  (when (and (logical-proper-nonempty-list-p names) (every #'stringp names))

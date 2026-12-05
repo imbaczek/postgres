@@ -832,7 +832,7 @@ and after FUNCTION and preserve its values.  Unwind releases only an acquired ga
                  (when (plusp (hash-table-count *live-operation-parked*))
                    *live-operation-park-generation*)))))
         (multiple-value-bind (owners owner-generation)
-            (query-execution-owner-reload-state)
+            (query-execution-owner-reload-state t)
           (cond
             (owners (values nil nil generation owner-generation))
             (generation (values nil nil generation nil))

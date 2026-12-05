@@ -72,10 +72,10 @@
 (defun row-replay-test-pause-vacuum (marker release)
   (let ((original (symbol-function 'heap-vacuum-relation-locked)))
     (setf (symbol-function 'heap-vacuum-relation-locked)
-          (lambda (node indexes oldest freeze &key after-page-function)
+          (lambda (node indexes oldest freeze &rest options &key after-page-function &allow-other-keys)
             (setf (symbol-function 'heap-vacuum-relation-locked) original)
             (let ((paused nil))
-              (funcall original node indexes oldest freeze
+              (apply original node indexes oldest freeze
                        :after-page-function
                        (lambda (&rest arguments)
                          (when after-page-function (apply after-page-function arguments))
@@ -86,24 +86,24 @@
                              (format out "~d~%" (sb-posix:getpid)))
                            (loop repeat 600
                                  until (probe-file release) do (sleep 0.05))
-                           (unless (probe-file release) (error "vacuum barrier timed out")))))))))
+                           (unless (probe-file release) (error "vacuum barrier timed out"))))
+                       options)))))
   t)
 
 (defun row-replay-test-legacy-next-page-batch ()
   (let ((append-original (symbol-function 'wal-primary-append-pages))
-        (image-original (symbol-function 'wal-primary-page-image)))
+        (write-fields (symbol-function 'wal-put-page-image-fields)))
     (setf (symbol-function 'wal-primary-append-pages)
           (lambda (keys spool)
             (setf (symbol-function 'wal-primary-append-pages) append-original)
             (unwind-protect
                  (progn
-                   (setf (symbol-function 'wal-primary-page-image)
-                         (lambda (key)
-                           (let ((image (funcall image-original key)))
-                             (setf (wal-page-image-provenance image) :unknown)
-                             image)))
+                   (setf (symbol-function 'wal-put-page-image-fields)
+                         (lambda (payload offset relfilenode fork block xids provenance)
+                           (declare (ignore provenance))
+                           (funcall write-fields payload offset relfilenode fork block xids :unknown)))
                    (funcall append-original keys spool))
-              (setf (symbol-function 'wal-primary-page-image) image-original)))))
+              (setf (symbol-function 'wal-put-page-image-fields) write-fields)))))
   t)
 
 (defun row-replay-test-incomplete-next-running-snapshot ()

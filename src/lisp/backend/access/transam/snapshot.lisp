@@ -142,6 +142,19 @@ generation, so an older WAL-pin release cannot retire this snapshot."
                *active-snapshot-set*)
       oldest)))
 
+(defun active-snapshot-xmins-by-backend ()
+  "Capture the oldest registered snapshot horizon for each backend."
+  (let ((xmins (make-hash-table :test #'eq)))
+    (sb-thread:with-mutex (*snapshot-count-lock*)
+      (maphash (lambda (snapshot owner)
+                 (when (backend-p owner)
+                   (let ((xmin (snapshot-xmin snapshot))
+                         (prior (gethash owner xmins)))
+                     (when (or (null prior) (< xmin prior))
+                       (setf (gethash owner xmins) xmin)))))
+               *active-snapshot-set*))
+    xmins))
+
 (defun finish-snapshot-registration-release (registration generation pinned)
   "Remove PINNED and its boundary evidence for this release generation.
 Detach its importer before the token can be reused.
@@ -352,14 +365,18 @@ is interrupted after publication but before it returns."
 
 (defun xid-committed-p (xid)
   (or (= xid +bootstrap-xid+) (= xid +frozen-xid+)
-      (eql (clog-get xid) +clog-committed+)))
+      (eql (clog-get-for-visibility xid) +clog-committed+)))
 
 (defun xid-aborted-p (xid)
   (and (/= xid +bootstrap-xid+)
        (/= xid +frozen-xid+)
-       (or (eql (clog-get xid) +clog-aborted+)
-           (and (eql (clog-get xid) +clog-in-progress+)
-                (not (xid-active-p xid))))))
+       (case (clog-get-for-visibility xid)
+         (#.+clog-aborted+ t)
+         (#.+clog-in-progress+
+          ;; Completion may become visible before the active entry disappears.
+          (and (not (xid-active-p xid))
+               (case (clog-get-for-visibility xid)
+                 ((#.+clog-aborted+ #.+clog-in-progress+) t)))))))
 
 (defun xid-in-progress-p (xid)
   (and (= (clog-get xid) +clog-in-progress+)
@@ -440,9 +457,10 @@ for every tuple before the corresponding cached status is consulted."
         (t t)))))
 
 (defun tuple-prunable-p (xmin xmax oldest-xmin)
-  "Return whether tuple XIDs are older than the captured removal horizon."
-  (or (and (xid-aborted-p xmin)
-           (< xmin oldest-xmin))
-      (and (not (zerop xmax))
-           (xid-committed-p xmax)
-           (< xmax oldest-xmin))))
+  "Aborted inserts are invisible to every snapshot. Committed deletes must age past the horizon."
+  (or (and (not (zerop xmax))
+           (< xmax oldest-xmin)
+           (xid-committed-p xmax))
+      (and (xid-aborted-p xmin)
+           ;; Abort status is published before the transaction releases its XID.
+           (not (xid-active-p xmin)))))

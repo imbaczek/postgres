@@ -86,7 +86,9 @@ Old-cycle heap XIDs are frozen before their low 32 bits can be reused."
       (funcall fsync-directory-function (pgdata-path "global/"))))
   (values))
 
-(defconstant +manual-vacuum-xid-stop-age+ 200000000)
+;; Match varsup.c's emergency margin below the half-range XID limit.
+;; Every legal autovacuum freeze age must be reachable before this stop.
+(defconstant +manual-vacuum-xid-stop-age+ (- #x7fffffff 3000000))
 
 (declaim (ftype function catalog-oldest-relfrozenxid))
 
@@ -287,6 +289,17 @@ holding a portal snapshot must be allowed to run so it can release its pin."
     (when (backend-xid owner) (error "backend already owns a transaction ID")))
   (values))
 
+(defvar *maintenance-recovery-floor* nil)
+
+(defun maintenance-recovery-floor-under-lock ()
+  "Return the first writable FullXID in this server process."
+  (or *maintenance-recovery-floor*
+      (setf *maintenance-recovery-floor* *next-xid*)))
+
+(defun maintenance-recovery-xid-floor ()
+  (sb-thread:with-mutex (*xid-lock*)
+    (or *maintenance-recovery-floor* *next-xid*)))
+
 (defun xid-allocate-under-lock (&optional owner)
   "Assign an XID and fix its logical capture decision under the XID lock.
 Logical level always captures. At replica level, shared logical info, capture
@@ -305,6 +318,7 @@ counter under the XID lock and interrupt mask, so cleanup can find it."
                       (not (eql *logical-capture-live-slots* 0))
                       (plusp (hash-table-count *logical-capture-arming*)))))
     (sb-sys:without-interrupts
+      (maintenance-recovery-floor-under-lock)
       (setf (gethash xid *logical-capture-xid-modes*) (if capture :capture :skip)
             (cdr link) *active-xids*
             *active-xids* link

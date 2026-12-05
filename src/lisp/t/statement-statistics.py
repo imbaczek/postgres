@@ -133,6 +133,25 @@ def verify_nested_perform(connection):
         connection.query("RESET pg_stat_statements.track")
 
 
+def verify_nested_plpgsql_routine(connection):
+    connection.query(
+        "CREATE FUNCTION tracked_plpgsql_body(n int) RETURNS int LANGUAGE plpgsql "
+        "AS $$ BEGIN PERFORM n; RETURN n; END $$"
+    )
+    try:
+        report(connection, "SELECT pg_stat_statements_reset()")
+        connection.query("SET pg_stat_statements.track TO 'all'")
+        assert connection.query(
+            "SELECT tracked_plpgsql_body(i) FROM generate_series(1,3) AS s(i)"
+        ) == [["1"], ["2"], ["3"]]
+        assert report(
+            connection, "SELECT calls, rows FROM pg_stat_statements WHERE NOT toplevel"
+        ) == [["3", "3"]]
+    finally:
+        connection.query("RESET pg_stat_statements.track")
+        connection.query("DROP FUNCTION tracked_plpgsql_body(int)")
+
+
 def verify_planning_setting(connection):
     assert connection.query("SHOW pg_stat_statements.track_planning") == [["off"]]
     report(connection, "SELECT pg_stat_statements_reset()")
@@ -176,13 +195,22 @@ def verify_statistics_role_visibility(server, owner):
                                 (owner (pg::lookup-backend {owner.backend_pid}))
                                 (row (first (pg::sql-statement-statistics-rows)))
                                 (counters (first (pg::sql-statement-statistics-rows nil)))
-                                (activity (pg::sql-activity-view-row owner "observability_reader" nil)))
+                                  (activity (find {owner.backend_pid} (pg::sql-activity-view-rows)
+                                                  :key (lambda (item) (aref item 2))))
+                                 (direct (funcall (pg::make-activity-result-iterator {owner.backend_pid}))))
                            (assert (eq (aref row 3) pg::+null+))
                            (assert (string= (aref row 4) "<insufficient privilege>"))
                            (assert (eq (aref counters 3) pg::+null+))
                            (assert (eq (aref counters 4) pg::+null+))
-                           (assert (eq (aref activity 11) pg::+null+))
-                           (assert (string= (aref activity 12) "<insufficient privilege>"))
+                             (assert (eq (aref activity 19) pg::+null+))
+                             (assert (string= (aref activity 20) "<insufficient privilege>"))
+                               (assert (eq (aref activity 21) pg::+null+))
+                           (assert (string= (aref (pg::sql-record-values direct) 3)
+                                            (pg::backend-application-name owner)))
+                           (assert (eq (aref (pg::sql-record-values direct) 4) pg::+null+))
+                           (assert (string= (aref (pg::sql-record-values direct) 5)
+                                            "<insufficient privilege>"))
+                             (assert (eq (aref (pg::sql-record-values direct) 17) pg::+null+))
                            (assert (equal "42501"
                                           (handler-case (pg::sql-statement-statistics-reset)
                                             (pg::pg-error (e) (pg::pg-error-sqlstate e)))))
@@ -191,6 +219,18 @@ def verify_statistics_role_visibility(server, owner):
                                               (pg::session-set-extra-setting
                                                "pg_stat_statements.track" "none")
                                             (pg::pg-error (e) (pg::pg-error-sqlstate e))))))''')
+    for grant, expected_type in (
+        ("GRANT pg_monitor TO observability_reader WITH INHERIT FALSE, SET TRUE", "pg::+null+"),
+        ("GRANT pg_monitor TO observability_reader WITH INHERIT TRUE, SET FALSE", '"client backend"'),
+        ("REVOKE pg_monitor FROM observability_reader", "pg::+null+"),
+    ):
+        owner.query(grant)
+        server.control(f'''(let* ((pg::*backend* (pg::make-backend :startup-user "observability_reader"))
+                                  (activity (find {owner.backend_pid} (pg::sql-activity-view-rows)
+                                                  :key (lambda (item) (aref item 2))))
+                                  (direct (funcall (pg::make-activity-result-iterator {owner.backend_pid}))))
+                            (assert (equal (aref activity 21) {expected_type}))
+                            (assert (equal (aref (pg::sql-record-values direct) 17) {expected_type})))''')
 
 
 def verify_index_recheck(connection):
@@ -631,7 +671,7 @@ def verify_set_function_statistics(connection):
     report(connection, "SELECT pg_stat_statements_reset()")
     statement = "SELECT pid FROM pg_stat_get_activity({})"
     assert connection.query(statement.format(connection.backend_pid)) == [[str(connection.backend_pid)]]
-    assert connection.query(statement.format(-1)) == []
+    assert connection.query(statement.format(0)) == []
     assert counters(connection) == [["2", "2", "1"]]
 
 
@@ -661,6 +701,21 @@ def verify_dml_subqueries(connection):
         connection.query(f"DELETE FROM observed_dml WHERE x = (SELECT {key})")
     assert counters(connection) == [["2", "2", "2"], ["2", "2", "2"]]
     assert report(connection, "SELECT x FROM observed_dml ORDER BY x") == [["11"], ["12"]]
+
+
+def verify_multi_assignment_statistics(connection):
+    connection.query("CREATE TABLE observed_multi (a int, b int, c int, d int)")
+    connection.query("INSERT INTO observed_multi VALUES (0, 0, 0, 0)")
+    report(connection, "SELECT pg_stat_statements_reset()")
+    for assignments in (
+        "(a,b)=(SELECT 1,2), (c,d)=(SELECT 3,4)",
+        "(a,b)=(SELECT 5,6), (c,d)=(SELECT 7,8)",
+        "(b,a)=(SELECT 1,2), (c,d)=(SELECT 3,4)",
+        "(a,d)=(SELECT 1,2), (c,b)=(SELECT 3,4)",
+    ):
+        connection.query(f"UPDATE observed_multi SET {assignments}")
+    groups = sorted((calls, rows) for _, calls, rows in counters(connection))
+    assert groups == [("1", "1"), ("1", "1"), ("2", "2")], groups
 
 
 def verify_execution_error(connection):
@@ -1194,6 +1249,7 @@ def main():
             verify_planning_setting(connection)
             verify_simple_select(connection)
             verify_nested_perform(connection)
+            verify_nested_plpgsql_routine(connection)
             verify_set_operation(connection)
             verify_values_identity(connection)
             verify_structural_query_text(connection)
@@ -1207,6 +1263,7 @@ def main():
             verify_set_function_statistics(connection)
             verify_parameterized_dml(connection)
             verify_dml_subqueries(connection)
+            verify_multi_assignment_statistics(connection)
             verify_execution_error(connection)
             verify_conflict_statistics(connection)
             verify_targeted_reset(connection)

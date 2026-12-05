@@ -69,13 +69,45 @@ removed.  Other names and fork types are not selected by this scan."
     (when removed (fsync-directory base)))
   (values))
 
+(defvar *catalog-earliest-table-freeze-deadline* nil
+  "Minimum heap or TOAST horizon plus the table's explicit freeze maximum.")
+
+(defun catalog-relation-freeze-horizon (table &optional missing-horizon)
+  "Return the older recorded horizon of a heap and its owned TOAST heap."
+  (let* ((toast (pg-class-toast table))
+         (heap-xid (and (pg-class-relfilenode table)
+                        (or (pg-class-relfrozenxid table) missing-horizon)))
+         (toast-xid (and toast (or (pg-toast-relfrozenxid toast) missing-horizon))))
+    (if (and heap-xid toast-xid) (min heap-xid toast-xid) (or heap-xid toast-xid))))
+
+(defun catalog-relation-freeze-age (table &optional toast-p server-age)
+  "Return the explicit age for a heap or its TOAST relation, capped by SERVER-AGE."
+  (let ((age (catalog-effective-autovacuum-option
+              (pg-class-autovacuum-options table) :autovacuum_freeze_max_age toast-p nil)))
+    (if (and age server-age) (min age server-age) (or age server-age))))
+
+(defun catalog-relation-freeze-deadline (table &optional server-age)
+  "Return the earliest deadline, then the separate heap and TOAST deadlines."
+  (when (pg-class-relfilenode table)
+    (flet ((deadline (xid limit)
+             (when limit (+ (or xid +first-normal-xid+) limit))))
+      (let* ((toast (pg-class-toast table))
+             (heap (deadline (pg-class-relfrozenxid table)
+                             (catalog-relation-freeze-age table nil server-age)))
+             (owned (and toast (deadline (pg-toast-relfrozenxid toast)
+                                        (catalog-relation-freeze-age table t server-age)))))
+        (values (if (and heap owned) (min heap owned) (or heap owned))
+                heap owned)))))
+
 (defun catalog-compute-oldest-relfrozenxid (&optional database-view)
   "Return the oldest recorded heap horizon across all databases, or NIL.
 Include each owned TOAST heap because its tuples can retain transaction IDs
 independently of the parent heap.  Like PostgreSQL's vac_update_datfrozenxid,
 the minimum covers both ordinary and TOAST relations; this catalog computes a
-cluster-wide minimum directly and skips missing horizons."
-  (let ((oldest nil))
+cluster-wide minimum directly. Treat missing metadata on physical relations
+as the first normal XID so the scheduler admits the same candidates as its
+full catalog scan."
+  (let ((oldest nil) (earliest-deadline nil))
     (when *catalog*
       (maphash
        (lambda (database-name database)
@@ -83,22 +115,23 @@ cluster-wide minimum directly and skips missing horizons."
          (maphash
           (lambda (table-name table)
             (declare (ignore table-name))
-            (dolist (relfrozenxid (list (and (pg-class-relfilenode table)
-                                             (pg-class-relfrozenxid table))
-                                        (and (pg-class-toast table)
-                                             (pg-toast-relfrozenxid (pg-class-toast table)))))
+            (let ((relfrozenxid (catalog-relation-freeze-horizon table +first-normal-xid+))
+                  (deadline (catalog-relation-freeze-deadline table)))
               (when (and relfrozenxid
                          (or (null oldest) (< relfrozenxid oldest)))
-                (setf oldest relfrozenxid))))
+                (setf oldest relfrozenxid))
+              (when (and deadline
+                         (or (null earliest-deadline) (< deadline earliest-deadline)))
+                (setf earliest-deadline deadline))))
           (database-tables (if (and database-view
                                     (eql (database-oid database) (database-oid database-view)))
                                database-view database))))
        (catalog-databases *catalog*)))
-    oldest))
+    (values oldest earliest-deadline)))
 
 (defun catalog-refresh-oldest-relfrozenxid ()
-  (setf *catalog-oldest-relfrozenxid*
-        (catalog-compute-oldest-relfrozenxid)))
+  (multiple-value-setq (*catalog-oldest-relfrozenxid* *catalog-earliest-table-freeze-deadline*)
+    (catalog-compute-oldest-relfrozenxid)))
 
 (defun catalog-oldest-relfrozenxid ()
   (or *catalog-oldest-relfrozenxid*
@@ -137,12 +170,13 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
                   (nth-value 1
                              (gethash event-key
                                       (database-applied-logical-event-ids database)))))
-           (wal-generation (wal-catalog-flush-generation)))
+           (wal-generation (wal-catalog-flush-generation))
+           (freeze-horizons (multiple-value-list (catalog-compute-oldest-relfrozenxid))))
       (when database
         (setf (gethash event-key (database-applied-logical-event-ids database))
               event-lsn))
       (handler-case
-          (let ((oldest (catalog-compute-oldest-relfrozenxid)))
+          (progn
             (when (and logical-event *logical-event-schema-contract*)
               (logical-validate-schema-contract-under-write-lock
                (getf *logical-event-schema-contract* :schema-after) :after))
@@ -161,10 +195,13 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
                                    (record-final-ddl-wal-boundary obligation source end)
                                    (record-transaction-wal-boundary obligation source end t))))))
             (incf *catalog-durable-generation*)
-            (setf *catalog-oldest-relfrozenxid* oldest))
+            (setf *catalog-oldest-relfrozenxid* (first freeze-horizons)
+                  *catalog-earliest-table-freeze-deadline* (second freeze-horizons)))
         (error (condition)
           (if (> (wal-catalog-flush-generation) wal-generation)
-              (setf *catalog-save-error-after-durable-p* t)
+              (setf *catalog-save-error-after-durable-p* t
+                    *catalog-oldest-relfrozenxid* (first freeze-horizons)
+                    *catalog-earliest-table-freeze-deadline* (second freeze-horizons))
               (when database
                 (if previous-event-present-p
                     (setf (gethash event-key
@@ -227,10 +264,10 @@ longer contain transaction-status references."
       (subseq name 7)
       name))
 
-(defun lookup-table-by-name (name)
+(defun lookup-table-by-name (name &optional database)
   (let ((transaction (backend-catalog-transaction *backend*)))
     (if transaction (catalog-transaction-lookup transaction :table name)
-        (gethash name (database-tables (current-database))))))
+        (gethash name (database-tables (or database (current-database)))))))
 
 (defun lookup-table (name)
   (lookup-table-by-name (strip-schema name)))
@@ -248,7 +285,11 @@ longer contain transaction-status references."
         (gethash name (database-indexes (current-database))))))
 
 (defun lookup-sequence (name)
-  (gethash (strip-schema name) (database-sequences (current-database))))
+  (let ((name (strip-schema name))
+        (transaction (and *backend* (backend-catalog-transaction *backend*))))
+    (if transaction
+        (catalog-transaction-lookup transaction :sequence name)
+        (gethash name (database-sequences (current-database))))))
 
 (defun lookup-publication (name)
   (gethash name (database-publications (current-database))))
@@ -366,6 +407,67 @@ longer contain transaction-status references."
     (call-with-catalog-durability-rollback-under-lock
      (lambda () (catalog-restore-mutation-snapshot snapshot))
      function)))
+
+(defun assign-foreign-key-trigger-oids (constraint)
+  "Allocate identities for a new constraint's four referential hooks under the catalog lock."
+  (setf (pg-foreign-key-trigger-oids constraint)
+        (loop repeat 4 collect (allocate-oid)))
+  constraint)
+
+(defun migrate-legacy-constraint-oids ()
+  "Allocate missing constraint and referential hook identities on a writable primary."
+  (with-write-catalog-locks
+    (let ((legacy nil))
+      (maphash (lambda (name database)
+                 (declare (ignore name))
+                 (maphash (lambda (name table)
+                            (declare (ignore name))
+                            (let ((checks (pg-class-checks table))
+                                  (columns (pg-class-columns table))
+                                  (foreign-keys (pg-class-foreign-keys table)))
+                              (when (or (some (complement #'pg-foreign-key-trigger-oids) foreign-keys)
+                                        (some (lambda (check) (null (getf check :oid))) checks)
+                                        (some (lambda (column)
+                                                (and (pg-column-notnull column)
+                                                     (not (pg-column-dropped-p column))
+                                                     (null (pg-column-not-null-constraint column))))
+                                              columns))
+                                (push (list database table checks columns foreign-keys) legacy))))
+                          (database-tables database)))
+               (catalog-databases *catalog*))
+      (when legacy
+        (let ((next-oid (catalog-next-oid *catalog*)))
+          (call-with-catalog-durability-rollback-under-lock
+           (lambda ()
+             (setf (catalog-next-oid *catalog*) next-oid)
+             (dolist (entry legacy)
+               (destructuring-bind (database table checks columns foreign-keys) entry
+                 (declare (ignore database))
+                 (setf (pg-class-checks table) checks
+                       (pg-class-columns table) columns
+                       (pg-class-foreign-keys table) foreign-keys))))
+           (lambda ()
+             (dolist (entry legacy)
+               (destructuring-bind (database table checks columns foreign-keys) entry
+                 (setf (pg-class-checks table)
+                       (mapcar (lambda (check)
+                                 (if (getf check :oid) check (list* :oid (allocate-oid) check)))
+                               checks)
+                       (pg-class-columns table) (copy-seq columns)
+                       (pg-class-foreign-keys table)
+                       (mapcar (lambda (constraint)
+                                 (if (pg-foreign-key-trigger-oids constraint)
+                                     constraint
+                                     (assign-foreign-key-trigger-oids (copy-pg-foreign-key constraint))))
+                               foreign-keys))
+                 (loop for column across columns for index from 0
+                       when (and (pg-column-notnull column) (not (pg-column-dropped-p column))
+                                 (null (pg-column-not-null-constraint column)))
+                         do (let ((copy (copy-pg-column column)))
+                              (setf (aref (pg-class-columns table) index) copy)
+                              (catalog-set-column-not-null table copy t nil nil database)))))
+             (save-catalog)))))))
+  (values))
 
 (defmacro with-catalog-mutation-rollback ((database) &body body)
   `(call-with-catalog-mutation-rollback-under-lock

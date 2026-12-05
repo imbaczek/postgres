@@ -2,6 +2,10 @@
 
 (in-package #:pg)
 
+(defun explain-set-operation-command (kind)
+  (format nil "~a~:[~; All~]" (string-capitalize (sql-set-operation-name kind))
+          (member kind '(:intersect-all :except-all))))
+
 (defun physical-plan-node-label (node relations)
   (case (first node)
     (:seq-scan
@@ -15,6 +19,11 @@
        (select-path-description table path)))
     (:result "Result")
     (:append "Append")
+    (:set-op
+     (destructuring-bind (kind strategy keys) (second node)
+       (declare (ignore keys))
+       (format nil "~:[SetOp~;HashSetOp~] ~a"
+               (eq strategy :hashed) (explain-set-operation-command kind))))
     (:recursive-union "Recursive Union")
     (:worktable-scan (format nil "WorkTable Scan on ~a" (sql-cte-name (getf (physical-scan-relation node relations) :cte))))
     (:subquery-scan
@@ -33,7 +42,8 @@
     (:hash-aggregate "HashAggregate")
     (:sorted-aggregate "GroupAggregate")
     (:hash-distinct "HashDistinct")
-    (:sorted-distinct "Unique")
+    ((:sorted-distinct :distinct-on) "Unique")
+    (:hash-distinct-on "HashAggregate")
     (:hash-join (format nil "Hash ~a Join" (string-capitalize (getf (second node) :type))))
     (:nested-loop-join
      (format nil "Nested Loop ~a Join"
@@ -78,16 +88,38 @@
                      (format nil "CTE ~a (per reference)"
                              (sql-cte-name (getf relation :cte)))))))))))
 
+(defun explain-execution-tree (node)
+  "Build the displayed tree using the original nodes as instrumentation keys."
+  (if (member (first node) '(:distinct-on :hash-distinct-on))
+      (let* ((sort (third node))
+             (project (third sort))
+             (set-node (postponable-sort-project-set sort project node))
+             (input (explain-execution-tree (if set-node (third set-node) project)))
+             (sorted
+               (cond ((eq (first node) :distinct-on) (list node (list sort input)))
+                     ((plusp (fourth node)) (list sort (list node input)))
+                     (t (list node input)))))
+        (if set-node (list project (list set-node sorted)) sorted))
+      (let* ((project (when (member (first node) '(:sort :top-n))
+                        (physical-buffered-node-child node)))
+             (set-node (when project (postponable-sort-project-set node project))))
+        (if set-node
+            (list project
+                  (list set-node (list node (explain-execution-tree (third set-node)))))
+            (cons node (mapcar #'explain-execution-tree
+                               (physical-plan-node-children node)))))))
+
 (defun explain-plan-shape-id (plan relations)
   "Identify an admitted physical tree by node kinds, scan objects and join shape."
-  (labels ((node-shape (node)
-             (let ((kind (first node)))
+  (labels ((node-shape (tree)
+             (let* ((node (car tree))
+                    (kind (first node)))
                (list kind
                      (case kind
                        (:seq-scan (third node))
                        (:index-scan (list (third node) (fourth node)))
                        (:nested-loop-join (getf (second node) :type)))
-                     (mapcar #'node-shape (physical-plan-node-children node)))))
+                     (mapcar #'node-shape (cdr tree)))))
            (plan-shape (current registered)
              (let ((dependent nil))
                (map-explain-dependent-plans
@@ -95,7 +127,7 @@
                   (declare (ignore label))
                   (push (list relationship (plan-shape child child-relations)) dependent))
                 current registered)
-               (list (node-shape (query-plan-physical current)) (nreverse dependent)))))
+               (list (node-shape (explain-execution-tree (query-plan-physical current))) (nreverse dependent)))))
     (statement-shape-id (cons :physical-plan (plan-shape plan relations)) 1)))
 
 (defun explain-filter-count-label (node)
@@ -144,7 +176,7 @@
   (let ((relations (or registered-relations
                        (getf (query-plan-prepared plan) :relations))))
     (with-output-to-string (stream)
-      (labels ((print-node (node depth)
+      (labels ((print-node (tree depth &aux (node (car tree)))
                  (format stream "~a~a"
                          (make-string (* depth 2) :initial-element #\Space)
                          (physical-plan-node-label node relations))
@@ -194,10 +226,10 @@
                      (when (and metadata (plan-node-metadata-resources metadata))
                        (format stream "~%~v@T" (+ 2 (* depth 2)))
                        (write-explain-resource-usage stream (plan-node-metadata-resources metadata) nil))))
-                 (dolist (child (physical-plan-node-children node))
+                 (dolist (child (cdr tree))
                    (terpri stream)
                    (print-node child (1+ depth)))))
-        (print-node (query-plan-physical plan) 0)
+        (print-node (explain-execution-tree (query-plan-physical plan)) 0)
         (map-explain-dependent-plans
          (lambda (child child-relations relationship label)
            (declare (ignore relationship))

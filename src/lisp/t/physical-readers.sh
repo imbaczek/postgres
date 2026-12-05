@@ -35,7 +35,8 @@ start_target() {
     test_wait_owned_sql_server "$TARGET" "$TARGET_PORT" "$PSQL"
 }
 mkdir -m 700 "$TMP/copy"
-test_launch_lisp_server "$PORT" "$TMP/source" "$TMP/source.sock" "$TMP/source.log"
+# Only the VACUUM commands issued by this fixture should introduce barriers.
+test_launch_lisp_server "$PORT" "$TMP/source" "$TMP/source.sock" "$TMP/source.log" -c autovacuum=off
 SOURCE=$!
 test_wait_owned_sql_server "$SOURCE" "$PORT" "$PSQL"
 sql "$PORT" "CREATE TABLE promotion_sql_items (id integer PRIMARY KEY,label text); INSERT INTO promotion_sql_items VALUES (1,'before'); CREATE TABLE row_barriers (id integer); CREATE TABLE row_spill (id integer, value text)"

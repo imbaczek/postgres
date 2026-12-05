@@ -49,37 +49,40 @@
 
 (defun check-unique-indexes (table indexes values exclude-tid expression-keys)
   "Return :ok, (:violation . index-name), or (:wait . xid).
-
-Default unique indexes treat NULLs as distinct; NULLS NOT DISTINCT indexes
-check NULL-containing keys for conflicts too. The caller holds the B-tree
-mutex for each index in INDEXES."
-  (let ((wait nil)
+Also return an alist of indexes and their unambiguous insertion leaf blocks.
+The caller holds the writer lock for each unique index in INDEXES."
+  (let ((leaves nil)
+        (wait nil)
         (violation nil)
         (my-xid (backend-xid *backend*)))
-    (loop for idx in indexes when (pg-index-unique-p idx) do
-      (let ((vals (index-row-key-values idx values expression-keys)))
-        (when (and vals (index-key-requires-uniqueness-check-p idx vals t))
-          (let ((tids (btree-search-unlocked
-                       (pg-index-relfilenode idx)
-                       (encode-index-key vals (index-types idx table)))))
-            (dolist (tid tids)
-              (unless (and exclude-tid
-                           (= (car tid) (car exclude-tid))
-                           (= (cdr tid) (cdr exclude-tid)))
-                (let ((tuple (heapam-get-tuple (pg-class-relfilenode table)
-                                               (car tid) (cdr tid)
-                                               (pg-class-columns table))))
-                  (when tuple
-                    (let ((status (unique-conflict-status tuple my-xid)))
-                      (cond
-                        ((eq status :violation)
-                         (setf violation (pg-index-name idx)))
-                        ((eq status :free) nil)
-                        (t
-                         (setf wait (cdr status)))))))))))))
-    (cond (violation (cons :violation violation))
-          (wait (cons :wait wait))
-          (t :ok))))
+    (dolist (idx indexes)
+      (when (pg-index-unique-p idx)
+        (let ((vals (index-row-key-values idx values expression-keys)))
+          (when (and vals (index-key-requires-uniqueness-check-p idx vals t))
+            (multiple-value-bind (matched leaf)
+                (call-with-btree-equal-tid-probe-unlocked
+                  (pg-index-relfilenode idx)
+                  (lambda (probe)
+                    (funcall probe (encode-index-key vals (index-types idx table))
+                             (lambda (block offset)
+                               (unless (and exclude-tid
+                                            (= block (car exclude-tid)) (= offset (cdr exclude-tid)))
+                                 (let ((tuple (heapam-get-tuple (pg-class-relfilenode table)
+                                                                block offset (pg-class-columns table))))
+                                   (when tuple
+                                     (let ((status (unique-conflict-status tuple my-xid)))
+                                       (cond ((eq status :violation)
+                                              (setf violation (pg-index-name idx)))
+                                             ((not (eq status :free))
+                                              (setf wait (cdr status))))))))
+                               ;; Preserve the last wait and violation seen in index order.
+                               nil))))
+              (declare (ignore matched))
+              (when leaf (push (cons idx leaf) leaves)))))))
+    (values (cond (violation (cons :violation violation))
+                  (wait (cons :wait wait))
+                  (t :ok))
+            leaves)))
 
 (defun capture-insert-indexes (table)
   "Capture ordinary indexes, their lock nodes, and owned TOAST identity.
@@ -106,7 +109,8 @@ can claim an ON CONFLICT tuple or ask the released-lock loop to wait."
          (index-relfilenodes nil)
          (toast nil)
          (toast-node nil)
-         (expression-keys nil))
+         (expression-keys nil)
+         (*relation-acquisition-deadlock-check-at* :unarmed))
     (detach-select-index-scans)
     (register-relation-writer relfilenode xid)
     (multiple-value-setq (indexes index-relfilenodes toast toast-node)
@@ -125,20 +129,24 @@ can claim an ON CONFLICT tuple or ask the released-lock loop to wait."
               (when (eq action :conflict)
                 (return-from insert-tuple-with-unique
                   (values nil nil nil :conflict payload)))
-              (let ((check (if (eq action :wait) (cons :wait payload)
-                               (check-unique-indexes table indexes values exclude-tid expression-keys))))
+              (multiple-value-bind (check leaves)
+                  (if (eq action :wait)
+                      (cons :wait payload)
+                      (check-unique-indexes table indexes values exclude-tid expression-keys))
                 (cond
                   ((eq check :ok)
                    (let* ((columns (pg-class-columns table))
                           (cid (backend-command-id *backend*))
                           (physical (toast-externalize-tuple-unlocked toast values columns xid cid toast-reuse compressed-reuse)))
                      (multiple-value-bind (block off)
-                         (heapam-insert relfilenode columns physical xid cid)
+                         (heapam-insert relfilenode columns physical xid cid :maintenance-p t)
                        (dolist (idx indexes)
                          (let ((key-values (index-row-key-values idx values expression-keys)))
                            (when key-values
                              (let ((key (index-storage-key idx table key-values physical)))
-                               (btree-insert-unlocked (pg-index-relfilenode idx) key block off)))))
+                               (btree-insert-unlocked
+                                (pg-index-relfilenode idx) key block off
+                                (cdr (assoc idx leaves :test #'eq)))))))
                        (when on-success (funcall on-success block off))
                        (return-from insert-tuple-with-unique
                          (if publication-kind

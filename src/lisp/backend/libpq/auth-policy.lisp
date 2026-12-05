@@ -408,12 +408,27 @@ rule signals a fatal error."
   (and *catalog* (gethash user (catalog-roles *catalog*))))
 
 (defun role-can-rewind-native-p (role)
+  "Check the grants the native rewind client uses.
+Other file overloads have separate grants and are unnecessary for admission."
   (and role (pg-role-login-p role) (pg-role-native-rewind-p role)
-       (every (lambda (signature)
-                (member (car signature) (pg-role-function-grants role)))
-              *rewind-function-grant-signatures*)))
+       (every (lambda (grant) (member grant (pg-role-function-grants role)))
+              '(:ls-dir :stat-file :read-binary-file :read-binary-file-range))))
 
-(defun authentication-check-role-admission (user replication)
+(defun role-can-delegate-language-p (role database)
+  "Check committed grant options in the requested database for scoped SQL admission."
+  (when (and role database)
+    (let* ((oid (pg-role-oid role))
+           (memberships (sql-role-memberships))
+           (database (gethash database (catalog-databases *catalog*)))
+           (acls (and database (database-language-acls database))))
+      (and acls
+           (or (eql oid +bootstrap-role-oid+)
+               (sql-role-membership-p oid +bootstrap-role-oid+ :usage memberships)
+               (loop for acl being the hash-values of acls
+                     thereis (language-acl-grant-option-p
+                              (sql-array-elements acl) oid memberships)))))))
+
+(defun authentication-check-role-admission (user replication &optional database)
   "Enforce persisted LOGIN and REPLICATION attributes before admitting a connection."
   (let ((role (or (authentication-committed-role user)
                   (and (string= user "postgres") (catalog-bootstrap-role)))))
@@ -427,7 +442,9 @@ rule signals a fatal error."
       (ereport-fatal "42501" "permission denied to start WAL sender"))
     (when (and (not (string= user "postgres"))
                (not (or (eq replication :physical)
-                        (and (null replication) (pg-role-function-grants role)))))
+                        (and (null replication)
+                             (or (pg-role-function-grants role)
+                                 (role-can-delegate-language-p role database))))))
       (ereport-fatal "42501" "role has no supported SQL or physical replication access"))))
 
 (defun rewind-restricted-sql-session-p (&optional (backend *backend*))
@@ -529,6 +546,10 @@ rule signals a fatal error."
   (when (rewind-restricted-sql-session-p)
     (dolist (statement statements)
       (unless (or (member (getf statement :type) '(:begin :commit :rollback))
+                  (and (member (getf statement :type) '(:language-acl :savepoint :rollback-to-savepoint :release-savepoint))
+                       (role-can-delegate-language-p
+                        (authentication-committed-role (backend-startup-user *backend*))
+                        (backend-database *backend*)))
                   (rewind-patroni-slot-query-p statement)
                   (and (eq (getf statement :type) :select)
                        (loop for (key value) on statement by #'cddr
@@ -543,7 +564,7 @@ rule signals a fatal error."
                            (rewind-sql-expression-p (getf statement :where)))))
         (ereport "42501" "statement is outside the rewind SQL scope")))))
 
-(defun authenticate-role-scram (stream user)
+(defun authenticate-role-scram (stream user timeout-seconds)
   (let* ((role (authentication-committed-role user))
          (verifier (cond (role (and (pg-role-login-p role) (pg-role-verifier role)))
                          ((string= user "postgres")
@@ -551,5 +572,5 @@ rule signals a fatal error."
                             (pg-error (condition) (error condition))
                             (error () nil))))))
     (unless verifier (ereport-fatal "28P01" "password authentication failed"))
-    (sb-ext:with-timeout 10
+    (sb-ext:with-timeout timeout-seconds
       (apply #'scram-authenticate-stream stream verifier))))

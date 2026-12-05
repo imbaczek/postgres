@@ -343,6 +343,71 @@ Return NIL outside that range so the matcher can use temporary scratch."
 (defun sql-regex-match-p (text pattern &optional ignore-case)
   (execute-sql-regex text pattern nil ignore-case))
 
+(defun sql-regexp-like-flags (options)
+  "Resolve SQL match options in PostgreSQL order before compiling the pattern."
+  (let ((syntax :advanced)
+        (fold nil)
+        (newline-stop nil)
+        (newline-anchor nil)
+        (expanded nil)
+        (global nil))
+    (loop for option across options
+          do (case option
+               ;; parse_re_flags clears REG_ADVANCED, including its REG_EXTENDED bit.
+               ((#\b #\e) (setf syntax :basic))
+               (#\c (setf fold nil))
+               (#\g (setf global t))
+               (#\i (setf fold t))
+               ((#\m #\n) (setf newline-stop t newline-anchor t))
+               (#\p (setf newline-stop t newline-anchor nil))
+               (#\q (setf syntax :quote))
+               (#\s (setf newline-stop nil newline-anchor nil))
+               (#\t (setf expanded nil))
+               (#\w (setf newline-stop nil newline-anchor t))
+               (#\x (setf expanded t))
+               (otherwise
+                (ereport "22023" "invalid regular expression option: \"~a\"" option))))
+    (when global
+      (ereport "22023" "regexp_like() does not support the \"global\" option"))
+    (when (and (eq syntax :quote) (or newline-stop newline-anchor expanded))
+      (ereport "2201B" "invalid regular expression: invalid argument to regex function"))
+    (values syntax fold newline-stop newline-anchor expanded)))
+
+(defun sql-regexp-like (text pattern &optional (options ""))
+  "Use the existing ARE matcher after folding the SQL flags and pattern prefix.
+The matcher accepts embedded options, so encode the final options in one prefix."
+  (when (zerop (length options))
+    (return-from sql-regexp-like (sql-regex-match-p text pattern)))
+  (multiple-value-bind (syntax fold newline-stop newline-anchor expanded)
+      (sql-regexp-like-flags options)
+    (when (and (eq syntax :advanced) (not (or newline-stop newline-anchor expanded)))
+      (return-from sql-regexp-like (sql-regex-match-p text pattern fold)))
+    (let ((start 0))
+      ;; Directors can switch basic syntax back to ARE before embedded options.
+      (when (and (not (eq syntax :quote))
+                 (or (eq syntax :advanced)
+                     (and (>= (length pattern) 4) (string= "***" pattern :end2 3))))
+        (multiple-value-setq (start syntax fold newline-stop newline-anchor expanded)
+          (pg-are::are-prefix pattern fold newline-stop newline-anchor expanded))
+        (when (stringp start)
+          (ereport "2201B" "invalid regular expression: ~a" start)))
+      (let ((effective-pattern
+              (with-output-to-string (out)
+                (if (eq syntax :quote)
+                    (write-string "***=" out)
+                    (progn
+                      (write-string "(?" out)
+                      (case syntax
+                        (:basic (write-char #\b out))
+                        (:extended (write-char #\e out)))
+                      (cond ((and newline-stop newline-anchor) (write-char #\n out))
+                            (newline-stop (write-char #\p out))
+                            (newline-anchor (write-char #\w out)))
+                      (write-char (if expanded #\x #\t) out)
+                      (write-char #\) out)))
+                (write-string pattern out :start start))))
+        (sql-regex-match-p text effective-pattern fold)))))
+
 (defun regex-operator-p (operator)
   (case (length operator)
     (1 (char= (char operator 0) #\~))

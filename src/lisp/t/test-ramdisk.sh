@@ -2,6 +2,7 @@
 # Keep test data, compiler caches, and live logs in bounded, unswappable RAM.
 set -euo pipefail
 umask 077
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 uid=$(id -u)
 gid=$(id -g)
@@ -64,6 +65,7 @@ run() {
     verify_runs
     exec 9>>"$state/usage.lock"
     flock -s 9
+    "${PYTHON:-python3}" "$BASE/t/interop/test_disk_space.py" "$root/runs"
     local job
     job=$(mktemp -d "$root/runs/run.XXXXXX")
     mkdir "$job/tmp" "$job/cache" "$job/logs"
@@ -86,9 +88,10 @@ teardown() {
     verify_mount
     if [[ $# -gt 0 ]]; then
         local archive job
-        mkdir -p "$1"
-        archive=$(realpath "$1")
+        archive=$(realpath -m -- "$1")
         [[ $archive != "$root" && $archive != "$root/"* ]] || fail "Archive must be outside RAM workspace"
+        "${PYTHON:-python3}" "$BASE/t/interop/test_disk_space.py" "$archive"
+        mkdir -p -- "$archive"
         archive=$(mktemp -d "$archive/ramdisk-logs.XXXXXX")
         for job in "$root"/runs/run.*; do
             [[ -d $job/logs && ! -L $job && ! -L $job/logs ]] || continue

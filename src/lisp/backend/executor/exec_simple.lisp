@@ -30,7 +30,7 @@ precondition under the write and catalog locks, after acquiring the gates."
 (defun ddl-p (ast)
   (member (getf ast :type)
           '(:create-table :drop-table :create-view :drop-view :create-index :drop-index
-            :create-function :drop-function :alter-index :alter-table :create-sequence :alter-sequence
+            :create-function :alter-function :drop-function :comment-function :language-acl :alter-index :alter-table :create-sequence :alter-sequence
             :drop-sequence :apply-sequence-state
             :create-publication :alter-publication
             :drop-publication)))
@@ -139,11 +139,15 @@ Recheck identities after waiting and under catalog locks before changing storage
                          (pg-class-name (car entry)))))
             (dolist (node nodes)
               (transaction-replace-relation node))
+            (accept-relation-catalog-changes)
             (dolist (table targets)
+              (note-maintenance-storage-reset (pg-class-relfilenode table))
               (dolist (index (table-indexes table))
                 (btree-init (pg-index-relfilenode index)))
-              (when (pg-class-toast table)
-                (btree-init (pg-toast-index-relfilenode (pg-class-toast table))))
+              (let ((toast (pg-class-toast table)))
+                (when toast
+                  (note-maintenance-storage-reset (pg-toast-relfilenode toast))
+                  (btree-init (pg-toast-index-relfilenode toast))))
               (push (copy-seq (pg-class-name table)) names)
               (push (pg-class-oid table) oids)
               (push table tables)
@@ -203,9 +207,6 @@ Recheck identities after waiting and under catalog locks before changing storage
                  (<= 1 source-database-oid #xFFFFFFFF))
       (ereport "08P01" "invalid replicated sequence event database"))
     (list :type :apply-sequence-state :state state)))
-
-(defvar *applying-transaction-ddl* nil
-  "True while applying an ordered publisher operation inside the subscriber transaction.")
 
 (defun reject-logical-transaction-ddl-private-table (name)
   (when (and *applying-transaction-ddl* (logical-private-metadata-table-name-p name))

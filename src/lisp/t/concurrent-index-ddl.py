@@ -17,6 +17,7 @@ OwnedLisp = fixture["OwnedLisp"]
 Connection = fixture["Connection"]
 wait_for_file = fixture["wait_for_file"]
 WireError = import_module("parking_wire").WireError
+explain_text = import_module("parking_wire").explain_text
 LISP = fixture["LISP"]
 parse, bind, frame = (fixture[name] for name in ("parse", "bind", "frame"))
 
@@ -93,10 +94,10 @@ def finish_utility(connection, tag, ready=b"I"):
     assert frames == [(b"C", tag + b"\0"), (b"Z", ready)], frames
 
 
-def utility_error(connection, sqlstate):
+def utility_error(connection, sqlstate, ready=b"I"):
     frames = utility_frames(connection)
     assert [kind for kind, _ in frames] == [b"E", b"Z"], frames
-    assert frames[-1][1] == b"I", frames
+    assert frames[-1][1] == ready, frames
     failure = WireError(connection.error_fields(frames[0][1]))
     assert failure.sqlstate == sqlstate, failure
 
@@ -385,7 +386,7 @@ def physical_index_phases():
                  lambda: index_state(observer, "replay_idx") == [["t", "t", "t"]])
         assert observer.query("SELECT id FROM replay_rows WHERE id=1500") == [["1500"]]
         indexed = "SELECT id FROM replay_rows WHERE id > 1000 AND id + 1 = 1501"
-        assert "Index Scan using replay_idx" in observer.query("EXPLAIN " + indexed)[0][0]
+        assert "Index Scan using replay_idx" in explain_text(observer, "EXPLAIN " + indexed)
         assert observer.query(indexed) == [["1500"]]
         source_sql.query("BEGIN")
         source_sql.query("CREATE TABLE replay_mixed (id int)")
@@ -406,7 +407,7 @@ def physical_index_phases():
         ]
         assert observer.query("SELECT count(*) FROM replay_mixed") == [["1502"]]
         indexed = "SELECT id FROM replay_mixed WHERE id + 1 = 14"
-        assert "Index Scan using replay_mixed_ix" in observer.query("EXPLAIN " + indexed)[0][0]
+        assert "Index Scan using replay_mixed_ix" in explain_text(observer, "EXPLAIN " + indexed)
         assert observer.query(indexed) == [["13"]]
         assert index_state(observer, "replay_mixed_ix") == [["t", "t", "t"]]
         source_sql.query("DROP INDEX CONCURRENTLY replay_idx")
@@ -775,6 +776,154 @@ def expression_create_phases(server, builder, witness):
     witness.query("INSERT INTO expression_build VALUES (5, 'ALPHA', NULL)")
 
 
+def ordinary_routine_index_publication(server, builder, witness):
+    built = "after-ordinary-index-build"
+    witness.query("CREATE TABLE ordinary_routine_build (v int)")
+    witness.query("INSERT INTO ordinary_routine_build VALUES (1),(2)")
+    witness.query("CREATE FUNCTION ordinary_routine_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 1")
+    arm_phase(server, built)
+    builder.send(b"Q", b"CREATE UNIQUE INDEX ordinary_routine_ix "
+                 b"ON ordinary_routine_build (ordinary_routine_key(v))\0")
+    wait_for_file(phase_file(server, built, "paused"), server.process)
+    witness.query("CREATE OR REPLACE FUNCTION ordinary_routine_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 2")
+    release_phase(server, built)
+    utility_error(builder, "40001")
+    server.control("(setf pg::*wal-test-pause-at* nil)")
+    assert index_state(witness, "ordinary_routine_ix") == []
+
+    builder.query("BEGIN")
+    builder.query("CREATE UNIQUE INDEX ordinary_routine_ix ON ordinary_routine_build (ordinary_routine_key(v))")
+    assert index_state(builder, "ordinary_routine_ix") == [["t", "t", "t"]]
+    assert index_state(witness, "ordinary_routine_ix") == []
+    witness.query("CREATE OR REPLACE FUNCTION ordinary_routine_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 3")
+    builder.send(b"Q", b"COMMIT\0")
+    utility_error(builder, "40001", ready=b"E")
+    builder.query("ROLLBACK")
+    assert index_state(witness, "ordinary_routine_ix") == []
+
+    builder.query("BEGIN")
+    builder.query("CREATE OR REPLACE FUNCTION ordinary_routine_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 4")
+    builder.query("CREATE UNIQUE INDEX ordinary_routine_ix ON ordinary_routine_build (ordinary_routine_key(v))")
+    builder.query("COMMIT")
+    assert index_state(witness, "ordinary_routine_ix") == [["t", "t", "t"]]
+    expect_error(witness, "INSERT INTO ordinary_routine_build VALUES (2)", "23505")
+    witness.query("DROP FUNCTION ordinary_routine_key(int) CASCADE")
+    witness.query("DROP TABLE ordinary_routine_build")
+
+
+def routine_index_rewrites(server, builder, witness):
+    witness.query("CREATE TABLE routine_rewrite (v int, unrelated int)")
+    witness.query("INSERT INTO routine_rewrite VALUES (1, 10), (2, 20)")
+    witness.query("CREATE FUNCTION routine_rewrite_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 1")
+    witness.query("CREATE UNIQUE INDEX routine_rewrite_ix ON routine_rewrite (routine_rewrite_key(v))")
+    node_sql = "SELECT pg_relation_filenode('routine_rewrite_ix'::regclass)"
+    old_node = witness.query(node_sql)
+    builder.query("BEGIN")
+    builder.query("ALTER TABLE routine_rewrite ALTER COLUMN unrelated TYPE bigint")
+    assert builder.query(node_sql) != old_node
+    witness.query("CREATE OR REPLACE FUNCTION routine_rewrite_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN 1 + v")
+    builder.send(b"Q", b"COMMIT\0")
+    utility_error(builder, "40001", ready=b"E")
+    builder.query("ROLLBACK")
+    assert witness.query(node_sql) == old_node
+    assert witness.query("SELECT pg_typeof(unrelated)::text FROM routine_rewrite LIMIT 1") == [["integer"]]
+    witness.query("ALTER TABLE routine_rewrite ALTER COLUMN unrelated TYPE bigint")
+    assert witness.query(node_sql) != old_node
+    assert witness.query("SELECT pg_typeof(unrelated)::text FROM routine_rewrite LIMIT 1") == [["bigint"]]
+    expect_error(witness, "INSERT INTO routine_rewrite VALUES (2, 30)", "23505")
+
+    full_built = "after-vacuum-full-build"
+    heap_node_sql = "SELECT pg_relation_filenode('routine_rewrite'::regclass)"
+    old_heap, old_index = witness.query(heap_node_sql), witness.query(node_sql)
+    arm_phase(server, full_built)
+    builder.send(b"Q", b"VACUUM FULL routine_rewrite\0")
+    wait_for_file(phase_file(server, full_built, "paused"), server.process)
+    witness.query("CREATE OR REPLACE FUNCTION routine_rewrite_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 1")
+    release_phase(server, full_built)
+    utility_error(builder, "40001")
+    server.control("(setf pg::*wal-test-pause-at* nil)")
+    assert witness.query(heap_node_sql) == old_heap
+    assert witness.query(node_sql) == old_index
+    witness.query("VACUUM FULL routine_rewrite")
+    assert witness.query(heap_node_sql) != old_heap
+    assert witness.query(node_sql) != old_index
+    assert witness.query("SELECT v, unrelated FROM routine_rewrite ORDER BY v") == [["1", "10"], ["2", "20"]]
+    expect_error(witness, "INSERT INTO routine_rewrite VALUES (2, 30)", "23505")
+    witness.query("DROP FUNCTION routine_rewrite_key(int) CASCADE")
+    witness.query("DROP TABLE routine_rewrite")
+
+
+def routine_index_create_phases(server, builder, witness):
+    unready = "after-concurrent-index-unready"
+    ready = "after-concurrent-index-ready"
+    built = "after-concurrent-index-build"
+    witness.query("CREATE TABLE routine_build (id int, value int, active int)")
+    witness.query("CREATE FUNCTION routine_build_key(v int) RETURNS int LANGUAGE SQL IMMUTABLE RETURN v + 1")
+    witness.query("CREATE FUNCTION routine_build_keep(v int) RETURNS bool LANGUAGE SQL IMMUTABLE RETURN v = 1")
+    witness.query("INSERT INTO routine_build VALUES (1, 10, 1), (2, 10, 0)")
+    arm_phase(server, unready)
+    builder.send(b"Q", b"CREATE UNIQUE INDEX CONCURRENTLY routine_build_ix "
+                 b"ON routine_build (routine_build_key(value)) WHERE routine_build_keep(active)\0")
+    wait_for_file(phase_file(server, unready, "paused"), server.process)
+    assert index_state(witness, "routine_build_ix") == [["f", "f", "t"]]
+    expect_error(witness, "DROP FUNCTION routine_build_key(int)", "2BP01")
+    witness.query("INSERT INTO routine_build VALUES (3, 20, 1)")
+    arm_phase(server, ready)
+    release_phase(server, unready)
+    wait_for_file(phase_file(server, ready, "paused"), server.process)
+    assert index_state(witness, "routine_build_ix") == [["f", "t", "t"]]
+    expect_error(witness, "UPDATE routine_build SET active = 1 WHERE id = 2", "23505")
+    witness.query("INSERT INTO routine_build VALUES (4, 30, 1)")
+    release_phase(server, ready)
+    finish_utility(builder, b"CREATE INDEX")
+    assert index_state(witness, "routine_build_ix") == [["t", "t", "t"]]
+    for value in (10, 20, 30):
+        expect_error(witness, f"INSERT INTO routine_build VALUES (5, {value}, 1)", "23505")
+    witness.query("DROP INDEX routine_build_ix")
+
+    arm_phase(server, built)
+    builder.send(b"Q", b"CREATE INDEX CONCURRENTLY routine_build_ix "
+                 b"ON routine_build (routine_build_key(value))\0")
+    wait_for_file(phase_file(server, built, "paused"), server.process)
+    witness.query("CREATE OR REPLACE FUNCTION routine_build_key(v int) RETURNS int "
+                  "LANGUAGE SQL IMMUTABLE RETURN v + 100")
+    release_phase(server, built)
+    utility_error(builder, "40001")
+    assert index_state(witness, "routine_build_ix") == [["f", "f", "t"]]
+    witness.query("DROP FUNCTION routine_build_key(int) CASCADE")
+    assert index_state(witness, "routine_build_ix") == []
+
+    validated = "after-concurrent-index-validation"
+    database_oid = int(witness.query("SELECT oid FROM pg_database WHERE datname=current_database()")[0][0])
+    arm_phase(server, validated)
+    builder.send(b"Q", b"CREATE INDEX CONCURRENTLY routine_build_ix "
+                 b"ON routine_build (value) WHERE routine_build_keep(active)\0")
+    wait_for_file(phase_file(server, validated, "paused"), server.process)
+    server.control(
+        "(sb-thread:with-mutex (pg::*write-lock*) "
+        "(pg::wal-register-logical-catalog-event-interest-under-writer-lock "
+        f":routine-index-test {database_oid}))"
+    )
+    try:
+        mark_logical_catalog_wal(server)
+        release_phase(server, validated)
+        utility_error(builder, "0A000")
+        assert index_state(witness, "routine_build_ix") == [["f", "t", "t"]]
+        assert logical_catalog_records_since_mark(server) == 0
+    finally:
+        server.control("(pg::wal-release-logical-catalog-event-interest :routine-index-test)")
+    witness.query("DROP INDEX routine_build_ix")
+    witness.query("DROP FUNCTION routine_build_keep(int)")
+    witness.query("DROP TABLE routine_build")
+
+
 def expression_create_late_logical_interest(server, builder, witness):
     phase = "after-concurrent-index-validation"
     ordinary_build = "after-ordinary-index-build"
@@ -928,6 +1077,9 @@ def run():
             connections.append(Connection(server.port))
         drop_phases(server, *connections[:3])
         expression_create_phases(server, connections[0], connections[2])
+        ordinary_routine_index_publication(server, connections[0], connections[2])
+        routine_index_rewrites(server, connections[0], connections[2])
+        routine_index_create_phases(server, connections[0], connections[2])
         expression_create_late_logical_interest(server, connections[0], connections[2])
         create_phases(server, *connections[:3])
         unique_validation_failure(server, connections[0], connections[2])

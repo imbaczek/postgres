@@ -476,6 +476,8 @@
         (*wal-page-cache* (make-hash-table :test #'equal))
         (*wal-page-batch* nil)
         (*wal-test-pause-at* nil)
+        (*vacuum-source-page* (make-array 2 :element-type '(unsigned-byte 8) :initial-element 0))
+        (*vacuum-compare-page* (make-array 2 :element-type '(unsigned-byte 8) :initial-element 0))
         (read-count 0)
         (proposal-count 0)
         (publication-results '())
@@ -484,24 +486,32 @@
         (relation-evaluations 0)
         (block-evaluations 0)
         (accepted-value nil)
-        (original-buf-read (symbol-function 'buf-read)))
+        (original-buf-acquire (symbol-function 'buf-acquire-read-page)))
     (unwind-protect
          (progn
            (smgr-forget 992022 :delete t)
-           (setf (symbol-function 'buf-read)
-                 (lambda (relfilenode block &optional fork)
-                   (declare (ignore fork))
-                   (check (= relfilenode 992022)
-                          "VACUUM page retry captures its relation")
-                   (check (= block 3)
-                          "VACUUM page retry captures its block")
-                   (incf read-count)
-                   (case read-count
-                     (1 (vector :page 1))
-                     (2 (vector :page 2))
-                     ((3 4) (vector :page 2))
-                     (otherwise
-                      (error "unexpected VACUUM page read ~a" read-count)))))
+           (setf (symbol-function 'buf-acquire-read-page)
+                 (lambda (handle relfilenode block &optional (fork :main) scratch)
+                   (cond
+                     ((not (eq fork :main))
+                      (funcall original-buf-acquire handle relfilenode block fork scratch))
+                     (t
+                      (check (= relfilenode 992022)
+                             "VACUUM page retry captures its relation")
+                      (check (= block 3)
+                             "VACUUM page retry captures its block")
+                      (incf read-count)
+                      (check (eq scratch (if (oddp read-count)
+                                             *vacuum-source-page*
+                                             *vacuum-compare-page*))
+                             "VACUUM keeps the source and comparison workspaces separate")
+                      (setf (aref scratch 1)
+                            (case read-count
+                              (1 1)
+                              ((2 3 4) 2)
+                              (otherwise
+                               (error "unexpected VACUUM page read ~a" read-count))))
+                      scratch))))
            (let* ((relfilenode (progn
                                  (incf relation-evaluations)
                                  992022))
@@ -531,7 +541,7 @@
                        (= relation-evaluations 1) (= block-evaluations 1)
                        (= accepted-value 3))
                   "VACUUM page retry reevaluates its proposal, not its relation")
-           (setf (symbol-function 'buf-read)
+           (setf (symbol-function 'buf-acquire-read-page)
                  (lambda (&rest arguments)
                    (declare (ignore arguments))
                    nil))
@@ -547,7 +557,7 @@
                         (search "disappeared during VACUUM"
                                 (princ-to-string condition))))
                     "VACUUM page retry errors when its page disappears")))
-      (setf (symbol-function 'buf-read) original-buf-read)
+      (setf (symbol-function 'buf-acquire-read-page) original-buf-acquire)
       (smgr-forget 992022 :delete t))))
 
 (defun test-vacuum-page-publication-is-atomic ()
@@ -669,7 +679,7 @@
          (writer-error nil)
          (vacuum-error nil)
          (threads '())
-         (original-buf-read (symbol-function 'buf-read)))
+         (original-buf-acquire (symbol-function 'buf-acquire-read-page)))
     (smgr-forget heap-relfilenode :delete t)
     (smgr-forget other-relfilenode :delete t)
     (clog-set 8210 +clog-committed+)
@@ -681,9 +691,9 @@
            (heapam-insert heap-relfilenode columns #(1) 8210 0)
            ;; Keep FSM initialization out of the paused scan read.
            (heap-fsm-for-relation heap-relfilenode)
-           (setf (symbol-function 'buf-read)
-                 (lambda (relfilenode block &optional (fork :main))
-                   (let ((page (funcall original-buf-read relfilenode block fork)))
+           (setf (symbol-function 'buf-acquire-read-page)
+                 (lambda (handle relfilenode block &optional (fork :main) scratch)
+                   (let ((page (funcall original-buf-acquire handle relfilenode block fork scratch)))
                      (when (and page
                                 (eq fork :main)
                                 (= relfilenode heap-relfilenode)
@@ -760,7 +770,7 @@
         (sb-thread:condition-broadcast test-cv))
       (dolist (thread threads)
         (ignore-errors (sb-thread:join-thread thread :timeout 3)))
-      (setf (symbol-function 'buf-read) original-buf-read)
+      (setf (symbol-function 'buf-acquire-read-page) original-buf-acquire)
       (smgr-forget heap-relfilenode :delete t)
       (smgr-forget other-relfilenode :delete t))))
 
@@ -941,7 +951,8 @@
                   "vacuum removes dead index TIDs before heap-slot reuse")
            (let* ((fsm (gethash heap-relfilenode *heap-fsms*))
                   (recorded-space (and fsm
-                                       (gethash 0 (heap-fsm-page-space fsm))))
+                                       (let ((entry (gethash 0 (heap-fsm-pages fsm))))
+                                         (when entry (heap-fsm-page-capacity entry)))))
                   (page-space
                     (heap-page-insert-capacity (buf-read heap-relfilenode 0))))
              (check (and recorded-space (= recorded-space page-space))
@@ -1149,6 +1160,19 @@
            (dotimes (i 600)
              (with-write-lock
                (btree-insert rel (encode-index-key (list i) '(:int4)) 0 i)))
+           (with-write-lock
+             (btree-insert rel dead-key 90000 1))
+           (let ((visited 0)
+                 (pages (buf-nblocks rel)))
+             (btree-vacuum-delete-tids
+              rel '((90000 . 1))
+              :after-page-function (lambda (index-relfilenode block)
+                                     (declare (ignore index-relfilenode block))
+                                     (incf visited)))
+             (check (= visited pages)
+                    "B-tree VACUUM visits each page once without another writer")
+             (check (null (btree-search rel dead-key))
+                    "a single optimistic pass removes the dead TID"))
            (with-write-lock
              (btree-insert rel dead-key 90000 1))
            (let ((initial-generation (btree-split-generation rel)))

@@ -28,6 +28,52 @@
         (rove:ok (equalp (subseq new-row 0 8) (deform-heap-tuple new-tuple old-columns))
                  "a narrower descriptor reads only its prefix but checks the physical bitmap"))))
 
+(rove:deftest heap-deformation-aligns-mixed-fields-relative-to-tuple-start
+  (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                       '(:bool :int2 :text :int4 :varchar :int8 :bytea)))
+         (row (vector t -7 "short" -42 (make-string 127 :initial-element #\x)
+                      9000000000 (make-array 3 :element-type '(unsigned-byte 8)
+                                            :initial-contents '(1 0 2)))))
+    (loop for omitted from -1 below (length row)
+          for values = (copy-seq row)
+          do (when (>= omitted 0) (setf (aref values omitted) +null+))
+             (let* ((tuple (form-heap-tuple values columns 1 0 0 0 1))
+                    (start 3)
+                    (bytes (make-array (+ start (length tuple)) :element-type '(unsigned-byte 8))))
+               (replace bytes tuple :start1 start)
+               (rove:ok (equalp values (deform-heap-tuple bytes columns :start start :metadata :none))
+                        omitted)
+               (when (= omitted (1- (length row)))
+                 (rove:ok (equal "XX001"
+                                 (handler-case
+                                     (deform-heap-tuple bytes columns :start start
+                                                       :limit (1- (length bytes)) :metadata :none)
+                                   (pg-error (condition) (pg-error-sqlstate condition))))))))))
+
+(rove:deftest heap-deformation-reports-possible-external-values
+    (let* ((columns (vector (make-pg-column :type :text)
+                            (make-pg-column :type :int4 :missing-value 3)))
+           (inline (form-heap-tuple (vector "abc" 4) columns 1 0 0 0 1))
+           (older (form-heap-tuple (vector "abc") (subseq columns 0 1) 1 0 0 0 1))
+           (pointer (make-heap-external-varlena :raw-size 1100004 :external-info 1100000
+                                                :value-id 1 :relation-id 1 :id-width 4))
+           (external (form-heap-tuple (vector pointer 4) columns 1 0 0 0 1)))
+      (multiple-value-bind (row compressed external-values-p)
+          (deform-heap-tuple inline columns :metadata :compression)
+        (rove:ok (equalp #("abc" 4) row))
+        (rove:ok (null compressed))
+        (rove:ok (not external-values-p)))
+      (multiple-value-bind (row compressed external-values-p)
+          (deform-heap-tuple older columns :metadata :compression)
+        (declare (ignore compressed))
+        (rove:ok (equalp #("abc" 3) row))
+        (rove:ok external-values-p))
+      (multiple-value-bind (row compressed external-values-p)
+          (deform-heap-tuple external columns :metadata :compression)
+        (declare (ignore compressed))
+        (rove:ok (heap-external-varlena-p (aref row 0)))
+        (rove:ok external-values-p))))
+
 (rove:deftest fixed-heap-row-layout-respects-tuple-boundaries
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                          '(:int4 :int8 :uuid)))

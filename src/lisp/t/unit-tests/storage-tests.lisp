@@ -101,7 +101,7 @@
            "heap FSM refreshes a page's space category")
     (check (null (heap-fsm-take-page fsm 250))
            "heap FSM skips pages below the requested space")
-    (check (not (gethash 4 (heap-fsm-page-space fsm)))
+    (check (not (gethash 4 (heap-fsm-pages fsm)))
            "taking a page removes its old category entry")
     (heap-fsm-record-page fsm 8 200)
     (check (= (heap-fsm-take-page fsm 200) 8)

@@ -77,13 +77,13 @@
              (incf cursor 2))
     output))
 
-(defun sql-uuid-compare (left right)
-  "Compare UUIDs in unsigned octet order."
+(defun sql-uuid-compare (left right &optional difference-p)
+  "Compare UUIDs in unsigned octet order, optionally returning the first difference."
   (declare (optimize (speed 3) (safety 1)))
   (let* ((a (sql-uuid-bytes left)) (b (sql-uuid-bytes right))
                                    (difference (- (aref a 0) (aref b 0))))
     (unless (zerop difference)
-      (return-from sql-uuid-compare (if (minusp difference) -1 1)))
+      (return-from sql-uuid-compare (if difference-p difference (if (minusp difference) -1 1))))
     (let ((start #-(and sbcl 64-bit) 1
                  #+(and sbcl 64-bit)
                  ;; Word equality skips shared octets independently of endianness.
@@ -94,60 +94,11 @@
                        (t (return-from sql-uuid-compare 0)))))
       (loop for i of-type fixnum from start below 16
             for diff = (- (aref a i) (aref b i))
-            unless (zerop diff) return (if (minusp diff) -1 1)
+            unless (zerop diff) return (if difference-p diff (if (minusp diff) -1 1))
               finally (return 0)))))
 
-(defun sql-uuid-hash-state (value seed)
-  "Return the high and low words of hash_bytes_extended for a 16-byte UUID.
-PostgreSQL exposes the hash values to SQL, so a Lisp hash is insufficient."
-  (let* ((bytes (sql-uuid-bytes value))
-         (a (+ #x9e3779b9 +sql-uuid-size+ 3923095))
-         (b a)
-         (c a))
-    (flet ((rotate (word count)
-             (logior (ldb (byte 32 0) (ash word count)) (ash word (- count 32))))
-           (word-at (offset)
-             #+big-endian
-             (loop for index from offset below (+ offset 4)
-                   for word = (aref bytes index) then (logior (ash word 8) (aref bytes index))
-                   finally (return word))
-             #-big-endian
-             (page-u32 bytes offset)))
-      (macrolet ((add (place word) `(setf ,place (ldb (byte 32 0) (+ ,place ,word))))
-                 (mix-step (target origin next count)
-                   `(progn
-                      (setf ,target (logxor (ldb (byte 32 0) (- ,target ,origin))
-                                            (rotate ,origin ,count)))
-                      (add ,origin ,next)))
-                 (mix ()
-                   '(progn (mix-step a c b 4) (mix-step b a c 6) (mix-step c b a 8)
-                     (mix-step a c b 16) (mix-step b a c 19) (mix-step c b a 4)))
-                 (final-step (target origin count)
-                   `(setf ,target (ldb (byte 32 0) (- (logxor ,target ,origin)
-                                                      (rotate ,origin ,count))))))
-        (unless (zerop seed)
-          (add a (ldb (byte 32 32) seed))
-          (add b (ldb (byte 32 0) seed))
-          (mix))
-        (add a (word-at 0))
-        (add b (word-at 4))
-        (add c (word-at 8))
-        (mix)
-        (add a (word-at 12))
-        (final-step c b 14)
-        (final-step a c 11)
-        (final-step b a 25)
-        (final-step c b 16)
-        (final-step a c 4)
-        (final-step b a 14)
-        (final-step c b 24)
-        (values b c)))))
-
 (defun sql-uuid-hash (value)
-  (let ((word (nth-value 1 (sql-uuid-hash-state value 0))))
-    (- (logxor word #x80000000) #x80000000)))
+  (postgres-hash-octets (sql-uuid-bytes value)))
 
 (defun sql-uuid-hash-extended (value seed)
-  (multiple-value-bind (high low) (sql-uuid-hash-state value seed)
-    (let ((word (logior (ash high 32) low)))
-      (- (logxor word #x8000000000000000) #x8000000000000000))))
+  (postgres-hash-octets-extended (sql-uuid-bytes value) seed))

@@ -1,10 +1,37 @@
 ;;;; PostgreSQL PGLZ stream codec.  See src/common/pg_lzcompress.c.
 (in-package #:pg)
 
-(defun pglz-decompress (source raw-size &key (start 0) (end (length source)))
-  "Decode raw PGLZ SOURCE octets to the separately supplied RAW-SIZE.
-Decode only the half-open range [START, END); reject malformed streams and
-trailing bytes within that range with corruption error XX001."
+(declaim (inline pglz-process-stream))
+
+(declaim (inline copy-pglz-match))
+
+(defun copy-pglz-match (result out offset length)
+  "Expand a validated match and return the next output index.
+Use direct indexing for short matches to avoid the bulk-copy setup."
+  (declare (type (simple-array (unsigned-byte 8) (*)) result)
+           (type fixnum out offset length))
+  (let ((end (+ out length)))
+    (cond
+      ((< length 32)
+       (loop for index from out below end
+             do (setf (aref result index) (aref result (- index offset)))))
+      ((= offset 1)
+       (fill result (aref result (1- out)) :start out :end end))
+      (t
+       (let ((source (- out offset))
+             (remaining length))
+         ;; As in pglz_decompress, each nonoverlapping copy can double
+         ;; the prefix available to copy on the next iteration.
+         (loop for available = offset then (+ available available)
+               for count = (min remaining available)
+               do (replace result result :start1 out :start2 source :end2 (+ source count))
+                  (incf out count)
+                  (decf remaining count)
+               until (zerop remaining)))))
+    end))
+
+(defun pglz-process-stream (source raw-size start end decode-p)
+  "Check every PGLZ token, retaining the output only for decoding."
   (check-type source (vector (unsigned-byte 8)))
   (check-type raw-size (integer 0 1073741819))
   (unless (and (integerp start) (integerp end) (<= 0 start end (length source)))
@@ -12,36 +39,54 @@ trailing bytes within that range with corruption error XX001."
   ;; No input byte can contribute more than the maximum match length.
   (when (> raw-size (* 273 (- end start)))
     (ereport "XX001" "corrupt PGLZ data"))
-  (let ((result (make-array raw-size :element-type '(unsigned-byte 8)))
-        (in start)
-        (out 0)
-        (limit end))
-    (labels ((corrupt () (ereport "XX001" "corrupt PGLZ data"))
-             (next-byte ()
-               (when (>= in limit) (corrupt))
-               (prog1 (aref source in) (incf in))))
-      (loop while (< out raw-size)
-            do (let ((control (next-byte)))
-                 (loop for bit below 8
-                       while (< out raw-size)
-                       do (if (logbitp bit control)
-                              (let* ((first (next-byte))
-                                     (second (next-byte))
-                                     (offset (+ (ash (logand first #xf0) 4) second))
-                                     (length (+ 3 (logand first #x0f))))
-                                (when (= length 18)
-                                  (incf length (next-byte)))
-                                (when (or (zerop offset) (> offset out)
-                                          (> length (- raw-size out)))
-                                  (corrupt))
-                                (dotimes (i length)
-                                  (declare (ignorable i))
-                                  (setf (aref result out) (aref result (- out offset)))
-                                  (incf out)))
-                              (setf (aref result out) (next-byte)
-                                    out (1+ out))))))
-      (unless (= in limit) (corrupt))
-      result)))
+  (flet ((process (source)
+           (declare (type (vector (unsigned-byte 8)) source))
+           (let ((result (when decode-p
+                           (make-array raw-size :element-type '(unsigned-byte 8))))
+                 (in (the fixnum start))
+                 (out 0)
+                 (limit (the fixnum end)))
+             (declare (type fixnum in out limit))
+             (labels ((corrupt () (ereport "XX001" "corrupt PGLZ data"))
+                      (next-byte ()
+                        (when (>= in limit) (corrupt))
+                        (prog1 (aref source in) (incf in))))
+               (declare (inline next-byte))
+               (loop while (< out raw-size)
+                     do (let ((control (next-byte)))
+                          (loop repeat 8
+                                while (< out raw-size)
+                                do (if (prog1 (oddp control) (setf control (ash control -1)))
+                                       (let* ((first (next-byte))
+                                              (second (next-byte))
+                                              (offset (+ (ash (logand first #xf0) 4) second))
+                                              (length (+ 3 (logand first #x0f))))
+                                         (when (= length 18)
+                                           (incf length (next-byte)))
+                                         (when (or (zerop offset) (> offset out)
+                                                   (> length (- raw-size out)))
+                                           (corrupt))
+                                         (if decode-p
+                                             (setf out (copy-pglz-match result out offset length))
+                                             (incf out length)))
+                                       (let ((byte (next-byte)))
+                                         (when decode-p (setf (aref result out) byte))
+                                         (incf out))))))
+               (unless (= in limit) (corrupt))
+               result))))
+    (declare (inline process))
+    (if (typep source '(simple-array (unsigned-byte 8) (*)))
+        (locally (declare (optimize (speed 3))) (process source))
+        (process source))))
+
+(defun pglz-decompress (source raw-size &key (start 0) (end (length source)))
+  "Decode a bounded stream, rejecting malformed records and trailing bytes with XX001."
+  (pglz-process-stream source raw-size start end t))
+
+(defun pglz-validate (source raw-size &key (start 0) (end (length source)))
+  "Check a bounded PGLZ stream without allocating its decoded contents."
+  (pglz-process-stream source raw-size start end nil)
+  t)
 
 (declaim (ftype (function () t) check-for-interrupts))
 

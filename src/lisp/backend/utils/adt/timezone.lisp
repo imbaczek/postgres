@@ -237,8 +237,8 @@
     (+ position (* transitions (1+ width)) (* types 6) chars
        (* leap (+ width 4)) standard utc)))
 
-(defun sql-parse-tzif-footer (text)
-  "Parse the POSIX rule suffix of a TZif file into offsets and annual rules."
+(defun sql-parse-tzif-footer (text &optional standalone-p)
+  "Parse a TZif footer or a standalone POSIX zone into offsets and annual rules."
   (when (zerop (length text)) (return-from sql-parse-tzif-footer nil))
   (let ((position 0) (length (length text)))
     (labels ((peek () (and (< position length) (char text position)))
@@ -246,14 +246,21 @@
                (when (eql (peek) character) (incf position) t))
              (need (character)
                (unless (accept character) (error "invalid TZif POSIX rule")))
-             (name ()
-               (if (accept #\<)
-                   (let ((end (position #\> text :start position)))
-                     (unless (and end (> end position)) (error "invalid TZif abbreviation"))
-                     (setf position (1+ end)))
-                   (let ((start position))
-                     (loop while (and (peek) (alpha-char-p (peek))) do (incf position))
-                     (when (= start position) (error "invalid TZif abbreviation")))))
+             (name (&optional allow-empty-p)
+               (let* ((quoted-p (accept #\<))
+                      (start position))
+                 (if quoted-p
+                     (setf position (or (position #\> text :start position)
+                                        (error "invalid TZif abbreviation")))
+                     (loop for char = (peek)
+                           while (and char
+                                      (if standalone-p
+                                          (not (or (char<= #\0 char #\9) (find char ",-+")))
+                                          (alpha-char-p char)))
+                           do (incf position)))
+                 (unless (or allow-empty-p (> position start))
+                   (error "invalid TZif abbreviation"))
+                 (when quoted-p (incf position))))
              (number ()
                (let ((start position))
                  (loop while (and (peek) (digit-char-p (peek))) do (incf position))
@@ -264,7 +271,7 @@
                       (hours (number)) (minutes 0) (seconds 0))
                  (when (accept #\:) (setf minutes (number))
                        (when (accept #\:) (setf seconds (number))))
-                 (unless (and (<= hours limit) (< minutes 60) (< seconds 60))
+                 (unless (and (<= hours limit) (< minutes 60) (<= seconds 60))
                    (error "invalid TZif clock"))
                  (* sign (+ (* hours 3600) (* minutes 60) seconds))))
              (rule ()
@@ -286,14 +293,20 @@
                                   (unless (<= 0 day 365) (error "invalid TZif day rule"))
                                   (list :day day))))))
                  (append date (list (if (accept #\/) (clock 167) 7200))))))
-      (name)
-      (let ((standard (- (clock 24))))
+      ;; PostgreSQL accepts POSIX clocks without a standard abbreviation.
+      (name standalone-p)
+      (let ((standard (- (clock 167))))
         (if (= position length)
             (list standard)
             (progn
               (name)
-              (let ((daylight (if (and (peek) (not (eql (peek) #\,))) (- (clock 24)) (+ standard 3600))))
-                (need #\,)
+              (let ((daylight (if (and (peek) (not (find (peek) ",;")))
+                                  (- (clock 167)) (+ standard 3600))))
+                (when (and standalone-p (= position length))
+                  ;; Match TZDEFRULESTRING for a DST zone without transition rules.
+                  (return-from sql-parse-tzif-footer
+                    (list standard daylight '(:month 3 2 0 7200) '(:month 11 1 0 7200))))
+                (unless (and standalone-p (accept #\;)) (need #\,))
                 (let ((start (rule)))
                   (need #\,)
                   (let ((end (rule)))
@@ -443,11 +456,21 @@
        (every (lambda (char) (or (and (char<= #\a char #\z)) (and (char<= #\A char #\Z))
                                  (and (char<= #\0 char #\9)) (find char "/_+-"))) name)))
 
-(defun sql-timezone-file (name)
+(defun sql-select-timezone-directory (override bundled)
+  "Select one TZif tree, matching PostgreSQL's distinction between system and bundled data."
+  (if (and override (plusp (length override)))
+      (or (uiop:directory-exists-p (uiop:ensure-directory-pathname override))
+          (error "PG_LISP_TZDIR does not name a directory: ~a" override))
+      (or (uiop:directory-exists-p bundled) #p"/usr/share/zoneinfo/")))
+
+(defvar *sql-timezone-directory* nil
+  "TZif directory selected for this server process.")
+
+(defun sql-timezone-file (name root)
   "Find an IANA zone using PostgreSQL's case-insensitive path lookup."
-  (let ((direct (merge-pathnames name #p"/usr/share/zoneinfo/")))
+  (let ((direct (merge-pathnames name root)))
     (or (probe-file direct)
-        (loop with path = #p"/usr/share/zoneinfo/"
+        (loop with path = root
               for remaining on (uiop:split-string name :separator "/")
               for part = (car remaining)
               for entries = (directory (merge-pathnames "*" path) :resolve-symlinks nil)
@@ -462,12 +485,23 @@
               finally (return path)))))
 
 (defun sql-load-timezone (name)
+  "Load a named zone from the selected directory and cache it within that tree."
   (unless (sql-timezone-name-valid-p name) (error "invalid time zone name"))
-  (or (sb-thread:with-mutex (*sql-timezone-cache-lock*) (gethash name *sql-timezone-cache*))
-      (let ((zone (sql-read-tzif (or (sql-timezone-file name) (error "unknown time zone")))))
-        (sb-thread:with-mutex (*sql-timezone-cache-lock*)
-          (or (gethash name *sql-timezone-cache*)
-              (setf (gethash name *sql-timezone-cache*) zone))))))
+  (multiple-value-bind (root cache cached)
+      (sb-thread:with-mutex (*sql-timezone-cache-lock*)
+        (let* ((root (or *sql-timezone-directory*
+                         (setf *sql-timezone-directory*
+                               (sql-select-timezone-directory
+                                (sb-ext:posix-getenv "PG_LISP_TZDIR")
+                                (asdf:system-relative-pathname "pg" "share/timezone/")))))
+               (cache (or (gethash root *sql-timezone-cache*)
+                          (setf (gethash root *sql-timezone-cache*) (make-hash-table :test #'equal)))))
+          (values root cache (gethash name cache))))
+    (or cached
+        (let ((zone (sql-read-tzif (or (sql-timezone-file name root) (error "unknown time zone")))))
+          (sb-thread:with-mutex (*sql-timezone-cache-lock*)
+            (or (gethash name cache)
+                (setf (gethash name cache) zone)))))))
 
 (defun sql-timezone-offset-at (zone unix-second)
   "Return the UTC offset east of Greenwich at UNIX-SECOND."
@@ -506,7 +540,7 @@
       (aref (sql-timezone-abbreviations zone)
             (if (zerop low) 0 (aref (sql-timezone-indices zone) (1- low)))))))
 
-(defun sql-timezone-abbreviation-offset (zone abbreviation local-second)
+(defun sql-timezone-abbreviation-offset (zone abbreviation second &optional instant-p)
   "Resolve ABBREVIATION in ZONE using PostgreSQL's transition search order."
   (let* ((names (sql-timezone-abbreviations zone))
          (offsets (sql-timezone-offsets zone))
@@ -518,7 +552,7 @@
       (return-from sql-timezone-abbreviation-offset (aref offsets (first matches))))
     (let* ((times (sql-timezone-transitions zone))
            (indices (sql-timezone-indices zone))
-           (probe (sql-timezone-resolve-local zone local-second))
+           (probe (if instant-p second (sql-timezone-resolve-local zone second)))
            (cutoff (position-if (lambda (time) (> time probe)) times)))
       (setf cutoff (or cutoff (length times)))
       (flet ((offset-at (index)
@@ -531,17 +565,18 @@
                   for offset = (offset-at index) when offset return offset)
             (aref offsets (first matches)))))))
 
-(defun sql-decode-timezone-abbreviation (name session-zone local-second)
+(defun sql-decode-timezone-abbreviation (name session-zone second &optional instant-p)
   "Return the offset east for a PostgreSQL timezone abbreviation, or NIL."
   (or (and session-zone
-           (sql-timezone-abbreviation-offset session-zone name local-second))
+           (sql-timezone-abbreviation-offset session-zone name second instant-p))
       (let ((entry (assoc name +sql-default-timezone-abbreviations+ :test #'string-equal)))
         (when entry
           (let ((value (second entry)))
             (if (integerp value) value
                 (let ((zone (sql-load-timezone value)))
-                  (or (sql-timezone-abbreviation-offset zone name local-second)
-                      (- local-second (sql-timezone-resolve-local zone local-second))))))))))
+                  (or (sql-timezone-abbreviation-offset zone name second instant-p)
+                      (if instant-p (sql-timezone-offset-at zone second)
+                          (- second (sql-timezone-resolve-local zone second)))))))))))
 
 (defun sql-timezone-resolve-local (zone local-second)
   "Resolve a local wall-clock second using PostgreSQL's gap and fold policy."

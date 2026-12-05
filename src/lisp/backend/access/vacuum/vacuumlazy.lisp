@@ -5,74 +5,218 @@
 (defconstant +vacuum-freeze-min-age+ 50000000)
 (defconstant +vacuum-aggressive-freeze-age+ 150000000)
 (defconstant +vacuum-max-dead-tids+ 8192)
+(defconstant +vacuum-max-indexed-dead-tids+ 12288
+  "Trigger indexed heap cleanup at this pending TID count, after the current page.")
 (defconstant +vacuum-max-pages-per-batch+ 8192)
 
-(defmacro with-vacuum-heap-page ((page source-page relfilenode block) &body body)
-  "Bind a private PAGE copy and its unchanged SOURCE-PAGE baseline.
+(defvar *vacuum-proposal-page* nil
+  "Private workspace for page proposals in the current vacuum scan.")
 
-The RELFILENODE and BLOCK variables are captured once for BODY."
-  (let ((relfilenode-value (gensym "RELFILENODE-"))
-        (block-value (gensym "BLOCK-"))
-        (page-value (gensym "PAGE-")))
-    `(let* ((,relfilenode-value ,relfilenode)
-            (,block-value ,block))
-       (let ((,page-value (buf-read ,relfilenode-value ,block-value)))
-         (when ,page-value
-           (let ((,page ,page-value)
-                 (,source-page (copy-seq ,page-value))
-                 (,relfilenode ,relfilenode-value)
-                 (,block ,block-value))
-             ,@body))))))
+(defvar *vacuum-compaction-page* nil
+  "Private compaction workspace for the current vacuum scan.")
 
-(defmacro with-vacuum-page-retry ((page source-page relfilenode block)
-                                  &body body)
+(defvar *vacuum-source-page* nil
+  "Private read-only baseline on a clean cache miss during a vacuum scan.")
+
+(defvar *vacuum-compare-page* nil
+  "Independent clean-read buffer for comparing the current page with the baseline.")
+
+(defvar *vacuum-visibility-page* nil
+  "Private workspace for staging visibility-map changes during a heap scan.")
+
+(defvar *vacuum-source-page-handle* nil
+  "Reusable borrow handle for the current vacuum scan.")
+
+(defvar *vacuum-compare-page-handle* nil
+  "Independent borrow handle used while comparing with the source page.")
+
+(defvar *vacuum-stop-requested-p* nil
+  "When bound, test for a cooperative stop between durable maintenance steps.")
+
+(defvar *vacuum-track-page-anchors-p* nil
+  "Enable predecessor address tracking for the current maintenance scan.")
+
+(defvar *vacuum-page-anchors* nil
+  "Full-image WAL addresses and storage ownership for one heap scan.")
+
+(defun vacuum-make-page-anchor-observer (relfilenode)
+  "Keep bounded main-fork addresses for RELFILENODE after durable publication."
+  (when *vacuum-page-anchors*
+    (let ((anchors *vacuum-page-anchors*)
+          (outer *wal-maintenance-page-receipt-observer*))
+      (lambda (batch-start start end keys &optional fingerprints)
+        (let ((address (list batch-start start end *wal-storage-incarnation*
+                             *wal-insert-timeline* *wal-segment-namespace*)))
+          (loop for key in keys
+                for fingerprint in fingerprints
+                do (destructuring-bind (node fork block) key
+              (when (and (= node relfilenode) (eq fork :main))
+                (when (>= (hash-table-count anchors) +vacuum-max-pages-per-batch+)
+                  (clrhash anchors))
+                (setf (gethash block anchors) (cons fingerprint address))))))
+        (when outer (funcall outer batch-start start end keys fingerprints))))))
+
+(defvar *vacuum-redo-candidates* nil
+  "Scan-local dirty references paired with their compact edits and predecessors.")
+
+(defvar *vacuum-redo-scratch* nil
+  "Private page for round-trip verification of a proposed compact edit.")
+
+(defconstant +vacuum-redo-action-buffer-size+
+  (* 2 (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+))
+  "Maximum bytes for one two-byte action per heap line pointer.")
+
+(defvar *vacuum-redo-actions* nil
+  "Private reusable action bytes copied into each accepted vacuum WAL payload.")
+
+(defun vacuum-page-address-current-p (address)
+  (when address
+    (destructuring-bind (batch-start start end incarnation timeline namespace) address
+      (declare (ignore start))
+      (and (eq incarnation *wal-storage-incarnation*)
+           (eql timeline *wal-insert-timeline*)
+           (eq namespace *wal-segment-namespace*)
+           (<= *wal-checkpoint-lsn* batch-start)
+           (<= end *wal-durable-lsn*)))))
+
+(defun vacuum-qualified-redo-candidate (block current-reference)
+  (let ((candidate (gethash block *vacuum-redo-candidates*)))
+    (when candidate (remhash block *vacuum-redo-candidates*))
+    (when (and candidate current-reference
+               (eq current-reference (sb-ext:weak-pointer-value (first candidate)))
+               (vacuum-page-address-current-p (second candidate)))
+      (third candidate))))
+
+(defun vacuum-make-redo-candidate-function (relfilenode)
+  "Limit the active vacuum's compact redo candidates to its heap."
+  (when *vacuum-redo-candidates*
+    (lambda (node block reference)
+      (when (= node relfilenode)
+        (vacuum-qualified-redo-candidate block reference)))))
+
+(defun vacuum-page-committed-anchor (block source)
+  "Return the retained address that still owns SOURCE's exact page LSN."
+  (when *vacuum-page-anchors*
+    (let* ((evidence (gethash block *vacuum-page-anchors*))
+           (address (cdr evidence)))
+      (when (and (vacuum-page-address-current-p address)
+                 (= (third address) (page-u64 source +pd-lsn-off+))
+                 (= (car evidence) (wal-crc32 source)))
+        (values address (car evidence))))))
+
+(defvar *vacuum-dirty-page-watermark* nil
+  "Active dirty-page count at which this scan may publish early.")
+
+(defvar *vacuum-publication-countdown* nil
+  "Accepted heap writes until this scan next rechecks dirty-page pressure.")
+
+(defvar *vacuum-dirty-page-recycle-owner* nil
+  "The single retirement pool retained by concurrent maintenance scans.")
+
+(defun vacuum-commit-maintenance (&key dirty-page-watermark (recycle-page-capacity dirty-page-watermark))
+  "Publish accepted edits and discard unused compact candidates.
+RECYCLE-PAGE-CAPACITY can claim the shared recycle budget at a normal terminal."
+  ;; Keep the private spares until this vacuum wins the global claim.
+  (when (and recycle-page-capacity (null *vacuum-dirty-page-recycle-owner*))
+    (let ((pool (make-array recycle-page-capacity :fill-pointer 0 :initial-element nil)))
+      (sb-sys:without-interrupts
+        (when (null (sb-ext:compare-and-swap
+                     (symbol-value '*vacuum-dirty-page-recycle-owner*) nil pool))
+          (setf *wal-dirty-page-recycle-pool* pool
+                *wal-maintenance-page-event-pool* (cons 0 nil))))))
+  (when (and (wal-commit-maintenance :dirty-page-watermark dirty-page-watermark)
+             *vacuum-redo-candidates*)
+    (clrhash *vacuum-redo-candidates*))
+  (setf *vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
+  (values))
+
+(defun check-vacuum-page-retry-stop ()
+  "Publish earlier accepted pages before abandoning a rejected proposal."
+  (when (and *vacuum-stop-requested-p* (funcall *vacuum-stop-requested-p*))
+    (vacuum-commit-maintenance)
+    (throw 'stop-autovacuum :stopped)))
+
+(defmacro with-vacuum-page-retry ((page source-page relfilenode block &key (copy-source-p t)) &body body)
   "Re-read and recompute page proposals until BODY publishes or accepts one.
 
-BODY runs with a private PAGE and SOURCE-PAGE baseline. Return non-NIL only
+BODY runs with a private PAGE and SOURCE-PAGE baseline. With COPY-SOURCE-P
+false, BODY must initialize PAGE before using it. Return non-NIL only
 when its proposal is accepted; NIL discards all local work and retries. This
 server uses copied pages and compare/publish; PostgreSQL C instead coordinates
 page cleanup with buffer cleanup locks."
   (let ((relfilenode-value (gensym "RELFILENODE-"))
-        (block-value (gensym "BLOCK-"))
-        (page-found (gensym "PAGE-FOUND-"))
-        (accepted (gensym "ACCEPTED-")))
+        (block-value (gensym "BLOCK-")))
     `(let* ((,relfilenode-value ,relfilenode)
             (,block-value ,block))
-       (let ((,relfilenode ,relfilenode-value)
-             (,block ,block-value))
-         (loop
-           (check-for-interrupts)
-           (let ((,page-found nil)
-                 (,accepted nil))
-             (with-vacuum-heap-page (,page ,source-page ,relfilenode ,block)
-               (setf ,page-found t
-                     ,accepted (progn ,@body)))
-             (unless ,page-found
-               (ereport "XX001" "heap page ~a disappeared during VACUUM"
-                        ,block))
-             (when ,accepted (return))))))))
+       (loop
+         (check-for-interrupts)
+         (when (with-buf-read-page
+                   (,source-page ,relfilenode-value ,block-value :main *vacuum-source-page*
+                                 *vacuum-source-page-handle*)
+                 (unless ,source-page
+                   (ereport "XX001" "heap page ~a disappeared during VACUUM" ,block-value))
+                 (let ((,page ,(if copy-source-p
+                                    `(if *vacuum-proposal-page*
+                                         (replace *vacuum-proposal-page* ,source-page)
+                                         (copy-seq ,source-page))
+                                    '(or *vacuum-proposal-page* (make-page))))
+                       (,relfilenode ,relfilenode-value)
+                       (,block ,block-value))
+                   ,@body))
+           (return))
+         (check-vacuum-page-retry-stop)))))
 
 (defun try-vacuum-page-publication
     (relfilenode block source-page &key page write-page-p
-                                     (visibility-status nil
-                                                        visibility-status-p))
+                                     (visibility-status 0) derived-action-bytes compacted-p)
   "Publish a heap/VM edit only if SOURCE-PAGE is still the current page.
 
 Heap and VM publication share one WAL batch.  The global write lock protects
-the compare and publication from concurrent heap writers."
-  (with-write-lock
-    (let ((current-page (buf-read relfilenode block)))
-      (when (and current-page (equalp current-page source-page))
+the compare and publication from concurrent heap writers.
+COMPACTED-P certifies that rebuilding this proposal cleared its free space."
+  (unless
+      (with-write-lock
         (with-wal-page-batch
-          (when write-page-p
-            (buf-write relfilenode block page))
-          (if visibility-status-p
-              (if (zerop visibility-status)
-                  (visibilitymap-clear relfilenode block)
-                  (visibilitymap-set-status relfilenode block
-                                            visibility-status))
-              (visibilitymap-clear relfilenode block)))
-        t))))
+          (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
+                                               source-page relfilenode block :main)
+                    (with-buf-read-page
+                        (current-page relfilenode block :main
+                                      *vacuum-compare-page* *vacuum-compare-page-handle*)
+                      (and current-page
+                           (or (eq current-page source-page)
+                               (zerop (compare-octet-vector-to-span
+                                       source-page current-page 0 (length current-page)))))))
+            (when write-page-p
+              (multiple-value-bind (anchor source-crc)
+                  (vacuum-page-committed-anchor block source-page)
+                (let ((redo (when anchor
+                              (destructuring-bind (batch-start start end &rest ownership) anchor
+                                (declare (ignore ownership))
+                                (wal-encode-vacuum-page-redo
+                                 source-page page *vacuum-redo-scratch* relfilenode block
+                                 batch-start start end nil source-crc *vacuum-redo-actions*
+                                 *vacuum-compaction-page* derived-action-bytes)))))
+                  (buf-write relfilenode block page :main nil t
+                             (if (and compacted-p *wal-certified-page-gaps-p*)
+                                 (- (page-upper page) (page-lower page))
+                                 0))
+                  (when *vacuum-redo-candidates*
+                    (if redo
+                        (setf (gethash block *vacuum-redo-candidates*)
+                              (list (sb-ext:make-weak-pointer
+                                     (gethash (wal-page-key relfilenode block) *wal-page-batch*))
+                                    anchor redo))
+                        (remhash block *vacuum-redo-candidates*))))))
+            (if (zerop visibility-status)
+                (visibilitymap-clear relfilenode block)
+                (visibilitymap-set-status relfilenode block visibility-status
+                                           *vacuum-visibility-page*))
+            t)))
+    (return-from try-vacuum-page-publication nil))
+  (when (and write-page-p *vacuum-publication-countdown*
+             (zerop (decf *vacuum-publication-countdown*)))
+    (vacuum-commit-maintenance :dirty-page-watermark *vacuum-dirty-page-watermark*))
+  t)
 
 (defun vacuum-normalized-xmin (raw-xmin xmin freeze-cutoff)
   "Return the frozen XMIN value when its committed XID is past the cutoff."
@@ -113,212 +257,458 @@ All arguments are lexical variables; CHANGED-P is set on an update."
                ,xmax ,normalized-xmax
                ,changed-p t)))))
 
-(defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff)
-  "Mark removable tuples LP_DEAD and freeze old surviving tuple XIDs.
+(declaim (inline check-vacuum-tuple-header vacuum-tuple-xids))
 
-If a concurrent writer changes the page, discard every proposal and rescan."
-  (let ((published-result nil))
-    (with-vacuum-page-retry (page source-page relfilenode block)
-      (let ((dead-tids '())
-            (changed nil))
-        (loop for offnum from 1 to (page-lp-count page)
-              do (multiple-value-bind (off flags len)
-                     (page-get-lp page offnum)
-                   (case flags
-                     (#.+lp-dead+
-                      (push (cons block offnum) dead-tids))
-                     (#.+lp-normal+
-                      (when (< len +size-of-heap-tuple-header+)
-                        (ereport "XX001" "heap tuple header is truncated"))
-                      (let* ((raw-xmin
-                               (page-u32 page (+ off +heap-tuple-xmin-off+)))
-                             (raw-xmax
-                               (page-u32 page (+ off +heap-tuple-xmax-off+)))
-                             (xmin (full-xid-from-32 raw-xmin))
-                             (xmax (full-xid-from-32 raw-xmax)))
-                        (if (tuple-prunable-p xmin xmax oldest-xmin)
-                            (progn
-                              (page-mark-dead page offnum)
-                              (setf changed t)
-                              (push (cons block offnum) dead-tids))
-                            (vacuum-normalize-tuple-xids
-                             page off raw-xmin xmin raw-xmax xmax freeze-cutoff
-                             changed)))))))
-        (when (or (not changed)
-                  (try-vacuum-page-publication
-                   relfilenode block source-page
-                   :page page :write-page-p t))
-          ;; The unchanged page path accepts dead TIDs without writing.
-          (setf published-result (list (nreverse dead-tids) changed))
-          t)))
-    (values-list published-result)))
+(defun check-vacuum-tuple-header (length)
+  (when (< length +size-of-heap-tuple-header+)
+    (ereport "XX001" "heap tuple header is truncated")))
 
-(defun heap-vacuum-remove-dead-tids (relfilenode tids fsm)
-  "Make LP_DEAD slots reusable only after every index has removed their TIDs."
-  (let ((by-block (make-hash-table :test #'eql)))
-    (dolist (tid tids)
-      (push (cdr tid) (gethash (car tid) by-block)))
-    (maphash
-     (lambda (block offsets)
-       (let ((free-space nil))
-         (with-vacuum-page-retry (page source-page relfilenode block)
-           (let ((changed nil))
-             (dolist (offnum offsets)
-               (when (and (<= 1 offnum (page-lp-count page))
-                          (multiple-value-bind (off flags len)
-                              (page-get-lp page offnum)
-                            (declare (ignore off len))
-                            (= flags +lp-dead+)))
-                 (page-mark-unused page offnum)
-                 (setf changed t)))
-             (if changed
-                 (progn
-                   (page-compact page)
-                   (when (try-vacuum-page-publication
-                          relfilenode block source-page
-                          :page page :write-page-p t)
-                     (setf free-space (heap-page-insert-capacity page))
-                     t))
-                 t)))
-         ;; Keep FSM synchronization outside WAL/page locks. A stale FSM
-         ;; entry is advisory and heapam-insert rechecks the page.
-         (when free-space
-           (heap-fsm-record-page fsm block free-space))))
-     by-block))
-  (values))
+(defun vacuum-tuple-xids (page offset length)
+  "Validate the tuple header before reading the raw and epoch-expanded XIDs."
+  (check-vacuum-tuple-header length)
+  (let ((raw-xmin (page-u32 page (+ offset +heap-tuple-xmin-off+)))
+        (raw-xmax (page-u32 page (+ offset +heap-tuple-xmax-off+)))
+        (reference *next-xid*))
+    ;; Both raw values already identify their full XIDs before the first wrap.
+    (if (typep reference '(unsigned-byte 32))
+        (values raw-xmin raw-xmin raw-xmax raw-xmax)
+        (values raw-xmin (full-xid-from-32 raw-xmin reference)
+                raw-xmax (full-xid-from-32 raw-xmax reference)))))
 
-(defun heap-vacuum-finish-batch (relfilenode indexes tids fsm)
+(defun heap-page-dead-tuple-estimate (page accounting-xmin)
+  "Count dead versions on a borrowed heap page that may contain invisible tuples."
+  (when (null page) (return-from heap-page-dead-tuple-estimate 0))
+  (loop for slot from 1 to (page-lp-count page)
+        count (multiple-value-bind (offset flags length) (page-get-lp page slot)
+                (case flags
+                  (#.+lp-dead+ t)
+                  (#.+lp-normal+
+                   (check-vacuum-tuple-header length)
+                   (let ((xmin (full-xid-from-32
+                                (page-u32 page (+ offset +heap-tuple-xmin-off+)))))
+                     ;; Live abort counters include inserts made after recovery.
+                     (and (< xmin accounting-xmin)
+                          (tuple-prunable-p
+                           xmin
+                           (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmax-off+)))
+                           accounting-xmin))))))))
+
+(defun vacuum-tuple-visibility-status (raw-xmin xmin raw-xmax xmax oldest-xmin)
+  "Return the visibility bits justified by a normalized, surviving tuple."
+  (let ((frozen (or (= xmin +bootstrap-xid+) (= xmin +frozen-xid+))))
+    (cond
+      ((not (and (or frozen
+                     (and (>= raw-xmin +first-normal-xid+)
+                          (< xmin oldest-xmin)
+                          (xid-committed-p xmin)))
+                 (or (zerop raw-xmax) (xid-aborted-p xmax))))
+       0)
+      ((and frozen (zerop raw-xmax))
+       (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
+      (t +vm-all-visible-bit+))))
+
+(defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
+                                   old-status &optional count-live-p survey-range-function)
+  "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
+The first value is the block's packed offsets and the eighth is their count.
+
+Pages with dead index references stay non-visible until the slots are reaped. If a concurrent writer changes
+the page, discard the proposal and rescan. Survey the borrowed source only on the first attempt."
+  (let ((free-space nil))
+    (multiple-value-prog1
+        (block scan
+          (with-vacuum-page-retry (page source-page relfilenode block)
+            (when survey-range-function
+              (funcall survey-range-function block (1+ block) old-status source-page)
+              (setf survey-range-function nil))
+            (let ((dead-offsets nil)
+                  (dead-count 0)
+                  (retained-dead 0)
+                  (live 0)
+                  (reclaimed 0)
+                  (changed nil)
+                  (indexed-pruned-p nil)
+                  (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)))
+              (do-page-items (page offnum off flags len)
+                (case flags
+                  (#.+lp-dead+
+                   (if unindexed-fsm
+                       (progn (page-mark-unused page offnum) (incf reclaimed))
+                       (progn
+                         (setf dead-offsets (btree-vacuum-add-block-offset dead-offsets offnum))
+                         (incf dead-count))))
+                  (#.+lp-normal+
+                   (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
+                       (vacuum-tuple-xids page off len)
+                     (if (tuple-prunable-p xmin xmax oldest-xmin)
+                         (progn
+                           (if unindexed-fsm
+                               (progn (page-mark-unused page offnum) (incf reclaimed))
+                               (progn
+                                 (page-mark-dead page offnum)
+                                 (setf changed t indexed-pruned-p t)
+                                 (setf dead-offsets
+                                       (btree-vacuum-add-block-offset dead-offsets offnum))
+                                 (incf dead-count))))
+                         (progn
+                           (when (and accounting-xmin
+                                      (or (>= xmin oldest-xmin) (>= xmax oldest-xmin))
+                                      (tuple-prunable-p xmin xmax accounting-xmin))
+                             (incf retained-dead))
+                           (when (and count-live-p (xid-committed-p xmin)
+                                      (or (zerop raw-xmax) (not (xid-committed-p xmax))))
+                             (incf live))
+                           (vacuum-normalize-tuple-xids
+                            page off raw-xmin xmin raw-xmax xmax freeze-cutoff
+                            changed)
+                           (when (and (null dead-offsets) (plusp status))
+                             (setf status
+                                   (logand status (vacuum-tuple-visibility-status
+                                                   raw-xmin xmin raw-xmax xmax oldest-xmin))))))))))
+              (when dead-offsets (setf status 0))
+              ;; Reclaim tuple bytes now, keeping indexed LP_DEAD slots reserved.
+              ;; Compact redo uses the existing indexed prune layout.
+              (let* ((compacted-p (or (plusp reclaimed)
+                                      (and indexed-pruned-p (null *vacuum-redo-actions*))))
+                     (write-page-p (or changed compacted-p))
+                     (modified (or write-page-p (/= old-status status))))
+                (when compacted-p
+                  (page-compact page *vacuum-compaction-page*))
+                (when (or (not modified)
+                          (try-vacuum-page-publication
+                           relfilenode block source-page :page page :write-page-p write-page-p
+                           :visibility-status status
+                           :compacted-p compacted-p))
+                  (when (plusp reclaimed)
+                    (setf free-space (heap-page-insert-capacity page)))
+                  (return-from scan
+                    (values dead-offsets modified retained-dead reclaimed status live
+                            (and count-live-p (zerop (page-upper source-page)))
+                            dead-count)))))))
+      ;; FSM updates are advisory and stay outside WAL/page locks.
+      (when free-space (heap-fsm-record-page unindexed-fsm block free-space)))))
+
+(declaim (inline vacuum-freeze-surviving-tuple))
+
+(defun vacuum-freeze-surviving-tuple (page offset length oldest-xmin freeze-cutoff status changed)
+  "Normalize one surviving tuple and update the page's cumulative visibility."
+  (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
+      (vacuum-tuple-xids page offset length)
+    (vacuum-normalize-tuple-xids page offset raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
+    (when (plusp status)
+      (setf status (logand status
+                           (vacuum-tuple-visibility-status raw-xmin xmin raw-xmax xmax oldest-xmin))))
+    (values status changed)))
+
+(defun vacuum-freeze-page-visibility (page oldest-xmin freeze-cutoff)
+  "Normalize surviving tuples and return the page's visibility bits and change flag."
+  (let ((status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
+        (tuple-changed nil))
+    (loop for offnum from 1 to (page-lp-count page)
+          do (multiple-value-bind (off flags len) (page-get-lp page offnum)
+               (case flags
+                 (#.+lp-dead+ (setf status 0))
+                 (#.+lp-normal+
+                  (multiple-value-setq (status tuple-changed)
+                    (vacuum-freeze-surviving-tuple
+                     page off len oldest-xmin freeze-cutoff status tuple-changed))))))
+    (values status tuple-changed)))
+
+(declaim (inline vacuum-prepare-reaped-page))
+
+(defun vacuum-prepare-reaped-page (source page block reaped action-bytes oldest-xmin freeze-cutoff)
+  "Prepare PAGE and return visibility status, normalization, and derived action bytes.
+The third value is present only when replay built PAGE from this exact SOURCE.
+Publication must still confirm that the predecessor and the proposal are current."
+  (if (and action-bytes (vacuum-page-address-current-p
+                         (cdr (gethash block *vacuum-page-anchors*))))
+      (multiple-value-bind (status normalized)
+          (vacuum-freeze-page-visibility page oldest-xmin freeze-cutoff)
+        (if normalized
+            (progn
+              (page-compact page *vacuum-compaction-page*)
+              (values status normalized nil))
+            (progn
+              (wal-apply-vacuum-page-actions source page *vacuum-redo-actions* 0 action-bytes t
+                                            *vacuum-compaction-page*)
+              (values status nil
+                      (and (/= (page-upper source) (page-upper page)) action-bytes)))))
+      (progn
+        (when reaped (page-compact page *vacuum-compaction-page*))
+        (vacuum-freeze-page-visibility page oldest-xmin freeze-cutoff))))
+
+(defun vacuum-source-has-reapable-tid-p (source offsets)
+  "Check that at least one requested offset still points to an LP_DEAD slot."
+  (let ((slots (page-lp-count source)))
+    (map-btree-vacuum-block-offsets
+     (lambda (offnum)
+       (when (and (<= 1 offnum slots)
+                  (= (nth-value 1 (page-get-lp source offnum)) +lp-dead+))
+         (return-from vacuum-source-has-reapable-tid-p t)))
+     offsets))
+  nil)
+
+(defun vacuum-build-reaped-page (source page offsets oldest-xmin freeze-cutoff)
+  "Build a compact proposal in the private PAGE, keeping SOURCE read-only.
+OFFSETS is this block's entry, so the walk avoids a store lookup for each dead slot."
+  (declare (type (simple-array (unsigned-byte 8) (*)) source page)
+           (optimize (speed 3)))
+  (let ((upper +blcksz+)
+        (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
+        (normalized nil)
+        (bits-p (simple-bit-vector-p offsets)))
+    (declare (type fixnum upper status))
+    (fill page 0)
+    (initialize-compacted-page-header source page (page-lp-count source))
+    (do-page-items (source slot off flags len)
+      (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
+      (cond
+        ((= flags +lp-normal+)
+         (setf upper (copy-compacted-page-item source page slot off len upper))
+         (multiple-value-setq (status normalized)
+           (vacuum-freeze-surviving-tuple page upper len oldest-xmin freeze-cutoff status normalized)))
+        ((= flags +lp-dead+)
+         (unless (if bits-p
+                     (and (< slot (length offsets)) (= (sbit offsets slot) 1))
+                     (btree-vacuum-inline-offset-p offsets slot))
+           (page-set-lp page slot 0 flags 0)
+           (setf status 0)))
+        ((/= flags +lp-unused+) (page-set-lp page slot 0 flags 0))))
+    (setf (page-upper page) upper)
+    (values status normalized)))
+(defun vacuum-reap-page-proposal (source-page page block offsets oldest-xmin freeze-cutoff)
+  "Prepare PAGE and return visibility status, normalization, WAL actions and whether slots were reaped."
+  (cond
+    ((and (null *vacuum-redo-actions*)
+          (vacuum-source-has-reapable-tid-p source-page offsets))
+     (multiple-value-bind (status normalized)
+         (vacuum-build-reaped-page source-page page offsets oldest-xmin freeze-cutoff)
+       (values status normalized nil t)))
+    (t
+     ;; Compact WAL actions and pages with no requested LP_DEAD slots
+     ;; need the existing proposal path.
+     (replace page source-page)
+     (let ((reaped nil)
+           (action-bytes (when (and *vacuum-redo-actions*
+                                    (typep offsets 'simple-bit-vector))
+                           0))
+           (slots (page-lp-count page)))
+       (map-btree-vacuum-block-offsets
+        (lambda (offnum)
+          (when (and (<= 1 offnum slots)
+                     (= (nth-value 1 (page-get-lp page offnum)) +lp-dead+))
+            (page-mark-unused page offnum)
+            (setf reaped t)
+            (when action-bytes
+              (page-set-u16 *vacuum-redo-actions* action-bytes
+                            (logior (ash 2 12) offnum))
+              (incf action-bytes 2))))
+        offsets)
+       (multiple-value-bind (status normalized derived)
+           (vacuum-prepare-reaped-page source-page page block reaped (and reaped action-bytes)
+                                       oldest-xmin freeze-cutoff)
+         (values status normalized derived reaped))))))
+
+(defun heap-vacuum-remove-dead-tids (relfilenode blocks dead fsm oldest-xmin freeze-cutoff)
+  "Reap indexed LP_DEAD slots in heap block order using the index cleanup store.
+Sparse revisits use single-page reads to avoid fetching gaps between affected blocks."
+  (let ((*smgr-read-window* nil)
+        (visible-pages 0)
+        (frozen-pages 0))
+    (loop with table = (btree-vacuum-tid-blocks-table dead)
+          for block in blocks
+          for offsets = (gethash block table)
+          do (let ((free-space nil))
+               (with-vacuum-page-retry (page source-page relfilenode block :copy-source-p nil)
+                 (multiple-value-bind (status normalized derived-action-bytes reaped)
+                     (vacuum-reap-page-proposal source-page page block offsets oldest-xmin freeze-cutoff)
+                   (let ((changed (or reaped normalized)))
+                     (when (or (and (not changed)
+                                    (= status (visibilitymap-status relfilenode block)))
+                               (try-vacuum-page-publication
+                                relfilenode block source-page
+                                :page page :write-page-p changed :visibility-status status
+                                :derived-action-bytes derived-action-bytes
+                                :compacted-p reaped))
+                       (when reaped
+                         (setf free-space (heap-page-insert-capacity page)))
+                       (when (logtest +vm-all-visible-bit+ status) (incf visible-pages))
+                       (when (logtest +vm-all-frozen-bit+ status) (incf frozen-pages))
+                       t))))
+               ;; FSM entries are advisory and stay outside WAL/page locks.
+               (when free-space
+                 (heap-fsm-record-page fsm block free-space))))
+    (values frozen-pages visible-pages)))
+
+(defun heap-vacuum-finish-batch (relfilenode indexes blocks dead fsm oldest-xmin freeze-cutoff report-phase)
+  (declare (dynamic-extent report-phase))
   ;; LP_DEAD is durable before index cleanup. Heap slots become reusable only
   ;; after every index's deletion WAL has reached its maintenance terminal.
-  (wal-commit-maintenance)
-  (when tids
-    (wal-test-pause :after-vacuum-dead-tids))
-  (when tids
+  ;; Retired heap pages can supply replacement buffers for index cleanup.
+  (vacuum-commit-maintenance
+   :recycle-page-capacity (and blocks indexes *vacuum-dirty-page-watermark*))
+  (when blocks
+    (when report-phase (funcall report-phase :vacuum-indexes))
+    (wal-test-pause :after-vacuum-dead-tids)
     (loop for index-relfilenode in indexes
           for index-number from 0
-          do (btree-vacuum-delete-tids index-relfilenode tids)
-             (wal-commit-maintenance)
+          do (when (eq :stopped
+                       (btree-vacuum-delete-from-store index-relfilenode dead
+                                                      :stop-requested-p *vacuum-stop-requested-p*))
+               (throw 'stop-autovacuum :stopped))
              (when (zerop index-number)
                (wal-test-pause :after-vacuum-index-cleanup)))
     ;; At this boundary every index deletion is durable, but heap line pointers
     ;; are still LP_DEAD and cannot yet be reused by an INSERT.
+    (when report-phase (funcall report-phase :vacuum-heap))
     (wal-test-pause :after-vacuum-indexes-before-reuse)
-    (heap-vacuum-remove-dead-tids relfilenode tids fsm)
-    (wal-commit-maintenance))
-  (values))
+    (return-from heap-vacuum-finish-batch
+      (multiple-value-prog1
+          (heap-vacuum-remove-dead-tids relfilenode (nreverse blocks) dead
+                                       fsm oldest-xmin freeze-cutoff)
+        (vacuum-commit-maintenance))))
+  (values 0 0))
 
-(defun heap-vacuum-update-visibility-map
-    (relfilenode nblocks oldest-xmin freeze-cutoff)
-  "Freeze eligible tuples and publish VM bits with a per-page compare-and-set."
-  (let ((pages-in-batch 0)
-        (batch-dirty nil))
-    (dotimes (block nblocks)
-      (check-for-interrupts)
-      (unless (= (visibilitymap-status relfilenode block)
-                 (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
-        (with-vacuum-page-retry (page source-page relfilenode block)
-          (let ((visible t)
-                (all-frozen t)
-                (tuple-changed nil))
-            (loop for offnum from 1 to (page-lp-count page)
-                  do (multiple-value-bind (off flags len)
-                         (page-get-lp page offnum)
-                       (case flags
-                         (#.+lp-dead+
-                          (setf visible nil all-frozen nil))
-                         (#.+lp-normal+
-                          (when (< len +size-of-heap-tuple-header+)
-                            (ereport "XX001" "heap tuple header is truncated"))
-                          (let* ((raw-xmin
-                                   (page-u32
-                                    page (+ off +heap-tuple-xmin-off+)))
-                                 (raw-xmax
-                                   (page-u32
-                                    page (+ off +heap-tuple-xmax-off+)))
-                                 (xmin (full-xid-from-32 raw-xmin))
-                                 (xmax (full-xid-from-32 raw-xmax)))
-                            (vacuum-normalize-tuple-xids
-                             page off raw-xmin xmin raw-xmax xmax
-                             freeze-cutoff tuple-changed)
-                            (unless (and (or (= xmin +bootstrap-xid+)
-                                             (= xmin +frozen-xid+)
-                                             (and (>= raw-xmin
-                                                      +first-normal-xid+)
-                                                  (< xmin oldest-xmin)
-                                                  (xid-committed-p xmin)))
-                                         (or (zerop raw-xmax)
-                                             (xid-aborted-p xmax)))
-                              (setf visible nil))
-                            (unless (or (= xmin +bootstrap-xid+)
-                                        (= xmin +frozen-xid+))
-                              (setf all-frozen nil))
-                            (unless (zerop raw-xmax)
-                              (setf all-frozen nil)))))))
-            (let* ((status (if visible
-                               (if all-frozen
-                                   (logior +vm-all-visible-bit+
-                                           +vm-all-frozen-bit+)
-                                   +vm-all-visible-bit+)
-                               0))
-                   (old-status (visibilitymap-status relfilenode block)))
-              (cond
-                ((and (not tuple-changed) (= old-status status)) t)
-                ((try-vacuum-page-publication
-                  relfilenode block source-page
-                  :page page :write-page-p tuple-changed
-                  :visibility-status status)
-                 (setf batch-dirty t)
-                 t)
-                (t nil))))))
-      (incf pages-in-batch)
-      (when (>= pages-in-batch +vacuum-max-pages-per-batch+)
-        (when batch-dirty
-          (wal-commit-maintenance))
-        (setf pages-in-batch 0
-              batch-dirty nil)))
-    (when batch-dirty
-      (wal-commit-maintenance)))
-  (values))
+(defvar *vacuum-progress-function* nil
+  "When bound, receives phase transitions and counts from durable lazy-vacuum batches.")
 
-(defun heap-vacuum-relation-locked
-    (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
-     &key after-page-function)
-  "Lazy-vacuum one heap while its heap and index maintenance locks are held."
-  (let* ((fsm (heap-fsm-for-relation relfilenode))
-         (nblocks (buf-nblocks relfilenode))
-         (pending-tids '())
-         (pending-count 0)
-         (pages-in-batch 0)
-         (batch-dirty nil))
-    (dotimes (block nblocks)
-      (check-for-interrupts)
-      (unless (logtest +vm-all-frozen-bit+
-                       (visibilitymap-status relfilenode block))
-        (multiple-value-bind (tids changed)
-            (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff)
-          (when tids
-            (setf pending-tids (nconc pending-tids tids)
-                  pending-count (+ pending-count (length tids))
-                  batch-dirty t))
-          (when changed (setf batch-dirty t))))
-      (when after-page-function
-        (funcall after-page-function relfilenode block))
-      (incf pages-in-batch)
-      (when (or (>= pending-count +vacuum-max-dead-tids+)
-                (>= pages-in-batch +vacuum-max-pages-per-batch+))
-        (when batch-dirty
-          (heap-vacuum-finish-batch relfilenode index-relfilenodes
-                                    pending-tids fsm))
-        (setf pending-tids '()
-              pending-count 0
-              pages-in-batch 0
-              batch-dirty nil)))
-    (when batch-dirty
-      (heap-vacuum-finish-batch relfilenode index-relfilenodes
-                                pending-tids fsm))
-    (heap-vacuum-update-visibility-map
-     relfilenode nblocks oldest-xmin freeze-cutoff))
-  (values))
+(defun report-vacuum-progress (phase node scanned total horizon cutoff reclaimed)
+  (when *vacuum-progress-function*
+    (funcall *vacuum-progress-function* phase node scanned total horizon cutoff reclaimed)))
+
+(defun call-with-heap-vacuum-workspace (relfilenode function)
+  "Keep page workspaces and WAL recycling private to one heap scan."
+  (declare (dynamic-extent function))
+  (let* ((*vacuum-page-anchors* (when *vacuum-track-page-anchors-p* (make-hash-table :test #'eql)))
+         (*wal-maintenance-page-receipt-observer*
+           (or (vacuum-make-page-anchor-observer relfilenode) *wal-maintenance-page-receipt-observer*))
+         (*vacuum-redo-candidates* (when *vacuum-page-anchors* (make-hash-table :test #'eql)))
+         (*vacuum-redo-scratch* (when *vacuum-redo-candidates* (make-page)))
+         (*vacuum-redo-actions* (when *vacuum-redo-candidates*
+                                  (make-array +vacuum-redo-action-buffer-size+ :element-type '(unsigned-byte 8))))
+         (*wal-maintenance-redo-candidate-function*
+           (vacuum-make-redo-candidate-function relfilenode))
+         (*vacuum-dirty-page-watermark*
+           (when (plusp *wal-dirty-resident-limit-pages*)
+             (max 1 (floor (* 3 *wal-dirty-resident-limit-pages*) 4))))
+         (*vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
+         ;; VM edits replace a shared version while staging its successor.
+         ;; Two retired vectors let this vacuum reuse those copies even
+         ;; when the dirty count stays below the publication watermark.
+         (*wal-dirty-page-recycle-pool*
+           (when *vacuum-dirty-page-watermark*
+             (make-array 2 :fill-pointer 0 :initial-element nil)))
+         (*wal-maintenance-page-event-pool* nil)
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (*vacuum-source-page* (make-page))
+         (*vacuum-compare-page* (make-page))
+         (*vacuum-visibility-page* (make-page))
+         (*vacuum-source-page-handle* (make-buf-page-handle))
+         (*vacuum-compare-page-handle* (make-buf-page-handle))
+         (*vacuum-proposal-page* (make-page))
+         (*vacuum-compaction-page* (make-page))
+         (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode)))
+    (sb-sys:without-interrupts
+      (unwind-protect
+           (sb-sys:with-local-interrupts (funcall function))
+        (when *wal-dirty-page-recycle-pool*
+          (sb-ext:compare-and-swap (symbol-value '*vacuum-dirty-page-recycle-owner*)
+                                   *wal-dirty-page-recycle-pool* nil))))))
+
+(defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
+    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p)
+  "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
+sampled visibility bits, and a read-only source valid during the call, or NIL for a frozen range."
+  (call-with-heap-vacuum-workspace
+   relfilenode
+   (lambda ()
+     (let* ((fsm (heap-fsm-for-relation relfilenode))
+            (unindexed-fsm (unless index-relfilenodes fsm))
+            (nblocks (buf-nblocks relfilenode))
+            (*smgr-read-window* (when (>= nblocks 4) (make-smgr-read-window *vacuum-source-page* nblocks t)))
+            (pending-blocks nil)
+            (pending-store nil)
+            (pending-count 0)
+            (reclaimed 0)
+            (retained-dead 0)
+            (pages-in-batch 0)
+            (batch-dirty nil)
+            (all-frozen-pages 0)
+            (all-visible-pages 0)
+            (scanned-pages 0)
+            (scanned-new-pages 0)
+            (live-tuples 0))
+       (flet ((finish-batch (scanned)
+                (when batch-dirty
+                  (multiple-value-bind (frozen visible)
+                      (heap-vacuum-finish-batch relfilenode index-relfilenodes pending-blocks
+                                               pending-store fsm oldest-xmin freeze-cutoff
+                                               (when *vacuum-progress-function*
+                                                 (lambda (phase)
+                                                   (report-vacuum-progress phase relfilenode scanned nblocks
+                                                                           oldest-xmin freeze-cutoff 0))))
+                    (incf all-frozen-pages frozen)
+                    (incf all-visible-pages visible)
+                    (incf reclaimed pending-count)))
+                (when (plusp pages-in-batch)
+                  (report-vacuum-progress :scan-heap relfilenode scanned nblocks
+                                          oldest-xmin freeze-cutoff pending-count)
+                  (when after-batch-function (funcall after-batch-function)))))
+         (report-vacuum-progress :scan-heap relfilenode 0 nblocks oldest-xmin freeze-cutoff 0)
+         (loop for block from 0 below nblocks
+               do (check-for-interrupts)
+                  (let ((end (when (and (zerop pages-in-batch)
+                                        (null after-page-function))
+                               (min nblocks (+ block +vacuum-max-pages-per-batch+)))))
+                    (cond
+                      ((and end (visibilitymap-range-all-frozen-p relfilenode block end))
+                       (when survey-range-function
+                         (funcall survey-range-function block end
+                                  (logior +vm-all-visible-bit+ +vm-all-frozen-bit+) nil))
+                       (let ((pages (- end block)))
+                         (incf all-visible-pages pages)
+                         (incf all-frozen-pages pages)
+                         (setf pages-in-batch pages
+                               block (1- end))))
+                      (t
+                       (let ((status (visibilitymap-status relfilenode block)))
+                         (if (logtest +vm-all-frozen-bit+ status)
+                             (when survey-range-function
+                               (funcall survey-range-function block (1+ block) status nil))
+                             (multiple-value-bind
+                                   (offsets changed retained reclaimed-now new-status live new-page-p dead-count)
+                                 (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
+                                                        accounting-xmin unindexed-fsm status count-live-p
+                                                        survey-range-function)
+                               (when count-live-p
+                                 (incf scanned-pages)
+                                 (when new-page-p (incf scanned-new-pages))
+                                 (incf live-tuples live))
+                               (incf retained-dead retained)
+                               (incf pending-count reclaimed-now)
+                               (when offsets
+                                 (unless pending-store (setf pending-store (make-btree-vacuum-tid-blocks)))
+                                 (setf (gethash block (btree-vacuum-tid-blocks-table pending-store)) offsets)
+                                 (push block pending-blocks)
+                                 (incf pending-count dead-count))
+                               (when (or changed offsets) (setf batch-dirty t))
+                               (when new-status (setf status new-status))))
+                         (when (logtest +vm-all-visible-bit+ status) (incf all-visible-pages))
+                         (when (logtest +vm-all-frozen-bit+ status) (incf all-frozen-pages)))
+                       (when after-page-function
+                         (funcall after-page-function relfilenode block))
+                       (incf pages-in-batch))))
+                  (when (or (>= pending-count (if index-relfilenodes +vacuum-max-indexed-dead-tids+ +vacuum-max-dead-tids+))
+                            (>= pages-in-batch +vacuum-max-pages-per-batch+))
+                    (finish-batch (1+ block))
+                    (setf pending-blocks nil
+                          pending-store nil
+                          pending-count 0
+                          pages-in-batch 0
+                          batch-dirty nil)))
+         (finish-batch nblocks)
+         (values retained-dead reclaimed nblocks all-frozen-pages all-visible-pages
+                 scanned-pages live-tuples scanned-new-pages))))))
 
 (defun heap-vacuum-relation
     (relfilenode index-relfilenodes oldest-xmin freeze-cutoff

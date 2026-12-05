@@ -96,6 +96,13 @@ def scenario(port, native, base, socket):
         assert quota == ("error", "53400"), quota
         assert connection.data_rows == before_rows
         outcomes.extend((quota, connection.observe("SELECT count(*) FROM dml_cancel")))
+        connection.query(
+            "DO $$DECLARE result_id integer; result_label text; BEGIN "
+            "EXECUTE 'INSERT INTO dml_cancel SELECT id,label FROM dml_big "
+            "RETURNING id,label' INTO result_id,result_label; "
+            "IF result_id IS NULL OR result_label IS NULL THEN "
+            "RAISE 'wrong retained row'; END IF; END$$")
+        assert connection.query("SELECT count(*) FROM dml_cancel") == [["1000"]]
         if native:
             assert_no_spill_files(base, socket)
             control(base, socket, f'(setf pg::*query-temp-file-limit-bytes* {"nil" if old_limit == -1 else old_limit})')

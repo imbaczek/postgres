@@ -6,6 +6,7 @@ Uses a disposable server, the existing WAL barrier, and the wire test client.
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -17,6 +18,7 @@ LISP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LISP / "t/interop"))
 from subqueries import QueryConnection
 from binary_values import parse, bind, frame
+from test_disk_space import require_test_disk_space
 
 class Connection(QueryConnection):
     def __init__(self, port):
@@ -32,6 +34,7 @@ class OwnedLisp:
 
     def __init__(self, parameters=()):
         self.parameters = tuple(parameters)
+        require_test_disk_space(tempfile.gettempdir())
         self.root = Path(tempfile.mkdtemp(prefix="pg-transaction-response-"))
         self.data = self.root / "data"
         control_dir = self.root / "control"
@@ -44,6 +47,7 @@ class OwnedLisp:
 
     def start(self):
         assert self.process is None, "test server is already owned"
+        require_test_disk_space(self.data)
         # An immediate stop leaves this fixture's Unix socket pathname behind.
         self.control_socket.unlink(missing_ok=True)
         with (self.root / "server.log").open("ab") as log:
@@ -193,6 +197,8 @@ def run():
             connection.close()
         server.stop()
         print(f"artifacts: {server.root}")
+    if server.data.is_dir():
+        shutil.rmtree(server.data)
 
 
 if __name__ == "__main__":

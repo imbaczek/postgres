@@ -62,6 +62,39 @@
      (key-compare (encode-index-key (list a) '(:int8))
                   (encode-index-key (list b) '(:int8)))))
 
+(cl-spec:defproperty unit-bit-index-order
+    ((bits (range integer 0 65535))
+     (width (range integer 1 16))
+     (prefix-width (range integer 0 15)))
+  (:about encode-index-key key-compare)
+  (:trials (:normal 200))
+  (let* ((left (format nil "~v,'0b" width (ldb (byte width 0) bits)))
+         (right (format nil "~v,'0b" width (logxor (ldb (byte width 0) bits) 1)))
+         (prefix (subseq left 0 (min prefix-width (1- width))))
+         (types '(:varbit :int4)))
+    (and (= -1 (key-compare (encode-index-key (list prefix 1) types)
+                            (encode-index-key (list left 0) types)))
+         (= (if (string< left right) -1 1)
+            (key-compare (encode-index-key (list left 1) types)
+                         (encode-index-key (list right 0) types)))
+         (= -1 (key-compare (encode-index-key (list left 0) types)
+                            (encode-index-key (list left 1) types))))))
+
+(cl-spec:defproperty unit-sql-format-width
+    ((width (range integer -32 32))
+     (length (range integer 0 32)))
+  (:about sql-text-format)
+  (:trials (:normal 200))
+  (let* ((value (make-string length :initial-element #\é))
+         (spaces (make-string (max 0 (- (abs width) length)) :initial-element #\Space)))
+    (string= (sql-text-format "[%2$*1$s]" (list width value) '(:int4 :text))
+             (if (minusp width)
+                 (concatenate 'string "[" value spaces "]")
+                 (concatenate 'string "[" spaces value "]")))))
+
+(rove:deftest generated-unit-sql-format
+  (unit-check-property 'unit-sql-format-width))
+
 (cl-spec:defgenerator unit-short-text ()
   ;; At most 120 UTF8 bytes, inside the tuple codec's 126-byte short-varlena limit.
   (let ((alphabet #(#\a #\ą #\€ #\😀)))
@@ -151,6 +184,57 @@
                            (equalp (cdr entry) (subseq page offset (+ offset length))))))
                   expected)))))
 
+(cl-spec:defproperty unit-page-compaction-reuses-dirty-scratch
+    ((count (range integer 1 48)) (size (range integer 1 96))
+     (dead-mask (range integer 0 255)))
+  (:about page-compact)
+  (:trials (:normal 200))
+  (let ((scratch (fill (make-page) 255)))
+    (loop for items in (list count (floor count 2) 0)
+          always
+          (let ((page (page-init (make-page))))
+            (dotimes (index items)
+              (page-add-item page (make-array size :element-type '(unsigned-byte 8)
+                                                   :initial-element (1+ index)))
+              (when (logbitp (mod index 8) dead-mask)
+                (page-mark-unused page (1+ index))))
+            (let ((reference (copy-seq page)))
+              (page-compact reference)
+              (page-compact page scratch)
+              (equalp page reference))))))
+
+(cl-spec:defproperty unit-bit-shifts-keep-width
+    ((width (range integer 1 40)) (value (range integer 0 #xffffffffff))
+     (count (range integer -80 80)) (direction (range integer 0 1)))
+  (:about sql-bit-shift)
+  (:trials (:normal 200))
+  (let* ((unsigned (ldb (byte width 0) value))
+         (left-p (= direction 1))
+         (bits (format nil "~v,'0B" width unsigned))
+         (expected (ldb (byte width 0) (ash unsigned (if left-p count (- count)))))
+         (result (sql-bit-shift bits count left-p)))
+    (and (= width (length result))
+         (= expected (parse-integer result :radix 2)))))
+
+(cl-spec:defproperty unit-plpgsql-integer-for-values
+    ((start (range integer -5 5)) (end (range integer -5 5))
+     (step (range integer 1 5)) (reverse (range integer 0 1)))
+  (:about run-plpgsql-block)
+  (:trials (:normal 200))
+  (let* ((reverse-p (= reverse 1))
+         (routine (make-pg-routine :name "for_values" :result-type :int8))
+         (block (compile-do-source
+                 (format nil "DECLARE result bigint := 0; BEGIN
+                                FOR i IN ~a~d..~d BY ~d LOOP
+                                  result := result * 16 + i + 6;
+                                END LOOP; RETURN result; END"
+                         (if reverse-p "REVERSE " "") start end step)))
+         (values (if reverse-p
+                     (loop for i downfrom start to end by step collect i)
+                     (loop for i from start to end by step collect i)))
+         (expected (reduce (lambda (result i) (+ (* result 16) i 6)) values :initial-value 0)))
+    (= expected (run-plpgsql-block nil (validate-plpgsql-block block routine) routine nil))))
+
 (cl-spec:defproperty unit-freeze-cutoffs-respect-policy-and-horizon
     ((next (range integer 600000000 1000000000000))
      (lag (range integer 0 500000000))
@@ -234,7 +318,8 @@
            (passed (eq :passed (getf data :status))))
       (rove:ok passed (if passed "key-compare Function Spec passed" (format nil "~s" data))))
   (unit-check-property 'unit-int4-index-order)
-  (unit-check-property 'unit-int8-index-order))
+  (unit-check-property 'unit-int8-index-order)
+  (unit-check-property 'unit-bit-index-order))
 
 (rove:deftest generated-unit-tuple-codec
     (unit-check-property 'unit-tuples-preserve-values-and-header))
@@ -244,6 +329,56 @@
 
 (rove:deftest generated-unit-page-compaction
     (unit-check-property 'unit-page-compaction-preserves-live-items))
+
+(rove:deftest generated-unit-page-compaction-scratch
+    (unit-check-property 'unit-page-compaction-reuses-dirty-scratch))
+
+(rove:deftest unit-page-compaction-copy-widths
+  (dolist (size '(24 32 156 255 256 257 512 2000))
+    (let ((page (page-init (make-page))))
+      (dotimes (index 3)
+        (page-add-item page (make-array size :element-type '(unsigned-byte 8)
+                                            :initial-element (1+ index))))
+      (page-mark-dead page 2)
+      (let ((generic (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                          :adjustable t :initial-contents page)))
+        (page-compact generic (fill (make-page) 255))
+        (page-compact page (fill (make-page) 170))
+        (rove:ok (equalp generic page))))))
+
+(rove:deftest unit-page-compaction-keeps-indexed-dead-slots-reserved
+  (let* ((page (page-init (make-page)))
+         (payload (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7))
+         (scratch (fill (make-page) 255)))
+    (dotimes (index 3)
+      (page-add-item page payload))
+    (page-mark-dead page 1)
+    (page-mark-unused page 2)
+    (let ((upper (page-upper page)))
+      (page-compact page scratch)
+      (rove:ok (= (page-upper page) (+ upper (* 2 (maxalign (length payload)))))))
+    (rove:ok (= +lp-dead+ (nth-value 1 (page-get-lp page 1))))
+    (rove:ok (equalp payload (page-item-data page 3)))
+    (multiple-value-bind (slot reused-p) (page-add-item page payload :allow-reuse t)
+      (rove:ok reused-p)
+      (rove:ok (eql slot 2)))))
+
+(rove:deftest generated-bit-shifts
+  (unit-check-property 'unit-bit-shifts-keep-width))
+
+(rove:deftest bit-result-length-limit
+  (rove:ok (null (check-sql-bit-result-length +sql-bit-max-input-length+)))
+  (rove:ok
+   (equal (list "54000" (format nil "bit string length exceeds the maximum allowed (~d)"
+                                +sql-bit-max-input-length+))
+          (handler-case (check-sql-bit-result-length (1+ +sql-bit-max-input-length+))
+            (pg-error (condition)
+              (list (pg-error-sqlstate condition) (pg-error-message condition))))))
+  (rove:ok (string= "1111100101" (sql-bit-overlay "1100101" "11" 2 -1)))
+  (rove:ok (string= "1110101" (sql-bit-overlay "1100101" "11" 2))))
+
+(rove:deftest generated-plpgsql-integer-for-values
+    (unit-check-property 'unit-plpgsql-integer-for-values))
 
 (rove:deftest generated-unit-freeze-cutoffs
     (unit-check-property 'unit-freeze-cutoffs-respect-policy-and-horizon))

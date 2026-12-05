@@ -9,6 +9,9 @@
 
 (defvar *select-sublinks* nil)
 
+(defvar *analyzing-call-arguments-p* nil
+  "Whether expression analysis is resolving arguments to a CALL statement.")
+
 (defvar *select-sublinks-allowed-p* nil)
 
 (defvar *subquery-execution-active-p* nil)
@@ -42,11 +45,11 @@
 (defun local-expression-operand-shape (tag)
   "Identify the executable operand layout for an analyzed expression tag."
   (case tag
-    ((:const :bool :scalar-array-const :col :sort-output :window-ref) :leaf)
-    ((:cast :not :is-null :is-bool :join-relabel :record-field :array :coalesce) '(1))
+    ((:const :bool :scalar-array-const :col :tableoid :sort-output :window-ref :case-test) :leaf)
+    ((:cast :not :is-null :is-bool :is-json :join-relabel :record-field :array :row-constructor :coalesce) '(1))
     ((:func :set-func :single-record :whole-row :unary) '(2))
-    ((:and :or :concat :join-coalesce :array-length :array-subscript :array-slice) '(1 2))
-    ((:binop :any :all) '(2 3))
+    ((:and :or :concat :join-coalesce :nullif :simple-case :array-length :array-subscript :array-slice) '(1 2))
+    ((:binop :indeterminate-comparison :row-order :any :all) '(2 3))
     ((:array-assign :array-slice-assign) '(1 2 3))
     (:outer-ref :outer-ref)
     (:subplan :subplan)
@@ -105,7 +108,11 @@ references expose the operand evaluated in the outer frame."
   "Copy FORM's local expression operands. Callers handle outer refs and subplans."
   (let ((shape (local-expression-operand-shape (first form))))
     (case shape
-      ((:leaf :outer-ref :subplan) (copy-list form))
+      (:leaf
+       (if (and (eq (first form) :col) (getf (cddr form) :aggregate-layout-pending))
+           form
+           (copy-list form)))
+      ((:outer-ref :subplan) (copy-list form))
       (:in (map-analyzed-in-operands function form))
       (:case
           (let ((copy (copy-list form)))
@@ -128,12 +135,17 @@ references expose the operand evaluated in the outer frame."
   (unless (gethash node seen)
     (setf (gethash node seen) t)))
 
-(defun map-prepared-query-expressions (function prepared &optional (depth 0) (seen (make-hash-table :test #'eq)))
-  "Rewrite executable expressions with nesting depth, excluding saved raw ASTs."
+(defun map-prepared-query-expressions
+    (function prepared &optional (depth 0) (seen (make-hash-table :test #'eq)) before-children
+                        include-window-validation-keys-p)
+  "Rewrite executable expressions with nesting depth, excluding saved raw ASTs.
+A non-NIL result from BEFORE-CHILDREN replaces the node and stops descent.
+INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
   (labels
       ((expression (form level)
          (cond
            ((atom form) form)
+           ((and before-children (funcall before-children form level)))
            ((eq (first form) :outer-ref) (funcall function form level))
            ((subquery-expression-p form)
             (let ((descriptor (second form)))
@@ -167,20 +179,38 @@ references expose the operand evaluated in the outer frame."
                  (setf (getf join :qual) (expression (getf join :qual) level)))
                (setf (getf state :window-keys)
                      (mapcar (lambda (form) (expression form level)) (getf state :window-keys)))
+               (when (and include-window-validation-keys-p (getf state :window-validation-keys))
+                 (setf (getf state :window-validation-keys)
+                       (mapcar (lambda (form) (expression form level))
+                               (getf state :window-validation-keys))))
                (dolist (window (getf state :windows))
                  (map-window-expressions (lambda (form) (expression form level)) window))
                (dolist (aggregate (getf state :aggregates))
-                 (setf (getf aggregate :input) (expression (getf aggregate :input) level)))
+                 (when (getf aggregate :direct-args)
+                   (setf (getf aggregate :direct-args)
+                         (mapcar (lambda (form) (expression form level)) (getf aggregate :direct-args))))
+                 (setf (getf aggregate :input) (expression (getf aggregate :input) level))
+                 (when (getf aggregate :aggregate-filter)
+                    (setf (getf aggregate :aggregate-filter)
+                          (expression (getf aggregate :aggregate-filter) level)))
+                  (let ((sort (getf aggregate :aggregate-sort)))
+                   (when sort
+                     (setf (getf sort :order-inputs)
+                           (mapcar (lambda (form) (expression form level)) (getf sort :order-inputs))))))
                (dolist (relation (getf state :source-relations (getf state :relations)))
                  (when (getf relation :subquery-prepared)
                    (query (getf relation :subquery-prepared) (1+ level))))))
+         (dolist (key '(:limit :offset))
+           (let ((count (getf state key)))
+             (when (consp count)
+               (setf (getf state key) (expression count level)))))
          (setf (getf state :order)
                (mapcar (lambda (item) (cons (expression (car item) level) (cdr item)))
                        (getf state :order)))))
     (query prepared depth))
   prepared)
 
-(defun visit-prepared-query-local-expressions (function prepared)
+(defun visit-prepared-query-local-expressions (function prepared &optional include-window-declarations-p)
   "Visit expression roots in PREPARED without rewriting any query storage."
   (unless (getf prepared :set-operation)
     (funcall function (getf prepared :where))
@@ -190,17 +220,35 @@ references expose the operand evaluated in the outer frame."
     (dolist (target (getf prepared :targets)) (funcall function (getf target :expr)))
     (dolist (join (getf prepared :joins)) (funcall function (getf join :qual)))
     (mapc function (getf prepared :window-keys))
-    (dolist (window (getf prepared :windows))
+    (dolist (window (if include-window-declarations-p
+                        (append (getf prepared :windows) (getf prepared :named-windows))
+                        (getf prepared :windows)))
       (funcall function (getf window :input))
+      (when (getf window :aggregate-filter)
+        (funcall function (getf window :aggregate-filter)))
       (mapc function (getf window :partition))
-      (dolist (item (getf window :order)) (funcall function (car item))))
-    (dolist (aggregate (getf prepared :aggregates)) (funcall function (getf aggregate :input))))
+      (dolist (item (getf window :order)) (funcall function (car item)))
+      (let ((frame (getf window :frame)))
+        (when (eq (first frame) :range-offset)
+          (dolist (bound (rest frame))
+            (when (consp bound) (funcall function (second bound)))))))
+    (dolist (aggregate (getf prepared :aggregates))
+      (funcall function (getf aggregate :input))
+      (mapc function (getf aggregate :direct-args))
+      (when (getf aggregate :aggregate-filter)
+        (funcall function (getf aggregate :aggregate-filter)))
+      (mapc function (getf (getf aggregate :aggregate-sort) :order-inputs))))
   (dolist (item (getf prepared :order)) (funcall function (car item)))
+  (dolist (key '(:limit :offset))
+    (let ((count (getf prepared key)))
+      (when (consp count) (funcall function count))))
   (values))
 
-(defun visit-prepared-query-expressions (function prepared &optional (depth 0) query-function descend-p expression-leaf-p)
+(defun visit-prepared-query-expressions (function prepared &optional (depth 0) query-function descend-p expression-leaf-p
+                                           include-window-declarations-p)
   "Visit executable nodes and query scopes, pruning scopes rejected by DESCEND-P.
-EXPRESSION-LEAF-P can stop descent beneath an already visited node."
+EXPRESSION-LEAF-P can stop descent beneath an already visited node.
+INCLUDE-WINDOW-DECLARATIONS-P also visits expressions in unused named windows."
   (labels ((expression (form level)
              (some-local-plan-expression
               (lambda (node walk)
@@ -228,7 +276,7 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                (query (getf state :left) level)
                (query (getf state :right) level))
              (visit-prepared-query-local-expressions
-              (lambda (form) (expression form level)) state)
+              (lambda (form) (expression form level)) state include-window-declarations-p)
              (unless (getf state :set-operation)
                (dolist (relation (getf state :source-relations (getf state :relations)))
                  (when (getf relation :subquery-prepared)
@@ -258,11 +306,11 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
          (query (state level)
            (unless (member level (gethash state seen))
              (push level (gethash state seen))
+             (visit-prepared-query-local-expressions
+              (lambda (form) (expression form level)) state)
              (if (getf state :set-operation)
                  (progn (query (getf state :left) level) (query (getf state :right) level))
                  (progn
-                   (visit-prepared-query-local-expressions
-                    (lambda (form) (expression form level)) state)
                    (dolist (relation (getf state :source-relations (getf state :relations)))
                      (cond ((getf relation :cte-worktable) nil)
                            ((getf relation :cte)
@@ -272,6 +320,53 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                             (query (getf relation :subquery-prepared) (1+ level))))))))))
       (query prepared 0))
     (sort depths #'<)))
+
+(defun lift-group-key (expression depth)
+  "Express a grouping key in a descendant scope for whole-expression matching.
+Keys owning subplans need query-level rebasing and are left to the existing
+local and outer-reference rewrites."
+  (labels ((lift (form)
+             (cond
+               ((atom form) form)
+               ((member (first form) '(:col :whole-row :tableoid))
+                (list :outer-ref depth form :type (expr-type form) :typmod (expr-typmod form)))
+               ((eq (first form) :outer-ref)
+                (let ((copy (copy-list form)))
+                  (incf (second copy) depth)
+                  copy))
+               ((eq (first form) :subplan) (return-from lift-group-key nil))
+               (t (map-local-expression-operands #'lift form)))))
+    (lift expression)))
+
+(defun make-subplan-group-key-matcher (group-keys)
+  "Match complex grouping keys before rejecting the outer references inside them."
+  (let ((complex
+          (loop for key in group-keys for slot from 1
+                unless (eq (first key) :col) collect (cons slot key)))
+        (lifted-by-depth nil))
+    (labels ((keys-at-depth (depth)
+               (let ((entry (assoc depth lifted-by-depth)))
+                 (unless entry
+                   (setf entry
+                         (cons depth
+                               (loop for (slot . key) in complex
+                                     for lifted = (lift-group-key key depth)
+                                     collect (list slot (first key) lifted
+                                                   (unless lifted
+                                                     (subquery-group-comparison-key key depth))))))
+                   (push entry lifted-by-depth))
+                 (cdr entry))))
+      (when complex
+        (lambda (expression depth)
+          (let ((signature nil))
+            (loop for (slot tag lifted key) in (keys-at-depth depth)
+                  when (if lifted
+                           (same-group-key-p expression lifted)
+                           (and (eq tag (first expression))
+                                (equal key (or signature
+                                               (setf signature (subquery-group-comparison-key expression 0))))))
+                    return (list :outer-ref depth (aggregate-output-ref slot (expr-type expression))
+                                 :type (expr-type expression) :typmod (expr-typmod expression)))))))))
 
 (defun rewrite-subplan-group-columns (form group-keys scope)
   (let ((descriptor (second form)))
@@ -289,10 +384,11 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                    (rewrite-aggregate-columns (third expression) group-keys scope))
              copy)
            expression))
-     (sql-subplan-prepared descriptor) 1))
+     (sql-subplan-prepared descriptor) 1 (make-hash-table :test #'eq)
+     (make-subplan-group-key-matcher group-keys) t))
   form)
 
-(defun finalize-query-group-expressions (targets order group-keys scope &optional projected-order-p)
+(defun finalize-query-group-expressions (targets order group-keys scope projected-order-p window-key-targets)
   (let ((rewritten (make-hash-table :test #'eq)))
     (flet ((rewrite (expression)
              (multiple-value-bind (value found) (gethash expression rewritten)
@@ -301,35 +397,57 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                          (rewrite-aggregate-columns expression group-keys scope))))))
       (dolist (target targets)
         (setf (getf target :expr) (rewrite (getf target :expr))))
-      (if projected-order-p order
-          (mapcar (lambda (item) (cons (rewrite (car item)) (cdr item))) order)))))
+      (let ((order (if projected-order-p order
+                        (mapcar (lambda (item) (cons (rewrite (car item)) (cdr item))) order))))
+        ;; PostgreSQL checks window keys as junk targets even for unused declarations.
+        (dolist (target window-key-targets)
+          (rewrite (getf target :expr)))
+        order))))
 
 (defun aggregate-input-owner-depth (input)
-  "Find the nearest query level referenced by the aggregate input."
-  (let ((minimum nil))
-    (labels ((note (depth)
-               (setf minimum (if minimum (min minimum depth) depth)))
+  "Return the input's owning query depth and the nearest aggregate, variable and CTE depths."
+  (let ((minimum nil)
+        (aggregate-minimum nil)
+        (variable-minimum nil)
+        (cte-minimum nil)
+        (cte-name nil))
+    (labels ((note (depth expression)
+               (setf minimum (if minimum (min minimum depth) depth))
+               (if (and (eq (first expression) :col)
+                         (getf (cddr expression) :aggregate-output))
+                    (setf aggregate-minimum
+                          (if aggregate-minimum (min aggregate-minimum depth) depth))
+                    (setf variable-minimum
+                          (if variable-minimum (min variable-minimum depth) depth))))
+             (note-cte (prepared level)
+               (dolist (relation (getf prepared :source-relations (getf prepared :relations)))
+                 (let ((cte (or (getf relation :cte) (getf relation :cte-worktable)))
+                       (levelsup (getf relation :cte-levelsup)))
+                   (when (and cte levelsup (>= levelsup level))
+                     (let ((depth (- levelsup level)))
+                       (when (or (null cte-minimum) (< depth cte-minimum))
+                         (setf cte-minimum depth
+                               cte-name (or (getf relation :alias) (sql-cte-name cte)))))))))
              (note-outer (form level)
                (when (and (eq (first form) :outer-ref) (>= (second form) level))
-                 (note (- (second form) level)))))
+                 (note (- (second form) level) (third form)))))
       (some-local-plan-expression
        (lambda (form walk)
          (case (first form)
            (:outer-ref
             (note-outer form 0)
             (values nil t))
-           ((:col :whole-row)
-            (note 0)
+           ((:col :whole-row :tableoid)
+            (note 0 form)
             (values nil t))
            (:subplan
             (let ((descriptor (second form)))
               (funcall walk (sql-subplan-test descriptor))
-              (visit-prepared-query-expressions
-               #'note-outer
-               (sql-subplan-prepared descriptor) 1))
+              (visit-prepared-query-expressions #'note-outer
+                                                (sql-subplan-prepared descriptor) 1 #'note-cte))
             (values nil t))))
        input))
-    (or minimum 0)))
+    (values (or minimum 0) aggregate-minimum variable-minimum cte-minimum cte-name)))
 
 (defun rebase-aggregate-input (input owner-depth)
   (let ((seen nil))
@@ -357,6 +475,23 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                  (t (map-local-expression-operands (lambda (part) (rebase part level)) form)))))
       (rebase input 0))))
 
+(defvar *group-key-depth-shift* nil
+  "When bound to a depth, compare grouping expressions using scope-relative keys.")
+
+(defvar *semantic-key-query-depth* 0)
+
+(defun semantic-key-child-query (prepared &optional (levels 1))
+  (if *group-key-depth-shift*
+      (let ((*semantic-key-query-depth* (+ *semantic-key-query-depth* levels)))
+        (prepared-query-semantic-key prepared))
+      (prepared-query-semantic-key prepared)))
+
+(defun subquery-group-comparison-key (expression shift)
+  "Build a comparison key without copying or changing executable query trees."
+  (let ((*group-key-depth-shift* shift)
+        (*semantic-key-query-depth* 0))
+    (subquery-semantic-key expression)))
+
 (defun subquery-semantic-key (form)
   "Compare analyzed query meaning without scopes, plans or descriptor identity."
   (cond ((sql-jsonb-p form) (list :jsonb (sql-jsonb-output form)))
@@ -365,15 +500,38 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
          (list :expression-key (sql-expression-key-value form)))
         ((sql-subplan-p form)
          (list :subplan (sql-subplan-kind form)
-               (prepared-query-semantic-key (sql-subplan-prepared form))
+               (semantic-key-child-query (sql-subplan-prepared form))
                (subquery-semantic-key (sql-subplan-test form))))
         ((sql-record-p form)
          (list :record (subquery-semantic-key (sql-record-fields form))
                (subquery-semantic-key (sql-record-values form))))
+        ((and *group-key-depth-shift* (consp form) (eq (first form) :outer-ref))
+         (let ((depth (second form))
+               (shift *group-key-depth-shift*)
+               (*group-key-depth-shift* 0))
+           (list :outer-ref (if (>= depth *semantic-key-query-depth*) (+ depth shift) depth)
+                 (subquery-semantic-key (third form))
+                 :type (expr-type form) :typmod (expr-typmod form))))
+        ((and *group-key-depth-shift* (plusp *group-key-depth-shift*)
+              (zerop *semantic-key-query-depth*) (consp form)
+              (member (first form) '(:col :whole-row :tableoid)))
+         (let ((depth *group-key-depth-shift*)
+               (*group-key-depth-shift* 0))
+           (list :outer-ref depth (subquery-semantic-key form)
+                 :type (expr-type form) :typmod (expr-typmod form))))
+        ((and *group-key-depth-shift* (consp form) (member (first form) '(:col :window-ref)))
+         ;; The prepared descriptors carry meaning. Cached expression keys
+         ;; still describe the original scope.
+         (let ((options (copy-list (cddr form))))
+           (remf options :aggregate-key)
+           (remf options :window-key)
+           (list* (first form) (second form) (subquery-semantic-key options))))
         ((and (consp form) (eq (first form) :col)
               (getf (cddr form) :aggregate-key))
          (sql-expression-key-value (getf (cddr form) :aggregate-key)))
-        ((and (consp form) (eq (first form) :whole-row))
+        ((and (consp form) (eq (first form) :tableoid))
+          (list :tableoid (getf (cddr form) :source-index) (getf (cddr form) :table-oid)))
+         ((and (consp form) (eq (first form) :whole-row))
          (list :whole-row (getf (cdddr form) :source-index)
                (subquery-semantic-key (third form))
                :type (expr-type form) :typmod (expr-typmod form)
@@ -383,6 +541,14 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
         ((and (vectorp form) (not (stringp form)))
          (list :vector (map 'list #'subquery-semantic-key form)))
         (t form)))
+
+(defun reference-cte-semantic-key (definition levelsup)
+  "Serialize a CTE definition at its declaration level."
+  (if (and *group-key-depth-shift* (>= levelsup *semantic-key-query-depth*))
+      ;; A referenced outer definition is outside the expression being lifted.
+      (let ((*group-key-depth-shift* nil))
+        (cte-definition-semantic-key definition))
+      (cte-definition-semantic-key definition (- 1 levelsup))))
 
 (defun prepared-query-semantic-key (prepared)
   ;; Capture analyzed query meaning without transient scope or plan identity.
@@ -400,14 +566,19 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
                     (getf prepared :targets))
    :relations
    (mapcar (lambda (relation)
-             (list (pg-class-oid (getf relation :table))
-                   (getf relation :alias) (getf relation :offset) (getf relation :width)
-                   (cond ((getf relation :cte-worktable)
-                          (list :worktable (sql-cte-name (getf relation :cte))))
-                         ((getf relation :cte) (cte-definition-semantic-key (getf relation :cte))))
-                   (getf relation :cte-levelsup)
-                   (when (getf relation :subquery-prepared)
-                     (prepared-query-semantic-key (getf relation :subquery-prepared)))))
+             (let ((levelsup (getf relation :cte-levelsup)))
+               (list (pg-class-oid (getf relation :table))
+                     (getf relation :alias) (getf relation :offset) (getf relation :width)
+                     (cond ((getf relation :cte-worktable)
+                            (list :worktable (sql-cte-name (getf relation :cte))))
+                           ((getf relation :cte)
+                            (reference-cte-semantic-key (getf relation :cte) (or levelsup 0))))
+                     (if (and *group-key-depth-shift* levelsup
+                              (>= levelsup *semantic-key-query-depth*))
+                         (+ levelsup *group-key-depth-shift*)
+                         levelsup)
+                     (when (getf relation :subquery-prepared)
+                       (semantic-key-child-query (getf relation :subquery-prepared))))))
            (getf prepared :source-relations))
    :where (subquery-semantic-key (getf prepared :where))
    :having (subquery-semantic-key (getf prepared :having))
@@ -416,19 +587,29 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
    :group-keys (subquery-semantic-key (getf prepared :group-keys))
    :aggregates (mapcar (lambda (aggregate)
                          (list (getf aggregate :kind) (getf aggregate :type)
-                               (subquery-semantic-key (getf aggregate :input))))
+                               (subquery-semantic-key (getf aggregate :input))
+                               (subquery-semantic-key (getf aggregate :aggregate-sort))
+                                (subquery-semantic-key (getf aggregate :aggregate-filter))
+                                (subquery-semantic-key (getf aggregate :direct-args))))
                        (getf prepared :aggregates))
    :order (subquery-semantic-key (getf prepared :order))
-   :limit (getf prepared :limit)
+   :limit (subquery-semantic-key (getf prepared :limit))
+   :with-ties-p (getf prepared :with-ties-p)
+   :offset (subquery-semantic-key (getf prepared :offset))
    :windows (subquery-semantic-key (getf prepared :windows))
    :window-keys (subquery-semantic-key (getf prepared :window-keys))
-   :distinct (getf prepared :distinct)
+   :distinct (if (getf prepared :distinct-on-indices)
+                  (list :on (getf prepared :distinct-on-indices) (getf prepared :explicit-order-count))
+                  (getf prepared :distinct))
    :set-functions (subquery-semantic-key (getf prepared :set-functions))))
 
 (defun analyze-sublink (expression scope)
   ;; Analyze against the enclosing scope before enforcing the output type boundary.
   (unless *select-sublinks-allowed-p*
-    (ereport "0A000" "subqueries are not allowed in this expression"))
+    (ereport "0A000" "~a"
+             (if *analyzing-call-arguments-p*
+                 "cannot use subquery in CALL argument"
+                 "subqueries are not allowed in this expression")))
   (let* ((kind (second expression))
          (prepared (prepare-select-internal (third expression) scope))
          (targets (getf prepared :targets))
@@ -439,14 +620,24 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
     (unless (or (eq kind :exists) (= (length targets) 1))
       (ereport "42601" "subquery must return only one column"))
     (when (member kind '(:any :all))
-      (let* ((left (analyze-expr (fourth expression) scope))
-             (output (list :subquery-output :type type :typmod typmod))
-             (operator (fifth expression))
-             (operands (if (regex-operator-p operator)
-                           (analyze-regex-operands operator left output)
-                           (analyze-comparison-operands left output)))
-             (comparison (list :binop operator (first operands) (second operands)
-                               :type :bool :typmod -1)))
+      (let* ((operator (fifth expression))
+             (output (annotate-expression-collation
+                      (list :subquery-output :type type :typmod typmod)
+                      (expr-collation (set-operation-collation-input target)) nil))
+             (raw-left (fourth expression))
+             (pattern-p (pattern-comparison-operator-p operator))
+             (left (or (analyze-common-type-input raw-left scope t)
+                       (let ((type (if pattern-p
+                                       (pattern-operand-type operator output)
+                                       (comparison-parameter-type output))))
+                         (unless type
+                           (report-operator-resolution-error
+                            operator (list (list :const +null+ :type :text) output)))
+                         (resolve-deferred-query-parameter raw-left type scope))))
+             (operands (if pattern-p
+                           (coerce-pattern-operands operator left output)
+                           (analyze-comparison-operands left output operator t)))
+             (comparison (make-collation-aware-comparison operator operands left output)))
         (when (analyzed-expression-contains-set-p comparison)
           (ereport "42804" "row comparison operator must not return a set"))
         (setf (sql-subplan-test descriptor) comparison)))
@@ -457,6 +648,12 @@ EXPRESSION-LEAF-P can stop descent beneath an already visited node."
     (when (member kind '(:exists :any :all))
       (setf type :bool typmod -1))
     (push descriptor *select-sublinks*)
-    (list :subplan descriptor :type type :typmod typmod
-          :result-name (case kind (:exists "exists") (:array "array")
-                             (:scalar (getf target :name)) (t "?column?")))))
+    (let ((result (list :subplan descriptor :type type :typmod typmod
+                        :result-name (case kind (:exists "exists") (:array "array")
+                                           (:scalar (getf target :name)) (t "?column?"))))
+          (output (getf target :expr)))
+      (when (and output (member kind '(:scalar :array)))
+        (let ((oid (or (getf target :collation-oid) (expr-collation output))))
+          (unless (= oid (sql-type-collation-oid type))
+            (nconc result (list :collation-oid oid :explicit-collation-p nil)))))
+      result)))

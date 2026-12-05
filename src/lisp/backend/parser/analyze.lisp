@@ -64,7 +64,9 @@
   (parent *select-outer-scope*)
   (analysis-frame *select-analysis-frame*)
   relations
+  system-column-relations
   columns
+  (source-index-base 0)
   (width 0))
 
 (defun select-relation-qualifier (relation)
@@ -97,6 +99,17 @@
       (list :outer-ref depth expression :type (expr-type expression)
                                         :typmod (expr-typmod expression))))
 
+(defun select-catalog-tableoid (relation scope)
+  "Build the system attribute for a projected catalog base relation."
+  (let* ((oid (pg-class-oid (select-relation-table relation)))
+         (descriptor (sql-system-relation-definition oid)))
+    (when (and descriptor
+               (char= (sql-system-relation-descriptor-kind descriptor) #\r))
+      (list :tableoid (select-relation-identity relation)
+            :type :oid :typmod -1 :table-oid oid :attnum -6
+            :source-index (+ (select-scope-source-index-base scope)
+                             (position relation (select-scope-relations scope) :test #'eq))))))
+
 (defun resolve-select-column (scope qualifier name)
   ;; Search one scope at a time; outer references retain their lexical depth.
   ;; A forbidden matching entry raises 42P10 before ambiguity, matching C's
@@ -109,6 +122,14 @@
                           (select-scope-columns current))
         for matches = (remove-if-not
                        (lambda (column) (string= name (select-column-name column))) columns)
+        for system-columns = (when (string= name "tableoid")
+                               (if qualifier
+                                   (when (and relation (null matches))
+                                     (let ((expression (select-catalog-tableoid relation current)))
+                                       (when expression (list expression))))
+                                   (loop for item in (select-scope-system-column-relations current)
+                                         for expression = (select-catalog-tableoid item current)
+                                         when expression collect expression)))
         do (when (if qualifier
                      (and relation (select-relation-lateral-forbidden-p relation))
                      (some (lambda (item)
@@ -117,7 +138,7 @@
                                         :key #'select-column-name :test #'equal)))
                            (select-scope-relations current)))
              (ereport "42P10" "invalid reference to the target table in a FROM subquery"))
-           (when (rest matches)
+           (when (or (rest matches) (rest system-columns) (and matches system-columns))
              (ereport "42702" "column reference \"~a\" is ambiguous" name))
            (when matches
              (let ((expression (select-column-expr (first matches))))
@@ -130,6 +151,8 @@
                       (find name (select-scope-relations current)
                             :key #'select-relation-qualifier :test #'equal))
              (ereport "0A000" "whole-row RETURNING requires named composite types"))
+           (when system-columns
+             (return-from resolve-select-column (select-outer-reference (first system-columns) depth)))
            (when relation
              (ereport "42703" "column \"~a\" does not exist" name)))
   (if qualifier
@@ -162,9 +185,11 @@
            (expression
              (list :whole-row identity (mapcar #'select-column-expr columns)
                    :type :record :typmod -1
-                   :source-index (position relation (select-scope-relations owner) :test #'eq)
+                   :source-index (+ (select-scope-source-index-base owner)
+                                    (position relation (select-scope-relations owner) :test #'eq))
                    :fields (mapcar (lambda (column)
-                                     (list (select-column-name column) (select-column-type column)))
+                                     (list (select-column-name column) (select-column-type column)
+                                            (select-column-typmod column)))
                                    columns))))
       (unless identity (ereport "XX000" "whole-row source has no query identity"))
       (select-outer-reference expression depth))))
@@ -249,17 +274,73 @@
   (let ((tail (member :typmod expr)))
     (and tail (second tail))))
 
+(defun expr-collation (expression)
+  "Return the analyzed expression's collation OID and whether it is explicit."
+  (let ((annotation (member :collation-oid expression)))
+    (if annotation
+        (values (second annotation)
+                (not (null (second (member :explicit-collation-p expression)))))
+        (cond
+          ((eq (first expression) :outer-ref)
+           (expr-collation (third expression)))
+          ((and (eq (first expression) :col)
+                (getf (cddr expression) :set-function-expression))
+           (expr-collation (getf (cddr expression) :set-function-expression)))
+          (t (values (sql-type-collation-oid (expr-type expression)) nil))))))
+
+(defun merge-expression-collations (inputs)
+  "Return the strongest OID and whether it is explicit.
+NIL means no collatable input and zero means conflicting implicit inputs."
+  (let ((selected nil)
+        (explicit-p nil)
+        (default (sql-type-collation-oid :text)))
+    (dolist (input inputs)
+      (multiple-value-bind (oid explicit-input-p) (expr-collation input)
+        (cond
+          (explicit-input-p
+           (when (and explicit-p (/= oid selected))
+             (ereport "42P21" "collation mismatch between explicit collations ~a and ~a"
+                      (sql-collation-display-name selected)
+                      (sql-collation-display-name oid)))
+           (setf selected oid explicit-p t))
+          ((and (not explicit-p)
+                (not (in-unknown-constant-p input))
+                  ;; An indeterminate projected column has no preference.
+                  (not (and (zerop oid) (member (first input) '(:col :outer-ref))))
+                (plusp (sql-type-collation-oid (expr-type input))))
+           (cond ((null selected) (setf selected oid))
+                 ((or (zerop selected) (zerop oid)) (setf selected 0))
+                 ((= selected default) (setf selected oid))
+                 ((and (/= oid default) (/= selected oid)) (setf selected 0)))))))
+    (values selected explicit-p)))
+
+(defun annotate-expression-collation (result oid explicit-p)
+  "Record a nondefault or explicit collation on a fresh collatable expression."
+  (let ((default (sql-type-collation-oid (expr-type result))))
+    (when (and (plusp default) oid (or explicit-p (/= oid default)))
+      (nconc result (list :collation-oid oid :explicit-collation-p explicit-p))))
+  result)
+
+(defun inherit-expression-collation (result inputs)
+  "Set a fresh collatable result's collation from the strongest input."
+  (when (plusp (sql-type-collation-oid (expr-type result)))
+    (multiple-value-bind (oid explicit-p) (merge-expression-collations inputs)
+      (annotate-expression-collation result oid explicit-p)))
+  result)
+
 (defun typed-arg-name (expr)
   "Return the PostgreSQL spelling used in function lookup errors."
   (sql-type-display-name (expr-type expr)))
 
-(defun call-signature (args)
-  "Describe argument types before coercion, retaining unknown literals."
+(defun call-signature (args &optional names)
+  "Describe uncoerced argument types and optional names in caller order."
   (format nil "~{~a~^, ~}"
-          (mapcar (lambda (argument)
-                    (if (in-unknown-constant-p argument)
-                        "unknown" (typed-arg-name argument)))
-                  args)))
+          (loop for argument in args
+                for remaining = names then (cdr remaining)
+                for name = (car remaining)
+                for type = (if (in-unknown-constant-p argument)
+                               "unknown" (typed-arg-name argument))
+                collect (if name (format nil "~a => ~a" name type) type))))
 
 (defun admin-arg-coercible-p (expr target-type)
   "Whether EXPR can resolve to an admin function's declared integer type."
@@ -291,12 +372,17 @@
     (ereport "42883" "function ~a(~a) does not exist" name (typed-arg-name argument)))
   (coerce-numeric-expression-to-oid (coerce-in-constant argument :oid)))
 
-(defun sql-get-expr (node relation)
-  (declare (ignore node relation))
-  (ereport "0A000" "non-NULL pg_node_tree deparsing is not supported"))
-
 (defun sql-text-octet-length (text)
-  (length (string->bytes text)))
+  "Count UTF-8 bytes, using the encoder to report invalid input."
+  (or (when (stringp text)
+        (let ((end (length text)))
+          (if (<= end 4096)
+              (%string-span-utf8-size text 0 end)
+              (loop for start from 0 below end by 4096
+                    for span = (%string-span-utf8-size text start (min end (+ start 4096)))
+                    unless span return nil
+                    sum span))))
+      (length (string->bytes text))))
 
 (defun sql-lower-c (value)
   "Match formatting.c:asc_tolower for the supported C/POSIX collation."
@@ -304,6 +390,53 @@
                  (let ((code (char-code character)))
                    (if (<= 65 code 90) (code-char (+ code 32)) character)))
        value))
+
+(defun check-case-mapping-collation (call name)
+  "Report an indeterminate collation for a strict text case-mapping call."
+  (when (and call (zerop (expr-collation (first (third call)))))
+    (ereport "42P22" "could not determine which collation to use for ~a() function" name
+             :hint "Use the COLLATE clause to set the collation explicitly.")))
+
+(defun eval-sql-lower (call arguments)
+  "Check lower's input collation before applying the C/POSIX case mapping."
+  (check-case-mapping-collation call "lower")
+  (sql-lower-c (first arguments)))
+
+(defun eval-sql-upper (call arguments)
+  "Match formatting.c:asc_toupper for the supported C/POSIX collation."
+  (check-case-mapping-collation call "upper")
+  (map 'string (lambda (character)
+                 (let ((code (char-code character)))
+                   (if (<= 97 code 122) (code-char (- code 32)) character)))
+       (first arguments)))
+
+(defun eval-sql-initcap (call arguments)
+  "Capitalize ASCII alphanumeric runs as PostgreSQL does for C/POSIX."
+  (check-case-mapping-collation call "initcap")
+  (let ((in-word-p nil))
+    (map 'string
+         (lambda (character)
+           (let* ((code (char-code character))
+                  (letter-p (or (<= 65 code 90) (<= 97 code 122)))
+                  (result (cond ((not letter-p) character)
+                                (in-word-p (char-downcase character))
+                                (t (char-upcase character)))))
+             (setf in-word-p (or letter-p (<= 48 code 57)))
+             result))
+         (first arguments))))
+
+(defun eval-sql-regex-substring (call arguments)
+  "Check the regex function's input collation before compiling its pattern."
+  (when (getf (cdddr call) :indeterminate-collation-p)
+    (report-indeterminate-comparison-collation "~"))
+  (apply #'sql-regex-substring arguments))
+
+(defun eval-sql-regexp-like (call arguments)
+  "Check SQL match flags before reporting an unresolved input collation."
+  (when (getf (cdddr call) :indeterminate-collation-p)
+    (sql-regexp-like-flags (or (third arguments) ""))
+    (report-indeterminate-comparison-collation "~"))
+  (apply #'sql-regexp-like arguments))
 
 (defun sql-wal-lsn-diff (left right)
   "Match pg_lsn_mi without signed-int64 truncation or floating point."

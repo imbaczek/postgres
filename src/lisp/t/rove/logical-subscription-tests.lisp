@@ -33,6 +33,33 @@
                  (error () t))
                "logical event parser disables reader evaluation")))
 
+(rove:deftest logical-alter-table-autovacuum-event-validation
+  (dolist (sql '("ALTER TABLE policy SET (autovacuum_enabled = false, toast.autovacuum_freeze_max_age = 100000)"
+                 "ALTER TABLE policy RESET (autovacuum_enabled, toast.autovacuum_freeze_max_age)"))
+    (let* ((ast (let ((parsed (first (parse-statements sql))))
+                  (remf parsed :if-exists)
+                  parsed))
+           (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
+           (envelope (logical-read-data-string (logical-change-event-payload change))))
+      (rove:ok (logical-transaction-ddl-ast-p ast))
+      (rove:ok (equal ast (getf envelope :ast)))))
+  (rove:ok (not (logical-transaction-ddl-ast-p
+                 '(:type :alter-table :table "policy" :action :reset-autovacuum-options
+                   :autovacuum-options (:unrecognized)))))
+  (rove:ok (not (logical-transaction-ddl-ast-p
+                 '(:type :alter-table :table "policy" :action :set-autovacuum-options
+                   :autovacuum-options (:toast.autovacuum_freeze_max_age 99999))))))
+
+(rove:deftest logical-create-table-preserves-toast-freeze-age
+  (let* ((ast (first (parse-statements
+                      "CREATE TABLE toast_policy (payload text) WITH (toast.autovacuum_freeze_max_age = 100000)")))
+         (change (logical-decode-catalog-event (logical-encode-catalog-event 7 ast)))
+         (envelope (logical-read-data-string (logical-change-event-payload change))))
+    (rove:ok (logical-transaction-ddl-ast-p ast))
+    (rove:ok (equal (getf envelope :ast) ast))
+    (rove:ok (not (logical-ddl-autovacuum-options-p
+                   '(:toast.autovacuum_freeze_max_age 99999))))))
+
 (rove:deftest test-logical-bootstrap-private-index-projection
     (let* ((progress-name "pg_lisp_subscription_progress")
            (config-name "pg_lisp_subscription_config")
@@ -182,6 +209,12 @@
                    progress-name)
              (list (list :type :drop-table
                          :names (list ordinary-name config-name) :if-exists t)
+                   config-name)
+             (list (first (parse-statements (format nil "DROP TABLE public.~a" progress-name)))
+                   progress-name)
+             (list (first (parse-statements (format nil "ALTER TABLE public.~a ADD COLUMN n int" config-name)))
+                   config-name)
+             (list (first (parse-statements (format nil "CREATE INDEX probe_idx ON public.~a (n)" config-name)))
                    config-name)
              (list (list :type :drop-table
                          :names (list qualified-progress-name) :if-exists t)

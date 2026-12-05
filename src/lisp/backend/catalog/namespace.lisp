@@ -34,6 +34,14 @@
   dimensions
   lower-bounds)
 
+(defstruct (sql-oidvector (:include sql-array)
+                         (:constructor %make-sql-oidvector)))
+
+(defun make-sql-oidvector (elements)
+  "Construct the one-dimensional, zero-based layout used by oidvector."
+  (%make-sql-oidvector :element-type-id :oid :elements elements
+                       :dimensions (list (length elements)) :lower-bounds '(0)))
+
 (defparameter +publication-table-result-fields+
   '(("pubid" :oid) ("relid" :oid) ("attrs" :int2vector) ("qual" :pg-node-tree)))
 
@@ -43,12 +51,68 @@
     ("flush_lag" :interval) ("replay_lag" :interval) ("sync_priority" :int4)
     ("sync_state" :text) ("reply_time" :timestamptz)))
 
-(defconstant +bootstrap-role-oid+ 10)
+(defparameter +sql-language-catalog+
+  '((:internal 12 "internal" nil nil 0 0 2246 "built-in functions")
+    (:c 13 "c" nil nil 0 0 2247 "dynamically-loaded C functions")
+    (:sql 14 "sql" nil t 0 0 2248 "SQL-language functions")
+    (:plpgsql 15995 "plpgsql" t t 15996 15997 15998 "PL/pgSQL procedural language"))
+  "Catalog identities for routine languages. PL/pgSQL uses a reserved virtual
+OID because pg-lisp provides it directly without installing an extension.")
+
+(defun sql-routine-language-oid (language)
+  (second (or (assoc language +sql-language-catalog+)
+              (error "Unknown routine language ~s" language))))
+
+(defun sql-language-entry (identity)
+  (if (stringp identity)
+      (find identity +sql-language-catalog+ :key #'third :test #'string=)
+      (find identity +sql-language-catalog+ :key #'second)))
+
+(defun sql-language-acl (oid &optional (database (and *backend* *catalog* (current-database)))
+                                     (committed (and database (database-language-acls database))))
+  "Read the explicitly stored ACL through the current catalog transaction."
+  (when committed
+    (let ((transaction (and *backend* (backend-catalog-transaction *backend*))))
+      (if (and transaction (eq (catalog-transaction-database transaction) database))
+          (catalog-transaction-lookup transaction :language-acl oid committed)
+          (gethash oid committed)))))
+
+(defun sql-language-acl-or-default (oid &optional (stored-acl (sql-language-acl oid)))
+  "Return the effective ACL, reusing a previously read stored ACL when supplied."
+  (or stored-acl (sql-acldefault (char-code #\l) +bootstrap-role-oid+)))
+
+(defun sql-language-rows ()
+  (let* ((database (and *backend* *catalog* (current-database)))
+         (committed (and database (database-language-acls database))))
+    (loop for (nil oid name procedural-p trusted-p handler inline validator) in +sql-language-catalog+
+          collect (vector oid name +bootstrap-role-oid+ procedural-p trusted-p handler inline validator
+                          (or (sql-language-acl oid database committed) +null+)))))
+
+(defconstant +pg-read-all-stats-role-oid+ 3375)
 
 (defun sql-visible-roles ()
   (let ((roles (and *catalog* (catalog-roles *catalog*)))
         (changes (and *backend* (backend-role-changes *backend*))))
-    (append (mapcar #'third changes)
+    (append (loop for (oid name) in `((6171 "pg_database_owner")
+                                    (6181 "pg_read_all_data")
+                                    (6182 "pg_write_all_data")
+                                    (3373 "pg_monitor")
+                                    (3374 "pg_read_all_settings")
+                                    (,+pg-read-all-stats-role-oid+ "pg_read_all_stats")
+                                    (3377 "pg_stat_scan_tables")
+                                    (4569 "pg_read_server_files")
+                                    (4570 "pg_write_server_files")
+                                    (4571 "pg_execute_server_program")
+                                    (4200 "pg_signal_backend")
+                                    (4544 "pg_checkpoint")
+                                    (6337 "pg_maintain")
+                                    (4550 "pg_use_reserved_connections")
+                                    (6304 "pg_create_subscription")
+                                    (6392 "pg_signal_autovacuum_worker"))
+                  unless (or (and roles (gethash name roles))
+                             (assoc name changes :test #'string=))
+                    collect (make-pg-role :oid oid :name name))
+            (mapcar #'third changes)
             (when roles
               (loop for role being the hash-values of roles
                     unless (assoc (pg-role-name role) changes :test #'string=)
@@ -57,11 +121,271 @@
                         (assoc "postgres" changes :test #'string=))
               (list (catalog-bootstrap-role))))))
 
+(defparameter +bootstrap-role-memberships+
+  `((10000 3374 3373 10 nil t t)
+    (10001 ,+pg-read-all-stats-role-oid+ 3373 10 nil t t)
+    (10002 3377 3373 10 nil t t))
+  "OID, role, member, grantor, and ADMIN, INHERIT, and SET flags from pg_auth_members.")
+
+(defun sql-role-memberships (&optional (roles (sql-visible-roles)))
+  "Combine bootstrap grants with the grants carried by the visible roles."
+  (append +bootstrap-role-memberships+ (mapcan (lambda (role) (copy-list (pg-role-memberships role))) roles)))
+
+(defun sql-role-membership-rows ()
+  (mapcar (lambda (entry) (coerce entry 'vector)) (sql-role-memberships)))
+
+(defun sql-role-membership-p (member target mode &optional (memberships (sql-role-memberships)))
+  "Follow membership grants allowed by MODE, using one visit per role."
+  (let ((pending (list member))
+        (visited nil))
+    (loop while pending
+          for role = (pop pending)
+          unless (member role visited)
+            do (push role visited)
+               (loop for (nil granted grantee nil admin-p inherit-p set-p)
+                       in memberships
+                     when (and (eql grantee role)
+                               (case mode (:usage inherit-p) (:set set-p) (otherwise t)))
+                       do (when (and (eql granted target)
+                                     (or (not (eq mode :admin)) admin-p))
+                            (return-from sql-role-membership-p t))
+                          (push granted pending)))
+    nil))
+
+(defconstant +sql-acl-name-limit+ 63)
+(defparameter +sql-acl-privileges+
+  #((#\a . "INSERT") (#\r . "SELECT") (#\w . "UPDATE") (#\d . "DELETE")
+    (#\D . "TRUNCATE") (#\x . "REFERENCES") (#\t . "TRIGGER") (#\X . "EXECUTE")
+    (#\U . "USAGE") (#\C . "CREATE") (#\T . "TEMPORARY") (#\c . "CONNECT")
+    (#\s . "SET") (#\A . "ALTER SYSTEM") (#\m . "MAINTAIN")))
+
+(defparameter +sql-acl-rights+ (map 'string #'car +sql-acl-privileges+))
+
+(defun sql-acl-name-character-p (character &optional input-p)
+  (let ((code (char-code character)))
+    (or (<= 48 code 57) (<= 65 code 90) (<= 97 code 122)
+        (= code 95) (and input-p (>= code 128)))))
+
+(defun read-sql-acl-name (text start)
+  (let ((end (length text))
+        (position (or (position-if-not #'pg.sql-runtime::sql-array-space-p text :start start)
+                      (length text)))
+        (quoted nil)
+        (bytes 0))
+    (flet ((emit (character output)
+             (let ((code (char-code character)))
+               (incf bytes (cond ((< code #x80) 1) ((< code #x800) 2)
+                                 ((< code #x10000) 3) (t 4))))
+             (when (> bytes +sql-acl-name-limit+)
+               (ereport "42622" "identifier too long"
+                        :detail "Identifier must be less than 64 characters."))
+             (write-char character output)))
+      (let ((name
+              (with-output-to-string (output)
+                (loop while (< position end)
+                      for character = (char text position)
+                      do (cond ((char= character #\")
+                                (incf position)
+                                (if (and quoted (< position end)
+                                         (char= (char text position) #\"))
+                                    (progn (emit character output) (incf position))
+                                    (setf quoted (not quoted))))
+                               ((or quoted (sql-acl-name-character-p character t))
+                                (emit character output)
+                                (incf position))
+                               (t (return)))))))
+        (values name (or (position-if-not #'pg.sql-runtime::sql-array-space-p text :start position)
+                          end))))))
+
+(defun sql-acl-role-oid (name roles)
+  (let ((role (find name roles :key #'pg-role-name :test #'string=)))
+    (unless role (ereport "42704" "role \"~a\" does not exist" name))
+    (pg-role-oid role)))
+
+(defun sql-aclitem-input (text &optional (roles (sql-visible-roles)))
+  "Parse a scalar ACL item and bind role names to the visible role identifiers."
+  (let* ((end (length text))
+         (privileges 0)
+         (grant-options 0)
+         (last-mode 0))
+    (multiple-value-bind (name position) (read-sql-acl-name text 0)
+      (unless (and (< position end) (char= (char text position) #\=))
+        (unless (member name '("group" "user") :test #'string=)
+          (ereport "22P02" "unrecognized key word: \"~a\"" name
+                   :hint "ACL key word must be \"group\" or \"user\"."))
+        (multiple-value-setq (name position) (read-sql-acl-name text position))
+        (when (zerop (length name))
+          (ereport "22P02" "missing name"
+                   :hint "A name must follow the \"group\" or \"user\" key word.")))
+      (unless (and (< position end) (char= (char text position) #\=))
+        (ereport "22P02" "missing \"=\" sign"))
+      (incf position)
+      (loop while (< position end)
+            for character = (char text position)
+            for code = (char-code character)
+            while (or (char= character #\*) (<= 65 code 90) (<= 97 code 122))
+            do (if (char= character #\*)
+                   (setf grant-options (logior grant-options last-mode))
+                   (let ((index (position character +sql-acl-rights+)))
+                     (unless index
+                       (ereport "22P02" "invalid mode character: must be one of \"~a\""
+                                +sql-acl-rights+))
+                     (setf last-mode (ash 1 index))))
+               (setf privileges (logior privileges last-mode))
+               (incf position))
+      (let ((grantee (if (zerop (length name)) 0 (sql-acl-role-oid name roles)))
+            (grantor +bootstrap-role-oid+))
+        (if (and (< position end) (char= (char text position) #\/))
+            (progn
+              (multiple-value-setq (name position) (read-sql-acl-name text (1+ position)))
+              (when (zerop (length name))
+                (ereport "22P02" "a name must follow the \"/\" sign"))
+              (setf grantor (sql-acl-role-oid name roles)))
+            (when *output-stream*
+              (send-notice *output-stream* (format nil "defaulting grantor to user ID ~d" grantor)
+                           "WARNING" "0L000")))
+        (when (position-if-not #'pg.sql-runtime::sql-array-space-p text :start position)
+          (ereport "22P02" "extra garbage at the end of the ACL specification"))
+        (make-sql-aclitem :grantee grantee :grantor grantor
+                          :privileges privileges :grant-options grant-options)))))
+
+(defun sql-acl-name-output (name)
+  (if (every #'sql-acl-name-character-p name)
+      name
+      (catalog-sql-quote-ident name)))
+
+(defun write-sql-acl-role (oid roles output)
+  (let ((role (find oid roles :key #'pg-role-oid)))
+    (if role
+        (write-string (sql-acl-name-output (pg-role-name role)) output)
+        (princ oid output))))
+
+(defun sql-aclitem-output (value)
+  "Render an ACL item using current role names, or its numeric OIDs after a drop."
+  ;; Catalog projections can already contain canonical ACL strings.
+  (if (stringp value)
+      value
+      (let ((roles (sql-visible-roles)))
+        (with-output-to-string (output)
+          (unless (zerop (sql-aclitem-grantee value))
+            (write-sql-acl-role (sql-aclitem-grantee value) roles output))
+          (write-char #\= output)
+          (loop for right across +sql-acl-rights+ for bit from 0
+                do (when (logbitp bit (sql-aclitem-privileges value)) (write-char right output))
+                   (when (logbitp bit (sql-aclitem-grant-options value)) (write-char #\* output)))
+          (write-char #\/ output)
+          (write-sql-acl-role (sql-aclitem-grantor value) roles output)))))
+
+(defparameter +sql-default-acl-rights+
+  '((#\c "" "") (#\r "" "arwdDxtm") (#\s "" "rwU") (#\d "Tc" "CTc")
+    (#\f "X" "X") (#\l "U" "U") (#\L "" "rw") (#\n "" "UC")
+    (#\p "" "sA") (#\t "" "C") (#\F "" "U") (#\S "" "U") (#\T "U" "U"))
+  "Object abbreviation followed by PUBLIC and owner privileges in C acldefault order.")
+
+(defun sql-acl-rights-mask (rights)
+  (reduce #'logior rights
+          :key (lambda (right) (ash 1 (position right +sql-acl-rights+)))
+          :initial-value 0))
+
+(defun sql-acldefault (abbreviation owner)
+  "Return the built-in ACL for OWNER before applying configurable default grants."
+  (let ((defaults (assoc (code-char abbreviation) +sql-default-acl-rights+)))
+    (unless defaults
+      (ereport "22023" "unrecognized object type abbreviation: \"~a\""
+               (if (<= 32 abbreviation 126)
+                   (code-char abbreviation)
+                   (format nil "\\~3,'0o" abbreviation))))
+    (destructuring-bind (object-type public-rights owner-rights) defaults
+      (declare (ignore object-type))
+      (sql-routine-metadata-array
+       :aclitem
+       (loop for grantee in (list 0 owner)
+             for rights in (list public-rights owner-rights)
+             when (plusp (length rights))
+               collect (make-sql-aclitem :grantee grantee :grantor owner
+                                         :privileges (sql-acl-rights-mask rights)
+                                         :grant-options 0))))))
+
+(defparameter +aclexplode-result-fields+
+  '(("grantor" :oid) ("grantee" :oid) ("privilege_type" :text) ("is_grantable" :bool)))
+
+(defun checked-sql-acl-items (acl)
+  "Validate an ACL array and return its entries in storage order."
+  (unless (eq (sql-array-element-type-id acl) :aclitem)
+    (ereport "22023" "ACL array contains wrong data type"))
+  (unless (= (length (sql-array-dimensions acl)) 1)
+    (ereport "22023" "ACL arrays must be one-dimensional"))
+  (let ((items (sql-array-elements acl)))
+    (when (find +null+ items)
+      (ereport "22004" "ACL arrays must not contain null values"))
+    items))
+
+(defun sql-acl-contains-p (acl value)
+  "Find a single matching grantee and grantor with all requested rights."
+  (let* ((items (checked-sql-acl-items acl))
+         (roles (when (or (stringp value) (some #'stringp items))
+                  (sql-visible-roles)))
+         (needle (if (stringp value) (sql-aclitem-input value roles) value))
+         (privileges (sql-aclitem-privileges needle))
+         (options (sql-aclitem-grant-options needle)))
+    (loop for entry across items
+          for item = (if (stringp entry) (sql-aclitem-input entry roles) entry)
+          thereis (and (= (sql-aclitem-grantee item) (sql-aclitem-grantee needle))
+                       (= (sql-aclitem-grantor item) (sql-aclitem-grantor needle))
+                       (= (logand (sql-aclitem-privileges item) privileges) privileges)
+                       (= (logand (sql-aclitem-grant-options item) options) options)))))
+
+(defun sql-acl-insert (acl item)
+  (declare (ignore acl item))
+  (ereport "0A000" "aclinsert is no longer supported"))
+
+(defun sql-acl-remove (acl item)
+  (declare (ignore acl item))
+  (ereport "0A000" "aclremove is no longer supported"))
+
+(defun make-aclexplode-iterator (acl)
+  "Emit one record per privilege in ACL array order and canonical privilege order."
+  (when (eq acl +null+)
+    (return-from make-aclexplode-iterator
+      (make-status-record-iterator +aclexplode-result-fields+ nil)))
+  (let* ((items (checked-sql-acl-items acl))
+         (roles (when (some #'stringp items) (sql-visible-roles)))
+         (index 0)
+         (bit 0)
+         (item nil))
+    (lambda ()
+      (block next
+        (loop while (< index (length items))
+              do (unless item
+                   (let ((value (aref items index)))
+                     ;; Catalog ACL projections already hold canonical text.
+                     (setf item (if (stringp value) (sql-aclitem-input value roles) value))))
+                 (loop while (< bit (length +sql-acl-rights+))
+                       for current = bit
+                       do (incf bit)
+                          (when (logbitp current (sql-aclitem-privileges item))
+                            (return-from next
+                              (values
+                               (make-sql-record
+                                :fields +aclexplode-result-fields+
+                                :values (vector (sql-aclitem-grantor item)
+                                                (sql-aclitem-grantee item)
+                                                (cdr (aref +sql-acl-privileges+ current))
+                                                (logbitp current (sql-aclitem-grant-options item))))
+                               t))))
+                 (incf index)
+                 (setf bit 0 item nil))
+        (values nil nil)))))
+
 (defun sql-roles-rows ()
+  "Project the supported role attributes and C defaults without exposing verifiers."
   (loop for role in (sql-visible-roles)
+        for oid = (pg-role-oid role)
+        for bootstrap-p = (= oid +bootstrap-role-oid+)
         collect (vector (pg-role-name role) (pg-role-superuser-p role)
-                        (pg-role-login-p role) (pg-role-replication-p role)
-                        (pg-role-oid role))))
+                        (pg-role-inherit-p role) bootstrap-p bootstrap-p (pg-role-login-p role)
+                        (pg-role-replication-p role) -1 "********"
+                        +null+ bootstrap-p +null+ oid)))
 
 (defun sql-authid-rows ()
   "Return role identities without exposing password verifiers."
@@ -69,8 +393,17 @@
         collect (vector (pg-role-oid role) (pg-role-name role))))
 
 (defparameter +activity-result-fields+
-  '(("pid" :int4) ("usesysid" :oid) ("application_name" :text)
-    ("client_addr" :inet)))
+  '(("datid" :oid) ("pid" :int4) ("usesysid" :oid) ("application_name" :text)
+    ("state" :text) ("query" :text) ("wait_event_type" :text) ("wait_event" :text)
+    ("xact_start" :timestamptz) ("query_start" :timestamptz)
+    ("backend_start" :timestamptz) ("state_change" :timestamptz)
+    ("client_addr" :inet) ("client_hostname" :text) ("client_port" :int4)
+    ("backend_xid" :xid) ("backend_xmin" :xid) ("backend_type" :text)
+    ("ssl" :bool) ("sslversion" :text) ("sslcipher" :text) ("sslbits" :int4)
+    ("ssl_client_dn" :text) ("ssl_client_serial" :numeric) ("ssl_issuer_dn" :text)
+    ("gss_auth" :bool) ("gss_princ" :text) ("gss_enc" :bool) ("gss_delegation" :bool)
+    ("leader_pid" :int4) ("query_id" :int8))
+  "The OUT fields of PostgreSQL's native pg_stat_get_activity routine.")
 
 (defun sql-wal-sender-row (snapshot)
   "Convert a detached sender snapshot to C's twelve-column status record.
@@ -95,23 +428,36 @@ Report its captured priority and synchronous state; unknown positions and lag ar
   (make-status-record-iterator +wal-sender-result-fields+
                                (mapcar #'sql-wal-sender-row (wal-sender-snapshots))))
 
+(defun activity-viewer ()
+  "Snapshot the viewer's role and inherited grants for one activity scan."
+  (multiple-value-bind (viewer superuser-p) (sql-current-role-identity)
+    (if (or superuser-p (null viewer))
+        (values viewer superuser-p nil)
+        ;; Role commits replace the catalog map, so this traversal can keep
+        ;; its snapshot without taking a write lock during a view scan.
+        (let ((memberships (sql-role-memberships)))
+          (values viewer
+                  (or (eql viewer +pg-read-all-stats-role-oid+)
+                      (sql-role-membership-p viewer +pg-read-all-stats-role-oid+ :usage memberships))
+                  memberships)))))
+
+(defun activity-details-visible-p (owner viewer privileged-p memberships)
+  "Apply the viewer's inherited role privileges to one activity owner."
+  (or privileged-p
+      (and viewer (integerp owner)
+           (or (eql viewer owner) (sql-role-membership-p viewer owner :usage memberships)))))
+
+(defun activity-client-inet (address)
+  (if address
+      (make-sql-inet :address address :prefix (* 8 (length address)))
+      +null+))
+
 (defun make-activity-result-iterator (pid)
-  "Snapshot activity for the selected backend, or all for SQL NULL.
-A provisional connection has no SQL role until startup admission succeeds."
+  "Snapshot activity for the selected backend, or all for SQL NULL."
   (make-status-record-iterator
    +activity-result-fields+
-   (sb-thread:with-mutex (*backend-registry-lock*)
-     (loop for backend being the hash-values of *backend-registry*
-           when (or (eq pid +null+) (= pid (backend-pid backend)))
-             collect (vector (backend-pid backend)
-                             (or (when (gethash backend *backend-admission-classes*)
-                                   (let* ((user (backend-startup-user backend))
-                                          (role (and *catalog* (gethash user (catalog-roles *catalog*)))))
-                                     (cond (role (pg-role-oid role))
-                                           ((string= user "postgres") +bootstrap-role-oid+))))
-                                 +null+)
-                             (copy-seq (or (backend-application-name backend) ""))
-                             (or (gethash backend *backend-client-addresses*) +null+))))))
+   (sql-activity-snapshot-rows (if (eql pid -1) +null+ pid)
+                               #'sql-native-activity-row :include-starting-p t)))
 
 (defparameter +wal-receiver-result-fields+
   '(("pid" :int4) ("status" :text) ("receive_start_lsn" :pg-lsn)
@@ -195,9 +541,10 @@ A provisional connection has no SQL role until startup admission succeeds."
 
 (defun sql-relation-base-name (reference)
   "Return a relation identifier without interpreting dots inside a quoted name."
-  (if (sql-relation-name-p reference)
-      (sql-relation-name-name reference)
-      reference))
+  (typecase reference
+    (sql-relation-name (sql-relation-name-name reference))
+    (view-relation-reference (view-relation-reference-name reference))
+    (t reference)))
 
 (defun session-search-path ()
   "Return the raw per-session search_path, including the PostgreSQL default."
@@ -205,8 +552,9 @@ A provisional connection has no SQL role until startup admission succeeds."
       (gethash "search_path" (backend-settings *backend*) "\"$user\", public")
       "\"$user\", public"))
 
-(defun search-path-identifiers (text &optional (parameter "search_path"))
-  "Follow C SplitIdentifierString: whitespace/comma delimiters and doubled quotes."
+(defun split-sql-identifier-list (text separator invalid)
+  "Follow C SplitIdentifierString for a delimited identifier list."
+  (declare (dynamic-extent invalid))
   (let ((position 0)
         (end (length text))
         (names nil))
@@ -214,16 +562,14 @@ A provisional connection has no SQL role until startup admission succeeds."
              (skip-space ()
                (loop while (and (< position end) (space-p (char text position)))
                      do (incf position)))
-             (invalid ()
-               (ereport "22023" "invalid value for parameter ~s: ~s" parameter text))
              (read-name ()
-               (when (= position end) (invalid))
+               (when (= position end) (funcall invalid))
                (if (= (char-code (char text position)) 34)
                    (progn
                      (incf position)
                      (with-output-to-string (output)
                        (loop
-                         (when (= position end) (invalid))
+                         (when (= position end) (funcall invalid))
                          (let ((character (char text position)))
                            (incf position)
                            (if (= (char-code character) 34)
@@ -234,10 +580,10 @@ A provisional connection has no SQL role until startup admission succeeds."
                                (write-char character output))))))
                    (let ((start position))
                      (loop while (and (< position end)
-                                      (/= (char-code (char text position)) 44)
+                                      (char/= (char text position) separator)
                                       (not (space-p (char text position))))
                            do (incf position))
-                     (when (= start position) (invalid))
+                     (when (= start position) (funcall invalid))
                      (map 'string
                           (lambda (character)
                             (if (<= 65 (char-code character) 90)
@@ -245,14 +591,18 @@ A provisional connection has no SQL role until startup admission succeeds."
                                 character))
                           (subseq text start position))))))
       (skip-space)
-      (when (= position end) (return-from search-path-identifiers nil))
+      (when (= position end) (return-from split-sql-identifier-list nil))
       (loop
         (push (read-name) names)
         (skip-space)
         (when (= position end) (return (nreverse names)))
-        (unless (= (char-code (char text position)) 44) (invalid))
+        (unless (char= (char text position) separator) (funcall invalid))
         (incf position)
         (skip-space)))))
+
+(defun search-path-identifiers (text &optional (parameter "search_path"))
+  (split-sql-identifier-list text #\,
+    (lambda () (ereport "22023" "invalid value for parameter ~s: ~s" parameter text))))
 
 (defun parse-sql-search-path (text)
   "Resolve existing schemas from C-style search_path identifiers."
@@ -267,39 +617,42 @@ A provisional connection has no SQL role until startup admission succeeds."
 
 (defvar *session-setting-reports-suppressed-p* nil)
 
-(defun set-session-search-path (value)
-  "Validate and save the session search path, retaining transaction undo state.
-A changed value is reported at the next reporting boundary."
-  (let ((text (if (eq value +null+) "\"$user\", public" value)))
-    (parse-sql-search-path text)
-    (session-remember-settings)
-    (unless (string= text (session-search-path))
-      (setf (gethash "search_path" (backend-settings *backend*)) text))
-    text))
+(defun set-session-search-path (value &optional local-p)
+  "Validate and save the search path and report changes at the next boundary."
+  (let* ((reset-p (or (eq value +null+) (eq value :default)))
+         (text (unless reset-p value)))
+    (when text (parse-sql-search-path text))
+    (session-assign-setting-binding "search_path" text reset-p local-p)
+    (session-search-path)))
 
 (defun set-config-value (name value local-p)
-  "Set a supported session value, including LOCAL application_name and
-synchronous_commit. Reject unsupported parameters and other local settings."
-  (when (and *backend* (backend-savepoints *backend*))
+  "Set a supported session binding and return its effective display value."
+  (when (and *backend* (backend-savepoints *backend*)
+             (not (and (stringp name) (member name *session-local-setting-names* :test #'string-equal))))
     (ereport "0A000" "set_config is not supported with an active savepoint"))
   (when (eq name +null+)
     (ereport "22004" "SET requires parameter name"))
   (startup-check-session-setting (string-downcase name))
+  (when (string-equal name "timezone")
+    (return-from set-config-value
+      (session-set-timezone value (and local-p (not (eq local-p +null+))))))
   (when (string-equal name "application_name")
     (return-from set-config-value
       (session-set-application-name value (and local-p (not (eq local-p +null+))))))
   (when (string-equal name "synchronous_commit")
     (session-set-synchronous-commit value (and local-p (not (eq local-p +null+))))
     (return-from set-config-value (session-synchronous-commit-value)))
+  (when (member name '("work_mem" "temp_file_limit") :test #'string-equal)
+    (let ((setting (string-downcase name)))
+      (session-set-resource-setting setting value (and local-p (not (eq local-p +null+))))
+      (return-from set-config-value (session-extra-setting-value setting))))
   (when (session-extra-setting-p (string-downcase name))
     (when (and local-p (not (eq local-p +null+)))
       (ereport "0A000" "transaction-local settings are not supported"))
     (return-from set-config-value (session-set-extra-setting (string-downcase name) value)))
   (unless (string-equal name "search_path")
     (ereport "42704" "unrecognized configuration parameter \"~a\"" name))
-  (when (and local-p (not (eq local-p +null+)))
-    (ereport "0A000" "transaction-local settings are not supported"))
-  (set-session-search-path value))
+  (set-session-search-path value (and local-p (not (eq local-p +null+)))))
 
 (defun ensure-sql-creation-schema ()
   "Refuse unqualified creation when no supported creation schema exists."
@@ -400,13 +753,27 @@ synchronous_commit. Reject unsupported parameters and other local settings."
   '(("dealloc" :int8) ("stats_reset" :timestamptz)))
 
 (defparameter +sql-activity-view-fields+
-  '(("datname" :name nil 2) ("pid" :int4 t 3)
+  '(("datid" :oid nil 1) ("datname" :name nil 2) ("pid" :int4 t 3) ("leader_pid" :int4 nil 4)
     ("usesysid" :oid nil 5) ("usename" :name nil 6)
-    ("application_name" :text t 7)
+    ("application_name" :text t 7) ("client_addr" :inet nil 8)
+    ("client_hostname" :text nil 9) ("client_port" :int4 nil 10)
+    ("backend_start" :timestamptz nil 11)
     ("xact_start" :timestamptz nil 12) ("query_start" :timestamptz nil 13)
     ("state_change" :timestamptz nil 14)
     ("wait_event_type" :text nil 15) ("wait_event" :text nil 16) ("state" :text nil 17)
-    ("query_id" :int8 nil 20) ("query" :text nil 21) ("backend_type" :text t 22)))
+    ("backend_xid" :xid nil 18) ("backend_xmin" :xid nil 19) ("query_id" :int8 nil 20) ("query" :text nil 21) ("backend_type" :text nil 22)))
+
+(defun sql-empty-feature-catalog-rows ()
+  "Describe catalog objects whose DDL the engine does not currently support."
+  nil)
+
+(defun sql-statistics-object-columns (oid)
+  "Return SQL NULL for unknown extended-statistics objects."
+  (declare (ignore oid))
+  +null+)
+
+(defconstant +sql-default-tablespace-oid+ 1663)
+(defconstant +sql-global-tablespace-oid+ 1664)
 
 (defparameter +sql-system-relations+
   ;; Catalog OIDs and original attribute numbers follow the pinned C tree.
@@ -434,35 +801,195 @@ synchronous_commit. Reject unsupported parameters and other local settings."
       ("dynamic_heap_bytes" :int8 t 3) ("build_revision" :text nil 4)))
    (make-sql-system-relation-descriptor 12109 "pg_settings" #\v
                                         'startup-settings-rows +sql-settings-fields+)
+   (make-sql-system-relation-descriptor 3381 "pg_statistic_ext" #\r 'sql-empty-feature-catalog-rows
+                                        '(("oid" :oid t 1) ("stxrelid" :oid t 2)
+                                          ("stxname" :name t 3) ("stxnamespace" :oid t 4)
+                                          ("stxowner" :oid t 5) ("stxkeys" :int2vector t 6)
+                                          ("stxstattarget" :int2 nil 7) ("stxkind" :char-array t 8)
+                                          ("stxexprs" :pg-node-tree nil 9)))
+   (make-sql-system-relation-descriptor 2611 "pg_inherits" #\r 'sql-empty-feature-catalog-rows
+                                        '(("inhrelid" :oid t 1) ("inhparent" :oid t 2)
+                                          ("inhseqno" :int4 t 3) ("inhdetachpending" :bool t 4)))
+   (make-sql-system-relation-descriptor 3256 "pg_policy" #\r 'sql-empty-feature-catalog-rows
+                                        '(("oid" :oid t 1) ("polname" :name t 2)
+                                          ("polrelid" :oid t 3) ("polcmd" :char t 4)
+                                          ("polpermissive" :bool t 5) ("polroles" :oid-array t 6)
+                                          ("polqual" :pg-node-tree nil 7)
+                                          ("polwithcheck" :pg-node-tree nil 8)))
    (make-sql-system-relation-descriptor 1260 "pg_authid" #\r 'sql-authid-rows
                                         '(("oid" :oid t 1) ("rolname" :name t 2)))
+   (make-sql-system-relation-descriptor 1261 "pg_auth_members" #\r 'sql-role-membership-rows
+                                        '(("oid" :oid t 1) ("roleid" :oid t 2) ("member" :oid t 3)
+                                          ("grantor" :oid t 4) ("admin_option" :bool t 5)
+                                          ("inherit_option" :bool t 6) ("set_option" :bool t 7)))
    (make-sql-system-relation-descriptor 12110 "pg_roles" #\v 'sql-roles-rows
                                         '(("rolname" :name t 1) ("rolsuper" :bool t 2)
-                                          ("rolcanlogin" :bool t 6) ("rolreplication" :bool t 7) ("oid" :oid t 13)))
+                                          ("rolinherit" :bool t 3) ("rolcreaterole" :bool t 4)
+                                          ("rolcreatedb" :bool t 5) ("rolcanlogin" :bool t 6)
+                                          ("rolreplication" :bool t 7) ("rolconnlimit" :int4 t 8)
+                                          ("rolpassword" :text t 9) ("rolvaliduntil" :timestamptz nil 10)
+                                          ("rolbypassrls" :bool t 11) ("rolconfig" :text-array nil 12)
+                                          ("oid" :oid t 13)))
    (make-sql-system-relation-descriptor 1262 "pg_database" #\r 'sql-database-rows
-                                        '(("oid" :oid t 1) ("datname" :name t 2)))
+                                        '(("oid" :oid t 1) ("datname" :name t 2)
+                                          ("datdba" :oid t 3) ("encoding" :int4 t 4)
+                                          ("datlocprovider" :char t 5)
+                                          ("datcollate" :text t 13) ("datctype" :text t 14)
+                                          ("datlocale" :text nil 15) ("daticurules" :text nil 16)
+                                          ("datacl" :aclitem-array nil 18)
+                                          ("dattablespace" :oid t 12)))
+   (make-sql-system-relation-descriptor 1213 "pg_tablespace" #\r 'sql-tablespace-rows
+                                        '(("oid" :oid t 1) ("spcname" :name t 2)
+                                          ("spcowner" :oid t 3) ("spcacl" :aclitem-array nil 4)
+                                          ("spcoptions" :text-array nil 5)))
+   (make-sql-system-relation-descriptor 2618 "pg_rewrite" #\r 'sql-rewrite-rows
+                                        '(("oid" :oid t 1) ("rulename" :name t 2)
+                                          ("ev_class" :oid t 3) ("ev_type" :char t 4)
+                                          ("ev_enabled" :char t 5) ("is_instead" :bool t 6)))
+   (make-sql-system-relation-descriptor 2608 "pg_depend" #\r 'sql-dependency-rows
+                                        '(("classid" :oid t 1) ("objid" :oid t 2)
+                                          ("objsubid" :int4 t 3) ("refclassid" :oid t 4)
+                                          ("refobjid" :oid t 5) ("refobjsubid" :int4 t 6)
+                                          ("deptype" :char t 7)))
+   (make-sql-system-relation-descriptor 2224 "pg_sequence" #\r 'sql-sequence-rows
+                                        '(("seqrelid" :oid t 1) ("seqtypid" :oid t 2)
+                                          ("seqstart" :int8 t 3) ("seqincrement" :int8 t 4)
+                                          ("seqmax" :int8 t 5) ("seqmin" :int8 t 6)
+                                          ("seqcache" :int8 t 7) ("seqcycle" :bool t 8)))
    (make-sql-system-relation-descriptor 1259 "pg_class" #\r 'sql-class-rows
                                         '(("oid" :oid t 1) ("relname" :name t 2)
                                           ("relnamespace" :oid t 3) ("relkind" :char t 18)
                                           ("relnatts" :int2 t 19) ("relreplident" :char t 27)
-                                          ("reltoastrelid" :oid t 14) ("relispartition" :bool t 28)))
+                                          ("reltoastrelid" :oid t 14) ("relispartition" :bool t 28)
+                                          ("reloftype" :oid t 5) ("relam" :oid t 7)
+                                          ("reltablespace" :oid t 9) ("relhasindex" :bool t 15)
+                                          ("relpersistence" :char t 17) ("relchecks" :int2 t 20)
+                                          ("relhasrules" :bool t 21) ("relhastriggers" :bool t 22)
+                                          ("relrowsecurity" :bool t 24) ("relforcerowsecurity" :bool t 25)
+                                          ("relpartbound" :pg-node-tree nil 34) ("reloptions" :text-array nil 33)
+                                          ("reltuples" :float4 t 11) ("relallfrozen" :int4 t 13)
+                                          ("relallvisible" :int4 t 12) ("relpages" :int4 t 10)
+                                          ("relfrozenxid" :xid t 30) ("relowner" :oid t 6)
+                                          ("relfilenode" :oid t 8)))
+   (make-sql-system-relation-descriptor 2620 "pg_trigger" #\r 'sql-trigger-rows
+                                        '(("oid" :oid t 1) ("tgrelid" :oid t 2) ("tgparentid" :oid t 3)
+                                          ("tgname" :name t 4) ("tgfoid" :oid t 5) ("tgtype" :int2 t 6)
+                                          ("tgenabled" :char t 7) ("tgisinternal" :bool t 8)
+                                          ("tgconstrrelid" :oid t 9) ("tgconstrindid" :oid t 10)
+                                          ("tgconstraint" :oid t 11) ("tgdeferrable" :bool t 12)
+                                          ("tginitdeferred" :bool t 13) ("tgnargs" :int2 t 14)
+                                          ("tgattr" :int2vector t 15) ("tgargs" :bytea t 16)
+                                          ("tgqual" :pg-node-tree nil 17) ("tgoldtable" :name nil 18)
+                                          ("tgnewtable" :name nil 19)))
+   (make-sql-system-relation-descriptor 2601 "pg_am" #\r 'sql-access-method-rows
+                                        '(("oid" :oid t 1) ("amname" :name t 2)
+                                          ("amhandler" :regproc t 3) ("amtype" :char t 4)))
+   (make-sql-system-relation-descriptor 2617 "pg_operator" #\r 'sql-operator-rows
+                                        '(("oid" :oid t 1) ("oprname" :name t 2)
+                                          ("oprnamespace" :oid t 3) ("oprowner" :oid t 4)
+                                          ("oprkind" :char t 5) ("oprcanmerge" :bool t 6)
+                                          ("oprcanhash" :bool t 7) ("oprleft" :oid t 8)
+                                          ("oprright" :oid t 9) ("oprresult" :oid t 10)
+                                          ("oprcom" :oid t 11) ("oprnegate" :oid t 12)
+                                          ("oprcode" :regproc t 13) ("oprrest" :regproc t 14)
+                                          ("oprjoin" :regproc t 15)))
+   (make-sql-system-relation-descriptor 2602 "pg_amop" #\r 'sql-access-method-operator-rows
+                                        '(("oid" :oid t 1) ("amopfamily" :oid t 2)
+                                          ("amoplefttype" :oid t 3) ("amoprighttype" :oid t 4)
+                                          ("amopstrategy" :int2 t 5) ("amoppurpose" :char t 6)
+                                          ("amopopr" :oid t 7) ("amopmethod" :oid t 8)
+                                          ("amopsortfamily" :oid t 9)))
+   (make-sql-system-relation-descriptor 2603 "pg_amproc" #\r 'sql-access-method-procedure-rows
+                                        '(("oid" :oid t 1) ("amprocfamily" :oid t 2)
+                                          ("amproclefttype" :oid t 3) ("amprocrighttype" :oid t 4)
+                                          ("amprocnum" :int2 t 5) ("amproc" :regproc t 6)))
+   (make-sql-system-relation-descriptor 2616 "pg_opclass" #\r 'sql-operator-class-rows
+                                        '(("oid" :oid t 1) ("opcmethod" :oid t 2)
+                                          ("opcname" :name t 3) ("opcnamespace" :oid t 4)
+                                          ("opcowner" :oid t 5) ("opcfamily" :oid t 6)
+                                          ("opcintype" :oid t 7) ("opcdefault" :bool t 8)
+                                          ("opckeytype" :oid t 9)))
+   (make-sql-system-relation-descriptor 2753 "pg_opfamily" #\r 'sql-operator-family-rows
+                                        '(("oid" :oid t 1) ("opfmethod" :oid t 2)
+                                          ("opfname" :name t 3) ("opfnamespace" :oid t 4)
+                                          ("opfowner" :oid t 5)))
    (make-sql-system-relation-descriptor 1249 "pg_attribute" #\r 'sql-attribute-rows
                                         '(("attrelid" :oid t 1) ("attname" :name t 2)
                                           ("atttypid" :oid t 3) ("attnum" :int2 t 5)
-                                          ("atttypmod" :int4 t 6) ("attnotnull" :bool t 12)
-                                          ("attgenerated" :char t 16) ("attisdropped" :bool t 17)
-                                          ("attstorage" :char t 10) ("atthasmissing" :bool t 14)))
+                                          ("atttypmod" :int4 t 6) ("attnotnull" :bool t 13)
+                                          ("attgenerated" :char t 17) ("attisdropped" :bool t 18)
+                                          ("attstorage" :char t 11) ("atthasmissing" :bool t 15)
+                                          ("atthasdef" :bool t 14) ("attidentity" :char t 16)
+                                          ("attcollation" :oid t 21)
+                                          ("attcompression" :char t 12) ("attstattarget" :int2 nil 22)
+                                          ("attlen" :int2 t 4)))
+   (make-sql-system-relation-descriptor 3456 "pg_collation" #\r 'sql-collation-rows
+                                        '(("oid" :oid t 1) ("collname" :name t 2)
+                                          ("collnamespace" :oid t 3) ("collprovider" :char t 5)
+                                          ("collisdeterministic" :bool t 6) ("collencoding" :int4 t 7)
+                                           ("collowner" :oid t 4) ("collcollate" :text nil 8)
+                                           ("collctype" :text nil 9) ("colllocale" :text nil 10)
+                                           ("collicurules" :text nil 11) ("collversion" :text nil 12)))
+   (make-sql-system-relation-descriptor 2609 "pg_description" #\r 'sql-description-rows
+                                        '(("objoid" :oid t 1) ("classoid" :oid t 2)
+                                          ("objsubid" :int4 t 3) ("description" :text t 4)))
+   (make-sql-system-relation-descriptor 2396 "pg_shdescription" #\r 'sql-shared-description-rows
+                                        '(("objoid" :oid t 1) ("classoid" :oid t 2)
+                                          ("description" :text t 3)))
+   (make-sql-system-relation-descriptor 2605 "pg_cast" #\r 'sql-cast-rows
+                                        '(("oid" :oid t 1) ("castsource" :oid t 2)
+                                          ("casttarget" :oid t 3) ("castfunc" :oid t 4)
+                                          ("castcontext" :char t 5) ("castmethod" :char t 6)))
+   (make-sql-system-relation-descriptor 2604 "pg_attrdef" #\r 'sql-attribute-default-rows
+                                        '(("adrelid" :oid t 2) ("adnum" :int2 t 3)
+                                          ("adbin" :pg-node-tree t 4)))
+   (make-sql-system-relation-descriptor 2612 "pg_language" #\r 'sql-language-rows
+                                        '(("oid" :oid t 1) ("lanname" :name t 2)
+                                          ("lanowner" :oid t 3) ("lanispl" :bool t 4)
+                                          ("lanpltrusted" :bool t 5) ("lanplcallfoid" :oid t 6)
+                                          ("laninline" :oid t 7) ("lanvalidator" :oid t 8)
+                                          ("lanacl" :aclitem-array nil 9)))
+   (make-sql-system-relation-descriptor 1255 "pg_proc" #\r 'sql-procedure-rows
+                                        '(("oid" :oid t 1) ("proname" :name t 2)
+                                          ("pronamespace" :oid t 3) ("proowner" :oid t 4)
+                                          ("prolang" :oid t 5)
+                                          ("procost" :float4 t 6) ("prorows" :float4 t 7)
+                                          ("provariadic" :oid t 8) ("prosupport" :regproc t 9)
+                                          ("prokind" :char t 10) ("prosecdef" :bool t 11)
+                                          ("proleakproof" :bool t 12) ("proisstrict" :bool t 13)
+                                          ("proretset" :bool t 14) ("provolatile" :char t 15)
+                                          ("proparallel" :char t 16) ("pronargs" :int2 t 17)
+                                          ("pronargdefaults" :int2 t 18) ("prorettype" :oid t 19)
+                                          ("proargtypes" :oidvector t 20)
+                                          ("proallargtypes" :oid-array nil 21)
+                                          ("proargmodes" :char-array nil 22)
+                                          ("proargnames" :text-array nil 23) ("proargdefaults" :pg-node-tree nil 24)
+                                          ("protrftypes" :oid-array nil 25)
+                                          ("prosrc" :text t 26) ("probin" :text nil 27)
+                                          ("prosqlbody" :pg-node-tree nil 28)
+                                          ("proconfig" :text-array nil 29) ("proacl" :aclitem-array nil 30)))
    (make-sql-system-relation-descriptor 1247 "pg_type" #\r 'sql-type-rows
                                         '(("oid" :oid t 1) ("typname" :name t 2)
                                           ("typnamespace" :oid t 3) ("typlen" :int2 t 5)
-                                          ("typalign" :char t 23) ("typstorage" :char t 24)))
+                                          ("typalign" :char t 23) ("typstorage" :char t 24)
+                                          ("typcollation" :oid t 29) ("typrelid" :oid t 12)
+                                          ("typelem" :oid t 14) ("typarray" :oid t 15)
+                                          ("typowner" :oid t 4) ("typacl" :aclitem-array nil 32)
+                                          ("typcategory" :char t 8) ("typispreferred" :bool t 9)))
+   (make-sql-system-relation-descriptor 3501 "pg_enum" #\r 'sql-empty-feature-catalog-rows
+                                        '(("oid" :oid t 1) ("enumtypid" :oid t 2)
+                                          ("enumsortorder" :float4 t 3) ("enumlabel" :name t 4)))
    (make-sql-system-relation-descriptor 2610 "pg_index" #\r 'sql-index-rows
                                         '(("indexrelid" :oid t 1) ("indrelid" :oid t 2)
                                           ("indisunique" :bool t 5) ("indisprimary" :bool t 7)
                                           ("indisvalid" :bool t 11) ("indkey" :int2vector t 16)
                                           ("indnkeyatts" :int2 t 4)
-                                          ("indisready" :bool t 13) ("indislive" :bool t 14)))
-   (make-sql-system-relation-descriptor 2606 "pg_constraint" #\r 'sql-foreign-key-constraint-rows
+                                          ("indisready" :bool t 13) ("indislive" :bool t 14)
+                                          ("indisclustered" :bool t 10) ("indisreplident" :bool t 15)
+                                          ("indimmediate" :bool t 9) ("indnullsnotdistinct" :bool t 6)
+                                          ("indpred" :pg-node-tree nil 21) ("indnatts" :int2 t 3)
+                                          ("indclass" :oidvector t 18) ("indcollation" :oidvector t 17)))
+   (make-sql-system-relation-descriptor 2606 "pg_constraint" #\r 'sql-table-constraint-rows
                                         '(("oid" :oid t 1) ("conname" :name t 2)
                                           ("connamespace" :oid t 3) ("contype" :char t 4)
                                           ("condeferrable" :bool t 5) ("condeferred" :bool t 6)
@@ -470,11 +997,22 @@ synchronous_commit. Reject unsupported parameters and other local settings."
                                           ("conrelid" :oid t 9) ("conindid" :oid t 11)
                                           ("confrelid" :oid t 13) ("confupdtype" :char t 14)
                                           ("confdeltype" :char t 15) ("confmatchtype" :char t 16)
-                                          ("conkey" :int2-array nil 21) ("confkey" :int2-array nil 22)))
+                                          ("conkey" :int2-array nil 21) ("confkey" :int2-array nil 22)
+                                          ("conperiod" :bool t 20) ("conparentid" :oid t 12)
+                                          ("conislocal" :bool t 17) ("coninhcount" :int2 t 18)
+                                          ("connoinherit" :bool t 19)))
    (make-sql-system-relation-descriptor 2615 "pg_namespace" #\r 'sql-namespace-rows
-                                        '(("oid" :oid t 1) ("nspname" :name t 2)))
+                                        '(("oid" :oid t 1) ("nspname" :name t 2)
+                                           ("nspowner" :oid t 3) ("nspacl" :aclitem-array nil 4)))
    (make-sql-system-relation-descriptor 6104 "pg_publication" #\r 'sql-publication-rows
                                         +sql-publication-fields+)
+   (make-sql-system-relation-descriptor 6237 "pg_publication_namespace" #\r 'sql-empty-feature-catalog-rows
+                                        '(("oid" :oid t 1) ("pnpubid" :oid t 2)
+                                          ("pnnspid" :oid t 3)))
+   (make-sql-system-relation-descriptor 6106 "pg_publication_rel" #\r 'sql-publication-relation-rows
+                                        '(("prpubid" :oid t 2) ("prrelid" :oid t 3)
+                                          ("prexcept" :bool t 4) ("prqual" :pg-node-tree nil 5)
+                                          ("prattrs" :int2vector nil 6)))
    (make-sql-system-relation-descriptor 12072 "pg_views" #\v 'sql-view-rows
                                         '(("schemaname" :name nil 1) ("viewname" :name nil 2)
                                           ("viewowner" :name nil 3) ("definition" :text nil 4)))
@@ -537,7 +1075,7 @@ synchronous_commit. Reject unsupported parameters and other local settings."
                                     userid dbid queryid minmax-only)
         +null+)))
 
-(defun sql-statement-statistics-reader-identity ()
+(defun sql-current-role-identity ()
   (let* ((name (and *backend* (backend-startup-user *backend*)))
          (role (and name (authentication-committed-role name))))
     (values (cond (role (pg-role-oid role))
@@ -548,7 +1086,7 @@ synchronous_commit. Reject unsupported parameters and other local settings."
   "Report completed execution resources in native units."
   (let ((store *statement-statistics-store*))
     (when store
-      (multiple-value-bind (userid superuser-p) (sql-statement-statistics-reader-identity)
+      (multiple-value-bind (userid superuser-p) (sql-current-role-identity)
         (loop with empty-usage = (make-statement-resource-usage)
               for entry in (snapshot-statement-statistics store nil)
               for resources = (statement-statistics-entry-resources entry)
@@ -574,7 +1112,7 @@ synchronous_commit. Reject unsupported parameters and other local settings."
   "Adapt detached cumulative entries to the supported pg_stat_statements columns."
   (let ((store *statement-statistics-store*))
     (when store
-      (multiple-value-bind (userid superuser-p) (sql-statement-statistics-reader-identity)
+      (multiple-value-bind (userid superuser-p) (sql-current-role-identity)
         (loop for entry in (snapshot-statement-statistics store showtext)
               when (or (plusp (statement-phase-statistics-count
                                (statement-statistics-entry-planning entry)))
@@ -621,14 +1159,24 @@ synchronous_commit. Reject unsupported parameters and other local settings."
     (:sync-rep (values "IPC" "SyncRep"))
     (otherwise (values +null+ +null+))))
 
-(defun sql-activity-view-row (backend viewer privileged-p)
+(defun activity-backend-xid-under-lock (backend)
+  "Report the low word of an XID still registered to this backend."
+  (let ((xid (backend-xid backend)))
+    (if (and xid (eq backend (gethash xid *active-xid-backends*)))
+        (logand xid +xid-mask+)
+        +null+)))
+
+(defun sql-activity-view-row (backend client-address viewer privileged-p memberships &optional client-port xmin
+                              (xid (sb-thread:with-mutex (*xid-lock*)
+                                     (activity-backend-xid-under-lock backend))))
   "Capture a coherent activity snapshot before copying and formatting its fields."
   (let* ((name (backend-startup-user backend))
          (role (authentication-committed-role name))
          (userid (cond (role (pg-role-oid role))
                        ((equal name "postgres") +bootstrap-role-oid+)
                        (t +null+)))
-         (visible-p (or privileged-p (equal viewer name))))
+         (visible-p (activity-details-visible-p userid viewer privileged-p memberships))
+         (database-oid (backend-database-oid backend)))
     (multiple-value-bind (application started query-start state-change wait state queryid query replication)
         (sb-thread:with-mutex (*live-operation-lock*)
           ;; These strings are replaced on publication, so the captured
@@ -639,7 +1187,8 @@ synchronous_commit. Reject unsupported parameters and other local settings."
                   (and visible-p (backend-activity-state-change backend))
                   (and visible-p (backend-activity-wait-event backend))
                   (when visible-p
-                    (cond ((backend-executing backend) "active")
+                    (cond ((backend-activity-starting-p backend) "starting")
+                          ((backend-executing backend) "active")
                           ((eq (backend-state backend) :aborted) "idle in transaction (aborted)")
                           ((eq (backend-state backend) :in-progress) "idle in transaction")
                           (t "idle")))
@@ -649,39 +1198,492 @@ synchronous_commit. Reject unsupported parameters and other local settings."
       (multiple-value-bind (wait-type wait-name) (backend-wait-event-labels wait)
         (flet ((timestamp (stamp)
                  (if stamp (sql-current-local-microseconds nil stamp) +null+)))
-          (vector (backend-database backend) (backend-pid backend) userid name
-                  (copy-seq (or application ""))
-                  (timestamp started) (timestamp query-start) (timestamp state-change)
-                  wait-type wait-name (or state +null+) (or queryid +null+)
-                  (cond (query (copy-seq query))
-                        (visible-p +null+)
-                        (t "<insufficient privilege>"))
-                  (if replication "walsender" "client backend")))))))
+          (values
+            (vector (or database-oid +null+)
+                    (if database-oid (backend-database backend) +null+)
+                    (backend-pid backend) +null+ userid name
+                    (copy-seq (or application ""))
+                    (activity-client-inet (and visible-p client-address))
+                    (let ((hostname (and visible-p (backend-client-hostname backend))))
+                      (if hostname (copy-seq hostname) +null+))
+                    (if (and visible-p client-port) client-port +null+)
+                    (timestamp (and visible-p (backend-activity-backend-start backend)))
+                    (timestamp started) (timestamp query-start) (timestamp state-change)
+                    wait-type wait-name (or state +null+)
+                    xid
+                    (if xmin (logand xmin +xid-mask+) +null+)
+                    (or queryid +null+)
+                    (cond (query (copy-seq query))
+                          (visible-p +null+)
+                          (t "<insufficient privilege>"))
+                    (if visible-p (if replication "walsender" "client backend") +null+))
+           visible-p))))))
+
+(defun sql-native-activity-row (row visible-p)
+  "Project a captured activity row in pg_stat_get_activity OUT order."
+  (let ((transport-flag (if visible-p nil +null+)))
+    (vector (aref row 0) (aref row 2) (aref row 4) (aref row 6)
+            (aref row 16) (aref row 20) (aref row 14) (aref row 15)
+            (aref row 11) (aref row 12) (aref row 10) (aref row 13)
+            (aref row 7) (aref row 8) (aref row 9) (aref row 17) (aref row 18)
+            (aref row 21) transport-flag +null+ +null+ +null+ +null+ +null+ +null+
+            transport-flag +null+ transport-flag transport-flag (aref row 3) (aref row 19))))
+
+(defun sql-activity-snapshot-rows (pid project &key include-starting-p)
+  "Copy backend membership before sampling activity and applying its visibility policy."
+  (multiple-value-bind (viewer privileged-p memberships) (activity-viewer)
+    (let ((backends
+            (sb-thread:with-mutex (*backend-registry-lock*)
+              (loop for backend being the hash-values of *backend-registry*
+                    for admitted = (gethash backend *backend-admission-classes*)
+                    when (and (or admitted include-starting-p)
+                              (or (eq pid +null+) (= pid (backend-pid backend))))
+                      collect (list backend admitted
+                                    (gethash backend *backend-client-addresses*)
+                                    (gethash backend *backend-client-ports*))))))
+      (multiple-value-bind (xmins xids)
+          (sb-thread:with-mutex (*xid-lock*)
+            (values (active-snapshot-xmins-by-backend)
+                    (mapcar (lambda (entry) (activity-backend-xid-under-lock (car entry)))
+                            backends)))
+        (mapcar (lambda (entry xid)
+                  (destructuring-bind (backend admitted address port) entry
+                    (if admitted
+                        (multiple-value-bind (row visible-p)
+                            (sql-activity-view-row backend address viewer privileged-p memberships port
+                                                   (gethash backend xmins) xid)
+                          (funcall project row visible-p))
+                        ;; A provisional backend has no authenticated catalog identity.
+                        (let ((row (make-array (length +sql-activity-view-fields+)
+                                               :initial-element +null+)))
+                          (setf (aref row 2) (backend-pid backend)
+                                (aref row 6) (copy-seq (or (backend-application-name backend) "")))
+                          (funcall project row nil)))))
+                backends xids)))))
 
 (defun sql-activity-view-rows ()
-  "Copy admitted backend membership before taking any activity snapshots."
-  (let* ((viewer (and *backend* (backend-startup-user *backend*)))
-         (role (and viewer (authentication-committed-role viewer)))
-         (privileged-p (if role (pg-role-superuser-p role) (equal viewer "postgres")))
-         (backends
-           (sb-thread:with-mutex (*backend-registry-lock*)
-             (loop for backend being the hash-values of *backend-registry*
-                   when (gethash backend *backend-admission-classes*)
-                     collect backend))))
-    (mapcar (lambda (backend) (sql-activity-view-row backend viewer privileged-p)) backends)))
+  (sql-activity-snapshot-rows +null+
+                             (lambda (row visible-p)
+                               (declare (ignore visible-p))
+                               row)))
+
+(defun sql-tablespace-rows ()
+  "Expose the two built-in tablespaces supported by cluster storage."
+  (list (vector +sql-default-tablespace-oid+ "pg_default" +bootstrap-role-oid+ +null+ +null+)
+        (vector +sql-global-tablespace-oid+ "pg_global" +bootstrap-role-oid+ +null+ +null+)))
+
+(defun sql-tablespace-location (oid)
+  "Built-in tablespaces and the current database default have no external location."
+  (if (or (zerop oid) (= oid +sql-default-tablespace-oid+) (= oid +sql-global-tablespace-oid+))
+      ""
+      (ereport "58P01" "could not stat file ~s: No such file or directory"
+               (format nil "pg_tblspc/~d" oid))))
+
+(defun sql-tablespace-size (identity)
+  "Measure the files in one built-in tablespace using pg-lisp's flat storage layout."
+  (let* ((subdirectory
+           (if (stringp identity)
+               (cond ((string= identity "pg_default") "base/")
+                     ((string= identity "pg_global") "global/")
+                     (t (ereport "42704" "tablespace ~s does not exist" identity)))
+               (cond ((= identity +sql-default-tablespace-oid+) "base/")
+                     ((= identity +sql-global-tablespace-oid+) "global/")
+                     (t (ereport "42704" "tablespace with OID ~d does not exist" identity)))))
+         (directory (uiop:directory-exists-p (pgdata-path subdirectory))))
+    (if directory
+        (loop for path in (uiop:directory-files directory)
+              do (check-for-interrupts)
+              sum (handler-case (sb-posix:stat-size (sb-posix:stat (namestring path)))
+                    (sb-posix:syscall-error (condition)
+                      (if (= (sb-posix:syscall-errno condition) sb-posix:enoent)
+                          0
+                          (error condition)))))
+        +null+)))
 
 (defun sql-database-rows ()
-  "Expose durable database identities to standard replication discovery."
+  "Project live database identities and the cluster's fixed UTF-8 metadata."
   (with-write-lock
     (let ((rows nil))
       (maphash (lambda (name database)
-                 (push (vector (database-oid database) name) rows))
+                 ;; Databases use the bootstrap owner, built-in collation,
+                 ;; and implicit privileges. There is no per-database override.
+                 (push (vector (database-oid database) name +bootstrap-role-oid+ 6
+                               (char-code #\b) "C" "C" "C" +null+ +null+
+                                +sql-default-tablespace-oid+) rows))
                (catalog-databases *catalog*))
       rows)))
 
+(defun sql-find-database (identity)
+  "Resolve a database by name or OID while the caller holds the catalog lock."
+  (let ((databases (catalog-databases *catalog*)))
+    (if (stringp identity)
+        (gethash identity databases)
+        (loop for db being the hash-values in databases
+              when (= (database-oid db) identity) return db))))
+
+(defun map-sql-privileges (privileges function)
+  "Visit every comma-separated privilege after trimming SQL whitespace."
+  (loop for start = 0 then (1+ end)
+        for end = (position #\, privileges :start start)
+        do (funcall function
+                    (string-trim '(#\Space #\Tab #\Newline #\Return #\Page #\Vt)
+                                 (subseq privileges start end)))
+        while end))
+
+(defun sql-makeaclitem (grantee grantor privileges grantable-p)
+  "Construct an ACL value from role OIDs and comma-separated privilege names."
+  (let ((rights 0))
+    (map-sql-privileges
+     privileges
+     (lambda (privilege)
+       (let ((index
+               (when (every (lambda (character) (< (char-code character) 128)) privilege)
+                 (position (if (string-equal privilege "TEMP") "TEMPORARY" privilege)
+                           +sql-acl-privileges+ :key #'cdr :test #'string-equal))))
+         (unless index
+           (ereport "22023" "unrecognized privilege type: \"~a\"" privilege))
+         (setf rights (logior rights (ash 1 index))))))
+    (make-sql-aclitem :grantee grantee :grantor grantor :privileges rights
+                      :grant-options (if grantable-p rights 0))))
+
+(defun sql-aclitem-equal-p (left right)
+  "Compare role OIDs, privileges and grant options for typed and catalog ACL items."
+  (when (or (stringp left) (stringp right))
+    (let ((roles (sql-visible-roles)))
+      (when (stringp left) (setf left (sql-aclitem-input left roles)))
+      (when (stringp right) (setf right (sql-aclitem-input right roles)))))
+  (and (= (sql-aclitem-grantee left) (sql-aclitem-grantee right))
+       (= (sql-aclitem-grantor left) (sql-aclitem-grantor right))
+       (= (sql-aclitem-privileges left) (sql-aclitem-privileges right))
+       (= (sql-aclitem-grant-options left) (sql-aclitem-grant-options right))))
+
+(defun sql-aclitem-hash-sum (value)
+  "Return the low word of PostgreSQL's ACL hash sum.
+Grant options occupy the high word of the rights field."
+  (let ((item (if (stringp value) (sql-aclitem-input value) value)))
+    (ldb (byte 32 0)
+         (+ (sql-aclitem-grantee item) (sql-aclitem-grantor item)
+            (sql-aclitem-privileges item)))))
+
+(defun sql-aclitem-hash (value)
+  (let ((sum (sql-aclitem-hash-sum value)))
+    (- (logxor sum #x80000000) #x80000000)))
+
+(defun sql-aclitem-hash-extended (value seed)
+  "Hash the ACL sum with PostgreSQL's unsigned-word hash when SEED is nonzero."
+  (let ((sum (sql-aclitem-hash-sum value)))
+    (if (zerop seed)
+        sum
+        ;; A native-order four-byte input adds the same word to the hash state.
+        (let ((bytes (make-array 4 :element-type '(unsigned-byte 8))))
+          (dotimes (index 4)
+            (setf (aref bytes index)
+                  (ldb (byte 8 (* 8 #+big-endian (- 3 index) #-big-endian index)) sum)))
+          (postgres-hash-octets-extended bytes seed)))))
+
+(defun sql-role-specifier-name (specifier)
+  "Resolve SQL identity keywords without treating quoted role names as keywords."
+  (case specifier
+    (:current-role (current-user-name))
+    (:session-role (backend-startup-user *backend*))
+    (otherwise specifier)))
+
+(defun sql-privilege-role-identity (identity &optional public-p)
+  "Resolve a role name or OID. Accept the PUBLIC pseudo-role when PUBLIC-P is true."
+  (when (and public-p (equal identity "public"))
+    (return-from sql-privilege-role-identity (values 0 nil)))
+  (let ((role (with-write-lock
+                (if (stringp identity)
+                    (find identity (sql-visible-roles) :key #'pg-role-name :test #'string=)
+                    (find identity (sql-visible-roles) :key #'pg-role-oid)))))
+    (when (and (stringp identity) (null role))
+      (ereport "42704" "role \"~a\" does not exist" identity))
+    (values (if role (pg-role-oid role) identity)
+            (and role (pg-role-superuser-p role)))))
+
+(defun sql-language-privilege-p (oid role usage-p grant-option-p)
+  "Check requested rights against one ACL and the viewer's inherited roles."
+  (let ((right (sql-acl-rights-mask "U"))
+        (memberships (sql-role-memberships)))
+    (flet ((has-role (grantee)
+             (or (eql role grantee)
+                 (and role (sql-role-membership-p role grantee :usage memberships)))))
+      (or (and grant-option-p (has-role +bootstrap-role-oid+))
+          (some (lambda (item)
+                  (let ((grantee (sql-aclitem-grantee item)))
+                    (and (or (zerop grantee) (has-role grantee))
+                         (or (and usage-p (logtest right (sql-aclitem-privileges item)))
+                             (and grant-option-p (logtest right (sql-aclitem-grant-options item)))))))
+                (sql-array-elements (sql-language-acl-or-default oid)))))))
+
+(defun check-language-usage (language)
+  "Require USAGE when creating a routine or executing an inline body."
+  (multiple-value-bind (role superuser-p) (sql-current-role-identity)
+    (unless (or superuser-p (sql-language-privilege-p (sql-routine-language-oid language) role t nil))
+      (ereport "42501" "permission denied for language ~a"
+               (third (assoc language +sql-language-catalog+))))))
+
+(defun sql-has-language-privilege (identity privileges &optional role)
+  "Check C's language ACL for a subject or the current user."
+  (multiple-value-bind (oid superuser-p)
+      (if role (sql-privilege-role-identity role t) (sql-current-role-identity))
+    (let ((language (sql-language-entry identity))
+          (usage-p nil)
+          (grant-option-p nil))
+      (when (and (null language) (stringp identity))
+        (ereport "42704" "language \"~a\" does not exist" identity))
+      (map-sql-privileges
+       privileges
+       (lambda (privilege)
+         (cond ((string-equal privilege "USAGE") (setf usage-p t))
+               ((string-equal privilege "USAGE WITH GRANT OPTION") (setf grant-option-p t))
+               (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+      (if (or language superuser-p)
+          (and (or usage-p grant-option-p)
+               (or superuser-p (sql-language-privilege-p (second language) oid usage-p grant-option-p)))
+          +null+))))
+
+(defun sql-has-database-privilege (identity privileges &optional role)
+  "Check PostgreSQL's implicit database ACL for a subject or the current user."
+  (multiple-value-bind (oid superuser-p)
+      (if role (sql-privilege-role-identity role t) (sql-current-role-identity))
+    (let ((database (with-write-lock (sql-find-database identity)))
+          (all-p (or superuser-p (eql oid +bootstrap-role-oid+)))
+          (granted-p nil))
+      (when (and (null database) (stringp identity))
+        (ereport "3D000" "database \"~a\" does not exist" identity))
+      (map-sql-privileges
+       privileges
+       (lambda (privilege)
+         (cond
+           ((member privilege '("CONNECT" "TEMP" "TEMPORARY") :test #'string-equal)
+            (setf granted-p t))
+           ((member privilege '("CREATE" "CREATE WITH GRANT OPTION"
+                                "CONNECT WITH GRANT OPTION" "TEMP WITH GRANT OPTION"
+                                "TEMPORARY WITH GRANT OPTION") :test #'string-equal)
+            (when all-p (setf granted-p t)))
+           (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+      ;; The superuser bypass in PostgreSQL precedes the OID existence check.
+      (if (or database superuser-p) granted-p +null+))))
+
+(defun sql-role-has-language-privilege (role language privileges)
+  (sql-has-language-privilege language privileges role))
+
+(defun sql-role-has-database-privilege (role database privileges)
+  (sql-has-database-privilege database privileges role))
+
+(defun sql-has-role (identity privileges &optional role)
+  "Check role privileges for a subject or the current user."
+  (multiple-value-bind (oid superuser-p)
+      (if role (sql-privilege-role-identity role) (sql-current-role-identity))
+    (let ((target (if (stringp identity) (sql-privilege-role-identity identity) identity))
+          (granted-p nil))
+      (map-sql-privileges
+       privileges
+       (lambda (privilege)
+         (cond
+           ((member privilege '("USAGE" "MEMBER" "SET") :test #'string-equal)
+            (let ((mode (cond ((string-equal privilege "USAGE") :usage)
+                              ((string-equal privilege "SET") :set)
+                              (t :member))))
+              (when (or superuser-p (eql oid target) (sql-role-membership-p oid target mode))
+                (setf granted-p t))))
+           ((member privilege '("USAGE WITH GRANT OPTION" "USAGE WITH ADMIN OPTION"
+                                "MEMBER WITH GRANT OPTION" "MEMBER WITH ADMIN OPTION"
+                                "SET WITH GRANT OPTION" "SET WITH ADMIN OPTION")
+                    :test #'string-equal)
+            (when (or superuser-p (and (not (eql oid target))
+                                       (sql-role-membership-p oid target :admin)))
+              (setf granted-p t)))
+           (t (ereport "22023" "unrecognized privilege type: \"~a\"" privilege)))))
+      granted-p)))
+
+(defun sql-role-has-role (subject target privileges)
+  (sql-has-role target privileges subject))
+
+(defun sql-shared-description-rows ()
+  "Project shared descriptions for the bootstrap objects admitted by this cluster."
+  (with-write-lock
+    (let ((database (sql-find-database "postgres")))
+      (when database
+        (list (vector (database-oid database) 1262
+                      "default administrative connection database"))))))
+
+(defun sql-shared-object-description (oid catalog-name)
+  "Look up a description using the same shared catalog rows as SQL scans."
+  (let ((catalog (sql-system-relation-definition catalog-name)))
+    (or (when catalog
+          (let ((class-oid (sql-system-relation-descriptor-oid catalog)))
+            (loop for row in (sql-shared-description-rows)
+                  when (and (= oid (aref row 0)) (= class-oid (aref row 1)))
+                    return (aref row 2))))
+        +null+)))
+
+(defun sql-storage-nodes-size (nodes)
+  "Measure the persisted main and visibility-map forks of each storage node."
+  (loop for node in nodes
+        do (check-for-interrupts)
+        sum (+ (smgr-relation-file-size node :main)
+               (smgr-relation-file-size node :visibility))))
+
+(defun sql-relation-size-nodes (oid include-indexes-p)
+  "Resolve OID to its storage, attached indexes if requested, and presence."
+  (declare (ftype function catalog-relation-storage-nodes))
+  (let ((relation (or (find-table-by-oid oid) (find-index-by-oid oid)))
+        (database (current-database)))
+    (when relation
+      (return-from sql-relation-size-nodes
+        (values (catalog-relation-storage-nodes relation)
+                (when (and include-indexes-p (pg-class-p relation))
+                  (mapcar #'pg-index-relfilenode (table-indexes relation)))
+                t)))
+    (catalog-map-visible-relations
+     (lambda (name table)
+       (declare (ignore name))
+       (let ((toast (pg-class-toast table)))
+         (when toast
+           (cond ((= oid (pg-toast-oid toast))
+                  (return-from sql-relation-size-nodes
+                    (values (list (pg-toast-relfilenode toast))
+                            (when include-indexes-p (list (pg-toast-index-relfilenode toast)))
+                            t)))
+                 ((= oid (pg-toast-index-oid toast))
+                  (return-from sql-relation-size-nodes
+                    (values (list (pg-toast-index-relfilenode toast)) nil t)))))))
+     database :table)
+    ;; These catalog rows have no physical relation fork in pg-lisp.
+    (values nil nil
+            (or (find oid +sql-system-relations+ :key #'sql-system-relation-descriptor-oid)
+                (loop for sequence being the hash-values of (catalog-visible-sequences database)
+                      thereis (= oid (pg-sequence-oid sequence)))))))
+
+(defun sql-measure-relation-size (oid mode &optional (fork-name "main"))
+  "Measure a visible relation's persisted forks before its storage can be replaced."
+  (with-write-lock
+    (multiple-value-bind (table-nodes index-nodes found-p)
+        (sql-relation-size-nodes oid (member mode '(:indexes :total)))
+      (when found-p (accept-relation-catalog-changes))
+      (if found-p
+          (ecase mode
+            (:fork
+             (let ((fork (cond ((string= fork-name "main") :main)
+                               ((string= fork-name "vm") :visibility)
+                               ((member fork-name '("fsm" "init") :test #'string=) nil)
+                               (t (ereport "22023" "invalid fork name"
+                                           :hint "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".")))))
+               (if (and fork table-nodes)
+                   (smgr-relation-file-size (first table-nodes) fork)
+                   0)))
+            (:table (sql-storage-nodes-size table-nodes))
+            (:indexes (sql-storage-nodes-size index-nodes))
+            (:total (+ (sql-storage-nodes-size table-nodes)
+                       (sql-storage-nodes-size index-nodes))))
+          +null+))))
+
+(defun sql-indexes-size (oid)
+  (sql-measure-relation-size oid :indexes))
+
+(defun sql-total-relation-size (oid)
+  (sql-measure-relation-size oid :total))
+
+(defun sql-relation-size (oid &optional (fork-name "main"))
+  "Measure one fork of the addressed relation itself."
+  (sql-measure-relation-size oid :fork fork-name))
+
+(defun sql-relation-filenode (oid)
+  "Return the live main-fork identity of a relation with physical storage."
+  (with-write-lock
+    (or (first (sql-relation-size-nodes oid nil)) +null+)))
+
+(defun sql-relation-filepath (oid)
+  "Return the main fork's path relative to the data directory."
+  (declare (ftype function relation-file-relative-path))
+  (let ((filenode (sql-relation-filenode oid)))
+    (if (eq filenode +null+) +null+
+        (relation-file-relative-path filenode :main))))
+
+(defun sql-filenode-relation (tablespace filenode)
+  "Find the visible owner of a physical node in the current database."
+  (when (and (plusp filenode)
+             (or (zerop tablespace) (= tablespace +sql-default-tablespace-oid+)))
+    (with-write-lock
+      (let ((database (current-database)))
+        (catalog-map-visible-relations
+         (lambda (name table)
+           (declare (ignore name))
+           (when (eql filenode (pg-class-relfilenode table))
+             (return-from sql-filenode-relation (pg-class-oid table)))
+           (let ((toast (pg-class-toast table)))
+             (when toast
+               (cond ((eql filenode (pg-toast-relfilenode toast))
+                      (return-from sql-filenode-relation (pg-toast-oid toast)))
+                     ((eql filenode (pg-toast-index-relfilenode toast))
+                      (return-from sql-filenode-relation (pg-toast-index-oid toast)))))))
+         database :table)
+        (catalog-map-visible-relations
+         (lambda (name index)
+           (declare (ignore name))
+           (when (eql filenode (pg-index-relfilenode index))
+             (return-from sql-filenode-relation (pg-index-oid index))))
+         database :index))))
+  +null+)
+
+(defun sql-table-size (oid)
+  (sql-measure-relation-size oid :table))
+
+(defun sql-database-size (identity)
+  "Measure the committed relation forks owned by one database.
+Relation files share base/ across databases, so use catalog ownership to exclude
+shared cluster files and other databases. An empty database has zero bytes."
+  (declare (ftype function catalog-relation-storage-nodes))
+  (let ((nodes
+          (with-write-lock
+            (let ((database (or (sql-find-database identity)
+                                (if (stringp identity)
+                                    (ereport "3D000" "database ~s does not exist" identity)
+                                    (ereport "42704" "database with OID ~d does not exist" identity)))))
+              (delete-duplicates
+               (loop for relations in (list (database-tables database) (database-indexes database))
+                     nconc (loop for relation being the hash-values in relations
+                                 nconc (catalog-relation-storage-nodes relation)))
+               :test #'eql)))))
+    (sql-storage-nodes-size nodes)))
+
+(defparameter +sql-namespace-oids+
+  '(("pg_catalog" . 11) ("pg_toast" . 99) ("public" . 2200)))
+
+(defun sql-namespace-oid (name)
+  "Return the OID of an admitted schema name, or NIL."
+  (cdr (assoc name +sql-namespace-oids+ :test #'string=)))
+
 (defun sql-namespace-rows ()
-  "Return public, catalog, and internal TOAST namespace metadata."
-  (list (vector 11 "pg_catalog") (vector 99 "pg_toast") (vector 2200 "public")))
+  "Expose the built-in schemas and their installed ownership and ACLs."
+  (flet ((acl (owner)
+           (make-sql-array :element-type-id :aclitem
+                           :elements (vector (sql-makeaclitem owner owner "USAGE,CREATE" nil)
+                                             (sql-makeaclitem 0 owner "USAGE" nil))
+                           :dimensions '(2) :lower-bounds '(1))))
+    (list (vector (sql-namespace-oid "pg_catalog") "pg_catalog" +bootstrap-role-oid+ (acl +bootstrap-role-oid+))
+          (vector (sql-namespace-oid "pg_toast") "pg_toast" +bootstrap-role-oid+ +null+)
+          (vector (sql-namespace-oid "public") "public" 6171 (acl 6171)))))
+
+(defun sql-regnamespace-input (text)
+  (cond
+    ((string= text "-") 0)
+    ((and (plusp (length text)) (every (lambda (c) (find c "0123456789")) text))
+     (sql-oid-input text))
+    (t
+     (let ((name (parse-view-reference-text text)))
+       (when (sql-relation-name-p name)
+         (ereport "42602" "invalid schema name ~s" text))
+       (or (sql-namespace-oid name)
+           (ereport "3F000" "schema ~s does not exist" name))))))
+
+(defun sql-regnamespace-output (oid)
+  (if (zerop oid)
+      "-"
+      (or (car (rassoc oid +sql-namespace-oids+ :test #'eql))
+          (format nil "~d" oid))))
 
 (defun sql-replication-slot-row (row)
   "Adapt the private logical WAL snapshot to typed SQL values and column order."
@@ -754,6 +1756,32 @@ Capture policy and keep size once for every row in the snapshot."
                     t))
           (values nil nil)))))
 
+(defun sql-rewrite-rows ()
+  "Project the implicit SELECT rule of each visible stored view.
+The read-only rule OID is the view OID within this catalog."
+  (with-write-lock
+    (let ((rows nil))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (when (pg-class-view-definition table)
+           (let ((oid (pg-class-oid table)))
+             (push (vector oid "_RETURN" oid (char-code #\1) (char-code #\O) t) rows))))
+       (current-database) :table)
+      rows)))
+
+(defun sql-get-rule-definition (oid &optional pretty)
+  "Deparse the implicit SELECT rule of the corresponding stored view."
+  (declare (ignore pretty))
+  (with-write-lock
+    (let ((view (find-table-by-oid oid)))
+      (if (and view (pg-class-view-definition view))
+          (format nil "CREATE RULE \"_RETURN\" AS ON SELECT TO public.~a DO INSTEAD ~a;"
+                  (catalog-display-identifier (pg-class-name view))
+                  (string-right-trim '(#\; #\Space #\Newline #\Tab)
+                                     (view-definition-display-sql view)))
+          +null+))))
+
 (defun sql-view-rows ()
   "Snapshot public view metadata using the session's transaction-private catalog."
   (with-write-lock
@@ -763,77 +1791,1141 @@ Capture policy and keep size once for every row in the snapshot."
          (let ((definition (pg-class-view-definition relation)))
            (when definition
              (push (vector "public" name (pg-view-definition-owner definition)
-                           (view-definition-display-sql relation))
+                           (view-definition-display-sql relation :ordinary-view))
                    rows))))
        (current-database) :table)
       (sort rows #'string< :key (lambda (row) (aref row 1))))))
 
 (defun sql-get-view-definition (identity &optional pretty-or-width)
   "Return a view definition by OID or SQL relation name in the current catalog."
-  (declare (ignore pretty-or-width))
   (flet ((lookup ()
            (let* ((relation (etypecase identity
                               (integer (find-table-by-oid identity))
                               (string (sql-relation-or-error (parse-view-reference-text identity)))))
                   (definition (and relation (pg-class-view-definition relation))))
-             (or (and definition (view-definition-display-sql relation)) +null+))))
+             (or (and definition (view-definition-display-sql relation (or pretty-or-width :ordinary-view))) +null+))))
     (if (sb-thread:holding-mutex-p *write-lock*)
         (lookup)
         (with-write-lock (lookup)))))
+
+(defun regclass-definition-version (relation)
+  "Snapshot the catalog fields whose publication can invalidate a regclass constant."
+  (typecase relation
+    (pg-sequence
+     ;; Current value changes do not publish a new definition.
+     (cons (pg-sequence-oid relation) (pg-sequence-definition-revision relation)))
+    (pg-class
+     ;; PostgreSQL invalidates on changed pg_class estimates, independently
+     ;; of whether ANALYZE refreshed the per-column statistics.
+     (let* ((replacement (current-relation-replacement (pg-class-relfilenode relation) :main))
+            (statistics (unless replacement (pg-class-statistics relation))))
+       (list (pg-class-name relation)
+             ;; The first private replacement and its later publication each
+             ;; invalidate existing plans. Repeated private truncations reuse it.
+             (pg-class-heap-generation relation)
+             (not (null replacement))
+             ;; A staged index changes visible membership before pg_class is published.
+             (sort (if (and *backend* (backend-catalog-transaction *backend*))
+                       (mapcar #'pg-index-oid (table-indexes relation))
+                       (copy-list (pg-class-indexes relation)))
+                   #'<)
+             (copy-tree (pg-class-autovacuum-options relation))
+             (and statistics (pg-table-statistics-row-count statistics))
+             (unless replacement (copy-list (pg-class-vacuum-page-estimate relation)))
+             (catalog-relation-definition-version relation))))
+    (t (catalog-relation-definition-version relation))))
+
+(defun sql-public-relation-oid (name database &optional observe-definition-p)
+  "Find a public relation OID and optionally snapshot its definition."
+  (let* ((transaction (backend-catalog-transaction *backend*))
+         (relation (or (lookup-table-by-name name database)
+                       (if transaction
+                           (catalog-transaction-lookup transaction :index name)
+                           (gethash name (database-indexes database)))
+                       (gethash name (catalog-visible-sequences database)))))
+    (values (etypecase relation
+              (null nil)
+              (pg-class (pg-class-oid relation))
+              (pg-index (pg-index-oid relation))
+              (pg-sequence (pg-sequence-oid relation)))
+            (when observe-definition-p
+              (regclass-definition-version relation)))))
+
+(defun sql-visible-sequence-by-oid (oid database)
+  (catalog-sequence-by-oid oid (catalog-visible-sequences database)))
+
+(defun sql-public-relation-by-oid (oid database)
+  (or (find-table-by-oid oid)
+      (find-index-by-oid oid)
+      (sql-visible-sequence-by-oid oid database)))
+
+(defun sql-public-relation-name-by-oid (oid database)
+  (let ((relation (sql-public-relation-by-oid oid database)))
+    (etypecase relation
+      (null nil)
+      (pg-class (pg-class-name relation))
+      (pg-index (pg-index-name relation))
+      (pg-sequence (pg-sequence-name relation)))))
+
+(defun sql-public-relation-visible-p (name path)
+  (and (member "public" path :test #'string=)
+       (or (string= (first path) "public")
+           (not (sql-system-relation-definition name)))))
+
+(defun local-relation-cache-key-p (transaction key)
+  "Keep private relation definitions out of the committed observation cache."
+  (let* ((names (when transaction (catalog-transaction-names transaction)))
+         (entries (when (and names (plusp (hash-table-count names))) names))
+         (replacements (when *backend* (gethash *backend* *transaction-relation-replacements*)))
+         (oid (unless (stringp key) (if (consp key) (cdr key) key)))
+         (table (when (or entries replacements)
+                  (if oid (find-table-by-oid oid) (lookup-table-by-name key))))
+         (table-oid (when table (pg-class-oid table))))
+    (flet ((affected-p (object kind oid-of)
+             (and object
+                  (or (and oid (eql oid (funcall oid-of object)))
+                      (and table-oid (eq kind :index)
+                           (eql table-oid (pg-index-table-oid object)))))))
+      (or (and table replacements
+               (current-relation-replacement (pg-class-relfilenode table) :main))
+          (and entries
+               (or (and (stringp key)
+                        (or (gethash (cons :table key) entries)
+                            (gethash (cons :index key) entries)
+                            (gethash (cons :sequence key) entries)))
+                   (loop for entry-key being the hash-keys of entries using (hash-value entry)
+                         for kind = (car entry-key)
+                         for oid-of = (case kind
+                                        (:table #'pg-class-oid)
+                                        (:index #'pg-index-oid)
+                                        (:sequence #'pg-sequence-oid))
+                         thereis (and oid-of
+                                      (or (affected-p (catalog-transaction-entry-base entry) kind oid-of)
+                                          (affected-p (catalog-transaction-entry-object entry) kind oid-of))))))))))
+
+(defun read-relation-name-cache-key (key &optional (observe-definition-p t) (database (current-database)))
+  "Read the live value and definition associated with a no-lock cache key."
+  (etypecase key
+    (string (sql-public-relation-oid key database observe-definition-p))
+    (cons (sql-public-relation-name-by-oid (cdr key) database))
+    (integer (values key
+                     (regclass-definition-version
+                      (sql-public-relation-by-oid key database))))))
+
+(defun synchronize-relation-name-cache-generation ()
+  "Accept published catalog changes at a catalog invalidation boundary.
+The caller holds the catalog write lock."
+  (unless (eql (backend-relation-name-cache-generation *backend*) *catalog-durable-generation*)
+    (let ((cache (backend-relation-name-cache *backend*))
+          (transaction (backend-catalog-transaction *backend*)))
+      (when cache
+        (let ((database (current-database))
+              (private-changes-p
+                (or (and transaction (plusp (hash-table-count (catalog-transaction-names transaction))))
+                    (gethash *backend* *transaction-relation-replacements*))))
+          (let ((committed-name-maps-p
+                  (and (not private-changes-p)
+                       (or (null transaction) (eq database (catalog-transaction-database transaction)))))
+                (tables (database-tables database))
+                (indexes (database-indexes database))
+                (sequences (database-sequences database)))
+            (maphash (lambda (key entry)
+                       (when (cond
+                               ((and committed-name-maps-p (stringp key) (null (car entry)))
+                                ;; A name miss has no definition to compare.
+                                (or (gethash key tables) (gethash key indexes)
+                                    (gethash key sequences)))
+                               ((and private-changes-p (local-relation-cache-key-p transaction key)) t)
+                               (t
+                                (multiple-value-bind (value version)
+                                    (read-relation-name-cache-key key t database)
+                                  (not (and (equal value (car entry))
+                                            (equal version (cdr entry)))))))
+                         (remhash key cache)))
+                     cache)))))
+    (setf (backend-relation-name-cache-generation *backend*) *catalog-durable-generation*)))
+
+(defun call-with-no-lock-relation-cache (key &optional observe-definition-p)
+  "Keep an observed catalog value until the next accepting boundary.
+Dropping observations at a fixed capacity would make previously seen names
+look cold and accept peer DDL before PostgreSQL's catcache would."
+  (when (and *backend* (not (backend-explicit *backend*)))
+    (synchronize-relation-name-cache-generation))
+  (if (and *backend*
+           (not (local-relation-cache-key-p (backend-catalog-transaction *backend*) key)))
+      (let ((cache (or (backend-relation-name-cache *backend*)
+                       (setf (backend-relation-name-cache *backend*)
+                             (make-hash-table :test #'equal)))))
+        (multiple-value-bind (entry found-p) (gethash key cache)
+          (if found-p
+              (values (car entry) (cdr entry))
+              (progn
+                ;; A cold name or output lookup scans pg_class. A numeric
+                ;; input keeps its OID without a syscache lookup in C.
+                ;; SearchCatCacheMiss accepts changes when its scan takes a
+                ;; new AccessShareLock and releases that lock after the scan.
+                (when (and (not (integerp key))
+                           (not (member (sql-system-relation-descriptor-oid
+                                         (sql-system-relation-definition "pg_class"))
+                                        (backend-virtual-relation-reads *backend*)
+                                        :test #'eql)))
+                  (synchronize-relation-name-cache-generation))
+                (multiple-value-bind (oid version) (read-relation-name-cache-key key)
+                  (setf (gethash key cache) (cons oid version))
+                  (values oid version))))))
+      (read-relation-name-cache-key key (or observe-definition-p *backend*))))
+
+(defun observe-numeric-regclass-oid (oid)
+  "Observe the definition of a numeric regclass constant without changing its value."
+  (if (sb-thread:holding-mutex-p *write-lock*)
+      (call-with-no-lock-relation-cache oid)
+      (with-write-lock (call-with-no-lock-relation-cache oid))))
+
+(defun cached-public-relation-oid (name observe-definition-p)
+  (call-with-no-lock-relation-cache name observe-definition-p))
+
+(defun resolve-sql-regclass-input (text &optional (error-p t) observe-definition-p)
+  "Resolve a regclass literal using the effective SQL relation namespace."
+  (cond
+    ((string= text "-") 0)
+    ((and (plusp (length text)) (every (lambda (c) (find c "0123456789")) text))
+     (let ((oid (sql-oid-input text)))
+       (if observe-definition-p
+           (values oid (nth-value 1 (observe-numeric-regclass-oid oid)) oid)
+           oid)))
+    (t
+     (let* ((reference (parse-view-reference-text text))
+            (name (sql-relation-base-name reference))
+            (schemas (if (sql-relation-name-p reference)
+                         (list (sql-relation-name-schema reference))
+                         (effective-sql-search-path))))
+       (flet ((lookup ()
+                (dolist (schema schemas)
+                  (multiple-value-bind (oid version)
+                      (cond ((string= schema "public")
+                             (cached-public-relation-oid name observe-definition-p))
+                            ((string= schema "pg_catalog")
+                             (let ((entry (sql-system-relation-definition name)))
+                               (when entry (sql-system-relation-descriptor-oid entry)))))
+                    (when oid
+                      (return-from lookup
+                        (values oid version (when (string= schema "public") name))))))
+                (when error-p (ereport "42P01" "relation ~s does not exist" text))))
+         (if (sb-thread:holding-mutex-p *write-lock*)
+             (lookup)
+             (with-write-lock (lookup))))))))
+
+(defun sql-regclass-input (text)
+  (resolve-sql-regclass-input text))
+
+(defun sql-to-regclass (text)
+  "Use the regclass input rules, returning SQL NULL on invalid input."
+  (handler-case
+      (or (resolve-sql-regclass-input text nil) +null+)
+    (pg-error (condition)
+      (if (member (pg-error-sqlstate condition) '("42602" "22P02" "22003")
+                  :test #'string=)
+          +null+
+          (error condition)))))
+
+(defun sql-regclass-output (oid &optional qualify-all-p use-session-cache-p)
+  "Render a safely quoted name, optionally qualifying it independently of search path."
+  (when (zerop oid) (return-from sql-regclass-output "-"))
+  (flet ((render ()
+           (let* ((database (current-database))
+                  (catalog (sql-system-relation-definition oid))
+                  (path (effective-sql-search-path))
+                  (name (if catalog
+                            (sql-system-relation-descriptor-name catalog)
+                            (if use-session-cache-p
+                                 (call-with-no-lock-relation-cache (cons :output oid))
+                                 (sql-public-relation-name-by-oid oid database)))))
+             (if name
+                 (let ((qualify-p
+                         (or qualify-all-p
+                             (if catalog
+                                 (and (string= (first path) "public")
+                                      (if use-session-cache-p
+                                            (cached-public-relation-oid name nil)
+                                            (sql-public-relation-oid name database)))
+                                 (not (sql-public-relation-visible-p name path))))))
+                   (format nil "~a~a" (if qualify-p (if catalog "pg_catalog." "public.") "")
+                           (if use-session-cache-p
+                                (catalog-display-identifier name)
+                                (catalog-sql-quote-ident name))))
+                 (format nil "~d" oid)))))
+    (if (sb-thread:holding-mutex-p *write-lock*)
+        (render)
+        (with-write-lock (render)))))
+
+(defun make-partition-ancestors-iterator (oid)
+  "Return an empty ancestor set for every relation kind currently supported.
+PostgreSQL's check_rel_can_be_partition excludes ordinary, non-partition
+relations, as well as missing relations. pg-lisp has no partitioned relations."
+  (declare (ignore oid))
+  (lambda () (values nil nil)))
+
+(defun sql-partition-root (oid)
+  "Return SQL NULL because all supported relations lack partition ancestry."
+  (declare (ignore oid))
+  +null+)
+
+(defun sql-table-is-visible (oid)
+  "Apply relation-name shadowing to the effective SQL search path."
+  (with-write-lock
+    (let* ((database (current-database))
+           (catalog (sql-system-relation-definition oid))
+           (public-name (unless catalog (sql-public-relation-name-by-oid oid database)))
+           (path (effective-sql-search-path)))
+      (cond
+        (catalog
+         (or (not (string= (first path) "public"))
+             (not (sql-public-relation-oid
+                   (sql-system-relation-descriptor-name catalog) database))))
+        (public-name
+         (sql-public-relation-visible-p public-name path))
+        ;; Owned TOAST relations exist but their namespace is never in the
+        ;; supported search path. An unknown OID instead yields SQL NULL.
+        (t (catalog-map-visible-relations
+            (lambda (name table)
+              (declare (ignore name))
+              (let ((toast (pg-class-toast table)))
+                (when (and toast (or (= oid (pg-toast-oid toast))
+                                     (= oid (pg-toast-index-oid toast))))
+                  (return-from sql-table-is-visible nil))))
+            database :table)
+           +null+)))))
+
+(defconstant +sql-heap-access-method-oid+ 2)
+(defconstant +sql-btree-access-method-oid+ 403)
+
+(defparameter +sql-supported-access-methods+
+  `((,+sql-heap-access-method-oid+ "heap" #\t 3 "heap_tableam_handler" :table-am-handler
+     "heap table access method" "row-oriented heap table access method handler")
+    (,+sql-btree-access-method-oid+ "btree" #\i 330 "bthandler" :index-am-handler
+     "b-tree index access method" "btree index access method handler"))
+  "Bootstrap access methods implemented by the heap and B-tree storage engines.
+Each entry records the method OID, name, kind, handler OID, handler name,
+handler result type, method description, and handler description.")
+
+(defun sql-access-method-rows ()
+  (loop for (oid name kind handler) in +sql-supported-access-methods+
+        collect (vector oid name handler (char-code kind))))
+
+(defun sql-opclass-is-visible (oid)
+  "All supported operator classes are in the implicitly visible pg_catalog."
+  (if (assoc oid +sql-btree-operator-classes+) t +null+))
+
+(defun sql-opfamily-is-visible (oid)
+  "All supported operator families are in the implicitly visible pg_catalog."
+  (if (find oid +sql-btree-operator-classes+ :key #'third) t +null+))
+
+(defun sql-regoperator-input (text)
+  "Resolve an exact catalogued operator signature or a numeric OID."
+  (if (and (plusp (length text)) (every (lambda (char) (find char "0123456789")) text))
+      (sql-oid-input text)
+      (multiple-value-bind (operator schema left right) (parse-regoperator-reference text)
+        (or (and (or (null schema) (string= schema "pg_catalog"))
+                 (if (null left)
+                      (second (sql-catalog-prefix-operator operator right))
+                     (loop for (type name oid nil nil nil nil nil nil nil nil nil nil nil right-type)
+                             in +sql-catalog-binary-operators+
+                           when (and (eq type left) (eq (or right-type type) right)
+                                     (string= name operator))
+                             return oid)))
+            (ereport "42883" "operator does not exist: ~a" text)))))
+
+(defun sql-catalog-operator-by-oid (oid)
+  (find oid +sql-catalog-binary-operators+ :key #'third))
+
+(defun sql-catalog-prefix-operator-by-oid (oid)
+  (find oid +sql-catalog-prefix-operators+ :key #'second))
+
+(defun sql-operator-is-visible (oid)
+  "All admitted operators are in the implicitly visible pg_catalog."
+  (if (or (sql-catalog-operator-by-oid oid) (sql-catalog-prefix-operator-by-oid oid)) t +null+))
+
+(defun sql-operator-description (oid)
+  "Return the C bootstrap description for an admitted operator."
+  (let ((prefix (sql-catalog-prefix-operator-by-oid oid)))
+    (when prefix
+      (return-from sql-operator-description
+        (cdr (assoc (fifth prefix)
+                    '(("-" . "negate") ("@" . "absolute value")
+                      ("|/" . "square root") ("||/" . "cube root")
+                      ("+" . "unary plus") ("~" . "bitwise not"))
+                    :test #'string=)))))
+  (case oid
+    (966 (return-from sql-operator-description "add/update ACL item"))
+    (967 (return-from sql-operator-description "remove ACL item"))
+    ((968 2751) (return-from sql-operator-description "contains"))
+    (2750 (return-from sql-operator-description "overlaps"))
+    (2752 (return-from sql-operator-description "is contained by")))
+  (let* ((entry (sql-catalog-operator-by-oid oid))
+         (operator (second entry)))
+    (when entry
+      (when (eq (first entry) :bit)
+        (cond ((string= operator "<<") (return-from sql-operator-description "bitwise shift left"))
+              ((string= operator ">>") (return-from sql-operator-description "bitwise shift right"))))
+      (cdr (assoc operator
+                  '(("^@" . "starts with") ("=" . "equal") ("<>" . "not equal")
+                    ("<" . "less than") ("<=" . "less than or equal")
+                    (">" . "greater than") (">=" . "greater than or equal")
+                    ("<<" . "is subnet") ("<<=" . "is subnet or equal")
+                    (">>" . "is supernet") (">>=" . "is supernet or equal")
+                    ("&&" . "overlaps (is subnet or supernet)")
+                    ("&" . "bitwise and") ("|" . "bitwise or") ("#" . "bitwise exclusive or")
+                    ("-" . "subtract") ("+" . "add") ("||" . "concatenate"))
+                  :test #'string=)))))
+
+(defun sql-regoperator-output (oid)
+  "Render the signature for an admitted built-in operator."
+  (let ((prefix (sql-catalog-prefix-operator-by-oid oid)))
+    (when prefix
+      (return-from sql-regoperator-output
+        (format nil "~a(NONE,~a)" (fifth prefix)
+                (sql-format-type-name (first prefix) +null+)))))
+  (let ((entry (sql-catalog-operator-by-oid oid)))
+    (if entry
+        (destructuring-bind (left operator &optional oid commutator negator function restriction
+                                    join name source member family strategy hash-p right result)
+            entry
+          (declare (ignore oid commutator negator function restriction join name source member family strategy hash-p result))
+          (format nil "~a(~a,~a)" operator
+                  (sql-format-type-name left +null+)
+                  (sql-format-type-name (or right left) +null+)))
+        (format nil "~d" oid))))
+
+(defun sql-operator-rows ()
+  (nconc
+   (loop for (type operator oid commutator negator function restriction join
+              nil nil nil nil nil hash-p right result)
+           in +sql-catalog-binary-operators+
+         for type-oid = (sql-native-signature-type-oid type)
+         collect (vector oid operator 11 +bootstrap-role-oid+ (char-code #\b)
+                         (and (string= operator "=") (not (eq type :aclitem)))
+                         hash-p type-oid (sql-native-signature-type-oid (or right type)) (type-oid (or result :bool))
+                         commutator negator function restriction join))
+   (loop for (type oid function nil operator) in +sql-catalog-prefix-operators+
+          for type-oid = (type-oid type)
+          collect (vector oid operator 11 +bootstrap-role-oid+ (char-code #\l)
+                         nil nil 0 type-oid type-oid 0 0 function 0 0))))
+
+(defun sql-access-method-operator-rows ()
+  (loop for (type nil operator nil nil nil nil nil nil nil oid family strategy nil right)
+          in +sql-catalog-comparison-operators+
+        for type-oid = (sql-native-signature-type-oid type)
+        when strategy
+          collect (vector oid family type-oid (sql-native-signature-type-oid (or right type)) strategy (char-code #\s)
+                          operator +sql-btree-access-method-oid+ 0)))
+
+(defun sql-access-method-procedure-rows ()
+  "Project admitted B-tree support functions from pg_amproc.dat."
+  (loop for (oid left right support-number procedure-oid nil family) in +sql-btree-support+
+        collect (vector oid (or family 1976) (sql-native-signature-type-oid left)
+                         (sql-native-signature-type-oid right)
+                        support-number procedure-oid)))
+
+(defun sql-btree-key-storage-description (input-oid)
+  "Return the storage OID and length override for an operator class, when present."
+  ;; C's name_ops stores a cstring rather than the padded name datum.
+  (when (= input-oid (type-oid :name))
+    (values (type-oid :cstring) (sql-expression-type-length :cstring))))
+
+(defun sql-operator-class-rows ()
+  (loop for (oid name family nil type) in +sql-btree-operator-classes+
+        collect (vector oid +sql-btree-access-method-oid+ name 11
+                        +bootstrap-role-oid+ family type t (or (sql-btree-key-storage-description type) 0))))
+
+(defun sql-operator-family-rows ()
+  (loop with seen = (make-hash-table)
+        for (nil nil oid name) in +sql-btree-operator-classes+
+        unless (gethash oid seen)
+          collect (vector oid +sql-btree-access-method-oid+ name 11 +bootstrap-role-oid+)
+          and do (setf (gethash oid seen) t)))
+
+(defun sql-index-operator-class-vector (types)
+  (make-sql-oidvector (map 'vector #'sql-btree-operator-class-oid types)))
+
+(defun sql-class-autovacuum-reloptions (table &optional toast-p)
+  "Expose explicit heap or owned TOAST policy in pg_class.reloptions."
+  (let ((entries
+          (loop for (key value) on (pg-class-autovacuum-options table) by #'cddr
+                for toast-key = (car (rassoc key +toast-autovacuum-option-keys+))
+                when (eq toast-p (not (null toast-key)))
+                  collect (format nil "~(~a~)=~a"
+                                  (or toast-key key)
+                                  (catalog-autovacuum-option-text key value)))))
+    (if entries
+        (make-sql-array :element-type-id :text :elements (coerce entries 'vector)
+                        :dimensions (list (length entries)) :lower-bounds '(1))
+        +null+)))
+
+(defparameter +sql-ri-trigger-procedures+
+  '((1644 "RI_FKey_check_ins") (1645 "RI_FKey_check_upd")
+    (1646 "RI_FKey_cascade_del") (1647 "RI_FKey_cascade_upd")
+    (1648 "RI_FKey_restrict_del") (1649 "RI_FKey_restrict_upd")
+    (1650 "RI_FKey_setnull_del") (1651 "RI_FKey_setnull_upd")
+    (1652 "RI_FKey_setdefault_del") (1653 "RI_FKey_setdefault_upd")
+    (1654 "RI_FKey_noaction_del") (1655 "RI_FKey_noaction_upd"))
+  "PostgreSQL procedure identities for the supported referential hooks.")
+
+(defun sql-map-foreign-key-triggers (function)
+  "Visit the enforcing hooks of transaction-visible foreign keys under the catalog lock."
+  (catalog-map-visible-relations
+   (lambda (name child)
+     (declare (ignore name))
+     (dolist (constraint (pg-class-foreign-keys child))
+       (let ((parent-oid (pg-foreign-key-referenced-table-oid constraint))
+             (child-oid (pg-class-oid child)))
+         (loop for oid in (pg-foreign-key-trigger-oids constraint)
+               for event in '(:delete :update :insert :update)
+               for action in (list (pg-foreign-key-delete-action constraint)
+                                   (pg-foreign-key-update-action constraint) nil nil)
+               for procedure = (if action
+                                   (+ (ecase action
+                                        (:cascade 1646) (:restrict 1648) (:set-null 1650)
+                                        (:set-default 1652) (:no-action 1654))
+                                      (if (eq event :update) 1 0))
+                                   (if (eq event :update) 1645 1644))
+               for can-defer = (or (null action) (eq action :no-action))
+               do (funcall function oid event procedure (not (null action))
+                           (if action parent-oid child-oid) (if action child-oid parent-oid)
+                           constraint (and can-defer (pg-foreign-key-deferrable-p constraint))
+                           (and can-defer (pg-foreign-key-initially-deferred-p constraint)))))))
+   (current-database) :table))
+
+(defun sql-trigger-name (oid action-p)
+  (format nil "RI_ConstraintTrigger_~a_~d" (if action-p "a" "c") oid))
+
+(defun sql-trigger-rows ()
+  (with-write-lock
+    (let ((rows nil)
+          (attributes (make-sql-array :element-type-id :int2 :elements #()
+                                      :dimensions '(0) :lower-bounds '(0)))
+          (arguments (make-array 0 :element-type '(unsigned-byte 8))))
+      (sql-map-foreign-key-triggers
+       (lambda (oid event procedure action-p table other-table constraint deferrable deferred)
+         (push (vector oid table 0 (sql-trigger-name oid action-p) procedure
+                       (ecase event (:insert 5) (:delete 9) (:update 17)) (char-code #\O) t
+                       other-table (pg-foreign-key-referenced-index-oid constraint)
+                       (pg-foreign-key-oid constraint) deferrable deferred 0
+                       attributes arguments +null+ +null+ +null+)
+               rows)))
+      rows)))
+
+(defun sql-get-trigger-definition (oid &optional pretty)
+  (with-write-lock
+    (let ((path (effective-sql-search-path)))
+      (flet ((relation-name (relation qualify-p)
+               (let ((name (pg-class-name (find-table-by-oid relation))))
+                 (concatenate 'string
+                              (if (or qualify-p (not (sql-public-relation-visible-p name path)))
+                                  "public." "")
+                              (catalog-display-identifier name)))))
+        (sql-map-foreign-key-triggers
+         (lambda (trigger event procedure action-p table other-table constraint deferrable deferred)
+           (declare (ignore constraint))
+           (when (= oid trigger)
+             (return-from sql-get-trigger-definition
+               (format nil "CREATE CONSTRAINT TRIGGER ~a AFTER ~a ON ~a FROM ~a ~:[NOT ~;~]DEFERRABLE INITIALLY ~:[IMMEDIATE~;DEFERRED~] FOR EACH ROW EXECUTE FUNCTION ~a"
+                       (catalog-display-identifier (sql-trigger-name trigger action-p))
+                       (symbol-name event) (relation-name table (not pretty))
+                       (relation-name other-table nil) deferrable deferred
+                       (sql-regproc-output procedure t))))))))
+    +null+))
+
+(defun sql-class-row (oid name kind columns &key (namespace 2200) (toast-oid 0) (filenode 0)
+                                              (identity #\n) has-index has-triggers (check-count 0) (reloptions +null+)
+                                              (reltuples -1.0f0) (all-frozen 0) (all-visible 0) (pages 0) (frozen-xid 0))
+  (vector oid name namespace (char-code kind) columns (char-code identity) toast-oid nil
+          0 (case kind
+              ((#\r #\t) +sql-heap-access-method-oid+)
+              (#\i +sql-btree-access-method-oid+)
+              (otherwise 0))
+          0 has-index (char-code #\p) check-count (char= kind #\v)
+          has-triggers nil nil +null+ reloptions reltuples all-frozen all-visible pages (ldb (byte 32 0) (or frozen-xid 0))
+          +bootstrap-role-oid+ filenode))
+
+(defun sql-dependency-rows ()
+  "Expose normal and internal dependencies of visible catalog objects."
+  (with-write-lock
+    (let* ((rows nil)
+           (database (current-database))
+           (class-oid (sql-system-relation-descriptor-oid (sql-system-relation-definition "pg_class")))
+           (proc-oid (sql-system-relation-descriptor-oid (sql-system-relation-definition "pg_proc")))
+           (rewrite-oid (sql-system-relation-descriptor-oid (sql-system-relation-definition "pg_rewrite")))
+           (namespace-oid (sql-system-relation-descriptor-oid (sql-system-relation-definition "pg_namespace")))
+           (language-oid (sql-system-relation-descriptor-oid (sql-system-relation-definition "pg_language")))
+           (public-oid (sql-namespace-oid "public"))
+           (plpgsql-oid (sql-routine-language-oid :plpgsql)))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (let ((view (pg-class-view-definition table))
+               (oid (pg-class-oid table)))
+           (when view
+             ;; SQL-REWRITE-ROWS uses the view OID for its implicit rule.
+             (push (vector rewrite-oid oid 0 class-oid oid 0 (char-code #\i)) rows)
+             (dolist (callee (pg-view-definition-routine-dependencies view))
+               (push (vector rewrite-oid oid 0 proc-oid callee 0 (char-code #\n)) rows))
+             (map-class-dependency-addresses
+              (lambda (relation attnum)
+                (unless (sql-system-relation-definition relation)
+                  (push (vector rewrite-oid oid 0 class-oid relation attnum (char-code #\n)) rows)))
+              (append (pg-view-definition-dependencies view)
+                      (mapcar #'cdr (pg-view-definition-sequence-dependencies view)))
+              (pg-view-definition-attribute-dependencies view))))
+         (dolist (constraint (pg-class-foreign-keys table))
+           (dolist (trigger (pg-foreign-key-trigger-oids constraint))
+             (push (vector 2620 trigger 0 2606 (pg-foreign-key-oid constraint) 0 (char-code #\i)) rows)))
+         (let ((toast (pg-class-toast table)))
+           (when toast
+             (push (vector class-oid (pg-toast-oid toast) 0
+                           class-oid (pg-class-oid table) 0 (char-code #\i))
+                   rows))))
+       database :table)
+      (catalog-map-visible-relations
+       (lambda (name index)
+         (declare (ignore name))
+         ;; C records key expressions and the predicate separately.
+         (dolist (part '(:keys :predicate))
+           (let ((oids nil))
+             (map-index-expression-routine-oids (lambda (oid) (pushnew oid oids :test #'eql)) index part)
+             (dolist (oid oids)
+               (push (vector class-oid (pg-index-oid index) 0 proc-oid oid 0 (char-code #\n))
+                     rows)))))
+       database :index)
+      (catalog-map-visible-relations
+       (lambda (signature routine)
+         (declare (ignore signature))
+         (let ((routine-oid (pg-routine-oid routine)))
+           (flet ((record-dependency (refclass oid attnum)
+                    (push (vector proc-oid routine-oid 0 refclass oid attnum (char-code #\n)) rows)))
+             ;; ProcedureCreate records the namespace and language, but only
+             ;; public and PL/pgSQL are unpinned among the admitted objects.
+             (when (string= (pg-routine-schema routine) "public")
+               (record-dependency namespace-oid public-oid 0))
+             (when (eq (pg-routine-language routine) :plpgsql)
+               (record-dependency language-oid plpgsql-oid 0))
+             ;; ProcedureCreate records body and parameter defaults together.
+             (let ((oids nil))
+               (map-routine-dependency-oids (lambda (oid) (pushnew oid oids :test #'eql)) routine)
+               (dolist (oid oids) (record-dependency proc-oid oid 0)))
+             (map-routine-class-dependencies
+              (lambda (oid attnum)
+                (unless (sql-system-relation-definition oid)
+                  (record-dependency class-oid oid attnum)))
+              routine database))))
+       database :routine)
+      (catalog-map-visible-relations
+       (lambda (oid override)
+         (let ((namespace (native-routine-override-namespace override)))
+           (when (and (eql namespace public-oid) (not (sql-stored-routine-by-oid oid)))
+             (push (vector proc-oid oid 0 namespace-oid namespace 0 (char-code #\n)) rows))))
+       database :native-routine-namespace)
+      rows)))
+
+(defun sql-sequence-rows ()
+  "Expose live sequence definitions. Supported sequences are bigint, uncached, and non-cycling."
+  (with-write-lock
+    (loop for sequence being the hash-values of (catalog-visible-sequences (current-database))
+          collect (vector (pg-sequence-oid sequence) (type-oid :int8)
+                          (pg-sequence-start-value sequence) (pg-sequence-increment sequence)
+                          (pg-sequence-max-value sequence) (pg-sequence-min-value sequence)
+                          1 nil))))
 
 (defun sql-class-rows ()
   "Snapshot implemented catalog relations and persisted user objects."
   (with-write-lock
     (let ((database (current-database))
+          (trigger-tables (make-hash-table :test #'eql))
           (rows (loop for entry in +sql-system-relations+
-                      collect (vector (sql-system-relation-descriptor-oid entry) (sql-system-relation-descriptor-name entry) 11
-                                      (char-code (sql-system-relation-descriptor-kind entry))
-                                      (sql-system-relation-descriptor-attribute-count entry)
-                                      (char-code #\d) 0 nil))))
-      (labels ((add-object (oid name kind columns &optional (toast-oid 0) (namespace 2200) (identity #\d))
-                 (push (vector oid name namespace (char-code kind) columns
-                               (char-code identity) toast-oid nil) rows)))
-        (catalog-map-visible-relations (lambda (name table)
-                                         (let* ((toast (pg-class-toast table))
-                                                (parent-oid (pg-class-oid table)))
-                                           (let ((view-p (pg-class-view-definition table)))
-                                             (add-object parent-oid name (if view-p #\v #\r)
-                                                         (length (pg-class-columns table))
-                                                         (if toast (pg-toast-oid toast) 0)
-                                                         2200 (if view-p #\n #\d)))
-                                           (when toast
-                                             (let ((toast-name (format nil "pg_toast_~d" parent-oid)))
-                                               (add-object (pg-toast-oid toast) toast-name #\t 3 0 99 #\n)
-                                               (add-object (pg-toast-index-oid toast)
-                                                           (concatenate 'string toast-name "_index") #\i 2 0 99 #\n)))))
-                                       database :table)
-        (catalog-map-visible-relations (lambda (name index)
-                                         (add-object (pg-index-oid index) name #\i (length (index-key-specifications index))))
-                                       database :index)
-        (maphash (lambda (name sequence)
-                   (add-object (pg-sequence-oid sequence) name #\S 3))
-                 (database-sequences database)))
+                      collect (sql-class-row (sql-system-relation-descriptor-oid entry)
+                                             (sql-system-relation-descriptor-name entry)
+                                             (sql-system-relation-descriptor-kind entry)
+                                             (sql-system-relation-descriptor-attribute-count entry)
+                                             :namespace 11))))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (dolist (constraint (pg-class-foreign-keys table))
+           (when (pg-foreign-key-trigger-oids constraint)
+             (setf (gethash (pg-class-oid table) trigger-tables) t
+                   (gethash (pg-foreign-key-referenced-table-oid constraint) trigger-tables) t))))
+       database :table)
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (let* ((toast (pg-class-toast table))
+                (parent-oid (pg-class-oid table))
+                (view-p (pg-class-view-definition table))
+                (statistics (pg-class-statistics table))
+                (estimate (pg-class-vacuum-page-estimate table))
+                (vacuum-estimate (and (eql (first estimate) (pg-class-relfilenode table)) estimate)))
+           (push (sql-class-row parent-oid name (if view-p #\v #\r)
+                                (length (pg-class-columns table))
+                                :toast-oid (if toast (pg-toast-oid toast) 0)
+                                :filenode (or (pg-class-relfilenode table) 0)
+                                :identity (if view-p #\n #\d)
+                                :frozen-xid (if view-p 0 (pg-class-relfrozenxid table))
+                                :has-index (not (null (table-indexes table)))
+                                :has-triggers (gethash parent-oid trigger-tables)
+                                :check-count (length (pg-class-checks table))
+                                :reltuples (if statistics
+                                               (float (pg-table-statistics-row-count statistics) 1.0f0)
+                                               -1.0f0)
+                                :pages (or (fifth vacuum-estimate) 0)
+                                :all-frozen (or (third vacuum-estimate) 0)
+                                :all-visible (or (fourth vacuum-estimate) (third vacuum-estimate) 0)
+                                :reloptions (sql-class-autovacuum-reloptions table))
+                 rows)
+           (when toast
+             (let ((toast-name (format nil "pg_toast_~d" parent-oid))
+                   (estimate (pg-toast-vacuum-page-estimate toast)))
+               (unless (eql (first estimate) (pg-toast-relfilenode toast))
+                 (setf estimate nil))
+               (push (sql-class-row (pg-toast-oid toast) toast-name #\t 3
+                                    :namespace 99 :has-index t :filenode (pg-toast-relfilenode toast)
+                                    :frozen-xid (pg-toast-relfrozenxid toast)
+                                    :pages (or (fifth estimate) 0)
+                                    :reltuples (if (sixth estimate) (float (sixth estimate) 1.0f0) -1.0f0)
+                                    :all-visible (or (fourth estimate) 0)
+                                    :all-frozen (or (third estimate) 0)
+                                    :reloptions (sql-class-autovacuum-reloptions table t))
+                     rows)
+               (push (sql-class-row (pg-toast-index-oid toast)
+                                    (concatenate 'string toast-name "_index") #\i 2 :namespace 99
+                                    :filenode (pg-toast-index-relfilenode toast))
+                     rows)))))
+       database :table)
+      (catalog-map-visible-relations
+       (lambda (name index)
+         (push (sql-class-row (pg-index-oid index) name #\i (length (index-key-specifications index))
+                              :filenode (pg-index-relfilenode index))
+               rows))
+       database :index)
+      (maphash (lambda (name sequence)
+                 (push (sql-class-row (pg-sequence-oid sequence) name #\S 3) rows))
+               (catalog-visible-sequences database))
       (sort rows #'< :key (lambda (row) (aref row 0))))))
 
-(defun sql-type-rows ()
-  "Expose metadata for the type identifiers recognized by SQL expression analysis."
-  (loop for (type oid length) in +sql-expression-types+
-        collect (vector oid (sql-type-catalog-name type) 11 length
-                        (char-code (sql-type-alignment-code type))
-                        (char-code (sql-type-storage-code type)))))
+(defconstant +sql-default-collation-oid+ 100)
+(defconstant +sql-c-collation-oid+ 950)
 
-(defun sql-attribute-row (oid name type number typmod notnull &optional storage dropped-p missing-p)
-  (vector oid name (if dropped-p 0 (type-oid type)) number (or typmod -1) notnull 0 dropped-p
-          (char-code (or storage (sql-type-storage-code type))) missing-p))
+(defconstant +sql-posix-collation-oid+ 951)
+
+(defparameter +sql-supported-collations+
+  (list (list +sql-default-collation-oid+ "default" #\d +null+ -1 "database's default collation")
+        (list +sql-c-collation-oid+ "C" #\c "C" -1 "standard C collation")
+        (list +sql-posix-collation-oid+ "POSIX" #\c "POSIX" -1 "standard POSIX collation")
+        (list 962 "ucs_basic" #\b "C" 6 "sorts by Unicode code point, C character semantics")))
+
+(defparameter +sql-scalar-cast-functions+
+  '((10000 :int8 :int2 714 "int82" nil #\a)
+    (10001 :int8 :int4 480 "int84" nil #\a)
+    (10002 :int8 :float4 652 "i8tof" t #\i)
+    (10003 :int8 :float8 482 "i8tod" t #\i)
+    (10004 :int8 :numeric 1781 "int8_numeric" t #\i)
+    (10005 :int2 :int8 754 "int28" t #\i)
+    (10006 :int2 :int4 313 "i2toi4" t #\i)
+    (10037 :int8 :oid 1287 "i8tooid" nil #\i :immutable "convert int8 to oid")
+    (10040 :oid :int8 1288 "oidtoi8" t #\a :immutable "convert oid to int8")
+    (10136 :oid :oid8 6436 "oidtooid8" nil #\a :immutable "convert oid to oid8")
+    (10146 :name :text 406 "name_text" t #\i :immutable "convert name to text")
+    (10148 :name :varchar 1401 "name_text" t #\a :immutable "convert name to varchar")
+    (10152 :text :name 407 "text_name" t #\i :immutable "convert text to name")
+    (10154 :varchar :name 1400 "text_name" t #\i :immutable "convert varchar to name")
+    (10155 :int2 :bytea 6367 "int2_bytea" t #\e :immutable "convert int2 to bytea")
+    (10156 :int4 :bytea 6368 "int4_bytea" t #\e :immutable "convert int4 to bytea")
+    (10157 :int8 :bytea 6369 "int8_bytea" t #\e :immutable "convert int8 to bytea")
+    (10158 :bytea :int2 6370 "bytea_int2" nil #\e :immutable "convert bytea to int2")
+    (10159 :bytea :int4 6371 "bytea_int4" nil #\e :immutable "convert bytea to int4")
+    (10160 :bytea :int8 6372 "bytea_int8" nil #\e :immutable "convert bytea to int8")
+    (10161 :bytea :uuid 6511 "bytea_uuid" nil #\e :immutable "convert bytea to uuid")
+    (10162 :uuid :bytea 6510 "uuid_bytea" t #\e :immutable "convert uuid to bytea")
+    (10007 :int2 :float4 236 "i2tof" t #\i)
+    (10008 :int2 :float8 235 "i2tod" t #\i)
+    (10009 :int2 :numeric 1782 "int2_numeric" t #\i)
+    (10010 :int4 :int8 481 "int48" t #\i)
+    (10011 :int4 :int2 314 "i4toi2" nil #\a)
+    (10012 :int4 :float4 318 "i4tof" t #\i)
+    (10013 :int4 :float8 316 "i4tod" t #\i)
+    (10014 :int4 :numeric 1740 "int4_numeric" t #\i)
+    (10015 :float4 :int8 653 "ftoi8" nil #\a)
+    (10016 :float4 :int2 238 "ftoi2" nil #\a)
+    (10017 :float4 :int4 319 "ftoi4" nil #\a)
+    (10018 :float4 :float8 311 "ftod" t #\i)
+    (10019 :float4 :numeric 1742 "float4_numeric" t #\a)
+    (10020 :float8 :int8 483 "dtoi8" nil #\a)
+    (10021 :float8 :int2 237 "dtoi2" nil #\a)
+    (10022 :float8 :int4 317 "dtoi4" nil #\a)
+    (10023 :float8 :float4 312 "dtof" nil #\a)
+    (10024 :float8 :numeric 1743 "float8_numeric" t #\a)
+    (10025 :numeric :int8 1779 "numeric_int8" nil #\a)
+    (10026 :numeric :int2 1783 "numeric_int2" nil #\a)
+    (10027 :numeric :int4 1744 "numeric_int4" nil #\a)
+    (10028 :numeric :float4 1745 "numeric_float4" nil #\i)
+    (10029 :numeric :float8 1746 "numeric_float8" nil #\i)
+    (10172 :date :timestamp 2024 "date_timestamp" nil #\i :immutable "convert date to timestamp")
+    (10173 :date :timestamptz 1174 "date_timestamptz" nil #\i :stable "convert date to timestamp with time zone")
+    (10174 :time :interval 1370 "time_interval" t #\i :immutable "convert time to interval")
+    (10175 :time :timetz 2047 "time_timetz" nil #\i :stable "convert time to time with time zone")
+    (10176 :timestamp :date 2029 "timestamp_date" nil #\a :immutable "convert timestamp to date")
+    (10177 :timestamp :time 1316 "timestamp_time" nil #\a :immutable "convert timestamp to time")
+    (10178 :timestamp :timestamptz 2028 "timestamp_timestamptz" nil #\i :stable "convert timestamp to timestamp with time zone")
+    (10179 :timestamptz :date 1178 "timestamptz_date" nil #\a :stable "convert timestamp with time zone to date")
+    (10180 :timestamptz :time 2019 "timestamptz_time" nil #\a :stable "convert timestamp with time zone to time")
+    (10181 :timestamptz :timestamp 2027 "timestamptz_timestamp" nil #\a :stable "convert timestamp with time zone to timestamp")
+    (10182 :timestamptz :timetz 1388 "timestamptz_timetz" nil #\a :stable "convert timestamp with time zone to time with time zone")
+    (10183 :interval :time 1419 "interval_time" nil #\a :immutable "convert interval to time")
+    (10184 :timetz :time 2046 "timetz_time" nil #\a :immutable "convert time with time zone to time"))
+  "Bootstrap cast OID, input and result types, procedure OID, C name,
+leakproof flag, coercion context and optional volatility and description.")
+
+(defparameter +sql-builtin-casts+
+  '((10034 :int4 :bool 2557 #\e #\f)
+    (10035 :bool :int4 2558 #\e #\f)
+    (10038 :int2 :oid 313 #\i #\f)
+    (10039 :int4 :oid 0 #\i #\b)
+    (10041 :oid :int4 0 #\a #\b)
+    (10042 :oid :regproc 0 #\i #\b)
+    (10043 :regproc :oid 0 #\i #\b)
+    (10044 :int8 :regproc 1287 #\i #\f)
+    (10045 :int2 :regproc 313 #\i #\f)
+    (10047 :regproc :int8 1288 #\a #\f)
+    (10046 :int4 :regproc 0 #\i #\b)
+    (10048 :regproc :int4 0 #\a #\b)
+    (10049 :regproc :regprocedure 0 #\i #\b)
+    (10050 :regprocedure :regproc 0 #\i #\b)
+    (10051 :oid :regprocedure 0 #\i #\b)
+    (10052 :regprocedure :oid 0 #\i #\b)
+    (10053 :int8 :regprocedure 1287 #\i #\f)
+    (10054 :int2 :regprocedure 313 #\i #\f)
+    (10056 :regprocedure :int8 1288 #\a #\f)
+    (10055 :int4 :regprocedure 0 #\i #\b)
+    (10057 :regprocedure :int4 0 #\a #\b)
+    (10067 :oid :regoperator 0 #\i #\b)
+    (10068 :regoperator :oid 0 #\i #\b)
+    (10069 :int8 :regoperator 1287 #\i #\f)
+    (10070 :int2 :regoperator 313 #\i #\f)
+    (10072 :regoperator :int8 1288 #\a #\f)
+    (10071 :int4 :regoperator 0 #\i #\b)
+    (10073 :regoperator :int4 0 #\a #\b)
+    (10074 :oid :regclass 0 #\i #\b)
+    (10075 :regclass :oid 0 #\i #\b)
+    (10076 :int8 :regclass 1287 #\i #\f)
+    (10077 :int2 :regclass 313 #\i #\f)
+    (10079 :regclass :int8 1288 #\a #\f)
+    (10078 :int4 :regclass 0 #\i #\b)
+    (10080 :regclass :int4 0 #\a #\b)
+    (10081 :oid :regcollation 0 #\i #\b)
+    (10082 :regcollation :oid 0 #\i #\b)
+    (10083 :int8 :regcollation 1287 #\i #\f)
+    (10084 :int2 :regcollation 313 #\i #\f)
+    (10086 :regcollation :int8 1288 #\a #\f)
+    (10085 :int4 :regcollation 0 #\i #\b)
+    (10087 :regcollation :int4 0 #\a #\b)
+    (10088 :oid :regtype 0 #\i #\b)
+    (10089 :regtype :oid 0 #\i #\b)
+    (10090 :int8 :regtype 1287 #\i #\f)
+    (10091 :int2 :regtype 313 #\i #\f)
+    (10093 :regtype :int8 1288 #\a #\f)
+    (10092 :int4 :regtype 0 #\i #\b)
+    (10094 :regtype :int4 0 #\a #\b)
+    (10118 :oid :regnamespace 0 #\i #\b)
+    (10119 :regnamespace :oid 0 #\i #\b)
+    (10120 :int8 :regnamespace 1287 #\i #\f)
+    (10121 :int2 :regnamespace 313 #\i #\f)
+    (10123 :regnamespace :int8 1288 #\a #\f)
+    (10122 :int4 :regnamespace 0 #\i #\b)
+    (10124 :regnamespace :int4 0 #\a #\b)
+    (10132 :int8 :oid8 0 #\i #\b)
+    (10133 :int2 :oid8 754 #\i #\f)
+    (10134 :int4 :oid8 481 #\i #\f)
+    (10135 :oid8 :int8 0 #\a #\b)
+    (10138 :text :varchar 0 #\i #\b)
+    (10141 :varchar :text 0 #\i #\b)
+    (10165 :pg-node-tree :text 0 #\i #\b)
+    (10203 :bit :varbit 0 #\i #\b)
+    (10204 :varbit :bit 0 #\i #\b)
+    (10210 :inet :text 730 #\a #\f)
+    (10211 :bool :text 2971 #\a #\f)
+    (10215 :inet :varchar 730 #\a #\f)
+    (10216 :bool :varchar 2971 #\a #\f)
+    (10234 :json :jsonb 0 #\a #\i)
+    (10235 :jsonb :json 0 #\a #\i)
+    (10236 :jsonb :bool 3556 #\e #\f)
+    (10237 :jsonb :numeric 3449 #\e #\f)
+    (10238 :jsonb :int2 3450 #\e #\f)
+    (10239 :jsonb :int4 3451 #\e #\f)
+    (10240 :jsonb :int8 3452 #\e #\f)
+    (10241 :jsonb :float4 3453 #\e #\f)
+    (10242 :jsonb :float8 2580 #\e #\f))
+  "Bootstrap pg_cast rows whose source, target and cast function are available.
+The row OIDs follow the PostgreSQL 20 bootstrap catalog. Coercion via I/O
+and synthesized array coercions without a pg_cast row are omitted.")
+
+(defun sql-cast-rows ()
+  (nconc
+   (loop for (oid source target function nil nil context) in +sql-scalar-cast-functions+
+         collect (vector oid (type-oid source) (type-oid target) function
+                         (char-code context) (char-code #\f)))
+   (loop for (oid source target function context method) in +sql-builtin-casts+
+         collect (vector oid (type-oid source) (type-oid target) function
+                         (char-code context) (char-code method)))))
+
+(defun sql-collation-rows ()
+  "Project fixed C-semantics collations for the UTF-8 server."
+  (loop for (oid name provider locale encoding) in +sql-supported-collations+
+        for builtin-p = (char= provider #\b)
+        for libc-locale = (if builtin-p +null+ locale)
+        collect (vector oid name 11 (char-code provider) t encoding +bootstrap-role-oid+
+                        libc-locale libc-locale (if builtin-p locale +null+)
+                        +null+ (if builtin-p "1" +null+))))
+
+(defun resolve-sql-collation (name schema &optional missing-ok)
+  "Resolve a collation from the projected pg_catalog namespace."
+  (or (when (or (null schema) (string= schema "pg_catalog"))
+        (first (find name +sql-supported-collations+ :key #'second :test #'string=)))
+      (unless missing-ok
+        (ereport "42704" "collation ~a does not exist" name))))
+
+(defun sql-regcollation-input (text)
+  "Read a registered collation name or numeric OID."
+  (cond ((string= text "-") 0)
+        ((and (plusp (length text)) (every (lambda (c) (find c "0123456789")) text))
+         (sql-oid-input text))
+        (t
+         (flet ((invalid () (ereport "42602" "invalid name syntax")))
+           (let ((parts (mapcar #'sql-name-input
+                                (or (split-sql-identifier-list text #\. #'invalid) (invalid)))))
+             (multiple-value-bind (name schemas) (sql-reg-routine-name parts)
+               (or (some (lambda (schema) (resolve-sql-collation name schema t)) schemas)
+                   (ereport "42704" "collation \"~{~a~^.~}\" for encoding \"UTF8\" does not exist"
+                            parts))))))))
+
+(defun sql-collation-display-name (oid)
+  "Return the SQL identifier for a supported input collation."
+  (let ((entry (find oid +sql-supported-collations+ :key #'first :test #'=)))
+    (if entry (catalog-display-identifier (second entry)) +null+)))
+
+(defun sql-regcollation-output (oid)
+  (if (zerop oid)
+      "-"
+      (let ((name (sql-collation-display-name oid)))
+        (if (eq name +null+) (format nil "~d" oid) name))))
+
+(defun sql-collation-is-visible (oid)
+  "Report whether a projected collation can resolve unqualified in the UTF-8 database."
+  (if (find oid +sql-supported-collations+ :key #'first :test #'=) t +null+))
+
+(defun sql-type-collation-oid (type)
+  (case (or (sql-array-element-type type) type)
+    (:name +sql-c-collation-oid+)
+    ((:text :varchar :pg-node-tree) +sql-default-collation-oid+)
+    (otherwise 0)))
+
+(defun sql-column-collation-oid (column)
+  "Return the stored collation or the type default for legacy columns."
+  (or (pg-column-collation-oid column)
+      (sql-type-collation-oid (pg-column-type column))))
+
+(defun sql-type-is-visible (oid)
+  "Report visibility for types exposed by pg_type.
+All admitted types belong to pg_catalog, which is always in the effective path."
+  (if (or (find oid +sql-expression-types+ :key #'second :test #'=)
+          (find oid +sql-catalog-pseudotypes+ :key #'second :test #'=))
+      t
+      +null+))
+
+(defun sql-type-rows ()
+  "Expose expression types and the pseudotypes used in native signatures."
+  (nconc
+   (loop for (type oid length array-element) in +sql-expression-types+
+         for element = (or array-element (case type (:int2vector :int2) (:oidvector :oid)
+                                              (:name :char)))
+         for array = (sql-array-type type)
+         collect (vector oid (sql-type-catalog-name type) 11 length
+                         (char-code (sql-type-alignment-code type))
+                         (char-code (sql-type-storage-code type))
+                         (sql-type-collation-oid type) 0
+                         (if element (type-oid element) 0) (if array (type-oid array) 0)
+                         +bootstrap-role-oid+ +null+
+                         (char-code (sql-type-catalog-category type))
+                         (sql-type-catalog-preferred-p type)))
+   (loop for (type oid name length alignment storage) in +sql-catalog-pseudotypes+
+         collect (vector oid name 11 length (char-code alignment) (char-code storage)
+                         0 0 0 0 +bootstrap-role-oid+ +null+
+                         (char-code (sql-type-catalog-category type))
+                         (sql-type-catalog-preferred-p type)))))
+
+(defun sql-routine-metadata-array (element-type elements)
+  (make-sql-array :element-type-id element-type :elements (coerce elements 'vector)
+                  :dimensions (list (length elements)) :lower-bounds '(1)))
+
+(defun sql-stored-procedure-row (routine owner-oid)
+  "Project persistent routine metadata using the original pg_proc attribute numbers."
+  (let* ((inputs (pg-routine-argument-types routine))
+         (fields (pg-routine-result-fields routine))
+         (declarations (when (pg-routine-parameter-modes routine)
+                         (append (procedure-parameter-declarations routine)
+                                 (unless (pg-routine-declared-outputs-p routine)
+                                   (loop for (name type) in fields
+                                         collect (list name type :table nil))))))
+         (names (if declarations
+                    (mapcar #'first declarations)
+                    (append (pg-routine-argument-names routine) (mapcar #'first fields)))))
+    (vector (pg-routine-oid routine) (pg-routine-name routine)
+            (sql-namespace-oid (pg-routine-schema routine)) owner-oid
+            (sql-routine-language-oid (pg-routine-language routine))
+            (pg-routine-effective-cost routine) (pg-routine-effective-rows routine)
+            (let ((element (pg-routine-variadic-element-type routine)))
+              (if element (type-oid element) 0))
+            0 (char-code (if (pg-routine-procedure-p routine) #\p #\f)) nil (pg-routine-leakproof-p routine) (pg-routine-strict-p routine)
+            (pg-routine-returns-set-p routine)
+            (char-code (ecase (pg-routine-volatility routine)
+                         (:immutable #\i) (:stable #\s) (:volatile #\v)))
+            (char-code (ecase (pg-routine-parallel routine)
+                           (:safe #\s) (:restricted #\r) (:unsafe #\u)))
+            (length inputs) (count-if #'identity (pg-routine-argument-defaults routine))
+            (type-oid (pg-routine-result-type routine))
+            (make-sql-oidvector (map 'vector #'type-oid inputs))
+            (cond (declarations
+                   (sql-routine-metadata-array :oid (mapcar (lambda (entry) (type-oid (second entry))) declarations)))
+                  (fields
+                   (sql-routine-metadata-array :oid (mapcar #'type-oid (append inputs (mapcar #'second fields)))))
+                  (t +null+))
+            (cond (declarations
+                   (sql-routine-metadata-array
+                    :char (loop for (nil nil mode) in declarations
+                                collect (char-code (ecase mode (:in #\i) (:out #\o) (:inout #\b)
+                                                     (:variadic #\v) (:table #\t))))))
+                  (fields
+                   (sql-routine-metadata-array
+                    :char (append (make-list (length inputs) :initial-element (char-code #\i))
+                                  (make-list (length fields) :initial-element (char-code #\t)))))
+                  (t +null+))
+            (if (some #'identity names)
+                (sql-routine-metadata-array :text (mapcar (lambda (name) (or name "")) names))
+                +null+)
+            (sql-routine-default-list-sql inputs (pg-routine-argument-defaults routine))
+            +null+                     ; no transforms
+            (pg-routine-source routine)
+            +null+                     ; no secondary source
+            (if (pg-routine-sql-body routine)
+                (with-standard-io-syntax
+                  (prin1-to-string (list :pg-lisp-sql-body
+                                        (sql-routine-body-to-sexp (pg-routine-sql-body routine)))))
+                +null+)
+            +null+                     ; no routine-local settings
+            ;; A NULL ACL denotes the implicit defaults.
+            +null+)))
+
+(defun sql-procedure-rows ()
+  "Expose native routines and the session's transaction-visible stored routines."
+  (with-write-lock
+    (let* ((roles (sort (sql-visible-roles) #'< :key #'pg-role-oid))
+           (rows nil)
+           (replaced-oids (make-hash-table))
+           (owner-oids (make-hash-table :test #'equal)))
+      (dolist (role roles)
+        (setf (gethash (pg-role-name role) owner-oids) (pg-role-oid role)))
+      (catalog-map-visible-relations
+       (lambda (signature routine)
+         (declare (ignore signature))
+         (let ((owner-oid (gethash (pg-routine-owner routine) owner-oids)))
+           (unless owner-oid
+             (ereport "XX000" "routine owner ~s is missing from the catalog" (pg-routine-owner routine)))
+           (setf (gethash (pg-routine-oid routine) replaced-oids) t)
+           (push (sql-stored-procedure-row routine owner-oid) rows)))
+       (current-database) :routine)
+      (nconc rows (sql-native-procedure-rows roles replaced-oids)))))
+
+(defun sql-attribute-default-rows ()
+  "Snapshot defaults from the relation definitions visible to this transaction."
+  (with-write-lock
+    (let ((rows nil))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (loop for column across (pg-class-columns table)
+               unless (pg-column-dropped-p column)
+                 do (let ((default (catalog-column-default-display-sql column)))
+                      (when default
+                        (push (vector (pg-class-oid table) (pg-column-attnum column) default) rows)))))
+       (current-database) :table)
+      rows)))
+
+(defun sql-publication-filter-display (entry table)
+  (let ((filter (getf entry :filter)))
+    (if filter
+        (catalog-canonical-expression-sql (analyze-expr filter table) table)
+        +null+)))
+
+(defun sql-index-predicate-display (index &optional table)
+  "Render the stored predicate against the transaction-visible table columns.
+Ordinary indexes have no predicate and need no table lookup."
+  (let* ((predicate (pg-index-predicate index))
+         (owner (and predicate (or table (find-table-by-oid (pg-index-table-oid index))))))
+    (if owner
+        (catalog-canonical-expression-sql predicate owner)
+        +null+)))
+
+(defun sql-get-catalog-expression (expression relation-oid &optional pretty)
+  "Return native default, predicate or publication-filter SQL for RELATION-OID."
+  (with-write-lock
+    (let ((table (find-table-by-oid relation-oid)))
+      (cond
+        ((or (sql-native-routine-catalog-body-p expression)
+              (and (stringp expression) (eql (search "(:PG-LISP-SQL-BODY " expression) 0)))
+         (ereport "22023" "input is a query, not an expression"))
+        ((zerop relation-oid) (sql-routine-default-catalog-expression expression))
+        ((null table) +null+)
+        ((loop for column across (pg-class-columns table)
+               thereis (and (not (pg-column-dropped-p column))
+                            (equal expression (catalog-column-default-display-sql column))))
+         expression)
+        ((let ((index (find expression (table-indexes table) :test #'equal
+                            :key (lambda (index) (sql-index-predicate-display index table)))))
+           (when (and index (pg-index-predicate index))
+             (catalog-display-expression-sql (pg-index-predicate index) table pretty))))
+        ((let* ((database (current-database))
+                (publications (catalog-transaction-publications
+                               (and *backend* (backend-catalog-transaction *backend*)) database)))
+           (loop for publication being the hash-values of publications
+                 for entry = (publication-table-entry publication (pg-class-name table))
+                 thereis (and (getf entry :filter)
+                              (equal expression (sql-publication-filter-display entry table)))))
+         expression)
+        (t (ereport "0A000" "pg_get_expr only supports stored defaults, index predicates and publication filters"))))))
+
+(defun sql-attribute-row (oid name type number typmod notnull &optional storage dropped-p missing-p has-default-p
+                                   (collation (sql-type-collation-oid type)) index-key-p)
+  (let ((type-oid (type-oid type)))
+    (multiple-value-bind (key-oid key-length)
+        (when index-key-p (sql-btree-key-storage-description type-oid))
+      (vector oid name (if dropped-p 0 (or key-oid type-oid)) number (or typmod -1) notnull 0 dropped-p
+              (char-code (or storage (sql-type-storage-code type))) missing-p has-default-p 0
+              (if dropped-p 0 collation) 0 +null+
+              (or key-length (sql-expression-type-length type))))))
+
+(defun sql-system-field-collation-oid (type)
+  "Bootstrap catalog fields use C for every collatable type."
+  (if (zerop (sql-type-collation-oid type)) 0 +sql-c-collation-oid+))
 
 (defun sql-attribute-rows ()
   "Expose original attribute numbers; virtual executor slots remain dense internally."
   (with-write-lock
     (let ((database (current-database)) (rows nil))
       (dolist (entry +sql-system-relations+)
-        (loop for field in (sql-system-relation-descriptor-fields entry)
-              do (push (sql-attribute-row (sql-system-relation-descriptor-oid entry) (first field) (second field)
-                                          (fourth field) -1 (third field)) rows)))
+        (loop for (name type notnull number) in (sql-system-relation-descriptor-fields entry)
+              for collation = (if (char= (sql-system-relation-descriptor-kind entry) #\r)
+                                  (sql-system-field-collation-oid type)
+                                  (sql-type-collation-oid type))
+              do (push (sql-attribute-row
+                        (sql-system-relation-descriptor-oid entry) name type number -1 notnull
+                        nil nil nil nil collation)
+                       rows)))
       (catalog-map-visible-relations
        (lambda (name table)
          (declare (ignore name))
@@ -843,7 +2935,11 @@ Capture policy and keep size once for every row in the snapshot."
                          (pg-column-attnum column) (pg-column-typmod column)
                          (pg-column-notnull column) (pg-column-effective-storage column)
                          (pg-column-dropped-p column)
-                         (not (eq (pg-column-missing-value column) +null+))) rows))
+                         (not (eq (pg-column-missing-value column) +null+))
+                         (and (not (pg-column-dropped-p column))
+                              (not (null (or (pg-column-default-sql column)
+                                             (pg-column-default-sequence-name column)))))
+                         (sql-column-collation-oid column)) rows))
          (let ((toast (pg-class-toast table)))
            (when toast
              (dolist (relation (list (cons (pg-toast-oid toast) t)
@@ -858,13 +2954,16 @@ Capture policy and keep size once for every row in the snapshot."
          (declare (ignore name))
          (let ((table (find-table-by-oid (pg-index-table-oid index))))
            (loop for key in (index-key-specifications index) for number from 1
+                 for names = (pg-index-key-names index) then (cdr names)
                  for column = (when (integerp key) (aref (pg-class-columns table) (1- key)))
                  do (push (if column
-                              (sql-attribute-row (pg-index-oid index) (pg-column-name column)
+                              (sql-attribute-row (pg-index-oid index) (or (car names) (pg-column-name column))
                                                  (pg-column-type column) number (pg-column-typmod column)
-                                                 nil (pg-column-effective-storage column))
-                              (sql-attribute-row (pg-index-oid index) "expr" (expr-type key)
-                                                 number (expr-typmod key) nil))
+                                                 nil (pg-column-effective-storage column) nil nil nil
+                                                 (sql-column-collation-oid column) t)
+                              (sql-attribute-row (pg-index-oid index) (or (car names) "expr") (expr-type key)
+                                                 number (expr-typmod key) nil nil nil nil nil
+                                                 (expr-collation key) t))
                           rows))))
        database :index)
       (maphash
@@ -874,14 +2973,19 @@ Capture policy and keep size once for every row in the snapshot."
                for number from 1
                do (push (sql-attribute-row (pg-sequence-oid sequence) column type number -1 t)
                         rows)))
-       (database-sequences database))
+       (catalog-visible-sequences database))
       (sort rows (lambda (left right)
                    (or (< (aref left 0) (aref right 0))
                        (and (= (aref left 0) (aref right 0))
                             (< (aref left 3) (aref right 3)))))))))
 
-(defun sql-foreign-key-constraint-rows ()
-  "Snapshot the foreign key constraints visible to this catalog transaction."
+(defun sql-key-constraint-oid (index)
+  ;; An old catalog reserved no separate OID. Its owning index has a globally
+  ;; allocated OID and provides a stable identifier across restart.
+  (or (pg-index-constraint-oid index) (pg-index-oid index)))
+
+(defun sql-table-constraint-rows ()
+  "Snapshot the table constraints visible to this catalog transaction."
   (with-write-lock
     (let ((rows nil))
       (flet ((action-code (action)
@@ -893,6 +2997,24 @@ Capture policy and keep size once for every row in the snapshot."
         (catalog-map-visible-relations
          (lambda (name table)
            (declare (ignore name))
+           (loop for column across (pg-class-columns table)
+                 for identity = (pg-column-not-null-constraint column)
+                 when (and identity (pg-column-notnull column) (not (pg-column-dropped-p column)))
+                   do (let ((space (char-code #\Space)))
+                        (push (vector (getf identity :oid) (getf identity :name) 2200 (char-code #\n)
+                                      nil nil t t (pg-class-oid table) 0 0 space space space
+                                      (attnum-array (list (pg-column-attnum column))) +null+ nil 0 t 0 nil)
+                              rows)))
+           (dolist (check (pg-class-checks table))
+             (let ((oid (getf check :oid))
+                   (columns (catalog-check-expression-attnums (getf check :expression)))
+                   (space (char-code #\Space)))
+               (when oid
+                 (push (vector oid (getf check :name) 2200 (char-code #\c)
+                               nil nil t (getf check :validated)
+                               (pg-class-oid table) 0 0 space space space
+                               (if columns (attnum-array columns) +null+) +null+ nil 0 t 0 nil)
+                       rows))))
            (dolist (constraint (pg-class-foreign-keys table))
              (push (vector (pg-foreign-key-oid constraint) (pg-foreign-key-name constraint)
                            2200 (char-code #\f)
@@ -906,58 +3028,180 @@ Capture policy and keep size once for every row in the snapshot."
                            (char-code (ecase (pg-foreign-key-match-type constraint)
                                         (:simple #\s) (:full #\f) (:partial #\p)))
                            (attnum-array (pg-foreign-key-columns constraint))
-                           (attnum-array (pg-foreign-key-referenced-columns constraint)))
+                           (attnum-array (pg-foreign-key-referenced-columns constraint))
+                           nil 0 t 0 t)
                    rows)))
-         (current-database) :table))
+         (current-database) :table)
+        (catalog-map-visible-relations
+         (lambda (name index)
+           (when (pg-index-constraint-owned-p index)
+             (let ((space (char-code #\Space)))
+               (push (vector (sql-key-constraint-oid index) name 2200
+                             (char-code (if (pg-index-primary-p index) #\p #\u))
+                             nil nil t t (pg-index-table-oid index) (pg-index-oid index)
+                             0 space space space (attnum-array (pg-index-columns index))
+                             +null+ nil 0 t 0 t)
+                     rows))))
+         (current-database) :index))
       (sort rows #'< :key (lambda (row) (aref row 0))))))
+
+(defun sql-foreign-key-definition (constraint table parent)
+  (flet ((columns (table attnums)
+           (mapcar (lambda (attnum) (catalog-index-key-sql attnum table t)) attnums))
+         (action (action)
+           (ecase action (:no-action nil) (:restrict "RESTRICT") (:cascade "CASCADE")
+                         (:set-null "SET NULL") (:set-default "SET DEFAULT"))))
+    (with-output-to-string (stream)
+      (let ((parent-name (pg-class-name parent)))
+        (format stream "FOREIGN KEY (~{~a~^, ~}) REFERENCES ~a~a(~{~a~^, ~})"
+                (columns table (pg-foreign-key-columns constraint))
+                (if (sql-public-relation-visible-p parent-name (effective-sql-search-path)) "" "public.")
+                (catalog-display-identifier parent-name)
+                (columns parent (pg-foreign-key-referenced-columns constraint))))
+      (ecase (pg-foreign-key-match-type constraint)
+        (:simple nil)
+        (:full (write-string " MATCH FULL" stream))
+        (:partial (write-string " MATCH PARTIAL" stream)))
+      (format stream "~@[ ON UPDATE ~a~]~@[ ON DELETE ~a~]"
+              (action (pg-foreign-key-update-action constraint))
+              (action (pg-foreign-key-delete-action constraint)))
+      (when (pg-foreign-key-deferrable-p constraint)
+        (write-string " DEFERRABLE" stream))
+      (when (pg-foreign-key-initially-deferred-p constraint)
+        (write-string " INITIALLY DEFERRED" stream))
+      (unless (pg-foreign-key-validated-p constraint)
+        (write-string " NOT VALID" stream)))))
+
+(defun sql-get-constraint-definition (oid &optional pretty)
+  (with-write-lock
+    (catalog-map-visible-relations
+     (lambda (name table)
+       (declare (ignore name))
+       (let ((column (find oid (pg-class-columns table)
+                           :key (lambda (column)
+                                  (and (pg-column-notnull column) (not (pg-column-dropped-p column))
+                                       (getf (pg-column-not-null-constraint column) :oid))))))
+         (when column
+           (return-from sql-get-constraint-definition
+             (format nil "NOT NULL ~a" (catalog-display-identifier (pg-column-name column))))))
+       (let ((check (find oid (pg-class-checks table) :key (lambda (candidate) (getf candidate :oid)))))
+         (when check
+           (return-from sql-get-constraint-definition
+             (format nil "CHECK (~a)~:[ NOT VALID~;~]"
+                     (catalog-check-expression-sql check table :display-p t :pretty pretty)
+                     (getf check :validated)))))
+       (let ((constraint (find oid (pg-class-foreign-keys table) :key #'pg-foreign-key-oid)))
+         (when constraint
+           (let ((parent (find-table-by-oid (pg-foreign-key-referenced-table-oid constraint))))
+             (unless parent
+               (ereport "XX000" "missing referenced relation for constraint ~a" oid))
+             (return-from sql-get-constraint-definition
+               (sql-foreign-key-definition constraint table parent))))))
+     (current-database) :table)
+    (catalog-map-visible-relations
+     (lambda (name index)
+       (declare (ignore name))
+       (when (and (pg-index-constraint-owned-p index) (= oid (sql-key-constraint-oid index)))
+         (let ((table (find-table-by-oid (pg-index-table-oid index))))
+           (unless table
+             (ereport "XX000" "missing relation for constraint ~a" oid))
+           (return-from sql-get-constraint-definition
+             (catalog-table-constraint-sql index table :definition-only-p t)))))
+     (current-database) :index)
+    +null+))
 
 (defun sql-index-rows ()
   (with-write-lock
-    (let ((database (current-database)) (rows nil))
-      (catalog-map-visible-relations (lambda (name index)
-                                       (declare (ignore name))
-                                       (push (vector (pg-index-oid index) (pg-index-table-oid index)
-                                                     (pg-index-unique-p index) (pg-index-primary-p index)
-                                                     (pg-index-valid-p index) (map 'vector (lambda (key) (if (integerp key) key 0))
-                                                                                   (index-key-specifications index))
-                                                     (length (index-key-specifications index))
-                                                     (pg-index-ready-p index) (pg-index-live-p index)) rows))
-                                     database :index)
-      (catalog-map-visible-relations (lambda (name table)
-                                       (declare (ignore name))
-                                       (let ((toast (pg-class-toast table)))
-                                         (when toast
-                                           (push (vector (pg-toast-index-oid toast) (pg-toast-oid toast)
-                                                         t t t #(1 2) 2 t t) rows))))
-                                     database :table)
+    (let ((database (current-database))
+          (tables (make-hash-table))
+          (rows nil))
+      (catalog-map-visible-relations
+       (lambda (name table)
+         (declare (ignore name))
+         (setf (gethash (pg-class-oid table) tables) table)
+         (let ((toast (pg-class-toast table)))
+           (when toast
+             (push (vector (pg-toast-index-oid toast) (pg-toast-oid toast)
+                           t t t #(1 2) 2 t t nil nil t nil +null+ 2
+                           (sql-index-operator-class-vector '(:oid :int4))
+                         (make-sql-oidvector #(0 0)))
+                   rows))))
+       database :table)
+      (catalog-map-visible-relations
+       (lambda (name index)
+         (declare (ignore name))
+         (let* ((keys (index-key-specifications index))
+                (count (length keys))
+                (table (gethash (pg-index-table-oid index) tables)))
+           (push (vector (pg-index-oid index) (pg-index-table-oid index)
+                         (pg-index-unique-p index) (pg-index-primary-p index)
+                         (pg-index-valid-p index)
+                         (map 'vector (lambda (key) (if (integerp key) key 0)) keys)
+                         count (pg-index-ready-p index) (pg-index-live-p index)
+                         nil nil t (pg-index-nulls-not-distinct-p index)
+                         (sql-index-predicate-display index)
+                         count (sql-index-operator-class-vector (index-types index table))
+                         (make-sql-oidvector
+                          (map 'vector
+                               (lambda (key)
+                                 (if (integerp key)
+                                     (sql-column-collation-oid (aref (pg-class-columns table) (1- key)))
+                                     (expr-collation key)))
+                               keys)))
+                 rows)))
+       database :index)
       rows)))
+
+(defun sql-get-index-definition (oid &optional (column 0) pretty)
+  "Render visible index metadata using the same key and predicate SQL as bootstrap."
+  (with-write-lock
+    (let* ((index (find-index-by-oid oid))
+           (table (and index (find-table-by-oid (pg-index-table-oid index)))))
+      (cond
+        ((null table) +null+)
+        ((zerop column)
+         (catalog-standalone-index-definition-sql
+          index table :display-p t :pretty pretty
+          :qualify-p (or (not pretty)
+                         (not (sql-public-relation-visible-p (pg-class-name table)
+                                                             (effective-sql-search-path))))))
+        ((<= 1 column (length (index-key-specifications index)))
+         (catalog-index-key-sql (nth (1- column) (index-key-specifications index)) table t pretty))
+        (t "")))))
 
 (defun sql-replica-identity-index (oid)
   (with-write-lock
-    (let ((table (find-table-by-oid oid)))
-      (unless table
-        (if (sql-system-relation-definition oid)
-            (return-from sql-replica-identity-index +null+)
-            (ereport "42P01" "relation with OID ~a does not exist" oid)))
-      (let ((index (find-if (lambda (index)
-                              (and (pg-index-primary-p index) (pg-index-valid-p index)))
-                            (table-indexes table))))
-        (if index (pg-index-oid index) +null+)))))
+    (let ((relation (sql-public-relation-by-oid oid (current-database))))
+      (etypecase relation
+        (pg-class
+         (let ((index (find-if (lambda (index)
+                                (and (pg-index-primary-p index) (pg-index-valid-p index)))
+                              (table-indexes relation))))
+           (if index (pg-index-oid index) +null+)))
+        (pg-sequence +null+)
+        (pg-index
+         (ereport "42809" "cannot open relation \"~a\"" (pg-index-name relation)
+                  :detail "This operation is not supported for indexes."))
+        (null
+         (if (sql-system-relation-definition oid)
+             +null+
+             (ereport "XX000" "could not open relation with OID ~a" oid)))))))
 
 (defun sql-publication-sequence-rows ()
   "Expose selected sequence objects; owned-column bootstrap is a separate extension."
   (with-write-lock
-    (let ((database (current-database)))
+    (let* ((database (current-database))
+           (publications (catalog-transaction-publications
+                          (and *backend* (backend-catalog-transaction *backend*)) database))
+           (visible (catalog-visible-sequences database)))
       (loop for publication in
-                            (sort (loop for pub being the hash-values of (database-publications database)
-                                        collect pub)
+                            (sort (loop for pub being the hash-values of publications collect pub)
                                   #'string< :key #'pg-publication-name)
             append
             (let ((sequences
                     (if (eq (pg-publication-sequences publication) :all)
-                        (loop for sequence being the hash-values of (database-sequences database)
-                              collect sequence)
-                        (remove nil (mapcar (lambda (name) (gethash name (database-sequences database)))
+                        (loop for sequence being the hash-values of visible collect sequence)
+                        (remove nil (mapcar (lambda (name) (gethash name visible))
                                             (pg-publication-sequences publication))))))
               (loop for sequence in (sort sequences #'string< :key #'pg-sequence-name)
                     collect (vector (pg-publication-name publication) "public"
@@ -983,11 +3227,39 @@ Capture policy and keep size once for every row in the snapshot."
                                            :attnum attnum :notnull notnull))
              'vector))))
 
+(defun sql-relation-is-publishable (oid)
+  "Return whether an existing relation is eligible for logical publication."
+  (let ((row (find oid (sql-class-rows) :key (lambda (row) (aref row 0)))))
+    (if row
+        (and (eql (aref row 2) 2200)
+             (not (null (member (code-char (aref row 3)) '(#\r #\S)))))
+        +null+)))
+
+(defun sql-publication-relation-rows ()
+  "Expose explicit table membership. All-table publications have no member rows."
+  (with-write-lock
+    (let* ((database (current-database))
+           (publications (catalog-transaction-publications
+                          (and *backend* (backend-catalog-transaction *backend*)) database)))
+      (loop for publication being the hash-values of publications
+            unless (pg-publication-all-tables-p publication)
+              append (loop for entry in (pg-publication-tables publication)
+                           for table = (lookup-table-by-name (getf entry :name))
+                           for oid = (getf entry :table-oid)
+                           when (and table (not (pg-class-view-definition table))
+                                     (or (null oid) (= oid (pg-class-oid table))))
+                             collect (vector (pg-publication-oid publication)
+                                             (pg-class-oid table) nil
+                                             (sql-publication-filter-display entry table)
+                                             +null+))))))
+
 (defun sql-publication-rows ()
   "Snapshot the publication catalog in C column order."
   (with-write-lock
     (let* ((database (current-database))
-           (publications (loop for pub being the hash-values of (database-publications database)
+           (publications (loop for pub being the hash-values of
+                                   (catalog-transaction-publications
+                                    (and *backend* (backend-catalog-transaction *backend*)) database)
                                collect pub)))
       (loop for publication in (sort publications #'string< :key #'pg-publication-name)
             for actions = (pg-publication-publish-actions publication)
@@ -1010,6 +3282,26 @@ Capture policy and keep size once for every row in the snapshot."
     (when entry
       (make-sql-system-relation entry))))
 
+(defstruct prepared-routine-bindings search-path calls relations regclass-literals virtual-relation-reads bootstrap-planned-p)
+
+(defvar *prepared-routine-bindings* nil
+  "Routine and relation selections for one extended-protocol statement.")
+
+(defvar *admitting-prepared-bootstrap-plans-p* nil
+  "True while admitting a prepared SELECT's executable plan at Bind.")
+
+(defun observe-prepared-relation (reference table)
+  "Record the identity and definition of a resolved prepared-query relation."
+  (when (and *prepared-routine-bindings* (not (sql-system-relation-p table)))
+    (let* ((bindings *prepared-routine-bindings*)
+           (relations (or (prepared-routine-bindings-relations bindings)
+                          (setf (prepared-routine-bindings-relations bindings)
+                                (make-hash-table :test #'eql)))))
+      (unless (gethash reference relations)
+        (setf (gethash reference relations)
+              (cons table (catalog-relation-definition-version table))))))
+  table)
+
 (defun lookup-sql-relation (reference)
   "Resolve SQL schema qualification and search order without changing raw lookup."
   (let* ((name (sql-relation-base-name reference))
@@ -1022,20 +3314,38 @@ Capture policy and keep size once for every row in the snapshot."
                          (lookup-sql-system-relation name))
                         ((string= schema "public")
                          (lookup-table-by-name name)))
-          when table return table)))
+          when table return (observe-prepared-relation reference table))))
+
+(defun missing-sql-relation (reference)
+  (ereport "42P01" "relation \"~a\" does not exist"
+           (if (sql-relation-name-p reference)
+               (format nil "~a.~a" (sql-relation-name-schema reference)
+                       (sql-relation-name-name reference))
+               reference)))
 
 (defun sql-relation-or-error (reference)
   "Resolve an existing SQL relation, reporting its original identifier."
   (or (lookup-sql-relation reference)
-      (ereport "42P01" "relation \"~a\" does not exist"
-               (if (sql-relation-name-p reference)
-                   (format nil "~a.~a" (sql-relation-name-schema reference)
-                           (sql-relation-name-name reference))
-                   reference))))
+      (missing-sql-relation reference)))
+
+(defun lookup-bound-routine-target (reference)
+  "Resolve a stored mutation by OID and verify the attributes it intends to use."
+  (let ((table (find-table-by-oid (view-relation-reference-oid reference))))
+    (when table
+      (loop for (attnum name type typmod) in (view-relation-reference-attributes reference)
+            for column = (find attnum (pg-class-columns table) :key #'pg-column-attnum)
+            unless (and column (not (pg-column-dropped-p column))
+                        (eq type (pg-column-type column))
+                        (eql typmod (pg-column-typmod column)))
+              do (ereport "0A000" "column \"~a\" of stored routine target \"~a\" has changed"
+                           name (pg-class-name table))))
+    table))
 
 (defun lookup-sql-user-relation (name)
   "Resolve a writable relation, preserving missing-object handling for IF EXISTS."
-  (let ((table (lookup-sql-relation name)))
+  (let ((table (if (view-relation-reference-p name)
+                   (lookup-bound-routine-target name)
+                   (lookup-sql-relation name))))
     (when (and table (sql-system-relation-p table))
       (ereport "0A000" "operation on read-only catalog relation is not supported"))
     (when (and table (pg-class-view-definition table))
@@ -1045,7 +3355,7 @@ Capture policy and keep size once for every row in the snapshot."
 
 (defun resolve-table-or-error (name)
   (or (lookup-sql-user-relation name)
-      (ereport "42P01" "relation \"~a\" does not exist" name)))
+      (missing-sql-relation name)))
 
 (defun resolve-column-or-error (table name)
   (let ((col (find-column table name)))
@@ -1055,6 +3365,14 @@ Capture policy and keep size once for every row in the snapshot."
 
 (defun current-schema-name ()
   (or (first (explicit-sql-search-path)) +null+))
+
+(defun sql-current-schemas (include-implicit-p)
+  "Return the current relation lookup path as a name array."
+  (let* ((schemas (if include-implicit-p (effective-sql-search-path) (explicit-sql-search-path)))
+         (elements (map 'vector #'copy-seq schemas)))
+    (make-sql-array :element-type-id :name :elements elements
+                    :dimensions (when schemas (list (length elements)))
+                    :lower-bounds (when schemas '(1)))))
 
 (defun current-user-name ()
   (if *backend* (backend-startup-user *backend*) "postgres"))

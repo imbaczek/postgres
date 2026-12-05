@@ -1,5 +1,6 @@
 """Controlled INSERT conflict and DELETE RETURNING comparisons with C."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from time import monotonic
 
 from subqueries import QueryConnection
 from subqueries_concurrency import control, wait_for_lock
@@ -214,17 +215,22 @@ def cancel_row_lock(port, native, base, socket):
         cleanup(peers, admin, pool, pending)
 
 
-def opposite_lock_timeout(port, native, base, socket):
+def opposite_lock_wait(port, native, base, socket, short_timeout, deadlock_timeout=None):
     first, second, admin = peers = [QueryConnection(port, "dml-opposite-lock") for _ in range(3)]
     pool = ThreadPoolExecutor(max_workers=2)
     pending = []
     try:
-        reset(admin, [(1, 10), (2, 20)])
+        reset(admin, [(1, 10), (2, 20), (3, 30)])
         for connection, key in ((first, 1), (second, 2)):
             connection.query("BEGIN")
             connection.query(f"INSERT INTO dml_concurrent VALUES({key},99) ON CONFLICT(id) DO UPDATE SET v=excluded.v WHERE false")
-        first.query("SET statement_timeout=2000")
-        second.query("SET statement_timeout=200")
+        if deadlock_timeout is not None:
+            for connection in (first, second):
+                connection.query(f"SET deadlock_timeout='{deadlock_timeout}ms'")
+                assert connection.query("SHOW deadlock_timeout") == [[f"{deadlock_timeout}ms"]]
+        long_timeout = 500 if deadlock_timeout is not None else 5000
+        first.query(f"SET statement_timeout={2000 if short_timeout else long_timeout}")
+        second.query(f"SET statement_timeout={200 if short_timeout else long_timeout}")
         left = pool.submit(first.observe,
             "INSERT INTO dml_concurrent VALUES(2,99) ON CONFLICT(id) DO UPDATE SET v=dml_concurrent.v+1 RETURNING id,v")
         pending.append((left, first))
@@ -232,16 +238,34 @@ def opposite_lock_timeout(port, native, base, socket):
         right = pool.submit(second.observe,
             "INSERT INTO dml_concurrent VALUES(1,99) ON CONFLICT(id) DO UPDATE SET v=dml_concurrent.v+1 RETURNING id,v")
         pending.append((right, second))
-        timed_out = right.result(timeout=20)
-        assert timed_out == ("error", "57014"), timed_out
-        second.query("ROLLBACK")
-        unblocked = left.result(timeout=20)
-        assert unblocked[0] == "rows" and unblocked[2] == [["2", "21"]], unblocked
-        first.query("COMMIT")
-        actual = rows(admin)
-        assert actual == [["1", "10"], ["2", "21"]], actual
+        if short_timeout:
+            victim, survivor = right, left
+        else:
+            # Committing unrelated writers wakes relation waiters on pg-lisp.
+            deadline = monotonic() + 10
+            done = set()
+            while not done and monotonic() < deadline:
+                admin.query("UPDATE dml_concurrent SET v=v WHERE id=3")
+                done, _ = wait((left, right), timeout=.025, return_when=FIRST_COMPLETED)
+            assert done, "neither row-lock waiter finished"
+            # C may deliver the survivor's row before the victim's error.
+            victim = next(iter(done))
+            survivor = right if victim is left else left
+            if victim.result()[0] != "error":
+                victim, survivor = survivor, victim
+        error = victim.result(timeout=20)
+        assert error == ("error", "57014" if short_timeout else "40P01"), error
+        connections = {left: first, right: second}
+        connections[victim].query("ROLLBACK")
+        expected = [["1", "10"], ["2", "20"], ["3", "30"]]
+        updated = 1 if survivor is left else 0
+        expected[updated][1] = str(int(expected[updated][1]) + 1)
+        unblocked = survivor.result(timeout=20)
+        assert unblocked[0] == "rows" and unblocked[2] == [expected[updated]], unblocked
+        connections[survivor].query("COMMIT")
+        assert rows(admin) == expected
         clean_registry(native, base, socket)
-        return timed_out, unblocked, actual
+        return error
     finally:
         cleanup(peers, admin, pool, pending)
 
@@ -258,7 +282,9 @@ def check(reference, native, base, socket):
               for operation in ("update", "delete") for release in ("COMMIT", "ROLLBACK")]
     cases += [(f"delete-{kind}", delete_recheck, (kind,)) for kind in ("new-version", "skip", "rr")]
     cases += [("row-lock-cancel", cancel_row_lock, ()),
-              ("opposite-lock-timeout", opposite_lock_timeout, ())]
+               ("opposite-lock-timeout", opposite_lock_wait, (True,)),
+               ("opposite-lock-deadlock", opposite_lock_wait, (False,)),
+               ("opposite-lock-configured-deadlock", opposite_lock_wait, (False, 50))]
     for name, scenario, arguments in cases:
         expected = scenario(reference, False, base, socket, *arguments)
         actual = scenario(native, True, base, socket, *arguments)

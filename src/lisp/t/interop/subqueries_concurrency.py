@@ -172,7 +172,8 @@ def assert_no_spill_files(base, socket):
     output = control(base, socket,
                      '(format t "SUBQUERY_TEMP=~a~%" (namestring pg::*query-temp-root-directory*))')
     directory = Path(re.search(r"SUBQUERY_TEMP=([^\r\n]+)", output)[1])
-    assert directory.is_relative_to(socket.parent / "native"), directory
+    expected_data = Path(os.environ.get("PG_TEST_NATIVE_DATA", socket.parent / "native"))
+    assert directory.resolve().is_relative_to(expected_data.resolve()), directory
     remaining = [str(path) for path in directory.rglob("*") if path.is_file()]
     assert not remaining, remaining
 

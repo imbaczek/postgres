@@ -74,6 +74,7 @@
            (*backend* (make-backend :xid 44))
            (*wal-row-page-write-p* t)
            (model (make-array 12 :initial-element nil))
+           (contributors (make-array 12 :initial-element nil))
            (seed 1299709)
            (rolled-back 0))
       (ensure-directories-exist directory)
@@ -87,7 +88,9 @@
                         page)))
              (dotimes (batch 300)
                (let ((updates nil)
-                     (abort-p (zerop (draw 4))))
+                     (abort-p (zerop (draw 4)))
+                     (xid (+ 44 batch)))
+                 (setf (backend-xid *backend*) xid)
                  (dotimes (i (1+ (draw 5)))
                    (push (cons (draw 12) (draw 256)) updates))
                  (setf updates (nreverse updates))
@@ -99,14 +102,18 @@
                  (if abort-p
                      (incf rolled-back)
                      (dolist (update updates)
-                       (setf (aref model (car update)) (cdr update))))
+                       (setf (aref model (car update)) (cdr update))
+                       (pushnew xid (aref contributors (car update)))))
                  (dotimes (key 12)
                    (multiple-value-bind (reference present)
                        (gethash (wal-page-key 7310 key) *wal-page-cache*)
                      (declare (ignore reference))
                      (rove:ok (eql present (not (null (aref model key)))))
                      (when present
-                       (rove:ok (= (aref model key) (aref (wal-buffer-read 7310 key) 100))))))))
+                       (rove:ok (= (aref model key) (aref (wal-buffer-read 7310 key) 100)))
+                       (rove:ok (equal (cons 1 (reverse (aref contributors key)))
+                                       (sort (copy-list (gethash (wal-page-key 7310 key)
+                                                                *wal-page-cache-xids*)) #'<))))))))
              (rove:ok (> rolled-back 0))
              (rove:ok (= 0 (wal-dirty-store-resident *wal-dirty-store*)))
              (rove:ok (= (hash-table-count *wal-page-cache*) (wal-dirty-store-disk-refs *wal-dirty-store*)))
@@ -117,6 +124,66 @@
              (rove:ok (null (uiop:directory-files directory))))
         (clear-wal-test-page-cache)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest wal-insert-spill-buffer-keeps-only-the-current-owned-page
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*query-temp-directory* *pgdata*)
+            (*wal-temp-cleanup-domain* nil)
+            (*query-temp-file-limit-bytes* 0)
+            (*wal-dirty-resident-limit-pages* 0)
+            (*wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0))
+            (*wal-dirty-store* nil)
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-page-cache-xids* (make-hash-table :test #'equal))
+            (*wal-ready* t)
+            (*wal-poisoned* nil)
+            (*backend* (make-backend :xid 44))
+            (*wal-row-page-write-p* t)
+            (node 7311)
+            (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode node))
+            (key (wal-page-key node 0))
+            (original (symbol-function 'wal-dirty-fill-spilled-page))
+            (reads 0)
+            (page (page-init)))
+       (unwind-protect
+            (progn
+              (setf (symbol-function 'wal-dirty-fill-spilled-page)
+                    (lambda (key reference destination start)
+                      (incf reads)
+                      (funcall original key reference destination start))
+                    (aref page 100) 17)
+              (wal-buffer-write node 0 page :main :recycle)
+              (let ((owned (wal-buffer-read node 0)))
+                (rove:ok (equalp owned page))
+                (rove:ok (not (eq owned page)))
+                (setf (aref owned 100) 29)
+                (rove:ok (= (aref (wal-buffer-read node 0) 100) 17))
+                (rove:ok (zerop reads))
+                ;; Publication reads the validated spill image even with a hit.
+                (with-wal-page-state-lock
+                  (map-wal-primary-page-key-chunks
+                   (list key)
+                   (lambda (keys bytes)
+                     (let ((payload (wal-encode-primary-page-images keys bytes nil 0)))
+                       (rove:ok (equalp (subseq payload 16 (+ 16 +blcksz+)) page))))))
+                (rove:ok (= reads 1))
+                (wal-buffer-write node 1 owned :main :recycle)
+                (let ((reused (wal-buffer-read node 1)))
+                  (rove:ok (eq reused page))
+                  (rove:ok (= (aref reused 100) 29))
+                  (setf (aref reused 100) 53)
+                  (rove:ok (= (aref (wal-buffer-read node 1) 100) 29))
+                  (rove:ok (= reads 1))
+                  (rove:ok (= (aref (wal-buffer-read node 0) 100) 17))
+                  (rove:ok (= reads 2))
+                  (let ((*wal-insert-spill-buffer* nil))
+                    (wal-buffer-write node 1 reused :main :recycle))
+                  (rove:ok (= (aref (wal-buffer-read node 1) 100) 53))
+                  (rove:ok (= reads 3)))))
+         (setf (symbol-function 'wal-dirty-fill-spilled-page) original)
+         (clear-wal-test-page-cache))))))
 
 (rove:deftest test-wal-dirty-scratch-resident-budget
     (let* ((directory (merge-pathnames
@@ -140,13 +207,116 @@
              (rove:ok (= 2 (wal-dirty-store-resident *wal-dirty-store*)))
              (rove:ok (= 4 (wal-dirty-store-disk-refs *wal-dirty-store*)))
              (dotimes (block 6)
-               (rove:ok (= block (aref (wal-buffer-read 7310 block) 100))))
+               (let ((page (wal-buffer-read 7310 block)))
+                 (rove:ok (= block (aref page 100)))
+                 (setf (aref page 100) 255)
+                 (rove:ok (= block (aref (wal-buffer-read 7310 block) 100))))
+               (with-wal-page-state-lock
+                 (rove:ok (eql (< block 2)
+                               (nth-value 1 (wal-visible-page-under-lock 7310 block :main))))))
+             (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0))
+                    (retired (make-page)))
+               (vector-push retired *wal-dirty-page-recycle-pool*)
+               (with-buf-read-page (read-only-page 7310 2)
+                 (let ((owned (wal-buffer-read 7310 2)))
+                   (rove:ok (eq owned retired))
+                   (rove:ok (not (eq read-only-page owned)))
+                   (rove:ok (= 2 (aref owned 100)))
+                   (setf (aref owned 100) 255)
+                   (rove:ok (= 2 (aref read-only-page 100)))))
+               (rove:ok (= 2 (aref (wal-buffer-read 7310 2) 100))))
+             (let ((*wal-page-batch-scratch* (cons nil nil)))
+               (multiple-value-bind (pages contributors)
+                   (with-wal-page-batch
+                     (wal-buffer-write 7310 2 (wal-buffer-read 7310 2))
+                     (values *wal-page-batch* *wal-page-batch-xids*))
+                 (rove:ok (zerop (hash-table-count pages)))
+                 (rove:ok (zerop (hash-table-count contributors)))
+                 (catch 'abort-batch
+                   (with-wal-page-batch
+                     (rove:ok (eq pages *wal-page-batch*))
+                     (rove:ok (eq contributors *wal-page-batch-xids*))
+                     (let ((page (wal-buffer-read 7310 2)))
+                       (setf (aref page 100) 255)
+                       (wal-buffer-write 7310 2 page))
+                     (throw 'abort-batch nil)))
+                 (rove:ok (equal *wal-page-batch-scratch* (cons nil nil)))
+                 (rove:ok (= 2 (aref (wal-buffer-read 7310 2) 100)))))
              (rove:ok (= 2 (wal-dirty-store-resident *wal-dirty-store*)))
              (clear-wal-test-page-cache)
              (rove:ok (null *wal-dirty-store*))
              (rove:ok (null (uiop:directory-files directory))))
         (clear-wal-test-page-cache)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest dirty-wal-reserves-room-for-visibility-page-replacement
+  (call-with-page-publication-test
+   (lambda ()
+     (dotimes (block 16)
+       (wal-buffer-write 7310 block (page-init (make-page))))
+     (rove:ok (= 14 (wal-dirty-store-resident *wal-dirty-store*)))
+     (rove:ok (= 2 (wal-dirty-store-disk-refs *wal-dirty-store*)))
+     (dotimes (block 4)
+       (visibilitymap-mark-visible 7310 block t)
+       (rove:ok (= 15 (wal-dirty-store-resident *wal-dirty-store*)))
+       (rove:ok (= 2 (wal-dirty-store-disk-refs *wal-dirty-store*))))
+     (dotimes (block 4)
+       (rove:ok (= 3 (visibilitymap-status 7310 block)))))
+   :resident-limit 16))
+
+(rove:deftest maintenance-page-event-pool-evicts-old-buffers
+  (let* ((pool (cons 0 nil))
+         (old (make-array (* 2 1024 1024) :element-type '(unsigned-byte 8)))
+         (kept (make-array (* 1024 1024) :element-type '(unsigned-byte 8)))
+         (new (make-array (* 3 1024 1024) :element-type '(unsigned-byte 8))))
+    (wal-recycle-page-events pool (list old kept new))
+    (rove:ok (= (car pool) (* 4 1024 1024)))
+    (rove:ok (null (wal-take-recycled-page-event pool (length old))))
+    (rove:ok (eq new (wal-take-recycled-page-event pool (length new))))
+    (rove:ok (null (wal-take-recycled-page-event pool (length new))))
+    (rove:ok (eq kept (wal-take-recycled-page-event pool (length kept))))
+    (rove:ok (equal pool '(0))))
+  (let* ((pool (cons 0 nil))
+         (events (loop repeat 9 collect
+                       (make-array +blcksz+ :element-type '(unsigned-byte 8)))))
+    (wal-recycle-page-events pool events)
+    (rove:ok (= (car pool) (* 8 +blcksz+)))
+    (rove:ok (not (member (first events) (cdr pool))))
+    (rove:ok (eq (car (last events)) (wal-take-recycled-page-event pool +blcksz+)))))
+
+(rove:deftest test-buffer-read-reuses-handle-after-error
+  (let ((*wal-dirty-resident-limit-pages* 8)
+        (*wal-dirty-store* nil)
+        (*wal-page-cache* (make-hash-table :test #'equal))
+        (*wal-page-cache-xids* (make-hash-table :test #'equal))
+        (*wal-ready* t)
+        (*wal-poisoned* nil)
+        (*buf-borrowed-pages* (make-hash-table :test #'eq))
+        (handle (make-buf-page-handle))
+        (page (page-init (make-page))))
+    (unwind-protect
+         (progn
+           (setf (aref page 100) 7)
+           (wal-buffer-write 7310 0 page)
+           (rove:ok (handler-case
+                        (with-buf-read-page (borrowed 7310 0 :main nil handle)
+                          (when borrowed (error "interrupt test borrow")))
+                      (simple-error (error)
+                        (equal (simple-condition-format-control error) "interrupt test borrow"))))
+           (rove:ok (null (buf-page-handle-page handle)))
+           (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
+           (with-buf-read-page (borrowed 7310 0 :main nil handle)
+             (rove:ok (= (aref borrowed 100) 7))
+             (rove:ok (handler-case
+                          (with-buf-read-page (nested 7310 0 :main nil handle)
+                            (declare (ignore nested))
+                            nil)
+                        (error () t)))
+             (rove:ok (eq borrowed (buf-page-handle-page handle)))
+             (rove:ok (eql 1 (gethash borrowed *buf-borrowed-pages*))))
+           (rove:ok (zerop (hash-table-count *buf-borrowed-pages*))))
+      (buf-release-page handle)
+      (clear-wal-test-page-cache))))
 
 (rove:deftest test-buffer-borrow-retired-version
     (let ((*wal-dirty-resident-limit-pages* 8)
@@ -191,6 +361,31 @@
         (buf-release-page old)
         (buf-release-page new)
         (clear-wal-test-page-cache))))
+
+(rove:deftest visibilitymap-workspace-preserves-borrowed-version
+  (let ((*wal-dirty-resident-limit-pages* 8)
+        (*wal-dirty-store* nil)
+        (*wal-page-cache* (make-hash-table :test #'equal))
+        (*wal-page-cache-xids* (make-hash-table :test #'equal))
+        (*wal-ready* t)
+        (*wal-poisoned* nil)
+        (*buf-borrowed-pages* (make-hash-table :test #'eq))
+        (*buf-borrow-limit-pages* 2)
+        (old (make-buf-page-handle))
+        (node 7312)
+        (workspace (make-page)))
+    (unwind-protect
+         (progn
+           (buf-write node 0 (page-init (make-page)) :visibility :take-ownership)
+           (visibilitymap-set-status node 0 1 workspace)
+           (let ((prior (buf-acquire-read-page old node 0 :visibility)))
+             (visibilitymap-set-status node 1 3 workspace)
+             (setf (aref workspace +size-of-page-header+) 0)
+             (rove:ok (= 1 (aref prior +size-of-page-header+)))
+             (rove:ok (= 1 (visibilitymap-status node 0)))
+             (rove:ok (= 3 (visibilitymap-status node 1)))))
+      (buf-release-page old)
+      (clear-wal-test-page-cache))))
 
 (rove:deftest test-buffer-borrow-suspended-seq-scan
     (call-with-wal-scan-test-files
@@ -247,6 +442,47 @@
                 (rove:ok (zerop (hash-table-count *buf-borrowed-pages*))))
            (clear-wal-test-page-cache)
            (smgr-close-all))))))
+
+(rove:deftest test-suspended-seq-scan-retains-terminal-status-cache
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*relation-streams* (make-hash-table :test #'equal))
+            (*wal-ready* nil)
+            (*wal-control-metadata* nil)
+            (*next-xid* 10)
+            (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+            (columns (vector (make-pg-column :name "n" :type :int4 :attnum 1)))
+            (table (make-pg-class :oid 42 :name "scan-cache-test" :relfilenode 123 :columns columns))
+            (relations (list (list :table table)))
+            (plan '(:seq-scan 0 42))
+            (read-status (symbol-function 'clog-get))
+            (reads nil))
+       (unwind-protect
+            (progn
+              (smgr-create 123)
+              (dotimes (block 2)
+                (let ((page (page-init (make-page))))
+                  (page-add-item page (form-heap-tuple (vector block) columns 6 0 0 0 0))
+                  (smgr-write 123 block page)))
+              (setf (symbol-function 'clog-get)
+                    (lambda (xid)
+                      (push xid reads)
+                      +clog-committed+))
+              (let ((scan (make-select-scan-iterator plan relations)))
+                (unwind-protect
+                     (progn
+                       (multiple-value-bind (row present-p) (sql-iterator-next scan)
+                         (rove:ok (and present-p (eql (aref row 0) 0))))
+                       (let ((*current-snapshot*
+                               (make-snapshot-struct :xmin 3 :xmax 10 :xip '(6) :curcid 1)))
+                         (multiple-value-bind (row present-p) (sql-iterator-next scan)
+                           (rove:ok (and present-p (eql (aref row 0) 1)))))
+                       (rove:ok (not (nth-value 1 (sql-iterator-next scan))))
+                       (rove:ok (equal reads '(6))))
+                  (close-sql-iterator scan))))
+         (setf (symbol-function 'clog-get) read-status)
+         (smgr-close-all))))))
 
 (rove:deftest test-buffer-clean-cache-invalidation
     (call-with-wal-scan-test-files
@@ -319,6 +555,352 @@
                       (rove:ok (gethash (list node :main 2) *smgr-clean-pages*))))))
            (smgr-close-all))))))
 
+(rove:deftest test-buffer-clean-cache-recycles-only-unborrowed-pages
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*smgr-clean-limit-pages* 1)
+           (*wal-ready* nil)
+           (*wal-control-metadata* nil)
+           (node 123)
+           (input (page-init (make-page))))
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (setf (aref input 100) 1)
+              (smgr-write node 0 input)
+              (setf (aref input 100) 2)
+              (smgr-write node 1 input)
+              (smgr-write node 2 (make-page))
+              (let (victim owned)
+                (with-buf-read-page (first node 0)
+                  (setf victim first)
+                  (with-buf-read-page (uncached node 1)
+                    (rove:ok (not (eq uncached first)))
+                    (rove:ok (= 2 (aref uncached 100)))
+                    (rove:ok (= 1 (aref first 100)))))
+                (with-buf-read-page (missing-vm node 0 :visibility)
+                  (rove:ok (null missing-vm)))
+                (with-buf-read-page (warm node 0)
+                  (rove:ok (eq warm victim)))
+                (let ((*buf-borrow-limit-pages* 0))
+                  (multiple-value-bind (page copy-p validated-p)
+                      (buf-read-clean-page (make-buf-page-handle) node 0 :main)
+                    (rove:ok (and validated-p (not copy-p) (not (eq page victim))))
+                    (setf owned page)))
+                (with-buf-read-page (second node 1)
+                  (rove:ok (eq second victim))
+                  (rove:ok (= 2 (aref second 100)))
+                  (rove:ok (= 1 (aref owned 100))))
+                (rove:ok (handler-case
+                             (with-buf-read-page (invalid node 2)
+                               (declare (ignore invalid))
+                               nil)
+                           (pg-error (condition)
+                             (string= "XX001" (pg-error-sqlstate condition)))))
+                (rove:ok (zerop (hash-table-count *smgr-clean-pages*)))
+                (with-buf-read-page (reloaded node 1)
+                  (rove:ok (= 2 (aref reloaded 100))))))
+         (smgr-close-all))))))
+
+(rove:deftest test-buffer-clean-cache-reuses-short-read-spare
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*smgr-clean-limit-pages* 2)
+           (*smgr-clean-read-spare* nil)
+           (*wal-ready* nil)
+           (*wal-control-metadata* nil)
+           (node 124)
+           (input (page-init (make-page))))
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (smgr-write node 0 input)
+              (smgr-reset-fork node :visibility)
+              (with-buf-read-page (main node 0)
+                (with-buf-read-page (missing node 0 :visibility)
+                  (rove:ok (null missing)))
+                (let ((spare *smgr-clean-read-spare*))
+                  (rove:ok (and spare (not (eq spare main))))
+                  (with-buf-read-page (still-missing node 0 :visibility)
+                    (rove:ok (null still-missing)))
+                  (rove:ok (eq spare *smgr-clean-read-spare*))
+                  (setf (aref input 100) 42)
+                  (smgr-write node 0 input :visibility)
+                  (with-buf-read-page (visible node 0 :visibility)
+                    (rove:ok (eq spare visible))
+                    (rove:ok (= 42 (aref visible 100)))
+                    (rove:ok (null *smgr-clean-read-spare*))
+                    (rove:ok (zerop (aref main 100))))
+                  (with-buf-read-page (warm node 0 :visibility)
+                    (rove:ok (eq spare warm))))))
+         (smgr-close-all))))))
+
+#+linux
+(rove:deftest insert-visibility-probe-sees-staged-and-persisted-forks-after-a-miss
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*relation-streams* (make-hash-table :test #'equal))
+            (*wal-ready* t)
+            (*wal-poisoned* nil)
+            (*wal-control-metadata* nil)
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-page-cache-xids* (make-hash-table :test #'equal))
+            (*wal-dirty-store* nil)
+            (node 123)
+            (*smgr-visibility-probe* (make-smgr-visibility-probe node)))
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (rove:ok (smgr-visibility-probe-p *smgr-visibility-probe*))
+              (rove:ok (zerop (visibilitymap-status node 0)))
+              (visibilitymap-set-status node 0 3)
+              (visibilitymap-set-status node 1 3)
+              (rove:ok (not (probe-file (relation-file-path node :visibility))))
+              (visibilitymap-clear node 0)
+              (rove:ok (eql (visibilitymap-status node 0) 0))
+              (rove:ok (eql (visibilitymap-status node 1) 3))
+              (clear-wal-test-page-cache)
+              (let ((*wal-ready* nil))
+                (visibilitymap-set-status node 0 3)
+                (visibilitymap-set-status node 1 3)
+                (smgr-forget node)
+                (rove:ok (null (gethash (list node :visibility) *relation-streams*)))
+                (visibilitymap-clear node 0)
+                (rove:ok (eql (visibilitymap-status node 0) 0))
+                (rove:ok (eql (visibilitymap-status node 1) 3))))
+         (clear-wal-test-page-cache)
+         (smgr-close-all))))))
+
+(rove:deftest index-tid-detachment-keeps-original-leaf
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*backend* (make-backend :xid 44))
+           (node 7311)
+           (rows 900))
+       (unwind-protect
+            (progn
+              (btree-init node)
+              (dotimes (i rows)
+                (btree-insert node (encode-index-key (list i) '(:int4)) i 1))
+              (call-with-btree-relation-read-lease
+               node
+               (lambda (lease)
+                 (declare (ignore lease))
+                 (dolist (backward '(nil t))
+                   (let* ((cursor (open-btree-scan-cursor-unlocked node nil nil :backward-p backward))
+                          (first-tid (btree-scan-next-tid cursor))
+                          (frame (first (btree-scan-cursor-stack cursor)))
+                          (page (btree-scan-frame-page frame))
+                          (saved (copy-seq page))
+                          (scratch (list nil))
+                          (first-scratch-page nil)
+                          (clone (clone-select-index-cursor cursor))
+                          (expected (loop for i from 1 below rows
+                                          collect (if backward (- rows i 1) i))))
+                     (rove:ok (eql (car first-tid) (if backward (1- rows) 0)))
+                     (rove:ok (equal expected
+                                     (loop for tid = (btree-scan-next-tid clone scratch)
+                                           while tid
+                                           unless first-scratch-page
+                                             do (setf first-scratch-page (car scratch))
+                                           collect (car tid))))
+                     (rove:ok first-scratch-page "the clone crossed a leaf boundary")
+                     (rove:ok (eq first-scratch-page (car scratch))
+                              "subsequent leaves reuse the first scratch image")
+                     (rove:ok (equalp saved page) "the original leaf image is still intact")
+                     (rove:ok (equal expected
+                                     (loop for tid = (btree-scan-next-tid cursor)
+                                           while tid collect (car tid)))))))))
+         (smgr-close-all)
+         (btree-forget node))))))
+
+(rove:deftest qualified-page-run-validates-before-writing
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*smgr-clean-limit-pages* 4)
+           (*wal-ready* nil)
+           (*wal-control-metadata* (list :page-checksum-version 1))
+           (node 123))
+       (labels ((image (block value)
+                  (let ((page (page-init (make-page))))
+                    (setf (aref page 100) value)
+                    (wal-stamp-page page 42 node block)))
+                (run (block first second)
+                  (concatenate '(vector (unsigned-byte 8))
+                               (image block first) (image (1+ block) second))))
+         (unwind-protect
+              (progn
+                (smgr-create node)
+                (smgr-write node 0 (image 0 1))
+                (smgr-write node 1 (image 1 2))
+                (with-buf-read-page (old-first node 0)
+                  (with-buf-read-page (old-second node 1)
+                    (smgr-write-page-run node 0 :main (run 0 3 4) 2)
+                    (with-buf-read-page (new-first node 0)
+                      (with-buf-read-page (new-second node 1)
+                        (rove:ok (equalp new-first (image 0 3)))
+                        (rove:ok (equalp new-second (image 1 4)))))
+                    (rove:ok (= (aref old-first 100) 1))
+                    (rove:ok (= (aref old-second 100) 2))))
+                (let ((corrupt (run 0 5 6)))
+                  (setf (aref corrupt (+ +blcksz+ 100)) 7)
+                  (rove:ok (rove:signals (smgr-write-page-run node 0 :main corrupt 2) 'error))
+                  (rove:ok (equalp (smgr-read node 0) (image 0 3)))
+                  (rove:ok (equalp (smgr-read node 1) (image 1 4))))
+                (smgr-write-page-run node 1 :main (run 1 8 9) 2)
+                (rove:ok (= (smgr-nblocks node) 3))
+                (rove:ok (equalp (smgr-read node 2) (image 2 9)))
+                (rove:ok (rove:signals (smgr-write-page-run node 4 :main (run 4 5 6) 2) 'error))
+                (rove:ok (= (smgr-nblocks node) 3)))
+           (clear-wal-test-page-cache)
+           (smgr-close-all)))))))
+
+(rove:deftest positional-page-vector-validates-nonadjacent-source-spans
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*port-positional-relation-io-p* t)
+           (*wal-ready* nil)
+           (*wal-control-metadata* (list :page-checksum-version 1))
+           (node 123))
+       (unwind-protect
+            (labels ((image (block value)
+                       (let ((page (page-init (make-page))))
+                         (setf (aref page 100) value)
+                         (wal-stamp-page page 42 node block))))
+              (let* ((gap 37)
+                     (later (+ +blcksz+ gap))
+                     (bytes (make-array (+ later +blcksz+) :element-type '(unsigned-byte 8)))
+                     (offsets (list later 0)))
+                (smgr-create node)
+                (replace bytes (image 1 4))
+                (replace bytes (image 0 3) :start1 later)
+                (smgr-write-page-run node 0 :main bytes 2 offsets)
+                (rove:ok (equalp (smgr-read node 0) (image 0 3)))
+                (rove:ok (equalp (smgr-read node 1) (image 1 4)))
+                (replace bytes (image 0 5) :start1 later)
+                (let* ((*wal-control-metadata* nil)
+                       (generation *smgr-page-generation*)
+                       (adjustable (make-array (length bytes) :element-type '(unsigned-byte 8)
+                                                             :adjustable t)))
+                  (dolist (input (list (list adjustable offsets)
+                                       (list bytes (list later (length bytes)))
+                                       (list bytes (list later 1/2))
+                                       (list bytes (make-list (1+ +port-relation-write-vector-limit+)
+                                                             :initial-element 0))))
+                    (destructuring-bind (source positions) input
+                      (rove:ok (rove:signals
+                                   (smgr-write-page-run node 0 :main source (length positions) positions)
+                                 'error))
+                      (rove:ok (= *smgr-page-generation* generation)))))
+                (setf (aref bytes 100) 6)
+                (rove:ok (rove:signals (smgr-write-page-run node 0 :main bytes 2 offsets) 'error))
+                (rove:ok (equalp (smgr-read node 0) (image 0 3)))
+                (rove:ok (equalp (smgr-read node 1) (image 1 4)))))
+         (clear-wal-test-page-cache)
+         (smgr-close-all))))))
+
+(rove:deftest positional-page-vector-retries-short-writes
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (native (symbol-function '%port-relation-pwritev))
+           (bytes (make-array (* 2 +blcksz+) :element-type '(unsigned-byte 8)))
+           (calls nil)
+           (node 123))
+       (fill bytes 19 :end +blcksz+)
+       (fill bytes 43 :start +blcksz+)
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (setf (symbol-function '%port-relation-pwritev)
+                    (lambda (fd address count offset)
+                      (push (list count offset) calls)
+                      (case (length calls)
+                        (1 (sb-alien:set-errno sb-posix:eintr) -1)
+                        (2 (let* ((entry (sb-alien:deref
+                                           (sb-alien:sap-alien address (* port-relation-iovec))))
+                                  (length (sb-alien:slot entry 'length)))
+                             (unwind-protect
+                                  (progn
+                                    (setf (sb-alien:slot entry 'length) 17)
+                                    (funcall native fd address 1 offset))
+                               (setf (sb-alien:slot entry 'length) length))))
+                        (otherwise (funcall native fd address count offset)))))
+              (let ((stream (sb-thread:with-mutex (*smgr-lock*)
+                              (smgr-write-open-locked node :main))))
+                (rove:ok (file-position stream 7))
+                (port-write-relation-vector stream 0 bytes (list +blcksz+ 0))
+                (rove:ok (= (file-position stream) 7))
+                (rove:ok (equal (nreverse calls) '((2 0) (2 0) (2 17))))
+                (file-position stream 0)
+                (let ((actual (make-array (* 2 +blcksz+) :element-type '(unsigned-byte 8))))
+                  (rove:ok (= (read-sequence actual stream) (length actual)))
+                  (rove:ok (every (lambda (byte) (= byte 43)) (subseq actual 0 +blcksz+)))
+                  (rove:ok (every (lambda (byte) (= byte 19)) (subseq actual +blcksz+))))))
+         (setf (symbol-function '%port-relation-pwritev) native)
+         (smgr-close-all))))))
+
+(rove:deftest qualified-write-rejects-gap-after-fork-reset
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*wal-control-metadata* (list :page-checksum-version 1))
+           (node 123))
+       (flet ((image (block)
+                (wal-stamp-page (page-init (make-page)) 42 node block)))
+         (unwind-protect
+              (progn
+                (smgr-create node)
+                (smgr-write node 0 (image 0))
+                (smgr-write node 1 (image 1))
+                (smgr-reset-fork node :main)
+                (rove:ok (rove:signals (smgr-write node 1 (image 1)) 'error))
+                (rove:ok (zerop (smgr-nblocks node)))
+                (smgr-write node 0 (image 0))
+                (rove:ok (= (smgr-nblocks node) 1)))
+           (smgr-close-all)))))))
+
+(rove:deftest positional-relation-io-preserves-offset-and-short-read-semantics
+  (let* ((*port-positional-relation-io-p* t)
+         (path (merge-pathnames (format nil "pg-positional-~d-~d"
+                                        (sb-posix:getpid) (random 10000000))
+                                (uiop:temporary-directory)))
+         (page (make-array +blcksz+ :element-type '(unsigned-byte 8) :initial-element 67))
+         (backing (make-array (1+ +blcksz+) :element-type '(unsigned-byte 8)))
+         (scratch (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                              :displaced-to backing :displaced-index-offset 1)))
+    (unwind-protect
+         (with-open-stream (stream (open-relation-file path :create t))
+           (file-position stream 7)
+           (write-page stream 0 page)
+           (port-write-relation-span stream 1 page 120)
+           (rove:ok (= (file-position stream) 7))
+           (rove:ok (= (relation-nblocks stream) 1))
+           (rove:ok (eq scratch (read-page stream 0 scratch)))
+           (rove:ok (equalp scratch page))
+           (fill scratch 0)
+           (rove:ok (null (read-page stream 1 scratch)))
+           (rove:ok (= (aref scratch 119) 67))
+           (rove:ok (zerop (aref scratch 120)))
+           (rove:ok (= (file-position stream) 7))
+           (fsync-stream stream))
+      (when (probe-file path) (delete-file path)))))
+
 (rove:deftest reusable-clean-page-stays-out-of-cache
     (call-with-wal-scan-test-files
      nil 0
@@ -349,6 +931,123 @@
                   (rove:ok (= 1 (aref cached 100)))))
            (buf-release-page handle)
            (smgr-close-all))))))
+
+(rove:deftest clean-scratch-source-invalidates-on-physical-write
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*wal-control-metadata* nil)
+           (*wal-page-cache* (make-hash-table :test #'equal))
+           (node 124)
+           (page (page-init (make-page)))
+           (scratch (make-page))
+           (handle (make-buf-page-handle)))
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (smgr-write node 0 page)
+              (let ((*wal-ready* t))
+                (with-buf-read-page (source node 0 :main scratch handle)
+                  (with-write-lock
+                    (with-wal-page-state-lock
+                      (rove:ok (buf-clean-source-current-p handle source node 0 :main))
+                      (rove:ok (not (buf-clean-source-current-p handle source node 1 :main)))
+                      (setf (aref page 100) 1)
+                      (smgr-write node 0 page)
+                      (rove:ok (not (buf-clean-source-current-p handle source node 0 :main)))))))
+              (rove:ok (null (buf-page-handle-clean-generation handle))))
+         (smgr-close-all))))))
+
+(rove:deftest relation-read-window-refreshes-after-write-and-short-read
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*wal-control-metadata* nil)
+           (node 125)
+           (page (page-init (make-page)))
+           (scratch (make-page)))
+       (unwind-protect
+            (let ((*smgr-read-window* (make-smgr-read-window scratch 4)))
+              (smgr-create node)
+              (smgr-write node 0 page)
+              (setf (aref page 100) 1)
+              (smgr-write node 1 page)
+              (with-buf-read-page (first node 0 :main scratch)
+                (rove:ok (eq scratch first))
+                (rove:ok (zerop (aref first 100)))
+                (rove:ok (= 2 (smgr-read-window-end *smgr-read-window*))))
+              (with-buf-read-page (next node 1 :main scratch)
+                (rove:ok (= 1 (aref next 100)))
+                (rove:ok (zerop (smgr-read-window-start *smgr-read-window*))))
+              (setf (aref page 100) 2)
+              (smgr-write node 1 page)
+              ;; Simulate an incomplete final page on disk before refilling.
+              (sb-thread:with-mutex (*smgr-lock*)
+                (let ((stream (smgr-open-locked node)))
+                  (file-position stream :end)
+                  (write-byte 7 stream)
+                  (finish-output stream)))
+              (with-buf-read-page (second node 1 :main scratch)
+                (rove:ok (eq scratch second))
+                (rove:ok (= 2 (aref second 100))))
+              (let ((read-span (symbol-function 'port-read-relation-span)))
+                (unwind-protect
+                     (progn
+                       (setf (symbol-function 'port-read-relation-span)
+                             (lambda (stream block bytes size)
+                               (declare (ignore stream block size))
+                               (setf (aref bytes 100) 99)
+                               (error "interrupted read")))
+                       (rove:ok (rove:signals
+                                 (with-buf-read-page (missing node 2 :main scratch) missing)
+                                 'error)))
+                  (setf (symbol-function 'port-read-relation-span) read-span)))
+              (with-buf-read-page (reloaded node 1 :main scratch)
+                (rove:ok (= 2 (aref reloaded 100))))
+              (with-buf-read-page (missing node 2 :main scratch)
+                (rove:ok (null missing))))
+         (smgr-close-all))))))
+
+(rove:deftest sequential-read-window-allocates-only-for-adjacent-clean-reads
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*wal-control-metadata* nil)
+           (node 126)
+           (page (page-init (make-page)))
+           (scratch (make-page)))
+       (unwind-protect
+            (let ((*smgr-read-window* (make-smgr-read-window scratch 5 t)))
+              (smgr-create node)
+              (dotimes (block 5)
+                (setf (aref page 100) block)
+                (smgr-write node block page))
+              (dolist (block '(0 2))
+                (with-buf-read-page (value node block :main scratch)
+                  (rove:ok (= (aref value 100) block)))
+                (rove:ok (null (smgr-read-window-bytes *smgr-read-window*))))
+              (with-buf-read-page (value node 3 :main scratch)
+                (rove:ok (= (aref value 100) 3)))
+              (rove:ok (= (smgr-read-window-start *smgr-read-window*) 3))
+              (rove:ok (= (smgr-read-window-end *smgr-read-window*) 5))
+              (with-buf-read-page (value node 4 :main scratch)
+                (rove:ok (= (aref value 100) 4)))
+              (rove:ok (= (smgr-read-window-start *smgr-read-window*) 3)))
+         (smgr-close-all))))))
+
+(rove:deftest buffered-relation-span-rejects-failed-seek
+  (let ((*port-positional-relation-io-p* nil)
+        (stream (make-concatenated-stream)))
+    (unwind-protect
+         (rove:ok (rove:signals (port-read-relation-span stream 0 (make-page) +blcksz+)
+                                'error))
+      (close stream))))
 
 (rove:deftest test-wal-dirty-scratch-corruption-fails-stop
     (let* ((directory (merge-pathnames
@@ -404,7 +1103,7 @@
            (*wal-row-page-write-p* t)
            (old-fail (symbol-function 'wal-fail-stop))
            (old-ensure (symbol-function 'wal-dirty-ensure-spool))
-           (old-merge (symbol-function 'wal-dirty-batch-contributors))
+           (old-pause (symbol-function 'wal-test-pause))
            (page (page-init (make-page)))
            (key (wal-page-key 7310 0)))
       (ensure-directories-exist directory)
@@ -424,15 +1123,19 @@
              (rove:ok (equal '(44 1) (gethash key *wal-page-cache-xids*)))
              (setf (symbol-function 'wal-dirty-ensure-spool) old-ensure
                    *wal-poisoned* nil)
-             (setf (symbol-function 'wal-dirty-batch-contributors)
-                   (lambda ()
-                     (error "injected batch publication failure")))
+             (let ((staged 0))
+               (setf (symbol-function 'wal-test-pause)
+                     (lambda (point)
+                       (when (and (eq point :after-page-stage) (= (incf staged) 2))
+                         (error 'wal-dirty-store-error
+                                :cause (make-condition 'simple-error
+                                                       :format-control "injected batch staging failure"))))))
              (rove:ok (handler-case
                           (with-wal-page-batch
                             (wal-buffer-write 7310 0 page)
                             (wal-buffer-write 7310 1 page))
                         (wal-dirty-store-error (condition)
-                          (search "injected batch publication failure" (princ-to-string condition)))))
+                          (search "injected batch staging failure" (princ-to-string condition)))))
              (rove:ok *wal-poisoned*)
              (rove:ok (= 1 (hash-table-count *wal-page-cache*)))
              (rove:ok (= 1 (aref (wal-test-read-dirty-reference key (gethash key *wal-page-cache*)) 100)))
@@ -440,7 +1143,7 @@
              (rove:ok (zerop (wal-dirty-store-disk-refs *wal-dirty-store*))))
         (setf (symbol-function 'wal-fail-stop) old-fail
               (symbol-function 'wal-dirty-ensure-spool) old-ensure
-              (symbol-function 'wal-dirty-batch-contributors) old-merge)
+              (symbol-function 'wal-test-pause) old-pause)
         (clear-wal-test-page-cache)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 

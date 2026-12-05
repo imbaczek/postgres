@@ -47,8 +47,7 @@
                     ("SELECT (VALUES(v.x) ORDER BY column1+1) FROM (SELECT 7 AS x) v" ((7)))))
       (rove:ok (equalp (second case) (subquery-test-rows (first case))) (first case)))
   (rove:ok (equal (list (list +null+)) (subquery-test-rows "VALUES(NULL)")))
-  (dolist (case '(("VALUES(1),(2)" "0A000")
-                  ("VALUES(sum(1))" "42803")
+  (dolist (case '(("VALUES(sum(1))" "42803")
                   ("VALUES(row_number() OVER())" "42P20")
                   ("VALUES(pg_get_publication_tables(VARIADIC ARRAY[]::text[]))" "0A000")
                   ("VALUES('1') UNION SELECT 1" "42804")))
@@ -57,6 +56,17 @@
         (pg-error (error) (setf caught error)))
       (rove:ok (and caught (string= (pg-error-sqlstate caught) (second case)))
                (first case)))))
+
+(rove:deftest multi-row-values-query-types-and-execution
+    (rove:ok (equalp '((3) (2))
+                     (subquery-test-rows "VALUES (1), (3), (2) ORDER BY column1 + 1 DESC LIMIT 2")))
+  (rove:ok (equalp '((4) (8) (1))
+                   (subquery-test-rows "WITH c(n) AS (VALUES (4), (8)) VALUES ((SELECT min(n) FROM c)), ((SELECT max(n) FROM c)), (1)")))
+  (rove:ok (equalp (list (list +null+) (list +null+) (list 2147483648))
+                   (subquery-test-rows "VALUES (NULL), (NULL), (2147483648::bigint)")))
+  (rove:ok (equal "42601"
+                  (handler-case (progn (parse-statements "VALUES (1),(1,2)") nil)
+                    (pg-error (condition) (pg-error-sqlstate condition))))))
 
 (rove:deftest values-ordering-evaluates-seed-once
     (let* ((*catalog* (make-catalog))
@@ -70,7 +80,8 @@
         (unwind-protect
              (progn
                (setf (symbol-function 'sequence-nextval)
-                     (lambda (name)
+                     (lambda (name &optional expected-oid)
+                       (declare (ignore expected-oid))
                        (assert (string= name "values_seed_once"))
                        (incf calls)))
                (rove:ok (equal '((1))

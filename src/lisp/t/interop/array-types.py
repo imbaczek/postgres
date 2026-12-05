@@ -4,7 +4,7 @@ import struct
 import sys
 
 from subqueries import QueryConnection
-from parking_wire import WireError
+from parking_wire import WireError, explain_text
 
 
 NAME_PREFIX = "a" * 63
@@ -214,8 +214,8 @@ def check(reference, native):
         ):
             assert peers[1].observe_binary(sql, oid, parameter) == ("error", "0A000")
         indexed = "SELECT marker FROM stored_uuid_paths WHERE id='000000000000000000000000000000ff'"
-        assert "Index Scan" in peers[1].query("EXPLAIN " + indexed)[0][0]
-        assert "Seq Scan" in peers[1].query("EXPLAIN " + indexed + " OR marker=-1")[0][0]
+        assert "Index Scan" in explain_text(peers[1], "EXPLAIN " + indexed)
+        assert "Seq Scan" in explain_text(peers[1], "EXPLAIN " + indexed + " OR marker=-1")
         for sql in ("SELECT width_bucket(true, ARRAY['12:00'::time])",
                     "SELECT width_bucket(true, ARRAY['2020-01-01'::date])",
                     "SELECT width_bucket(true, ARRAY['a'::varchar])",

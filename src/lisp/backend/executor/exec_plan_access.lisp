@@ -5,7 +5,10 @@
 (defun aggregate-toast-demand (node relations)
   "Prove source demand for supported single-table aggregate plans.
 All group keys, aggregate inputs, filters, and index recheck expressions are
-walked; unsupported expressions and plan shapes require full materialization."
+walked; unsupported expressions and plan shapes require full materialization.
+For sorted aggregates, the second value describes reads evaluated with the
+scan row's TOAST context before grouping. The synthetic projection keeps the
+original expression objects because slice lookup uses EQ."
   (when (eq (first node) :limit) (setf node (third node)))
   (case (first node)
     (:sort (setf node (third node)))
@@ -26,9 +29,15 @@ walked; unsupported expressions and plan shapes require full materialization."
                                           (or (eq kind :count) (getf descriptor :input)))))
                                  specification))))
         (let* ((inputs (if (integerp specification) nil
-                           (remove nil (mapcar (lambda (descriptor) (getf descriptor :input)) specification))))
+                           (loop for descriptor in specification
+                                 append (remove nil
+                                                (list* (getf descriptor :input) (getf descriptor :aggregate-filter)
+                                                      (getf (getf descriptor :aggregate-sort)
+                                                            :order-inputs))))))
                (targets (mapcar (lambda (expr) (list :expr expr)) (append groups inputs))))
-          (simple-select-toast-demand (list :project targets (fourth aggregate)) relations))))))
+          (let ((projection (list :project targets (fourth aggregate))))
+            (values (simple-select-toast-demand projection relations)
+                    (when (eq (first aggregate) :sorted-aggregate) projection))))))))
 
 (defun walk-toast-demand-expression (expression demand-column mode)
   "Record known column dependencies, returning NIL if the expression needs full fetch."
@@ -36,7 +45,7 @@ walked; unsupported expressions and plan shapes require full materialization."
              (and (consp node)
                   (case (first node)
                     ((:const :bool) t)
-                    (:parameter (eq mode :update))
+                    (:parameter (member mode '(:update :wire)))
                     (:col (funcall demand-column (second node)))
                     (:assignment (and (eq mode :update) (walk (second node))))
                     ((:cast :not :is-null :is-bool :unary :and :or :concat :binop)
@@ -52,6 +61,7 @@ walked; unsupported expressions and plan shapes require full materialization."
 Unrecognized plans and expression forms require full materialization."
   (let ((order nil))
     (when (eq (first node) :limit) (setf node (third node)))
+    (when (member (first node) '(:distinct-on :hash-distinct-on)) (setf node (third node)))
     (case (first node)
       (:sort (setf order (second node) node (third node)))
       (:top-n (setf order (second node) node (fourth node))))
@@ -90,6 +100,64 @@ Unrecognized plans and expression forms require full materialization."
                                         (walk (select-scan-path-qual path)))))))
                 (cons table slots)))))))))
 
+(defvar *select-wire-text-demand* nil
+  "Physical scan and zero-based slots used only by terminal DataRow writers.")
+
+(defun simple-select-wire-text-demand (node relations)
+  "Prove that selected text columns are used only as terminal result fields."
+  (let ((order nil))
+    (when (member (first node) '(:distinct-on :hash-distinct-on)) (setf node (third node)))
+    (case (first node)
+      (:sort (setf order (second node) node (third node)))
+      (:top-n (setf order (second node) node (fourth node))))
+    (when (and (eq (first node) :project) (= (length relations) 1))
+      (let ((targets (second node))
+            (scan (third node))
+            (filters nil))
+        (loop while (eq (first scan) :filter)
+              do (push (second scan) filters)
+                 (setf scan (third scan)))
+        (when (member (first scan) '(:seq-scan :index-scan))
+          (let* ((relation (physical-scan-relation scan relations))
+                 (table (getf relation :table))
+                 (columns (when table (pg-class-columns table)))
+                 (candidates nil)
+                 (consumed nil))
+            (labels ((record-consumer (slot)
+                       (when (and (integerp slot) (<= 1 slot (length columns)))
+                         (pushnew slot consumed)
+                         t))
+                     (walk (expression)
+                       (walk-toast-demand-expression expression #'record-consumer :wire))
+                     (walk-target (target)
+                       (let* ((expr (getf target :expr))
+                              (slot (when (eq (first expr) :col) (second expr))))
+                         (if (and (integerp slot) (<= 1 slot (length columns))
+                                  (member (getf target :type) '(:text :varchar))
+                                  (member (pg-column-type (aref columns (1- slot))) '(:text :varchar)))
+                             (progn (pushnew slot candidates) t)
+                             (walk expr))))
+                     (walk-order (entry)
+                       (let ((expr (first entry)))
+                         (if (eq (first expr) :sort-output)
+                             (let ((slot (second expr)))
+                               (and (integerp slot) (<= 1 slot (length targets))
+                                    (walk (getf (nth (1- slot) targets) :expr))))
+                             (walk expr)))))
+              (when (and table (not (getf relation :row-source))
+                         (not (getf relation :join-order-base))
+                         (every #'walk-target targets) candidates
+                         (every #'walk filters)
+                         (every #'walk-order order)
+                         (or (eq (first scan) :seq-scan)
+                             (let ((path (physical-scan-path scan relation)))
+                               (and (null (select-scan-path-parameter-expr path))
+                                    (or (null (select-scan-path-qual path))
+                                        (walk (select-scan-path-qual path)))))))
+                (let ((slots (set-difference candidates consumed)))
+                  (when slots
+                    (cons scan (mapcar #'1- slots))))))))))))
+
 (defun simple-select-toast-slice (node relations)
   "Recognize direct TOAST slice or length projections with no full-value uses.
 Return the owning table followed by expression/slot pairs; unrecognized
@@ -104,14 +172,10 @@ projection or filter forms fall back to ordinary full materialization."
       (dolist (target targets)
         (let* ((expression (getf target :expr))
                (args (and (consp expression) (eq (first expression) :func)
+                          (null (getf (cdddr expression) :routine-signature))
                           (third expression)))
                (input (first args))
-               (column (if (and (consp input) (eq (first input) :cast)
-                                (eq (expr-type input) :text)
-                                (consp (second input))
-                                (eq (first (second input)) :col)
-                                (eq (expr-type (second input)) :varchar))
-                           (second input) input)))
+               (column (varchar-text-column-argument input)))
           (if (and args (consp column) (eq (first column) :col)
                    (or
                     (and (member (second expression) '("substr" "substring") :test #'string=)
@@ -140,14 +204,33 @@ projection or filter forms fall back to ordinary full materialization."
 
 (defun select-plan-toast-access (physical relations)
   "Return the full-value demand and direct slice plan for PHYSICAL."
-  (let ((slice-plan (simple-select-toast-slice physical relations))
-        (demand (or (simple-select-toast-demand physical relations)
-                    (aggregate-toast-demand physical relations))))
-    (values (if (and slice-plan demand)
-                (cons (car demand)
-                      (set-difference (cdr demand) (mapcar #'cdr (cdr slice-plan))))
-                demand)
-            slice-plan)))
+  (multiple-value-bind (aggregate-demand aggregate-input)
+      (aggregate-toast-demand physical relations)
+    (let ((slice-plan (simple-select-toast-slice (or aggregate-input physical) relations))
+          (demand (or aggregate-demand (simple-select-toast-demand physical relations))))
+      (values (if (and slice-plan demand)
+                  (cons (car demand)
+                        (set-difference (cdr demand) (mapcar #'cdr (cdr slice-plan))))
+                  demand)
+              slice-plan))))
+
+(defun select-toast-inline-octet-slots (slice-plan)
+  "Return zero-based slots whose only uses are native octet counts of the raw column.
+The slice proof excluded ordinary uses. A substring or character count
+for the same slot still requires a decoded inline value."
+  (let ((octets nil)
+        (decode nil))
+    (dolist (slice (cdr slice-plan))
+      (let ((expression (car slice))
+            (input (first (third (car slice))))
+            (slot (1- (cdr slice))))
+        (if (and (eq (toast-length-mode expression) :octets)
+                 (eq (first (varchar-text-column-argument
+                             input (getf (cdddr expression) :builtin-argument-types)))
+                     :col))
+            (pushnew slot octets)
+            (pushnew slot decode))))
+    (set-difference octets decode)))
 
 (defun physical-plan-node-children (node)
   (let ((children nil))

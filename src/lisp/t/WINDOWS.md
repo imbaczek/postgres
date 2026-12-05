@@ -1,13 +1,15 @@
 # Window functions: scope and tests
 
-Supported functions are `row_number`, `rank`, `dense_rank`, `count(*)`, `sum`,
+Supported functions are `row_number`, `rank`, `dense_rank`, `count(*)`, `count(expr)`, `sum`,
 and text `array_agg`. Multiple inline and named windows and supported named
 window inheritance are available. The default frame is peer-aware `RANGE`
 from unbounded preceding through current row. Explicit `ROWS` and `RANGE`
 accept that prefix or the whole partition through unbounded following.
+Current-row frames and typed `RANGE` offsets are also supported. Aggregate
+windows accept `FILTER (WHERE ...)`.
 
-`lead`, `lag`, value functions, `ntile`, floating-point rank functions, offset
-bounds, `GROUPS`, exclusions, `FILTER`, `DISTINCT` and `count(expr)` windows are
+`lead`, `lag`, value functions, `ntile`, floating-point rank functions, `ROWS` offset
+bounds, `GROUPS`, exclusions, and window `DISTINCT` are
 deferred. Constant folding is limited to operator and cast window keys; it does
 not imply general optimizer parity.
 

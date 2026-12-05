@@ -77,13 +77,19 @@ when a later write fails."
                                     (aref *wal-crc32-table* (logand (logxor crc byte) #xff))))))
            (if (integerp part)
                (progn (step-byte part) (when stream (write-byte part stream)))
-               (progn (loop for byte across part do (step-byte byte))
+               (progn (if (and (>= length 1024)
+                                (typep part '(simple-array (unsigned-byte 8) (*))))
+                           ;; WAL returns the final XOR. Keep the raw state
+                           ;; for the next part of this stream.
+                           (setf crc (logxor (wal-crc32 part 0 length crc) #xffffffff))
+                           (loop for byte across part do (step-byte byte)))
                       (when stream (write-sequence part stream)))))))
      (lambda () (values size (logxor crc #xffffffff))))))
 
 (defun logical-spool-append (spool event)
   "Take ownership of a fresh EVENT, spilling once the memory limit is reached.
-The caller must not mutate EVENT after passing it to this function."
+After a successful append, the caller may reuse EVENT if SPOOL has a disk stream.
+A resident spool retains EVENT and requires the caller to leave its bytes intact."
   (enter-query-temp-owner (logical-spool-owner spool))
   (when (or (logical-spool-sealed-p spool) (logical-spool-closed-p spool)
             (logical-spool-failed-p spool))
@@ -271,20 +277,23 @@ The caller must not mutate EVENT after passing it to this function."
       (sb-thread:with-mutex ((logical-spool-visit-lock spool))
         (setf (logical-spool-visiting-p spool) nil)))))
 
-(defun %logical-spool-map-events (spool function)
+(defun %logical-spool-map-events (spool function reuse-buffer-p)
   "Read and validate each event, retaining only one spilled event at a time."
   (unless (and (logical-spool-sealed-p spool) (not (logical-spool-closed-p spool)))
     (error "logical spool is not readable"))
   (if (null (logical-spool-stream spool))
       (dolist (event (reverse (logical-spool-events spool))) (funcall function event))
-      (let ((stream (logical-spool-stream spool)) (total 0))
+      (let ((stream (logical-spool-stream spool)) (total 0) (buffer nil))
         (unless (file-position stream 0) (error "cannot seek logical spool"))
         (dotimes (index (logical-spool-count spool))
           (let ((length (logical-spool-read-u32 stream))
                 (checksum (logical-spool-read-u32 stream)))
             (unless (and (plusp length) (<= (+ total length) (logical-spool-bytes spool)))
               (error "invalid logical spool event length"))
-            (let ((event (make-array length :element-type '(unsigned-byte 8))))
+            (let ((event (if (and buffer (= (length buffer) length))
+                             buffer
+                             (make-array length :element-type '(unsigned-byte 8)))))
+              (when reuse-buffer-p (setf buffer event))
               (unless (= (read-sequence event stream) length)
                 (error "truncated logical spool event"))
               (unless (= (wal-crc32 event) checksum)
@@ -296,15 +305,16 @@ The caller must not mutate EVENT after passing it to this function."
           (error "invalid logical spool contents"))))
   (values))
 
-(defun logical-spool-map-events (spool function)
-  "Visit verified events in order, permanently rejecting this spool after an error."
+(defun logical-spool-map-events (spool function &key reuse-buffer-p)
+  "Visit verified events in order, permanently rejecting this spool after an error.
+With REUSE-BUFFER-P, FUNCTION must consume event bytes before returning."
   (call-with-logical-spool-visit
    spool
    (lambda ()
      (when (logical-spool-failed-p spool) (error "logical spool has failed"))
      (let ((complete nil))
        (unwind-protect
-            (progn (%logical-spool-map-events spool function) (setf complete t))
+            (progn (%logical-spool-map-events spool function reuse-buffer-p) (setf complete t))
          (unless complete (setf (logical-spool-failed-p spool) t))))))
   (values))
 

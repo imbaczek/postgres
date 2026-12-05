@@ -174,20 +174,106 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
       (ereport "0A000" "transactional DDL requires compatible logical replication slots"))
     (values commit-lsn receipt)))
 
-(defun wal-commit-maintenance ()
-  "Durably publish staged storage maintenance without committing a user XID."
+(defvar *wal-maintenance-page-receipt-observer* nil
+  "Optional owner for full-image addresses from completed maintenance batches.")
+
+(defvar *wal-maintenance-redo-candidate-function* nil
+  "Optional scan-local lookup of a compact edit for the current dirty reference.")
+
+(defun wal-plan-compact-maintenance-pages (keys)
+  "Partition pages into qualified compact entries and ordinary full images."
+  (let ((full nil)
+        (compact nil))
+    (dolist (key keys)
+      (destructuring-bind (node fork block) key
+        (let* ((xids (gethash key *wal-page-cache-xids*))
+               (redo (when (and (eq fork :main) (member 0 xids)
+                                (every (lambda (xid) (< xid 3)) xids))
+                       (funcall *wal-maintenance-redo-candidate-function* node block
+                                (gethash key *wal-page-cache*)))))
+          (if redo
+              (push (list node block redo) compact)
+              (push key full)))))
+    (values (nreverse full) (nreverse compact))))
+
+(defun wal-append-compact-maintenance-pages (entries spool reuse-pool)
+  "Append compact records and stage their directly encoded primary apply images.
+The resident spool owns its images. A successful disk append releases its source buffer."
+  (let ((prefix +wal-primary-page-spool-prefix-size+))
+    (loop with spill-buffer = nil
+          while entries
+          for chunk = (loop repeat +wal-max-page-images-per-record+
+                            while entries collect (pop entries))
+          for keys = (loop for (node block) in chunk collect (wal-page-key node block))
+          for image-bytes = (loop for key in keys sum (wal-primary-page-key-image-size key))
+          for encoded-size = (+ 4 (loop for (nil nil redo) in chunk sum (+ 12 (length redo))))
+          for start = (wal-next-record-start (+ +wal-header-size+ encoded-size))
+          for lsn = (+ start +wal-header-size+ encoded-size)
+          for buffer = (if (logical-spool-stream spool)
+                           spill-buffer
+                           (when reuse-pool
+                             (wal-take-recycled-page-event reuse-pool (+ prefix 4 image-bytes))))
+          for event = (wal-encode-primary-page-images keys image-bytes lsn prefix buffer)
+          do (let ((pending chunk))
+               (wal-map-stamped-primary-page-spans
+                event prefix
+                (lambda (begin end)
+                  (wal-set-u32 (third (pop pending)) 20 (wal-crc32 event begin end)))))
+             (unless (= lsn (wal-append-record +wal-record-vacuum-pages+ 0
+                                              (wal-encode-vacuum-page-record chunk)))
+               (error "compact vacuum WAL address changed while appending"))
+             (wal-set-u32 event 0 +wal-version+)
+             (wal-set-u64 event 4 lsn)
+             (logical-spool-append spool event)
+             (when (logical-spool-stream spool) (setf spill-buffer event)))))
+
+(defun wal-commit-maintenance (&key dirty-page-watermark)
+  "Durably publish staged storage maintenance without committing a user XID.
+When DIRTY-PAGE-WATERMARK is supplied, recheck the active page count under the
+WAL lock before publishing. Return true only if a batch was published."
+  (declare (notinline logical-spool-events))
   (unless *wal-ready*
     (return-from wal-commit-maintenance (values)))
+  (when *wal-lz4-maintenance-mode* (wal-ensure-lz4-compressor))
   (with-wal-publication-fence (begin-publication)
+    (when (and dirty-page-watermark
+               (< (hash-table-count *wal-page-cache*) dirty-page-watermark))
+      (return-from wal-commit-maintenance nil))
     (wal-check-page-publication-queue-under-lock)
     (clog-check-queued-commits-under-wal-lock)
-    (let ((keys (wal-primary-page-keys)) (split-p *wal-pending-btree-split*))
+    (let ((keys (wal-primary-page-keys))
+          (split-p *wal-pending-btree-split*)
+          (receipts nil)
+          (reuse-pool nil)
+           (*wal-resident-page-preflights* nil))
       (wal-primary-preflight-page-keys keys)
       (with-wal-primary-page-spool (spool publication)
-        (begin-publication)
-        (wal-primary-record-page-xids keys (wal-append-batch-start))
-        (wal-primary-append-pages keys spool)
-        (wal-primary-seal-page-spool spool)
+        (multiple-value-bind (full compact)
+            (if (and *wal-maintenance-redo-candidate-function* (not split-p))
+                (wal-plan-compact-maintenance-pages keys)
+                (values keys nil))
+          (let* ((source (unless compact (wal-maintenance-receipt-source full)))
+                 (compress-p (case *wal-lz4-maintenance-mode*
+                               (:all t)
+                               (:spill (not (null source))))))
+            (setf (wal-page-publication-receipt-source publication) source)
+             (when (and full (not (or split-p source compress-p compact)))
+               (setf *wal-resident-page-preflights*
+                     (cons spool (make-hash-table :test #'eq))))
+            (begin-publication)
+            (let* ((batch-start (wal-append-batch-start))
+                   (observer (when (and *wal-maintenance-page-receipt-observer* (null compact))
+                               (lambda (chunk start end fingerprints)
+                                 (push (list batch-start start end chunk fingerprints) receipts)))))
+              (wal-primary-record-page-xids keys batch-start)
+              (setf reuse-pool (unless (or source compress-p) *wal-maintenance-page-event-pool*))
+              (wal-primary-append-pages full spool source compress-p observer reuse-pool
+                                         (not (or compact split-p)))
+              (when compact (wal-append-compact-maintenance-pages compact spool reuse-pool)))
+            (wal-test-pause :after-maintenance-page-images :sync-output t)
+            (if source
+                (wal-primary-seal-page-spool spool source)
+                (wal-primary-seal-page-spool spool))))
         (wal-prepare-page-publication-under-lock publication 0 nil split-p :kind :maintenance)
         (let ((end (wal-append-record +wal-record-maintenance+ 0
                                       (make-array 0 :element-type '(unsigned-byte 8)))))
@@ -195,8 +281,13 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
         (wal-test-pause :after-page-publication-transfer)
         (wal-flush)
         (wal-test-pause :after-wal-flush)
-        (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t))))
-  (values))
+        (let ((events (when reuse-pool (logical-spool-events spool))))
+           (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t)
+           (when events (wal-recycle-page-events reuse-pool events)))
+        (when receipts
+          (dolist (receipt (nreverse receipts))
+            (apply *wal-maintenance-page-receipt-observer* receipt))))))
+  t)
 
 ;; TODO: Stream catalog serialization into a temporary file and write bounded
 ;; WAL chunks from it. Recovery already spills incomplete batches and borrows

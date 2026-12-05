@@ -7,19 +7,7 @@
            (raw-query-sublinks-p (car form))
            (raw-query-sublinks-p (cdr form)))))
 
-(defun sql-assignment-coercion-p (source target)
-  "Recognize supported column assignment casts, including element-wise array casts."
-  (or (sql-implicit-coercion-p source target)
-      (and (eq target :date) (member source '(:timestamp :timestamptz)))
-      (and (member source '(:json :jsonb)) (member target '(:json :jsonb)))
-      (member target '(:text :varchar))
-      (and (member target '(:int2 :int4 :int8 :numeric :oid :float4 :float8))
-           (member source '(:int2 :int4 :int8 :numeric :oid :float4 :float8)))
-      (let ((from (sql-array-element-type source))
-            (to (heap-varlena-array-element-type target)))
-        (and from to (sql-assignment-coercion-p from to)))))
-
-(defun analyze-subquery-assignment (expression column)
+(defun analyze-subquery-assignment (expression column &key subscript-p)
   (let ((source (expr-type expression))
         (target (pg-column-type column))
         (typmod (pg-column-typmod column)))
@@ -27,36 +15,140 @@
       (setf expression (coerce-in-constant expression target (if (eq target :interval) typmod -1))
             source target))
     (unless (sql-assignment-coercion-p source target)
+      (when subscript-p
+        (ereport "42804" "subscripted assignment to \"~a\" requires type ~a but expression is of type ~a"
+                 (pg-column-name column) (sql-type-display-name target) (sql-type-display-name source)
+                 :hint "You will need to rewrite or cast the expression."))
       (ereport "42804" "column \"~a\" is of type ~a but expression is of type ~a"
-               (pg-column-name column) target source))
+               (pg-column-name column)
+               (sql-type-display-name target) (sql-type-display-name source)))
     (list :assignment expression :type target :typmod typmod)))
 
-(defun analyze-array-update-assignments (items column scope qualifier)
-  "Build nested array updates while input expressions read the old row."
+(defun analyze-insert-values-row (row attnums columns scope)
+  "Analyze a VALUES row before applying destination types to its bare parameters."
+  (let ((inputs (mapcar (lambda (raw)
+                         (if (eq (first raw) :default)
+                             :default
+                             (analyze-common-type-input raw scope t)))
+                       row)))
+    (loop for raw in row
+          for input in inputs
+          for attnum in attnums
+          for column = (aref columns (1- attnum))
+          collect (if (eq input :default)
+                      :default
+                      (analyze-subquery-assignment
+                       (or input
+                           (resolve-deferred-query-parameter raw (pg-column-type column) scope))
+                       column)))))
+
+(defun analyze-dml-set-subquery (source width scope)
+  "Analyze a SET subquery once and expose its typed fields in output order."
+  (unless *select-sublinks-allowed-p*
+    (ereport "0A000" "subqueries are not allowed in this expression"))
+  (let* ((prepared (prepare-select-internal (third source) scope))
+         (targets (getf prepared :targets))
+         (descriptor (make-sql-subplan :kind :multi-assignment :prepared prepared)))
+    (unless (= width (length targets))
+      (ereport "42601" "number of columns does not match number of values"))
+    (push descriptor *select-sublinks*)
+    (loop for target in targets
+          for index from 0
+          collect (list :resolved-input
+                        (annotate-expression-collation
+                         (list :subplan descriptor :type (getf target :type)
+                               :typmod (getf target :typmod) :output-index index)
+                         (expr-collation (set-operation-collation-input target)) nil)))))
+
+(defun analyze-ordered-set-input (item scope)
+  (let ((raw (getf item :expr)))
+    (if (eq (first raw) :default)
+        item
+        (list* :resolved-input (analyze-common-type-input raw scope t) item))))
+
+(defun expand-dml-set-sources (items scope)
+  "Resolve SET inputs in SQL order, before coercing them to destination columns."
+  (unless (some (lambda (item) (getf item :row-set-width)) items)
+    (return-from expand-dml-set-sources items))
+  (let ((expanded nil))
+    (loop while items
+          for item = (pop items)
+          for width = (getf item :row-set-width)
+          do (if (null width)
+                 (push (analyze-ordered-set-input item scope) expanded)
+                 (let* ((query (getf item :row-set-query))
+                        (inputs
+                          (if query
+                              (analyze-dml-set-subquery query width scope)
+                              (loop for field in (getf item :row-set-fields)
+                                    append (if (eq (first field) :whole-row)
+                                               (loop for target in (qualified-star-targets (second field) scope)
+                                                     collect (list :resolved-input (getf target :expr)))
+                                               (list (analyze-ordered-set-input (list :expr field) scope)))))))
+                   (unless (= width (length inputs))
+                     (ereport "42601" "number of columns does not match number of values"))
+                   (push (append item (first inputs)) expanded)
+                   (dolist (input (rest inputs))
+                     (push (append (pop items) input) expanded)))))
+    (nreverse expanded)))
+
+(defun analyze-update-inputs (items scope)
+  "Analyze SET inputs before destination columns or subscripts can resolve bare parameters."
+  (loop for item in items
+        for raw = (getf item :expr)
+        unless (eq (first raw) :default)
+          collect (let ((input (getf item :resolved-input :unresolved)))
+                    (cons item (if (eq input :unresolved)
+                                   (analyze-common-type-input raw scope t)
+                                   input)))))
+
+(defun coerce-update-input (item inputs scope column &key subscript-p)
+  (let ((raw (getf item :expr)))
+    (if (eq (first raw) :default)
+        :default
+        (let ((assignment
+                (analyze-subquery-assignment
+                 (or (cdr (assoc item inputs :test #'eq))
+                     (resolve-deferred-query-parameter raw (pg-column-type column) scope))
+                 column :subscript-p subscript-p))
+              (position (getf item :set-position)))
+          (if position
+              (nconc assignment (list :set-position position))
+              assignment)))))
+
+(defun analyze-subscript-assignments (items column scope reference coerce-input)
+  "Build nested assignments over REFERENCE, coercing each source to its destination."
   (when (> (length items) 512)
-    (ereport "54000" "too many assignments to one array column"))
+    (ereport "54000" "too many subscript assignments to one column"))
   (let* ((type (pg-column-type column))
-         (element (sql-array-element-type type))
+         (typmod (pg-column-typmod column))
+         (element (if (eq type :jsonb) :jsonb (sql-array-element-type type)))
          (element-column (copy-pg-column column))
-         (reference (list :column qualifier (pg-column-name column)))
          (base (analyze-expr reference scope)))
     (unless element
-      (ereport "42804" "cannot subscript type ~a because it does not support subscripting" type))
+      (ereport "42804" "cannot subscript type ~a because it does not support subscripting"
+               (sql-type-display-name type)))
     (setf (pg-column-type element-column) element)
     (dolist (item items base)
-      (let ((raw (getf item :expr)) (slice (getf item :slice)))
-        (when (eq (first raw) :default)
-          (ereport "0A000" "DEFAULT for an array element is not supported"))
+      (let ((slice (getf item :slice)))
+        (when (eq (first (getf item :expr)) :default)
+          (ereport "0A000" "cannot set an array element to DEFAULT"))
         (if slice
             (let ((target (analyze-array-slice (list :array-slice reference slice) scope)))
               (setf base (list :array-slice-assign base (third target)
-                               (analyze-subquery-assignment (analyze-expr raw scope) column)
-                               :type type :typmod (pg-column-typmod column))))
+                               (funcall coerce-input item column) :type type :typmod typmod)))
             (let ((target (analyze-array-subscript
                            (list :array-subscript reference (getf item :indices)) scope)))
               (setf base (list :array-assign base (third target)
-                               (analyze-subquery-assignment (analyze-expr raw scope) element-column)
-                               :type type :typmod (pg-column-typmod column)))))))))
+                               (funcall coerce-input item element-column)
+                               :type type :typmod typmod))))))))
+
+(defun analyze-subscript-update-assignments (items inputs column scope qualifier)
+  "Build nested subscript updates while input expressions read the old row."
+  (analyze-subscript-assignments
+   items column scope (list :column qualifier (pg-column-name column))
+   (lambda (item destination)
+     (coerce-update-input item inputs scope destination :subscript-p t))))
 
 (defun constrain-varchar-array-assignment (array typmod)
   "Apply varchar assignment length to every non-NULL element, preserving array bounds."
@@ -75,13 +167,35 @@
           copy)
         array)))
 
+(defun check-bit-assignment-width (value type typmod)
+  "Check the destination width without applying an explicit cast's padding or truncation."
+  (unless (eq value +null+)
+    (ecase type
+      (:bit
+       (unless (= (length value) typmod)
+         (ereport "22026" "bit string length ~d does not match type bit(~d)"
+                  (length value) typmod)))
+      (:varbit
+       (when (> (length value) typmod)
+         (ereport "22001" "bit string too long for type bit varying(~d)" typmod))))))
+
 (defun coerce-dml-assignment-value (input source target typmod &optional interval-literal-p)
   "Apply the destination's assignment rules to an input datum."
   (let ((value (pg.sql-runtime:sql-cast-value input source target
-                                              (if (member target '(:varchar :varchar-array)) -1 typmod)
+                                              (if (member target '(:varchar :varchar-array :bit :bit-array :varbit :varbit-array)) -1 typmod)
                                               interval-literal-p)))
     (cond ((eq value +null+) +null+)
           ((eq target :varchar) (sql-varchar-assignment-value value typmod))
+          ((and (member target '(:bit :varbit)) (plusp typmod))
+           (check-bit-assignment-width value target typmod)
+           value)
+          ((and (member target '(:bit-array :varbit-array)) (plusp typmod))
+           (let ((element-type (sql-array-element-type target)))
+             (loop for item across (sql-array-elements value)
+                   for index from 0
+                   when (zerop (logand index 4095)) do (check-for-interrupts)
+                   do (check-bit-assignment-width item element-type typmod)))
+           value)
           ((and (eq target :varchar-array) (>= typmod 4))
            (constrain-varchar-array-assignment value typmod))
           (t value))))
@@ -114,7 +228,7 @@
                  (setf scope
                        (extend-select-scope
                         scope (make-select-relation
-                               :name (getf ast :table) :alias name :table table
+                               :name (pg-class-name table) :alias name :table table
                                :offset offset :width width)))))
       ;; OLD/NEW remain qualified-only; the current row and sources expand bare *.
       (setf (select-scope-columns scope) columns
@@ -122,7 +236,19 @@
       (unwind-protect
            (progn
              (setf (getf *select-analysis-frame* :kind) :returning)
-             (let ((targets (analyze-targets (getf ast :returning) scope)))
+             (let* ((deferred nil)
+                    (targets
+                      (loop for target in (expand-select-targets (getf ast :returning) scope)
+                            for raw = (getf target :expr)
+                            collect (if (and *query-parameter-types* (not (getf target :type))
+                                             (untyped-query-parameter-p raw))
+                                        (progn
+                                          (push raw deferred)
+                                          (analyze-target target scope
+                                                          (list :parameter (second raw) :type :text :typmod -1)))
+                                        (analyze-expanded-target target scope)))))
+               (dolist (raw (nreverse deferred))
+                 (resolve-deferred-query-parameter raw :text scope))
                (unless targets (ereport "42601" "RETURNING must have at least one column"))
                (when (some (lambda (target)
                              (analyzed-expression-contains-set-p (getf target :expr))) targets)
@@ -133,6 +259,15 @@
 (defvar *dml-returning-spool* nil)
 
 (defvar *dml-returning-receiver* nil)
+
+(defvar *dml-returning-spool-projector* nil
+  "The owned spool and its row projection, scoped to a routine result.")
+
+(defvar *dml-returning-live-receiver* nil
+  "Owned spool and receiver called with NIL for its descriptor, then each row.")
+
+(defvar *dml-returning-spool-limit* nil
+  "The owned spool and maximum retained rows, or NIL for full retention.")
 
 (defun send-dml-returning-description (stream targets)
   ;; Extended Execute sends rows without a RowDescription; clients may Describe
@@ -150,14 +285,19 @@
     (let ((*dml-returning-spool*
             (when targets
               (if borrowed-p *dml-returning-spool* (make-query-row-spool)))))
-      (unwind-protect (funcall function)
+      (unwind-protect
+           (progn
+             (when (and targets (eq (car *dml-returning-live-receiver*) *dml-returning-spool*))
+               (funcall (cdr *dml-returning-live-receiver*) nil targets))
+             (funcall function))
         (unless borrowed-p
           (when *dml-returning-spool*
             (close-query-row-spool *dml-returning-spool*)))))))
 
 (defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()))
   ;; Evaluate against the mutation's row now, while its original snapshot is active.
-  ;; The spool owns a copy until the entire command succeeds.
+  ;; Portals buffer until command completion. A procedural receiver keeps rows
+  ;; already emitted if the statement later fails and its caller catches the error.
   (when targets
     (let* ((width (length values))
            (nulls (make-array width :initial-element +null+))
@@ -165,7 +305,18 @@
            (row (call-with-dml-expression-evaluation
                  (lambda () (make-select-result-row environment nil targets)))))
       (if *dml-returning-spool*
-          (query-row-spool-append *dml-returning-spool* (copy-query-sort-value (car row)))
+          (if (eq (car *dml-returning-live-receiver*) *dml-returning-spool*)
+              (funcall (cdr *dml-returning-live-receiver*) (car row) targets)
+              (let ((projector (when (eq (car *dml-returning-spool-projector*) *dml-returning-spool*)
+                                 (cdr *dml-returning-spool-projector*))))
+                (unless (and (eq (car *dml-returning-spool-limit*) *dml-returning-spool*)
+                             (>= (query-row-spool-count *dml-returning-spool*)
+                                 (cdr *dml-returning-spool-limit*)))
+                  (query-row-spool-append
+                   *dml-returning-spool*
+                   (if projector
+                       (funcall projector (car row) targets)
+                       (copy-query-sort-value (car row)))))))
           (send-select-row stream row targets)))))
 
 (defvar *dml-statement-observation* nil
@@ -184,7 +335,7 @@
     ;; portal later reports its own per-fetch count; without a receiver, publish
     ;; rows and the command tag here. The caller owns cleanup on errors.
     (when *dml-returning-receiver*
-      (funcall *dml-returning-receiver* *dml-returning-spool* targets tag)
+      (funcall *dml-returning-receiver* *dml-returning-spool* targets tag row-count)
       (return-from finish-dml-command (values)))
     (unless *select-suppress-description*
       (send-row-description stream (mapcar #'target->result-column targets)))
@@ -193,12 +344,249 @@
                            (declare (ignore index))
                            (check-for-interrupts)
                            (send-select-row stream (cons values values) targets))))
-  (send-command-complete stream tag))
+  (values (send-command-complete stream tag) row-count))
 
-(defun analyze-dml-subqueries (ast)
+(defun refresh-dml-catalog-bindings (target)
+  "Accept catalog changes for newly opened modes before validating prepared literals."
+  (let* ((bindings *prepared-routine-bindings*)
+         (relations (and bindings (prepared-routine-bindings-relations bindings)))
+         (held-p (and relations (gethash target relations)
+                      (prepared-virtual-relation-reads-held-p bindings)
+                      (loop for reference being the hash-keys of relations using (hash-value observation)
+                            always (if (eql reference target)
+                                       (transaction-relation-access-held-p
+                                        (pg-class-relfilenode (car observation)) t)
+                                       (transaction-select-relation-held-p (car observation)))))))
+    (unless held-p (accept-relation-catalog-changes))
+    (refresh-prepared-routine-bindings)
+    (and held-p (eq bindings *prepared-routine-bindings*))))
+
+(defun analyze-insert-select-assignment (target column slot scope set-operation-p &key subscript-p)
+  "Apply destination coercion while preserving the source projection's parameter semantics."
+  (let* ((output (getf target :expr))
+         (parameter (pending-common-type-parameter output))
+         (type (pg-column-type column)))
+    ;; A projected CollateExpr remains UNKNOWN in C; assignment can
+    ;; supply an I/O conversion only when the destination is a string.
+    (when (and (not set-operation-p)
+               (eq (first output) :const)
+               (getf (cddr output) :pending-collated-arm-occurrence)
+               (not (eq (sql-type-category type) :string)))
+      (ereport "XX000" "failed to find conversion function from unknown to ~a"
+               (sql-type-display-name type)))
+    (analyze-subquery-assignment
+     (cond (parameter (resolve-deferred-query-parameter parameter type scope))
+           ((in-unknown-constant-p output) (copy-tree output))
+           (t (projected-target-ref target slot)))
+     column :subscript-p subscript-p)))
+
+(defun group-insert-column-targets (table targets)
+  "Group input slots by attribute, preserving the order of partial assignments."
+  (let ((groups nil))
+    (loop for target in targets for slot from 0
+          for name = (getf target :column)
+          for column = (resolve-column-or-error table name)
+          for attnum = (pg-column-attnum column)
+          for group = (assoc attnum groups)
+          for partial = (or (getf target :slice) (getf target :indices) (getf target :field))
+          do (when (and group (or (not partial) (not (second (second group)))))
+               (ereport "42701" "column \"~a\" specified more than once" name))
+             (let ((entry (list* slot partial (copy-list target))))
+               (if group
+                   (push entry (cdr group))
+                   (push (list attnum entry) groups))))
+    (loop for group in (nreverse groups)
+          collect (cons (car group) (nreverse (cdr group))))))
+
+(defun reject-dml-field-assignment (field column raw)
+  "Report assignment to a field of an admitted scalar storage type."
+  (when (eq (first raw) :default)
+    (ereport "0A000" "cannot set a subfield to DEFAULT"))
+  (ereport "42804" "cannot assign to field \"~a\" of column \"~a\" because its type ~a is not a composite type"
+           field (pg-column-name column) (sql-type-display-name (pg-column-type column))))
+
+(defun analyze-indirect-insert-row (groups columns scope inputs coerce-input &optional raw-row)
+  "Make one assignment per physical column, starting partial writes from SQL NULL."
+  (loop for (attnum . entries) in groups
+        for column = (aref columns (1- attnum))
+        do (dolist (entry entries)
+             (let ((field (getf (cddr entry) :field)))
+               (when field
+                 (reject-dml-field-assignment field column (when raw-row (aref raw-row (car entry)))))))
+        collect
+        (labels ((coerce-entry (slot destination partial-p)
+                   (funcall coerce-input (aref inputs slot) destination slot partial-p)))
+          (if (second (first entries))
+              (analyze-subscript-assignments
+               (loop for entry in entries for slot = (car entry)
+                     collect (list* :input-slot slot :expr (when raw-row (aref raw-row slot))
+                                    (cddr entry)))
+               column scope (list :cast (list :const +null+) (pg-column-type column)
+                                  (pg-column-typmod column))
+               (lambda (item destination)
+                 (coerce-entry (getf item :input-slot) destination t)))
+              (coerce-entry (caar entries) column nil)))))
+
+(defun analyze-indirect-insert-values (rows width groups columns scope)
+  (let ((materialize-p (cdr rows)) (input-rows nil))
+    (values
+     (loop for row in rows
+           collect
+           (progn
+             (unless (= (length row) width)
+               (ereport "42601" "VALUES lists must all be the same length"))
+             (let* ((raw (coerce row 'vector))
+                    (inputs (map 'vector (lambda (form)
+                                           (unless (eq (first form) :default)
+                                             (analyze-common-type-input form scope t)))
+                                 raw))
+                    (input-row (when materialize-p (make-array width))))
+               (when input-row (push input-row input-rows))
+               (analyze-indirect-insert-row
+                groups columns scope inputs
+                (lambda (input column slot partial-p)
+                  (let* ((form (aref raw slot))
+                         (type (pg-column-type column))
+                         (expression
+                           (if (eq (first form) :default)
+                               :default
+                               (analyze-subquery-assignment
+                                (or input (resolve-deferred-query-parameter form type scope))
+                                column :subscript-p partial-p))))
+                    (if input-row
+                        (progn
+                          (setf (aref input-row slot) (cons column expression))
+                          (list :col (1+ slot) :type type :typmod (pg-column-typmod column)))
+                        expression)))
+                raw))))
+     (nreverse input-rows))))
+
+(defun analyze-indirect-insert (ast table columns scope)
+  "Prepare scatter assignments for INSERT's explicit input columns."
+  (let* ((column-targets (getf ast :column-targets))
+         (width (length column-targets))
+         (groups (group-insert-column-targets table column-targets))
+         (attnums (mapcar #'car groups)))
+    (flet ((check-width (count)
+             (unless (= count width)
+               (ereport "42601" "INSERT has mismatched target and expression counts"))))
+      (if (getf ast :source)
+          (let* ((source (prepare-select-internal
+                          (list* :defer-set-output t (getf ast :source)) nil))
+                 (outputs (coerce (getf source :targets) 'vector)))
+            (check-width (length outputs))
+            (values attnums nil source
+                    (mapcar (lambda (expr) (list :expr expr))
+                            (analyze-indirect-insert-row
+                             groups columns scope outputs
+                             (lambda (target column slot partial-p)
+                               (analyze-insert-select-assignment
+                                target column (1+ slot) scope (getf source :set-operation)
+                                :subscript-p partial-p))))))
+          (let ((rows (getf ast :rows)))
+            (check-width (length (first rows)))
+            (multiple-value-bind (assignments inputs)
+                (analyze-indirect-insert-values rows width groups columns scope)
+              (values attnums assignments nil nil inputs)))))))
+
+(defun analyze-dml-update-assignments (items table scope qualifier &optional (scope-table table))
+  "Group SET targets by column and retain source order within each group."
+  (let* ((multi-query-p (some (lambda (item) (getf item :row-set-query)) items))
+         (expanded (expand-dml-set-sources items scope))
+         ;; Deparsing needs the original order when column grouping separates
+         ;; array writes from other targets of the same subquery.
+         (items (if multi-query-p
+                    (loop for item in expanded for position from 0
+                          collect (list* :set-position position item))
+                    expanded))
+         (groups nil)
+         (inputs (analyze-update-inputs items scope)))
+    (dolist (item items)
+      (let* ((name (getf item :column))
+             (group (assoc name groups :test #'equal))
+             (field (getf item :field)))
+        (when field
+          (let ((column (or (find-column table name)
+                            (ereport "42703" "column \"~a\" of relation \"~a\" does not exist"
+                                     name (pg-class-name table)
+                                     :hint (when (equal name qualifier)
+                                             "SET target columns cannot be qualified with the relation name.")))))
+            (reject-dml-field-assignment field column (getf item :expr))))
+        (if group (push item (cdr group))
+            (push (cons name (list item)) groups))))
+    (loop for (name . reversed) in (nreverse groups)
+          for column = (resolve-column-or-error table name)
+          for assignments = (nreverse reversed)
+          collect
+          (cons column
+                (cond ((every (lambda (item) (or (getf item :indices) (getf item :slice)))
+                              assignments)
+                       (analyze-subscript-update-assignments
+                        assignments inputs
+                        (aref (pg-class-columns scope-table) (1- (pg-column-attnum column)))
+                        scope qualifier))
+                      ((cdr assignments)
+                       (ereport "42601" "multiple assignments to same column \"~a\"" name))
+                      (t (coerce-update-input (first assignments) inputs scope column)))))))
+
+(defun bound-routine-dml-scope-table (reference table)
+  "Expose stored column names without changing the physical DML row width."
+  (if (view-relation-reference-p reference)
+      (let* ((scope-table (copy-pg-class table))
+             (attributes (view-relation-reference-attributes reference)))
+        (setf (pg-class-columns scope-table)
+              (map 'vector
+                   (lambda (column)
+                     (let ((copy (copy-pg-column column))
+                           (attribute (assoc (pg-column-attnum column) attributes)))
+                       (if attribute
+                           (setf (pg-column-name copy) (second attribute))
+                           (setf (pg-column-dropped-p copy) t))
+                       copy))
+                   (pg-class-columns table)))
+        scope-table)
+      table))
+
+(defun resolve-bound-routine-dml-targets (ast table)
+  "Use current names for assignment slots bound to definition-time attribute numbers."
+  (let ((reference (getf ast :table)))
+    (unless (view-relation-reference-p reference)
+      (return-from resolve-bound-routine-dml-targets ast))
+    (let ((attributes (view-relation-reference-attributes reference))
+          (columns (pg-class-columns table)))
+      (labels ((current-name (name)
+                 (let ((attribute (find name attributes :test #'equal :key #'second)))
+                   (unless attribute
+                     (ereport "XX000" "unbound stored routine assignment column ~s" name))
+                   (pg-column-name (aref columns (1- (first attribute))))))
+               (remap-assignments (items)
+                 (mapcar (lambda (item)
+                           (let ((copy (copy-list item)))
+                             (setf (getf copy :column) (current-name (getf item :column)))
+                             copy))
+                         items)))
+        (let ((copy (copy-list ast)))
+          (when (getf ast :columns)
+            (setf (getf copy :columns)
+                  (unless (getf ast :default-values)
+                    (mapcar #'current-name (getf ast :columns)))))
+          (dolist (key '(:column-targets :sets))
+            (when (getf ast key)
+              (setf (getf copy key) (remap-assignments (getf ast key)))))
+          (when (getf (getf ast :on-conflict) :sets)
+            (let ((conflict (copy-list (getf ast :on-conflict))))
+              (setf (getf conflict :sets) (remap-assignments (getf conflict :sets))
+                    (getf copy :on-conflict) conflict)))
+          copy)))))
+
+(defun analyze-dml-subqueries (ast &key deparse-p)
   (let ((prepared
           (with-write-lock
-            (let* ((table (resolve-table-or-error (getf ast :table)))
+            (let* ((*reuse-prepared-select-relation-locks-p*
+                     (unless deparse-p (refresh-dml-catalog-bindings (getf ast :table))))
+                   (table (resolve-table-or-error (getf ast :table)))
+                   (scope-table (bound-routine-dml-scope-table (getf ast :table) table))
+                   (ast (resolve-bound-routine-dml-targets ast table))
                    (columns (pg-class-columns table))
                    (*select-outer-scope* nil)
                    (*select-cte-environment* nil)
@@ -214,25 +602,30 @@
                    (*inside-aggregate-input-p* nil)
                    (*aggregate-order-mode* nil)
                    (base-scope (if (eq (getf ast :type) :insert) (make-select-scope)
-                                   (make-base-select-scope (getf ast :table) (getf ast :alias) table)))
+                                   (make-base-select-scope (getf ast :table) (getf ast :alias) scope-table table)))
                    (dml-source (when (getf ast :dml-source)
                                  (prepare-dml-source (getf ast :dml-source) base-scope)))
                    (scope (extend-dml-source-scope base-scope dml-source (length columns)))
                    (rows nil) (sets nil) (attnums nil) (targets nil)
-                   (source nil) (source-assignments nil)
+                   (source nil) (source-assignments nil) (indirect-input-rows nil)
                    (where (when (getf ast :where)
-                            (coerce-boolean-expression (analyze-expr (getf ast :where) scope) "WHERE"))))
-              (labels ((assignment (raw column)
-                         (let ((expression (if (eq (first raw) :default) :default
-                                               (analyze-subquery-assignment (analyze-expr raw scope) column))))
-                           (push (list :expr expression) targets)
-                           expression))
-                       (check-arity (width explicit)
+                            (analyze-boolean-operand (getf ast :where) scope "WHERE")))
+                   (update-returning (when (eq (getf ast :type) :update)
+                                       (prepare-dml-returning ast scope-table dml-source))))
+              (labels ((check-arity (width explicit)
                          (when (or (> width (length attnums))
                                    (and explicit (< width (length attnums))))
                            (ereport "42601" "INSERT has mismatched target and expression counts"))
                          (unless explicit (setf attnums (subseq attnums 0 width)))))
-                (when (eq (getf ast :type) :insert)
+                (when (getf ast :column-targets)
+                  (multiple-value-setq (attnums rows source source-assignments indirect-input-rows)
+                    (analyze-indirect-insert ast table columns scope))
+                  (dolist (item source-assignments) (push item targets))
+                  (dolist (row indirect-input-rows)
+                    (loop for cell across row do (push (list :expr (cdr cell)) targets)))
+                  (dolist (row rows)
+                    (dolist (expression row) (push (list :expr expression) targets))))
+                (when (and (eq (getf ast :type) :insert) (not (getf ast :column-targets)))
                   (let ((names (getf ast :columns)))
                     (when (and names (/= (length names)
                                          (length (remove-duplicates names :test #'string=))))
@@ -244,16 +637,17 @@
                                               collect (pg-column-attnum column))))
                     (cond
                       ((getf ast :source)
-                       (setf source (prepare-select-internal (getf ast :source) nil))
+                       (setf source (prepare-select-internal
+                                     (list* :defer-set-output t (getf ast :source)) nil))
                        (let ((outputs (getf source :targets)))
                          (check-arity (length outputs) names)
                          (setf source-assignments
                                (loop for target in outputs for attnum in attnums for slot from 1
-                                     for expression = (if (in-unknown-constant-p (getf target :expr))
-                                                          (copy-tree (getf target :expr))
-                                                          (projected-target-ref target slot))
-                                     for item = (list :expr (analyze-subquery-assignment expression
-                                                                                         (aref columns (1- attnum))))
+                                     for column = (aref columns (1- attnum))
+                                     for item = (list :expr
+                                                      (analyze-insert-select-assignment
+                                                       target column slot scope
+                                                       (getf source :set-operation)))
                                      do (push item targets)
                                      collect item))))
                       ((getf ast :default-values) (setf rows (list nil) attnums nil))
@@ -264,31 +658,20 @@
                                (mapcar (lambda (row)
                                          (unless (= (length row) width)
                                            (ereport "42601" "VALUES lists must all be the same length"))
-                                         (loop for raw in row for attnum in attnums
-                                               collect (assignment raw (aref columns (1- attnum)))))
+                                         (let ((expressions (analyze-insert-values-row row attnums columns scope)))
+                                             (dolist (expression expressions)
+                                               (push (list :expr expression) targets))
+                                             expressions))
                                        raw-rows)))))))
-                (let ((groups nil))
-                  (dolist (item (getf ast :sets))
-                    (let* ((name (getf item :column))
-                           (group (assoc name groups :test #'equal)))
-                      (if group (push item (cdr group))
-                          (push (cons name (list item)) groups))))
-                  (setf sets
-                        (mapcar (lambda (group)
-                                  (let* ((column (resolve-column-or-error table (car group)))
-                                         (items (nreverse (cdr group))))
-                                    (cond
-                                      ((every (lambda (item) (or (getf item :indices) (getf item :slice))) items)
-                                       (let ((expression (analyze-array-update-assignments items column scope (or (getf ast :alias) (getf ast :table)))))
-                                         (push (list :expr expression) targets)
-                                         (cons column expression)))
-                                      ((cdr items) (ereport "42601" "multiple assignments to same column"))
-                                      (t (cons column (assignment (getf (first items) :expr) column))))))
-                                (nreverse groups)))))
+                (setf sets (analyze-dml-update-assignments
+                            (getf ast :sets) table scope (or (getf ast :alias) (pg-class-name table)) scope-table))
+                (dolist (assignment sets) (push (list :expr (cdr assignment)) targets)))
               (let* ((conflict (when (getf ast :on-conflict)
                                  (progn (setf (getf *select-analysis-frame* :kind) :on-conflict)
-                                        (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias)))))
-                     (returning (prepare-dml-returning ast table dml-source)))
+                                        (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias) scope-table))))
+                     (returning (if (eq (getf ast :type) :update)
+                                    update-returning
+                                    (prepare-dml-returning ast scope-table dml-source))))
                 (list :dml-type (getf ast :type) :ctes definitions :sublinks (nreverse *select-sublinks*) :table table :columns columns :scope scope
                       :source-relations (loop for child in (list source dml-source)
                                               when child collect (list :subquery-prepared child))
@@ -297,9 +680,68 @@
                       :returning returning :conflict conflict
                       :rows rows :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item)))) :attnums attnums
                       :insert-source source :insert-source-plan nil :source-assignments source-assignments
+                      :indirect-input-rows indirect-input-rows
                       :dml-source dml-source :dml-source-plan nil :dml-one-time-quals nil :dml-row-where nil))))))
     (clear-query-analysis-contexts prepared)
-    (prepare-dml-column-defaults prepared ast)))
+    (if deparse-p prepared (prepare-dml-column-defaults prepared ast))))
+
+(defun analyze-bound-routine-dml (statement)
+  "Bind the mutation target and all referenced query objects at routine definition time."
+  (multiple-value-bind (prepared bound relations attributes sequences routines)
+      (analyze-persistent-query statement :sql-routine-body
+                                #'analyze-dml-subqueries #'routine-dml-attribute-dependencies)
+    (let* ((table (getf prepared :table))
+           (oid (pg-class-oid table))
+           (columns (pg-class-columns table))
+           (target-attributes
+             (loop for (relation attnum) in attributes
+                   for column = (when (= oid relation) (aref columns (1- attnum)))
+                   when column collect (list attnum (pg-column-name column) (pg-column-type column)
+                                 (pg-column-typmod column)))))
+      (setf (getf bound :table)
+            (make-view-relation-reference :oid oid :name (sql-relation-base-name (getf bound :table))
+                                          :attributes target-attributes))
+      (unless (getf bound :alias)
+        (setf (getf bound :alias) (sql-relation-base-name (getf bound :table))))
+      ;; The input slots of an implicit INSERT are fixed at definition time.
+      (when (and (eq (getf bound :type) :insert) (null (getf bound :columns)))
+        (setf (getf bound :columns)
+              (mapcar (lambda (attnum) (pg-column-name (aref columns (1- attnum))))
+                      (getf prepared :attnums))))
+      (values prepared bound (adjoin oid relations :test #'eql) attributes sequences routines))))
+
+(defun routine-dml-attribute-dependencies (prepared)
+  "Collect read and written column identities for a stored DML statement."
+  (let* ((oid (pg-class-oid (getf prepared :table)))
+         (target-attnums (append (getf prepared :attnums)
+                                (getf (getf prepared :conflict) :inference-columns)
+                         (mapcar (lambda (item) (pg-column-attnum (car item))) (getf prepared :sets))
+                         (mapcar (lambda (item) (pg-column-attnum (car item)))
+                                 (getf (getf prepared :conflict) :sets)))))
+    ;; The joined DML source projects every input slot for execution. The
+    ;; enclosing DML expressions identify the slots the SQL actually reads.
+    (let ((source (getf prepared :dml-source))
+          (predicate (getf (getf prepared :conflict) :arbiter-predicate)))
+      (when (or source predicate)
+        (setf prepared (copy-list prepared)))
+      (when predicate
+        (setf (getf prepared :targets)
+              (cons (list :expr predicate) (getf prepared :targets))))
+      (when source
+        (setf (getf prepared :source-relations)
+              (mapcar (lambda (relation)
+                        (if (eq source (getf relation :subquery-prepared))
+                            (let ((query (copy-list source)))
+                              (setf (getf query :targets) nil)
+                              (list :subquery-prepared query))
+                            relation))
+                      (getf prepared :source-relations)))))
+    (remove-duplicates
+     (append (loop for attnum in target-attnums
+                   for column = (aref (getf prepared :columns) (1- attnum))
+                   collect (list oid attnum (pg-column-type column) (or (pg-column-typmod column) -1)))
+             (view-query-attribute-dependencies prepared t))
+     :test #'equal)))
 
 (defun plan-dml-subqueries (prepared)
   (plan-query-ctes prepared)
@@ -308,7 +750,13 @@
           (plan-prepared-select (getf prepared :insert-source))))
   (when (getf prepared :dml-source)
     (setf (getf prepared :dml-source-plan) (plan-prepared-select (getf prepared :dml-source))))
-  (plan-expression-subqueries prepared)
+  (let ((assignments (remove-if-not (lambda (descriptor)
+                                       (eq (sql-subplan-kind descriptor) :multi-assignment))
+                                     (getf prepared :sublinks))))
+    (plan-expression-subqueries prepared)
+    (when assignments
+      (setf (getf prepared :correlated-set-subplans)
+            (remove-if-not #'sql-subplan-depths assignments))))
   (prepare-joined-dml-qualifications prepared))
 
 (defun prepare-dml-subqueries (ast)
@@ -437,7 +885,7 @@
        (list relfilenode)
        (append target-toast-nodes
                (select-relation-reader-relfilenodes relations)
-               (mapcan #'catalog-relation-storage-nodes counterparts)
+               (remove relfilenode (mapcan #'catalog-relation-storage-nodes counterparts) :test #'=)
                (mapcar #'pg-index-relfilenode indexes))
        xid)
       (when (or counterparts indexes)
@@ -465,6 +913,8 @@
                     (query-plan-index-relfilenodes
                      (%make-query-plan :physical '(:result)) relations)))))
 
+(defvar *correlated-set-subplans* nil)
+
 (defun call-with-dml-subqueries (prepared function)
   (multiple-value-bind (table relfilenode xid relations domain)
       (register-dml-subquery-relations prepared)
@@ -473,6 +923,7 @@
           (*subquery-result-cache* (make-hash-table :test #'eq))
           (*subquery-registered-relations* relations)
           (*subquery-outer-frames* nil)
+          (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
           (*iterator-index-scan-domain-p* t)
           (*select-index-scans* *select-index-scans*))
       (call-with-query-cte-execution
@@ -508,10 +959,16 @@
 (defun subquery-update-values (table sets old &optional (environment old))
   "Evaluate typed assignments against one old row, preserving compatible datum origins.
 Assignment evaluation already coerces to the destination typmod and checks origin bytes."
-  (let* ((columns (pg-class-columns table))
+  (let* ((*multi-assignment-row-results* nil)
+         (columns (pg-class-columns table))
          (new (copy-seq old))
          (compressed (make-array (length columns) :initial-element nil))
          (descriptors (make-array (length columns) :initial-element nil)))
+    ;; Correlated multi-output producers run in projection setup. Initplans
+    ;; remain lazy so an uncorrelated source uses the statement cache.
+    (dolist (subplan *correlated-set-subplans*)
+      (push (cons subplan (eval-subquery-expression subplan environment))
+            *multi-assignment-row-results*))
     (dolist (assignment sets)
       (let* ((column (car assignment))
              (expression (cdr assignment))
@@ -628,32 +1085,71 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                               (funcall inserted nil nil block offnum cid)))
                  (dolist (expressions chunk) (funcall scalar expressions nil))))))
 
-(defun exec-insert-subqueries (stream ast)
-  (let ((*datum-origin-capture* nil) (*query-row-origins* nil)
-                                     (prepared (dml-execution-preparation ast)))
+(defun map-insert-values-rows (prepared insert-row)
+  "Evaluate multirow indirect inputs before applying bounds or grouping by attribute."
+  (let ((rows (getf prepared :rows)))
+    (if (getf prepared :indirect-input-rows)
+        (loop for row in rows for inputs in (getf prepared :indirect-input-rows)
+              do (check-for-interrupts)
+                 (funcall insert-row row
+                          (call-with-dml-expression-evaluation
+                           (lambda ()
+                             (map 'vector (lambda (cell)
+                                            (if (eq (cdr cell) :default)
+                                                (coerce-dml-column-default (car cell))
+                                                (eval-expr (cdr cell) nil)))
+                                  inputs)))))
+        (dolist (row rows) (funcall insert-row row nil)))))
+
+(defun map-insert-select-rows (source prepared relfilenode insert-row)
+  "Stream the SELECT projection under its snapshot into the target relation."
+  (let* ((relations (subquery-registered-relations source))
+         (expressions (mapcar (lambda (target) (getf target :expr))
+                              (getf prepared :source-assignments)))
+         (*datum-origin-capture* (simple-datum-origin-plan-p (query-plan-physical source) relations))
+         (*query-row-origins* nil)
+         (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
+         (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
+    (map-query-plan-rows source relations
+                         (lambda (row) (funcall insert-row expressions (car row))))))
+
+(defun exec-insert-subqueries-body (stream ast)
+  ;; Successive rows can reuse retired copies without changing any page
+  ;; borrowed by another reader or still owned by WAL.
+  (let ((*wal-dirty-page-recycle-pool*
+          (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
+        (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
+        (*datum-origin-capture* nil) (*query-row-origins* nil)
+        (prepared (dml-execution-preparation ast)))
     (call-with-dml-subqueries
      prepared
      (lambda (table rel xid)
-       (let ((columns (getf prepared :columns)) (count 0)
-                                                (state (make-hash-table :test #'equal))
-                                                (returning (getf prepared :returning))
-                                                (key-references nil)
-                                                (child-probes (prepare-child-foreign-key-probes table))
-                                                (key-changes nil)
-                                                (parent-references (when (eq :update (getf (getf prepared :conflict) :action))
-                                                                     (referencing-foreign-keys table))))
+       (let* ((columns (getf prepared :columns))
+              (count 0)
+              (updated 0)
+              (state (make-hash-table :test #'equal))
+              (returning (getf prepared :returning))
+              (key-references nil)
+              (child-probes (prepare-child-foreign-key-probes table))
+              (key-changes nil)
+              (collect-conflict-origins (eq :update (getf (getf prepared :conflict) :action)))
+              (parent-references (when collect-conflict-origins (referencing-foreign-keys table))))
          (send-dml-returning-description stream returning)
          (labels
              ((insert-row (expressions environment)
                 (check-for-interrupts)
-                (let ((compressed (make-array (length columns) :initial-element nil))
-                      (datum-origins (make-array (length columns) :initial-element nil)))
+                (let (compressed datum-origins)
                   (flet ((eval-assignment (expression column)
-                           (multiple-value-bind (value origin descriptor datum-origin)
+                           (multiple-value-bind (value compression descriptor datum-origin)
                                (eval-dml-assignment-with-origin expression environment column)
                              (declare (ignore descriptor))
-                             (setf (aref compressed (1- (pg-column-attnum column))) origin
-                                   (aref datum-origins (1- (pg-column-attnum column))) datum-origin)
+                             (when compression
+                               (unless compressed (setf compressed (make-array (length columns) :initial-element nil)))
+                               (setf (aref compressed (1- (pg-column-attnum column))) compression))
+                             (when (and collect-conflict-origins datum-origin)
+                               (unless datum-origins
+                                  (setf datum-origins (make-array (length columns) :initial-element nil)))
+                               (setf (aref datum-origins (1- (pg-column-attnum column))) datum-origin))
                              value)))
                     (let ((values
                             (call-with-dml-expression-evaluation
@@ -662,7 +1158,8 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                                      ;; Multi-row VALUES evaluates supplied expressions in source order
                                      ;; before omitted defaults in physical attribute order.
                                      (source-values
-                                       (when (cdr (getf prepared :rows))
+                                       (when (and (cdr (getf prepared :rows))
+                                                   (null (getf prepared :indirect-input-rows)))
                                          (coerce
                                           (loop for expression in expressions
                                                 for attnum in (getf prepared :attnums)
@@ -697,6 +1194,7 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                                                          :publication-selection publications)
                                 (values :insert values nil nil block off)))
                         (unless (eq action :nothing)
+                          (when (eq action :update) (incf updated))
                           (setf key-changes (nreconc parent-changes key-changes))
                           (when child-probes
                             (setf key-references
@@ -710,14 +1208,7 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
            ;; including when source and target are the same relation.
            (let ((source (getf prepared :insert-source-plan)))
              (if source
-                 (let ((*datum-origin-capture* (simple-datum-origin-plan-p (query-plan-physical source) (subquery-registered-relations source)))
-                       (*query-row-origins* nil))
-                   (map-query-plan-rows
-                    source (subquery-registered-relations source)
-                    (lambda (row)
-                      (insert-row (mapcar (lambda (target) (getf target :expr))
-                                          (getf prepared :source-assignments))
-                                  (car row)))))
+                 (map-insert-select-rows source prepared rel #'insert-row)
                  (let ((*datum-origin-capture* t))
                    (if (literal-heap-insert-p prepared table xid)
                        (insert-literal-heap-batches
@@ -730,10 +1221,14 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                                          key-references)))
                           (incf count))
                         (not (null child-probes)))
-                       (dolist (row (getf prepared :rows)) (insert-row row nil)))))))
+                       (map-insert-values-rows prepared #'insert-row))))))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)
+         (note-maintenance-changes rel (- count updated) updated 0)
          (finish-dml-command stream returning (format nil "INSERT 0 ~a" count) count))))))
+
+(defun exec-insert-subqueries (stream ast)
+  (call-with-maintenance-statement (lambda () (exec-insert-subqueries-body stream ast))))
 
 (defun delete-cascade-candidates (prepared table relfilenode xid scalar)
   "Delete leaf cascade rows in bounded page batches, rechecking conflicts with SCALAR."
@@ -777,19 +1272,48 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
   (when (and crosscheck (not (htup-visible-p tuple crosscheck)))
     (ereport "40001" "could not serialize access due to concurrent update")))
 
+(defun simple-delete-toast-demand (prepared table where)
+  "Keep external columns outside a simple DELETE predicate as physical pointers."
+  (unless (or (getf prepared :dml-source) (getf prepared :dml-source-plan)
+              (getf prepared :ctes) (getf prepared :sublinks)
+              (getf prepared :dml-one-time-quals) (getf prepared :returning)
+              (not (pg-class-toast table)))
+    (let ((slots nil)
+          (width (length (pg-class-columns table))))
+      (when (or (null where)
+                (walk-toast-demand-expression
+                 where (lambda (slot)
+                         (when (and (integerp slot) (<= 1 slot width))
+                           (pushnew slot slots)
+                           t))
+                 :update))
+        (when (< (length slots) width) (cons table slots))))))
+
 (defun exec-delete-subqueries (stream ast &optional cascade-p crosscheck)
   (let* ((prepared (dml-execution-preparation ast))
          (where (or (getf prepared :dml-row-where) (getf prepared :where))))
     (call-with-dml-subqueries
      prepared
      (lambda (table rel xid)
-       (let ((columns (getf prepared :columns))
+       (let* ((columns (getf prepared :columns))
              (count 0)
              (references (referencing-foreign-keys table))
+             (toast-demand (unless (or references crosscheck)
+                             (simple-delete-toast-demand prepared table where)))
              (prepared-changes nil)
              (key-changes nil))
          (send-dml-returning-description stream (getf prepared :returning))
-         (flet ((delete-candidate (candidate source environment modified-p)
+         (labels ((evaluation-tuple (tuple)
+                    ;; Heap deletion still needs the original physical TOAST pointers.
+                    (if (pg-class-toast table)
+                        (let ((copy (copy-htup tuple)))
+                          (setf (htup-values copy) (copy-seq (htup-values tuple))
+                                (htup-origins copy) (copy-seq (htup-origins tuple))
+                                (htup-physical-compressed copy)
+                                (copy-seq (htup-physical-compressed tuple)))
+                          copy)
+                        tuple))
+                  (delete-candidate (candidate source environment modified-p)
                   (declare (ignore environment))
                   (check-for-interrupts)
                   (detach-select-index-scans)
@@ -802,26 +1326,34 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                          ;; Recheck the latest target with the original matched source, like
                          ;; EPQ's nonlocking source rowmarks.
                          (lambda (tuple)
-                           (materialize-select-tuple table tuple *current-snapshot*)
-                           (call-with-dml-expression-evaluation
-                            (lambda ()
-                              (or (null where)
-                                  (true-p (eval-expr where (concatenate 'vector (htup-values tuple) source)))))))
+                           (let ((evaluation (evaluation-tuple tuple)))
+                             (materialize-select-tuple
+                              table evaluation *current-snapshot* :demand toast-demand
+                              :retain-external-p (not (null toast-demand)))
+                             (call-with-dml-expression-evaluation
+                              (lambda ()
+                                (or (null where)
+                                    (true-p (eval-expr
+                                             where (concatenate 'vector (htup-values evaluation) source))))))))
                          (lambda () (logical-capture-publications (list table) :delete))
                          t candidate
                          (when (or references crosscheck)
                            (lambda (tuple)
                              (check-foreign-key-action-snapshot tuple crosscheck)
                              (when references
-                               (setf prepared-changes (lock-foreign-key-parent-change table references tuple))))))
+                               (setf prepared-changes
+                                     (lock-foreign-key-parent-change table references
+                                                                     (evaluation-tuple tuple)))))))
                       (declare (ignore block off))
                       (check-heapam-write-status status)
                       (when deleted
                         (setf key-changes (nreconc prepared-changes key-changes))
                         (delete-tuple-toast-values table tuple xid (backend-command-id *backend*))
-                        (materialize-select-tuple table tuple *current-snapshot*)
-                        (logical-note-row-change :delete table :old-values (htup-values tuple)
-                                                 :publication-selection publications)
+                        (when (or (null toast-demand)
+                                  (logical-note-xid-mutation-needs-capture-p xid))
+                          (materialize-select-tuple table tuple *current-snapshot*)
+                          (logical-note-row-change :delete table :old-values (htup-values tuple)
+                                                   :publication-selection publications))
                         (emit-dml-returning stream (getf prepared :returning) (htup-values tuple)
                                             :old-values (htup-values tuple) :new-values nil :source-values source)
                         (incf count))
@@ -830,8 +1362,9 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                     (not (logical-capture-xid-needed-p xid)))
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
-               (stream-joined-dml-candidates prepared table #'delete-candidate)))
+               (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
+         (note-maintenance-changes rel 0 0 count)
          (finish-dml-command stream (getf prepared :returning) (format nil "DELETE ~a" count) count))))))
 
 (defun simple-update-toast-demand (prepared table xid)
@@ -947,7 +1480,7 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
              (htup-values (materialize-select-tuple table (make-htup :values values) snapshot))))))
       (values block off))))
 
-(defun exec-update-subqueries (stream ast &optional crosscheck)
+(defun exec-update-subqueries-body (stream ast &optional crosscheck)
   (let* ((*datum-origin-capture* t)
          (*query-row-origins* nil)
          (prepared (dml-execution-preparation ast))
@@ -1021,4 +1554,8 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
           toast-demand)
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)
+         (note-maintenance-changes rel 0 count 0)
          (finish-dml-command stream (getf prepared :returning) (format nil "UPDATE ~a" count) count))))))
+
+(defun exec-update-subqueries (stream ast &optional crosscheck)
+  (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck))))

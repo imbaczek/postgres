@@ -11,6 +11,8 @@
   range
   selectivity)
 
+(defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p)
+
 (defun where-conjuncts (where)
   "Return WHERE's top-level AND terms in source order."
   (if (and where (eq (first where) :and))
@@ -49,14 +51,19 @@
   (and (not (eq value +null+))
        (case type
          ((:int2 :int4 :int8 :date :time :timestamp :timestamptz) (integerp value))
+         ((:pg-lsn :xid8 :oid8) (typep value '(unsigned-byte 64)))
          (:numeric (sql-numeric-p value))
          (:interval (sql-interval-p value))
          (:bool (typep value 'boolean))
          (:uuid (sql-uuid-p value))
+         (:inet (typep value 'sql-inet))
+         ((:inet-array :pg-lsn-array :xid8-array :oid8-array)
+          (and (sql-array-p value)
+               (eq (sql-array-element-type-id value) (sql-array-element-type type))))
          (:timetz (sql-timetz-p value))
          (:float4 (typep value 'single-float))
          (:float8 (typep value 'double-float))
-         ((:varchar :text) (stringp value))
+         ((:varchar :text :bit :varbit) (stringp value))
          (:bytea (typep value '(vector (unsigned-byte 8))))
          (:jsonb (sql-jsonb-p value))
          (t nil))))
@@ -163,7 +170,7 @@ BYTEA vectors match the byte-content values stored in the MCV list."
         (when (case column-type
                 ((:text :varchar) (member type '(:text :varchar)))
                 ((:int2 :int4 :int8 :date :time :timestamp :timestamptz :interval :timetz
-                        :numeric :float4 :float8 :bytea :jsonb) (eq type column-type)))
+                        :numeric :float4 :float8 :bytea :jsonb :bit :varbit) (eq type column-type)))
           (index-paths-for-column table local qual :parameter-expr parameter))))))
 
 (defun index-path-for-equality (table qual &optional (column-offset 0))
@@ -181,6 +188,24 @@ this Poisson approximation stays monotone and bounded for the small planner."
                        (- 1.0d0
                           (exp (- (/ matching-rows (float pages 1.0d0))))))))))
 
+(defun planner-index-key-correlation (table index)
+  "Return the leading index key's heap-order statistic with the suffix discount."
+  (let* ((columns (pg-index-columns index))
+         (statistics (when columns (table-statistics-column table (first columns))))
+         (correlation (when statistics (pg-column-statistics-correlation statistics))))
+    (when correlation
+      (if (rest columns) (* 0.75d0 correlation) correlation))))
+
+(defun planner-ordered-index-heap-cost (table index pages index-rows selectivity)
+  "Interpolate random and sequential heap visits using squared key correlation.
+Use cost_index's first random visit plus sequential visits for a clustered scan."
+  (let ((random-cost (* 4.0d0 (planner-random-heap-page-estimate pages index-rows)))
+        (correlation (planner-index-key-correlation table index)))
+    (if (and correlation (plusp index-rows))
+        (let ((sequential-cost (+ 3.0d0 (max 1 (ceiling (* pages selectivity))))))
+          (+ random-cost (* correlation correlation (- sequential-cost random-cost))))
+        random-cost)))
+
 (defun select-scan-path-cost (table path)
   "Return a scan's total cost, row estimate, and startup cost using costsize.c's page/tuple model.
 
@@ -197,9 +222,11 @@ than a configurable cost GUC surface."
                (selectivity (or (select-scan-path-selectivity path) 0.1d0))
                (index-rows (* rows selectivity))
                (startup-cost (* 4.0d0 levels))
-               (heap-pages (planner-random-heap-page-estimate
-                            pages index-rows)))
-          (values (+ startup-cost (* 4.0d0 heap-pages) (* 0.01d0 index-rows))
+               (range (select-scan-path-range path))
+               (heap-cost (if (and range (select-index-range-ordered-p range))
+                              (planner-ordered-index-heap-cost table index pages index-rows selectivity)
+                              (* 4.0d0 (planner-random-heap-page-estimate pages index-rows)))))
+          (values (+ startup-cost heap-cost (* 0.01d0 index-rows))
                   index-rows startup-cost)))))
 
 (defun select-scan-path-row-estimate (table path)
@@ -250,13 +277,23 @@ parameterized IndexScan is rescanned per outer row, as in nodeIndexscan.c."
       (< (select-scan-path-cost table left)
          (select-scan-path-cost table right))))
 
+(defun planner-column-reference (expression)
+  "Expose a column through pinned identity calls without replacing the call."
+  (loop while (and (consp expression) (eq (first expression) :func)
+                   (getf (cdddr expression) :portal-inline-identity-p))
+        for input = (first (third expression))
+        do (unless (and (eq (expr-type expression) (expr-type input))
+                        (eql (expr-collation expression) (expr-collation input)))
+             (return-from planner-column-reference nil))
+           (setf expression input))
+  (when (and (consp expression) (eq (first expression) :col)) expression))
+
 (defun equality-column-references (qual)
-  "Return the two column expressions in a simple equality qual."
-  (when (and (consp qual) (eq (first qual) :binop)
-             (equal (second qual) "=")
-             (consp (third qual)) (eq (first (third qual)) :col)
-             (consp (fourth qual)) (eq (first (fourth qual)) :col))
-    (values (third qual) (fourth qual) t)))
+  "Return the two column references in a planner-visible equality."
+  (when (and (consp qual) (eq (first qual) :binop) (equal (second qual) "="))
+    (let ((left (planner-column-reference (third qual)))
+          (right (planner-column-reference (fourth qual))))
+      (when (and left right) (values left right t)))))
 
 (defun index-paths-for-join-equality (table qual outer-width right-offset)
   "Find parameterized indexes for right-side Vars equated to outer Vars.
@@ -330,9 +367,32 @@ whose other operand belongs to the already-built outer relation is considered."
                (seq-cost (nested-loop-inner-path-cost table seq outer-rows)))
           (if (< index-cost seq-cost) best-index seq)))))
 
-(defstruct select-index-range lower upper equality-count runtime-terms ordered-p backward-p)
+(defun mixed-datetime-index-pair-p (column-type input-type)
+  (case column-type
+    (:date (eq input-type :timestamp))
+    (:timestamp (eq input-type :date))
+    (:timestamptz (member input-type '(:date :timestamp)))))
 
-(defun index-comparison-constant (qual)
+(defun mixed-datetime-index-bound (column-type input-type operator value)
+  "Translate a mixed datetime bound into the column's storage units."
+  (when (integerp value)
+    (if (eq column-type :date)
+        (cond ((= value +int8-min+) (values operator (- #x80000000)))
+              ((= value +int8-max+) (values operator #x7fffffff))
+              (t (multiple-value-bind (days clock) (floor value +sql-microseconds-per-day+)
+                   (cond ((zerop clock) (values operator days))
+                         ((string= operator "<") (values "<=" days))
+                         ((string= operator ">=") (values ">" days))
+                         ((not (string= operator "=")) (values operator days))))))
+        (multiple-value-bind (bound overflow)
+            (sql-local-datetime-bound value input-type (eq column-type :timestamptz))
+          (cond ((not overflow) (values operator bound))
+                ((char= (char operator 0) #\<)
+                 (values (if (plusp overflow) "<" "<=") bound))
+                ((char= (char operator 0) #\>)
+                 (values (if (plusp overflow) ">=" ">") bound)))))))
+
+(defun index-comparison-constant (qual &optional local-datetime-range-p)
   "Return a column comparison with a constant or runtime probe, column first."
   (when (eq (first qual) :binop)
     (let* ((operator (second qual))
@@ -346,12 +406,28 @@ whose other operand belongs to the already-built outer relation is considered."
           (rotatef left right)
           (setf operator reverse))
         (when (eq (first left) :col)
-          (multiple-value-bind (value literal-p) (simple-equality-constant right)
-            (cond (literal-p
-                   (values (second left) operator value (expr-type right)))
-                  ((or (eq (first right) :parameter)
-                       (and (eq (first right) :outer-ref) (string= operator "=")))
-                   (values (second left) operator nil (expr-type right) right)))))))))
+          (let ((column-type (expr-type left))
+                (value-type (expr-type right)))
+            (multiple-value-bind (value literal-p) (simple-equality-constant right)
+              (cond
+                ((mixed-datetime-comparison-p column-type value-type)
+                 (when (and local-datetime-range-p
+                            (mixed-datetime-index-pair-p column-type value-type))
+                   (cond
+                     ((and literal-p (eq column-type :timestamptz))
+                      ;; Session TimeZone is resolved when a scan opens.
+                      (values (second left) operator value value-type right))
+                     (literal-p
+                      (multiple-value-bind (bound-operator bound-value)
+                          (mixed-datetime-index-bound column-type value-type operator value)
+                        (when bound-operator
+                          (values (second left) bound-operator bound-value column-type))))
+                     ((eq (first right) :parameter)
+                      (values (second left) operator nil value-type right)))))
+                (literal-p (values (second left) operator value value-type))
+                ((or (eq (first right) :parameter)
+                     (and (eq (first right) :outer-ref) (string= operator "=")))
+                 (values (second left) operator nil value-type right))))))))))
 
 (defun index-range-value-p (value value-type index-type)
   (and (indexable-equality-value-p value index-type)
@@ -360,14 +436,14 @@ whose other operand belongs to the already-built outer relation is considered."
          (:int4 (and (member value-type '(:int2 :int4 :int8)) (typep value '(signed-byte 32))))
          (:int8 (and (member value-type '(:int2 :int4 :int8)) (typep value '(signed-byte 64))))
          (:numeric (member value-type '(:int2 :int4 :int8 :numeric)))
-         ((:bool :uuid :date :time :timestamp :timestamptz :float4 :float8 :bytea :interval :timetz)
+         ((:bool :uuid :inet :inet-array :pg-lsn :xid8 :oid8 :pg-lsn-array :xid8-array :oid8-array :date :time :timestamp :timestamptz :float4 :float8 :bytea :interval :timetz :bit :varbit)
           (eq value-type index-type))
          ((:text :varchar) (member value-type '(:text :varchar)))
          (otherwise nil))))
 
 (defun index-range-comparisons (conjuncts offset)
   (loop for qual in conjuncts
-        append (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual)
+        append (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual t)
                  (when attnum (list (list (- attnum offset) operator value type qual parameter))))))
 
 (defun tighter-index-scan-bound (candidate bound direction)
@@ -393,9 +469,15 @@ whose other operand belongs to the already-built outer relation is considered."
 
 (defun index-comparison-usable-p (comparison type)
   (if (sixth comparison)
-      (and (eq (fourth comparison) type)
-           (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz :numeric
-                          :float4 :float8 :bytea :interval :timetz :bool :uuid :text :varchar)))
+      (let ((input-type (fourth comparison)))
+        ;; Every value in a narrower integer type fits the wider key.
+        ;; Values of wider types can be outside the encoded key range.
+        (case type
+          (:int4 (member input-type '(:int2 :int4)))
+          (:int8 (member input-type '(:int2 :int4 :int8)))
+          ((:int2 :date :time :timestamp :timestamptz :numeric :float4 :float8
+            :bytea :interval :timetz :bool :uuid :inet :inet-array :pg-lsn :xid8 :oid8 :pg-lsn-array :xid8-array :oid8-array :text :varchar :bit :varbit)
+           (or (eq input-type type) (mixed-datetime-index-pair-p type input-type)))))
       (index-range-value-p (third comparison) (fourth comparison) type)))
 
 (defun build-select-index-range (equalities endpoints types)
@@ -573,6 +655,23 @@ back the NULL mass excluded by both comparisons."
         (lower (estimate lower lo))
         (upper (estimate upper hi))))))
 
+(defun index-range-cost-terms (terms column-type)
+  "Estimate stable literal bounds in the planning zone while keeping execution deferred."
+  (if (and (eq column-type :timestamptz)
+           (some (lambda (term) (eq (first (sixth term)) :const)) terms))
+      (mapcar (lambda (term)
+                (destructuring-bind (attnum operator value input-type qual runtime) term
+                  (if (and (eq (first runtime) :const)
+                           (mixed-datetime-index-pair-p column-type input-type))
+                      (multiple-value-bind (bound-operator bound)
+                          (mixed-datetime-index-bound column-type input-type operator value)
+                        (if bound-operator
+                            (list attnum bound-operator bound column-type qual nil)
+                            term))
+                      term)))
+              terms)
+      terms))
+
 (defun index-path-for-range (table index comparisons &optional allow-unbounded-p predicate-conjuncts)
   (when (or (pg-index-expression-keys index)
             (not (index-predicate-implied-p (pg-index-predicate index) predicate-conjuncts)))
@@ -597,19 +696,23 @@ back the NULL mass excluded by both comparisons."
                                                  (/ (- 1.0d0 (pg-column-statistics-null-fraction stats))
                                                     (max 1 (pg-column-statistics-distinct-count stats)))
                                                  0.1d0)))
-                                          (:parameter 0.1d0)
+                                          ((:parameter :const) 0.1d0)
                                           (otherwise
                                            (planner-equality-selectivity table attnum (third equality)))))))
                  (progn
                    (setf endpoints terms)
                    (when terms
                      (setf selectivity (* selectivity
-                                          (or (planner-scalar-bounds-selectivity table attnum terms)
+                                          (or (planner-scalar-bounds-selectivity
+                                                table attnum (index-range-cost-terms terms type))
                                               (if (rest terms) 0.1d0 0.333333d0)))))
                    (return))))
     (when (or allow-unbounded-p endpoints (and equalities
                                                (or (rest (pg-index-columns index))
-                                                   (eq (first (sixth (first equalities))) :outer-ref))))
+                                                   (eq (first (sixth (first equalities))) :outer-ref)
+                                                   (let ((qual (fifth (first equalities))))
+                                                     (mixed-datetime-index-pair-p
+                                                      (expr-type (third qual)) (expr-type (fourth qual)))))))
       (let* ((equalities (nreverse equalities))
              (terms (append equalities endpoints))
              (quals (mapcar #'fifth terms))
@@ -631,7 +734,9 @@ back the NULL mass excluded by both comparisons."
                                 (or (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
                                     (and (string= (second qual) "=")
                                          (or (eq (first (third qual)) :outer-ref)
-                                             (eq (first (fourth qual)) :outer-ref))))))
+                                             (eq (first (fourth qual)) :outer-ref)
+                                              (mixed-datetime-comparison-p
+                                               (expr-type (third qual)) (expr-type (fourth qual))))))))
                          conjuncts)))
       (let ((comparisons (index-range-comparisons conjuncts offset)))
         (when comparisons
@@ -641,9 +746,43 @@ back the NULL mass excluded by both comparisons."
                                                    (when allow-partial-p conjuncts)))
                 when path collect path))))))
 
+(defun index-expression-identical-p (stored query)
+  "Compare stored routines by OID, arguments and types, ignoring call spelling."
+  (labels ((mutable-call-p (node walk)
+             (declare (ignore walk))
+             (let ((oid (catalog-routine-call-oid node)))
+               (when oid
+                 (let ((routine (or (getf (cdddr node) :portal-inline-routine)
+                                    (sql-stored-routine-by-oid oid))))
+                   (not (immutable-index-routine-call-p routine (third node)))))))
+           (invalid-omission-p (node walk)
+             (declare (ignore walk))
+             (let* ((oid (catalog-routine-call-oid node))
+                    (binding (and oid (getf (cdddr node) :index-inline-omitted))))
+               (and binding (not (current-index-inline-mask (sql-stored-routine-by-oid oid) node binding)))))
+           (normalize (node)
+             (if (atom node)
+                 node
+                 (let* ((copy (map-local-expression-operands #'normalize node))
+                        (oid (catalog-routine-call-oid copy)))
+                   (when oid
+                     (setf (second copy) oid)
+                     (remf (cdddr copy) :portal-inline-routine)
+                     (remf (cdddr copy) :portal-unary-routine-evaluator)
+                     (remf (cdddr copy) :portal-inline-unused-arguments)
+                     (remf (cdddr copy) :index-inline-omitted)
+                     (remf (cdddr copy) :routine-signature)
+                     (remf (cdddr copy) :routine-named-arguments))
+                   copy))))
+    (if (catalog-expression-uses-routine-p stored)
+        (and (not (some-local-plan-expression #'invalid-omission-p stored))
+             (not (some-local-plan-expression #'mutable-call-p query))
+             (analyzed-expression-identical-p (normalize stored) (normalize query)))
+        (analyzed-expression-identical-p stored query))))
+
 (defun index-conjunct-implies-p (query predicate)
   "Recognize exact conjuncts and constant bounds on the same column."
-  (or (analyzed-expression-identical-p predicate query)
+  (or (index-expression-identical-p predicate query)
       (multiple-value-bind (query-attnum query-op query-value query-type parameter)
           (index-comparison-constant query)
         (when (and query-attnum (not parameter) (not (eq query-value +null+)))
@@ -681,7 +820,7 @@ back the NULL mass excluded by both comparisons."
            (when (and (eq type (expr-type operand))
                       (if (integerp key)
                           (and (eq (first indexed) :col) (eql key (second indexed)))
-                          (analyzed-expression-identical-p key indexed)))
+                          (index-expression-identical-p key indexed)))
              (if (eq (first operand) :parameter)
                  (values nil operand)
                  (multiple-value-bind (value constant-p) (simple-equality-constant operand)
@@ -804,10 +943,33 @@ A parameter may supply a probe value, but cannot prove a predicate bound."
   "Charge PostgreSQL's default operator cost per evaluated conjunct."
   (* 0.0025d0 rows qual-count))
 
-(defun select-scan-filter-cost (table path qual-count)
+(defun partial-index-residual-conjuncts (path conjuncts)
+  "Omit exact routine-backed quals already guaranteed by a partial index.
+Use the same bound-call comparison as path admission. Implication beyond an
+exact conjunct match remains a runtime filter."
+  (let* ((index (and path (eq (select-scan-path-kind path) :index-scan)
+                     (select-scan-path-index path)))
+         (predicate (and index (pg-index-predicate index))))
+    (if (and predicate (catalog-expression-uses-routine-p predicate))
+        (let ((guaranteed (where-conjuncts predicate)))
+          (remove-if (lambda (qual)
+                       (some (lambda (term)
+                               (and (catalog-expression-uses-routine-p term)
+                                    (index-expression-identical-p term qual)))
+                             guaranteed))
+                     conjuncts))
+        conjuncts)))
+
+(defun select-scan-filter-cost (table path conjuncts)
   "Cost the scan and the separate filter that rechecks its output."
   (multiple-value-bind (total rows startup) (select-scan-path-cost table path)
-    (values (+ total (planner-filter-cpu-cost rows qual-count)) rows startup)))
+    (let* ((conjuncts (partial-index-residual-conjuncts path conjuncts))
+           (bounds (when conjuncts (where-conjuncts (select-scan-path-qual path))))
+           (adjustment (planner-routine-filter-cost-adjustment conjuncts bounds)))
+      ;; Use a finite penalty for comparison. EXPLAIN retains its nonfinite policy.
+      (values (+ total (planner-filter-cpu-cost rows (length conjuncts))
+                 (* rows (or adjustment 1.0d100)))
+              rows startup))))
 
 (defun choose-select-scan-path (table where &optional (column-offset 0 join-relation-p))
   "Choose the lowest-cost sequential or index scan for the available predicates.
@@ -821,19 +983,21 @@ COLUMN-OFFSET maps the query-wide Var numbers back to this relation's attnums."
                         (index-range-paths table conjuncts column-offset (not join-relation-p))
                         (unless (or join-relation-p (null conjuncts))
                           (expression-index-equality-paths table conjuncts))))))
-    (if (and (not join-relation-p) conjuncts)
-        (let ((qual-count (length conjuncts)) (best nil) (best-cost nil))
-          (dolist (path candidates best)
-            (let ((cost (select-scan-filter-cost table path qual-count)))
-              (when (or (null best-cost) (< cost best-cost))
-                (setf best path best-cost cost)))))
-        (choose-cheapest-select-path table candidates))))
+    (cond
+      ((null (rest candidates)) (first candidates))
+      ((and (not join-relation-p) conjuncts)
+       (let ((best nil) (best-cost nil))
+         (dolist (path candidates best)
+           (let ((cost (select-scan-filter-cost table path conjuncts)))
+             (when (or (null best-cost) (< cost best-cost))
+               (setf best path best-cost cost))))))
+      (t (choose-cheapest-select-path table candidates)))))
 
 (defun index-order-column (entry targets)
   (let ((expression (car entry)))
     (when (eq (first expression) :sort-output)
       (setf expression (getf (nth (1- (second expression)) targets) :expr)))
-    (when (eq (first expression) :col) (second expression))))
+    (second (planner-column-reference expression))))
 
 (defun index-order-column-nonnull-p (table attnum type comparisons)
   (or (pg-column-notnull (elt (pg-class-columns table) (1- attnum)))
@@ -860,7 +1024,7 @@ COLUMN-OFFSET maps the query-wide Var numbers back to this relation's attnums."
                      always (and (eql attnum (index-order-column entry targets))
                                  (eql (order-descending-p (cdr entry)) backward-p)
                                  (member type '(:int2 :int4 :int8 :date :time :timestamp :timestamptz
-                                                :numeric :text :varchar :bytea))
+                                                :numeric :text :varchar :bytea :bit :varbit :pg-lsn :xid8 :oid8 :pg-lsn-array :xid8-array :oid8-array))
                                  ;; Forward is NULLS FIRST and reverse is NULLS LAST.
                                  ;; SQL's defaults are the opposite in each direction.
                                  (or (member (cdr entry) '(:asc-nulls-first :desc-nulls-last))
@@ -869,40 +1033,122 @@ COLUMN-OFFSET maps the query-wide Var numbers back to this relation's attnums."
             (select-index-range-backward-p range) backward-p)
       path)))
 
-(defun ordered-select-scan-cost (table path limit residual-p qual-count)
-  (multiple-value-bind (total rows startup) (select-scan-filter-cost table path qual-count)
+(defun ordered-select-scan-cost (table path limit residual-p conjuncts)
+  (multiple-value-bind (total rows startup) (select-scan-filter-cost table path conjuncts)
     (if (or residual-p (>= limit rows))
         total
         (+ startup (* (- total startup) (/ limit rows))))))
 
-(defun choose-ordered-limit-scan-path (table prepared fallback)
-  (let ((order (getf prepared :order))
-        (limit (getf prepared :limit)))
-    (unless (and order (typep limit '(integer 0))
-                 (not (or (getf prepared :aggregate-p) (getf prepared :distinct)
-                          (getf prepared :has-having) (getf prepared :windows)
-                          (getf prepared :set-functions))))
-      (return-from choose-ordered-limit-scan-path fallback))
-    (let* ((where (getf prepared :where))
-           (conjuncts (where-conjuncts where))
-           (comparisons (index-range-comparisons conjuncts 0))
-           (targets (getf prepared :targets))
-           (best fallback)
-           (qual-count (length conjuncts))
-           (cost (select-scan-filter-cost table fallback qual-count)))
-      (dolist (index (table-indexes table) best)
-        (when (pg-index-valid-p index)
-          (let ((path (index-path-for-range table index comparisons t
-                                            conjuncts)))
+(defconstant +select-index-tid-bytes+ 6)
+
+(defconstant +select-index-tid-chunk-size+ 256)
+
+(defconstant +select-index-tid-chunk-bytes+
+  (* +select-index-tid-chunk-size+ +select-index-tid-bytes+))
+
+(defun unbounded-ordered-index-cost (table path conjuncts correlation)
+  "Charge the index walk and the unread TID tail that a bounded Execute may detach.
+Also charge heap-page switches beyond the shared buffer page estimate. The
+executor reuses only consecutive TIDs on a page, so an uncorrelated scan can
+switch pages for almost every row even when all pages fit in shared buffers."
+  (let* ((selectivity (select-scan-path-selectivity path))
+         (rows (select-scan-path-row-estimate table path))
+         (pages (table-page-estimate table))
+         (distinct-pages (planner-random-heap-page-estimate pages rows))
+         ;; A generic runtime range can visit the whole heap. Do not rely on
+         ;; its default selectivity to predict page switches in a long scan.
+         (switch-rows (if (select-index-range-runtime-terms (select-scan-path-range path))
+                          (table-row-estimate table)
+                          rows))
+         (extra-switches (* (- 1.0d0 (* correlation correlation))
+                            (max 0 (- switch-rows distinct-pages))))
+         (index-pages (buf-nblocks (pg-index-relfilenode (select-scan-path-index path))))
+         (tid-bytes (+ (* rows +select-index-tid-bytes+)
+                       (* 5 (ceiling rows +select-index-tid-chunk-size+)))))
+    (+ (select-scan-filter-cost table path conjuncts)
+       (* index-pages selectivity)
+       (* 0.25d0 extra-switches)
+       (* 0.0025d0 rows)
+       (* 2 (ceiling tid-bytes 8192)))))
+
+(defun choose-index-path-for-order (table where order targets limit fallback)
+  "Compare an index that supplies ORDER with scanning FALLBACK and sorting."
+  (let* ((conjuncts (where-conjuncts where))
+         (comparisons (index-range-comparisons conjuncts 0))
+         (best fallback)
+         (cost nil))
+    (dolist (index (table-indexes table) best)
+      (let ((correlation (unless limit (planner-index-key-correlation table index))))
+        (when (and (pg-index-valid-p index) (or limit correlation))
+          (let ((path (index-path-for-range table index comparisons t conjuncts)))
             (when (and path (satisfy-index-order table path order targets comparisons))
-              (let ((candidate-cost
-                      (ordered-select-scan-cost table path limit
-                                                (let ((bounds (where-conjuncts (select-scan-path-qual path))))
-                                                  (some (lambda (qual) (not (member qual bounds :test #'eq)))
-                                                        conjuncts))
-                                                qual-count)))
+              (let* ((bounds (where-conjuncts (select-scan-path-qual path)))
+                     (residual-p (some (lambda (qual) (not (member qual bounds :test #'eq)))
+                                         (partial-index-residual-conjuncts path conjuncts)))
+                     (candidate-cost (if limit
+                                         (ordered-select-scan-cost table path limit residual-p conjuncts)
+                                         (unbounded-ordered-index-cost table path conjuncts correlation))))
+                (unless cost
+                  (let ((rows (* (table-row-estimate table)
+                                 (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
+                    (setf cost
+                          (nth-value 2
+                            (explain-sort-cost (select-scan-filter-cost table fallback conjuncts)
+                                               rows (if limit (min rows limit) rows) table)))))
                 (when (<= candidate-cost cost)
                   (setf best path cost candidate-cost))))))))))
+
+(defun aggregate-index-order (descriptor)
+  "Return the index-order request for a non-DISTINCT aggregate with integer column keys."
+  ;; The index shortcut removes the transition sort. Ordered-set finalizers
+  ;; need the sorted transition even when a scan can already supply the order.
+  (when (or (member (getf descriptor :kind) '(:mode :percentile-disc :percentile-cont))
+            (hypothetical-aggregate-kind-p (getf descriptor :kind)))
+    (return-from aggregate-index-order nil))
+  (let* ((sort (getf descriptor :aggregate-sort))
+         (keys (getf sort :keys))
+         (inputs (append (aggregate-collation-inputs (getf descriptor :kind) (getf descriptor :input))
+                         (getf sort :order-inputs))))
+    (when (and keys (null (getf sort :distinct-width)))
+      (loop for (slot type direction) in keys
+            for expression = (nth slot inputs)
+            unless (and (eq (first expression) :col) (member type '(:int2 :int4 :int8)))
+              do (return nil)
+            collect (cons expression direction)))))
+
+(defun shared-aggregate-index-order (descriptors)
+  "Find an index order that supplies every requested aggregate order.
+A longer order serves any aggregate whose keys form a prefix of that order."
+  (let ((shared nil))
+    (dolist (descriptor descriptors shared)
+      (let ((order (aggregate-index-order descriptor)))
+        (unless order (return nil))
+        (let ((shared-length (length shared))
+              (order-length (length order)))
+          (unless (loop for left in shared for right in order always (equal left right))
+            (return nil))
+          (when (> order-length shared-length)
+            (setf shared order)))))))
+
+(defun choose-ordered-select-scan-path (table prepared fallback)
+  (let ((order (getf prepared :order))
+        (limit (getf prepared :limit)))
+    (if (and order (not (getf prepared :with-ties-p)) (or (null limit) (typep limit '(integer 1))) (not (getf prepared :offset))
+             (not (or (getf prepared :aggregate-p) (getf prepared :distinct)
+                      (getf prepared :has-having) (getf prepared :windows)
+                      (getf prepared :set-functions))))
+        (choose-index-path-for-order table (getf prepared :where)
+                                     order (getf prepared :targets) limit fallback)
+        fallback)))
+
+(defun choose-select-path-for-aggregate-order (table prepared fallback)
+  "Consider index order for an ungrouped aggregate with a provable key order."
+  (let ((aggregates (getf prepared :aggregates)))
+    (let ((order (and (null (getf prepared :group-keys))
+                      (shared-aggregate-index-order aggregates))))
+      (if order
+          (choose-index-path-for-order table (getf prepared :where) order nil nil fallback)
+          fallback))))
 
 (defun select-path-description (table path)
   (case (select-scan-path-kind path)

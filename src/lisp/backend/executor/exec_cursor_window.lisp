@@ -1,6 +1,618 @@
 ;;;; exec_cursor_window.lisp -- resumable WindowAgg output.
 (in-package #:pg)
 
+(defun prepare-window-range-bound (bound key-type part)
+  "Evaluate an offset once and retain the exact B-tree support procedure."
+  (when (consp bound)
+    (let* ((expression (second bound))
+           (value (eval-expr expression #()))
+           (signature (list key-type key-type (expr-type expression) :bool :bool))
+           (routine (find-scalar-builtin-signature "in_range" signature)))
+      (when (eq value +null+)
+        (ereport "22004" "frame ~a offset must not be null" part))
+      (unless routine (error "Missing admitted RANGE support for ~s" signature))
+      (list (first bound) value (scalar-builtin-evaluator routine)))))
+
+(defun window-range-bound-accepts-p (bound key current direction start-p)
+  "Use peer ordering for CURRENT ROW and NULLs, otherwise call in_range."
+  (if (or (null bound) (eq key +null+) (eq current +null+))
+      (let ((comparison (order-key-compare key current direction)))
+        (if start-p (>= comparison 0) (<= comparison 0)))
+      (let* ((descending-p (order-descending-p direction))
+             (subtract-p (not (eq descending-p (eq (first bound) :preceding))))
+             (less-p (if descending-p start-p (not start-p))))
+        (funcall (third bound) key current (second bound) subtract-p less-p))))
+
+(defun make-window-range-bound-seeker (store bound key-slot direction start-p)
+  "Advance a frame boundary in sorted order, returning a replay bookmark."
+  (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t :values-only-p t
+                                                                  :borrow-memory-p (query-row-spool-sealed-p
+                                                                                    (query-replay-store-spool store)))
+    (let ((bookmark nil) (key nil) (present nil))
+      (labels ((advance ()
+                 (setf bookmark (funcall position))
+                 (multiple-value-bind (row row-p) (sql-iterator-next reader)
+                   (setf present row-p key (when row-p (aref (car row) key-slot))))))
+        (lambda (current)
+          (unless bookmark (advance))
+          (loop while (and present
+                           (eq (not (null (window-range-bound-accepts-p bound key current direction start-p)))
+                               (not start-p)))
+                do (advance))
+          bookmark)))))
+
+(defun window-filter-replayable-p (filter)
+  "Recognize predicates that can be reevaluated from a values-only frame row.
+Match nodeWindowAgg's exclusion of volatile expressions and subplans. The
+values-only reader also rules out expressions that need source presence."
+  (not (some-local-plan-expression
+        (lambda (node walk)
+          (declare (ignore walk))
+          (not (member (first node) '(:col :const :bool :parameter
+                                      :binop :unary :cast :and :or :not
+                                      :is-null :is-bool))))
+        filter)))
+
+(defun invertible-window-range-aggregate-p (descriptor)
+  "Recognize exact inverse transitions whose input can be reread without side effects."
+  (let ((input (getf descriptor :input)))
+    (and (not (getf descriptor :aggregate-sort))
+         (window-filter-replayable-p (getf descriptor :aggregate-filter))
+         (case (getf descriptor :kind)
+           (:count t)
+           (:count-expr (member (first input) '(:col :const)))
+           (:sum (and (member (first input) '(:col :const))
+                      (member (expr-type input) '(:int2 :int4 :int8))))))))
+
+(declaim (inline adjust-window-integer-sum))
+
+(defun adjust-window-integer-sum (total value type direction)
+  "Match the checked forward and wrapping inverse steps of C's int4 moving SUM."
+  (let ((updated (if (plusp direction) (+ total value) (- total value))))
+    (cond ((or (not (eq type :int8)) (typep updated '(signed-byte 64))) updated)
+          ((minusp direction) (sql-wrap-signed-int64 updated))
+          (t (ereport "22003" "bigint out of range")))))
+
+(defun adjust-integer-window-frame (reader rows inputs sum-types counts totals direction &optional filters)
+  "Add or remove rows according to each integer transition's arithmetic."
+  (dotimes (index rows)
+    (multiple-value-bind (item present) (sql-iterator-next reader)
+      (unless present (error "Window frame exceeded its partition"))
+      (loop for input across inputs for sum-type across sum-types for slot from 0
+            for filter = (and filters (aref filters slot))
+              for environment = (cdr item)
+              for value = (cond ((not (aggregate-filter-passes-p filter environment)) +null+)
+                                (input (eval-expr input environment))
+                                (t t))
+            unless (eq value +null+)
+              do (incf (aref counts slot) direction)
+                 (when sum-type
+                   (setf (aref totals slot)
+                         (adjust-window-integer-sum (aref totals slot) value sum-type direction)))))))
+
+(defun make-invertible-window-range-aggregator (store aggregates)
+  "Maintain exact COUNT and integer SUM with one forward reader per boundary.
+The caller consumes the borrowed result vector before advancing either reader."
+  (multiple-value-bind (entering enter-position)
+      (make-query-replay-reader store :bookmark-p t :values-only-p t
+                                  :borrow-memory-p (query-row-spool-sealed-p
+                                                    (query-replay-store-spool store)))
+    (multiple-value-bind (leaving leave-position)
+        (make-query-replay-reader store :bookmark-p t :values-only-p t
+                                  :borrow-memory-p (query-row-spool-sealed-p
+                                                    (query-replay-store-spool store)))
+      (let* ((inputs (map 'vector (lambda (item) (getf item :input)) aggregates))
+             (filters (when (some (lambda (item) (getf item :aggregate-filter)) aggregates)
+                         (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
+               (sum-types (map 'vector (lambda (item)
+                                       (when (eq (getf item :kind) :sum) (getf item :type)))
+                             aggregates))
+             (counts (make-array (length aggregates) :initial-element 0))
+             (totals (make-array (length aggregates) :initial-element 0))
+             (results (make-array (length aggregates)))
+               (head nil) (next 0))
+        (lambda (head-bookmark tail)
+          (let ((new-head (car head-bookmark)))
+            (cond ((or (null head) (>= new-head next))
+                   ;; Disjoint frames can discard all old state without reading it.
+                   (fill counts 0)
+                   (fill totals 0)
+                   (funcall enter-position head-bookmark)
+                   (funcall leave-position head-bookmark)
+                   (setf next new-head))
+                  ((> new-head head)
+                   (adjust-integer-window-frame leaving (- new-head head) inputs sum-types counts totals -1 filters)))
+            (setf head new-head)
+            (when (> tail next)
+              (adjust-integer-window-frame entering (- tail next) inputs sum-types counts totals 1 filters)
+              (setf next tail))
+            (map-into results
+                 (lambda (sum-type count total)
+                   (cond ((not sum-type) count)
+                         ((zerop count) +null+)
+                         (t total)))
+                 sum-types counts totals)))))))
+
+(defun make-window-frame-aggregator (store aggregates moving-head-p)
+  "Reuse an append-only prefix, use exact inverse steps, or replay from the head."
+  (when (every (lambda (descriptor)
+                 (and (eq (getf descriptor :kind) :count)
+                      (not (getf descriptor :aggregate-filter))))
+               aggregates)
+    (let ((results (make-array (length aggregates))))
+      (return-from make-window-frame-aggregator
+        (lambda (head tail)
+          (fill results (max 0 (- tail (car head))))))))
+  (when (and moving-head-p
+             (every #'invertible-window-range-aggregate-p aggregates))
+    (return-from make-window-frame-aggregator
+      (make-invertible-window-range-aggregator store aggregates)))
+  (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+    (let ((head nil) (next 0) (states nil) (origins nil))
+      (values
+       (lambda (head-bookmark tail)
+         (unless (eql head (car head-bookmark))
+           (close-aggregate-transition-states states)
+           (setf states (make-aggregate-transition-states aggregates)
+                 origins (when *datum-origin-capture* (make-array (length aggregates) :initial-element nil))
+                 head (car head-bookmark)
+                 next head)
+           (funcall position head-bookmark))
+         (loop while (< next tail)
+               do (multiple-value-bind (item present row-origins toast presence) (sql-iterator-next reader)
+                    (declare (ignore toast))
+                    (unless present (error "Window frame exceeded its partition"))
+                    (let ((*query-row-origins* row-origins)
+                          (*query-row-presence* presence))
+                      (multiple-value-bind (inputs input-origins)
+                          (window-aggregate-inputs aggregates (cdr item))
+                        (step-aggregate-transition-origins states aggregates inputs input-origins origins 0)
+                        (step-aggregate-transition-states states aggregates inputs 0))))
+                  (incf next))
+         (values (aggregate-transition-results states aggregates nil) origins))
+       (lambda () (close-aggregate-transition-states states))))))
+
+(defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p)
+  "Transfer one bounded partition store, pulling its remaining rows on demand when LAZY-P."
+  (let ((pending nil))
+    (labels ((read-source ()
+               (multiple-value-bind (row present origins toast presence) (sql-iterator-next source)
+                 (declare (ignore toast))
+                 (when present (list row origins presence))))
+             (same-partition-p (key item)
+               (loop for value across key for index from 0
+                     always (zerop (order-compare value (aref (car item) index)))))
+             (next-row (key item)
+               (when item
+                 (if (same-partition-p key (first item))
+                     item
+                     (progn (setf pending item) nil)))))
+      (lambda ()
+        (sb-sys:without-interrupts
+          (let ((first-item (or (prog1 pending (setf pending nil))
+                                (sb-sys:with-local-interrupts (read-source)))))
+            (when first-item
+              (let* ((key (subseq (car (first first-item)) 0 key-count))
+                     (producer (when lazy-p
+                                 (make-sql-iterator
+                                  (lambda ()
+                                    (let ((item (or (prog1 first-item (setf first-item nil))
+                                                    (next-row key (read-source)))))
+                                      (when item
+                                        (values (first item) t (second item) nil (third item))))))))
+                     (store (make-query-replay-store producer (effective-query-work-memory-bytes)
+                                                     nil t (or indexed-p lazy-p)))
+                     (complete nil))
+                (unwind-protect
+                     (progn
+                       (unless lazy-p
+                         (sb-sys:with-local-interrupts
+                           (loop for item = first-item then (next-row key (read-source))
+                                 while item do (apply #'append-query-replay-row store item))
+                           (query-row-spool-seal (query-replay-store-spool store)))
+                         (setf (query-replay-store-eof-p store) t))
+                       (setf complete t)
+                       (values store key))
+                  (unless complete (close-query-replay-store store)))))))))))
+
+(defun window-row-value-function-p (descriptor)
+  (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value)))
+
+(defun scan-window-nonnull-values (cache start direction remaining fetch eligible-p evaluate)
+  "Cache each row's first nullness result, and re-evaluate a cached nonnull target."
+  (loop for index = start then (+ index direction)
+        for status = (if (and cache (<= 0 index (1- (query-match-map-count cache))))
+                         (query-match-map-byte cache index) 0)
+        do (cond ((and (not eligible-p) (= status 1)))
+                 ((and (not eligible-p) (= status 2) (> remaining 1)) (decf remaining))
+                 (t
+                  (multiple-value-bind (row present origins toast presence) (funcall fetch index)
+                    (declare (ignore toast))
+                    (unless (and present (or (not eligible-p) (funcall eligible-p index row)))
+                      (return (values +null+ nil nil)))
+                    (case status
+                      (0 (multiple-value-bind (value origin) (funcall evaluate row origins presence)
+                           (when cache
+                             (loop while (<= (query-match-map-count cache) index)
+                                   do (query-match-map-append cache))
+                             (query-match-map-mark cache index (if (eq value +null+) 1 2)))
+                           (when (and (not (eq value +null+)) (zerop (decf remaining)))
+                             (return (values value origin t)))))
+                      (2 (when (zerop (decf remaining))
+                           (multiple-value-bind (value origin) (funcall evaluate row origins presence)
+                             (return (values value origin t)))))))))))
+
+(defun make-window-row-value-projector (store frame-head frame-tail in-tail-p)
+  "Select a partition row by ordinal and evaluate the value in its row context."
+  (multiple-value-bind (reader bookmark) (make-query-replay-reader store :bookmark-p t)
+    (labels ((value-at (expression row origins presence)
+               (let ((*query-row-origins* origins)
+                     (*query-row-presence* presence))
+                 (if *datum-origin-capture*
+                     (eval-expr-with-origin expression row origins)
+                     (values (eval-expr expression row) nil))))
+             (target-row (target index item origins presence)
+               (cond ((minusp target) (values nil nil))
+                     ((= target index) (values item t origins nil presence))
+                     (t
+                      (funcall bookmark (cons target nil))
+                      (sql-iterator-next reader))))
+             (scan-values (cache start direction remaining input index item origins presence eligible-p)
+               (scan-window-nonnull-values
+                (unless (eq cache :uncached) cache) start direction remaining
+                (lambda (target) (target-row target index item origins presence))
+                eligible-p
+                (lambda (row row-origins row-presence)
+                  (value-at input (cdr row) row-origins row-presence))))
+             (relative-value (kind input offset default index item origins presence cache)
+               (let* ((row (cdr item))
+                      (distance (if offset (value-at offset row origins presence) 1)))
+                 (if (eq distance +null+)
+                     +null+
+                     (let* ((delta (if (eq kind :lead) distance (- distance)))
+                            (target (+ index delta)))
+                       (when (and cache (not (zerop delta)))
+                         (let ((direction (signum delta)))
+                           (multiple-value-bind (value origin found)
+                               (scan-values cache (+ index direction) direction (abs delta)
+                                            input index item origins presence nil)
+                             (return-from relative-value
+                               (cond (found (values value origin))
+                                     (default (value-at default row origins presence))
+                                     (t +null+))))))
+                       (multiple-value-bind (other present other-origins toast other-presence)
+                           (target-row target index item origins presence)
+                         (declare (ignore toast))
+                         (cond (present (value-at input (cdr other) other-origins other-presence))
+                               (default (value-at default row origins presence))
+                               (t +null+)))))))
+             (frame-value (kind input offset index item origins presence current-bookmark cache)
+               (let* ((key (car item))
+                      (nth (if offset (value-at offset (cdr item) origins presence) 1))
+                      (from-end (eq kind :last-value)))
+                 (when (eq nth +null+) (return-from frame-value +null+))
+                 (unless (plusp nth)
+                   (ereport "22016" "argument of nth_value must be greater than zero"))
+                 (let ((start (if from-end (1- (funcall frame-tail key))
+                                  (car (funcall frame-head key current-bookmark)))))
+                   (flet ((in-frame-p (target other)
+                            (if from-end
+                                (>= target (car (funcall frame-head key current-bookmark)))
+                                (funcall in-tail-p (car other) target key index))))
+                     (if cache
+                         (scan-values cache start (if from-end -1 1) nth input index item origins presence
+                                      #'in-frame-p)
+                         (let ((target (+ start (1- nth))))
+                           (multiple-value-bind (other present other-origins toast other-presence)
+                               (target-row target index item origins presence)
+                             (declare (ignore toast))
+                             (if (and present (in-frame-p target other))
+                                 (value-at input (cdr other) other-origins other-presence)
+                                 +null+)))))))))
+      (lambda (function index item origins presence current-bookmark cache)
+        (let ((kind (getf function :kind))
+              (slot (getf function :slot)))
+          (destructuring-bind (input &optional offset default) (getf function :input)
+            (multiple-value-bind (value origin)
+                (if (member kind '(:lead :lag))
+                    (relative-value kind input offset default index item origins presence cache)
+                    (frame-value kind input offset index item origins presence current-bookmark cache))
+              (setf (aref (cdr item) slot) value)
+              (when origins (setf (aref origins slot) origin)))))))))
+
+(defun window-invalid-null-treatment-p (function)
+  (and (getf function :null-treatment) (not (window-row-value-function-p function))))
+
+(defun reject-window-null-treatment (function)
+  (ereport "0A000" "function ~a does not allow RESPECT/IGNORE NULLS"
+           (aggregate-window-call-name (getf function :kind))))
+
+(defun make-window-row-projectors (store functions order peer-end frame-head frame-tail in-tail-p)
+  "Prepare the true window functions in descriptor evaluation order."
+  (let* ((value-projector (when (some #'window-row-value-function-p functions)
+                            (make-window-row-value-projector store frame-head frame-tail in-tail-p)))
+         (ignore-count (count :ignore functions :key (lambda (function) (getf function :null-treatment))))
+         (cache-budget (when (plusp ignore-count)
+                         (max 1 (floor (effective-query-work-memory-bytes) ignore-count))))
+         (caches nil))
+    (values
+     (if (or value-projector (some #'window-invalid-null-treatment-p functions))
+         (loop for function in functions
+               when (window-invalid-null-treatment-p function)
+                 collect (let ((descriptor function))
+                           (lambda (item origins presence index bookmark)
+                             (declare (ignore item origins presence index bookmark))
+                             (reject-window-null-treatment descriptor)))
+               when (window-row-value-function-p function)
+                 collect (let ((descriptor function)
+                               (cache (when (eq (getf function :null-treatment) :ignore)
+                                        (let ((value (first (getf function :input))))
+                                          (if (or (analyzed-expression-volatile-p value)
+                                                  (some-local-plan-expression
+                                                   (lambda (expr walk)
+                                                     (declare (ignore walk))
+                                                     (eq (first expr) :subplan))
+                                                   value))
+                                              :uncached
+                                              (make-query-match-map cache-budget))))))
+                           (when (typep cache 'query-match-map) (push cache caches))
+                           (lambda (item origins presence index bookmark)
+                             (funcall value-projector descriptor index item origins presence bookmark cache)))
+               when (and (window-distribution-function-p function)
+                         (not (window-invalid-null-treatment-p function)))
+                 collect (let ((descriptor function) (project nil))
+                           (lambda (item origins presence index bookmark)
+                             (declare (ignore index bookmark))
+                             (unless project
+                               (ensure-query-replay-row store nil)
+                               (setf project (make-window-distribution-projector store (list descriptor)
+                                                                                order peer-end)))
+                             (funcall project item origins presence))))
+         (let ((distribution (remove-if-not #'window-distribution-function-p functions)))
+           (when distribution
+             (let ((project (make-window-distribution-projector store distribution order peer-end)))
+               (list (lambda (item origins presence index bookmark)
+                       (declare (ignore index bookmark))
+                       (funcall project item origins presence)))))))
+     (when caches
+       (lambda ()
+         (dolist (cache caches)
+           (let ((path (query-match-map-pathname cache)))
+             (close-query-match-map cache)
+             (when path (delete-query-temp-file path)))))))))
+
+(defun make-window-frame-tail-test (rows-p whole-tail-p offset-tail)
+  "Check simple frame ends from a fetched row without pulling through the whole peer group."
+  (lambda (target-key target current-key current)
+    (cond (offset-tail (< target (funcall offset-tail current-key)))
+          (whole-tail-p t)
+          ((<= target current) t)
+          (rows-p nil)
+          (t (window-key-equal-p target-key current-key)))))
+
+(defun close-window-partition-resources (store close-frame close-values)
+  "Release frame state and NULL caches before closing their replay store."
+  (unwind-protect
+       (unwind-protect
+            (when close-frame (funcall close-frame))
+         (when close-values (funcall close-values)))
+    (when store (close-query-replay-store store))))
+
+(defun make-window-buffered-frame-iterator (source stage aggregates)
+  "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
+  (let* ((functions (getf stage :functions))
+         (row-value-p (some #'window-row-value-function-p functions))
+         (frame-functions (remove-if (lambda (function)
+                                       (or (window-distribution-function-p function)
+                                           (window-row-value-function-p function)))
+                                     functions))
+         (width (getf stage :width))
+         (key-slot (length (getf stage :partition)))
+         (order (getf stage :order))
+         (frame (getf stage :frame))
+         (offset-p (and (or aggregates row-value-p) (eq (first frame) :range-offset)))
+         (rows-p (eq (first frame) :rows))
+         (moving-head-p (if offset-p (not (eq (third frame) :unbounded-preceding))
+                            (eq (third frame) :current)))
+         (whole-tail-p (eq (second frame) :unbounded-following))
+         (rank (when (some (lambda (function)
+                            (member (getf function :kind) '(:row-number :rank :dense-rank)))
+                          frame-functions)
+                 (make-window-transition)))
+         (lazy-p row-value-p)
+         (next-partition (make-window-partition-store-reader source key-slot
+                                                             :indexed-p row-value-p :lazy-p lazy-p))
+         (first-position (cons 0 nil))
+         (initialized-p nil) (start nil) (end nil)
+         (store nil) (output nil) (output-bookmark nil) (partition-key nil)
+         (position 0) (peer-key nil) (peer-head nil)
+         (head nil) (tail nil) (peer-end nil) (projectors nil) (close-projectors nil)
+         (aggregate nil) (close-aggregate nil)
+         (prior-head nil) (prior-tail nil) (cached-results nil) (cached-origins nil))
+    (labels ((close-partition ()
+               (let ((old-store store) (close-frame close-aggregate) (close-values close-projectors))
+                 (setf store nil output nil output-bookmark nil head nil tail nil peer-end nil
+                       projectors nil close-projectors nil aggregate nil close-aggregate nil
+                       peer-key nil peer-head nil prior-head nil prior-tail nil
+                       cached-results nil cached-origins nil)
+                 (close-window-partition-resources old-store close-frame close-values)))
+             (open-partition ()
+               (sb-sys:without-interrupts
+                 (multiple-value-setq (store partition-key)
+                   (sb-sys:allow-with-interrupts (funcall next-partition))))
+               (when store
+                 (multiple-value-setq (output output-bookmark)
+                   (make-query-replay-reader store :bookmark-p (and moving-head-p (not offset-p))))
+                 (setf position 0
+                       peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order)
+                                  (make-window-peer-end-seeker store)))
+                 (when offset-p
+                   (setf head (when moving-head-p
+                                (make-window-range-bound-seeker store start key-slot (cdar order) t))
+                         tail (when (consp (second frame))
+                                (make-window-range-bound-seeker store end key-slot (cdar order) nil))))
+                 (multiple-value-setq (projectors close-projectors)
+                   (make-window-row-projectors store functions order peer-end #'frame-head #'frame-tail
+                                                   (make-window-frame-tail-test rows-p whole-tail-p
+                                                                                (when tail #'frame-tail))))
+                 (when aggregates
+                   (multiple-value-setq (aggregate close-aggregate)
+                     (make-window-frame-aggregator store aggregates moving-head-p)))
+                 t))
+             (frame-head (key bookmark)
+               (cond (head (funcall head (aref key key-slot)))
+                     ((not moving-head-p) first-position)
+                     (rows-p bookmark)
+                     (t
+                      (unless (and peer-key (window-key-equal-p key peer-key))
+                        (setf peer-key key peer-head bookmark))
+                      peer-head)))
+             (partition-size ()
+               (when (and lazy-p (not (query-replay-store-eof-p store)))
+                 (ensure-query-replay-row store nil))
+               (query-row-spool-count (query-replay-store-spool store)))
+             (frame-tail (key)
+               (cond (tail (car (funcall tail (aref key key-slot))))
+                     (whole-tail-p (partition-size))
+                     (rows-p position)
+                     (peer-end (funcall peer-end key))
+                     (t (partition-size))))
+             (aggregate-frame (start end)
+               (unless (and (eql prior-head (car start)) (eql prior-tail end))
+                 (multiple-value-setq (cached-results cached-origins) (funcall aggregate start end))
+                 (setf prior-head (car start) prior-tail end))
+               (values cached-results cached-origins))
+             (project (item origins presence bookmark)
+               (incf position)
+               (dolist (projector projectors)
+                 (funcall projector item origins presence (1- position) bookmark))
+               (let ((key (car item)))
+                 (multiple-value-bind (row-position row-rank dense)
+                     (when rank (advance-window-transition rank nil (cdr item) partition-key key))
+                   (multiple-value-bind (results aggregate-origins)
+                       (if aggregate
+                         (aggregate-frame (frame-head key bookmark) (frame-tail key))
+                         (progn
+                           (when (or head (and moving-head-p (not rows-p)))
+                             (frame-head key bookmark))
+                           (when (or tail peer-end) (frame-tail key))
+                           (values nil nil)))
+                     (values (window-project-row (cdr item) width frame-functions results row-position row-rank dense)
+                             t (window-output-origins origins width frame-functions aggregate-origins)
+                             nil presence))))))
+      (make-sql-iterator
+       (lambda ()
+         (unless initialized-p
+           (when offset-p
+             (let ((type (expr-type (caar order))))
+               (setf start (prepare-window-range-bound (third frame) type "starting")
+                     end (prepare-window-range-bound (second frame) type "ending"))))
+           (setf initialized-p t))
+         (loop
+           (unless (or output (open-partition)) (return (values nil nil)))
+           (let ((bookmark (when output-bookmark (funcall output-bookmark))))
+             (multiple-value-bind (item present origins toast presence) (sql-iterator-next output)
+               (declare (ignore toast))
+               (when present (return (project item origins presence bookmark)))))
+           (close-partition)))
+       (lambda ()
+         (unwind-protect (close-partition) (close-sql-iterator source)))))))
+
+(defun make-window-ntile-projector (function total)
+  "Fill one NTILE slot, fixing its bucket count at the first non-NULL input."
+  (let ((input (getf function :input))
+        (slot (getf function :slot))
+        (bucket 0) (rows-in-bucket 0) (bucket-size 0) (larger-buckets 0))
+    (lambda (row)
+      (setf (aref row slot)
+            (block bucket-value
+              (when (zerop bucket)
+                (let ((count (eval-expr input row)))
+                  (when (eq count +null+) (return-from bucket-value +null+))
+                  (unless (plusp count)
+                    (ereport "22014" "argument of ntile must be greater than zero"))
+                  (multiple-value-bind (size remainder) (floor total count)
+                    (setf bucket 1
+                          larger-buckets (if (plusp size) remainder 0)
+                          bucket-size (max 1 (if (plusp larger-buckets) (1+ size) size))))))
+              (when (> (incf rows-in-bucket) bucket-size)
+                (when (= bucket larger-buckets) (decf bucket-size))
+                (incf bucket)
+                (setf rows-in-bucket 1))
+              bucket)))))
+
+(defun make-window-peer-end-seeker (store)
+  "Return the exclusive peer end row index for each successive output key."
+  (let ((reader (make-query-replay-reader store :values-only-p t
+                                          :borrow-memory-p (query-row-spool-sealed-p
+                                                            (query-replay-store-spool store))))
+        (position 0) (key nil) (initialized-p nil))
+    (labels ((advance ()
+               (multiple-value-bind (row present) (sql-iterator-next reader)
+                 (setf key (when present (car row))))))
+      (lambda (current)
+        (unless initialized-p
+          (advance)
+          (setf initialized-p t))
+        (loop while (and key (window-key-equal-p current key))
+              do (incf position) (advance))
+        position))))
+
+(defun make-window-distribution-projector (store functions order &optional seek-peer-end)
+  "Fill the distribution slots on owned output rows from this sealed partition."
+  (let* ((total (query-row-spool-count (query-replay-store-spool store)))
+         (bucket-projectors (loop for f in functions when (eq (getf f :kind) :ntile)
+                                  collect (make-window-ntile-projector f total)))
+         (peer-functions (remove :ntile functions :key (lambda (f) (getf f :kind))))
+         (seek-peers (or seek-peer-end
+                         (when (and order (find :cume-dist peer-functions :key (lambda (f) (getf f :kind))))
+                           (make-window-peer-end-seeker store))))
+         (position 0) (peer-start 0) (peer-end total) (peer-key nil))
+    (lambda (item origins presence)
+      (incf position)
+      (when (and peer-functions (not (and peer-key (window-key-equal-p peer-key (car item)))))
+        (setf peer-key (car item) peer-start position)
+        (when seek-peers (setf peer-end (funcall seek-peers peer-key))))
+      (let ((row (cdr item)))
+        (when bucket-projectors
+          (let ((*query-row-origins* origins)
+                (*query-row-presence* presence))
+            (dolist (projector bucket-projectors) (funcall projector row))))
+        (dolist (function peer-functions row)
+          (setf (aref row (getf function :slot))
+                (ecase (getf function :kind)
+                  (:percent-rank
+                   (if (= total 1) 0d0
+                       (/ (float (1- peer-start) 1d0) (float (1- total) 1d0))))
+                  (:cume-dist (/ (float peer-end 1d0) (float total 1d0))))))))))
+
+(defun make-window-distribution-iterator (source stage)
+  "Read one spillable partition at a time for windows that require its row count."
+  (let ((next-partition (make-window-partition-store-reader source (length (getf stage :partition))))
+        (store nil) (output nil) (project nil))
+    (labels ((close-partition ()
+               (when store (close-query-replay-store store))
+               (setf store nil output nil project nil))
+             (open-partition ()
+               (sb-sys:without-interrupts
+                 (setf store (sb-sys:allow-with-interrupts (funcall next-partition))))
+               (when store
+                 (setf output (make-query-replay-reader store)
+                       project (make-window-distribution-projector store (getf stage :functions)
+                                                                   (getf stage :order)))
+                 t)))
+      (make-sql-iterator
+       (lambda ()
+         (loop
+           (unless (or output (open-partition)) (return (values nil nil)))
+           (multiple-value-bind (item present origins toast presence) (sql-iterator-next output)
+             (declare (ignore toast))
+             (when present
+               (return (values (funcall project item origins presence) t origins nil presence))))
+           (close-partition)))
+       (lambda ()
+         (unwind-protect (close-partition) (close-sql-iterator source)))))))
+
 (defun make-window-plan-iterator (input stage)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
@@ -23,13 +635,30 @@
                             collect (cons (list :sort-output position) direction)))
                      decorated))
          (functions (getf stage :functions))
+         (invalid-null-treatment (find-if #'window-invalid-null-treatment-p functions))
          (aggregates (remove-if (lambda (function)
-                                  (member (getf function :kind) '(:row-number :rank :dense-rank)))
+                                  (or (window-distribution-function-p function)
+                                      (window-row-value-function-p function)
+                                      (member (getf function :kind) '(:row-number :rank :dense-rank))))
                                 functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
+         (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
+                            (first (getf stage :frame))))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
          (buffer nil) (reader nil) (results nil))
+    (when (and (not invalid-null-treatment) (every #'window-distribution-function-p functions))
+      (return-from make-window-plan-iterator (make-window-distribution-iterator source stage)))
+    ;; Ranking-only stages can skip the offset expression, as in C.
+    (when (or (some #'window-distribution-function-p functions)
+              (some #'window-row-value-function-p functions)
+              (and aggregates (eq (first (getf stage :frame)) :range-offset)))
+      (return-from make-window-plan-iterator (make-window-buffered-frame-iterator source stage aggregates)))
+    (when invalid-null-treatment
+      (setf source (make-mapping-sql-iterator
+                    source (lambda (item)
+                             (declare (ignore item))
+                             (reject-window-null-treatment invalid-null-treatment)))))
     (labels
         ((close-buffer ()
            (when reader (close-sql-iterator reader) (setf reader nil))
@@ -48,7 +677,7 @@
                  (environment (cdr item)))
              (multiple-value-bind (position rank dense)
                  (advance-window-transition transition aggregates environment
-                                            (row-partition item) (row-peer item))
+                                            (row-partition item) (row-peer item) restart-frame)
                (list environment position rank dense))))
          (project (row values)
            (window-project-row (first row) (getf stage :width) functions values

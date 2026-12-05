@@ -185,11 +185,9 @@ out=$(q 'select pg_terminate_backend(1, -1)' 2>&1 || true)
 echo "$out" | grep -q '"timeout" must not be negative' \
     || fail "negative timeout was not rejected"
 
-# Argument coercion: PID is int4 and timeout is int8; neither function is
-# strict, so NULL is 0, and a string literal is parsed like the target type.
-out=$(q 'select pg_terminate_backend(null)' 2>&1 || true)
-echo "$out" | grep -q 'WARNING:  PID 0 is not a PostgreSQL backend process' \
-    || fail "NULL pid did not coerce to 0"
+# PID is int4 and timeout is int8. Both signaling functions are strict.
+[ "$(q 'select pg_terminate_backend(null) is null' 2>&1)" = "t" ] \
+    || fail "NULL terminate PID did not return NULL"
 out=$(q "select pg_terminate_backend(999999, '5')" 2>&1 || true)
 echo "$out" | grep -q 'WARNING:  PID 999999 is not a PostgreSQL backend process' \
     || fail "string timeout did not coerce to bigint"
@@ -209,38 +207,31 @@ echo "$out" | grep -q 'function pg_cancel_backend(boolean) does not exist' \
 out=$(q 'select pg_terminate_backend(1, true)' 2>&1 || true)
 echo "$out" | grep -q 'function pg_terminate_backend(integer, boolean) does not exist' \
     || fail "boolean timeout did not fail function resolution"
-out=$(q 'select pg_cancel_backend(null)' 2>&1 || true)
-echo "$out" | grep -q 'WARNING:  PID 0 is not a PostgreSQL backend process' \
-    || fail "NULL cancel pid did not warn about PID 0"
+[ "$(q 'select pg_cancel_backend(null) is null' 2>&1)" = "t" ] \
+    || fail "NULL cancel PID did not return NULL"
 out=$(q 'select pg_backend_pid(1)' 2>&1 || true)
 echo "$out" | grep -q 'function pg_backend_pid(integer) does not exist' \
     || fail "arity error did not name the argument type"
 
-before=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-[ "$(q 'select pg_reload_conf()')" = "t" ] \
-    || fail "pg_reload_conf did not return true"
-i=0
-while [ "$i" -lt 100 ]; do
-    now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-    [ "$now" -gt "$before" ] && break
-    i=$((i + 1))
-    sleep 0.2
-done
-now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-[ "$now" -gt "$before" ] || fail "pg_reload_conf did not complete a reload"
+check_reload() {
+    function_name=$1
+    before=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
+    [ "$(q "select $function_name()")" = "t" ] \
+        || fail "$function_name did not return true"
+    # SIGHUP reloads Lisp definitions, which can require a cold compilation.
+    i=0
+    while [ "$i" -lt 600 ]; do
+        now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
+        [ "$now" -gt "$before" ] && return
+        kill -0 "$SRV" 2>/dev/null || fail "server exited during $function_name"
+        i=$((i + 1))
+        sleep 0.2
+    done
+    fail "$function_name did not complete a reload"
+}
 
-before=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-[ "$(q 'select pg_reload_code()')" = "t" ] \
-    || fail "pg_reload_code did not return true"
-i=0
-while [ "$i" -lt 100 ]; do
-    now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-    [ "$now" -gt "$before" ] && break
-    i=$((i + 1))
-    sleep 0.2
-done
-now=$(grep -c 'reload complete' "$LOG" 2>/dev/null || true)
-[ "$now" -gt "$before" ] || fail "pg_reload_code did not trigger a reload"
+check_reload pg_reload_conf
+check_reload pg_reload_code
 
 # ---- remote cancel and terminate -----------------------------------------
 

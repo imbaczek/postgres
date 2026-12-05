@@ -176,8 +176,45 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
     (replace result array :start1 (1+ index) :start2 index)
     result))
 
-(defun sql-jsonb-set (jsonb path replacement create-p &key insert-p after-p)
-  "Return JSONB with PATH changed without mutating either input."
+(defun jsonb-array-extend-at (array index value)
+  "Fill an out-of-range JSONB subscript with JSON nulls up to the assigned value."
+  ;; Match C's MaxAllocSize / sizeof(JsonbValue) on 64-bit builds.
+  (let ((limit (floor #x3fffffff 32)))
+    (when (>= index limit)
+      (ereport "54000" "number of jsonb array elements exceeds the maximum allowed (~d)" limit)))
+  (let ((result (make-array (1+ index) :initial-element :json-null)))
+    (replace result array)
+    (setf (aref result index) value)
+    result))
+
+(defun jsonb-build-missing-path (path level value)
+  "Build the missing containers after an existing JSONB object's key or array index."
+  (loop for i downfrom (1- (length path)) above level
+        for key = (aref path i)
+        for index = (sql-json-path-index key)
+        do (setf value (if index
+                           (jsonb-array-extend-at #() (max 0 index) value)
+                           (list :object (cons key value)))))
+  value)
+
+(defun check-jsonb-depth (value &optional (depth 0))
+  "Keep generated values readable by JSONB input and logical WAL.
+Traverse wide objects and padded arrays without allocating a worklist."
+  (when (> depth 512)
+    (ereport "54001" "JSON nesting exceeds supported depth"))
+  (let ((next-depth (1+ depth)))
+    (cond ((jsonb-object-value-p value)
+           (dolist (pair (cdr value))
+             (check-jsonb-depth (cdr pair) next-depth)))
+          ((jsonb-array-value-p value)
+           (loop for child across value
+                 for i from 1
+                 do (when (zerop (logand i 4095)) (check-for-interrupts))
+                    (check-jsonb-depth child next-depth))))))
+
+(defun sql-jsonb-set (jsonb path replacement create-p &key insert-p after-p subscript-p)
+  "Return JSONB with PATH changed without mutating either input.
+SUBSCRIPT-P creates missing parents and pads arrays, as jsonb_set_element does."
   (when (sql-array-p path)
     (when (> (length (sql-array-dimensions path)) 1)
       (ereport "2202E" "wrong number of array subscripts"))
@@ -185,7 +222,9 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
   (let ((root (sql-jsonb-value jsonb))
         (new-value (sql-jsonb-value replacement))
         (path-length (length path)))
-    (unless (or (jsonb-object-value-p root) (jsonb-array-value-p root))
+    (when (and subscript-p (> path-length 512))
+      (ereport "54001" "JSON nesting exceeds supported depth"))
+    (unless (or subscript-p (jsonb-object-value-p root) (jsonb-array-value-p root))
       (ereport "22023" "cannot set path in scalar"))
     (when (or (zerop path-length)
               (and (not create-p)
@@ -211,9 +250,11 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
                                      (mapcar (lambda (pair)
                                                (if (eq pair entry) (cons (car pair) changed) pair))
                                              pairs)))))
-                        ((and last-p create-p)
-                         (cons :object (stable-sort (cons (cons key new-value) (copy-list pairs))
-                                                    #'sql-jsonb-key-less-p :key #'car)))
+                        ((and create-p (or last-p subscript-p))
+                         (let ((changed (if last-p new-value
+                                            (jsonb-build-missing-path path level new-value))))
+                           (cons :object (stable-sort (cons (cons key changed) (copy-list pairs))
+                                                      #'sql-jsonb-key-less-p :key #'car))))
                         (t value))))
                    ((jsonb-array-value-p value)
                     (let* ((count (length value))
@@ -227,20 +268,23 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
                                (if (eq changed (aref value actual)) value
                                    (let ((copy (copy-seq value)))
                                      (setf (aref copy actual) changed) copy)))))
+                        (subscript-p
+                         (when (minusp actual)
+                           (ereport "22023" "path element at position ~d is out of range: ~d"
+                                    (1+ level) index))
+                         (jsonb-array-extend-at value actual
+                                               (jsonb-build-missing-path path level new-value)))
                         ((and last-p create-p)
                          (if (minusp actual)
                              (concatenate 'vector (vector new-value) value)
                              (concatenate 'vector value (vector new-value))))
                         (t value))))
+                   (subscript-p
+                    (ereport "22023" "cannot replace existing key"
+                             :detail "The path assumes key is a composite object, but it is a scalar value."))
                    (t value)))))
       (let ((result (visit root 0)))
-        (let ((pending (list (cons result 0))))
-          (loop while pending for (item . depth) = (pop pending)
-                do (when (> depth 512) (ereport "54001" "JSON nesting exceeds supported depth"))
-                   (cond ((jsonb-object-value-p item)
-                          (dolist (pair (cdr item)) (push (cons (cdr pair) (1+ depth)) pending)))
-                         ((jsonb-array-value-p item)
-                          (loop for child across item do (push (cons child (1+ depth)) pending))))))
+        (check-jsonb-depth result)
         (make-sql-jsonb result)))))
 
 (defun sql-jsonb-set-call (document path replacement &optional (create-if-missing t))
@@ -350,14 +394,7 @@ TEXT-P requests the text form, for which JSON null becomes SQL NULL."
                                                        (if (jsonb-array-value-p b) b (vector b))))))
     ;; A wrapped scalar/object can add a level. Keep generated values readable
     ;; by the same JSONB input and logical-WAL paths.
-    (let ((pending (list (cons value 0))))
-      (loop while pending
-            for (item . depth) = (pop pending)
-            do (when (> depth 512) (ereport "54001" "JSON nesting exceeds supported depth"))
-               (cond ((jsonb-object-value-p item)
-                      (dolist (pair (cdr item)) (push (cons (cdr pair) (1+ depth)) pending)))
-                     ((jsonb-array-value-p item)
-                      (loop for child across item do (push (cons child (1+ depth)) pending))))))
+    (check-jsonb-depth value)
     (make-sql-jsonb value)))
 
 (defun jsonb-scalar-equal-p (left right)
@@ -430,10 +467,27 @@ though their canonical output retains the display scale."
                    (t value))))
     (key (sql-jsonb-value jsonb))))
 
-(defun sql-jsonb-compare (left right)
+(defun sql-jsonb-c-string-order (left right)
+  "Return the pinned C collation's byte difference or prefix length order."
+  (let ((mismatch (string/= left right)))
+    (cond ((null mismatch) 0)
+          ((= mismatch (length left)) -1)
+          ((= mismatch (length right)) 1)
+          (t (let ((left-code (char-code (char left mismatch)))
+                   (right-code (char-code (char right mismatch))))
+               (if (and (< left-code 128) (< right-code 128))
+                   (- left-code right-code)
+                   (let ((left-bytes (sb-ext:string-to-octets left :external-format :utf-8
+                                                              :start mismatch :end (1+ mismatch)))
+                         (right-bytes (sb-ext:string-to-octets right :external-format :utf-8
+                                                               :start mismatch :end (1+ mismatch))))
+                     (loop for x across left-bytes for y across right-bytes
+                           unless (= x y) return (- x y)))))))))
+
+(defun sql-jsonb-compare (left right &optional c-byte-difference-p)
   "Compare normalized JSONB values in PostgreSQL's B-tree type order.
-String and key comparisons use character order, corresponding to C collation
-for UTF-8; database-specific or locale-aware collations are not implemented."
+Strings and keys follow UTF-8 C collation order. C-BYTE-DIFFERENCE-P
+also preserves the pinned peer's nonzero byte difference for jsonb_cmp."
   (labels ((rank (value)
              (cond ((eq value :json-null) 0)
                    ((stringp value) 1)
@@ -443,7 +497,10 @@ for UTF-8; database-specific or locale-aware collations are not implemented."
                    ((and (consp value) (eq (car value) :object)) 5)
                    (t (error "invalid JSONB value"))))
            (order (a b) (cond ((< a b) -1) ((> a b) 1) (t 0)))
-           (string-order (a b) (cond ((string< a b) -1) ((string> a b) 1) (t 0)))
+           (string-order (a b)
+              (if c-byte-difference-p
+                  (sql-jsonb-c-string-order a b)
+                  (cond ((string< a b) -1) ((string> a b) 1) (t 0))))
            (compare-values (a b)
              (let ((ra (rank a)) (rb (rank b)))
                (unless (= ra rb) (return-from compare-values (order ra rb)))

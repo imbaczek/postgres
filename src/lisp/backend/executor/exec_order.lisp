@@ -2,10 +2,16 @@
 
 (in-package #:pg)
 
+(declaim (inline order-fixnum-compare))
+
+(defun order-fixnum-compare (left right)
+  (declare (type fixnum left right))
+  (cond ((< left right) -1) ((> left right) 1) (t 0)))
+
 (defun order-compare (a b)
   (cond
     ((and (typep a 'fixnum) (typep b 'fixnum))
-     (cond ((< a b) -1) ((> a b) 1) (t 0)))
+     (order-fixnum-compare a b))
     ((and (eq a +null+) (eq b +null+)) 0)
     ((eq a +null+) 1)
     ((eq b +null+) -1)
@@ -16,10 +22,26 @@
 (defun order-descending-p (direction)
   (or (eq direction t) (eq direction :desc-nulls-last)))
 
-(defun order-key-compare (left right direction)
-  (let ((result (order-compare left right)))
-    (when (and (keywordp direction) (or (eq left +null+) (eq right +null+)))
-      (setf result (- result)))
+(defun check-array-sort-element-collation (left right key)
+  "Check collation when array ordering reaches a pair of non-NULL elements."
+  (when (and key (sql-array-p right)
+             (plusp (sql-type-collation-oid (expr-type key)))
+             (zerop (expr-collation key)))
+    (check-indeterminate-array-ordering left right "<")))
+
+(defun order-key-compare (left right direction &optional key)
+  (let ((result
+          (cond ((and (typep left 'fixnum) (typep right 'fixnum))
+                 (order-fixnum-compare left right))
+                (t
+                 (when (sql-array-p left)
+                   (when (getf (cddr key) :check-array-ordering-p)
+                     (check-sql-array-ordering left right))
+                   (check-array-sort-element-collation left right key))
+                 (let ((comparison (order-compare left right)))
+                   (if (and (keywordp direction) (or (eq left +null+) (eq right +null+)))
+                       (- comparison)
+                       comparison))))))
     (if (order-descending-p direction) (- result) result)))
 
 (defun select-order-value (expression row)
@@ -32,7 +54,7 @@
   (loop for (expr . direction) in order
         for comparison = (order-key-compare (select-order-value expr a)
                                             (select-order-value expr b)
-                                            direction)
+                                            direction expr)
         unless (zerop comparison) return (minusp comparison)
           finally (return nil)))
 
@@ -82,7 +104,7 @@
         for position from 0
         for comparison = (order-key-compare (aref (select-top-n-item-keys a) position)
                                             (aref (select-top-n-item-keys b) position)
-                                            (cdr entry))
+                                            (cdr entry) (car entry))
         unless (zerop comparison) return (minusp comparison)
           finally
              (return (< (select-top-n-item-sequence a)
@@ -90,7 +112,8 @@
 
 (defun make-select-top-n-item-order (order)
   "Resolve direction and NULL placement for the common single-key bounded sort."
-  (if (and order (null (cdr order)))
+  (if (and order (null (cdr order))
+           (not (sql-array-element-type (expr-type (caar order)))))
       (let* ((direction (cdar order))
              (descending-p (order-descending-p direction))
              (reverse-nulls-p (keywordp direction))
@@ -233,10 +256,12 @@
           (stable-sort (coerce (select-top-n-collector-heap collector) 'list)
                        (select-top-n-collector-item-order collector))))
 
-(defun check-select-limit (count)
-  "Validate the bigint row count when its LIMIT begins execution.
-An unexecuted LIMIT does not raise these errors."
+(defun check-select-limit (count &optional offset-p)
+  "Validate the bigint row count when its row-count operation begins execution."
   (unless (<= +int8-min+ count +int8-max+)
     (ereport "22003" "bigint out of range"))
-  (when (minusp count) (ereport "2201W" "LIMIT must not be negative"))
+  (when (minusp count)
+    (if offset-p
+        (ereport "2201X" "OFFSET must not be negative")
+        (ereport "2201W" "LIMIT must not be negative")))
   count)

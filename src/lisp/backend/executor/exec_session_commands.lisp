@@ -49,6 +49,7 @@ Do not perform wire I/O while restoring transaction state."
     (return-from command-begin))
   (if (eq (backend-state *backend*) :idle)
       (progn
+        (with-write-lock (synchronize-relation-name-cache-generation))
         (clear-backend-command-id-used *backend*)
         (setf (backend-explicit *backend*) t
               (backend-isolation-level *backend*)
@@ -68,6 +69,9 @@ Do not perform wire I/O while restoring transaction state."
   (send-command-complete stream "BEGIN"))
 
 (defun command-commit (stream)
+  (when (or (eq (backend-state *backend*) :idle)
+            (backend-implicit-query-block *backend*))
+    (send-notice stream "there is no transaction in progress" "WARNING" "25P01"))
   (case (backend-state *backend*)
     (:aborted
      (abort-transaction)
@@ -82,18 +86,16 @@ Do not perform wire I/O while restoring transaction state."
        (logical-test-failpoint :after-target-commit-before-command-response))
      (send-command-complete stream "COMMIT"))
     (t
-     (send-notice stream "there is no transaction in progress")
      (send-command-complete stream "COMMIT"))))
 
 (defun command-rollback (stream)
-  (if (eq (backend-state *backend*) :idle)
-      (progn
-        (send-notice stream "there is no transaction in progress")
-        (send-command-complete stream "ROLLBACK"))
-      (progn
-        (abort-transaction)
-        (restore-session-settings stream)
-        (send-command-complete stream "ROLLBACK"))))
+  (when (or (eq (backend-state *backend*) :idle)
+            (backend-implicit-query-block *backend*))
+    (send-notice stream "there is no transaction in progress" "WARNING" "25P01"))
+  (unless (eq (backend-state *backend*) :idle)
+    (abort-transaction)
+    (restore-session-settings stream))
+  (send-command-complete stream "ROLLBACK"))
 
 (defun command-checkpoint (stream)
   (if (recovery-in-progress-p)
@@ -131,6 +133,15 @@ Do not perform wire I/O while restoring transaction state."
 
 (defvar *executing-do-p* nil)
 
+(defun session-set-timezone (value &optional local-p (assign-p t))
+  "Validate a timezone and apply it through the transaction setting stack."
+  (let ((reset-p (or (eq value :default) (eq value +null+))))
+    (unless (or reset-p (valid-timezone-value-p value))
+      (ereport "22023" "invalid value for parameter \"TimeZone\": \"~a\"" value))
+    (when assign-p
+      (session-assign-setting-binding "timezone" value reset-p local-p))
+    (gethash "timezone" (backend-settings *backend*) "UTC")))
+
 (defun exec-set (stream ast)
   (let* ((name (or (and (getf ast :name)
                         (string-downcase (getf ast :name)))
@@ -144,7 +155,8 @@ Do not perform wire I/O while restoring transaction state."
                       ((string= name "standard_conforming_strings") "on")
                       (t :default))
                     raw-value)))
-    (when (and (eq raw-value :default) (not (session-extra-setting-p name))
+    (when (and (eq raw-value :default) (not (string= name "timezone"))
+               (not (session-extra-setting-p name))
                (nth-value 1 (gethash name (backend-settings-reset *backend*))))
       (setf raw-value (gethash name (backend-settings-reset *backend*)) value raw-value))
     (startup-check-session-setting name)
@@ -153,36 +165,38 @@ Do not perform wire I/O while restoring transaction state."
             (getf ast :local-p))
        (if (or *executing-do-p* (backend-explicit *backend*) (backend-implicit-query-block *backend*))
            (cond ((string= name "application_name") (session-set-application-name raw-value t))
-                 ((string= name "work_mem") (session-set-work-memory raw-value t))
+                 ((string= name "search_path") (set-session-search-path raw-value t))
+                 ((string= name "timezone") (session-set-timezone raw-value t))
+                 ((member name '("work_mem" "temp_file_limit") :test #'string=)
+                  (session-set-resource-setting name raw-value t))
                  (t (session-set-synchronous-commit raw-value t)))
            (progn
              (send-notice stream "SET LOCAL can only be used in transaction blocks" "WARNING" "25P01")
              (unless (or (eq raw-value :default) (eq raw-value +null+))
                (cond ((string= name "application_name") (session-application-name-value raw-value))
-                     ((string= name "work_mem") (session-normalize-extra-setting name raw-value))
+                     ((string= name "search_path") (parse-sql-search-path raw-value))
+                     ((string= name "timezone") (session-set-timezone raw-value nil nil))
+                     ((member name '("work_mem" "temp_file_limit") :test #'string=)
+                      (session-normalize-extra-setting name raw-value))
                      (t (session-normalize-synchronous-commit raw-value)))))))
       ((session-extra-setting-p name) (session-set-extra-setting name raw-value))
       ((string= name "search_path")
        (set-session-search-path (if (eq raw-value :default) +null+ value)))
       ((getf ast :transaction-options-p)
-       (exec-set-transaction (getf ast :transaction-options)))
+       (let ((options (getf ast :transaction-options)))
+         (if (eq (backend-state *backend*) :idle)
+             (progn
+               (send-notice stream "SET TRANSACTION can only be used in transaction blocks"
+                            "WARNING" "25P01")
+               (when (and (member :read-only options) (not (getf options :read-only)))
+                 (recovery-check-read-write)))
+             (exec-set-transaction options))))
       ;; Session characteristics set defaults for future transactions. This
       ;; server's only supported default is READ COMMITTED, so accepting it is
       ;; a no-op even when the current transaction uses REPEATABLE READ.
       ((getf ast :session-characteristics-p)
        (values))
-      ((string= name "timezone")
-       (if (eq raw-value :default)
-           (remhash "timezone" (backend-settings *backend*))
-           (progn
-             (when (string-equal value "local")
-               (ereport "0A000" "this TIME ZONE value is not supported"))
-             (unless (valid-timezone-value-p value)
-               (ereport "22023"
-                        "invalid value for parameter \"TimeZone\": \"~a\""
-                        value))
-             (setf (gethash "timezone" (backend-settings *backend*)) value)))
-       )
+      ((string= name "timezone") (session-set-timezone raw-value))
       ((string= name "transaction_isolation")
        (let ((isolation-level (transaction-isolation-setting-value value)))
          (if (and (or *executing-do-p* (backend-explicit *backend*))
@@ -215,25 +229,25 @@ Do not perform wire I/O while restoring transaction state."
          (new-isolation (getf characteristics :isolation-level))
          (read-mode-specified-p (member :read-only characteristics))
          (new-read-only (getf characteristics :read-only)))
-    (unless (and (or *executing-do-p* (backend-explicit backend))
+    (unless (and (or *plpgsql-execution-p* (backend-explicit backend)
+                     (backend-implicit-query-block backend))
                  (eq (backend-state backend) :in-progress))
       (ereport "25001" "SET TRANSACTION can only be used in transaction blocks"))
     ;; PostgreSQL permits idempotent isolation changes after the first query.
     ;; A real isolation change must happen before the transaction snapshot.
-    (when (and isolation-specified-p
-               (not (eq new-isolation (backend-isolation-level backend)))
-               (backend-first-snapshot-set backend))
-      (ereport "25001"
-               "SET TRANSACTION ISOLATION LEVEL must be called before any query"))
+    (when (and isolation-specified-p (not (eq new-isolation (backend-isolation-level backend))))
+      (cond ((backend-first-snapshot-set backend)
+             (ereport "25001" "SET TRANSACTION ISOLATION LEVEL must be called before any query"))
+            ((backend-savepoints backend)
+             (ereport "25001" "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction"))))
     ;; Like PostgreSQL's transaction_read_only GUC, READ WRITE cannot be
     ;; enabled in a read-only transaction after its first snapshot. Switching
     ;; a read-write transaction to read-only remains legal after reads.
-    (when (and read-mode-specified-p
-               (backend-read-only backend)
-               (not new-read-only)
-               (backend-first-snapshot-set backend))
-      (ereport "25001"
-               "transaction read-write mode must be set before any query"))
+    (when (and read-mode-specified-p (backend-read-only backend) (not new-read-only))
+      (cond ((backend-savepoints backend)
+             (ereport "25001" "cannot set transaction read-write mode inside a read-only transaction"))
+            ((backend-first-snapshot-set backend)
+             (ereport "25001" "transaction read-write mode must be set before any query"))))
     (when (and read-mode-specified-p (not new-read-only))
       (recovery-check-read-write))
     (when isolation-specified-p
@@ -255,11 +269,7 @@ Do not perform wire I/O while restoring transaction state."
        (set-session-search-path +null+)
        (session-reset-all-settings)
        )
-      ((string= name "timezone")
-       (let ((baseline (gethash "timezone" (backend-settings-reset *backend*))))
-         (if baseline (setf (gethash "timezone" (backend-settings *backend*)) baseline)
-             (remhash "timezone" (backend-settings *backend*))))
-       )
+      ((string= name "timezone") (session-set-timezone :default))
       ((member name '("transaction_isolation" "client_encoding"
                       "standard_conforming_strings")
                :test #'string=)
@@ -304,12 +314,16 @@ Do not perform wire I/O while restoring transaction state."
     (missing-ok +null+)
     (t (ereport "42704" "unrecognized configuration parameter ~s" name))))
 
+(defun show-result-column (name)
+  "Describe a SHOW result using the canonical GUC spelling."
+  (make-result-column
+   :name (or (find name '("DateStyle" "IntervalStyle" "TimeZone") :test #'string-equal) name)
+   :type-oid +textoid+ :typlen -1 :typmod -1))
+
 (defun exec-show (stream ast)
   (let* ((name (string-downcase (getf ast :name)))
          (value (sql-setting-value name)))
-    (send-row-description
-     stream (list (make-result-column :name name :type-oid +textoid+
-                                      :typlen -1 :typmod -1)))
+    (send-row-description stream (list (show-result-column name)))
     (send-data-row-text stream (list value))
     (send-command-complete stream "SHOW")))
 

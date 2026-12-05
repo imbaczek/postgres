@@ -147,6 +147,20 @@ Allocate the stream before opening the descriptor so acquisition can transfer di
   (setf (aref (hash-spill-state-buffer state) (hash-spill-state-cursor state)) octet)
   (incf (hash-spill-state-cursor state)))
 
+(defun hash-spill-write-bytes (stream state bytes start end)
+  "Copy a binary span into the spill buffer, flushing only at its boundary."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (loop while (< start end)
+        do (when (= (hash-spill-state-cursor state) +hash-spill-buffer-bytes+)
+             (sb-gray:stream-finish-output stream))
+           (let* ((cursor (hash-spill-state-cursor state))
+                  (count (min (- end start) (- +hash-spill-buffer-bytes+ cursor))))
+             (replace (hash-spill-state-buffer state) bytes
+                      :start1 cursor :start2 start :end2 (+ start count))
+             (incf (hash-spill-state-cursor state) count)
+             (incf start count))))
+
 (defun hash-spill-encode-character (stream state character)
   (let ((code (char-code character)))
     (cond
@@ -172,17 +186,37 @@ Allocate the stream before opening the descriptor so acquisition can transfer di
           do (hash-spill-encode-character stream state (char string index)))
     string))
 
+(defun hash-spill-refill-input (stream state)
+  "Replace the consumed input buffer and advance its file position."
+  (check-for-interrupts)
+  (incf (hash-spill-state-position state) (hash-spill-state-end state))
+  (setf (hash-spill-state-cursor state) 0
+        (hash-spill-state-end state)
+        (hash-spill-system-io #'sb-posix:read (hash-spill-fd stream)
+                              (hash-spill-state-buffer state) 0 +hash-spill-buffer-bytes+)))
+
 (defun hash-spill-read-octet (stream state)
   (when (= (hash-spill-state-cursor state) (hash-spill-state-end state))
-    (check-for-interrupts)
-    (incf (hash-spill-state-position state) (hash-spill-state-end state))
-    (setf (hash-spill-state-cursor state) 0
-          (hash-spill-state-end state)
-          (hash-spill-system-io #'sb-posix:read (hash-spill-fd stream)
-                                (hash-spill-state-buffer state) 0 +hash-spill-buffer-bytes+)))
+    (hash-spill-refill-input stream state))
   (unless (zerop (hash-spill-state-end state))
     (prog1 (aref (hash-spill-state-buffer state) (hash-spill-state-cursor state))
       (incf (hash-spill-state-cursor state)))))
+
+(defun hash-spill-read-bytes (stream state bytes start end)
+  "Fill a binary span and return its first unfilled offset, or END on success."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (loop while (< start end)
+        do (when (= (hash-spill-state-cursor state) (hash-spill-state-end state))
+             (when (zerop (hash-spill-refill-input stream state))
+               (return-from hash-spill-read-bytes start)))
+           (let* ((cursor (hash-spill-state-cursor state))
+                  (count (min (- end start) (- (hash-spill-state-end state) cursor))))
+             (replace bytes (hash-spill-state-buffer state)
+                      :start1 start :start2 cursor :end2 (+ cursor count))
+             (incf (hash-spill-state-cursor state) count)
+             (incf start count)))
+  end)
 
 (defun write-hash-spill-u32 (stream state value)
   (declare (type (unsigned-byte 32) value))

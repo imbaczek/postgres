@@ -1,6 +1,7 @@
 """Lifecycle checks for suspended SELECT and RETURNING portals on an owned server."""
 import json
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -80,7 +81,78 @@ def snapshot_vacuum(port):
         writer.close()
 
 
-def resource_cleanup(port, base, root):
+def bounded_sql_fetch(port):
+    peer = QueryConnection(port, 'bounded-sql-fetch')
+    try:
+        peer.query('BEGIN')
+        peer.query('DECLARE sql_cursor NO SCROLL CURSOR FOR SELECT id FROM generate_series(1,5) AS rows(id)')
+        first = cycle(peer, [parse('FETCH 4 FROM sql_cursor', name=b'fetch'),
+                             bind((), portal=b'fetch', statement=b'fetch'), execute(2, b'fetch')])
+        expect_kinds(first, [b'1', b'2', b'D', b'D', b's', b'Z'])
+        assert [peer.data_row(body) for kind, body in first if kind == b'D'] == [['1'], ['2']]
+        assert peer.query('FETCH 1 FROM sql_cursor') == [['5']]
+        peer.query('CLOSE sql_cursor')
+        second = cycle(peer, [execute(2, b'fetch')])
+        expect_kinds(second, [b'D', b'D', b's', b'Z'])
+        assert [peer.data_row(body) for kind, body in second if kind == b'D'] == [['3'], ['4']]
+        last = cycle(peer, [execute(2, b'fetch')])
+        expect_kinds(last, [b'C', b'Z'])
+        assert last[0][1] == b'FETCH 0\0', last
+        peer.query('COMMIT')
+    finally:
+        peer.close()
+
+
+def verify_holdable_cursor_tail(peer, base, socket):
+    control(base, socket, '(setf pg::*query-work-memory-bytes* 65536 '
+            'pg::*query-temp-file-limit-bytes* 0)')
+    before = spill_counter(base, socket)
+    wide = "x" * 4096
+    for move, expected in (("255", [["256", wide]]), ("ALL", [])):
+        peer.query("BEGIN")
+        peer.query("DECLARE bounded_held NO SCROLL CURSOR WITH HOLD FOR "
+                   f"SELECT id, '{wide}'::text FROM generate_series(1,256) AS rows(id)")
+        peer.query(f"MOVE {move} FROM bounded_held")
+        peer.query("COMMIT")
+        assert peer.query("FETCH NEXT FROM bounded_held") == expected
+        peer.query("CLOSE bounded_held")
+    assert spill_counter(base, socket) == before
+
+
+def verify_spilled_fetch_text_formats(peer, base, socket):
+    wide_varchar = "猫" * 112
+    wide_text = "é🙂" * 120
+
+    def expected_row(number):
+        varchar = b"" if number == 1 else None if number == 2 else wide_varchar.encode()
+        fields = (struct.pack("!i", number), varchar, wide_text.encode())
+        return struct.pack("!H", len(fields)) + b"".join(
+            struct.pack("!i", -1) if field is None else struct.pack("!i", len(field)) + field
+            for field in fields
+        )
+
+    before = spill_counter(base, socket)
+    peer.query("BEGIN")
+    peer.query(
+        "DECLARE mixed_text NO SCROLL CURSOR FOR "
+        f"SELECT id, (CASE WHEN id = 1 THEN '' WHEN id = 2 THEN NULL ELSE '{wide_varchar}' END)::varchar(127), "
+        f"'{wide_text}'::text FROM generate_series(1,7) AS rows(id)"
+    )
+    name = b"mixed_text_fetch"
+    first = cycle(peer, [parse("FETCH ALL FROM mixed_text", name=name),
+                         bind((1, 1, 0), portal=name, statement=name), execute(2, name)])
+    expect_kinds(first, [b"1", b"2", b"D", b"D", b"s", b"Z"])
+    assert [body for kind, body in first if kind == b"D"] == [expected_row(1), expected_row(2)]
+    assert spill_counter(base, socket) > before, "mixed-format FETCH did not spill"
+    peer.query("CLOSE mixed_text")
+    tail = cycle(peer, [execute(0, name)])
+    expect_kinds(tail, [b"D"] * 5 + [b"C", b"Z"])
+    assert [body for kind, body in tail if kind == b"D"] == [expected_row(i) for i in range(3, 8)]
+    assert_no_spill_files(base, socket)
+    peer.query("COMMIT")
+
+
+def resource_cleanup(port, base, root, pid):
     socket = root / 'native.sock'
     output = control(base, socket, '(format t "MEM=~d LIMIT=~d~%" pg::*query-work-memory-bytes* '
                      '(or pg::*query-temp-file-limit-bytes* -1))')
@@ -88,8 +160,10 @@ def resource_cleanup(port, base, root):
     old_memory, old_limit = map(int, match.groups())
     peer = QueryConnection(port, 'portal-resources')
     try:
+        verify_holdable_cursor_tail(peer, base, socket)
         control(base, socket, '(setf pg::*query-work-memory-bytes* 1024 '
                 'pg::*query-temp-file-limit-bytes* nil)')
+        verify_spilled_fetch_text_formats(peer, base, socket)
         before = spill_counter(base, socket)
         peer.query('BEGIN')
         select = 'SELECT id FROM portal_big ORDER BY v'
@@ -99,6 +173,63 @@ def resource_cleanup(port, base, root):
         assert spill_counter(base, socket) > before, 'SELECT sort did not spill'
         expect_kinds(cycle(peer, [close_portal(b'spill_select')]), [b'3', b'Z'])
         peer.query('COMMIT')
+        assert_no_spill_files(base, socket)
+        before = spill_counter(base, socket)
+        peer.query('BEGIN')
+        peer.query('DECLARE spill_cursor NO SCROLL CURSOR FOR SELECT id,v FROM portal_big')
+        fetch = 'FETCH ALL FROM spill_cursor'
+        expect_kinds(cycle(peer, [parse(fetch, name=b'spill_fetch'),
+                                  bind((), portal=b'spill_fetch', statement=b'spill_fetch'),
+                                  execute(1, b'spill_fetch')]), [b'1', b'2', b'D', b's', b'Z'])
+        assert spill_counter(base, socket) > before, 'FETCH spool did not spill'
+        expect_kinds(cycle(peer, [close_portal(b'spill_fetch')]), [b'3', b'Z'])
+        assert_no_spill_files(base, socket)
+        assert peer.query('FETCH 1 FROM spill_cursor') == []
+        peer.query('CLOSE spill_cursor')
+        peer.query('DECLARE scroll_cursor SCROLL CURSOR FOR SELECT id,v FROM portal_big')
+        assert len(peer.query('FETCH 200 FROM scroll_cursor')) == 200
+        assert [row[0] for row in peer.query('FETCH BACKWARD 2 FROM scroll_cursor')] == ['198', '197']
+        before_scroll_fetch = spill_counter(base, socket)
+        expect_kinds(cycle(peer, [parse('FETCH ALL FROM scroll_cursor', name=b'from_scroll'),
+                                  bind((), portal=b'from_scroll', statement=b'from_scroll'),
+                                  execute(1, b'from_scroll')]), [b'1', b'2', b'D', b's', b'Z'])
+        assert spill_counter(base, socket) > before_scroll_fetch, 'FETCH from SCROLL did not spill'
+        peer.query('CLOSE scroll_cursor')
+        remaining = cycle(peer, [execute(0, b'from_scroll')])
+        expect_kinds(remaining, [b'D'] * 101 + [b'C', b'Z'])
+        assert [peer.data_row(body)[0] for kind, body in remaining if kind == b'D'] == [
+            str(value) for value in range(199, 300)
+        ]
+        assert_no_spill_files(base, socket)
+        peer.query('COMMIT')
+        peer.query('CREATE TABLE portal_hold(id int,v text)')
+        peer.query('INSERT INTO portal_hold SELECT id,v FROM portal_big')
+        peer.query('BEGIN')
+        peer.query('DECLARE held SCROLL CURSOR WITH HOLD FOR SELECT id,v FROM portal_hold')
+        assert [row[0] for row in peer.query('FETCH 2 FROM held')] == ['0', '1']
+        before_hold = spill_counter(base, socket)
+        peer.query('COMMIT')
+        assert spill_counter(base, socket) > before_hold, 'WITH HOLD did not spill at commit'
+        snapshot = control(base, socket,
+                           f'(pg::extended-backend-holds-snapshot-p (pg::lookup-backend {peer.backend_pid}))')
+        assert 'NIL' in snapshot.splitlines(), snapshot
+        log = root / 'native.log'
+        before_reload = log.read_text(errors='replace').count('reload complete')
+        subprocess.run([sys.executable, str(base / 't/interop/signal-owned-server.py'),
+                        str(pid), str(root / 'native'), 'HUP'], check=True, timeout=10)
+        wait_for(lambda: log.read_text(errors='replace').count('reload complete') > before_reload,
+                 'reload with a materialized held cursor', timeout=40)
+        control(base, socket, '(setf pg::*query-work-memory-bytes* 1024 '
+                'pg::*query-temp-file-limit-bytes* nil)')
+        writer = QueryConnection(port, 'held-cursor-truncate')
+        try:
+            writer.query("SET statement_timeout = '2s'")
+            writer.query('TRUNCATE portal_hold')
+        finally:
+            writer.close()
+        assert [row[0] for row in peer.query('FETCH PRIOR FROM held')] == ['0']
+        assert [row[0] for row in peer.query('FETCH ABSOLUTE -1 FROM held')] == ['299']
+        peer.query('CLOSE held')
         assert_no_spill_files(base, socket)
         before = spill_counter(base, socket)
         peer.query('BEGIN')
@@ -168,7 +299,8 @@ def main(port, base, root, pid):
                                'INSERT INTO portal_sink SELECT id,v FROM portal_big RETURNING id', 'returning')
         admin.query('TRUNCATE portal_sink')
         snapshot_vacuum(port)
-        resource_cleanup(port, base, root)
+        bounded_sql_fetch(port)
+        resource_cleanup(port, base, root, pid)
         print('portal-lifecycle: reload, snapshot, shared quota and cleanup PASS', flush=True)
     finally:
         admin.close()

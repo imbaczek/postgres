@@ -323,7 +323,7 @@ def verify_composite_self_reference(server):
             "SELECT k.contype, k.conkey::text, k.confkey::text, k.confmatchtype, "
             "k.convalidated, i.indisunique FROM pg_constraint k "
             "JOIN pg_class c ON c.oid=k.conrelid JOIN pg_index i ON i.indexrelid=k.conindid "
-            "WHERE c.relname='fk_self'"
+            "WHERE c.relname='fk_self' AND k.contype='f'"
         ) == [["f", "{4,3}", "{2,1}", "f", "t", "t"]]
         connection.query("INSERT INTO fk_self VALUES (1,2,3,4), (3,4,NULL,NULL)")
         try:
@@ -347,9 +347,10 @@ def verify_inline_create_reference(server):
     with contextlib.closing(Connection(server.port)) as connection:
         connection.query("BEGIN")
         connection.query("CREATE TABLE new_fk_parent (id integer PRIMARY KEY)")
-        connection.query("CREATE TABLE new_fk_child (parent_id bigint REFERENCES new_fk_parent)")
-        connection.query("INSERT INTO new_fk_parent VALUES (1)")
-        connection.query("INSERT INTO new_fk_child VALUES (1)")
+        connection.query("SET LOCAL search_path = pg_catalog")
+        connection.query("CREATE TABLE public.new_fk_child (parent_id bigint REFERENCES public.new_fk_parent)")
+        connection.query("INSERT INTO public.new_fk_parent VALUES (1)")
+        connection.query("INSERT INTO public.new_fk_child VALUES (1)")
         connection.query("ROLLBACK")
         assert connection.query("SELECT oid FROM pg_class WHERE relname='new_fk_child'") == []
         assert connection.query("SELECT oid FROM pg_constraint WHERE conname='new_fk_child_parent_id_fkey'") == []
@@ -856,7 +857,7 @@ def verify_savepoint_relation_and_setting_state(server):
         tx.query("INSERT INTO before_savepoint VALUES (1)")
         tx.query("SAVEPOINT p")
         tx.query("INSERT INTO after_savepoint VALUES (2)")
-        expect_sqlstate(tx, "SELECT set_config('application_name', 'inner', false)", "0A000")
+        assert tx.query("SELECT set_config('application_name', 'inner', false)") == [["inner"]]
         tx.query("ROLLBACK TO p")
         assert tx.query("SHOW application_name") == [["outer"]]
         peer.query("SET statement_timeout = '500ms'")

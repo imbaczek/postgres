@@ -210,6 +210,18 @@
     (rove:ok (and condition (string= (pg-error-sqlstate condition) "42883"))))
   (rove:ok (json-test-evaluate "select ARRAY['1.0'::jsonb] = ARRAY['1.00'::jsonb]")))
 
+(rove:deftest test-sql-json-predicate
+  (rove:ok (json-test-evaluate "SELECT ' {} ' IS JSON OBJECT"))
+  (rove:ok (json-test-evaluate "SELECT 'null' IS JSON SCALAR"))
+  (rove:ok (json-test-evaluate "SELECT 'not JSON' IS NOT JSON"))
+  (rove:ok (eq +null+ (json-test-evaluate "SELECT NULL IS NOT JSON")))
+  (rove:ok (json-test-evaluate
+            "SELECT '{\"key\":[{\"key\":1}]}' IS JSON OBJECT WITH UNIQUE KEYS"))
+  (rove:ok (null (json-test-evaluate
+                  "SELECT '{\"key\":1,\"\\u006bey\":2}' IS JSON OBJECT WITH UNIQUE KEYS")))
+  (rove:ok (json-test-evaluate
+            "SELECT '{\"key\":1,\"\\u006bey\":2}'::jsonb IS JSON OBJECT WITH UNIQUE KEYS")))
+
 (rove:deftest test-scalar-array-subscripts
     (rove:ok (= 2 (json-test-evaluate "select (ARRAY[1,2])[2]")))
   (rove:ok (= 10 (json-test-evaluate "select (ARRAY[10])[1::oid]")))
@@ -223,11 +235,11 @@
   (let ((expression (analyze-expr (parse-expr (make-sql-parser :tokens (tokenize "(null::int4[])[1/0]"))) nil)))
     (rove:ok (handler-case (progn (having-gate-value (having-gate-skeleton expression)) nil)
                (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
-  (rove:ok (= 3 (json-test-evaluate "select ARRAY[[1,2],[3,4]][2][1]")))
+  (rove:ok (= 3 (json-test-evaluate "select (ARRAY[[1,2],[3,4]])[2][1]")))
   (rove:ok (= 10 (json-test-evaluate "select ('[0:1]={10,20}'::int4[])[0]")))
-  (rove:ok (eq +null+ (json-test-evaluate "select ARRAY[[1,2],[3,4]][1]")))
-  (rove:ok (eq +null+ (json-test-evaluate "select ARRAY[1,2][3]")))
-  (rove:ok (eq +null+ (json-test-evaluate "select ARRAY[1,NULL][2]")))
+  (rove:ok (eq +null+ (json-test-evaluate "select (ARRAY[[1,2],[3,4]])[1]")))
+  (rove:ok (eq +null+ (json-test-evaluate "select (ARRAY[1,2])[3]")))
+  (rove:ok (eq +null+ (json-test-evaluate "select (ARRAY[1,NULL])[2]")))
   (rove:ok (eq +null+ (json-test-evaluate "select (null::int4[])[1]")))
   (rove:ok (string= "a" (json-test-evaluate "select (ARRAY['{\"id\":\"a\"}'::jsonb])[1] ->> 'id'"))))
 
@@ -255,7 +267,7 @@
 
 (rove:deftest test-array-element-assignment
     (rove:ok (handler-case
-                 (progn (analyze-array-update-assignments (make-list 513) nil nil nil) nil)
+                 (progn (analyze-subscript-assignments (make-list 513) nil nil nil nil) nil)
                (pg-error (condition) (string= (pg-error-sqlstate condition) "54000"))))
   (flet ((constant (value type) (list :const value :type type :typmod -1)))
     (let* ((original (make-sql-array :element-type-id :int4 :elements #(1 2)
@@ -281,6 +293,22 @@
                                 (constant 1 :int4) :type :int4-array :typmod -1) #())
                        (pg-error (error) error))))
       (rove:ok (and condition (string= (pg-error-sqlstate condition) "54000"))))))
+
+(rove:deftest test-subscript-assignment-from-typed-null
+  (let* ((scope (make-select-scope))
+         (column (make-pg-column :name "payload" :type :jsonb :typmod -1))
+         (reference (list :cast (list :const +null+) :jsonb -1))
+         (items '((:indices ((:const "x") (:const 2)) :expr (:const "false"))
+                  (:indices ((:const "x") (:const 2)) :expr (:const "true"))
+                  (:indices ((:const "y")) :expr (:const "4"))))
+         (assignment
+           (analyze-subscript-assignments
+            items column scope reference
+            (lambda (item destination)
+              (analyze-subquery-assignment
+               (analyze-expr (getf item :expr) scope) destination :subscript-p t)))))
+    (rove:ok (string= (sql-jsonb-output (eval-expr assignment #()))
+                      "{\"x\": [null, null, true], \"y\": 4}"))))
 
 (rove:deftest test-array-slice-assignment
     (flet ((c (value type) (list :const value :type type :typmod -1))

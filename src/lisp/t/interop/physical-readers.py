@@ -1,3 +1,5 @@
+import contextlib
+import struct
 import subprocess
 import re
 import sys
@@ -6,6 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg2
+
+from binary_values import bind, cycle, frame, parse
+from parking_wire import RawConnection
 
 
 def connect(port, *, autocommit=True):
@@ -339,6 +344,62 @@ def check_column_type_replay(source, target):
     print("physical-readers: ALTER TYPE replays descriptor, heap, index and TOAST PASS", flush=True)
 
 
+def check_cached_relation_replay(source, target):
+    existing = "SELECT to_regclass('replay_cached_relation')::oid"
+    missing = "SELECT to_regclass('replay_cached_missing')::oid"
+    query(source, "CREATE TABLE replay_cached_relation (id int)")
+    applied(source, target)
+    old_oid = scalar(target, existing)
+    assert old_oid == scalar(source, existing)
+    assert scalar(target, missing) is None
+
+    query(source, "DROP TABLE replay_cached_relation")
+    query(source, "CREATE TABLE replay_cached_relation (id int)")
+    query(source, "CREATE TABLE replay_cached_missing (id int)")
+    new_oid = scalar(source, existing)
+    missing_oid = scalar(source, missing)
+    assert new_oid != old_oid and missing_oid is not None
+    applied(source, target)
+
+    query(target, "BEGIN")
+    try:
+        assert scalar(target, existing) == new_oid
+        assert scalar(target, missing) == missing_oid
+    finally:
+        query(target, "ROLLBACK")
+    print("physical-readers: replay refreshes idle backend relation observations PASS", flush=True)
+
+
+def check_definition_revision_replay(source, target, name, create, changes):
+    query(source, create)
+    applied(source, target)
+    oid = scalar(source, f"SELECT '{name}'::regclass::oid")
+    port = int(target.get_dsn_parameters()["port"])
+    statement = name.encode()
+
+    def checked_date(reader, date):
+        fields = (str(oid).encode(), date)
+        expected = struct.pack("!H", len(fields)) + b"".join(
+            struct.pack("!i", len(field)) + field for field in fields
+        )
+        messages = cycle(reader, [bind(statement=statement), frame(b"E", bytes(5))])
+        assert messages == [(b"D", expected)], messages
+
+    with contextlib.closing(RawConnection(port, "replay-definition-revision")) as reader:
+        reader.query("SET datestyle TO 'ISO, MDY'")
+        assert cycle(reader, [
+            parse(f"SELECT '{name}'::regclass::oid, DATE '01/02/2003'", name=statement)
+        ]) == []
+        checked_date(reader, b"2003-01-02")
+        reader.query("SET datestyle TO 'ISO, DMY'")
+        checked_date(reader, b"2003-01-02")
+        for change in changes:
+            query(source, change)
+        applied(source, target)
+        checked_date(reader, b"2003-02-01")
+    print(f"physical-readers: {name} invalidates a prepared standby query PASS", flush=True)
+
+
 def check_view_replay(source, target):
     query(source, "CREATE TABLE replay_view_base (id int)")
     query(source, "INSERT INTO replay_view_base VALUES (7)")
@@ -399,6 +460,26 @@ def main():
         else:
             check(base, root, source, target, readers, older)
             check_column_type_replay(source, target)
+            check_cached_relation_replay(source, target)
+            check_definition_revision_replay(
+                source, target, "replay_reloptions", "CREATE TABLE replay_reloptions (id int)",
+                ("ALTER TABLE replay_reloptions SET (autovacuum_enabled = false)",
+                 "ALTER TABLE replay_reloptions RESET (autovacuum_enabled)"),
+            )
+            check_definition_revision_replay(
+                source, target, "replay_column_name", "CREATE TABLE replay_column_name (id int)",
+                ("ALTER TABLE replay_column_name RENAME COLUMN id TO moved",
+                 "ALTER TABLE replay_column_name RENAME COLUMN moved TO id"),
+            )
+            check_definition_revision_replay(
+                source, target, "replay_column_default", "CREATE TABLE replay_column_default (id int)",
+                ("ALTER TABLE replay_column_default ALTER COLUMN id SET DEFAULT 99",
+                 "ALTER TABLE replay_column_default ALTER COLUMN id DROP DEFAULT"),
+            )
+            check_definition_revision_replay(
+                source, target, "replay_sequence", "CREATE SEQUENCE replay_sequence",
+                ("ALTER SEQUENCE replay_sequence RESTART WITH 1",),
+            )
             check_view_replay(source, target)
     finally:
         for connection in [source, target, older, *readers]:

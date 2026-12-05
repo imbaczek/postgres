@@ -365,6 +365,26 @@
                                        :seed 313 :profile :normal))))
       (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
+(cl-spec:defproperty compact-utf8-span-matches-native-decoder
+    ((shape (member :simple :adjustable :fill-pointer :displaced))
+     (first (range integer 0 64)) (count (range integer 0 64)))
+  (:about bytes->string)
+  (:trials (:normal 200))
+  (let* ((bytes (unit-byte-span-vector shape))
+         (start (mod first (1+ (length bytes))))
+         (end (+ start (mod count (1+ (- (length bytes) start))))))
+    (equal (unit-byte-span-outcome #'bytes->string bytes start end)
+           (unit-byte-span-outcome
+            (lambda (octets &key start end)
+              (bytes->string octets :start start :end end :compact-ascii-p t))
+            bytes start end))))
+
+(rove:deftest compact-utf8-span-generated-boundary-contract
+  (let ((data (cl-spec:result-data
+               (cl-spec:run-property 'compact-utf8-span-matches-native-decoder
+                                     :seed 317 :profile :normal))))
+    (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
+
 (rove:deftest utf8-span-decoding-owns-result-and-obeys-active-vector-length
     (dolist (shape '(:simple :adjustable :fill-pointer :displaced))
       (let* ((bytes (unit-byte-span-vector shape))

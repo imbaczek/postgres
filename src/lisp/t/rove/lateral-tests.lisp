@@ -27,6 +27,18 @@
        (progn (prepare-select (first (parse-statements "SELECT * FROM (SELECT 7) d(x,y)"))) nil)
      (pg-error (condition) (string= "42P10" (pg-error-sqlstate condition))))))
 
+(rove:deftest lateral-function-ordinality-in-materialized-cte
+  (rove:ok
+   (equal '((2 22 2) (2 23 3) (4 42 2) (4 43 3))
+          (subquery-test-rows
+           "WITH q AS MATERIALIZED (
+              SELECT l.factor, r.value, r.ordinality
+              FROM unnest(ARRAY[2,4]) AS l(factor)
+              CROSS JOIN LATERAL generate_series(l.factor*10+1,l.factor*10+3)
+                  WITH ORDINALITY AS r(value)
+              WHERE r.ordinality > 1
+            ) SELECT * FROM q ORDER BY factor, ordinality"))))
+
 (rove:deftest lateral-scope-and-join-restrictions
     (dolist (case
                 '(("SELECT * FROM pg_get_publication_tables(sum(1)::text)" "42803")

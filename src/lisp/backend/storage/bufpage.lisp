@@ -55,10 +55,11 @@
           (ash (page-u32 page (+ off 4)) 32)))
 
 #+(or x86-64 arm64)
-(defun equal-octet-word-prefix (left right right-start limit)
-  "Skip equal words in bounded octet spans, including unaligned page entries.
-The caller bounds both spans. Word equality is independent of byte order."
-  (declare (type (simple-array (unsigned-byte 8) (*)) left right)
+(defun equal-packed-word-prefix (left right right-start limit)
+  "Return the equal prefix in whole machine words between two packed vectors.
+The caller establishes the same element layout for both vectors and bounds
+both spans in bytes. Word equality is independent of byte order."
+  (declare (type (or (simple-array (unsigned-byte 8) (*)) simple-string) left right)
            (type fixnum right-start limit)
            (optimize (speed 3) (safety 1)))
   (sb-sys:with-pinned-objects (left right)
@@ -67,7 +68,7 @@ The caller bounds both spans. Word equality is independent of byte order."
       #+arm64
       (unless (zerop (logand 7 (logior (sb-sys:sap-int left-sap)
                                        (+ (sb-sys:sap-int right-sap) right-start))))
-        (return-from equal-octet-word-prefix 0))
+        (return-from equal-packed-word-prefix 0))
       (loop for index fixnum from 0 below (- limit 7) by 8
             while (= (sb-sys:sap-ref-64 left-sap index)
                      (sb-sys:sap-ref-64 right-sap (the fixnum (+ right-start index))))
@@ -93,7 +94,7 @@ The caller bounds both spans. Word equality is independent of byte order."
                   (let ((common (min (length left) right-length)))
                     (if (and (>= common 32) (>= right-start 0)
                              (<= common (- (length right) right-start)))
-                        (equal-octet-word-prefix left right right-start common)
+                        (equal-packed-word-prefix left right right-start common)
                         0))
                   #-(or x86-64 arm64) 0))
             (compare-slice left right right-start right-length start)))
@@ -119,14 +120,17 @@ The caller bounds both spans. Word equality is independent of byte order."
 (defun make-page ()
   (make-array +blcksz+ :element-type '(unsigned-byte 8) :initial-element 0))
 
-(defun page-init (page)
-  (fill page 0)
+(defun page-init (&optional (page (make-page) page-supplied-p))
+  "Initialize a supplied page, or allocate a fresh initialized page."
+  (when page-supplied-p
+    (if (typep page '(simple-array (unsigned-byte 8) (*)))
+        (locally (declare (optimize (speed 3))) (fill page 0))
+        (fill page 0)))
   (page-set-u16 page +pd-lower-off+ +size-of-page-header+)
   (page-set-u16 page +pd-upper-off+ +blcksz+)
   (page-set-u16 page +pd-special-off+ +blcksz+)
   (page-set-u16 page +pd-pagesize-version-off+
                 (logior +blcksz+ +pg-page-layout-version+))
-  (page-set-u32 page +pd-prune-xid-off+ 0)
   page)
 
 (defun page-lower (page) (page-u16 page +pd-lower-off+))
@@ -140,13 +144,19 @@ The caller bounds both spans. Word equality is independent of byte order."
 #+sbcl
 (declaim (sb-ext:maybe-inline page-get-lp))
 
+(declaim (inline decode-page-line-pointer))
+
+(defun decode-page-line-pointer (packed)
+  "Return the offset, flags and length encoded in an ItemIdData word."
+  (declare (type (unsigned-byte 32) packed))
+  (values (ldb (byte 15 0) packed)
+          (ldb (byte 2 15) packed)
+          (ldb (byte 15 17) packed)))
+
 (defun page-get-lp (page offnum)
   "Return (values lp_off lp_flags lp_len) for 1-based OFFNUM."
-  (let ((v (page-u32 page (+ +size-of-page-header+
-                             (* (1- offnum) +size-of-item-id+)))))
-    (values (logand v #x7FFF)
-            (logand (ash v -15) #x3)
-            (logand (ash v -17) #x3FFF))))
+  (decode-page-line-pointer
+   (page-u32 page (+ +size-of-page-header+ (* (1- offnum) +size-of-item-id+)))))
 
 (defmacro with-live-page-item ((page offnum off len &optional line-pointer-count) &body body)
   "Run BODY when OFFNUM on PAGE has a normal line pointer.
@@ -166,54 +176,99 @@ Supply LINE-POINTER-COUNT when iterating over an immutable page version."
            (when (= ,flags +lp-normal+)
              ,@body))))))
 
-(defmacro do-live-page-items ((page offnum off len) &body body)
-  "Run BODY for each normal line pointer on PAGE.
+(defmacro do-page-items ((page offnum off flags len &optional (pin-page-p t)) &body body)
+  "Visit each line pointer with the page and its slot count evaluated once.
+On x86-64, a bounded simple page can stay pinned for the whole walk."
+  (let ((source (gensym "PAGE-"))
+        (count (gensym "COUNT-"))
+        #+x86-64 (position (gensym "POSITION-"))
+        #+x86-64 (sap (gensym "SAP-")))
+    (flet ((visit (read-pointer)
+             `(multiple-value-bind (,off ,flags ,len) ,read-pointer
+                (declare (ignorable ,off ,flags ,len))
+                ,@body)))
+      (let ((portable `(loop for ,offnum from 1 to ,count
+                             do ,(visit `(page-get-lp ,source ,offnum)))))
+        `(let* ((,source ,page)
+                (,count (page-lp-count ,source)))
+           ,(if pin-page-p
+                #+x86-64
+                `(if (and (typep ,source '(simple-array (unsigned-byte 8) (*)))
+                          (<= 0 ,count
+                              (floor (- (length ,source) +size-of-page-header+) +size-of-item-id+)))
+                     (sb-sys:with-pinned-objects (,source)
+                       (let ((,sap (sb-sys:vector-sap ,source)))
+                         (loop for ,offnum fixnum from 1 to ,count
+                               for ,position fixnum from +size-of-page-header+ by +size-of-item-id+
+                               do ,(visit `(decode-page-line-pointer (sb-sys:sap-ref-32 ,sap ,position))))))
+                     ,portable)
+                #-x86-64 portable
+                portable))))))
 
-PAGE and its line-pointer count are each evaluated once. OFFNUM, OFF, and LEN
-are bound for each live item; dead and unused slots are skipped."
-  (let ((page-value (gensym "PAGE-"))
-        (line-pointer-count (gensym "LINE-POINTER-COUNT-"))
-        (flags (gensym "FLAGS-")))
-    `(let* ((,page-value ,page)
-            (,line-pointer-count (page-lp-count ,page-value)))
-       (loop for ,offnum from 1 to ,line-pointer-count
-             do (multiple-value-bind (,off ,flags ,len)
-                    (page-get-lp ,page-value ,offnum)
-                  (declare (ignorable ,off ,len))
-                  (when (= ,flags +lp-normal+)
-                    ,@body))))))
+(defmacro do-live-page-items ((page offnum off len &optional pin-page-p) &body body)
+  "Visit each normal line pointer, binding its slot, offset and length.
+A non-NIL PIN-PAGE-P at expansion time enables the bounded page walk."
+  (let ((flags (gensym "FLAGS-")))
+    `(do-page-items (,page ,offnum ,off ,flags ,len ,pin-page-p)
+       (when (= ,flags +lp-normal+)
+         ,@body))))
 
 (defun page-set-lp (page offnum off flags len)
   (page-set-u32 page (+ +size-of-page-header+
                         (* (1- offnum) +size-of-item-id+))
                 (logior (logand off #x7FFF)
                         (ash (logand flags #x3) 15)
-                        (ash (logand len #x3FFF) 17))))
+                        (ash (logand len #x7FFF) 17))))
 
 (defun page-free-space (page)
   (- (page-upper page) (page-lower page)))
 
-(defun page-compact (page)
-  "Move live tuple data to the top of the page, preserving line pointers."
-  (let ((new (make-page))
-        (n (page-lp-count page)))
-    (replace new page :end2 +size-of-page-header+)
-    (setf (page-lower new) (+ +size-of-page-header+
-                              (* +size-of-item-id+ n)))
-    (setf (page-upper new) +blcksz+)
-    (loop for i from 1 to n
-          do (multiple-value-bind (off flags len) (page-get-lp page i)
-               (if (= flags +lp-normal+)
-                   (let ((newoff (- (page-upper new) (maxalign len))))
-                     (setf (page-upper new) newoff)
-                     (replace new page
-                              :start1 newoff
-                              :start2 off
-                              :end2 (+ off len))
-                     (page-set-lp new i newoff flags len))
-                   (page-set-lp new i 0 flags 0))))
-    (replace page new)
-    page))
+(declaim (inline initialize-compacted-page-header copy-compacted-page-item))
+
+(defun initialize-compacted-page-header (source destination slots)
+  "Copy the header into a cleared compaction destination and reserve its line pointers."
+  (declare (type fixnum slots))
+  (replace destination source :end2 +size-of-page-header+)
+  (setf (page-lower destination) (+ +size-of-page-header+ (* +size-of-item-id+ slots))))
+
+(defun copy-compacted-page-item (source destination slot offset length upper)
+  "Copy a normal item and return the new upper boundary, preserving SLOT."
+  (declare (type (unsigned-byte 15) offset length) (type fixnum upper))
+  (decf upper (the fixnum (maxalign length)))
+  ;; Specialize short tuple copies and keep bulk REPLACE for wide tuples.
+  (if (<= length 256)
+      (replace destination source :start1 upper :start2 offset :end2 (+ offset length))
+      (locally (declare (notinline replace))
+        (replace destination source :start1 upper :start2 offset :end2 (+ offset length))))
+  (page-set-lp destination slot upper +lp-normal+ length)
+  upper)
+
+(defun page-compact (page &optional scratch)
+  "Move live tuple data to the top of the page, preserving line pointers.
+SCRATCH, when supplied, is a separate private page reused for compaction."
+  (flet ((compact (page new)
+           (let ((n (page-lp-count page))
+                 (upper +blcksz+))
+             (declare (type fixnum n upper))
+             (initialize-compacted-page-header page new n)
+             (loop for i fixnum from 1 to n
+                   do (multiple-value-bind (off flags len) (page-get-lp page i)
+                        (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
+                        (cond
+                          ((= flags +lp-normal+)
+                           (setf upper (copy-compacted-page-item page new i off len upper)))
+                          ;; The cleared destination already encodes LP_UNUSED.
+                          ((/= flags +lp-unused+)
+                           (page-set-lp new i 0 flags 0)))))
+             (setf (page-upper new) upper)
+             (locally (declare (notinline replace)) (replace page new))
+             page)))
+    (declare (inline compact))
+    (let ((new (if scratch (fill scratch 0) (make-page))))
+      (if (and (typep page '(simple-array (unsigned-byte 8) (*)))
+               (typep new '(simple-array (unsigned-byte 8) (*))))
+          (locally (declare (optimize (speed 3))) (compact page new))
+          (compact page new)))))
 
 (defun page-ensure-space (page extra aligned)
   (when (>= (page-free-space page) (+ extra aligned))
@@ -236,8 +291,9 @@ are bound for each live item; dead and unused slots are skipped."
           (locally (declare (optimize (speed 3))) (scan page))
           (scan page)))))
 
-(defun page-add-item (page data &key allow-reuse offset-number)
-  "Allocate DATA as a new tuple on PAGE and return its 1-based line pointer.
+(defun page-add-item (page data &key allow-reuse offset-number
+                                     (start 0 start-p) (end (length data) end-p))
+  "Copy the span of DATA from START to END into PAGE and return its 1-based line pointer.
 Return NIL if there is no room or OFFSET-NUMBER is outside the insertion range.
 An explicit OFFSET-NUMBER inserts a pointer and shifts subsequent pointers,
 as PageAddItemExtended does; callers must allow existing pointer numbers to change.
@@ -245,7 +301,10 @@ When the offset is omitted and ALLOW-REUSE is true, LP_UNUSED slots may be
 recycled. LP_DEAD slots remain unavailable until VACUUM has removed every
 index entry that can reference them and changed them to LP_UNUSED. The second
 value indicates whether the returned slot was recycled."
-  (let* ((len (length data))
+  (when (or start-p end-p)
+    (unless (and (integerp start) (integerp end) (<= 0 start end (length data)))
+      (error "invalid page item span [~s, ~s)" start end)))
+  (let* ((len (- end start))
          (aligned (maxalign len))
          (slot nil)
          (reused-p nil))
@@ -261,14 +320,15 @@ value indicates whether the returned slot was recycled."
     (unless slot
       (setf slot (or offset-number (1+ (page-lp-count page))))
       (when offset-number
-        (let ((start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+)))
+        (let ((pointer-start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+)))
               (lower (page-lower page)))
-          (when (< start lower)
-            (replace page page :start1 (+ start +size-of-item-id+) :start2 start :end2 lower))))
+          (when (< pointer-start lower)
+            (replace page page :start1 (+ pointer-start +size-of-item-id+)
+                               :start2 pointer-start :end2 lower))))
       (incf (page-lower page) +size-of-item-id+))
     (let ((newoff (- (page-upper page) aligned)))
       (setf (page-upper page) newoff)
-      (replace page data :start1 newoff)
+      (replace page data :start1 newoff :start2 start :end2 end)
       (page-set-lp page slot newoff +lp-normal+ len)
       (values slot reused-p))))
 

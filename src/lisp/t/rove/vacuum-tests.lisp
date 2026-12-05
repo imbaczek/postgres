@@ -1,6 +1,645 @@
 ;;;; vacuum-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest visibilitymap-count-clips-bytes-and-map-pages
+  (let* ((first (make-page))
+         (second (make-page))
+         (pages (vector first second))
+         (names '(buf-nblocks buf-acquire-read-page))
+         (saved (mapcar #'symbol-function names)))
+    (setf (aref first +size-of-page-header+) #xe7
+          (aref first (1+ +size-of-page-header+)) #x01
+          (aref first (1- (length first))) #xc0
+          (aref second +size-of-page-header+) #xff)
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'buf-nblocks)
+                 (lambda (node &optional fork)
+                   (declare (ignore node fork))
+                   (length pages))
+                 (symbol-function 'buf-acquire-read-page)
+                 (lambda (handle node block &optional fork scratch)
+                   (declare (ignore handle node fork scratch))
+                   (aref pages block)))
+           (dolist (case (list (list 0 0 0) (list 2 2 1) (list 4 3 3) (list 5 4 3)
+                               (list +vm-heap-blocks-per-page+ 5 4)
+                               (list (1+ +vm-heap-blocks-per-page+) 6 5)
+                               (list (1+ (* 2 +vm-heap-blocks-per-page+)) 9 8)))
+             (destructuring-bind (blocks visible frozen) case
+               (rove:ok (equal (list visible frozen)
+                               (multiple-value-list (visibilitymap-count 1 blocks))))))
+           (let ((boundary +vm-heap-blocks-per-page+)
+                 (seen nil))
+             (map-visibilitymap-range
+              1 (- boundary 2) (+ boundary 2)
+              (lambda (block status) (push (list block status) seen)))
+             (rove:ok (equal (nreverse seen)
+                             (list (list (- boundary 2) 0) (list (1- boundary) 3)
+                                   (list boundary 3) (list (1+ boundary) 3)))))
+           (let ((boundary +vm-heap-blocks-per-page+))
+             (rove:ok (visibilitymap-range-all-frozen-p 1 (1- boundary) (+ boundary 2)))
+             (rove:ok (not (visibilitymap-range-all-frozen-p 1 (- boundary 2) (+ boundary 2))))
+             (setf (aref pages 1) nil)
+             (rove:ok (not (visibilitymap-range-all-frozen-p 1 (1- boundary) (+ boundary 2)))))
+           (rove:ok (equal '(5 4)
+                           (multiple-value-list
+                            (visibilitymap-count 1 (1+ +vm-heap-blocks-per-page+))))))
+      (mapc (lambda (name function) (setf (symbol-function name) function)) names saved))))
+
+(rove:deftest visibilitymap-packed-frozen-range-excludes-adjacent-slots
+  (let ((page (make-page))
+        (slots 17))
+    (let ((mismatch
+            (block check-ranges
+              (dotimes (hole slots)
+                (dotimes (status 3)
+                  (fill page #xff :start +size-of-page-header+)
+                  (multiple-value-bind (vm-block byte-offset bit-shift)
+                      (visibilitymap-location hole)
+                    (declare (ignore vm-block))
+                    (setf (ldb (byte +vm-bits-per-heap-block+ bit-shift)
+                               (aref page byte-offset))
+                          status))
+                  (dotimes (start slots)
+                    (loop for end from (1+ start) to slots
+                          for expected = (not (<= start hole (1- end)))
+                          for actual = (visibilitymap-page-range-all-frozen-p page start end)
+                          unless (eq actual expected)
+                            do (return-from check-ranges
+                                 (list hole status start end expected actual)))))))))
+      (rove:ok (null mismatch)))))
+
+(rove:deftest maintenance-source-propagates-latched-wal-failure
+  (let* ((*backend* (make-backend))
+         (*error-output* (make-broadcast-stream))
+         (source (list :test))
+         (failure (make-condition 'simple-error :format-control "injected maintenance error")))
+    (flet ((callback () (error failure)))
+      (rove:ok (sixth (multiple-value-list (invoke-maintenance-source source #'callback))))
+      (note-backend-wal-failure failure)
+      (rove:ok (eq failure (handler-case (invoke-maintenance-source source #'callback)
+                             (error (condition) condition)))))))
+
+(rove:deftest catalog-save-publishes-freeze-horizons-on-durable-error
+  (let* ((*backend* nil)
+         (*catalog-oldest-relfrozenxid* 20)
+         (*catalog-earliest-table-freeze-deadline* 200020)
+         (*catalog-save-error-after-durable-p* nil)
+         (*wal-catalog-flush-generation* 7)
+         (failure (make-condition 'simple-error :format-control "injected catalog failure"))
+         (names '(catalog-compute-oldest-relfrozenxid catalog-image-bytes wal-commit-catalog))
+         (saved (mapcar #'symbol-function names)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'catalog-compute-oldest-relfrozenxid)
+                 (lambda () (values 25 100025))
+                 (symbol-function 'catalog-image-bytes) (constantly #()))
+           (dolist (durable-p '(nil t))
+             (setf (symbol-function 'wal-commit-catalog)
+                   (lambda (&rest args)
+                     (declare (ignore args))
+                     (when durable-p (incf *wal-catalog-flush-generation*))
+                     (error failure)))
+             (rove:ok (eq failure (handler-case (save-catalog) (error (condition) condition))))
+             (rove:ok (eql *catalog-save-error-after-durable-p* durable-p))
+             (rove:ok (= *catalog-oldest-relfrozenxid* (if durable-p 25 20)))
+             (rove:ok (= *catalog-earliest-table-freeze-deadline* (if durable-p 100025 200020)))))
+      (mapc (lambda (name function) (setf (symbol-function name) function)) names saved))))
+
+(rove:deftest heap-vacuum-catalog-restores-estimates-before-durability
+  (let* ((*backend* nil)
+         (*next-xid* 1000)
+         (old-estimate (list 6201 1 0 0 2))
+         (table (make-pg-class :oid 62 :name "freeze_probe" :relfilenode 6201
+                               :relfrozenxid 100 :vacuum-page-estimate old-estimate))
+         (failure (make-condition 'simple-error :format-control "injected catalog failure"))
+         (names '(call-with-table-maintenance-locks vacuum-heap-with-counter-feedback save-catalog))
+         (saved (mapcar #'symbol-function names)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'call-with-table-maintenance-locks)
+                 (lambda (table indexes verify function &key skip-busy-p)
+                   (declare (ignore table indexes verify skip-busy-p))
+                   (funcall function nil))
+                 (symbol-function 'vacuum-heap-with-counter-feedback)
+                 (lambda (&rest arguments)
+                   (declare (ignore arguments))
+                   (values 0 2 2 2)))
+           (dolist (durable-p '(nil t))
+             (setf (symbol-function 'save-catalog)
+                   (lambda ()
+                     (setf *catalog-save-error-after-durable-p* durable-p)
+                     (error failure)))
+             (rove:ok (eq failure
+                          (handler-case
+                              (vacuum-catalog-relation table nil nil
+                                                       :forced-oldest-xmin 200 :forced-freeze-cutoff 150)
+                            (error (condition) condition))))
+             (rove:ok (= (pg-class-relfrozenxid table) (if durable-p 150 100)))
+             (rove:ok (equal (pg-class-vacuum-page-estimate table)
+                             (if durable-p '(6201 0 2 2 2) old-estimate)))))
+      (mapc (lambda (name function) (setf (symbol-function name) function)) names saved))))
+
+(rove:deftest vacuum-accounting-retains-deaths-published-after-freeze-horizon
+  (let* ((*backend* nil)
+         (*next-xid* 1000)
+         (*maintenance-counters* (make-hash-table))
+         (node 6202)
+         (table (make-pg-class :oid 63 :name "accounting_probe" :relfilenode node
+                               :relfrozenxid 100))
+         (entry (make-maintenance-counters :survey-next-block :complete))
+         (delete-xid nil)
+         (names '(call-with-table-maintenance-locks vacuum-compute-freeze-cutoff
+                  heap-vacuum-relation-locked save-catalog))
+         (saved (mapcar #'symbol-function names)))
+    (setf (gethash node *maintenance-counters*) entry)
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'call-with-table-maintenance-locks)
+                 (lambda (table indexes verify function &key skip-busy-p)
+                   (declare (ignore table indexes verify skip-busy-p))
+                   (funcall function nil))
+                 (symbol-function 'vacuum-compute-freeze-cutoff)
+                 (lambda (old horizon next &rest options)
+                   (declare (ignore old horizon options))
+                   ;; Simulate an assigned XID and its committed delete becoming
+                   ;; visible to VACUUM before it snapshots the counters.
+                   (setf delete-xid next
+                         *next-xid* (1+ next)
+                         (maintenance-counters-dead entry) 1)
+                   150)
+                 (symbol-function 'heap-vacuum-relation-locked)
+                 (lambda (node indexes oldest cutoff &key accounting-xmin &allow-other-keys)
+                   (declare (ignore node indexes cutoff))
+                   (values (if (and (>= delete-xid oldest)
+                                    accounting-xmin
+                                    (< delete-xid accounting-xmin))
+                               1
+                               0)
+                           0 1 0 0))
+                 (symbol-function 'save-catalog) (constantly nil))
+           (vacuum-catalog-relation table nil nil :forced-oldest-xmin 200)
+           (rove:ok (= (maintenance-counters-dead entry) 1)
+                    "VACUUM retains a committed death outside its removal horizon"))
+      (mapc (lambda (name function) (setf (symbol-function name) function))
+            names saved))))
+
+(rove:deftest vacuum-workspace-releases-its-recycle-owner-on-unwind
+  (let* ((*pgdata* nil)
+         (*wal-dirty-resident-limit-pages* 8)
+         (*vacuum-dirty-page-recycle-owner* nil)
+         (*smgr-visibility-probe* :outside)
+         (outer-pool (make-array 2 :fill-pointer 0))
+         (*wal-dirty-page-recycle-pool* outer-pool))
+    (rove:ok
+     (eq :stopped
+         (catch 'stop-vacuum
+           (call-with-heap-vacuum-workspace
+            123
+            (lambda ()
+              (rove:ok (null *smgr-visibility-probe*))
+              (rove:ok (and *wal-dirty-page-recycle-pool*
+                            (not (eq outer-pool *wal-dirty-page-recycle-pool*))))
+              (setf *vacuum-dirty-page-recycle-owner* *wal-dirty-page-recycle-pool*)
+              (throw 'stop-vacuum :stopped))))))
+    (rove:ok (null *vacuum-dirty-page-recycle-owner*))
+    (rove:ok (eq outer-pool *wal-dirty-page-recycle-pool*))
+    (rove:ok (eq :outside *smgr-visibility-probe*))))
+
+(rove:deftest vacuum-normal-terminal-can-reuse-retired-pages
+  (let* ((*pgdata* nil)
+         (*vacuum-dirty-page-recycle-owner* nil)
+         (*wal-dirty-resident-limit-pages* 8)
+         (names '(wal-commit-maintenance btree-vacuum-delete-from-store
+                  heap-vacuum-remove-dead-tids))
+         (originals (mapcar #'symbol-function names))
+         (page (make-page))
+         (watermarks nil)
+         (pool nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'wal-commit-maintenance)
+                 (lambda (&key dirty-page-watermark)
+                   (unless watermarks (wal-recycle-retired-dirty-page page t))
+                   (push dirty-page-watermark watermarks)
+                   t)
+                 (symbol-function 'btree-vacuum-delete-from-store)
+                 (lambda (index dead &key stop-requested-p)
+                   (declare (ignore index dead stop-requested-p))
+                   (setf pool *wal-dirty-page-recycle-pool*)
+                   (rove:ok (eq pool *vacuum-dirty-page-recycle-owner*))
+                   (rove:ok (= (array-total-size pool) 6))
+                   (rove:ok (eq (wal-take-recycled-dirty-page) page)))
+                 (symbol-function 'heap-vacuum-remove-dead-tids)
+                 (lambda (&rest args) (declare (ignore args)) (values 3 4)))
+           (call-with-heap-vacuum-workspace
+            123
+            (lambda ()
+              (rove:ok (= (array-total-size *wal-dirty-page-recycle-pool*) 2))
+              (rove:ok (equal '(3 4)
+                              (multiple-value-list
+                               (heap-vacuum-finish-batch 123 '(124) (list 1)
+                                                         nil nil 200 150 nil))))
+              (vacuum-commit-maintenance :dirty-page-watermark *vacuum-dirty-page-watermark*)
+              (rove:ok (eq *wal-dirty-page-recycle-pool* pool))))
+           (rove:ok (equal watermarks '(6 nil nil)))
+           (rove:ok (null *vacuum-dirty-page-recycle-owner*)))
+      (mapc (lambda (name function) (setf (symbol-function name) function))
+            names originals))))
+
+(rove:deftest vacuum-notifies-only-completed-nonempty-batches
+  (let* ((*backend* nil)
+         (map-page (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                           :initial-element #xff))
+         (names '(buf-nblocks buf-acquire-read-page visibilitymap-status heap-fsm-for-relation))
+         (saved (mapcar #'symbol-function names)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'buf-acquire-read-page) (constantly map-page)
+                 (symbol-function 'visibilitymap-status) (constantly #b11)
+                 (symbol-function 'heap-fsm-for-relation) (constantly nil))
+           (loop for (pages expected) in
+                 (list (list 0 0)
+                       (list +vacuum-max-pages-per-batch+ 1)
+                       (list (1+ +vacuum-max-pages-per-batch+) 2))
+                 do (let ((calls 0))
+                      (setf (symbol-function 'buf-nblocks) (constantly pages))
+                      (multiple-value-bind (retained reclaimed total frozen visible)
+                          (heap-vacuum-relation-locked
+                           6203 nil 200 150 :after-batch-function (lambda () (incf calls)))
+                        (rove:ok (= calls expected))
+                        (rove:ok (= 0 retained reclaimed))
+                        (rove:ok (= pages total frozen visible))))))
+      (mapc (lambda (name function) (setf (symbol-function name) function))
+            names saved))))
+
+(rove:deftest vacuum-batches-dead-tuples-at-indexed-and-unindexed-limits
+  (let* ((names '(buf-nblocks visibilitymap-status visibilitymap-range-all-frozen-p heap-fsm-for-relation
+                  heap-vacuum-scan-page heap-vacuum-finish-batch))
+         (saved (mapcar #'symbol-function names)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'buf-nblocks) (constantly 16)
+                 (symbol-function 'visibilitymap-status) (constantly 0)
+                 (symbol-function 'visibilitymap-range-all-frozen-p) (constantly nil)
+                 (symbol-function 'heap-fsm-for-relation) (constantly t)
+                 (symbol-function 'heap-vacuum-scan-page)
+                 (lambda (node block oldest cutoff accounting unindexed &rest options)
+                   (declare (ignore node block oldest cutoff accounting options))
+                   (values (unless unindexed
+                             (let ((bits (make-array 1025 :element-type 'bit :initial-element 1)))
+                               (setf (sbit bits 0) 0)
+                               bits))
+                           t 0 (if unindexed 1024 0) 0 0 nil (if unindexed 0 1024)))
+                 (symbol-function 'heap-vacuum-finish-batch)
+                 (lambda (&rest ignored)
+                   (declare (ignore ignored))
+                   (values 0 0)))
+           (loop for (indexes expected) in '((nil (8192 8192)) ((6204) (12288 4096)))
+                 do (let* ((batches nil)
+                           (*vacuum-progress-function*
+                             (lambda (phase node scanned total horizon cutoff reclaimed)
+                               (declare (ignore node scanned total horizon cutoff))
+                               (when (and (eq phase :scan-heap) (plusp reclaimed))
+                                 (push reclaimed batches)))))
+                      (multiple-value-bind (retained reclaimed)
+                          (heap-vacuum-relation-locked 6203 indexes 200 150)
+                        (rove:ok (zerop retained))
+                        (rove:ok (= reclaimed 16384))
+                        (rove:ok (equal (reverse batches) expected))))))
+      (mapc (lambda (name function) (setf (symbol-function name) function))
+            names saved))))
+
+(rove:deftest vacuum-survey-advances-across-frozen-batches
+  (let* ((*backend* nil)
+         (*next-xid* 1000)
+         (*maintenance-counters* (make-hash-table))
+         (node 6204)
+         (boundary +vacuum-max-pages-per-batch+)
+         (entry (make-maintenance-counters :survey-next-block 7))
+         (map-page (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                           :initial-element #xff))
+         (source-page (make-page))
+         (sampled nil)
+         (estimated nil)
+         (names '(buf-nblocks buf-acquire-read-page visibilitymap-status heap-fsm-for-relation
+                  heap-page-dead-tuple-estimate heap-vacuum-scan-page))
+         (saved (mapcar #'symbol-function names)))
+    (setf (gethash node *maintenance-counters*) entry)
+    (multiple-value-bind (block offset shift) (visibilitymap-location boundary)
+      (declare (ignore block))
+      (setf (ldb (byte +vm-bits-per-heap-block+ shift) (aref map-page offset)) 0))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'buf-nblocks) (constantly (1+ boundary))
+                 (symbol-function 'buf-acquire-read-page) (constantly map-page)
+                 (symbol-function 'heap-fsm-for-relation) (constantly nil)
+                 (symbol-function 'visibilitymap-status)
+                 (lambda (node block)
+                   (declare (ignore node))
+                   (push block sampled)
+                   (if (= block boundary) 0 #b11))
+                 (symbol-function 'heap-page-dead-tuple-estimate)
+                 (lambda (page horizon)
+                   (declare (ignore horizon))
+                   (push page estimated)
+                   1)
+                 (symbol-function 'heap-vacuum-scan-page)
+                 (lambda (node block oldest cutoff accounting fsm status &optional live-p survey)
+                   (declare (ignore node oldest cutoff accounting fsm live-p))
+                   (when survey (funcall survey block (1+ block) status source-page))
+                   (values nil nil 1 0 0 0 nil)))
+           (rove:ok (eq :paused
+                        (catch 'pause-survey
+                          (vacuum-heap-with-counter-feedback
+                           node nil 200 150 nil (lambda () (throw 'pause-survey :paused))))))
+           (rove:ok (= (maintenance-counters-survey-next-block entry) boundary))
+           (rove:ok (= (maintenance-counters-dead entry) 0))
+           (rove:ok (null sampled))
+           (rove:ok (null estimated))
+           (let ((batches 0))
+             (rove:ok (eq :paused
+                          (catch 'pause-survey
+                            (vacuum-heap-with-counter-feedback
+                             node nil 200 150 nil
+                             (lambda () (when (= 2 (incf batches)) (throw 'pause-survey :paused))))))))
+           (rove:ok (= (maintenance-counters-survey-next-block entry) (1+ boundary)))
+           (rove:ok (= (maintenance-counters-dead entry) 1))
+           (vacuum-heap-with-counter-feedback node nil 200 150 nil nil)
+           (rove:ok (eq (maintenance-counters-survey-next-block entry) :complete))
+           (rove:ok (= (maintenance-counters-dead entry) 1))
+           (rove:ok (equal sampled (list boundary boundary)))
+           (rove:ok (equal estimated (list source-page))))
+      (mapc (lambda (name function) (setf (symbol-function name) function))
+            names saved))))
+
+(rove:deftest vacuum-surveys-the-borrowed-page-once-across-retry
+  (let* ((sources (vector (page-init (make-page)) (page-init (make-page))))
+         (tuple (make-array 1 :element-type '(unsigned-byte 8) :initial-element 1))
+         (reads 0)
+         (attempts 0)
+         (surveys nil)
+         (read-page (symbol-function 'buf-acquire-read-page))
+         (publish (symbol-function 'try-vacuum-page-publication)))
+    (unwind-protect
+         (progn
+           (page-add-item (aref sources 0) tuple)
+           (page-mark-dead (aref sources 0) 1)
+           (page-add-item (aref sources 1) tuple)
+           (page-add-item (aref sources 1) tuple)
+           (page-mark-unused (aref sources 1) 1)
+           (page-mark-dead (aref sources 1) 2)
+           (setf (symbol-function 'buf-acquire-read-page)
+                 (lambda (&rest ignored)
+                   (declare (ignore ignored))
+                   (aref sources (prog1 reads (incf reads))))
+                 (symbol-function 'try-vacuum-page-publication)
+                 (lambda (&rest ignored)
+                   (declare (ignore ignored))
+                   (= 2 (incf attempts))))
+           (multiple-value-bind (offsets modified retained reclaimed status live new-page-p dead-count)
+               (heap-vacuum-scan-page
+                19 5 200 150 nil nil +vm-all-visible-bit+ nil
+                (lambda (start end status page)
+                  (push (list start end status (eq page (aref sources 0)) reads) surveys)))
+             (declare (ignore modified retained reclaimed status live new-page-p))
+             (let ((seen nil))
+               (map-btree-vacuum-block-offsets (lambda (offset) (push offset seen)) offsets)
+               (rove:ok (equal seen '(2)))
+               (rove:ok (= dead-count 1))))
+           (rove:ok (= reads attempts 2))
+           (rove:ok (equal surveys (list (list 5 6 +vm-all-visible-bit+ t 1)))))
+      (setf (symbol-function 'buf-acquire-read-page) read-page
+            (symbol-function 'try-vacuum-page-publication) publish))))
+
+(rove:deftest indexed-reap-builds-exact-compacted-and-normalized-page
+  (let ((*next-xid* 100)
+        (*vacuum-redo-actions* nil)
+        (*vacuum-compaction-page* (make-page))
+        (*clog-terminal-status-cache* (make-clog-terminal-status-cache)))
+    (setf (svref *clog-terminal-status-cache* 0) 10
+          (svref *clog-terminal-status-cache* 1) +clog-committed+
+          (svref *clog-terminal-status-cache* 2) 12
+          (svref *clog-terminal-status-cache* 3) +clog-aborted+)
+    (dolist (width '(8 127 900))
+      (dolist (requested '((2 5) (2 5 6 80) (1 80)))
+        (let* ((columns (vector (make-pg-column :type :int4) (make-pg-column :type :varchar)))
+               (payload (make-string width :initial-element #\x))
+               (source (page-init (make-page)))
+               (proposal (fill (make-page) #xbb))
+               (offsets (reduce #'btree-vacuum-add-block-offset requested :initial-value nil)))
+          (dotimes (index 7)
+            (page-add-item source (form-heap-tuple (vector index payload) columns 10 12 0 1 (1+ index))))
+          (dolist (slot '(2 5 6)) (page-mark-dead source slot))
+          (page-mark-unused source 3)
+          (let ((baseline (copy-seq source))
+                (saved (copy-seq source))
+                (actual-dead (intersection requested '(2 5 6))))
+            (dolist (slot actual-dead)
+              (page-mark-unused baseline slot))
+            (when actual-dead (page-compact baseline *vacuum-compaction-page*))
+            (multiple-value-bind (status normalized derived reaped)
+                (vacuum-reap-page-proposal source proposal 1 offsets 20 18)
+              (rove:ok normalized)
+              (rove:ok (null derived))
+              (rove:ok (eq reaped (not (null actual-dead))))
+              (rove:ok (= status (if (member 6 requested) 3 0)))
+              (rove:ok (= status (vacuum-freeze-page-visibility baseline 20 18)))
+              (when reaped
+                (rove:ok (= (page-lp-count proposal) 7))
+                (multiple-value-bind (offset flags length) (page-get-lp proposal 1)
+                  (rove:ok (= flags +lp-normal+))
+                  (rove:ok (= offset (- +blcksz+ (maxalign length))))))
+              (rove:ok (equalp proposal baseline))
+              (rove:ok (equalp source saved)))))))))
+
+(rove:deftest vacuum-only-certifies-compacted-heap-proposals
+  (let* ((*next-xid* 1000)
+         (source (page-init (make-page)))
+         (tuple (make-array +size-of-heap-tuple-header+ :element-type '(unsigned-byte 8)
+                            :initial-element 0))
+         (committed (symbol-function 'xid-committed-p))
+         (read-page (symbol-function 'buf-acquire-read-page))
+         (publish (symbol-function 'try-vacuum-page-publication))
+         (*vacuum-redo-actions* nil)
+         (observed nil))
+    (page-set-u32 tuple +heap-tuple-xmin-off+ 100)
+    (page-set-u32 tuple +heap-tuple-xmax-off+ 110)
+    (page-add-item source tuple)
+    (setf (aref source 128) 17)
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'xid-committed-p) (lambda (xid) (= xid 110))
+                 (symbol-function 'buf-acquire-read-page)
+                 (lambda (&rest ignored)
+                   (declare (ignore ignored))
+                   source)
+                 (symbol-function 'try-vacuum-page-publication)
+                 (lambda (node block original &key page write-page-p compacted-p &allow-other-keys)
+                   (declare (ignore node block original))
+                   (push (list write-page-p compacted-p (aref page 128)
+                               (nth-value 1 (page-get-lp page 1)))
+                         observed)
+                   t))
+           (let ((result (multiple-value-list
+                          (heap-vacuum-scan-page 19 5 200 150 nil nil +vm-all-visible-bit+))))
+             (rove:ok (= (eighth result) 1))
+             (rove:ok (zerop (fifth result))))
+           (heap-vacuum-scan-page 19 5 200 150 nil (make-heap-fsm) +vm-all-visible-bit+)
+           (let ((*vacuum-redo-actions* (make-array +vacuum-redo-action-buffer-size+
+                                                  :element-type '(unsigned-byte 8))))
+             (heap-vacuum-scan-page 19 5 200 150 nil nil +vm-all-visible-bit+))
+           (rove:ok (equal (nreverse observed)
+                           (list (list t t 0 +lp-dead+) (list t t 0 +lp-unused+)
+                                (list t nil 17 +lp-dead+)))))
+      (setf (symbol-function 'xid-committed-p) committed
+            (symbol-function 'buf-acquire-read-page) read-page
+            (symbol-function 'try-vacuum-page-publication) publish))))
+
+(rove:deftest shared-relation-freeze-horizon-includes-toast
+  (let* ((toast (make-pg-toast :relfrozenxid 20))
+         (table (make-pg-class :relfilenode 1000 :relfrozenxid 30 :toast toast)))
+    (rove:ok (= (catalog-relation-freeze-horizon table) 20))
+    (setf (pg-toast-relfrozenxid toast) nil)
+    (rove:ok (= (catalog-relation-freeze-horizon table) 30)
+             "Catalog rollup skips a missing recorded horizon")
+    (rove:ok (= (catalog-relation-freeze-horizon table +first-normal-xid+)
+                +first-normal-xid+)
+             "Mandatory admission conservatively treats a missing TOAST horizon as old")
+    (setf (pg-class-relfilenode table) nil)
+    (rove:ok (null (catalog-relation-freeze-horizon table)))))
+
+(rove:deftest owned-toast-freeze-deadlines-use-independent-ages
+  (let* ((toast (make-pg-toast :relfrozenxid 20))
+         (table (make-pg-class :relfilenode 1000 :relfrozenxid 40 :toast toast
+                               :autovacuum-options
+                               (list :autovacuum_freeze_max_age 100000
+                                     :toast.autovacuum_freeze_max_age 200000))))
+    (rove:ok (= (catalog-relation-freeze-deadline table) 100040)
+             "A higher TOAST age does not accelerate the parent's deadline")
+    (rove:ok (= (catalog-relation-freeze-deadline table 100000) 100020)
+             "The server age still caps the higher TOAST override")
+    (remf (pg-class-autovacuum-options table) :toast.autovacuum_freeze_max_age)
+    (rove:ok (= (catalog-relation-freeze-deadline table) 100020)
+             "With no TOAST override the older TOAST horizon uses the parent age")
+    (setf (pg-class-toast table) nil)
+    (rove:ok (= (catalog-relation-freeze-deadline table) 100040)
+             "A heap without owned TOAST has only the parent deadline")))
+
+(rove:deftest autovacuum-threshold-uses-c-single-precision-at-equality
+  (let* ((table (make-pg-class
+                 :relfilenode 6201
+                 :statistics (make-pg-table-statistics :row-count 90)
+                 :autovacuum-options (list :autovacuum_vacuum_threshold 0
+                                           :autovacuum_vacuum_scale_factor 0.7d0
+                                           :autovacuum_vacuum_insert_threshold 0
+                                           :autovacuum_vacuum_insert_scale_factor 0.7d0)))
+         (counters (make-maintenance-counters :dead 63 :inserted 63)))
+    (rove:ok (null (ordinary-vacuum-score table counters)))
+    (incf (maintenance-counters-dead counters))
+    (rove:ok (> (ordinary-vacuum-score table counters) 1))
+    (setf (maintenance-counters-dead counters) 0)
+    (incf (maintenance-counters-inserted counters))
+    (rove:ok (> (ordinary-vacuum-score table counters) 1))))
+
+(rove:deftest startup-survey-retains-a-heap-across-catalog-replacements
+  (let* ((*catalog* (make-catalog))
+         (database (make-database :oid 5 :name "postgres"))
+         (table (make-pg-class :oid 62 :name "survey_probe" :relfilenode 6201 :heap-generation 2
+                               :autovacuum-options (list :autovacuum_enabled nil)))
+         (tables (database-tables database)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database
+          (gethash "survey_probe" tables) table)
+    (let ((target (first (maintenance-survey-inventory)))
+          (updated (copy-pg-class table)))
+      (rove:ok target)
+      (setf (pg-class-autovacuum-options updated) nil
+            (gethash "survey_probe" tables) updated)
+      (rove:ok (maintenance-survey-target-current-p target))
+      (remhash "survey_probe" tables)
+      (setf (pg-class-name updated) "renamed_probe"
+            (gethash "renamed_probe" tables) updated)
+      (rove:ok (maintenance-survey-target-current-p target))
+      (incf (pg-class-heap-generation updated))
+      (rove:ok (null (maintenance-survey-target-current-p target))))))
+
+(rove:deftest mandatory-freeze-precedes-transaction-id-stop
+  (let* ((*catalog* (make-catalog))
+         (*wal-ready* nil)
+         (oldest 1000)
+         (table (make-pg-class :oid 62 :name "freeze_probe" :relfilenode 6201
+                               :relfrozenxid oldest
+                               :autovacuum-options (list :autovacuum_enabled nil)))
+         (database (make-database :oid 5 :name "postgres"))
+         (retry (make-hash-table :test #'equal)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database
+          (gethash "freeze_probe" (database-tables database)) table)
+    (dolist (age (list +autovacuum-freeze-max-age+ 2000000000))
+      (let ((*next-xid* (+ oldest age 1)))
+        (rove:ok (eq table (second (mandatory-vacuum-candidate *next-xid* retry 0 age))))
+        (sb-thread:with-mutex (*xid-lock*)
+          (rove:ok (null (xid-check-allocation-under-lock oldest))))))
+    (let ((*next-xid* (+ oldest (- #x7fffffff 3000000))))
+      (sb-thread:with-mutex (*xid-lock*)
+        (rove:ok
+         (handler-case (progn (xid-check-allocation-under-lock oldest) nil)
+           (pg-error (condition) (string= (pg-error-sqlstate condition) "55000"))))))))
+
+(rove:deftest mandatory-toast-freeze-selection-crosses-the-xid-epoch
+  (let* ((*catalog* (make-catalog))
+         (epoch (ash 1 32))
+         (age 100000)
+         (toast (make-pg-toast :relfrozenxid (- (+ epoch 5) age)))
+         (table (make-pg-class :oid 62 :name "epoch_probe" :relfilenode 6201
+                               :relfrozenxid (1- epoch) :toast toast
+                               :autovacuum-options (list :autovacuum_enabled nil)))
+         (database (make-database :oid 5 :name "postgres"))
+         (retry (make-hash-table :test #'equal))
+         (key (autovacuum-job-key database table 6201 :toast))
+         (heap-key (autovacuum-job-key database table 6201 :heap)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database
+          (gethash "epoch_probe" (database-tables database)) table)
+    (rove:ok (null (mandatory-vacuum-candidate (+ epoch 5) retry 0 age)))
+    (rove:ok (equal (mandatory-vacuum-candidate (+ epoch 6) retry 0 age)
+                    (list database table 6201 key)))
+    (setf (gethash key retry) 5)
+    (rove:ok (null (mandatory-vacuum-candidate (+ epoch 6) retry 4 age)))
+    (rove:ok (equal (mandatory-vacuum-candidate (+ epoch age) retry 4 age)
+                    (list database table 6201 heap-key)))
+    (rove:ok (equal (mandatory-vacuum-candidate (+ epoch 6) retry 5 age)
+                    (list database table 6201 key)))))
+
+(rove:deftest configured-freeze-age-preserves-the-removal-horizon
+  (let ((*startup-server-settings* (make-hash-table :test #'equal)))
+    (setf (gethash "autovacuum_freeze_max_age" *startup-server-settings*)
+          (list :value 100000))
+    (rove:ok (= (vacuum-compute-freeze-cutoff 3 100020 100020) 50020)
+             "The default minimum age is capped at half the configured maximum")
+    (rove:ok (= (vacuum-compute-freeze-cutoff 3 20000 100020) 20000)
+             "An older snapshot further limits the cutoff")
+    (rove:ok (= (vacuum-compute-freeze-cutoff 3 30000 100020 :forced-freeze-cutoff 70000) 30000)
+             "An explicitly forced cutoff still respects the snapshot")
+    (rove:ok (= (vacuum-compute-freeze-cutoff 3 1000 1000) +first-normal-xid+)
+             "The normal cutoff cannot precede the first normal XID")))
+
+(rove:deftest maintenance-survey-drops-superseded-heap-cursors
+  (let ((*maintenance-counters* (make-hash-table :test #'eql))
+        (node 1000))
+    (let* ((target (make-maintenance-survey-target :node node))
+           (counters (maintenance-survey-counter-entry target)))
+      (incf (maintenance-counters-dead counters))
+      (rove:ok (eq counters (maintenance-survey-counter-entry target))
+               "DML can add pressure without invalidating a scan")
+      (incf (maintenance-counters-vacuum-revision counters))
+      (rove:ok (null (maintenance-survey-counter-entry target))
+               "successful VACUUM replaces the partial estimate"))
+    (let ((target (make-maintenance-survey-target :node node)))
+      (maintenance-survey-counter-entry target)
+      (remhash node *maintenance-counters*)
+      (setf (gethash node *maintenance-counters*) (make-maintenance-counters))
+      (rove:ok (null (maintenance-survey-counter-entry target))
+               "TRUNCATE invalidates the old cursor even with the same node"))))
+
 (rove:deftest test-revalidated-relation-locks-retry-and-release
     (let ((state-count 0)
           (acquisitions '())
@@ -70,6 +709,151 @@
       (rove:ok released
                "relation-lock gates release when state revalidation signals")))
 
+(rove:deftest vacuum-tid-key-keeps-block-and-offset-distinct
+  (rove:ok (not (= (btree-vacuum-tid-key 0 #x8001)
+                   (btree-vacuum-tid-key 1 1))))
+  (rove:ok (not (= (btree-vacuum-tid-key #xffffffff #xffff)
+                   (btree-vacuum-tid-key #xffff #xffff)))))
+
+(rove:deftest toast-live-tuple-estimates-retain-density-across-frozen-pages
+  (let ((previous '(10 1/2 5 5 10 30)))
+    (dolist (sample `((10 10 0 5 nil 5)
+                      (0 0 0 0 nil 0)
+                      (10 5 0 10 ,previous 25)
+                      (10 1 0 1 ,previous 30)
+                      (20 1 0 1 ,previous 58)
+                      (50 2 0 3 nil 75)
+                      (101 2 0 3 nil nil)
+                      (10 10 9 2 nil 2)
+                      (10 5 4 2 nil nil)
+                      (10 5 3 4 nil 14)
+                      (10 5 4 2 ,previous 30)))
+      (destructuring-bind (pages scanned scanned-new live prior expected) sample
+        (rove:ok (eql expected (estimate-toast-live-tuples pages scanned scanned-new live prior)))))))
+
+(rove:deftest vacuum-block-keyed-dead-tids-match-flat-membership
+  (let* ((tids '((3 . 1) (3 . 14) (7 . 4) (3 . 14) (3 . 10) (3 . 11)
+                 (4294967295 . 10) (4294967295 . 2048)))
+         (flat (make-flat-btree-vacuum-dead-tids tids))
+         (blocks (make-btree-vacuum-dead-tids tids))
+         (table (btree-vacuum-tid-blocks-table blocks)))
+    (rove:ok (typep (gethash 3 table) 'simple-bit-vector))
+    (rove:ok (integerp (gethash 7 table)))
+    (dolist (block '(3 4 7 3 4294967295 7))
+      (dolist (offset '(0 1 4 10 11 14 2048 65535))
+        (let ((key (btree-vacuum-tid-key block offset)))
+          (rove:ok (eq (not (null (btree-vacuum-dead-tid-p flat key)))
+                       (not (null (btree-vacuum-dead-tid-p blocks key))))))))
+    (dolist (offset '(0 65535))
+      (let* ((tids (list (cons 3 2) (cons 3 offset) (cons 4 1)))
+             (fallback (make-btree-vacuum-dead-tids tids)))
+        (rove:ok (hash-table-p fallback))
+        (loop for (block . member) in tids
+              do (rove:ok (btree-vacuum-dead-tid-p fallback
+                                                   (btree-vacuum-tid-key block member))))))))
+
+(rove:deftest vacuum-block-bitmap-grows-without-losing-offsets
+  (let* ((store (make-btree-vacuum-dead-tids
+                 '((1 . 2) (1 . 3) (1 . 7) (1 . 9) (1 . 64) (1 . 2048)
+                   (2 . 1) (2 . 2) (2 . 3) (2 . 4)
+                   (3 . 128) (3 . 1) (3 . 2) (3 . 3))))
+         (table (btree-vacuum-tid-blocks-table store)))
+    (rove:ok (= (length (gethash 1 table)) +btree-vacuum-offset-limit+))
+    (rove:ok (= (length (gethash 2 table)) 64))
+    (rove:ok (= (length (gethash 3 table)) 256))
+    (dolist (offset '(2 3 7 9 64 2048))
+      (rove:ok (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 1 offset))))
+    (rove:ok (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 3 128)))
+    (rove:ok (not (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 2 64))))))
+
+(rove:deftest vacuum-enumerates-inline-and-bitmap-offsets
+  (dolist (offsets '(nil (1) (11 5 41) (3 11 5 41 2048)))
+    (let ((entry (reduce #'btree-vacuum-add-block-offset offsets :initial-value nil))
+          (seen nil))
+      (map-btree-vacuum-block-offsets (lambda (offset) (push offset seen)) entry)
+      (rove:ok (equal (if (typep entry 'simple-bit-vector) (nreverse seen) (sort seen #'<))
+                      (sort (copy-list offsets) #'<))))))
+
+(rove:deftest vacuum-leaf-probes-plain-tids-in-place
+  (let* ((key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 42))
+         (page (btree-page-build (list (list key 3 1) (list key 4 2)) nil))
+         (dead (make-hash-table :test #'eql)))
+    (setf (gethash (btree-vacuum-tid-key 4 1) dead) t)
+    (rove:ok (null (btree-vacuum-rebuild-leaf page dead)))
+    (setf (gethash (btree-vacuum-tid-key 4 2) dead) t)
+    (rove:ok (eq :copy (btree-vacuum-leaf-action page dead)))
+    (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead)
+                     (btree-page-build (list (list key 3 1)) nil)))
+    (setf (gethash (btree-vacuum-tid-key 3 1) dead) t)
+    (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead)
+                     (btree-page-build nil nil)))
+    (page-set-u16 page (page-get-lp page 2) 0)
+    (rove:ok (rove:signals (btree-vacuum-rebuild-leaf page dead) 'pg-error))))
+
+(rove:deftest vacuum-leaf-packs-unequal-survivors
+  (flet ((entry (byte length block)
+           (list (make-array length :element-type '(unsigned-byte 8) :initial-element byte)
+                 block 1)))
+    (dolist (width '(39 248 249 1023))
+      (let* ((first (entry 1 1 3))
+             (removed (entry 2 17 4))
+             (last (entry 3 width 5))
+             (page (btree-page-build (list first removed last) nil))
+             (expected (btree-page-build (list first last) nil))
+             (adjustable (make-array (length page) :element-type '(unsigned-byte 8)
+                                                  :initial-contents page :adjustable t))
+             (dead (make-hash-table :test #'eql)))
+        (setf (gethash (btree-vacuum-tid-key 4 1) dead) t)
+        (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
+        (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
+
+(rove:deftest vacuum-leaf-probes-validate-segmented-keys-on-miss
+  (let* ((logical (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(42 43)))
+         (payload (make-array 21 :element-type '(unsigned-byte 8) :initial-element 0))
+         (dead (make-hash-table :test #'eql)))
+    ;; One literal PGLZ token followed by an uncompressed segment.
+    (setf (aref payload 0) 1)
+    (page-set-u32 payload 1 2)
+    (page-set-u32 payload 5 1)
+    (setf (aref payload 10) (aref logical 0))
+    (page-set-u32 payload 12 1)
+    (page-set-u32 payload 16 1)
+    (setf (aref payload 20) (aref logical 1))
+    (let* ((key (make-btree-storage-key :logical logical :payload payload))
+           (page (btree-page-build (list (list key 3 1) (list logical 4 1) (list key 5 1)) nil)))
+      (rove:ok (null (btree-vacuum-leaf-action page dead)))
+      (rove:ok (null (btree-vacuum-rebuild-leaf page dead)))
+      (let* ((entry (first (btree-page-entries page nil)))
+             (decoded (first entry)))
+        (rove:ok (equal (rest entry) '(3 1)))
+        (rove:ok (equalp (btree-storage-key-logical decoded) logical))
+        (rove:ok (equalp (btree-storage-key-payload decoded) payload))
+        (setf (aref (btree-storage-key-logical decoded) 0) 0
+              (aref (btree-storage-key-payload decoded) 0) 0)
+        (let ((reread (first (first (btree-page-entries page nil)))))
+          (rove:ok (equalp (btree-storage-key-logical reread) logical))
+          (rove:ok (equalp (btree-storage-key-payload reread) payload))))
+      (let ((bad-span (copy-seq page)))
+        (page-set-lp bad-span 2 0 +lp-normal+ 8)
+        (rove:ok (rove:signals (btree-vacuum-rebuild-leaf bad-span dead) 'pg-error)))
+      (let ((bad-length (copy-seq page))
+            (pointer (+ +size-of-page-header+ +size-of-item-id+)))
+        (page-set-u32 bad-length pointer
+                      (logior #x80000000 (page-u32 bad-length pointer)))
+        (rove:ok (rove:signals (btree-vacuum-rebuild-leaf bad-length dead) 'pg-error)))
+      (setf (gethash (btree-vacuum-tid-key 3 1) dead) t)
+      (let* ((bad-token (copy-seq page))
+             (offset (page-get-lp bad-token 1)))
+        (setf (aref bad-token (+ offset 11)) 1)
+        (rove:ok (rove:signals (btree-vacuum-rebuild-leaf bad-token dead) 'pg-error)))
+      (rove:ok (eq :copy (btree-vacuum-leaf-action page dead)))
+      (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead)
+                       (btree-page-build (list (list logical 4 1) (list key 5 1)) nil)))
+      ;; A malformed key still fails validation when its TID is targeted.
+      (let ((offset (page-get-lp page 1)))
+        (setf (aref page (+ offset 2)) 2))
+      (rove:ok (rove:signals (btree-vacuum-rebuild-leaf page dead) 'pg-error)))))
+
 (rove:deftest test-vacuum-index-object-set-invariant
     (let ((first (make-pg-index :oid 987650 :name "first"))
           (second (make-pg-index :oid 987651 :name "second"))
@@ -80,6 +864,36 @@
                "VACUUM FULL rejects replacement metadata with the same OID")
       (rove:ok (not (same-index-object-set-p (list first first) (list first second)))
                "VACUUM FULL rejects duplicate entries in an index set")))
+
+(rove:deftest vacuum-tuple-xid-expansion-across-wrap
+  (let ((page (make-page))
+        (offset +size-of-page-header+))
+    (dolist (example (list (list 42 13 0 13 0)
+                           (list (1- +xid-cycle+) 13 27 13 27)
+                           (list (+ +xid-cycle+ 8) (- +xid-cycle+ 3) 4
+                                 (- +xid-cycle+ 3) (+ +xid-cycle+ 4))
+                           (list (+ +xid-cycle+ 8) +frozen-xid+ +invalid-xid+
+                                 +frozen-xid+ +invalid-xid+)))
+      (destructuring-bind (*next-xid* raw-xmin raw-xmax xmin xmax) example
+        (page-set-u32 page (+ offset +heap-tuple-xmin-off+) raw-xmin)
+        (page-set-u32 page (+ offset +heap-tuple-xmax-off+) raw-xmax)
+        (rove:ok (equal (list raw-xmin xmin raw-xmax xmax)
+                        (multiple-value-list
+                         (vacuum-tuple-xids page offset +size-of-heap-tuple-header+))))))))
+
+(rove:deftest vacuum-cutoff-keeps-the-previous-xid-epoch
+  (let* ((epoch (ash 1 32))
+         (next (+ epoch 30000))
+         (relation-horizon (- epoch 100000))
+         (snapshot (- epoch 25000))
+         (raw-snapshot (ldb (byte 32 0) snapshot)))
+    (rove:ok (= (full-xid-from-32 raw-snapshot next) snapshot))
+    (rove:ok (= (vacuum-compute-freeze-cutoff relation-horizon next next :max-age 100000)
+                (- epoch 20000)))
+    (rove:ok (= (vacuum-compute-freeze-cutoff relation-horizon snapshot next :max-age 100000)
+                snapshot))
+    (rove:ok (= (vacuum-compute-freeze-cutoff relation-horizon snapshot next :forced-freeze-cutoff next)
+                snapshot))))
 
 (rove:deftest test-vacuum-freeze-cutoff-invariant
     (let* ((next-xid 300000000)

@@ -19,7 +19,15 @@
   "NIL means full materialization; otherwise a cons of table and needed slots.")
 
 (defvar *select-toast-slice-plan* nil
-  "A recognized expression, owning table, and bytea slot for this scan.")
+  "Owning table and expression/slot pairs eligible for partial TOAST access.")
+
+(defun select-row-toast-slice-context (plan table values snapshot)
+  "Collect external descriptors before ordinary materialization clears their slots."
+  (when (eq table (car plan))
+    (loop for (expression . slot) in (cdr plan)
+          for value = (aref values (1- slot))
+          when (heap-external-varlena-p value)
+            collect (cons expression (list (pg-class-toast table) value snapshot values)))))
 
 (defun materialize-select-row (table values snapshot physical-compressed
                                &key (index-reader #'select-toast-index-reader)

@@ -64,18 +64,53 @@ table.  With no query owner there is no persistent executor to record."
 
 (defvar *query-execution-owner-reload-wait-hook* nil)
 
-(defparameter *query-execution-owner-context-symbols*
-  '(*query-parameter-types* *query-parameter-values*
-    *subquery-execution-active-p* *subquery-result-cache* *subquery-registered-relations*
-    *subquery-outer-frames* *subquery-output-value*
-    *subquery-instrumentation-depth* *cte-execution-context* *cte-open-states*
-    *cte-active-plan* *sql-open-iterators* *query-executor-tables* *recursive-cte-worktables*
-    *recursive-cte-generation-caches* *lateral-outer-environment*
-    *datum-origin-capture* *query-row-origins* *query-row-presence* *select-toast-demand*
-    *select-toast-slice-plan* *toast-slice-current* *query-plan-instrumentation-p*
-    *select-index-scans* *select-index-lease-domain* *select-index-lease-groups*
-    *select-result-formats* *select-suppress-description* *select-expected-result-columns*
-    *query-temp-session-id* *dml-column-defaults* *dml-returning-spool*))
+(defmacro define-query-execution-owner-bindings (&rest symbols)
+  "Generate capture order and a compiled binder using the same special variables."
+  (let ((cells (mapcar (lambda (symbol) (gensym (symbol-name symbol))) symbols))
+        (rest-entries (gensym "ENTRIES")))
+    (flet ((resume-form (save-form)
+             `(flet ((resume ()
+                       (unwind-protect (funcall function)
+                         ;; Closing inside FUNCTION releases the saved context.
+                         (unless (query-execution-owner-closed-p owner)
+                           ,save-form))))
+                (declare (dynamic-extent #'resume))
+                (call-with-query-temp-owner
+                 (query-execution-owner-temp-owner owner) #'resume
+                 (eq (query-execution-owner-state owner) :open)))))
+      `(progn
+         (defparameter *query-execution-owner-context-symbols* ',symbols)
+         (defun call-with-query-execution-owner-bindings (owner function)
+           (let* ((entries (query-execution-owner-bindings owner))
+                  (,rest-entries entries)
+                  ,@(loop for cell in cells collect `(,cell (pop ,rest-entries))))
+             ;; Held cursors can outlive reload and retain an older binding layout.
+             (if (and (null ,rest-entries)
+                      ,@(loop for cell in cells for symbol in symbols
+                              collect `(eq (car ,cell) ',symbol)))
+                 (let ,(loop for cell in cells for symbol in symbols
+                             collect `(,symbol (cdr ,cell)))
+                   (declare (special ,@symbols))
+                   ,(resume-form
+                     `(setf ,@(loop for cell in cells for symbol in symbols
+                                    append `((cdr ,cell) ,symbol)))))
+                 (progv (mapcar #'car entries) (mapcar #'cdr entries)
+                   ,(resume-form
+                     '(dolist (entry entries)
+                        (setf (cdr entry) (symbol-value (car entry)))))))))))))
+
+(define-query-execution-owner-bindings
+  *query-parameter-types* *query-parameter-values*
+  *subquery-execution-active-p* *subquery-result-cache* *subquery-registered-relations*
+  *subquery-outer-frames* *subquery-output-value*
+  *subquery-instrumentation-depth* *cte-execution-context* *cte-open-states*
+  *cte-active-plan* *sql-open-iterators* *query-executor-tables* *recursive-cte-worktables*
+  *recursive-cte-generation-caches* *lateral-outer-environment*
+  *datum-origin-capture* *query-row-origins* *query-row-presence* *select-toast-demand*
+  *select-toast-slice-plan* *toast-slice-current* *select-wire-text-demand* *query-plan-instrumentation-p*
+  *select-index-scans* *select-index-lease-domain* *select-index-lease-groups*
+  *select-result-formats* *select-suppress-description* *select-expected-result-columns*
+  *query-temp-session-id* *dml-column-defaults* *dml-returning-spool*)
 
 (defun query-execution-owner-closed-p (owner)
   (eq (query-execution-owner-state owner) :closed))
@@ -97,16 +132,23 @@ table.  With no query owner there is no persistent executor to record."
     (when (eq owner *query-execution-owner*) (setf (symbol-value symbol) value))
     (setf (cdr entry) value)))
 
-(defun query-execution-owner-reload-state ()
-  "Copy the owners retaining executable state, together with their census generation."
+(defun mark-query-execution-owner-data-only (owner)
+  "Keep a materialized cursor registered for cleanup without blocking reload."
+  (with-query-execution-owner-registry-update
+    (when (gethash owner *query-execution-owners*)
+      (setf (gethash owner *query-execution-owners*) :data-only))))
+
+(defun query-execution-owner-reload-state (&optional executable-only-p)
+  "Copy the registered owners and their census generation for cleanup or reload."
   (sb-thread:with-mutex (*query-execution-owner-lock*)
-    (values (loop for owner being the hash-keys of *query-execution-owners* collect owner)
+    (values (loop for owner being the hash-keys of *query-execution-owners* using (hash-value mode)
+                  unless (and executable-only-p (eq mode :data-only)) collect owner)
             *query-execution-owner-generation*)))
 
 (defun query-execution-owner-thread-retains-state-p (&optional (thread sb-thread:*current-thread*))
   (sb-thread:with-mutex (*query-execution-owner-lock*)
-    (loop for owner being the hash-keys of *query-execution-owners*
-            thereis (eq thread (query-execution-owner-thread owner)))))
+    (loop for owner being the hash-keys of *query-execution-owners* using (hash-value mode)
+            thereis (and (not (eq mode :data-only)) (eq thread (query-execution-owner-thread owner))))))
 
 (defun wait-for-reload-condition (queue mutex check-cancel)
   "Return with MUTEX owned, including after an SBCL timed wait releases it.
@@ -129,7 +171,8 @@ Without CHECK-CANCEL, use the ordinary untimed condition wait."
     (funcall *query-execution-owner-reload-wait-hook* generation))
   (sb-thread:with-mutex (*query-execution-owner-lock*)
     (loop while (and (= generation *query-execution-owner-generation*)
-                     (plusp (hash-table-count *query-execution-owners*)))
+                     (loop for mode being the hash-values of *query-execution-owners*
+                           thereis (not (eq mode :data-only))))
           do (wait-for-reload-condition *query-execution-owner-cv* *query-execution-owner-lock*
                                         check-cancel)))
   (values))
@@ -152,7 +195,7 @@ Without CHECK-CANCEL, use the ordinary untimed condition wait."
                       *subquery-output-value* *subquery-registered-relations*
                       *cte-active-plan* *query-executor-tables*
                       *lateral-outer-environment* *query-row-origins*
-                      *toast-slice-current* *select-index-scans*
+                      *toast-slice-current* *select-wire-text-demand* *select-index-scans*
                       *select-index-lease-domain* *select-index-lease-groups*))
       (setf (cdr (assoc symbol context)) nil))
     (dolist (symbol '(*subquery-result-cache* *cte-open-states* *sql-open-iterators*))
@@ -172,31 +215,18 @@ Without CHECK-CANCEL, use the ordinary untimed condition wait."
           (unless complete (close-query-execution-owner owner)))))))
 
 (defun call-with-query-execution-owner-context (owner function)
-  ;; Rebind the saved query state for this pull and save changes on exit.
-  ;; Nested use of the same owner already has those dynamic bindings.
+  ;; Nested use of the same owner already has its dynamic bindings.
   (unless (eq (query-execution-owner-thread owner) sb-thread:*current-thread*)
     (error "query owner belongs to another thread"))
   (if (eq owner *query-execution-owner*)
       (funcall function)
-      (let* ((entries (query-execution-owner-bindings owner))
-             (*query-execution-owner* owner)
-             (*backend* (or (query-execution-owner-backend owner) *backend*))
-             (*current-snapshot* (query-execution-owner-snapshot owner))
-             (*statement-snapshot-registrations*
-               (cons (query-execution-owner-snapshot-registration owner)
-                     *statement-snapshot-registrations*)))
-        (progv (mapcar #'car entries) (mapcar #'cdr entries)
-          (call-with-query-temp-owner
-           (query-execution-owner-temp-owner owner)
-           (lambda ()
-             (unwind-protect
-                  (funcall function)
-               ;; Close may have run inside FUNCTION. Never restore its released
-               ;; context from these still dynamically bound values.
-               (unless (query-execution-owner-closed-p owner)
-                 (dolist (entry entries)
-                   (setf (cdr entry) (symbol-value (car entry)))))))
-           (eq (query-execution-owner-state owner) :open))))))
+      (let ((*query-execution-owner* owner)
+            (*backend* (or (query-execution-owner-backend owner) *backend*))
+            (*current-snapshot* (query-execution-owner-snapshot owner))
+            (*statement-snapshot-registrations*
+              (cons (query-execution-owner-snapshot-registration owner)
+                    *statement-snapshot-registrations*)))
+        (call-with-query-execution-owner-bindings owner function))))
 
 (defun call-with-query-execution-owner (owner function)
   "Resume a query with its original dynamic state, retaining it on return."
@@ -305,12 +335,14 @@ Retain the snapshot and census entry while any closer needs a retry."
       (when (eq (query-execution-owner-state owner) :closing)
         (setf (query-execution-owner-state owner) :cleanup-pending)))))
 
-(defun close-query-execution-owners-for-backend (backend)
-  "Retire BACKEND's owners before propagating a fatal cleanup condition."
+(defun close-query-execution-owners-for-backend (backend &optional retained)
+  "Retire BACKEND's owners except RETAINED before propagating a fatal cleanup condition."
   (let ((owners
           (sb-thread:with-mutex (*query-execution-owner-lock*)
             (loop for owner being the hash-keys of *query-execution-owners*
-                  when (eq backend (query-execution-owner-backend owner)) collect owner)))
+                  when (and (eq backend (query-execution-owner-backend owner))
+                            (not (member owner retained :test #'eq)))
+                    collect owner)))
         (fatal-condition nil))
     (dolist (owner owners)
       (dotimes (attempt 2)

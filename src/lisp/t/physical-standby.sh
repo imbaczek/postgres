@@ -37,7 +37,7 @@ start() {
 N=0
 reject() {
     N=$((N + 1))
-    if sql -v VERBOSITY=sqlstate -c "$2" >"$TMP/reject-$N.log" 2>&1; then
+    if sql -v VERBOSITY="${3:-sqlstate}" -c "$2" >"$TMP/reject-$N.log" 2>&1; then
         echo "standby unexpectedly accepted: $2" >&2
         exit 1
     fi
@@ -81,8 +81,11 @@ done
 sql -c 'BEGIN; CHECKPOINT; ROLLBACK'
 reject 0A000 'BEGIN READ WRITE'
 reject 0A000 'BEGIN; SET TRANSACTION READ WRITE'
-reject 55000 'SELECT pg_current_wal_lsn()'
-reject 55000 'SELECT pg_current_wal_flush_lsn()'
+for probe in pg_current_wal_lsn pg_current_wal_insert_lsn pg_current_wal_flush_lsn; do
+    reject 55000 "SELECT $probe()" verbose
+    grep -Fq '55000: recovery is in progress' "$TMP/reject-$N.log"
+    grep -Fq 'WAL control functions cannot be executed during recovery.' "$TMP/reject-$N.log"
+done
 repl -c 'IDENTIFY_SYSTEM' >"$TMP/identify.standby"
 test "$(awk -F'|' '{print $3}' "$TMP/identify.standby")" = "$(sql -c 'SELECT pg_last_wal_replay_lsn();')"
 for command in 'CREATE_REPLICATION_SLOT forbidden LOGICAL pgoutput' \

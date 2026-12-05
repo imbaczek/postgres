@@ -9,7 +9,7 @@
   ;; spool, dirty maps, CLOG completion and WAL identity through head retirement. A transaction
   ;; completion points back to this owner; maintenance has XID zero and no
   ;; completion. NEXT links owners in terminal order.
-  spool (state :stack) prepared-p pages contributors resets split-p xid
+  spool receipt-source (state :stack) prepared-p pages contributors resets split-p xid
   next completion pressure-ticket (kind :transaction)
   incarnation timeline terminal-end replacement-pages replacement-contributors)
 
@@ -137,6 +137,7 @@ Record the current maps and WAL identity while the caller holds *WAL-LOCK*."
                (not (wal-page-publication-prepared-p owner))
                (wal-page-publication-spool owner)
                (or (and (eq kind :transaction)
+                        (null (wal-page-publication-receipt-source owner))
                         (typep xid '(integer 3 18446744073709551615))
                         (>= (logand xid #xffffffff) 3))
                    (and (eq kind :maintenance) (eql xid 0) (null resets)))
@@ -229,9 +230,15 @@ fail-stop handling."
     (when (eq :pending (wal-page-publication-state owner))
       (wal-apply-relation-resets (wal-page-publication-resets owner))
       (when (wal-page-publication-resets owner) (wal-test-pause :after-relation-resets))
-      (wal-primary-apply-page-spool
-       (wal-page-publication-spool owner)
-       :split-p (wal-page-publication-split-p owner) :fault-on-first-write fault-on-first-write)
+      (let ((spool (wal-page-publication-spool owner))
+            (split-p (wal-page-publication-split-p owner))
+            (source (wal-page-publication-receipt-source owner)))
+        (if source
+            (wal-primary-apply-page-spool spool :split-p split-p
+                                         :fault-on-first-write fault-on-first-write
+                                         :receipt-source source)
+            (wal-primary-apply-page-spool spool :split-p split-p
+                                         :fault-on-first-write fault-on-first-write)))
       (setf (wal-page-publication-state owner) :applied))
     (when (eq :applied (wal-page-publication-state owner))
       (wal-close-primary-page-spool (wal-page-publication-spool owner))

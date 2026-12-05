@@ -287,3 +287,29 @@
             (let ((allocated (unit-hot-call-allocated-bytes (fdefinition name) arguments)))
               (rove:ok (zerop allocated)
                        (format nil "~a ~s allocated ~d bytes" path name allocated)))))))))
+
+(rove:deftest sql-text-octet-length-counts-without-encoding
+  (let* ((backing (make-string 4100 :element-type 'character :initial-element #\λ))
+         (samples (list ""
+                        (make-string 127 :element-type 'base-char :initial-element #\a)
+                        "aé猫𝄞"
+                        (make-array 8 :element-type 'character :initial-element #\λ
+                                      :fill-pointer 3 :adjustable t)
+                        (make-array 4097 :element-type 'character :displaced-to backing
+                                         :displaced-index-offset 1)))
+         (encoded-sizes (mapcar (lambda (value) (length (string->bytes value))) samples))
+         (encoder (symbol-function 'string->bytes)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'string->bytes)
+                 (lambda (value)
+                   (declare (ignore value))
+                   (error "Valid text was encoded to count its octets")))
+           (rove:ok (equal encoded-sizes (mapcar #'sql-text-octet-length samples))))
+      (setf (symbol-function 'string->bytes) encoder))
+    (setf (char backing 4096) (code-char #xd800))
+    (flet ((encode-error (function)
+             (handler-case (progn (funcall function backing) nil)
+               (error (condition) (list (type-of condition) (princ-to-string condition))))))
+      (let ((expected (encode-error encoder)))
+        (rove:ok (and expected (equal expected (encode-error #'sql-text-octet-length))))))))

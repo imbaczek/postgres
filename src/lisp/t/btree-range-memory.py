@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 memory = runpy.run_path(str(HERE / "workload-memory.py"))
 wire = runpy.run_path(str(HERE / "hash-join.py"))
+from parking_wire import explain_text
 
 
 def seed(connection, rows):
@@ -107,7 +108,7 @@ def run_matrix(server, connection, args, variant, table_pages):
         for limit in args.limit or (10, 100, 10000):
             query, expected = workload(args.rows, points, limit)
             server.control("(setf pg::*range-benchmark-force-index* nil)")
-            [[plan]] = connection.query("EXPLAIN " + query)
+            plan = explain_text(connection, "EXPLAIN " + query)
             natural_path = ("sequential" if "Seq Scan" in plan else
                             "ordered_index" if plan.startswith("Limit") else "index_with_sort")
             if variant != "sequential":
@@ -178,7 +179,7 @@ def install_writer_probe(server, variant, reader_ready, writer_ready, release):
 def writer_probe(server, connection, rows, variant):
     points, limit = 5000, 10000
     query, expected = workload(rows, points, limit)
-    [[plan]] = connection.query("EXPLAIN " + query)
+    plan = explain_text(connection, "EXPLAIN " + query)
     assert ("Seq Scan" in plan) == (variant == "sequential"), plan
     assert plan.startswith("Limit") == (variant == "bounded"), plan
     with contextlib.closing(memory["connect"](server)) as writer:

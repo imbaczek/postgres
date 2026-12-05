@@ -1,6 +1,7 @@
 """Compare SQL and WAL-sender session quotas on owned native or C peers."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 import os
 from pathlib import Path
 import socket
@@ -220,6 +221,41 @@ def stop(base, root, process):
     assert process.wait(timeout=20) == 0
 
 
+def exercise_startup_pool(base, root, port, connections, senders, process):
+    limit = 2 * (connections + senders)
+    control_path = root / 'control.sock'
+
+    def counts(regular, dead_end):
+        form = '(format t "POOL=~a/~a~%" *n-connections* *n-dead-end-connections*)'
+        return f'POOL={regular + dead_end}/{dead_end}' in control(base, control_path, form)
+
+    def raw(stack):
+        return stack.enter_context(socket.create_connection(('127.0.0.1', port), timeout=5))
+
+    with ExitStack() as stack:
+        wait(lambda: counts(0, 0))
+        holders = [stack.enter_context(closing(available(port))) for _ in range(connections)]
+        pending = [raw(stack) for _ in range(limit - len(holders))]
+        wait(lambda: counts(limit, 0))
+        query_cancel_at_capacity(base, root, port, holders, True, 'quota_wait_startup_pool')
+        wait(lambda: counts(limit, 0))
+        reserve = [raw(stack) for _ in range(16)]
+        wait(lambda: counts(limit, len(reserve)))
+        with raw(stack) as overflow:
+            assert overflow.recv(1) == b''
+        pending.pop().close()
+        holders.pop().close()
+        wait(lambda: counts(limit - 2, len(reserve)))
+        with closing(available(port)) as session:
+            assert session.query('SELECT 1') == [['1']]
+        stop(base, root, process)
+        for client in pending + reserve:
+            with client.makefile('rb') as stream:
+                reply = stream.read()
+            assert not reply or (reply.startswith(b'E') and b'C57P01\0' in reply), reply
+    print('backend-admission: pre-authentication cap, CancelRequest and fast shutdown PASS', flush=True)
+
+
 def main():
     if not __debug__:
         raise RuntimeError('Run this assertion-based oracle without Python -O.')
@@ -247,7 +283,10 @@ def main():
                 f'max_connections={connections}\nmax_wal_senders={senders}\n')
             process = start(base, root, executable, args.port, label, args.native, processes)
             exercise(base, root, args.port, connections, senders, args.native, label == 'initial')
-            stop(base, root, process)
+            if args.native and label == 'initial':
+                exercise_startup_pool(base, root, args.port, connections, senders, process)
+            else:
+                stop(base, root, process)
     finally:
         registry = root / 'owned'
         if registry.exists():

@@ -13,13 +13,47 @@ OwnedLisp = runpy.run_path(str(Path(__file__).parents[1] / 'command-complete.py'
 LISP = Path(__file__).resolve().parents[2]
 
 
-def query(server, password, statement='SELECT 42'):
-    dsn = (f'host=127.0.0.1 port={server.port} user=postgres dbname=postgres '
+def query(server, password, statement='SELECT 42', *, user='postgres', options=''):
+    dsn = (f'host=127.0.0.1 port={server.port} user={user} dbname=postgres '
            'sslmode=disable connect_timeout=3')
     return subprocess.run(
         ['psql', '-XAwqt', '-d', dsn, '-c', statement],
-        env={**os.environ, 'PGPASSWORD': password, 'LC_ALL': 'C'},
+        env={**os.environ, 'PGPASSWORD': password, 'PGOPTIONS': options, 'LC_ALL': 'C'},
         capture_output=True, text=True, timeout=15)
+
+
+def check_language_grantor_login(server, password):
+    def admin(statement):
+        result = query(server, password, statement)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def delegate(statement):
+        return query(server, 'language-fixture', statement, user='language_delegate')
+
+    admin("CREATE ROLE language_delegate LOGIN PASSWORD 'language-fixture'")
+    admin("CREATE ROLE language_recipient")
+    grant = "GRANT USAGE ON LANGUAGE sql TO language_recipient"
+    denied = delegate(grant)
+    assert denied.returncode != 0 and 'no supported SQL' in denied.stderr, denied
+    admin("GRANT USAGE ON LANGUAGE sql TO language_delegate WITH GRANT OPTION")
+    result = delegate(grant)
+    assert result.returncode == 0, result.stderr
+    acl = "SELECT lanacl::text FROM pg_language WHERE lanname = 'sql'"
+    assert 'language_recipient=U/language_delegate' in admin(acl)
+    denied = delegate("SELECT pg_read_binary_file('PG_VERSION')")
+    assert denied.returncode != 0, denied
+    admin("CREATE FUNCTION public.pg_read_binary_file(text) RETURNS bytea "
+          "LANGUAGE sql AS $$ SELECT '\\x00'::bytea $$")
+    denied = query(server, 'language-fixture', "SELECT pg_read_binary_file('PG_VERSION')",
+                   user='language_delegate', options='-c search_path=public,pg_catalog')
+    assert denied.returncode != 0 and 'permission denied' in denied.stderr, denied
+    admin("DROP FUNCTION public.pg_read_binary_file(text)")
+    admin("REVOKE GRANT OPTION FOR USAGE ON LANGUAGE sql FROM language_delegate CASCADE")
+    assert 'language_recipient' not in admin(acl)
+    denied = delegate(grant)
+    assert denied.returncode != 0 and 'no supported SQL' in denied.stderr, denied
+    print('scram-wire: scoped language grantor admission and revocation PASS')
 
 
 def read_frame(stream):
@@ -48,11 +82,10 @@ def check_empty_initial_response(server):
 
 
 def check_authentication_timeout(server):
-    with socket.create_connection(('127.0.0.1', server.port), timeout=15) as peer:
+    with socket.create_connection(('127.0.0.1', server.port), timeout=5) as peer:
         with peer.makefile('rb') as stream:
             read_sasl_request(peer, stream)
-            kind, error = read_frame(stream)
-            assert kind == b'E' and b'C57014\0' in error, (kind, error)
+            assert stream.read(1) == b''
     assert query(server, 'wire-fixture').returncode == 0
 
 
@@ -103,12 +136,21 @@ def main():
                         '--auth-host=scram-sha-256', '--pwfile', str(password)],
                        check=True, timeout=60)
         password.unlink()
+        with (server.data / 'postgresql.conf').open('a') as config:
+            config.write('\nauthentication_timeout = 1s\n')
         verifier = server.data / 'global/pg_bootstrap_scram'
         assert verifier.stat().st_mode & 0o077 == 0
         assert 'wire-fixture' not in verifier.read_text()
 
         for attempt in range(2):
             start_and_check_login(server)
+            identity = query(server, 'wire-fixture', 'SELECT SYSTEM_USER, pg_catalog.system_user()')
+            assert identity.returncode == 0, identity.stderr
+            assert identity.stdout.strip() == 'scram-sha-256:postgres|scram-sha-256:postgres', identity
+            peer = query(server, 'wire-fixture',
+                         'SELECT client_addr, client_port BETWEEN 1 AND 65535, backend_start <= query_start '
+                         'FROM pg_stat_activity WHERE pid = pg_backend_pid()')
+            assert peer.returncode == 0 and peer.stdout.strip() == '127.0.0.1|t|t', peer
             bad = query(server, 'wrong-fixture-password')
             assert bad.returncode != 0 and 'password authentication failed' in bad.stderr, bad
             check_empty_initial_response(server)
@@ -127,6 +169,7 @@ def main():
                 assert query(server, 'rotated-fixture').returncode == 0
             server.stop()
         start_and_check_login(server, 'rotated-fixture')
+        check_language_grantor_login(server, 'rotated-fixture')
         assert query(server, 'wire-fixture').returncode != 0
         version = query(server, 'rotated-fixture',
                         "SELECT pg_catalog.pg_read_binary_file('PG_VERSION')")

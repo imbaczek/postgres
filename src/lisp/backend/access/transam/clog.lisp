@@ -392,6 +392,18 @@ snapshot alone cannot prevent a new stage."
     (wal-invalid-input "pending CLOG tag belongs to another WAL store"))
   (values))
 
+(defvar *clog-terminal-status-cache* nil
+  "Optional scan-local cache keyed by full XID.")
+
+(defconstant +clog-terminal-cache-buckets+ 128)
+
+(defconstant +clog-terminal-cache-bucket-offset+ 4)
+
+(defun make-clog-terminal-status-cache ()
+  "Allocate two hot XID/status pairs followed by power-of-two direct-mapped buckets."
+  (make-array (+ +clog-terminal-cache-bucket-offset+ (* 2 +clog-terminal-cache-buckets+))
+              :initial-element nil))
+
 (defun clog-get (xid)
   "Return logical status from the pending completion or raw CLOG bits.
 An accepted completion reads committed while its raw status remains IN_PROGRESS."
@@ -402,6 +414,25 @@ An accepted completion reads committed while its raw status remains IN_PROGRESS.
             ((:reserved :inserting :published) +clog-in-progress+)
             ((:accepted :committed) +clog-committed+))
           (clog-read-status-under-lock xid)))))
+
+(defun clog-get-for-visibility (xid)
+  (let ((cache *clog-terminal-status-cache*))
+    (cond ((null cache) (clog-get xid))
+          ((eql xid (svref cache 0)) (svref cache 1))
+          ((eql xid (svref cache 2)) (svref cache 3))
+          (t (let* ((slot (+ +clog-terminal-cache-bucket-offset+
+                             (* 2 (logand xid (1- +clog-terminal-cache-buckets+)))))
+                    (status (if (eql xid (svref cache slot))
+                                (svref cache (1+ slot))
+                                (clog-get xid))))
+               (when (or (eql status +clog-committed+) (eql status +clog-aborted+))
+                 (setf (svref cache slot) xid
+                       (svref cache (1+ slot)) status
+                       (svref cache 2) (svref cache 0)
+                       (svref cache 3) (svref cache 1)
+                       (svref cache 0) xid
+                       (svref cache 1) status))
+               status)))))
 
 (defun clog-set (xid status &key fsync)
   "Write raw status, rejecting a slot owned by a pending commit."

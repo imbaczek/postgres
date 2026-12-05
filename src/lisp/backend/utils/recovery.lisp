@@ -7,7 +7,7 @@
 
 (declaim (ftype function session-synchronous-commit-policy))
 
-(defparameter *session-local-setting-names* '("application_name" "synchronous_commit" "work_mem"))
+(defparameter *session-local-setting-names* '("application_name" "synchronous_commit" "work_mem" "temp_file_limit" "search_path" "timezone"))
 
 (declaim (ftype function sync-replication-monitoring-snapshots-under-lock))
 
@@ -137,7 +137,8 @@
   (check-recovery-available)
   (when (and (recovery-in-progress-p)
              (not (member (getf ast :type)
-                          '(:select :copy-to :explain :begin :commit :rollback :set :reset :show :checkpoint :do))))
+                          '(:select :copy-to :explain :begin :commit :rollback :set :reset :show :checkpoint :do
+                            :declare-cursor :fetch-cursor :move-cursor :close-cursor :deallocate))))
     (prevent-recovery-write (getf ast :type))))
 
 (defun recovery-check-read-write ()

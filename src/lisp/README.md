@@ -23,6 +23,19 @@ cd src/lisp
 ./pg-lisp.sh -p 5439 -D /tmp/pgdata
 ```
 
+For a preloaded startup using the same SBCL executable and source tree,
+build an image and select it explicitly at launch.
+
+```sh
+python3 t/build-performance-core.py --server-image /tmp/pg-lisp-image
+PG_LISP_CORE=/tmp/pg-lisp-image/pg.core ./pg-lisp.sh -p 5439 -D /tmp/pgdata
+```
+
+The image includes Swank and defaults to a 32 MiB collection interval.
+The builder's `--gc-threshold-kib` option selects another interval, subject
+to the server's 64 MiB ceiling. Keep the image's build directory and
+rebuild after changing SBCL or updating the source tree.
+
 Then, in another shell:
 
 ```sh
@@ -204,6 +217,13 @@ boundary stops startup. The WAL bytes are synced before the control file
 advances the durable LSN. Run `CHECKPOINT` to flush staged pages and catalog/CLOG
 state before advancing the recovery pointer. This is a small physical WAL
 implementation for the server's supported operations.
+
+Maintenance WAL compression is experimental and disabled by default.
+Set `PG_LISP_EXPERIMENTAL_WAL_LZ4=spill` to compress maintenance batches
+that would otherwise spill their page images to disk. Set it to `1`
+to try compression for every eligible maintenance batch. Both modes
+require `liblz4.so.1` for encoding. Recovery uses the Lisp decoder,
+and any server that consumes the WAL must support the LZ4 page tag.
 
 Native WAL and storage metadata use CRC32C (Castagnoli), with no foreign
 checksum calls. For validated slices with the canonical table, SBCL uses
@@ -966,6 +986,11 @@ parentheses. Scalar functions: `version()`, `pg_lisp_runtime()`,
 `pg_terminate_backend(pid [, timeout])`, `pg_reload_conf()`,
 `pg_reload_code()`.
 
+`PG_LISP_TZDIR` selects the server's TZif directory. With the variable unset,
+the server uses `share/timezone/` beside the installed `pg.asd` when present
+and otherwise uses `/usr/share/zoneinfo/`. Zone lookup stays within the
+selected database.
+
 `SET TIME ZONE` accepts installed named TZif zones, stores the value per backend,
 and returns it from `SHOW timezone`; numeric offsets and `INTERVAL` forms are
 unsupported. `RESET TIME ZONE` and `RESET ALL` restore the startup baseline, UTC
@@ -1396,6 +1421,11 @@ The direct runner honors `SBCL` and normal init files. If
 or `/tmp`, with its own temporary data, cache, and logs. Use a disk-backed parent
 for full suites. To opt into a provisioned RAM mount for a focused run, invoke
 `./t/test-ramdisk.sh run ./t/run-system-tests.sh` explicitly.
+The test launchers check for at least 1 GiB free on the filesystem that will
+hold their workspace, including on RAM disks. Set `PG_LISP_TEST_MIN_FREE_MIB`
+to adjust the threshold for a particular workload. The DML and
+defaults/checks/aggregates comparisons remove their disposable clusters after a
+successful run and retain logs. They keep cluster data on failure for diagnosis.
 `PG_LISP_TEST_SEED` may be a nonnegative
 integer; unset or empty leaves the normal random state. Phase and per-head timings
 are reported, with CPU times for the parent only; compiler CPU is in the log
@@ -2051,9 +2081,9 @@ recorded in [`vendor/swank/README.md`](vendor/swank/README.md).
   per-reference plans with limited safe filter pushdown, not full joint optimization; remaining
   planning differences can affect error timing as well as performance.
 - Window support is limited to the functions and frames listed above. `lead`,
-  `lag`, value functions, `ntile`, floating-point rank functions, offset frame
-  bounds, `GROUPS`, exclusions, `FILTER`, `DISTINCT` and `count(expr)` windows
-  are deferred.
+  `lag`, value functions, `ntile`, floating-point rank functions, `ROWS` offset
+  bounds, `GROUPS`, exclusions and window `DISTINCT` are deferred. Aggregate
+  windows accept `FILTER`, and `RANGE` supports typed offset bounds.
 - No `OFFSET`/`FETCH`. `ORDER BY` accepts multiple keys with `ASC`/`DESC` and
   uses bounded in-memory runs with external merge when needed.
 - Foreign keys and `NOT NULL`/`UNIQUE` beyond what is listed above are unsupported.

@@ -542,7 +542,7 @@ import sys
 segment_size = 16 * 1024 * 1024
 page_size = 8192
 catalog = open(sys.argv[2], encoding="utf-8").read()
-match = re.search(r'wal_rows"\s+:relfilenode\s+(\d+)', catalog, re.IGNORECASE)
+match = re.search(r'"wal_rows"\)?\s+:relfilenode\s+(\d+)', catalog, re.IGNORECASE)
 if not match:
     raise SystemExit("could not find wal_rows in the serialized catalog")
 heap_relfilenode = int(match.group(1))
@@ -605,7 +605,7 @@ import sys
 
 page_size = 8192
 catalog = open(sys.argv[2], encoding="utf-8").read()
-match = re.search(r'wal_rows"\s+:relfilenode\s+(\d+)', catalog, re.IGNORECASE)
+match = re.search(r'"wal_rows"\)?\s+:relfilenode\s+(\d+)', catalog, re.IGNORECASE)
 if not match:
     raise SystemExit("could not find wal_rows in the recovered catalog")
 relfilenode = match.group(1)

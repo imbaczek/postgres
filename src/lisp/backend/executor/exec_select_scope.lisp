@@ -7,7 +7,10 @@
              (/= (length (select-relation-origins relation))
                  (length (pg-class-columns table))))
     (error "Derived column origins do not match projected columns"))
-  (loop for column across (pg-class-columns table)
+  (loop with descriptor = (sql-system-relation-definition (pg-class-oid table))
+        with bootstrap-p = (and descriptor
+                                (char= (sql-system-relation-descriptor-kind descriptor) #\r))
+        for column across (pg-class-columns table)
         for origin in (or (select-relation-origins relation)
                           (make-list (select-relation-width relation)))
         for slot = (pg-column-attnum column)
@@ -19,6 +22,18 @@
                          :notnull (pg-column-notnull column)
                          :table-oid table-oid :attnum attnum)
         unless (pg-column-dropped-p column)
+          do (let ((input (getf origin :expr))
+                   (type (pg-column-type column)))
+               (when (or input bootstrap-p (pg-column-collation-oid column))
+                 (let ((oid (or (pg-column-collation-oid column)
+                                (getf origin :collation-oid)
+                                (if input (expr-collation input)
+                                    (sql-system-field-collation-oid type)))))
+                   ;; A projected column has implicit strength even when its
+                   ;; defining expression selected the collation explicitly.
+                   (unless (= oid (sql-type-collation-oid type))
+                     (nconc expr (list :collation-oid oid :explicit-collation-p nil))))))
+          and
           collect (make-select-column
                    :name (pg-column-name column) :expr expr
                    :type (pg-column-type column) :typmod (pg-column-typmod column)
@@ -27,14 +42,15 @@
 (defun select-relation-initial-scope (relation)
   "Construct the first FROM namespace from one relation's columns and width."
   (make-select-scope :relations (list relation)
+                     :system-column-relations (list relation)
                      :columns (select-relation-columns relation)
                      :width (select-relation-width relation)))
 
-(defun make-base-select-scope (name alias table)
+(defun make-base-select-scope (name alias table &optional whole-row-table)
   (select-relation-initial-scope
    (make-select-relation :name (sql-relation-base-name name) :alias alias
                          :identity (make-select-source-identity)
-                         :table table :offset 0
+                         :table table :whole-row-table whole-row-table :offset 0
                          :width (length (pg-class-columns table)))))
 
 (defun extend-select-scope (scope relation)
@@ -49,6 +65,7 @@
                qualifier))
     (make-select-scope
      :relations (append (select-scope-relations scope) (list relation))
+     :system-column-relations (append (select-scope-system-column-relations scope) (list relation))
      :columns (append (select-scope-columns scope)
                       (select-relation-columns relation))
      :width (+ (select-scope-width scope) (select-relation-width relation)))))
@@ -69,6 +86,10 @@
 (defun common-using-type (left-type right-type name)
   (cond
     ((eq left-type right-type) left-type)
+    ((mixed-datetime-comparison-p left-type right-type)
+     (if (or (eq left-type :timestamptz) (eq right-type :timestamptz))
+         :timestamptz
+         :timestamp))
     ((and (member left-type '(:int2 :int4 :int8 :numeric :float4 :float8))
           (member right-type '(:int2 :int4 :int8 :numeric :float4 :float8))
           (or (member left-type '(:float4 :float8)) (member right-type '(:float4 :float8))))
@@ -96,7 +117,9 @@
     (if (and (eq (select-column-type column) type)
              (= (select-column-typmod column) typmod))
         expr
-        (if (and (member type '(:float4 :float8)) (not (eq (select-column-type column) type)))
+        (if (and (not (eq (select-column-type column) type))
+                 (or (member type '(:float4 :float8))
+                     (mixed-datetime-comparison-p (select-column-type column) type)))
             (list :cast expr :type type :typmod typmod)
             (list :join-relabel expr :type type :typmod typmod)))))
 
@@ -124,7 +147,8 @@
           (mapcar (lambda (pair)
                     (let ((operands (analyze-comparison-operands
                                      (select-column-expr (getf pair :left))
-                                     (select-column-expr (getf pair :right)))))
+                                     (select-column-expr (getf pair :right))
+                                      "=" t)))
                       (list :binop "=" (first operands) (second operands) :type :bool :typmod -1)))
                   pairs)))
     (reduce (lambda (left right)
@@ -170,8 +194,41 @@
                 (member (select-column-name column) names :test #'string=))
               right-columns)))
 
+(defvar *reuse-prepared-select-relation-locks-p* nil)
+
+(defun prepared-virtual-relation-reads-held-p (bindings)
+  "Check saved virtual source opens against this transaction's access history."
+  (every (lambda (oid)
+           (and *backend* (member oid (backend-virtual-relation-reads *backend*) :test #'eql)))
+         (prepared-routine-bindings-virtual-relation-reads bindings)))
+
+(defun select-virtual-relation-oid (table)
+  (when (or (sql-system-relation-p table) (pg-class-view-definition table))
+    (pg-class-oid table)))
+
+(defun transaction-select-relation-held-p (table)
+  (let ((oid (select-virtual-relation-oid table)))
+    (if oid
+        (and *backend* (member oid (backend-virtual-relation-reads *backend*) :test #'eql))
+        (transaction-relation-access-held-p (pg-class-relfilenode table)))))
+
+(defun open-select-relation (table)
+  "Accept pending changes at a query source open and remember virtual read ownership."
+  (unless (and *reuse-prepared-select-relation-locks-p* table
+               (transaction-select-relation-held-p table))
+    (accept-relation-catalog-changes))
+  (let ((oid (and table (select-virtual-relation-oid table))))
+    (when oid
+      (when (and *backend* (eq (backend-state *backend*) :in-progress))
+        (pushnew oid (backend-virtual-relation-reads *backend*) :test #'eql))
+      (when *prepared-routine-bindings*
+        (pushnew oid (prepared-routine-bindings-virtual-relation-reads *prepared-routine-bindings*)
+                 :test #'eql))))
+  table)
+
 (defun select-table-or-error (name)
-  (sql-relation-or-error name))
+  (or (open-select-relation (lookup-sql-relation name))
+      (missing-sql-relation name)))
 
 (defun select-virtual-row-source (table)
   (sql-system-row-source table))
@@ -185,12 +242,13 @@
           :virtual-p (not (null row-source))
           :row-source row-source)))
 
-(defun prepared-query-lateral-reference-p (prepared)
+(defun prepared-query-lateral-reference-p (prepared &optional (reference-p (constantly t)))
   ;; Include references in unused CTEs: join legality is an analysis property,
   ;; even when the referenced producer will never execute.
   (visit-prepared-query-expressions
    (lambda (form depth)
-     (when (and (eq (first form) :outer-ref) (= (second form) (1+ depth)))
+     (when (and (eq (first form) :outer-ref) (= (second form) (1+ depth))
+                (funcall reference-p (third form)))
        (return-from prepared-query-lateral-reference-p t)))
    prepared)
   nil)

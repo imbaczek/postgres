@@ -81,6 +81,11 @@ The registry lock protects this queue. MAIN retires it after all clients leave."
 (defvar *n-backends* 0)
 (defvar *n-connections* 0)
 
+(defvar *n-dead-end-connections* 0)
+(defvar *dead-end-startup-p* nil)
+(defconstant +dead-end-connection-limit+ 16
+  "Bound workers available to reject full-pool startups and route CancelRequests.")
+
 (defvar *max-connections* 100
   "Installed SQL session quota, selected at startup.")
 
@@ -93,6 +98,9 @@ DEFVAR preserves reservations across function reloads.")
 
 (defvar *backend-client-addresses* (make-hash-table :test #'eq)
   "Numeric peer addresses captured at admission, protected by the registry lock.")
+
+(defvar *backend-client-ports* (make-hash-table :test #'eq)
+  "Numeric TCP peer ports captured at admission, protected by the registry lock.")
 
 (declaim (special *live-operation-lock* *live-operation-cv*
                   *live-operation-backend-query-tokens*
@@ -108,7 +116,7 @@ DEFVAR preserves reservations across function reloads.")
   (sb-thread:with-mutex (*backend-registry-lock*)
     (gethash pid *backend-registry*)))
 
-(defun postmaster-admit-startup-backend (backend connections senders &optional peer)
+(defun postmaster-admit-startup-backend (backend connections senders &optional peer peer-port)
   "Reserve the SQL or WAL-sender quota using explicit captured limits.
 Check exact PID ownership before accepting a repeated reservation; the class
 cannot change. Exhaustion raises FATAL before authentication success is sent."
@@ -135,7 +143,9 @@ cannot change. Exhaustion raises FATAL before authentication success is sent."
       (sb-sys:without-interrupts
         (setf (gethash backend *backend-admission-classes*) kind)
         (when (and (typep peer '(vector (unsigned-byte 8))) (member (length peer) '(4 16)))
-          (setf (gethash backend *backend-client-addresses*) (copy-seq peer))))))
+          (setf (gethash backend *backend-client-addresses*) (copy-seq peer))
+          (when (typep peer-port '(unsigned-byte 16))
+            (setf (gethash backend *backend-client-ports*) peer-port))))))
   backend)
 
 (defun register-backend (backend)
@@ -214,6 +224,7 @@ Registry removal is conditional on exact ownership; repeated cleanup is safe."
          (progn
            (remhash backend *backend-admission-classes*)
            (remhash backend *backend-client-addresses*)
+           (remhash backend *backend-client-ports*)
            (when (eq (gethash (backend-pid backend) *backend-registry*) backend)
              (remhash (backend-pid backend) *backend-registry*)
              (decf *n-backends*)))
@@ -221,10 +232,17 @@ Registry removal is conditional on exact ownership; repeated cleanup is safe."
   (values))
 
 (defun connection-started ()
+  "Reserve a regular backend slot or one of the bounded rejection slots."
   (sb-thread:with-mutex (*backend-registry-lock*)
     (sb-sys:without-interrupts
-      (incf *n-connections*)))
-  (values))
+      (cond ((< (- *n-connections* *n-dead-end-connections*)
+                (* 2 (+ *max-connections* *max-wal-senders*)))
+             (incf *n-connections*)
+             :regular)
+            ((< *n-dead-end-connections* +dead-end-connection-limit+)
+             (incf *n-connections*)
+             (incf *n-dead-end-connections*)
+             :dead-end)))))
 
 (defun connection-finished ()
   "A connection (registered or not) has gone.  Stop the postmaster if this
@@ -236,6 +254,7 @@ was the last one and a smart/fast shutdown is in progress."
     (sb-sys:without-interrupts
       (sb-thread:with-mutex (*backend-registry-lock*)
         (decf *n-connections*)
+        (when *dead-end-startup-p* (decf *n-dead-end-connections*))
         (let ((mode (sb-thread:with-mutex (*shutdown-lock*) *shutdown*)))
           (setf last (and (<= +smart-shutdown+ mode +fast-shutdown+)
                           (zerop *n-connections*))))))
@@ -361,6 +380,7 @@ including during smart shutdown. The signal worker remains available for immedia
     ;; Like C ShutdownXLOG, recovery shutdown publishes an applied restartpoint.
     ;; The signal worker remains free to process SIGQUIT while this waits.
     (stop-reload-workers)
+    (stop-maintenance-scheduler)
     (stop-primary-wal-writer :shutdown-p t)
     (managed-worker-shutdown)
     (physical-follow-controller-stop-worker)

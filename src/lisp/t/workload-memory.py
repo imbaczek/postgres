@@ -23,6 +23,7 @@ from pathlib import Path
 
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp, Connection = fixture["OwnedLisp"], fixture["Connection"]
+from parking_wire import explain_text
 
 WORKLOADS = (
     "scan", "point_reads", "sort", "aggregate", "join", "copy_out",
@@ -97,7 +98,7 @@ def prepare(sql, workload, rows):
             sql.query("CREATE INDEX items_range ON items (grp, id)")
         sql.query("ANALYZE items")
         query, _ = composite_range_query(rows)
-        [[plan]] = sql.query("EXPLAIN " + query)
+        plan = explain_text(sql, "EXPLAIN " + query)
         if workload == "composite_range":
             check(plan.startswith("Limit") and "Index Scan using items_range" in plan, plan)
         else:

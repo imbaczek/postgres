@@ -3,17 +3,26 @@ import socket
 import struct
 
 
+def explain_text(connection, statement):
+    """Join the text plan rows for assertions that inspect the whole tree."""
+    return "\n".join(line for (line,) in connection.query(statement))
+
+
 class WireError(RuntimeError):
     def __init__(self, fields):
+        self.fields = fields
         self.sqlstate = fields.get("C")
         super().__init__(f"{self.sqlstate}: {fields.get('M')}")
 
 
 class RawConnection:
-    def __init__(self, port, application_name="executor-parking", replication=False):
+    def __init__(self, port, application_name="executor-parking", replication=False, *,
+                 user="postgres", database="postgres"):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=120)
         self.rows_seen = []
-        values = ("user", "postgres", "database", "postgres",
+        self.backend_key_data = None
+        self.ready_status = None
+        values = ("user", user, "database", database,
                   "application_name", application_name, "client_encoding", "UTF8")
         if replication:
             values += ("replication", replication if isinstance(replication, str) else "true")
@@ -24,7 +33,10 @@ class RawConnection:
             if kind == b"R":
                 assert body == struct.pack("!I", 0), "test server must use trust authentication"
             elif kind == b"E":
+                self.socket.close()
                 raise WireError(self.error_fields(body))
+            elif kind == b"K":
+                self.backend_key_data = body
             elif kind == b"Z":
                 break
 
@@ -41,7 +53,10 @@ class RawConnection:
         kind = self.read_exact(1)
         length = struct.unpack("!I", self.read_exact(4))[0]
         assert 4 <= length <= 128 * 1024 * 1024, length
-        return kind, self.read_exact(length - 4)
+        body = self.read_exact(length - 4)
+        if kind == b"Z":
+            self.ready_status = body
+        return kind, body
 
     @staticmethod
     def error_fields(body):

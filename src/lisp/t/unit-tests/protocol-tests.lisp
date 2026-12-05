@@ -113,18 +113,13 @@
   (let ((path (merge-pathnames "malformed-packet.out" *pgdata*)))
     (check (test-startup-packet-size path +max-startup-message-size+)
            "startup packets accept PostgreSQL's maximum body length")
-    (check (test-malformed-packet-p
-            path (u32-to-bytes 7) #'read-startup-packet
-            "startup packet length is too short")
-           "undersized startup packets are rejected")
-    (check (test-malformed-packet-p
-            path (u32-to-bytes (1+ +max-startup-message-size+))
-            #'read-startup-packet "startup packet exceeds the size limit")
-           "oversized startup packets are rejected before allocation")
-    (check (test-malformed-packet-p
-            path (u32-to-bytes 8) #'read-startup-packet
-            "incomplete startup packet body")
-           "truncated startup packet bodies are rejected")
+    (dolist (length (list 7 (1+ +max-startup-message-size+) 8))
+      (with-open-file (stream path :direction :output :if-exists :supersede
+                                   :element-type '(unsigned-byte 8))
+        (write-sequence (u32-to-bytes length) stream))
+      (with-open-file (stream path :element-type '(unsigned-byte 8))
+        (check (null (read-startup-packet stream))
+               "invalid or incomplete startup packets close without a protocol error")))
     (check (test-malformed-packet-p
             path (test-concat-octets (vector (char-code #\Q))
                                      (u32-to-bytes 3))

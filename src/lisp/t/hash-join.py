@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
-from parking_wire import WireError
+from parking_wire import WireError, explain_text
 
 
 class CancelConnection(fixture["Connection"]):
@@ -39,15 +39,91 @@ def verify_join(connection):
         "SELECT count(*) FROM hash_left l JOIN hash_right r "
         "ON l.a = r.b AND l.id < r.id"
     )
-    assert "Hash Inner Join" in connection.query("EXPLAIN " + query)[0][0]
+    assert "Hash Inner Join" in explain_text(connection, "EXPLAIN " + query)
     assert connection.query(query) == [["3000"]]
-    analyzed = connection.query("EXPLAIN ANALYZE " + query)[0][0]
+    analyzed = explain_text(connection, "EXPLAIN ANALYZE " + query)
     assert "Rows Removed by Join Filter: 4200" in analyzed, analyzed
+    keyed, _ = hash_join_metrics(connection, query.removesuffix(" AND l.id < r.id"))
+    filtered, _ = hash_join_metrics(connection, query)
+    candidates = keyed["Plan Rows"]
+    assert filtered["Plan Rows"] == round(candidates / 3), (keyed, filtered)
+    assert abs(filtered["Total Cost"] - keyed["Total Cost"] - 0.0025 * candidates) <= 0.02, (
+        keyed, filtered
+    )
+    assert filtered["Actual Rows"] == 3000, filtered
     return query
 
 
-def bind_join_portal(connection):
-    query = b"SELECT r.id FROM hash_left l JOIN hash_right r ON l.a = r.b WHERE l.id = 7"
+def verify_outer_hash_candidate_cost(connection):
+    for table, key in (("hash_cost_l", 1), ("hash_cost_r", 2)):
+        connection.query(f"CREATE TABLE {table} (k int)")
+        connection.query(f"INSERT INTO {table} SELECT {key} FROM generate_series(1, 1200)")
+        connection.query(f"ANALYZE {table}")
+    try:
+        nodes = {}
+        for join, rows in (("INNER", 0), ("LEFT", 1200), ("RIGHT", 1200), ("FULL", 2400)):
+            query = f"SELECT count(*) FROM hash_cost_l l {join} JOIN hash_cost_r r ON l.k = r.k"
+            node, _ = hash_join_metrics(connection, query)
+            assert node["Actual Rows"] == rows, node
+            nodes[join] = node
+        assert nodes["INNER"]["Plan Rows"] == 1, nodes
+        assert all(nodes[join]["Plan Rows"] >= 1200 for join in ("LEFT", "RIGHT", "FULL")), nodes
+        assert len({node["Total Cost"] for node in nodes.values()}) == 1, nodes
+    finally:
+        connection.query("DROP TABLE hash_cost_l, hash_cost_r")
+
+
+def verify_stored_hash_filter(server, connection):
+    source = "FROM hash_left l JOIN hash_right r ON l.a = r.b"
+    query = "SELECT count(*) " + source + " AND hash_filter_less(l.id, r.id)"
+    connection.query(
+        "CREATE FUNCTION hash_filter_less(int, int) RETURNS boolean "
+        "LANGUAGE sql STABLE STRICT COST 1 AS $$SELECT $1 < $2$$"
+    )
+    try:
+        keyed, _ = hash_join_metrics(connection, "SELECT count(*) " + source)
+        low, _ = hash_join_metrics(connection, query)
+        assert low["Plan Rows"] == round(keyed["Plan Rows"] / 3), (keyed, low)
+        assert low["Actual Rows"] == 3000, low
+        assert connection.query(query) == [["3000"]]
+        connection.query("ALTER FUNCTION hash_filter_less(int, int) COST 3")
+        high, _ = hash_join_metrics(connection, query)
+        assert abs(high["Total Cost"] - low["Total Cost"] - 0.005 * keyed["Plan Rows"]) <= 0.02, (
+            low, high
+        )
+        connection.query("ALTER FUNCTION hash_filter_less(int, int) VOLATILE")
+        plan = explain_text(connection, "EXPLAIN " + query)
+        assert "Nested Loop" in plan and "Hash Inner Join" not in plan, plan
+        assert connection.query(query) == [["3000"]]
+        connection.query("ALTER FUNCTION hash_filter_less(int, int) STABLE")
+        portal_query = (
+            "SELECT r.id " + source + " AND hash_filter_less(l.id, r.id) WHERE l.id = 0"
+        )
+        plan = explain_text(connection, "EXPLAIN " + portal_query)
+        assert "Hash Inner Join" in plan, plan
+        bind_join_portal(connection, portal_query.encode())
+        rows = []
+        assert pull_join_portal(connection, rows) == b"s"
+        with contextlib.closing(fixture["Connection"](server.port)) as writer:
+            writer.query(
+                "CREATE OR REPLACE FUNCTION hash_filter_less(int, int) RETURNS boolean "
+                "LANGUAGE sql VOLATILE STRICT AS $$SELECT $1 > $2$$"
+            )
+        while pull_join_portal(connection, rows) == b"s":
+            pass
+        connection.send(b"C", b"Shash_stmt\0")
+        connection.send(b"S", b"")
+        assert connection.receive()[0] == b"3"
+        assert connection.receive()[0] == b"Z"
+        assert sorted(rows) == [200, 400, 600, 800, 1000], rows
+        assert connection.query(portal_query) == []
+    finally:
+        connection.query("DROP FUNCTION hash_filter_less(int, int)")
+
+
+def bind_join_portal(
+    connection, query=b"SELECT r.id FROM hash_left l JOIN hash_right r ON l.a = r.b WHERE l.id = 7"
+):
     connection.send(b"P", b"hash_stmt\0" + query + bytes(3))
     connection.send(b"B", b"hash_portal\0hash_stmt\0" + bytes(6))
 
@@ -197,7 +273,7 @@ def verify_cancel_cleanup(server, query):
         connection.query("BEGIN")
         connection.query("UPDATE hash_left SET a = 1")
         connection.query("UPDATE hash_right SET b = 1")
-        assert "Hash Inner Join" in connection.query("EXPLAIN " + query)[0][0]
+        assert "Hash Inner Join" in explain_text(connection, "EXPLAIN " + query)
         connection.send(b"Q", query.encode() + b"\0")
         deadline = time.monotonic() + 5
         while not spill_files(server) - before:
@@ -262,12 +338,12 @@ def verify_hash_spill_cost(connection):
         assert connection.query(aggregate) == [["7200"]]
         costs.append((node["Startup Cost"], node["Total Cost"]))
         limited = projection + " LIMIT 1"
-        plan = connection.query("EXPLAIN " + limited)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + limited)
         assert ("Nested Loop" if work_mem == "64kB" else "Hash Inner Join") in plan, plan
         [[left, right]] = connection.query(limited)
         assert int(left) % 200 == int(right) % 200
         ordered = projection + " ORDER BY l.id, r.id LIMIT 1"
-        plan = connection.query("EXPLAIN " + ordered)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + ordered)
         assert "Hash Inner Join" in plan, plan
         assert connection.query(ordered) == [["0", "0"]]
     assert all(spill > fits for fits, spill in zip(*costs)), costs
@@ -461,14 +537,23 @@ def verify_adaptive_full_join(server, connection):
             node, temp = hash_join_metrics(connection, query)
             assert node["Native Hash Candidates"] >= 2000, node
             if work_mem == "64kB":
-                assert node["Native Hash Spill Batches"] > 8 and temp > 0, node
+                assert 8 < node["Native Hash Spill Batches"] == node["Native Hash Build Blocks"], node
+                assert temp > 0, node
             else:
                 assert temp == 0, node
+    # Keep equality and residual results while concentrating the initial
+    # hash bits, so the cancellation fixture still reaches repartition.
+    for name in ("split_left", "split_right"):
+        connection.query(f"UPDATE {name} SET k = k * 64")
+    connection.query("SET work_mem = '64kB'")
+    repartitioned, _ = hash_join_metrics(connection, queries[0])
     server.control("(setf pg::*query-temp-file-limit-bytes* 4194304)")
     try:
         assert connection.query(queries[0]) == [expected]
         node, temp = hash_join_metrics(connection, queries[0])
-        assert node["Native Hash Spill Batches"] == 8 and 0 < temp < 4194304, node
+        assert 0 < node["Native Hash Spill Batches"] < repartitioned["Native Hash Spill Batches"], node
+        assert node["Native Spill Written Bytes"] < repartitioned["Native Spill Written Bytes"], node
+        assert 0 < temp < 4194304, node
     finally:
         server.control("(setf pg::*query-temp-file-limit-bytes* nil)")
     verify_phase_cancellation(server, queries[0], expected)
@@ -480,7 +565,7 @@ def verify_left_join(connection, memory, spilling):
     connection.query(f"SET work_mem = '{memory}'")
     source = "FROM hash_left l LEFT JOIN hash_right r ON l.a = r.b AND l.id < r.id"
     query = "SELECT count(*), count(r.id) " + source
-    assert "Hash Left Join" in connection.query("EXPLAIN " + query)[0][0]
+    assert "Hash Left Join" in explain_text(connection, "EXPLAIN " + query)
     assert connection.query(query) == [["3201", "3000"]]
     assert connection.query("SELECT count(*) " + source + " WHERE r.id IS NULL") == [["201"]]
     assert (peak_temp_bytes(connection, query) > 0) == spilling
@@ -497,7 +582,7 @@ def verify_right_and_full_joins(connection):
         ):
             query = (f"SELECT count(*), count(l.id), count(r.id) FROM hash_left l "
                      f"{kind} JOIN hash_right r ON {predicate}")
-            assert f"Hash {kind} Join" in connection.query("EXPLAIN " + query)[0][0]
+            assert f"Hash {kind} Join" in explain_text(connection, "EXPLAIN " + query)
             assert connection.query(query) == [expected]
             assert (peak_temp_bytes(connection, query) > 0) == (memory == "64kB")
 
@@ -600,7 +685,7 @@ def verify_reference_lateral(connection, reference):
     for work_mem in ("4MB", "64kB"):
         for peer in (connection, reference):
             peer.query(f"SET work_mem = '{work_mem}'")
-        plan = connection.query("EXPLAIN " + query)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + query)
         assert "Nested Loop" in plan and "Hash Join" not in plan, plan
         assert connection.query(query) == reference.query(query), work_mem
     for peer in (connection, reference):
@@ -611,7 +696,7 @@ def verify_reference_lateral(connection, reference):
         peer.query("ANALYZE diff_right")
     for predicate in ("d.k = l.k", "l.k = d.k"):
         indexed = query.replace("d.k = l.k", predicate)
-        plan = connection.query("EXPLAIN " + indexed)[0][0]
+        plan = explain_text(connection, "EXPLAIN " + indexed)
         assert "Index Scan using diff_right_probe" in plan, plan
         assert connection.query(indexed) == reference.query(indexed), predicate
     for peer in (connection, reference):
@@ -656,7 +741,7 @@ def verify_reference_keys(connection, reference):
             node, _ = hash_join_metrics(connection, queries[0])
             assert (node["Native Hash Spill Batches"] > 0) == (work_mem == "64kB"), (key_type, node)
             for query in queries:
-                plan = connection.query("EXPLAIN " + query)[0][0]
+                plan = explain_text(connection, "EXPLAIN " + query)
                 assert "Hash Full Join" in plan, (key_type, plan)
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
             for query in covered:
@@ -854,6 +939,48 @@ def verify_interval_hash_skew(connection, reference):
         peer.query("RESET work_mem")
 
 
+def verify_network_and_uuid_hash_equality(connection, reference):
+    # Keep one matching row per side above the compact spill record limit.
+    wide_payload = "'" + "w" * 5000 + "'"
+    query = (
+        "SELECT count(*), count(p.k), count(b.k), "
+        "sum(length(p.payload)), sum(length(b.payload)) "
+        "FROM address_probe p FULL JOIN address_build b ON p.k = b.k"
+    )
+    for kind in ("inet", "uuid"):
+        for peer in (connection, reference):
+            for table, start in (("address_probe", 0), ("address_build", 600)):
+                peer.query(f"CREATE TABLE {table} (k {kind}, payload text)")
+                keys = []
+                for i in range(start, start + 1200):
+                    if kind == "uuid":
+                        keys.append(f"'00000000-0000-0000-0000-{i:012x}'")
+                    elif i % 2:
+                        keys.append(f"'2001:db8::{i:x}/64'")
+                    else:
+                        keys.append(f"'192.0.{i // 256}.{i % 256}/24'")
+                if kind == "inet":
+                    keys.extend(("'::ffff:192.0.2.129/120'", "'192.0.2.129/25'",
+                                 "'192.0.2.129/24'" if start == 0 else "'192.0.2.129/26'"))
+                keys.append("NULL")
+                for offset in range(0, len(keys), 300):
+                    rows = []
+                    for item, key in enumerate(keys[offset:offset + 300], offset):
+                        payload = wide_payload if item == 650 - start else "'x'"
+                        rows.append(f"({key}, {payload})")
+                    peer.query(f"INSERT INTO {table} VALUES " + ", ".join(rows))
+                peer.query(f"ANALYZE {table}")
+        for memory, spilling in (("4MB", False), ("64kB", True)):
+            for peer in (connection, reference):
+                peer.query(f"SET work_mem = '{memory}'")
+            assert connection.query(query) == reference.query(query), (kind, memory)
+            plan, _ = hash_join_metrics(connection, query)
+            assert (plan["Native Hash Spill Batches"] > 0) == spilling, (kind, memory, plan)
+        for peer in (connection, reference):
+            peer.query("DROP TABLE address_probe, address_build")
+            peer.query("RESET work_mem")
+
+
 def main(reference_bin=None):
     server = fixture["OwnedLisp"]()
     try:
@@ -869,10 +996,13 @@ def main(reference_bin=None):
                     verify_fixed_float_counts(connection, reference)
                     verify_interval_hash_equality(connection, reference)
                     verify_interval_hash_skew(connection, reference)
+                    verify_network_and_uuid_hash_equality(connection, reference)
             else:
                 verify_compact_hash_count(server, connection)
                 verify_compact_hash_count(server, connection, key_type="int8")
             query = verify_join(connection)
+            verify_outer_hash_candidate_cost(connection)
+            verify_stored_hash_filter(server, connection)
             assert connection.query("SHOW work_mem") == [["4MB"]]
             connection.query("BEGIN")
             verify_hash_join_metrics(connection, query)
@@ -912,7 +1042,7 @@ def main(reference_bin=None):
             payload = "".join(random.Random(19).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=100000))
             connection.query(f"UPDATE hash_right SET payload = '{payload}' WHERE id = 207")
             wide = query.replace("count(*)", "count(*), max(length(r.payload))")
-            assert "Hash Inner Join" in connection.query("EXPLAIN " + wide)[0][0]
+            assert "Hash Inner Join" in explain_text(connection, "EXPLAIN " + wide)
             assert connection.query(wide) == [["3000", "100000"]]
             connection.query("RESET work_mem")
             assert connection.query("SHOW work_mem") == [["4MB"]]
@@ -922,7 +1052,7 @@ def main(reference_bin=None):
             )
             connection.query("CREATE INDEX hash_left_id ON hash_left(id)")
             connection.query("CREATE INDEX hash_right_key ON hash_right(b)")
-            plan = connection.query("EXPLAIN " + selective)[0][0]
+            plan = explain_text(connection, "EXPLAIN " + selective)
             assert "Nested Loop" in plan and "Index Scan" in plan, plan
             assert connection.query(selective) == [[str(row)] for row in range(7, 1200, 200)]
             connection.query("DROP INDEX hash_left_id, hash_right_key")

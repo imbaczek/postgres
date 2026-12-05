@@ -5,6 +5,7 @@ BASE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$BASE/t/test-support.sh"
 PORT=${PORT:-6788}
 PYTHON=${PYTHON:-python3}
+test_require_disk_space "${TMPDIR:-/tmp}"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-portal-lifecycle.XXXXXX")
 NATIVE=
 cleanup() {

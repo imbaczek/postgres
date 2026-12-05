@@ -18,29 +18,7 @@
              (unless (or columns constraint)
                (ereport "42601" "ON CONFLICT DO UPDATE requires inference specification or constraint name"))
              (expect-kw p "set")
-             (let ((sets (loop collect
-                               (let ((column (pident p)) (dimensions nil) (slice-p nil))
-                                 (when (match-punct p #\.)
-                                   (pident p)
-                                   (ereport "42703" "qualified column names are not allowed in SET"))
-                                 (loop while (match-punct p #\[)
-                                       do (let* ((first (unless (op-p p ":") (parse-expr p)))
-                                                 (colon (match-op p ":"))
-                                                 (upper (if colon (unless (punct-p p #\]) (parse-expr p)) first)))
-                                            (when colon (setf slice-p t))
-                                            (push (list colon (if colon first nil) upper) dimensions)
-                                            (expect-punct p #\])))
-                                 (setf dimensions (nreverse dimensions))
-                                 (expect-op p "=")
-                                 (list :column column
-                                       :indices (and dimensions (unless slice-p (mapcar #'third dimensions)))
-                                       :slice (and slice-p
-                                                   (mapcar (lambda (dimension)
-                                                             (if (first dimension) (rest dimension)
-                                                                 (list (list :const 1) (third dimension))))
-                                                           dimensions))
-                                       :expr (parse-expr p)))
-                               while (match-punct p #\,))))
+             (let ((sets (parse-dml-set-clauses p)))
                (list :action :update :columns columns :constraint constraint :predicate predicate
                      :sets sets :where (when (match-kw p "where") (parse-expr p)))))
             (t (syntax-error p "expected NOTHING or UPDATE"))))))
@@ -88,9 +66,9 @@ ADMITTED contains arbiters already inferred after this writer registered."
     (t (loop for index in indexes
              when (pg-index-unique-p index) collect (pg-index-oid index)))))
 
-(defun prepare-on-conflict (table raw alias)
+(defun prepare-on-conflict (table raw alias &optional (scope-table table))
   (when raw
-    (let* ((target-scope (make-base-select-scope (pg-class-name table) alias table))
+    (let* ((target-scope (make-base-select-scope (pg-class-name scope-table) alias scope-table))
            (indexes (ready-unique-indexes table))
            (constraint (getf raw :constraint))
            (inference (getf raw :columns))
@@ -117,28 +95,17 @@ ADMITTED contains arbiters already inferred after this writer registered."
                 (coerce-boolean-expression
                  (analyze-expr (getf raw :predicate) target-scope) "ON CONFLICT"))))
       (when (eq (getf raw :action) :update)
-        (let ((scope (on-conflict-expression-scope table alias)) (groups nil))
+        (let ((scope (on-conflict-expression-scope scope-table alias)))
           (setf expression-scope scope)
-          (dolist (item (getf raw :sets))
-            (let ((group (assoc (getf item :column) groups :test #'equal)))
-              (if group (push item (cdr group))
-                  (push (cons (getf item :column) (list item)) groups))))
-          (dolist (group (nreverse groups))
-            (let* ((column (resolve-column-or-error table (car group)))
-                   (items (nreverse (cdr group)))
-                   (expression
-                     (cond ((every (lambda (item) (or (getf item :indices) (getf item :slice))) items)
-                            (analyze-array-update-assignments items column scope (or alias (pg-class-name table))))
-                           ((cdr items)
-                            (ereport "42601" "multiple assignments to same column \"~a\"" (pg-column-name column)))
-                           ((eq (first (getf (first items) :expr)) :default) :default)
-                           (t (analyze-subquery-assignment (analyze-expr (getf (first items) :expr) scope) column))))
-                   (target (list :expr expression)))
-              (push target targets)
-              (push (cons column target) sets)))
+          (loop for (column . expression) in
+                (analyze-dml-update-assignments (getf raw :sets) table scope
+                                                (or alias (pg-class-name table)) scope-table)
+                for target = (list :expr expression)
+                do (push target targets)
+                   (push (cons column target) sets))
           (when (getf raw :where)
-            (setf where-target (list :expr (coerce-boolean-expression
-                                            (analyze-expr (getf raw :where) scope) "ON CONFLICT DO UPDATE WHERE")))
+            (setf where-target (list :expr (analyze-boolean-operand
+                                            (getf raw :where) scope "ON CONFLICT DO UPDATE WHERE")))
             (push where-target targets))))
       (list :action (getf raw :action) :arbiters arbiters :arbiters-admitted-p nil
             :source-presence (if expression-scope

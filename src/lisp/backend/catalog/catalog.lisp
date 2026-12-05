@@ -8,10 +8,12 @@
   typmod            ; n+4 for varchar(n), else -1
   attnum
   notnull
+  not-null-constraint
   default-sequence-name
   default-expression
   default-sql
   storage
+  collation-oid
   (missing-value +null+)
   dropped-p)
 
@@ -25,7 +27,7 @@
 ;; distinct identities, and relfrozenxid belongs to the TOAST heap.
 
 (defstruct pg-toast
-  oid relfilenode index-oid index-relfilenode relfrozenxid)
+  oid relfilenode index-oid index-relfilenode relfrozenxid vacuum-page-estimate)
 
 (defstruct pg-foreign-key
   oid name
@@ -38,7 +40,9 @@
   (match-type :simple)
   deferrable-p
   initially-deferred-p
-  validated-p)
+  validated-p
+  ;; Referenced DELETE/UPDATE, then referencing INSERT/UPDATE.
+  trigger-oids)
 
 (defstruct sql-relation-name schema name)
 
@@ -58,12 +62,14 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   (owner "postgres" :read-only t)
   (dependencies nil :read-only t)
   (attribute-dependencies nil :read-only t)
+  (routine-dependencies nil :read-only t)
   (sequence-dependencies nil :read-only t))
 
 (defstruct pg-class
   oid
   name
   relfilenode
+  (heap-generation 0)
   (relfrozenxid +first-normal-xid+)
   columns           ; simple-vector of pg-column, attnum order
   indexes           ; list of index OIDs
@@ -71,6 +77,9 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   foreign-keys
   toast
   view-definition
+  autovacuum-options
+  (definition-revision 0)
+  vacuum-page-estimate  ; (relfilenode unfrozen-fraction frozen-pages visible-pages pages)
   statistics)       ; derived ANALYZE estimates; raw samples remain transient
 
 (defstruct pg-index
@@ -80,11 +89,13 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   table-oid
   columns           ; ordinary keys as attnums
   expression-keys   ; ordered attnums and analyzed scalar expressions
+  key-names         ; definition-time names of index attributes
   predicate
   referenced-columns
   unique-p
   primary-p
   constraint-p      ; a table constraint depends on this index
+  constraint-oid
   nulls-not-distinct-p
   (ready-p t)                  ; maintained by writers
   (live-p t)                   ; false in the durable dead phase before unlink
@@ -95,7 +106,8 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   null-fraction
   distinct-count
   most-common-values
-  histogram-bounds)
+  histogram-bounds
+  correlation)
 
 (defstruct pg-table-statistics
   row-count
@@ -104,7 +116,8 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   columns)
 
 (defstruct pg-sequence
-  oid name increment start-value min-value max-value last-value called-p)
+  oid name increment start-value min-value max-value last-value called-p
+  (definition-revision 0))
 
 (defstruct pg-publication
   oid name all-tables-p tables sequences generation
@@ -117,10 +130,56 @@ Older catalogs have no CONSTRAINT field, but did persist PRIMARY."
   (or (pg-index-constraint-p index)
       (pg-index-primary-p index)))
 
+(defstruct pg-sql-routine-body
+  "Immutable SQL-standard body with catalog identities resolved at definition time."
+  (syntax nil :read-only t)
+  (relation-dependencies nil :read-only t)
+  (attribute-dependencies nil :read-only t)
+  (routine-dependencies nil :read-only t)
+  (sequence-dependencies nil :read-only t))
+
 (defstruct pg-routine
   "Persistent callable descriptor. Argument types participate in identity."
   oid schema name argument-types argument-names argument-defaults result-type result-fields language source owner
-  (generation 0) (volatility :volatile) strict-p returns-set-p)
+  (generation 0) (volatility :volatile) (parallel :unsafe) strict-p returns-set-p sql-body description cost rows leakproof-p procedure-p
+  ;; Optional declaration-order modes for procedures with OUT or INOUT slots.
+  parameter-modes)
+
+(defun pg-routine-variadic-element-type (routine)
+  "Return the element type of a stored routine's final variadic input."
+  (when (member :variadic (pg-routine-parameter-modes routine))
+    (sql-array-element-type (car (last (pg-routine-argument-types routine))))))
+
+(defun pg-routine-declared-outputs-p (routine)
+  "Whether declaration-order modes include OUT or INOUT parameters."
+  (some (lambda (mode) (member mode '(:out :inout)))
+        (pg-routine-parameter-modes routine)))
+
+(defun procedure-parameter-declarations (routine)
+  "Return declaration-order names, types, modes and defaults for a procedure."
+  (let ((types (pg-routine-argument-types routine))
+        (names (pg-routine-argument-names routine))
+        (defaults (pg-routine-argument-defaults routine))
+        (outputs (pg-routine-result-fields routine)))
+    (loop for mode in (or (pg-routine-parameter-modes routine)
+                          (make-list (length types) :initial-element :in))
+          collect (if (eq mode :out)
+                      (destructuring-bind (name type) (pop outputs)
+                        (list name type mode nil))
+                      (prog1 (list (pop names) (pop types) mode (pop defaults))
+                        (when (eq mode :inout) (pop outputs)))))))
+
+(defun pg-routine-effective-cost (routine)
+  (or (pg-routine-cost routine) 100.0f0))
+
+(defun pg-routine-effective-rows (routine)
+  (if (pg-routine-returns-set-p routine) (or (pg-routine-rows routine) 1000.0f0) 0.0f0))
+
+(defun clamp-routine-row-estimate (rows)
+  "Apply C's planner row bounds and rounding to a routine catalog estimate."
+  (if (sb-ext:float-infinity-p rows) (round 1.0d100) (max 1 (round rows))))
+
+(defstruct sql-aclitem grantee grantor privileges grant-options)
 
 (defstruct database
   name
@@ -129,8 +188,28 @@ Older catalogs have no CONSTRAINT field, but did persist PRIMARY."
   (indexes (make-hash-table :test #'equal))
   (sequences (make-hash-table :test #'equal))
   (routines (make-hash-table :test #'equal))
+  routine-oid-index
+  routine-name-index
   (publications (make-hash-table :test #'equal))
+  (language-acls (make-hash-table :test #'eql))
+  ;; Native procedures keep their bootstrap descriptors and stable OIDs.
+  (native-routine-namespaces (make-hash-table :test #'eql))
   (applied-logical-event-ids (make-hash-table :test #'equal)))
+
+(defun index-database-routines (database)
+  "Derive lookup indexes from the routine map before publishing it."
+  (let ((routines (database-routines database))
+        (oids (make-hash-table))
+        (names (make-hash-table :test #'equal)))
+    (maphash (lambda (signature routine)
+               (setf (gethash (pg-routine-oid routine) oids) routine)
+               (push (cons signature routine) (gethash (pg-routine-name routine) names)))
+             routines)
+    (maphash (lambda (name entries)
+               (setf (gethash name names) (nreverse entries)))
+             names)
+    (setf (database-routine-oid-index database) oids
+          (database-routine-name-index database) (cons routines names))))
 
 (defun new-catalog-cluster-identity ()
   (with-open-file (entropy #p"/dev/urandom" :element-type '(unsigned-byte 8))
@@ -139,8 +218,10 @@ Older catalogs have no CONSTRAINT field, but did persist PRIMARY."
       (dotimes (i 16)
         (format identity "~2,'0X" (read-byte entropy))))))
 
+(defconstant +bootstrap-role-oid+ 10)
+
 (defstruct (pg-role (:print-function print-pg-role))
-  oid name login-p superuser-p replication-p verifier function-grants native-rewind-p)
+  oid name login-p superuser-p replication-p verifier function-grants native-rewind-p memberships (inherit-p t))
 
 (defun print-pg-role (role stream depth)
   (declare (ignore depth))

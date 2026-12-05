@@ -63,15 +63,13 @@
     (lambda (node walk)
       (declare (ignore walk))
       (case (first node)
-        ((:col :outer-ref :subquery-output :whole-row) t)
+        ((:col :outer-ref :subquery-output :whole-row :tableoid) t)
         (:subplan
          (let ((descriptor (second node)))
            (values (or (not (member (sql-subplan-kind descriptor) '(:scalar :exists :array)))
                        (sql-subplan-depths descriptor))
                    t)))
-        (:func
-         (not (member (scalar-builtin-family-volatility (second node))
-                      '(:immutable :stable))))))
+        (:func (analyzed-function-volatile-p node))))
     expression)))
 
 (defun prepare-joined-dml-qualifications (prepared)

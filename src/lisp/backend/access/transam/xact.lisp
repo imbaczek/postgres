@@ -8,7 +8,10 @@
   (pid 0)
   (cancel-key nil)
   (database "postgres")
+  database-oid
   (startup-user "postgres")
+  ;; Published only once SCRAM has verified the startup role.
+  authenticated-system-user
   (replication-mode nil)
   ;; Capture during admitted startup; registration checks this same source identity.
   (replication-source-id nil)
@@ -31,10 +34,18 @@
   (dirty-relations '())
   (role-changes nil)
   (catalog-transaction nil)
+  relation-name-cache
+  relation-name-cache-generation
+  portal-routine-catalog
+  invoked-routine-descriptors
+  last-invoked-routine-descriptor
+  portal-routine-accept-pending-p
+  virtual-relation-reads
   (deferred-foreign-key-checks nil)
   (foreign-key-constraint-modes nil)
   (savepoints nil)
   (heap-undo-log nil)
+  maintenance-changes maintenance-aborted-changes
   ;; Per-transaction durable boundaries; reset detaches this context.
   (wal-obligation nil)
   (logical-spool nil)
@@ -49,6 +60,9 @@
   ;; Interrupt state: the equivalents of QueryCancelPending and the
   ;; backend's own thread, used by pg_cancel_backend()/pg_terminate_backend().
   (executing nil)
+  (activity-backend-start nil :read-only t)
+  (client-hostname nil)
+  activity-starting-p
   activity-query activity-queryid activity-query-start activity-state-change
   activity-wait-event
   (cancel-pending nil)
@@ -68,6 +82,25 @@
   (virtual-reader-xid nil))
 
 (defvar *backend* nil)
+
+(defvar *use-portal-routine-catalog* nil
+  "Resolve runtime calls through the catalog accepted by the executing portal's backend.")
+
+(defun accept-relation-catalog-changes ()
+  "Revalidate no-lock observations at a relation analysis or admission boundary."
+  (declare (notinline database-routines))
+  (when (and *backend* (or (backend-relation-name-cache *backend*)
+                           (backend-portal-routine-catalog *backend*)))
+    (flet ((accept ()
+             (when (backend-relation-name-cache *backend*)
+               (synchronize-relation-name-cache-generation))
+             (when (backend-portal-routine-catalog *backend*)
+               (setf (backend-portal-routine-catalog *backend*)
+                     (database-routines (current-database))
+                     (backend-portal-routine-accept-pending-p *backend*) nil))))
+      (if (sb-thread:holding-mutex-p *write-lock*)
+          (accept)
+          (with-write-lock (accept))))))
 
 (defvar *preserve-failed-logical-info-backend* nil)
 
@@ -219,6 +252,16 @@ the lock that the backend is trying to acquire."
               (+ (get-internal-real-time)
                  (ceiling (* milliseconds internal-time-units-per-second) 1000)))))))
 
+(defun session-deadlock-timeout-ms (backend)
+  ;; STARTUP-CONFIGURATION is defined after transaction management loads.
+  (declare (notinline startup-configuration-settings))
+  "Read the current server default when the backend has no session override."
+  (or (gethash "deadlock_timeout" (backend-settings backend))
+      (let ((configuration (startup-capture-configuration)))
+        (when configuration
+          (startup-setting-value (startup-configuration-settings configuration) "deadlock_timeout")))
+      1000))
+
 (defun backend-wait-timeout ()
   "Bound cooperative waits by the statement deadline, with a short cancel poll."
   (let ((deadline (and *backend* (backend-statement-deadline *backend*))))
@@ -284,6 +327,13 @@ After a WAL failure, leave pending interrupts alone so they cannot replace it."
         (setf (backend-activity-query backend) copy
               (backend-activity-queryid backend) queryid
               (backend-activity-query-start backend) (backend-activity-now)))))
+  (values))
+
+(defun finish-backend-activity-startup (backend)
+  "Publish the transition to idle before the first ReadyForQuery."
+  (sb-thread:with-mutex (*live-operation-lock*)
+    (setf (backend-activity-starting-p backend) nil
+          (backend-activity-state-change backend) (backend-activity-now)))
   (values))
 
 (defun begin-backend-query-execution (backend)

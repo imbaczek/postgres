@@ -10,6 +10,17 @@
     ((:const :bool :parameter) t)
     (:cast (statement-array-constant-p (second expression)))))
 
+(defvar *statement-assignment-subplans* nil)
+
+(defun statement-assignment-subplan-shape (subplan index)
+  "Identify the shared producer and its output using deterministic traversal order."
+  (when index
+    (let ((id (or (cdr (assoc subplan *statement-assignment-subplans*))
+                  (let ((next (1+ (or (cdar *statement-assignment-subplans*) 0))))
+                    (push (cons subplan next) *statement-assignment-subplans*)
+                    next))))
+      (list id index))))
+
 (defun statement-expression-shape (expression)
   "Build a literal-independent shape or bail out on an unsupported analyzed node."
   (labels ((shape (node)
@@ -28,37 +39,55 @@
                ((:const :bool :subquery-output) nil)
                (:subplan
                 (let ((subplan (second node)))
-                  (list (sql-subplan-kind subplan)
-                        (statement-select-shape (sql-subplan-prepared subplan))
-                        (shape (sql-subplan-test subplan)))))
+                  ;; Aggregate keys contain semantic subplan descriptors rather than live plans.
+                  (unless (sql-subplan-p subplan)
+                    (throw 'unsupported-statement-fingerprint nil))
+                  (list* (sql-subplan-kind subplan)
+                         (statement-select-shape (sql-subplan-prepared subplan))
+                         (shape (sql-subplan-test subplan))
+                         (statement-assignment-subplan-shape
+                          subplan (getf (cddr node) :output-index)))))
                (:col
                 (let* ((options (cddr node))
                        (key (getf options :aggregate-key))
                        (window (getf options :window-key))
                        (input (getf options :window-input-expression)))
                   (cond (key
-                         (destructuring-bind (tag kind type operand) (sql-expression-key-value key)
+                         (destructuring-bind (tag kind type operand &optional filter)
+                             (sql-expression-key-value key)
                            (unless (eq tag :aggregate)
                              (throw 'unsupported-statement-fingerprint nil))
-                           (list :aggregate kind type (shape operand))))
+                           (append (if (and (consp operand) (eq (first operand) :ordered-input))
+                                       (let ((sort (third operand)))
+                                         (list* :aggregate kind type (shape (second operand))
+                                                (getf sort :keys) (getf sort :distinct-width)
+                                                (mapcar #'shape (getf sort :order-inputs))
+                                                (when (fourth operand)
+                                                  (list :direct-args (mapcar #'shape (fourth operand))))))
+                                       (list :aggregate kind type (shape operand)))
+                                   (when filter (list :filter (shape filter))))))
                         (window
-                         (let ((descriptor (sql-expression-key-value window)))
-                           (list :window (getf descriptor :kind)
-                                 (shape (getf descriptor :input))
-                                 (mapcar #'shape (getf descriptor :partition))
-                                 (statement-order-shape (getf descriptor :order))
-                                 (getf descriptor :frame))))
+                         (let* ((descriptor (sql-expression-key-value window))
+                                (filter (getf descriptor :aggregate-filter)))
+                           (list* :window (getf descriptor :kind)
+                                  (shape (getf descriptor :input))
+                                  (mapcar #'shape (getf descriptor :partition))
+                                  (statement-order-shape (getf descriptor :order))
+                                  (getf descriptor :frame)
+                                  (when filter (list :filter (shape filter))))))
                         (input (list :window-input (shape input)))
                         ((getf options :set-function-expression)
                          (list (shape (getf options :set-function-expression))))
                         (t (list (second node))))))
                ((:parameter :sort-output) (list (second node)))
                (:is-null (list (third node) (shape (second node))))
-               (:is-bool (list (third node) (fourth node) (shape (second node))))
+               ((:is-bool :is-json) (list (third node) (fourth node) (shape (second node))))
                (:unary (list (second node) (shape (third node))))
                ((:cast :assignment :not) (list (shape (second node))))
                (:outer-ref (list (second node) (shape (third node))))
                ((:and :or :concat) (list (shape (second node)) (shape (third node))))
+               (:row-order
+                (list (second node) (mapcar #'shape (third node)) (mapcar #'shape (fourth node))))
                ((:binop :any :all) (list (second node) (shape (third node)) (shape (fourth node))))
                (:in
                 (let ((options (cddddr node)))
@@ -68,9 +97,12 @@
                         (mapcar (lambda (pair) (mapcar #'shape pair))
                                 (getf options :comparisons)))))
                (:coalesce (mapcar #'shape (second node)))
+               ((:nullif :simple-case) (list (shape (second node)) (shape (third node))))
+               (:case-test nil)
                (:case
                    (list (mapcar (lambda (branch) (mapcar #'shape branch)) (second node))
                          (shape (third node))))
+               (:row-constructor (mapcar #'shape (second node)))
                (:array
                 (list (getf (cddr node) :multidims) (array-items (second node))))
                (:array-subscript
@@ -123,13 +155,15 @@
     (throw 'unsupported-statement-fingerprint nil))
   (when (getf prepared :set-operation)
     (return-from statement-select-body-shape
-      (list :set-operation (getf prepared :set-operation)
+      (list* :set-operation (getf prepared :set-operation)
             (statement-select-shape (getf prepared :left))
             (statement-select-shape (getf prepared :right))
             (mapcar (lambda (target) (list (getf target :type) (getf target :typmod)))
                     (getf prepared :targets))
             (statement-order-shape (getf prepared :order))
-            (not (null (getf prepared :limit))))))
+            (not (null (getf prepared :limit)))
+            (append (when (getf prepared :offset) (list :offset))
+                    (when (getf prepared :with-ties-p) (list :with-ties))))))
   (list* (if (getf prepared :values-query-p) :values :select)
          (mapcar (lambda (relation)
                    (let ((table (getf relation :table))
@@ -148,9 +182,13 @@
           (if (getf prepared :has-having)
               (car (getf prepared :qualification-identity))
               (getf prepared :where)))
-         (getf prepared :distinct)
+         (if (getf prepared :distinct-on-indices)
+              (list :on (getf prepared :distinct-on-indices) (getf prepared :explicit-order-count))
+              (getf prepared :distinct))
          (not (null (getf prepared :limit)))
          (append
+          (when (getf prepared :offset) (list :offset t))
+          (when (getf prepared :with-ties-p) (list :with-ties t))
           (when (getf prepared :joins)
             (list :joins
                   (mapcar (lambda (join)
@@ -236,7 +274,8 @@
 
 (defun statement-dml-fingerprint (kind prepared)
   "Identify analyzed DML by target, assignments, qualification and RETURNING."
-  (catch 'unsupported-statement-fingerprint
-    (statement-shape-id
-     (call-with-statement-cte-shape
-      prepared (lambda (query) (statement-dml-body-shape kind query))))))
+  (let ((*statement-assignment-subplans* nil))
+    (catch 'unsupported-statement-fingerprint
+      (statement-shape-id
+       (call-with-statement-cte-shape
+        prepared (lambda (query) (statement-dml-body-shape kind query)))))))

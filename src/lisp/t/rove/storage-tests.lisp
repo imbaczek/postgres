@@ -1,6 +1,21 @@
 ;;;; storage-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest heap-fsm-moves-and-reuses-bucket-entries
+    (let ((fsm (make-heap-fsm)))
+      (dolist (block '(1 2 3))
+        (heap-fsm-record-page fsm block 100))
+      (heap-fsm-record-page fsm 2 110)
+      (heap-fsm-record-page fsm 1 0)
+      (heap-fsm-record-page fsm 4 100)
+      (rove:ok (equal '(4 3 2 nil)
+                      (loop repeat 4 collect (heap-fsm-take-page fsm 100)))
+               "moving a middle page and dropping a tail preserve bucket order and exact capacity")
+      (heap-fsm-record-page fsm 5 110)
+      (rove:ok (null (heap-fsm-take-page fsm 111)))
+      (rove:ok (eql 5 (heap-fsm-take-page fsm 110)))
+      (rove:ok (null (heap-fsm-take-page fsm 0)))))
+
 (rove:deftest test-boolean-heap-and-index-values
     (let* ((column (make-pg-column :type :bool))
            (columns (vector column (make-pg-column :type :int4) column column))
@@ -125,6 +140,13 @@
         (rove:ok (handler-case (progn (page-u64 bytes offset) nil)
                    (error () t))))))
 
+(rove:deftest line-pointer-length-preserves-all-fifteen-bits
+  (let ((page (make-page)))
+    (page-set-lp page 1 #x1abc +lp-normal+ #x4001)
+    (rove:ok (= (page-u32 page +size-of-page-header+) #x80029abc))
+    (rove:ok (equal (multiple-value-list (page-get-lp page 1))
+                    (list #x1abc +lp-normal+ #x4001)))))
+
 (rove:deftest test-live-page-items-stop
     (let ((page (page-init (make-page)))
           (page-evaluations 0)
@@ -181,6 +203,35 @@
             (setf body-ran t)))
         (rove:ok (and (not body-ran) (zerop line-pointer-reads))
                  "single live page item skips offsets outside the page"))))
+
+(rove:deftest invalid-page-item-span-preserves-destination
+  (let* ((page (page-init (make-page)))
+         (before (copy-seq page))
+         (data (make-page)))
+    (rove:ok (rove:signals (page-add-item page data :start 5 :end 4) 'error))
+    (rove:ok (equalp before page))
+    (rove:ok (rove:signals (page-add-item page data :end (1+ (length data))) 'error))
+    (rove:ok (equalp before page))))
+
+(rove:deftest page-init-clears-recycled-pages-and-builds-fresh-pages
+  (let* ((fresh (page-init))
+         (recycled (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                       :initial-element 255))
+         (backing (make-array (+ 2 +blcksz+) :element-type '(unsigned-byte 8)
+                                            :initial-element 255))
+         (displaced (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                        :displaced-to backing :displaced-index-offset 1)))
+    (rove:ok (= (page-lower fresh) +size-of-page-header+))
+    (rove:ok (= (page-upper fresh) +blcksz+))
+    (rove:ok (= (page-u16 fresh +pd-special-off+) +blcksz+))
+    (rove:ok (= (page-u16 fresh +pd-pagesize-version-off+)
+                (logior +blcksz+ +pg-page-layout-version+)))
+    (rove:ok (loop for index from +size-of-page-header+ below +blcksz+
+                   always (zerop (aref fresh index))))
+    (dolist (page (list recycled displaced))
+      (rove:ok (eq (page-init page) page))
+      (rove:ok (equalp page fresh)))
+    (rove:ok (= (aref backing 0) (aref backing (1+ +blcksz+)) 255))))
 
 (rove:deftest test-page-compaction
     (let ((p (page-init (make-page))))
@@ -305,8 +356,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'buf-acquire-read-page)
-                   (lambda (handle relfilenode block &optional (fork :main))
-                     (declare (ignore relfilenode block fork))
+                   (lambda (handle relfilenode block &optional (fork :main) scratch)
+                     (declare (ignore relfilenode block fork scratch))
                      (setf (buf-page-handle-page handle) (copy-seq page)))
                    (symbol-function 'buf-nblocks)
                    (lambda (relfilenode &optional (fork :main))
@@ -389,10 +440,17 @@
            (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
                                                 :value-id 42 :relation-id 7 :id-width 4))
            (old-tids (symbol-function 'make-select-index-tid-iterator))
-           (old-fetch (symbol-function 'heapam-get-tuple))
-           (old-visible (symbol-function 'htup-visible-p))
+           (old-acquire (symbol-function 'buf-acquire-read-page))
+           (old-fetch (symbol-function 'deform-heap-tuple))
+           (*buf-borrowed-pages* (make-hash-table :test #'eq))
+           (page (page-init (make-page)))
+           (page-acquisitions 0)
+           (old-visible (symbol-function 'make-heap-page-visibility-reader))
            (fetches 0)
+           (malformed-p t)
            (closed nil))
+      (dotimes (index 2)
+        (page-add-item page (make-array +size-of-heap-tuple-header+ :element-type '(unsigned-byte 8))))
       (unwind-protect
            (progn
              (setf (symbol-function 'make-select-index-tid-iterator)
@@ -402,19 +460,26 @@
                        (make-sql-iterator
                         (lambda () (when rows (values (pop rows) t)))
                         (lambda () (setf closed t)))))
-                   (symbol-function 'heapam-get-tuple)
-                   (lambda (relfilenode block offnum ignored-columns &optional ignored-toast)
-                     (declare (ignore relfilenode block ignored-columns ignored-toast))
+                   (symbol-function 'buf-acquire-read-page)
+                   (lambda (handle node block &optional fork scratch)
+                     (declare (ignore node block fork scratch))
+                     (incf page-acquisitions)
+                     (buf-borrow-page handle page))
+                   (symbol-function 'deform-heap-tuple)
+                   (lambda (page columns &key start limit metadata wire-text-slots)
+                      (declare (ignore columns limit metadata wire-text-slots))
                      (incf fetches)
-                     (if (= offnum 2)
+                     (if (and malformed-p (= start (page-get-lp page 2)))
                          (error "later tuple is malformed")
-                         (make-htup :values (vector "first" pointer))))
-                   (symbol-function 'htup-visible-p)
-                   (lambda (tuple snapshot)
-                     (declare (ignore tuple snapshot))
-                     t))
+                         (values (vector "first" pointer) nil)))
+                   (symbol-function 'make-heap-page-visibility-reader)
+                   (lambda (page snapshot &optional terminal-status-cache)
+                      (declare (ignore page snapshot terminal-status-cache))
+                      (lambda (offset xid)
+                        (declare (ignore offset xid))
+                        (values t 0))))
              (let ((iterator (make-select-index-scan-iterator
-                              table nil nil relation (list relation) nil nil (cons table '(1)))))
+                              table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
                (unwind-protect
                     (progn
                       (multiple-value-bind (row present) (sql-iterator-next iterator)
@@ -424,12 +489,79 @@
                         (rove:ok (= 1 fetches)))
                       (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
                                  (error () t)))
-                      (rove:ok (= 2 fetches)))
+                      (rove:ok (= 2 fetches))
+                      (rove:ok (= 1 page-acquisitions)))
                  (close-sql-iterator iterator)))
-             (rove:ok closed))
+             (rove:ok closed)
+             (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
+             (setf malformed-p nil)
+             (let ((iterator (make-select-index-scan-iterator
+                              table nil nil relation (list relation) nil nil (cons table '(1)) nil)))
+               (unwind-protect
+                    (progn
+                      (rove:ok (nth-value 1 (sql-iterator-next iterator)))
+                      (rove:ok (nth-value 1 (sql-iterator-next iterator)))
+                      (rove:ok (= 1 (hash-table-count *buf-borrowed-pages*)))
+                      (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+                      (rove:ok (zerop (hash-table-count *buf-borrowed-pages*))))
+                 (close-sql-iterator iterator))))
         (setf (symbol-function 'make-select-index-tid-iterator) old-tids
-              (symbol-function 'heapam-get-tuple) old-fetch
-              (symbol-function 'htup-visible-p) old-visible))))
+              (symbol-function 'buf-acquire-read-page) old-acquire
+              (symbol-function 'deform-heap-tuple) old-fetch
+              (symbol-function 'make-heap-page-visibility-reader) old-visible))))
+
+(rove:deftest test-select-index-scan-reuses-terminal-status-across-pulls
+  (let* ((*backend* nil)
+         (*next-xid* 10)
+         (*clog-terminal-status-cache* nil)
+         (*buf-borrowed-pages* (make-hash-table :test #'eq))
+         (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :curcid 1))
+         (columns (vector (make-pg-column :name "n" :type :int4 :attnum 1)))
+         (table (make-pg-class :oid 42 :name "index-cache-test" :relfilenode 123 :columns columns))
+         (relation (list :table table))
+         (pages (make-array (1+ +index-scan-terminal-cache-min-page-acquisitions+)))
+         (read-tids (symbol-function 'make-select-index-tid-iterator))
+         (acquire-page (symbol-function 'buf-acquire-read-page))
+         (read-status (symbol-function 'clog-get))
+         (clog-reads nil))
+    (dotimes (block (length pages))
+      (let ((page (page-init (make-page))))
+        (page-add-item page (form-heap-tuple (vector block) columns 6 0 0 0 0))
+        (setf (aref pages block) page)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'make-select-index-tid-iterator)
+                 (lambda (table path environment)
+                   (declare (ignore table path environment))
+                   (let ((block 0))
+                     (make-sql-iterator
+                      (lambda ()
+                        (when (< block (length pages))
+                          (values (vector (prog1 block (incf block)) 1) t))))))
+                 (symbol-function 'buf-acquire-read-page)
+                 (lambda (handle node block &optional fork scratch)
+                   (declare (ignore node fork scratch))
+                   (buf-borrow-page handle (aref pages block)))
+                 (symbol-function 'clog-get)
+                 (lambda (xid)
+                   (push xid clog-reads)
+                   +clog-committed+))
+           (let ((scan (make-select-index-scan-iterator
+                        table nil snapshot relation (list relation) nil nil nil nil)))
+             (unwind-protect
+                  (progn
+                    (dotimes (block (length pages))
+                      (multiple-value-bind (row present-p) (sql-iterator-next scan)
+                        (rove:ok (and present-p (eql (aref row 0) block)))))
+                    (rove:ok (not (nth-value 1 (sql-iterator-next scan))))
+                    (rove:ok (equal clog-reads
+                                    (make-list +index-scan-terminal-cache-min-page-acquisitions+
+                                               :initial-element 6)))
+                    (rove:ok (zerop (hash-table-count *buf-borrowed-pages*))))
+               (close-sql-iterator scan))))
+      (setf (symbol-function 'make-select-index-tid-iterator) read-tids
+            (symbol-function 'buf-acquire-read-page) acquire-page
+            (symbol-function 'clog-get) read-status))))
 
 (rove:deftest test-resumable-select-toast-slice-context
     (let* ((columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
@@ -465,8 +597,8 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'buf-acquire-read-page)
-                   (lambda (handle relfilenode block &optional (fork :main))
-                     (declare (ignore relfilenode block fork))
+                   (lambda (handle relfilenode block &optional (fork :main) scratch)
+                     (declare (ignore relfilenode block fork scratch))
                      (setf (buf-page-handle-page handle) (copy-seq page)))
                    (symbol-function 'buf-nblocks)
                    (lambda (relfilenode &optional (fork :main))
@@ -909,7 +1041,8 @@
 
 (rove:deftest test-sorted-project-set-key-slots-follow-original-order
     (let* ((first-key '(:col 2 :type :int4))
-           (second-key '(:col 3 :type :text))
+           (second-key (annotate-expression-collation
+                        (list :col 3 :type :text :typmod 24) +sql-c-collation-oid+ t))
            (projected (cons '(:sort-output 1 :type :int4) :desc))
            (deferred (vector t t))
            (order (list (cons first-key :asc) projected (cons second-key :desc))))
@@ -918,7 +1051,10 @@
         (rove:ok (equal normalized
                         (list (cons '(:sort-output 3 :type :int4 :typmod -1) :asc)
                               projected
-                              (cons '(:sort-output 4 :type :text :typmod -1) :desc))))
+                              (cons (annotate-expression-collation
+                                     (list :sort-output 4 :type :text :typmod 24)
+                                     +sql-c-collation-oid+ nil)
+                                    :desc))))
         (rove:ok (equalp deferred #(nil t))))))
 
 (rove:deftest test-toast-chunk-assembly
@@ -1069,6 +1205,20 @@
                                     (form-heap-tuple (vector +null+) columns 3 0 0 0 0)
                                   columns) 0))
                "NULL bytea survives the tuple codec")))
+
+(rove:deftest heap-inline-octet-count-preserves-following-attribute
+  (let ((columns (vector (make-pg-column :name "payload" :type :bytea)
+                         (make-pg-column :name "id" :type :int4))))
+    (dolist (size '(0 2 126 127 255 256 5000))
+      (let* ((payload (make-array size :element-type '(unsigned-byte 8)
+                                       :initial-element 65))
+             (physical (if (= size 5000)
+                           (make-heap-compressed-varlena :payload (toast-compressed-payload payload))
+                           payload))
+             (tuple (form-heap-tuple (vector physical 42) columns 3 0 0 0 0))
+             (decoded (deform-heap-tuple tuple columns :metadata :none :octet-slots '(0))))
+        (rove:ok (eql size (heap-inline-octet-count-size (aref decoded 0))))
+        (rove:ok (eql 42 (aref decoded 1)))))))
 
 (rove:deftest heap-column-layout-preserves-physical-type-widths
     (dolist (fixture '((:int2 2 2) (:int4 4 4) (:int8 8 8) (:oid 4 4)
@@ -1406,6 +1556,27 @@
         (rove:ok (eq pointer (aref physical 0)))
         (rove:ok (stringp (aref logical 0))))))
 
+(rove:deftest hash-distinct-retains-hidden-key-and-terminal-text-demand
+  (let* ((table (make-pg-class
+                 :oid 42 :columns (vector (make-pg-column :attnum 1 :name "id" :type :int4)
+                                          (make-pg-column :attnum 2 :name "label" :type :text)
+                                          (make-pg-column :attnum 3 :name "x" :type :xid)
+                                          (make-pg-column :attnum 4 :name "unused" :type :bytea))))
+         (relations (list (list :table table)))
+         (scan '(:seq-scan 0 42))
+         (targets '((:expr (:col 1 :type :int4) :type :int4)
+                    (:expr (:col 2 :type :text) :type :text)))
+         (projection (list :project targets scan))
+         (order (list (cons '(:sort-output 1 :type :int4) nil)
+                      (cons '(:col 3 :type :xid) nil)))
+         (node (list :hash-distinct-on '(0 1) (list :sort order projection) 1)))
+    (let ((demand (simple-select-toast-demand node relations)))
+      (rove:ok (eq (car demand) table))
+      (rove:ok (equal (sort (copy-list (cdr demand)) #'<) '(1 2 3))))
+    (let ((demand (simple-select-wire-text-demand node relations)))
+      (rove:ok (eq (car demand) scan))
+      (rove:ok (equal (cdr demand) '(1))))))
+
 (rove:deftest test-simple-select-toast-demand
     (let* ((columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
                             (make-pg-column :name "payload" :type :text :attnum 2)))
@@ -1593,6 +1764,7 @@
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres" :xid 43))
            (*relation-writers* (make-hash-table :test #'eql))
+           (*btree-relation-locks* (make-hash-table :test #'eql))
            (*logical-capture-xid-modes* (make-hash-table :test #'eql))
            (database (make-database :name "postgres" :oid 1))
            (columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)))
@@ -1602,7 +1774,7 @@
                                      :columns (list 1) :unique-p t :valid-p t))
            (new-index (make-pg-index :oid 52 :name "later" :relfilenode 52
                                      :columns (list 1) :unique-p t :valid-p t))
-           (search (symbol-function 'btree-search-unlocked))
+           (search (symbol-function 'call-with-btree-equal-tid-probe-unlocked))
            (insert (symbol-function 'btree-insert-unlocked))
            (heap-insert (symbol-function 'heapam-insert))
            (searched nil)
@@ -1612,15 +1784,25 @@
             (gethash "first" (database-indexes database)) old-index)
       (unwind-protect
            (progn
-             (setf (symbol-function 'btree-search-unlocked)
-                   (lambda (node key)
-                     (declare (ignore key))
+             (setf (symbol-function 'call-with-btree-equal-tid-probe-unlocked)
+                   (lambda (node function)
+                     (rove:ok (eq (btree-relation-lock-state-writer-owner
+                                   (gethash node *btree-relation-locks*))
+                                  sb-thread:*current-thread*))
+                     (rove:ok (= (hash-table-count *btree-relation-locks*) 1))
                      (push node searched)
-                     nil)
+                     (funcall function
+                              (lambda (key callback)
+                                (declare (ignore key callback))
+                                (values nil 2))))
                    (symbol-function 'btree-insert-unlocked)
-                   (lambda (node key block offset)
+                   (lambda (node key block offset &optional checked-leaf)
                      (declare (ignore key block offset))
-                     (push node written))
+                     (rove:ok (eq (btree-relation-lock-state-writer-owner
+                                   (gethash node *btree-relation-locks*))
+                                  sb-thread:*current-thread*))
+                     (rove:ok (= (hash-table-count *btree-relation-locks*) 1))
+                     (push (cons node checked-leaf) written))
                    (symbol-function 'heapam-insert)
                    (lambda (&rest args)
                      (declare (ignore args))
@@ -1634,10 +1816,10 @@
                 (setf (gethash "later" (database-indexes database)) new-index
                       (pg-class-indexes table) (list 51 52))
                 (values nil nil)))
-             (rove:ok (equal '(51) written))
-             (rove:ok (equal searched written)
+             (rove:ok (equal '((51 . 2)) written))
+             (rove:ok (equal searched (mapcar #'car written))
                       "unique probes and inserts use the same admitted indexes"))
-        (setf (symbol-function 'btree-search-unlocked) search
+        (setf (symbol-function 'call-with-btree-equal-tid-probe-unlocked) search
               (symbol-function 'btree-insert-unlocked) insert
               (symbol-function 'heapam-insert) heap-insert))))
 
@@ -1758,16 +1940,24 @@
         (rove:ok (minusp (compare-3way low high)))
         (rove:ok (minusp (compare-integer-vectors (encode-index-key (list low) '(:bytea-array))
                                                   (encode-index-key (list high) '(:bytea-array))))))
-      (dolist (type '(:bytea-array :jsonb-array))
-        (let* ((element (if (eq type :bytea-array) :bytea :jsonb))
-               (item (if (eq element :bytea)
-                         (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(0 1))
-                         (sql-jsonb-input "{\"a\":[1,2]}")))
+      (dolist (type '(:bytea-array :jsonb-array :inet-array :pg-lsn-array :xid8-array :oid8-array))
+      (let* ((element (sql-array-element-type type))
+             (item (ecase element
+                     (:bytea (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(0 1)))
+                     (:jsonb (sql-jsonb-input "{\"a\":[1,2]}"))
+                     (:inet (sql-cast-value "2001:db8::1/63" :text :inet -1))
+                     ((:pg-lsn :xid8 :oid8) #x8000000000000000)))
                (items (list (array element #() nil nil)
                             (array element (vector item) '(1) '(1))
                             (array element (vector item +null+) '(2) '(1))
                             (array element (vector item +null+) '(1 2) '(1 1))
                             (array element (vector item +null+) '(2) '(0)))))
+          (dolist (item items)
+            (rove:ok (equalp (encode-index-key (list 42 item -1) (list :int4 type :int4))
+                             (concatenate '(vector (unsigned-byte 8))
+                                          (encode-index-key '(42) '(:int4))
+                                          (encode-index-key (list item) (list type))
+                                          (encode-index-key '(-1) '(:int4))))))
           (dolist (left items)
             (dolist (right items)
               (rove:ok (= (signum (compare-3way left right))
@@ -1851,6 +2041,15 @@
     (rove:ok (= (length encoded) 12))
     (rove:ok (equalp #() (sql-array-elements (sql-varlena-array-decode encoded :bytea))))))
 
+(rove:deftest test-empty-heap-array-has-no-data-offset
+  (let* ((empty (sql-array-input "{}" :varbit))
+         (payload (sql-varlena-array-encode empty :varbit)))
+    (rove:ok (equalp #() (sql-array-elements (sql-varlena-array-decode payload :varbit))))
+    (page-set-u32 payload 4 16)
+    (rove:ok (handler-case
+                 (progn (sql-varlena-array-decode payload :varbit) nil)
+               (pg-error (condition) (string= (pg-error-sqlstate condition) "XX001"))))))
+
 (rove:deftest test-stored-common-array-codecs
     (dolist (case '((:bool "[0:1][-1:0]={{f,NULL},{t,f}}")
                     (:int2 "{-32768,NULL,32767}")
@@ -1858,6 +2057,7 @@
                     (:int8 "{-9223372036854775808,NULL,9223372036854775807}")
                     (:text "{abc,NULL,\"NULL\"}")
                     (:varchar "{abc,NULL}")
+                    (:name "{é,NULL,\"\"}")
                     (:uuid "{00000000-0000-0000-0000-0000000000ff,NULL}")))
       (destructuring-bind (element text) case
         (let* ((type (sql-array-type element))
@@ -1876,6 +2076,19 @@
           (logical-write-value buffer type array)
           (rove:ok (string= text (sql-array-output
                                   (logical-read-value (make-logical-cursor :bytes buffer) type))))))))
+
+(rove:deftest test-stored-name-array-padding
+  (let* ((array (sql-array-input "{é,NULL,\"\"}" :name))
+         (payload (sql-varlena-array-encode array :name))
+         (first (- (page-u32 payload 4) 4))
+         (width (sql-expression-type-length :name)))
+    (rove:ok (= (length payload) (+ first (* 2 width))))
+    (rove:ok (equalp (string->bytes "é") (subseq payload first (+ first 2))))
+    (rove:ok (every #'zerop (subseq payload (+ first 2))))
+    (fill payload 65 :start first :end (+ first width))
+    (rove:ok (handler-case
+                 (progn (sql-varlena-array-decode payload :name) nil)
+               (pg-error (condition) (string= "XX001" (pg-error-sqlstate condition)))))))
 
 (rove:deftest test-int8-array-heap-alignment
     (let* ((columns (vector (make-pg-column :type :int4)
@@ -1928,6 +2141,44 @@
              (roundtrip (catalog-expression-from-sexp (catalog-expression-to-sexp array))))
         (rove:ok (equalp (sql-varlena-array-encode array type)
                          (sql-varlena-array-encode roundtrip type))))))
+
+(rove:deftest test-oidvector-catalog-expression-ordering
+  (let* ((legacy '(:const (:pg-catalog-array :oid (1) (0) (90))
+                   :type :oidvector :typmod -1))
+         (vector (second (catalog-expression-from-sexp legacy)))
+         (roundtrip (catalog-expression-from-sexp (catalog-expression-to-sexp vector)))
+         (array (catalog-expression-from-sexp (second legacy)))
+         (longer (make-sql-oidvector #(1 2))))
+    (rove:ok (sql-oidvector-p vector))
+    (rove:ok (sql-oidvector-p roundtrip))
+    (rove:ok (minusp (compare-3way roundtrip longer)))
+    (rove:ok (not (sql-oidvector-p array)))
+    (rove:ok (plusp (compare-3way array (sql-cast-value longer :oidvector :oid-array -1))))))
+
+(rove:deftest test-sort-value-copy-detaches-packed-vectors
+  (let* ((bytes (make-array 5 :element-type '(unsigned-byte 8)
+                            :initial-contents '(9 1 2 3 8)))
+         (span (make-array 4 :element-type '(unsigned-byte 8)
+                            :displaced-to bytes :displaced-index-offset 1 :fill-pointer 3))
+         (bits (copy-seq #*0101))
+         (copy (copy-query-sort-value (vector span bits))))
+    (setf (aref bytes 1) 7 (aref bits 1) 0)
+    (rove:ok (typep (aref copy 0) '(vector (unsigned-byte 8))))
+    (rove:ok (equalp (aref copy 0) #(1 2 3)))
+    (rove:ok (equal (aref copy 1) #*0101))))
+
+(rove:deftest test-oidvector-query-replay-ordering
+  (let* ((original (make-sql-oidvector #(90)))
+         (longer (make-sql-oidvector #(1 2)))
+         (copied (copy-query-sort-value original))
+         (encoded (with-output-to-string (stream) (query-spill-write-value stream original)))
+         (decoded (let ((*read-eval* nil))
+                    (query-spill-decode (read-from-string encoded)))))
+    (rove:ok (sql-oidvector-p copied))
+    (rove:ok (sql-oidvector-p decoded))
+    (rove:ok (not (eq (sql-array-elements original) (sql-array-elements copied))))
+    (rove:ok (minusp (compare-3way copied longer)))
+    (rove:ok (minusp (compare-3way decoded longer)))))
 
 (rove:deftest test-varlena-array-storage-boundaries
     ;; C's ArrayType for a one-element bytea[]: header, dimensions and

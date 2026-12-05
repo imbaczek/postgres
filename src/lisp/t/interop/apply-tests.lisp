@@ -454,7 +454,10 @@ ORDER BY 1,2"
                          (pg::pg-client-query client "SELECT q.id,q.v FROM (SELECT id,v FROM derived_live_rows WHERE id=2) q")))
              (ok (equalp '(#("2"))
                          (pg::pg-client-query client "SELECT d.id FROM (SELECT a.id FROM derived_live_rows a JOIN derived_live_rows b ON a.id=b.id WHERE b.id=2) d")))
-             (let ((plan (aref (first (pg::pg-client-query client "EXPLAIN ANALYZE SELECT d.id FROM (SELECT a.id FROM derived_live_rows a JOIN derived_live_rows b ON a.id=b.id WHERE b.id=2) d")) 0)))
+             (let ((plan (format nil "~{~a~%~}"
+                                 (mapcar (lambda (row) (aref row 0))
+                                         (pg::pg-client-query client
+                                                              "EXPLAIN ANALYZE SELECT d.id FROM (SELECT a.id FROM derived_live_rows a JOIN derived_live_rows b ON a.id=b.id WHERE b.id=2) d")))))
                (ok (search "Subquery Scan on d" plan))
                (ok (search "Index Scan using derived_live_rows_pkey" plan)))
              (ok (equal (observed-column-origin client "SELECT id FROM derived_live_rows")

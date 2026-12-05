@@ -2,12 +2,14 @@
 
 (in-package #:pg)
 
+(declaim (inline query-sort-item-key))
+
 (defun query-sort-item-key (item entry position)
-  "Get the evaluated key, or a projected output slot when keys were omitted."
+  "Get an evaluated key, a projected slot, or a single ordered-aggregate datum."
   (let ((keys (query-sort-item-keys item)))
-    (if keys
-        (aref keys position)
-        (aref (query-sort-item-row item) (1- (second (car entry)))))))
+    (cond ((eq keys t) (query-sort-item-row item))
+          (keys (aref keys position))
+          (t (aref (query-sort-item-row item) (1- (second (car entry))))))))
 
 (defun select-sort-item-less-p (left right order)
   (loop for entry in order
@@ -15,26 +17,32 @@
         for comparison =
                        (order-key-compare (query-sort-item-key left entry position)
                                           (query-sort-item-key right entry position)
-                                          (cdr entry))
+                                          (cdr entry) (car entry))
         unless (zerop comparison) return (minusp comparison)
           finally (return (< (query-sort-item-sequence left) (query-sort-item-sequence right)))))
 
-(defun write-query-sort-run (items order)
-  "Write a stable sorted run and return its path and leading key bounds.
-Bounds are fixnums when available, so they remain valid after arena reset."
-  (let ((sorted (stable-sort items
-                             (lambda (left right)
-                               (select-sort-item-less-p left right order))))
-        (last-item nil))
-    (with-query-temp-output (pathname output t)
-      (let ((buffer (make-query-sort-spill-buffer)))
-        (dolist (item sorted)
-          (write-query-sort-spill-item output pathname buffer item)
-          (setf last-item item)))
-      ;; Only keep immediate scalar bounds, even when the run lives in an arena.
-      (let ((start (and order sorted (query-sort-item-key (first sorted) (first order) 0)))
-            (end (and order last-item (query-sort-item-key last-item (first order) 0))))
-        (values pathname (and (typep start 'fixnum) start) (and (typep end 'fixnum) end))))))
+(defun write-query-sort-run (items order &optional (buffer (make-query-sort-spill-buffer)))
+  "Write a stable sorted run and return its path and leading fixnum bounds."
+  (let ((sorted (sb-sys:with-interrupts
+                   (stable-sort items
+                                (lambda (left right) (select-sort-item-less-p left right order)))))
+        (last-item nil)
+        (owned nil)
+        (complete nil))
+    (flet ((register-run (path) (setf owned path)))
+      (unwind-protect
+           (multiple-value-prog1
+               (sb-sys:with-interrupts
+                   (with-query-temp-output (pathname output t #'register-run)
+                   (dolist (item sorted)
+                     (write-query-sort-spill-item output pathname buffer item)
+                     (setf last-item item))
+                   (let ((start (and order sorted (query-sort-item-key (first sorted) (first order) 0)))
+                         (end (and order last-item (query-sort-item-key last-item (first order) 0))))
+                     (values pathname (and (typep start 'fixnum) start) (and (typep end 'fixnum) end)))))
+             (setf complete t))
+        (unless complete
+          (when owned (delete-query-temp-file owned)))))))
 
 (defun disjoint-query-sort-runs (runs descending-p)
   "Return runs in key order when their leading integer key ranges are disjoint.
@@ -100,6 +108,7 @@ when the reader closes, including after an early stop."
          (if initialized (advance) (initialize))
          (when (plusp count)
            (values (car (aref heap 0)) t)))
+       nil
        (lambda ()
          (dolist (stream streams)
            (finish-query-temp-stream stream nil))
@@ -125,6 +134,7 @@ when the reader closes, including after an early stop."
          (finish-query-temp-stream input t)
          (delete-query-temp-file path)
          (setf input nil path nil)))
+     nil
      (lambda ()
        (unwind-protect (finish-query-temp-stream input nil)
          (when path (delete-query-temp-file path))
@@ -135,11 +145,10 @@ when the reader closes, including after an early stop."
     (unwind-protect (map-sql-iterator iterator callback)
       (close-sql-iterator iterator))))
 
-(defun merge-query-sort-runs (runs order)
-  "Write one owned merged run before deleting its inputs.
-The surrounding temporary-file scope owns all paths on an error or interrupt."
+(defun merge-query-sort-runs (runs order &optional (register-run #'identity))
+  "Register the new run before writing it and delete inputs after it closes."
   (let ((merged
-          (with-query-temp-output (pathname output t)
+          (with-query-temp-output (pathname output t register-run)
             (let ((buffer (make-query-sort-spill-buffer)))
               (stream-query-sort-runs
                runs order
@@ -151,13 +160,21 @@ The surrounding temporary-file scope owns all paths on an error or interrupt."
       (delete-query-temp-file path))
     merged))
 
-(defun merge-query-sort-run-pass (runs order fan-in)
+(defun merge-query-sort-run-pass (runs order fan-in register-run)
   (loop while runs
         for group = (loop repeat fan-in
                           while runs collect (pop runs))
         collect (if (endp (cdr group))
                     (car group)
-                    (merge-query-sort-runs group order))))
+                    (merge-query-sort-runs group order register-run))))
+
+(declaim (inline sql-grouping-value-equal-p))
+
+(defun sql-grouping-value-equal-p (left right)
+  "Compare grouping or peer values with SQL NULLs-not-distinct equality."
+  (if (or (eq left +null+) (eq right +null+))
+      (eq left right)
+      (sql-compare "=" left right)))
 
 (defun grouping-rows-equal-p (keys left right)
   "Compare grouping keys in LEFT and RIGHT using SQL not-distinct semantics.
@@ -168,8 +185,7 @@ is raised only if comparison reaches it."
   (loop for key in (reverse keys)
         for a = (eval-expr key left)
         for b = (eval-expr key right)
-        always (if (eq a +null+) (eq b +null+)
-                   (and (not (eq b +null+)) (sql-compare "=" a b)))))
+        always (sql-grouping-value-equal-p a b)))
 
 (defun datum-origins-for-spill (origins)
   "Represent detached origins with ordinary vectors and lists for sort/spill."
@@ -245,7 +261,132 @@ is raised only if comparison reaches it."
          (load-time-value (query-spill-value-size nil) t)
          (+ +query-spill-vector-overhead+ integer-size)))))
 
-(defun prepare-select-sort (input order arena limit projected-only-p &optional scratch)
+(defun projected-sort-value-charge (value)
+  "Estimate storage retained outside the parent slot of a projected sort value.
+Complex values keep the generic estimate because their backing storage varies."
+  (typecase value
+    ((or fixnum null character (eql t)) 0)
+    (simple-base-string (+ 32 (length value)))
+    (simple-vector
+     (+ 24 (* 8 (length value))
+        (loop for element across value sum (projected-sort-value-charge element))))
+    (otherwise (query-spill-value-size value))))
+
+(defun projected-sort-item-charge (item)
+  "Charge the run's list cell and the projected item it retains."
+  (+ 16 (projected-sort-value-charge item)))
+
+(defun open-query-sort-runs (runs order memory-limit max-item-bytes publish)
+  "Open sorted RUNS and publish their reader before admitting interrupts."
+  (let ((disjoint (disjoint-query-sort-runs runs (order-descending-p (cdar order)))))
+    (if disjoint
+        (sb-sys:without-interrupts
+          (let ((reader (make-disjoint-query-sort-iterator disjoint)))
+            (funcall publish reader)
+            (values reader :external-runs)))
+        (let* ((paths (mapcar #'first runs))
+               (owned paths)
+               (complete nil)
+               ;; Allow two inputs even if one row exceeds work_mem.
+               (fan-in (min +query-sort-merge-fan-in+
+                            (max 2 (floor memory-limit max-item-bytes)))))
+          (flet ((register-run (path) (push path owned)))
+            (unwind-protect
+                 (progn
+                   (loop while (> (length paths) fan-in)
+                         do (setf paths (merge-query-sort-run-pass paths order fan-in #'register-run)))
+                   (sb-sys:without-interrupts
+                     (let ((reader (make-query-sort-merge-iterator paths order :delete-runs-p t)))
+                       (funcall publish reader)
+                       (setf complete t)
+                       (values reader :external-merge))))
+              (unless complete
+                (dolist (path owned) (delete-query-temp-file path)))))))))
+
+(defstruct query-sort-run-buffer
+  order memory-limit items (bytes 0) (max-item-bytes 1) runs spill-buffer)
+
+(defun copy-sort-run-into-arena (items arena)
+  ;; Batch allocations to avoid switching arenas for each item.
+  (if arena
+      (call-in-query-sort-arena arena (lambda () (copy-query-sort-value items)))
+      items))
+
+(defun flush-query-sort-run (buffer arena)
+  (when (query-sort-run-buffer-items buffer)
+    (let ((items (copy-sort-run-into-arena (query-sort-run-buffer-items buffer) arena))
+          (spill-buffer (or (query-sort-run-buffer-spill-buffer buffer)
+                            (setf (query-sort-run-buffer-spill-buffer buffer)
+                                  (make-query-sort-spill-buffer)))))
+      (setf (query-sort-run-buffer-items buffer) nil
+            (query-sort-run-buffer-bytes buffer) 0)
+      (sb-sys:without-interrupts
+        ;; The writer enables interrupts during sorting and I/O. Publish its
+        ;; result before this scope allows an interrupt to arrive.
+        (multiple-value-bind (path start end)
+            (sb-sys:allow-with-interrupts
+              (write-query-sort-run (nreverse items) (query-sort-run-buffer-order buffer)
+                                     spill-buffer))
+          (push (list path start end) (query-sort-run-buffer-runs buffer)))))
+    (reset-query-sort-arena arena)))
+
+(defun offer-query-sort-run-item (buffer item bytes &optional arena)
+  "Retain ITEM within BUFFER's byte budget, flushing before it would overflow."
+  (let ((limit (query-sort-run-buffer-memory-limit buffer)))
+    (setf (query-sort-run-buffer-max-item-bytes buffer)
+          (max (query-sort-run-buffer-max-item-bytes buffer) bytes))
+    (when (and (query-sort-run-buffer-items buffer)
+               (> (+ (query-sort-run-buffer-bytes buffer) bytes) limit))
+      (flush-query-sort-run buffer arena))
+    (push item (query-sort-run-buffer-items buffer))
+    (when (>= (incf (query-sort-run-buffer-bytes buffer) bytes) limit)
+      (flush-query-sort-run buffer arena))))
+
+(defun close-query-sort-run-buffer (buffer)
+  "Release the run files still owned by BUFFER."
+  (dolist (run (query-sort-run-buffer-runs buffer))
+    (delete-query-temp-file (first run)))
+  (setf (query-sort-run-buffer-runs buffer) nil
+        (query-sort-run-buffer-items buffer) nil
+        (query-sort-run-buffer-spill-buffer buffer) nil
+        (query-sort-run-buffer-bytes buffer) 0))
+
+(defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish)
+  "Return the sorted iterator and method, transferring buffered items to the reader."
+  (let ((order (query-sort-run-buffer-order buffer)))
+    (cond
+      ((query-sort-run-buffer-runs buffer)
+       (flush-query-sort-run buffer arena)
+        (setf (query-sort-run-buffer-spill-buffer buffer) nil)
+       (flet ((handoff (reader)
+                (when publish (funcall publish reader))
+                (setf (query-sort-run-buffer-runs buffer) nil)))
+         (open-query-sort-runs (reverse (query-sort-run-buffer-runs buffer)) order
+                               (query-sort-run-buffer-memory-limit buffer)
+                               (query-sort-run-buffer-max-item-bytes buffer)
+                               #'handoff)))
+      (t
+       (let ((items (query-sort-run-buffer-items buffer)))
+         (unless top-n-p (setf items (copy-sort-run-into-arena items arena)))
+         (setf (query-sort-run-buffer-items buffer) nil)
+         (setf items (stable-sort (nreverse items)
+                                  (lambda (left right) (select-sort-item-less-p left right order))))
+         (when arena (setf items (copy-query-sort-value items)))
+         (values (make-sql-iterator (lambda () (when items (values (pop items) t))))
+                 (if top-n-p :top-n-heap :in-memory)))))))
+
+(defun missing-scalar-sort-collation-p (type collation)
+  (and (eql collation 0)
+       (plusp (sql-type-collation-oid type))
+       (not (sql-array-element-type type))))
+
+(defun check-query-sort-collations (order)
+  (dolist (item order)
+    (let ((key (car item)))
+      (when (missing-scalar-sort-collation-p (expr-type key) (expr-collation key))
+        (report-indeterminate-comparison-collation "<")))))
+
+(defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
 LIMIT bounds the initial top-N collector. If it exceeds the memory budget,
@@ -253,43 +394,20 @@ its retained items become sorted runs and the reader enforces the final limit.
 PROJECTED-ONLY-P stores projected values without row metadata. The caller owns
 the temporary-file scope for the lifetime of the result and must close the
 iterator. In-memory arena items are copied out before the arena is destroyed."
-  (let* ((buffer nil)
-         (buffer-bytes 0)
-         (max-item-bytes 1)
-         (sequence 0)
+  (check-query-sort-collations order)
+  (let* ((sequence 0)
          (single-order-key (and (null (cdr order)) (caar order)))
          (projected-keys-p (and projected-only-p
                                 (every (lambda (entry) (eq (caar entry) :sort-output)) order)))
-         (runs nil)
-         (memory-limit (max 1 (effective-query-work-memory-bytes)))
+         (memory-limit (max 1 (or memory-limit (effective-query-work-memory-bytes))))
+         (buffer (make-query-sort-run-buffer :order order :memory-limit memory-limit))
          (item-size-bound (and (cdr scratch) (top-n-key-cutoff-item-size-bound (cdr scratch))))
          (top-n (when limit
                   (make-select-top-n-collector
                    limit order
                    (unless (and item-size-bound (< (* limit item-size-bound) memory-limit))
                      #'top-n-spill-item-size)))))
-    (labels ((own-run ()
-               ;; Batch allocations in the sort arena to avoid switching per item.
-               (when arena
-                 (setf buffer (call-in-query-sort-arena
-                               arena (lambda () (copy-query-sort-value buffer))))))
-             (flush-run ()
-               (when buffer
-                 (own-run)
-                 (multiple-value-bind (path start end)
-                     (write-query-sort-run (nreverse buffer) order)
-                   (push (list path start end) runs))
-                 (setf buffer nil buffer-bytes 0)
-                 (reset-query-sort-arena arena)))
-             (buffer-item (item item-bytes)
-               (setf max-item-bytes (max max-item-bytes item-bytes))
-               (when (and buffer (> (+ buffer-bytes item-bytes) memory-limit))
-                 (flush-run))
-               (push item buffer)
-               (incf buffer-bytes item-bytes)
-               (when (>= buffer-bytes memory-limit)
-                 (flush-run)))
-             (make-item (row)
+    (labels ((make-item (row)
                (let ((sequence-number sequence)
                      (keys (unless projected-keys-p
                              (if single-order-key
@@ -313,37 +431,20 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                          (setf sequence (select-top-n-collector-next-sequence top-n)
                                top-n nil)
                          (loop for item across heap
-                               do (buffer-item (top-n-spill-item item)
-                                               (select-top-n-item-bytes item))))))
+                               do (offer-query-sort-run-item buffer (top-n-spill-item item)
+                                                             (select-top-n-item-bytes item) arena)))))
                    (let ((item (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row))))
-                     (buffer-item item (query-spill-record-size item))))
+                     (offer-query-sort-run-item
+                      buffer item (if (and projected-only-p (not arena) (null limit))
+                                      (projected-sort-item-charge item)
+                                      (query-spill-record-size item))
+                      arena)))
                nil))
       (unwind-protect
            (progn
              (map-sql-iterator input #'consume)
              (when top-n
-               (setf buffer (map 'list #'top-n-spill-item (select-top-n-collector-heap top-n))))
-             (if (null runs)
-                 (progn
-                   (unless top-n (own-run))
-                   (let ((items (stable-sort (nreverse buffer)
-                                             (lambda (left right)
-                                               (select-sort-item-less-p left right order)))))
-                     (when arena (setf items (copy-query-sort-value items)))
-                     (values (make-sql-iterator (lambda () (when items (values (pop items) t))))
-                             (if top-n :top-n-heap :in-memory))))
-                 (progn
-                   (flush-run)
-                   (let* ((ordered (nreverse runs))
-                          (disjoint (disjoint-query-sort-runs ordered (order-descending-p (cdar order)))))
-                     (if disjoint
-                         (values (make-disjoint-query-sort-iterator disjoint) :external-runs)
-                         (let ((paths (mapcar #'first ordered))
-                               ;; Allow two inputs even if a single row exceeds work_mem.
-                               (fan-in (min +query-sort-merge-fan-in+
-                                            (max 2 (floor memory-limit max-item-bytes)))))
-                           (loop while (> (length paths) fan-in)
-                                 do (setf paths (merge-query-sort-run-pass paths order fan-in)))
-                           (values (make-query-sort-merge-iterator paths order :delete-runs-p t)
-                                   :external-merge)))))))
-        (setf buffer nil)))))
+               (setf (query-sort-run-buffer-items buffer)
+                     (map 'list #'top-n-spill-item (select-top-n-collector-heap top-n))))
+             (finish-query-sort-run-buffer buffer arena top-n publish))
+        (close-query-sort-run-buffer buffer)))))

@@ -2,6 +2,22 @@
 
 (in-package #:pg)
 
+(rove:deftest test-streamed-catalog-ddl-matches-string-encoding
+  (let ((database-oid 42))
+    (dolist (envelope
+             (list nil
+                   (list :ast (concatenate 'string
+                                           (make-string 4088 :initial-element #\a)
+                                           (string (code-char #x1f642))
+                                           (string (code-char #x20ac))
+                                           "\"\\"))))
+      (let* ((change (make-logical-change
+                      :kind :ddl :database-oid database-oid
+                      :event-payload (catalog-readable-data-string envelope)))
+             (expected (logical-wrap-catalog-event database-oid
+                                                   (logical-encode-change change))))
+        (rove:ok (equalp expected (logical-encode-catalog-ddl database-oid envelope)))))))
+
 (rove:deftest test-control-decoders-reject-malformed-before-effects
     (let* ((runtime (make-logical-subscription-runtime
                      :options (make-logical-subscription-options)
@@ -195,6 +211,14 @@
                    (progn (logical-read-value (make-logical-cursor :bytes #(18)) :int4) nil)
                  (error () t)))))
 
+(rove:deftest ipv6-host-binary-output
+  (let ((address (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+        (chunks nil))
+    (setf (aref address 15) 1)
+    (let ((value (make-sql-inet :address address :prefix 128)))
+      (rove:ok (= 20 (select-row-binary-write value :inet (lambda (bytes) (push bytes chunks))))))
+    (rove:ok (equalp (reverse chunks) (list #(3 128 0 16) address)))))
+
 (rove:deftest test-boolean-logical-and-binary-values
     (let ((buffer (make-array 0 :element-type '(unsigned-byte 8)
                                 :adjustable t :fill-pointer 0)))
@@ -264,6 +288,21 @@
       (rove:ok (logical-full-row-admission-needed-p 1024 table (list (list :type :int4) (list :type :jsonb))
                                                     (vector nil small)))
       (rove:ok (logical-full-row-admission-needed-p (1+ +max-logical-transaction-bytes+) table columns nil))))
+
+(rove:deftest logical-inet-value-and-array-roundtrip
+  (let* ((address (sql-cast-value "2001:db8::7/64" :text :inet -1))
+         (array (make-sql-array :element-type-id :inet :elements (vector address +null+)
+                                :dimensions '(2) :lower-bounds '(-2)))
+         (buffer (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (logical-write-value buffer :inet address)
+    (logical-write-value buffer :inet-array array)
+    (let* ((cursor (make-logical-cursor :bytes buffer))
+           (decoded-address (logical-read-value cursor :inet))
+           (decoded-array (logical-read-value cursor :inet-array)))
+      (rove:ok (zerop (compare-sql-inet address decoded-address)))
+      (rove:ok (equal (sql-array-lower-bounds decoded-array) '(-2)))
+      (rove:ok (equal (sql-array-dimensions decoded-array) '(2)))
+      (rove:ok (sql-array-equality array decoded-array "=")))))
 
 (rove:deftest test-logical-varlena-array-values
     (dolist (type '(:bytea-array :json-array :jsonb-array))

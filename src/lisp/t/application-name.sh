@@ -6,6 +6,7 @@ PG_C_BINDIR=${PG_C_BINDIR:?set PG_C_BINDIR to the pinned C PostgreSQL bin direct
 PATRONI_PYTHON=${PATRONI_PYTHON:-/tmp/pg-patroni-4.1.5-venv/bin/python3}
 PORT=${PORT:-6700}
 REFERENCE_PORT=${REFERENCE_PORT:-6701}
+test_require_disk_space "${TMPDIR:-/tmp}"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-application-name.XXXXXX")
 NATIVE= C_RUNNING=
 cleanup() {

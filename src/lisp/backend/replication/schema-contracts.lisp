@@ -121,16 +121,17 @@ bootstrap payloads without index owners are rejected before schema changes."
      (let ((name (getf ast :name)))
        (or (and (logical-private-metadata-table-name-p name) name)
            (logical-private-metadata-resolved-table-name database name))))
-    ;; DROP TABLE uses the parser's already-normalized catalog key directly.
     (:drop-table
-     (find-if #'logical-private-metadata-table-name-p (getf ast :names)))
+     (loop for reference in (getf ast :names)
+           for name = (sql-relation-base-name reference)
+           when (logical-private-metadata-table-name-p name) return name))
     ;; ALTER TABLE resolves the AST name through lookup-table.
     (:alter-table
-     (let ((name (getf ast :table)))
+     (let ((name (sql-relation-base-name (getf ast :table))))
        (or (and (logical-private-metadata-table-name-p name) name)
            (logical-private-metadata-resolved-table-name database name))))
     (:create-index
-     (let ((table-name (getf ast :table))
+     (let ((table-name (sql-relation-base-name (getf ast :table)))
            (index-name (getf ast :name)))
        (or (and (logical-private-metadata-table-name-p table-name)
                 table-name)
@@ -289,6 +290,47 @@ preserve catalog state after a durable save."
       (ereport "08P01" "invalid or unsupported replicated DDL event"))
     envelope))
 
+(defun logical-write-sized-catalog-field (buffer writer)
+  "Backfill the byte count after WRITER appends a length-prefixed field."
+  (let ((offset (length buffer)))
+    (logical-write-u32 buffer 0)
+    (funcall writer buffer)
+    (let ((size (- (length buffer) offset 4)))
+      (unless (typep size '(unsigned-byte 32))
+        (error "logical WAL 32-bit value is out of range: ~a" size))
+      (wal-set-u32 buffer offset size))))
+
+(defun logical-encode-catalog-ddl (database-oid envelope)
+  "Print catalog DDL into its WAL frame without retaining an intermediate string."
+  (let ((buffer (make-array 0 :element-type '(unsigned-byte 8)
+                              :adjustable t :fill-pointer 0))
+        (change (make-logical-change :kind :ddl :database-oid database-oid)))
+    (logical-write-u32 buffer database-oid)
+    (logical-write-sized-catalog-field
+     buffer
+     (lambda (buffer)
+       (logical-encode-change
+        change buffer
+        (lambda (buffer)
+          (logical-write-sized-catalog-field
+           buffer
+           (lambda (buffer)
+             (let ((stream (make-instance 'logical-utf8-output-stream :buffer buffer)))
+               (write-catalog-readable-data envelope stream)
+               (logical-flush-utf8-output stream))))))))
+    buffer))
+
+(defun logical-storage-ddl-replay-ast (ast)
+  "Keep resolved public targets in the base-name format used by replay."
+  (let ((replay (copy-list ast)))
+    (case (getf replay :type)
+      ((:create-table :create-sequence) (remf replay :schema))
+      ((:create-index :alter-table)
+       (setf (getf replay :table) (sql-relation-base-name (getf replay :table))))
+      (:drop-table
+       (setf (getf replay :names) (mapcar #'sql-relation-base-name (getf replay :names)))))
+    replay))
+
 (defun logical-catalog-event-for-ast (ast)
   ;; PostgreSQL's pgoutput Relation messages describe row shape; PostgreSQL does
   ;; not stream DDL. This extension carries strict before/after catalog shapes
@@ -311,16 +353,11 @@ preserve catalog state after a durable save."
                  ;; Share the cooked definition with bootstrap. Parsing the
                  ;; original source expression can repeat session-dependent casts.
                  (catalog-index-replay-ast (getf index-definition :sql))
-                 ast))
+                 (logical-storage-ddl-replay-ast ast)))
            (envelope
              (list :schema-contract-version 1
                    :database-oid database-oid
                    :ast replay-ast
                    :schema-before schema-before
-                   :schema-after schema-after))
-           (change
-             (make-logical-change
-              :kind :ddl :database-oid database-oid
-              :event-payload (catalog-readable-data-string envelope))))
-      (logical-wrap-catalog-event
-       database-oid (logical-encode-change change)))))
+                   :schema-after schema-after)))
+      (logical-encode-catalog-ddl database-oid envelope))))

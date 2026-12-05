@@ -23,6 +23,354 @@
               (rove:ok (eq +query-spill-eof+ (query-spill-read-record input)))
               (finish-query-temp-stream input t)))))))
 
+(rove:deftest compact-hash-spill-crosses-buffer-boundaries
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (value (vector "abcé"
+                       (make-string (+ +hash-spill-buffer-bytes+ 32) :initial-element #\x)
+                       (vector 42 -7))))
+    (dolist (room '(1 2 3 7))
+      (with-query-temp-files
+        (multiple-value-bind (path output) (open-query-temp-output nil t)
+          (let* ((prefix (- +hash-spill-buffer-bytes+ room))
+                 (scratch (make-query-sort-spill-buffer))
+                 (size (encode-query-sort-spill-item value scratch)))
+            (write-string (make-string prefix :initial-element #\a) output)
+            (query-spill-write-record output value)
+            (let ((state (hash-spill-state output)))
+              (hash-spill-write-octet output state +hash-spill-compact-tag+)
+              (hash-spill-write-bytes output state scratch 0 (1- size)))
+            (finish-query-temp-stream output t)
+            (let ((input (open-query-temp-input path nil t)))
+              (dotimes (index prefix) (read-char input))
+              (rove:ok (equalp value (query-spill-read-record input)))
+              (rove:ok (= (+ prefix 1 size) (file-position input)))
+              (file-position input prefix)
+              (rove:ok (equalp value (query-spill-read-record input)))
+              (rove:ok (rove:signals (query-spill-read-record input) 'error))
+              (finish-query-temp-stream input t))))))))
+
+(rove:deftest compact-fetch-text-slots-own-validated-octets
+  (let* ((buffer (make-query-sort-spill-buffer))
+         (row (vector "a猫🙂" "é" (vector "nested") "" +null+))
+         (end (encode-query-sort-spill-item row buffer))
+         (decoded (decode-query-sort-spill-item buffer end #*10111)))
+    (rove:ok (equalp row (decode-query-sort-spill-item buffer end)))
+    (fill buffer 0)
+    (rove:ok (equalp (aref decoded 0) (string->bytes "a猫🙂")))
+    (rove:ok (string= (aref decoded 1) "é"))
+    (rove:ok (string= (aref (aref decoded 2) 0) "nested"))
+    (rove:ok (and (typep (aref decoded 3) '(simple-array (unsigned-byte 8) (0)))
+                  (eq (aref decoded 4) +null+)))
+    (let ((end (encode-query-sort-spill-item #("é") buffer)))
+      ;; Compact vector tag and length, then string tag and length.
+      (setf (aref buffer 8) #xff)
+      (rove:ok (rove:signals (decode-query-sort-spill-item buffer end #*1) 'error)))))
+
+(rove:deftest sort-spill-compact-bytea-and-bigint
+  (let* ((buffer (make-query-sort-spill-buffer))
+         (bytes (make-array 4 :element-type '(unsigned-byte 8) :fill-pointer 3
+                             :initial-contents '(0 255 128 17)))
+         (row (vector +null+ bytes #x7fffffffffffffff (- #x8000000000000000)))
+         (end (encode-query-sort-spill-item row buffer)))
+    (rove:ok end)
+    (let ((decoded (decode-query-sort-spill-item buffer end)))
+      (rove:ok (equalp row decoded))
+      (rove:ok (typep (aref decoded 1) '(simple-array (unsigned-byte 8) (3))))
+      (setf (aref bytes 0) 42)
+      (rove:ok (zerop (aref (aref decoded 1) 0))))
+    (rove:ok (rove:signals (decode-query-sort-spill-item buffer (1- end)) 'error))
+    (let ((short-header (make-array 4 :element-type '(unsigned-byte 8)
+                                   :initial-contents '(0 4 8 0))))
+      (rove:ok (handler-case (progn (decode-query-sort-spill-item short-header 4) nil)
+                 (simple-error (condition)
+                   (string= "Truncated sort spill item" (princ-to-string condition))))))
+    (let ((corrupt (make-array 5 :element-type '(unsigned-byte 8)
+                               :initial-contents '(0 5 6 255 255))))
+      (rove:ok (handler-case (progn (decode-query-sort-spill-item corrupt 5) nil)
+                 (simple-error (condition)
+                   (string= "Truncated spill vector" (princ-to-string condition))))))
+    (let* ((capacity (- +query-sort-spill-buffer-size+ 5))
+           (maximal (make-array capacity :element-type '(unsigned-byte 8) :initial-element 255))
+           (large (make-array (1+ capacity) :element-type '(unsigned-byte 8))))
+      (rove:ok (= +query-sort-spill-buffer-size+ (encode-query-sort-spill-item maximal buffer)))
+      (rove:ok (equalp maximal (decode-query-sort-spill-item buffer +query-sort-spill-buffer-size+)))
+      (rove:ok (null (encode-query-sort-spill-item large buffer))))))
+
+(rove:deftest sort-spill-compact-string-encoding
+  (let ((buffer (make-query-sort-spill-buffer))
+        (ascii (make-array 5 :element-type 'base-char :initial-contents "abcde"
+                               :fill-pointer 3)))
+    (dolist (entry (list (cons ascii #(0 8 5 0 3 97 98 99))
+                         (cons "abcé" #(0 10 5 0 5 97 98 99 195 169))))
+      (let* ((value (car entry))
+             (expected (cdr entry))
+             (end (encode-query-sort-spill-item value buffer)))
+        (rove:ok (= (length expected) end))
+        (rove:ok (equalp expected (subseq buffer 0 end)))
+        (rove:ok (string= value (decode-query-sort-spill-item buffer end)))))))
+
+(rove:deftest sort-spill-compact-array-and-inet
+  (let* ((buffer (make-query-sort-spill-buffer))
+         (array (make-sql-array :element-type-id :inet :dimensions '(1 3) :lower-bounds '(-2 0)
+                                :elements (vector (sql-cast-value "10.0.0.1/8" :text :inet -1) +null+
+                                                  (sql-cast-value "2001:db8::1/64" :text :inet -1))))
+         (end (encode-query-sort-spill-item array buffer)))
+    (rove:ok end)
+    (let ((decoded (decode-query-sort-spill-item buffer end)))
+      (fill buffer 0)
+      (rove:ok (equalp array decoded))
+      (rove:ok (equal '(-2 0) (sql-array-lower-bounds decoded))))
+    (let ((end (encode-query-sort-spill-item array buffer)))
+      (rove:ok (rove:signals (decode-query-sort-spill-item buffer (1- end)) 'error)))))
+
+(rove:deftest address-hash-keys-survive-compact-and-general-replay
+  (let* ((buffer (make-query-sort-spill-buffer))
+         (uuid (sql-uuid-input "00112233-4455-6677-8899-aabbccddeeff"))
+         (inet (sql-cast-value "::ffff:192.0.2.129/120" :text :inet -1))
+         (end (encode-query-sort-spill-item (vector inet uuid) buffer)))
+    (rove:ok end)
+    (rove:ok (rove:signals (decode-query-sort-spill-item buffer (1- end)) 'error))
+    (rove:ok (rove:signals (make-query-spill-inet (sql-inet-parts inet) 129) 'error))
+    (let ((decoded (decode-query-sort-spill-item buffer end)))
+      (fill buffer 0)
+      (rove:ok (hash-join-keys-equal-p (vector inet uuid) decoded #(0 1) #(0 1) #(:inet :uuid)))
+      (rove:ok (= (hash-join-row-hash (vector inet uuid) #(0 1) #(:inet :uuid))
+                  (hash-join-row-hash decoded #(0 1) #(:inet :uuid)))))
+    (let* ((encoded (with-output-to-string (stream)
+                      (query-spill-write-value stream (cons uuid inet))))
+           (*read-eval* nil)
+           (*readtable* *query-spill-readtable*)
+           (decoded (query-spill-decode (read-from-string encoded))))
+      (rove:ok (zerop (sql-uuid-compare uuid (car decoded))))
+      (rove:ok (zerop (compare-sql-inet inet (cdr decoded))))
+      (rove:ok (= (analyze-statistics-value-hash inet)
+                  (analyze-statistics-value-hash (cdr decoded)))))))
+
+(rove:deftest singleton-address-hash-spill-records
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (padding (- +hash-spill-buffer-bytes+ 4))
+        (cases (list (list (sql-cast-value "192.0.2.129/0" :text :inet -1) +hash-spill-inet4-tag+ 10)
+                     (list (sql-cast-value "::ffff:192.0.2.129/120" :text :inet -1) +hash-spill-inet6-tag+ 22)
+                     (list (sql-uuid-input "00112233-4455-6677-8899-aabbccddeeff") +hash-spill-uuid-tag+ 21))))
+    (with-query-temp-files
+      (multiple-value-bind (path output) (open-query-temp-output nil t)
+        (write-string (make-string padding :initial-element #\a) output)
+        (dolist (entry cases)
+          (query-spill-write-record output (list (vector (first entry)) nil (vector #x89abcdef))))
+        ;; Supply the complete UUID and omit its source identity.
+        (let ((state (hash-spill-state output)))
+          (hash-spill-write-octet output state +hash-spill-uuid-tag+)
+          (hash-spill-write-bytes output state (sql-uuid-bytes (first (third cases))) 0 +sql-uuid-size+))
+        (finish-query-temp-stream output t)
+        (let ((input (open-query-temp-input path nil t)))
+          (file-position input padding)
+          (dolist (entry cases)
+            (destructuring-bind (key tag bytes) entry
+              (let ((start (file-position input)))
+                (rove:ok (= (char-code (read-char input)) tag))
+                (file-position input start)
+                (destructuring-bind (row origins source) (query-spill-read-record input)
+                  (rove:ok (zerop (compare-3way key (aref row 0))))
+                  (rove:ok (null origins))
+                  (rove:ok (equalp source #(#x89abcdef))))
+                (rove:ok (= (- (file-position input) start) bytes)))))
+          (rove:ok (rove:signals (query-spill-read-record input) 'error))
+          (finish-query-temp-stream input t))))))
+
+(rove:deftest singleton-inet-hash-spill-accepts-adjustable-addresses
+  (let* ((*query-temp-directory* (uiop:temporary-directory))
+         (address (make-array 4 :element-type '(unsigned-byte 8) :adjustable t
+                                :initial-contents '(192 0 2 129)))
+         (key (pg.sql-types::make-sql-inet :address address :prefix 24)))
+    (with-query-temp-files
+      (multiple-value-bind (path output) (open-query-temp-output nil t)
+        (query-spill-write-record output (list (vector key) nil (vector #x89abcdef)))
+        (finish-query-temp-stream output t)
+        (let ((input (open-query-temp-input path nil t)))
+          (rove:ok (= (char-code (read-char input)) +hash-spill-compact-tag+))
+          (file-position input 0)
+          (destructuring-bind (row origins source) (query-spill-read-record input)
+            (rove:ok (zerop (compare-sql-inet key (aref row 0))))
+            (rove:ok (null origins))
+            (rove:ok (equalp source #(#x89abcdef))))
+          (rove:ok (eq (query-spill-read-record input) +query-spill-eof+))
+          (finish-query-temp-stream input t))))))
+
+(rove:deftest detached-index-tid-stream-reads-compact-chunks-and-stops
+  (let* ((directory (merge-pathnames
+                     (format nil "pg-tid-spool-~d-~d/" (sb-posix:getpid) (random 1000000))
+                     (uiop:temporary-directory)))
+         (*query-temp-directory* directory)
+         (first (make-array 12 :element-type '(unsigned-byte 8)))
+         (last (make-array 6 :element-type '(unsigned-byte 8)))
+         (seen nil))
+    (ensure-directories-exist directory)
+    (unwind-protect
+         (with-query-temp-files
+           (let ((spool (make-compact-query-row-spool 1)))
+             (unwind-protect
+                  (progn
+                    (page-set-u32 first 0 42)
+                    (page-set-u16 first 4 5)
+                    (page-set-u32 first 6 65536)
+                    (page-set-u16 first 10 7)
+                    (page-set-u32 last 0 65536)
+                    (page-set-u16 last 4 8)
+                    (query-row-spool-append spool first)
+                    (query-row-spool-append spool last)
+                    (query-row-spool-seal spool)
+                    (rove:ok (probe-file (query-row-spool-pathname spool)))
+                    (let ((scan (make-select-index-scan :spool spool)))
+                      (rove:ok (eq :stop
+                                   (stream-select-index-cursor
+                                    scan (lambda (tid)
+                                           (push tid seen)
+                                           (when (= (length seen) 2) :stop)))))
+                      (rove:ok (equal (nreverse seen) '((42 . 5) (65536 . 7))))
+                      (setf seen nil)
+                      (stream-select-index-cursor scan (lambda (tid) (push tid seen)))
+                      (rove:ok (equal (nreverse seen) '((42 . 5) (65536 . 7) (65536 . 8))))))
+               (close-query-row-spool spool))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest materialized-routine-set-transfers-owned-memory-rows
+  (let* ((first (copy-seq "first"))
+         (second (copy-seq "second"))
+         (reader (materialize-routine-set
+                  (lambda (receive)
+                    (funcall receive first)
+                    (funcall receive +null+)
+                    (funcall receive second)))))
+    (unwind-protect
+         (progn
+           (rove:ok (equal (multiple-value-list (sql-iterator-next reader)) (list first t)))
+           (rove:ok (equal (multiple-value-list (sql-iterator-next reader)) (list +null+ t)))
+           (multiple-value-bind (value present) (sql-iterator-next reader)
+             (rove:ok (and present (eq value second))))
+           (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+      (close-sql-iterator reader))))
+
+(rove:deftest compact-query-row-spool-mixes-frame-formats
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (*statement-resource-usage* (make-statement-resource-usage)))
+    (with-query-temp-files
+      (let* ((spool (make-compact-query-row-spool 1))
+             (bytes (make-array 3 :element-type '(unsigned-byte 8)
+                                  :initial-contents '(0 128 255)))
+             (rows (list (vector (make-string 127 :initial-element #\x))
+                         (vector bytes #x7fffffffffffffff)
+                         (vector (make-string +query-sort-spill-buffer-size+
+                                              :initial-element #\x))
+                         (vector "東京" +null+)))
+             (store nil))
+        (unwind-protect
+             (progn
+               (dolist (row rows) (query-row-spool-append spool row))
+               (rove:ok (query-row-spool-pathname spool))
+               (query-row-spool-seal spool)
+               (setf store (adopt-sealed-query-row-spool spool))
+               (let ((reader (make-query-replay-reader store)))
+                 (dolist (row rows)
+                   (multiple-value-bind (decoded present) (sql-iterator-next reader)
+                     (rove:ok (and present (equalp row decoded)))
+                     (when (eq row (first rows))
+                       (rove:ok (typep (svref decoded 0) 'simple-base-string)))))
+                 (rove:ok (not (nth-value 1 (sql-iterator-next reader))))
+                 (with-open-file (stream (query-row-spool-pathname spool)
+                                         :element-type '(unsigned-byte 8))
+                   (rove:ok (= (file-length stream)
+                               (statement-resource-usage-spill-read-bytes *statement-resource-usage*))))))
+          (if store (close-query-replay-store store) (close-query-row-spool spool)))
+        (rove:ok (not (probe-file (query-row-spool-pathname spool))))))))
+
+(rove:deftest sealed-replay-borrow-keeps-default-ownership
+  (let* ((spool (make-compact-query-row-spool 4096))
+         (row (vector (copy-seq "mutable")))
+         (store nil))
+    (unwind-protect
+         (progn
+           (query-row-spool-append spool row)
+           (query-row-spool-seal spool)
+           (setf store (adopt-sealed-query-row-spool spool))
+           (let* ((borrowed (sql-iterator-next (make-query-replay-reader store :borrow-memory-p t)))
+                  (owned (sql-iterator-next (make-query-replay-reader store))))
+             (rove:ok (eq borrowed row))
+             (rove:ok (and (equalp owned row) (not (eq owned row))))
+             (setf (char (aref owned 0) 0) #\M)
+             (rove:ok (string= (aref borrowed 0) "mutable"))))
+      (when store (close-query-replay-store store))))
+  (let ((store (make-query-replay-store nil)))
+    (unwind-protect
+         (rove:ok (rove:signals (make-query-replay-reader store :borrow-memory-p t) 'error))
+      (close-query-replay-store store))))
+
+(rove:deftest compact-row-spool-charges-base-strings-by-storage-width
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let ((ascii (make-compact-query-row-spool (* 192 1024)))
+            (unicode (make-compact-query-row-spool (* 192 1024))))
+        (unwind-protect
+             (progn
+               (dotimes (index 512)
+                 (query-row-spool-append ascii
+                   (vector (make-string 127 :element-type 'base-char :initial-element #\x) index))
+                 (query-row-spool-append unicode
+                   (vector (make-string 127 :element-type 'character :initial-element #\猫) index)))
+               (rove:ok (null (query-row-spool-pathname ascii)))
+               (rove:ok (query-row-spool-pathname unicode))
+               (let ((expected (loop for index below 512 collect index)))
+                 (dolist (spool (list ascii unicode))
+                   (query-row-spool-seal spool)
+                   (let ((indices nil))
+                     (map-query-row-spool spool
+                       (lambda (row index)
+                         (declare (ignore index))
+                         (push (aref row 1) indices)))
+                     (rove:ok (equal expected (nreverse indices)))))))
+          (close-query-row-spool ascii)
+          (close-query-row-spool unicode))))))
+
+(rove:deftest compact-spool-retains-narrow-fetch-at-64-kib
+  (with-query-temp-files
+    (let ((spool (make-compact-query-row-spool (* 64 1024)))
+          (store nil))
+      (unwind-protect
+           (progn
+             (dotimes (i 512) (query-row-spool-append spool (vector i)))
+             (rove:ok (null (query-row-spool-pathname spool)))
+             (query-row-spool-seal spool)
+             (setf store (adopt-sealed-query-row-spool spool))
+             (let ((reader (make-query-replay-reader store :borrow-memory-p t)))
+               (rove:ok (loop for i below 512
+                              always (multiple-value-bind (row present) (sql-iterator-next reader)
+                                       (and present (= i (aref row 0))))))
+               (rove:ok (not (nth-value 1 (sql-iterator-next reader))))))
+        (if store (close-query-replay-store store) (close-query-row-spool spool))))))
+
+(rove:deftest spool-enters-destination-scope-when-it-spills
+  (let ((*query-temp-file-limit-bytes* nil)
+        (*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let ((producer *query-temp-cleanup-owner*)
+            (destination (make-private-query-temp-scope-owner nil))
+            (spool (make-compact-query-row-spool 150))
+            (path nil))
+        (unwind-protect
+             (progn
+               (query-row-spool-append spool #(1) #'query-row-spool-spill destination)
+               (rove:ok (null (query-row-spool-pathname spool)))
+               (rove:ok (query-temp-cleanup-owner-unused-private-p destination))
+               (query-row-spool-append spool #(2) #'query-row-spool-spill destination)
+               (setf path (query-row-spool-pathname spool))
+               (rove:ok (and path (probe-file path)))
+               (rove:ok (null (query-temp-cleanup-owner-entries producer)))
+               (rove:ok (not (null (query-temp-cleanup-owner-entries destination))))
+               (query-row-spool-append spool #(3) #'query-row-spool-spill destination)
+               (call-with-query-temp-owner destination (lambda () (query-row-spool-seal spool)) nil)
+               (rove:ok (= (query-row-spool-count spool) 3)))
+          (close-query-temp-owner destination))
+        (rove:ok (and path (not (probe-file path))))))))
+
 (rove:deftest hash-spill-mixed-records
     (let ((*query-temp-directory* (uiop:temporary-directory)))
       (with-query-temp-files
@@ -30,6 +378,12 @@
           (let ((records (list (list #(-2147483648) nil #(4294967295))
                                (list #(-9223372036854775808) nil #(4294967295))
                                (list #("東京") nil #(17))
+                               ;; This binary frame crosses the 512-byte I/O buffer boundary.
+                               (list (vector (make-string 180 :initial-element (code-char #x1f642)))
+                                     nil #(30))
+                               ;; The large record uses the general reader between binary frames.
+                               (list (vector (make-string 600 :initial-element #\λ)) nil #(31))
+                               (list #("γειά") nil #(32))
                                (list #(9223372036854775807) nil #(0))
                                (list #(2147483647) nil #(0)))))
             (dolist (record records) (query-spill-write-record output record))
@@ -39,7 +393,11 @@
               (rove:ok (= 9 (file-position input)))
               (rove:ok (equalp (second records) (query-spill-read-record input)))
               (rove:ok (= 22 (file-position input)))
-              (dolist (record (cddr records))
+              (rove:ok (equalp (third records) (query-spill-read-record input)))
+              (rove:ok (= 50 (file-position input)))
+              (rove:ok (equalp (fourth records) (query-spill-read-record input)))
+              (rove:ok (= 792 (file-position input)))
+              (dolist (record (cddddr records))
                 (rove:ok (equalp record (query-spill-read-record input))))
               (rove:ok (eq +query-spill-eof+ (query-spill-read-record input)))))))))
 
@@ -104,6 +462,221 @@
             (close-sql-iterator iterator))))
       (rove:ok (equal actual '((7 100)))
                "a single heavily skewed group stays in one bounded hash state")))
+
+(rove:deftest hash-aggregate-partitions-use-the-grouping-datum
+  (dolist (type '(:int4 :int8 :xid :varchar))
+    (let ((partitions
+            (loop for index below 128
+                  for value = (if (eq type :varchar)
+                                  (format nil "~127,'0d" index)
+                                  (* index 65536))
+                  collect (hash-aggregate-partition-index
+                           (list (sql-group-value-key value type)) 1))))
+      (rove:ok (> (length (remove-duplicates partitions)) 1) type))))
+
+(rove:deftest set-operation-hash-counts-survive-overflow
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (dolist (configuration (list (list (* 64 1024) 0)
+                                   (list 1 0)
+                                   (list 1 +hash-aggregate-max-partition-depth+)))
+        (destructuring-bind (budget depth) configuration
+          (let* ((row (vector 0 0))
+                 (source (lambda (emit)
+                           (dotimes (arm 2)
+                             (dotimes (key 12)
+                               (setf (aref row 0) key (aref row 1) arm)
+                               (dotimes (i (+ arm (mod key 3) 1))
+                                 (funcall emit row))))))
+                 (groups (make-hash-aggregate-batch-iterator
+                          source '((:col 1 :type :xid)) 2 budget depth :count-slot 1))
+                 (results nil))
+            (unwind-protect
+                 (map-sql-iterator groups (lambda (group) (push group results)))
+              (close-sql-iterator groups))
+            (rove:ok (equalp (sort results #'< :key (lambda (group) (aref group 0)))
+                             (loop for key below 12
+                                   collect (vector key (+ (mod key 3) 1) (+ (mod key 3) 2))))
+                     configuration)))))))
+
+(rove:deftest hash-batches-retain-first-representative-through-spill
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (dolist (configuration (list (list (* 64 1024) 0)
+                                   (list 1 0)
+                                   (list 1 +hash-aggregate-max-partition-depth+)))
+        (destructuring-bind (budget depth) configuration
+          (let* ((row (vector 0 (vector 0 0)))
+                 (source (lambda (emit)
+                           (dotimes (pass 2)
+                             (dotimes (key 12)
+                               (setf (aref row 0) key
+                                     (aref (aref row 1) 0) key
+                                     (aref (aref row 1) 1) pass)
+                               (funcall emit row)))))
+                 (input (make-hash-aggregate-batch-iterator
+                         source '((:col 1 :type :int4)) nil budget depth))
+                 (winners nil))
+            (unwind-protect
+                 (map-sql-iterator input (lambda (winner) (push winner winners)))
+              (close-sql-iterator input))
+            (rove:ok (equalp (sort winners #'< :key (lambda (item) (aref item 0)))
+                             (loop for key below 12 collect (vector key (vector key 0)))))
+                   configuration))))))
+
+(rove:deftest compact-replay-bookmarks-cross-multibyte-fallback
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let* ((store (make-query-replay-store nil 1 nil t))
+             (spool (query-replay-store-spool store))
+             (wide (vector (make-string 2100 :initial-element (code-char #x6f22)))))
+        (unwind-protect
+             (progn
+               (dolist (row (list #(1) wide #(3)))
+                 (append-query-replay-row store row nil nil))
+               (query-row-spool-seal spool)
+               (setf (query-replay-store-eof-p store) t)
+               (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+                 (rove:ok (equalp (sql-iterator-next reader) #(1)))
+                 (let ((before-wide (funcall position)))
+                   (rove:ok (equalp (sql-iterator-next reader) wide))
+                   (let ((after-wide (funcall position)))
+                     (multiple-value-bind (replay restore) (make-query-replay-reader store :bookmark-p t)
+                       (funcall restore after-wide)
+                       (rove:ok (equalp (sql-iterator-next replay) #(3)))
+                       (funcall restore before-wide)
+                       (rove:ok (equalp (sql-iterator-next replay) wide))
+                       (rove:ok (equalp (sql-iterator-next replay) #(3)))
+                       (rove:ok (not (nth-value 1 (sql-iterator-next replay)))))))))
+          (close-query-replay-store store))
+        (rove:ok (not (probe-file (query-row-spool-pathname spool))))))))
+
+(rove:deftest indexed-replay-bookmarks-survive-spill-and-further-appends
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let* ((store (make-query-replay-store nil 1024 nil t t))
+             (spool (query-replay-store-spool store))
+             (wide (vector (make-string 2100 :initial-element (code-char #x6f22))))
+             (pathname nil))
+        (unwind-protect
+             (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+               (append-query-replay-row store #(1) nil nil)
+               (append-query-replay-row store #(2) nil nil)
+               (rove:ok (null (query-row-spool-index-pathname spool)))
+               (let ((first-row (funcall position)))
+                 (rove:ok (equalp (sql-iterator-next reader) #(1)))
+                 (let ((second-row (funcall position)))
+                   (append-query-replay-row store wide nil nil)
+                   (setf pathname (query-row-spool-index-pathname spool))
+                   (rove:ok (probe-file pathname))
+                   (rove:ok (equalp (sql-iterator-next reader) #(2)))
+                   (let ((third-row (funcall position)))
+                     (multiple-value-bind (other restore) (make-query-replay-reader store :bookmark-p t)
+                       (funcall restore third-row)
+                       (rove:ok (equalp (sql-iterator-next other) wide))
+                       (funcall restore first-row)
+                       (rove:ok (equalp (sql-iterator-next other) #(1))))
+                     (append-query-replay-row store #(4) nil nil)
+                     (query-row-spool-seal spool)
+                     (setf (query-replay-store-eof-p store) t)
+                     (funcall position (cons 3 nil))
+                     (rove:ok (equalp (sql-iterator-next reader) #(4)))
+                     (funcall position second-row)
+                     (rove:ok (equalp (sql-iterator-next reader) #(2)))
+                     (rove:ok (equalp (sql-iterator-next reader) wide))
+                     (rove:ok (equalp (sql-iterator-next reader) #(4)))))))
+          (close-query-replay-store store))
+        (rove:ok (not (probe-file pathname)))
+        (rove:ok (not (probe-file (query-row-spool-pathname spool))))))))
+
+(rove:deftest indexed-replay-forward-seek-pulls-only-through-target
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (pulls 0))
+    (with-query-temp-files
+      (let ((store (make-query-replay-store
+                    (make-sql-iterator
+                     (lambda ()
+                       (incf pulls)
+                       (when (<= pulls 8) (values (vector pulls) t))))
+                    1 nil t t)))
+        (unwind-protect
+             (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+               (funcall position (cons 4 nil))
+               (rove:ok (equalp (sql-iterator-next reader) #(5)))
+               (rove:ok (= pulls 5))
+               (funcall position (cons 1 nil))
+               (rove:ok (equalp (sql-iterator-next reader) #(2)))
+               (rove:ok (= pulls 5))
+               (funcall position (cons 12 nil))
+               (rove:ok (not (nth-value 1 (sql-iterator-next reader))))
+               (rove:ok (= pulls 9))
+               (funcall position (cons 7 nil))
+               (rove:ok (equalp (sql-iterator-next reader) #(8)))
+               (rove:ok (= pulls 9)))
+          (close-query-replay-store store))))))
+
+(rove:deftest indexed-replay-offset-quota-failure-releases-both-files
+  (let ((*query-temp-file-limit-bytes* nil)
+        (*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (let* ((unindexed (make-query-replay-store nil 1 nil t))
+             (row #(42))
+             (record-bytes
+               (unwind-protect
+                    (progn
+                      (append-query-replay-row unindexed row nil nil)
+                      (query-temp-quota-used-bytes *query-temp-quota*))
+                 (close-query-replay-store unindexed)))
+             (indexed (make-query-replay-store nil 1 nil t t))
+             (spool (query-replay-store-spool indexed))
+             (data-path nil)
+             (index-path nil))
+        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
+        (setf (query-temp-quota-limit *query-temp-quota*) record-bytes)
+        (unwind-protect
+             (progn
+               (rove:ok (equal "53400"
+                               (handler-case (append-query-replay-row indexed row nil nil)
+                                 (pg-error (condition) (pg-error-sqlstate condition)))))
+               (setf data-path (query-row-spool-pathname spool)
+                     index-path (query-row-spool-index-pathname spool))
+               (rove:ok (and (probe-file data-path) (probe-file index-path)))
+               (rove:ok (= (query-temp-quota-used-bytes *query-temp-quota*) record-bytes))
+               (rove:ok (zerop (query-row-spool-count spool))))
+          (close-query-replay-store indexed))
+        (rove:ok (not (probe-file data-path)))
+        (rove:ok (not (probe-file index-path)))
+        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
+
+(rove:deftest replay-append-owns-buffered-and-spilled-inputs
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (with-query-temp-files
+      (dolist (compact-p '(nil t))
+        (dolist (limit '(1 100000))
+          (let* ((store (make-query-replay-store nil limit nil compact-p))
+                 (spool (query-replay-store-spool store))
+                 (payload (make-string 5000 :initial-element #\x))
+                 (row (vector payload))
+                 (presence (vector 1)))
+            (unwind-protect
+                 (progn
+                   (append-query-replay-row store row nil presence)
+                   (setf (char payload 0) #\y (aref presence 0) 2)
+                   (append-query-replay-row store row nil presence)
+                   (setf (char payload 0) #\z (aref presence 0) 3)
+                   (rove:ok (eq (= limit 1) (not (null (query-row-spool-pathname spool)))))
+                   (query-row-spool-seal spool)
+                   (setf (query-replay-store-eof-p store) t)
+                   (let ((reader (make-query-replay-reader store)))
+                     (loop for character in '(#\x #\y) for ordinal from 1
+                           do (multiple-value-bind (decoded present origins toast decoded-presence)
+                                  (sql-iterator-next reader)
+                                (declare (ignore origins toast))
+                                (rove:ok (and present (= (length (aref decoded 0)) 5000)
+                                              (char= (char (aref decoded 0) 0) character)
+                                              (equalp decoded-presence (vector ordinal))))))
+                     (rove:ok (not (nth-value 1 (sql-iterator-next reader))))))
+              (close-query-replay-store store))))))))
 
 (rove:deftest replay-readers-preserve-independent-row-presence
     (let ((*query-temp-directory* (uiop:temporary-directory)))
@@ -248,6 +821,36 @@
              (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
         (close-sql-iterator iterator))))
 
+(rove:deftest terminal-column-projection-retains-owned-values-across-pulls
+  (let* ((column (make-pg-column :type :int4))
+         (table (make-pg-class :oid 42 :name "wire" :columns (vector column column)))
+         (source (list :name "r" :table table
+                       :row-source (lambda () (list (vector 1 +null+) #(2 17)))))
+         (relations (list source))
+         (node '(:project ((:expr (:col 2 :type :int4) :type :int4))
+                          (:seq-scan 0 42)))
+         (slot (terminal-wire-column-slot node))
+         (*datum-origin-capture* nil)
+         (iterator (make-terminal-wire-column-iterator node relations slot)))
+    (unwind-protect
+         (progn
+           (rove:ok (eql slot 1))
+           (multiple-value-bind (first found) (sql-iterator-next iterator)
+             (rove:ok found)
+             (multiple-value-bind (second found) (sql-iterator-next iterator)
+               (rove:ok found)
+               (rove:ok (and (simple-vector-p first) (= (length first) 1)
+                             (eq (aref first 0) +null+)))
+               (rove:ok (equalp second #(17)))))
+           (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+           (rove:ok (null (terminal-wire-column-slot
+                           '(:project ((:expr (:col 1)) (:expr (:col 2)))
+                                      (:seq-scan 0 42)))))
+           (rove:ok (null (terminal-wire-column-slot
+                           '(:project ((:expr (:const 7 :type :int4)))
+                                      (:seq-scan 0 42))))))
+      (close-sql-iterator iterator))))
+
 (rove:deftest outer-whole-row-evaluation-restores-frame-presence
     (let* ((*query-row-presence* #(41))
            (environment (vector +null+))
@@ -317,6 +920,33 @@
                  (cl-spec:check-function 'sql-to-json :trials 100 :seed 42))))
       (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
   (unit-check-property 'json-text-rendering-retains-unicode))
+
+(rove:deftest scroll-spool-visits-rows-in-both-directions
+  (let ((*query-temp-directory* (uiop:temporary-directory)))
+    (dolist (memory '(96 100000))
+      (with-query-temp-files ()
+        (let ((spool (make-query-row-spool memory nil t))
+              (long-row (vector (make-string 200 :initial-element #\é)))
+              (escaped-row (vector (format nil "first~%\"\\last") "")))
+          (unwind-protect
+               (flet ((range (start end)
+                        (let ((rows nil))
+                          (map-query-scroll-spool-range spool start end
+                                                       (lambda (row) (push row rows)))
+                          (nreverse rows))))
+                 (query-row-spool-append spool #(1))
+                 (query-row-spool-append spool long-row)
+                 (rove:ok (equalp (range 1 0) (list long-row #(1))))
+                 (query-row-spool-append spool escaped-row)
+                 (rove:ok (equalp (range 0 2) (list #(1) long-row escaped-row)))
+                 (query-row-spool-seal spool)
+                 (rove:ok (equalp (range 2 1) (list escaped-row long-row)))
+                 (when (= memory 96)
+                   (rove:ok (= (query-row-spool-scroll-anchor-index spool) 1))
+                   (rove:ok (plusp (query-row-spool-scroll-anchor-offset spool))))
+                 (rove:ok (equalp (range 1 1) (list long-row)))
+                 (rove:ok (eql (not (null (query-row-spool-pathname spool))) (= memory 96))))
+            (close-query-row-spool spool)))))))
 
 (rove:deftest spool-prefix-reading-keeps-transition-appendable
     (let ((*query-temp-directory* (uiop:temporary-directory)))
@@ -610,6 +1240,39 @@
                  (rove:ok (equalp (nreverse rows)
                                   '(#("{\"id\":null}" 1) #("{\"id\":null}" 2)))))))
         (setf (symbol-function 'make-sql-set-function-iterator) original))))
+
+(rove:deftest external-sort-publishes-reader-before-enabling-interrupts
+  (let* ((directory (merge-pathnames (format nil "pg-sort-handoff-~a/" (gensym))
+                                     (uiop:temporary-directory)))
+         (*query-temp-directory* directory)
+         (order '(((:col 1 :type :int4) . nil))))
+    (ensure-directories-exist directory)
+    (unwind-protect
+         (loop for (expected-method . keys) in '((:external-runs 1 2) (:external-merge 1 1))
+               do
+           (with-query-temp-files ()
+             (let ((buffer (make-query-sort-run-buffer :order order :memory-limit 1))
+                   (published nil)
+                   (interrupts-enabled nil))
+               (unwind-protect
+                    (progn
+                      (loop for key in keys for sequence from 0
+                            do (offer-query-sort-run-item
+                                buffer (make-query-sort-item sequence (vector key) (vector key)) 32))
+                      (rove:ok (= 2 (length (uiop:directory-files directory))))
+                      (multiple-value-bind (reader method)
+                          (finish-query-sort-run-buffer
+                           buffer nil nil
+                           (lambda (reader)
+                             (setf published reader interrupts-enabled sb-sys:*interrupts-enabled*)))
+                        (rove:ok (eq published reader))
+                        (rove:ok (not interrupts-enabled))
+                        (rove:ok (eq method expected-method)))
+                      (rove:ok (null (query-sort-run-buffer-runs buffer))))
+                 (when published (close-sql-iterator published))
+                 (close-query-sort-run-buffer buffer))
+               (rove:ok (null (uiop:directory-files directory))))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest test-query-temp-fd-scope-macro-expansion-protects-cleanup
     (let* ((expansion (macroexpand-1 '(with-query-temp-fd (fd nil) :body)))

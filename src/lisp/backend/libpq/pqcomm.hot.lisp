@@ -21,12 +21,33 @@
   (loop for index fixnum from start below end
         always (< (aref bytes index) 128)))
 
+#+(and x86-64 sb-unicode)
+(defun %copy-ascii-byte-span (source source-start destination destination-start size)
+  "Copy a checked nonoverlapping span between octets and Unicode SBCL base strings.
+Only the supplied span is touched. x86-64 permits unaligned word access."
+  (declare (type (or simple-base-string (simple-array (unsigned-byte 8) (*))) source destination)
+           (type fixnum source-start destination-start size))
+  (sb-sys:with-pinned-objects (source destination)
+    (let ((input (sb-sys:vector-sap source))
+          (output (sb-sys:vector-sap destination)))
+      (loop for index fixnum from 0 below (- size 7) by 8
+            do (setf (sb-sys:sap-ref-64 output (the fixnum (+ destination-start index)))
+                     (sb-sys:sap-ref-64 input (the fixnum (+ source-start index))))
+            finally
+               (loop for tail fixnum from index below size
+                     do (setf (sb-sys:sap-ref-8 output (the fixnum (+ destination-start tail)))
+                              (sb-sys:sap-ref-8 input (the fixnum (+ source-start tail)))))))))
+
 (defun %octet-span-copy-ascii (bytes start end output)
   "Copy a stable, validated ASCII span into a preallocated simple string."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end))
   (etypecase output
     (simple-base-string
+     #+(and x86-64 sb-unicode)
+     (when (>= (- end start) 16)
+       (%copy-ascii-byte-span bytes start output 0 (- end start))
+       (return-from %octet-span-copy-ascii output))
      (loop for index fixnum from start below end
            for destination fixnum from 0
            do (setf (aref output destination) (code-char (aref bytes index)))))
@@ -35,6 +56,151 @@
            for destination fixnum from 0
            do (setf (aref output destination) (code-char (aref bytes index))))))
   output)
+
+(defun try-copy-ascii-string-to-octets (string buffer start limit)
+  "Copy an ASCII prefix and return the end, or NIL and the first non-ASCII character index."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start limit))
+  (let ((end (+ start (length string))))
+    (when (<= end limit)
+      (flet ((copy-ascii (string)
+               (loop for index fixnum from start below end
+                     for offset fixnum from 0
+                     for code = (char-code (char string offset))
+                     when (> code 127)
+                       do (return-from try-copy-ascii-string-to-octets (values nil offset))
+                     do (setf (aref buffer index) code))))
+        (declare (inline copy-ascii))
+        (etypecase string
+          (simple-base-string
+           #+(and x86-64 sb-unicode)
+           (when (>= (- end start) 16)
+             (%copy-ascii-byte-span string 0 buffer start (- end start))
+             (return-from try-copy-ascii-string-to-octets end))
+           (copy-ascii string))
+          ((simple-array character (*)) (copy-ascii string))
+          (string (copy-ascii string))))
+      end)))
+
+(defun try-copy-utf8-string-to-octets (string buffer start limit)
+  "Encode STRING into private scratch and return its end, or NIL for the general encoder."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start limit)
+           (optimize (speed 3) (safety 1)))
+  (multiple-value-bind (end first-wide) (try-copy-ascii-string-to-octets string buffer start limit)
+    (when end (return-from try-copy-utf8-string-to-octets end))
+    (unless first-wide (return-from try-copy-utf8-string-to-octets nil))
+    (flet ((encode-rest (string check-capacity-p)
+             (let ((position (+ start first-wide)))
+               (declare (type fixnum position))
+               (loop for index fixnum from first-wide below (length string)
+                     for code fixnum = (char-code (char string index))
+                     for width fixnum = (cond ((< code #x80) 1) ((< code #x800) 2)
+                                             ((< code #x10000) 3) (t 4))
+                     do (when (or (and check-capacity-p (> (+ position width) limit))
+                                  (<= #xd800 code #xdfff) (> code #x10ffff))
+                          (return-from try-copy-utf8-string-to-octets nil))
+                        (ecase width
+                          (1 (setf (aref buffer position) code))
+                          (2 (setf (aref buffer position) (logior #xc0 (ash code -6))
+                                   (aref buffer (+ position 1)) (logior #x80 (ldb (byte 6 0) code))))
+                          (3 (setf (aref buffer position) (logior #xe0 (ash code -12))
+                                   (aref buffer (+ position 1)) (logior #x80 (ldb (byte 6 6) code))
+                                   (aref buffer (+ position 2)) (logior #x80 (ldb (byte 6 0) code))))
+                          (4 (setf (aref buffer position) (logior #xf0 (ash code -18))
+                                   (aref buffer (+ position 1)) (logior #x80 (ldb (byte 6 12) code))
+                                   (aref buffer (+ position 2)) (logior #x80 (ldb (byte 6 6) code))
+                                   (aref buffer (+ position 3)) (logior #x80 (ldb (byte 6 0) code)))))
+                        (incf position width))
+               position)))
+      (declare (inline encode-rest))
+      (typecase string
+        ((simple-array character (*))
+         ;; Four bytes per remaining character leave room for every scalar.
+         (if (<= (- (length string) first-wide) (ash (- limit (+ start first-wide)) -2))
+             (encode-rest string nil)
+             (encode-rest string t)))
+        (t (encode-rest string t))))))
+
+(defun %utf8-span-scalar-count (bytes start end)
+  "Count bytes outside the UTF-8 continuation range in a validated span."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (let ((count 0))
+    (declare (type fixnum count))
+    #+x86-64
+    (when (>= (- end start) 32)
+      (sb-sys:with-pinned-objects (bytes)
+        (let ((sap (sb-sys:vector-sap bytes))
+              (last-word (the fixnum (- end 8))))
+          (loop while (<= start last-word)
+                for word = (sb-sys:sap-ref-64 sap start)
+                ;; A byte is a continuation exactly when its high bits are 10.
+                for continuations = (logand #x8080808080808080 word
+                                            (lognot (ash (logand word #x4040404040404040) 1)))
+                do (incf count (- 8 (logcount continuations)))
+                   (incf start 8)))))
+    (loop for index fixnum from start below end
+          unless (= (logand (aref bytes index) #xc0) #x80)
+            do (incf count))
+    count))
+
+(declaim (inline %walk-short-utf8-octets))
+
+(defun %walk-short-utf8-octets (bytes start end output)
+  "Validate a bounded UTF-8 span, optionally writing its decoded scalars."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (type (or null (simple-array character (*))) output)
+           (optimize (speed 3) (safety 1)))
+  (let ((position start))
+    (declare (type fixnum position))
+    (flet ((digit ()
+             (when (>= position end) (return-from %walk-short-utf8-octets nil))
+             (let ((byte (aref bytes position)))
+               (incf position)
+               (unless (<= #x80 byte #xbf) (return-from %walk-short-utf8-octets nil))
+               (logand byte #x3f))))
+      (declare (inline digit))
+      (loop for count fixnum from 0
+            while (< position end)
+            for lead = (aref bytes position)
+            do (incf position)
+               (let ((code
+                       (cond ((<= lead #x7f) lead)
+                             ((<= #xc2 lead #xdf)
+                              (logior (ash (logand lead #x1f) 6) (digit)))
+                             ((<= #xe0 lead #xef)
+                              (let ((code (logior (ash (logand lead #xf) 12)
+                                                  (ash (digit) 6) (digit))))
+                                (if (or (< code #x800) (<= #xd800 code #xdfff))
+                                    (return-from %walk-short-utf8-octets nil) code)))
+                             ((<= #xf0 lead #xf4)
+                              (let ((code (logior (ash (logand lead 7) 18)
+                                                  (ash (digit) 12) (ash (digit) 6) (digit))))
+                                (if (<= #x10000 code #x10ffff) code
+                                    (return-from %walk-short-utf8-octets nil))))
+                             (t (return-from %walk-short-utf8-octets nil)))))
+                 (when output (setf (schar output count) (code-char code))))))
+    t))
+
+(defun %decode-short-utf8-octets (bytes start end)
+  "Decode a bounded UTF-8 span, returning NIL for malformed input."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 1)))
+  ;; Every output scalar starts at a byte outside the continuation range.
+  (let* ((size (%utf8-span-scalar-count bytes start end))
+         (output (make-string size :element-type 'character)))
+    (and (%walk-short-utf8-octets bytes start end output) output)))
+
+(defun copy-validated-utf8-span (bytes start end)
+  "Copy a structurally bounded UTF-8 span for terminal output."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (when (or (%octet-span-ascii-p bytes start end)
+            (%walk-short-utf8-octets bytes start end nil))
+    (subseq bytes start end)))
 
 (defun %string-span-utf8-size (string start end)
   "Count UTF-8 bytes without allocation, or return NIL for an invalid scalar.

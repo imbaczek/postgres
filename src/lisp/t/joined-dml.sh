@@ -7,6 +7,7 @@ PG_C_BINDIR=${PG_C_BINDIR:?set PG_C_BINDIR to the repository C PostgreSQL bin di
 PYTHON=${PYTHON:-python3}
 PORT=${PORT:-6722}
 REFERENCE_PORT=${REFERENCE_PORT:-6723}
+test_require_disk_space "${TMPDIR:-/tmp}"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-joined-dml.XXXXXX")
 NATIVE= C_RUNNING=
 cleanup() {

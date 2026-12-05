@@ -56,14 +56,9 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
      (heapam-scan relfilenode (pg-class-columns table) snapshot
                   (lambda (tuple)
                     (let* ((*toast-slice-current*
-                             (when (and *select-toast-slice-plan*
-                                        (eq table (car *select-toast-slice-plan*)))
-                               (loop for (expression . slot) in (cdr *select-toast-slice-plan*)
-                                     for value = (aref (htup-values tuple) (1- slot))
-                                     when (heap-external-varlena-p value)
-                                       collect (cons expression
-                                                     (list (pg-class-toast table) value snapshot
-                                                           (htup-values tuple))))))
+                             (and *select-toast-slice-plan*
+                                  (select-row-toast-slice-context *select-toast-slice-plan* table
+                                                                 (htup-values tuple) snapshot)))
                            (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
                       (let ((*select-toast-demand* nil)
                             (*select-toast-slice-plan* nil))
@@ -101,10 +96,12 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
 (defun make-select-result-row (environment where targets)
   "Apply WHERE before projecting ENVIRONMENT, retaining it for ORDER BY."
   (when (or (null where) (true-p (eval-expr where environment)))
-    (cons (map 'vector
-               (lambda (target)
-                 (eval-expr (getf target :expr) environment))
-               targets)
+    (cons (if (and (consp targets) (null (rest targets)))
+              (vector (eval-expr (getf (first targets) :expr) environment))
+              (map 'vector
+                   (lambda (target)
+                     (eval-expr (getf target :expr) environment))
+                   targets))
           environment)))
 
 (defun combine-select-join-environment (left right join)
@@ -142,7 +139,14 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
          (presence (cached-query-row-presence left-presence right-presence presence-cache))
          (*query-row-origins* origins)
          (*query-row-presence* presence))
-    (when (or qual-proven-p (true-p (eval-expr qual joined)))
+    (when (or qual-proven-p
+              (let ((prefix (getf join :qual-prefix-width)))
+                (if prefix
+                    (let ((*query-row-origins*
+                            (and origins (concatenate 'vector (make-array prefix :initial-element nil) origins))))
+                      (true-p (eval-expr qual (concatenate 'vector (make-array prefix :initial-element +null+)
+                                                         joined))))
+                    (true-p (eval-expr qual joined)))))
       (values joined origins presence))))
 
 (defun nested-loop-spool-memory (track-right-p)

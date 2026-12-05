@@ -157,8 +157,7 @@
   "Build JSON text or normalized JSONB, evaluating each argument once."
   (when variadic
     (let* ((array (car (last values))) (array-type (car (last types)))
-                                       (element-type (if (eq array-type :int2vector) :int2
-                                                         (sql-array-element-type array-type))))
+                                       (element-type (sql-array-argument-element-type array-type)))
       (unless element-type (ereport "42804" "VARIADIC argument must be an array"))
       (when (eq array +null+) (return-from sql-json-build +null+))
       (let ((elements (if (sql-array-p array) (sql-array-elements array) array)))

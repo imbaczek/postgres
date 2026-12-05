@@ -2,12 +2,13 @@
 set -eu
 BASE=$(cd "$(dirname "$0")/.." && pwd)
 PORT=${PORT:-5491}
-TMP=$(mktemp -d /tmp/pg-toast-dml.XXXXXX)
+. "$BASE/t/test-support.sh"
+test_require_disk_space "${TMPDIR:-/tmp}"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-toast-dml.XXXXXX")
 LOG="$TMP/server.log"
 SRV=
 READER=
 WRITER=
-. "$BASE/t/test-support.sh"
 test_debug_setup toast-dml "$PORT" "$TMP" "$LOG"
 cleanup() {
     exec 3>&-
@@ -328,7 +329,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/conflict-origin-waiter.ou
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/conflict-origin-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/conflict-origin-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/conflict-origin-wait.out"
 grep -Fq ':WAITING' "$TMP/conflict-origin-wait.out" || { cat "$TMP/conflict-origin-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -379,7 +380,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/scalar-epq-waiter.out") &
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/scalar-epq-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/scalar-epq-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/scalar-epq-wait.out"
 grep -Fq ':WAITING' "$TMP/scalar-epq-wait.out" || { cat "$TMP/scalar-epq-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -422,7 +423,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/from-epq-waiter.out") && 
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/from-epq-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/from-epq-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/from-epq-wait.out"
 grep -Fq ':WAITING' "$TMP/from-epq-wait.out" || { cat "$TMP/from-epq-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -673,7 +674,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/conflict-descriptor-waite
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/conflict-descriptor-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/conflict-descriptor-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/conflict-descriptor-wait.out"
 grep -Fq ':WAITING' "$TMP/conflict-descriptor-wait.out" || { cat "$TMP/conflict-descriptor-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -725,7 +726,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/descriptor-epq-waiter.out
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/descriptor-epq-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/descriptor-epq-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/descriptor-epq-wait.out"
 grep -Fq ':WAITING' "$TMP/descriptor-epq-wait.out" || { cat "$TMP/descriptor-epq-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -897,7 +898,8 @@ bytea_escape=$(printf '%s' '\000\\\177\200\377 A')
 [ "$(run -c "set bytea_output = escape; select '\\x005c7f80ff2041'::bytea")" = "$bytea_escape" ]
 [ "$(run -c "set bytea_output = escape; select '\\x005c7f80ff2041'::bytea::text")" = "$bytea_escape" ]
 [ "$(run -c "set bytea_output = escape; reset bytea_output; show bytea_output")" = hex ]
-[ "$(run -c "set bytea_output = escape; begin; set bytea_output = hex; rollback; show bytea_output")" = escape ]
+[ "$(run -c "set bytea_output = escape; begin; set bytea_output = hex; rollback; show bytea_output")" = hex ]
+[ "$(run -c "set bytea_output = escape" -c "begin; set bytea_output = hex; rollback; show bytea_output")" = escape ]
 [ "$(run -c "begin; set bytea_output = escape; commit; show bytea_output")" = escape ]
 [ "$(PGOPTIONS='-c bytea_output=escape' run -c "set bytea_output = hex; reset bytea_output; show bytea_output")" = escape ]
 if run -c 'set bytea_output = invalid' >/dev/null 2>&1; then
@@ -918,7 +920,7 @@ run -c "insert into toast_two_slices values (1, '\\x$binary_hex', '\\x$binary_he
 [ "$(run -c "select length(v || '\\x00'::bytea), length('\\xff'::bytea || v) from toast_bytes where id = 1")" = '3001|3001' ]
 [ "$(run -c "select v || '\\x00'::bytea = '\\x${binary_hex}00'::bytea from toast_bytes where id = 1")" = t ]
 # Count exact chunk lookups to distinguish a partial fetch from full detoasting.
-printf '%s\n(quit)\n' '(let ((original (symbol-function (quote btree-search-unlocked))) (counter (intern "*SLICE-LOOKUPS*"))) (setf (symbol-value counter) 0 (symbol-value (intern "*SLICE-LOOKUP-ORIGINAL*")) original) (setf (symbol-function (quote btree-search-unlocked)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/slice-install.out"
+printf '%s\n(quit)\n' '(let ((original (symbol-function (quote btree-search-unlocked))) (counter (intern "*SLICE-LOOKUPS*"))) (setf (symbol-value counter) 0 (symbol-value (intern "*SLICE-LOOKUP-ORIGINAL*")) original) (setf (symbol-function (quote btree-search-unlocked)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/slice-install.out"
 ! grep -q ';; error:' "$TMP/slice-install.out"
 [ "$(run -c 'select substr(v,100,20) from toast_bytes where id + 0 = 1')" = "\\x$(printf '%s' "$binary_hex" | cut -c 199-238)" ]
 [ "$(run -c 'select substring(v,1995,20) from toast_bytes where id + 0 = 1')" = "\\x$(printf '%s' "$binary_hex" | cut -c 3989-4028)" ]
@@ -932,7 +934,7 @@ printf '%s\n(quit)\n' '(let ((original (symbol-function (quote btree-search-unlo
 [ "$(run -c 'select substr(v,1,NULL) from toast_bytes where id + 0 = 1')" = '' ]
 [ "$(run -c 'select substr(v,1,-1) from toast_bytes where id + 0 = 0')" = '' ]
 [ "$(run -c 'select substr(v,1,-1) from toast_bytes limit 0')" = '' ]
-printf '%s\n(quit)\n' '(format t "LOOKUPS=~d~%" (symbol-value (intern "*SLICE-LOOKUPS*"))) (setf (symbol-function (quote btree-search-unlocked)) (symbol-value (intern "*SLICE-LOOKUP-ORIGINAL*")))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/slice-restore.out"
+printf '%s\n(quit)\n' '(format t "LOOKUPS=~d~%" (symbol-value (intern "*SLICE-LOOKUPS*"))) (setf (symbol-function (quote btree-search-unlocked)) (symbol-value (intern "*SLICE-LOOKUP-ORIGINAL*")))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/slice-restore.out"
 ! grep -q ';; error:' "$TMP/slice-restore.out"
 [ "$(awk -F= '/LOOKUPS=/{print $2}' "$TMP/slice-restore.out")" = 13 ]
 run -c "insert into toast_two_slices values (2, '\\x010203', NULL), (3, NULL, '\\x040506')" >/dev/null
@@ -1175,14 +1177,14 @@ run -c 'create table toast_reuse (id int primary key, marker int, v text)' >/dev
 run -c 'alter table toast_reuse alter column v set storage external' >/dev/null
 run -c "insert into toast_reuse values (1, 0, '$big')" >/dev/null
 reuse_pointer() {
-    printf '%s\n(quit)\n' '(let* ((db (gethash "postgres" (catalog-databases *catalog*))) (table (gethash "toast_reuse" (database-tables db))) (snapshot (make-snapshot 0)) (ids nil)) (heapam-scan (pg-class-relfilenode table) (pg-class-columns table) snapshot (lambda (tuple) (let ((value (aref (htup-values tuple) 2))) (unless (heap-external-varlena-p value) (error "value is not external")) (push (heap-external-varlena-value-id value) ids)))) (unless (= (length ids) 1) (error "unexpected visible row count")) (format t "VALUE-ID=~d~%" (first ids)))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-pointer.out"
+    printf '%s\n(quit)\n' '(let* ((db (gethash "postgres" (catalog-databases *catalog*))) (table (gethash "toast_reuse" (database-tables db))) (snapshot (make-snapshot 0)) (ids nil)) (heapam-scan (pg-class-relfilenode table) (pg-class-columns table) snapshot (lambda (tuple) (let ((value (aref (htup-values tuple) 2))) (unless (heap-external-varlena-p value) (error "value is not external")) (push (heap-external-varlena-value-id value) ids)))) (unless (= (length ids) 1) (error "unexpected visible row count")) (format t "VALUE-ID=~d~%" (first ids)))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-pointer.out"
     if grep -q ';; error:' "$TMP/reuse-pointer.out"; then cat "$TMP/reuse-pointer.out" >&2; exit 1; fi
     awk -F= '/VALUE-ID=/{print $2}' "$TMP/reuse-pointer.out"
 }
 original_pointer=$(reuse_pointer)
 [ -n "$original_pointer" ]
 toast_reuse_chunk_count() {
-    printf '%s\n(quit)\n' "(let* ((db (gethash \"postgres\" (catalog-databases *catalog*))) (table (gethash \"toast_reuse\" (database-tables db))) (node (pg-toast-index-relfilenode (pg-class-toast table)))) (call-with-btree-relation-read-lock node (lambda () (format t \"CHUNKS=~d~%\" (length (btree-prefix-entries-unlocked node (encode-index-key (list $1) '(:oid))))))))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-chunks.out"
+    printf '%s\n(quit)\n' "(let* ((db (gethash \"postgres\" (catalog-databases *catalog*))) (table (gethash \"toast_reuse\" (database-tables db))) (node (pg-toast-index-relfilenode (pg-class-toast table)))) (call-with-btree-relation-read-lock node (lambda () (format t \"CHUNKS=~d~%\" (length (btree-prefix-entries-unlocked node (encode-index-key (list $1) '(:oid))))))))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-chunks.out"
     if grep -q ';; error:' "$TMP/reuse-chunks.out"; then cat "$TMP/reuse-chunks.out" >&2; exit 1; fi
     awk -F= '/CHUNKS=/{print $2}' "$TMP/reuse-chunks.out"
 }
@@ -1210,10 +1212,10 @@ run -c "insert into toast_construct select json_build_object('payload',v), jsonb
 [ "$(run -c "select j->>'payload' = 'c$big', b->>0 = 'c$big' from toast_construct")" = 't|t' ]
 # Count actual TOAST fetches during live SQL execution. A query that needs only
 # id must not touch v; fetching v and using it in a filter must still work.
-printf '%s\n(quit)\n' '(let ((counter (intern "*TOAST-TEST-FETCH-COUNT*")) (original (symbol-function (quote toast-fetch-value)))) (setf (symbol-value counter) 0 (symbol-value (intern "*TOAST-TEST-FETCH-ORIGINAL*")) original) (setf (symbol-function (quote toast-fetch-value)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-install.out"
+printf '%s\n(quit)\n' '(let ((counter (intern "*TOAST-TEST-FETCH-COUNT*")) (original (symbol-function (quote toast-fetch-value)))) (setf (symbol-value counter) 0 (symbol-value (intern "*TOAST-TEST-FETCH-ORIGINAL*")) original) (setf (symbol-function (quote toast-fetch-value)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-install.out"
 ! grep -q ';; error:' "$TMP/toast-fetch-install.out"
 toast_fetch_count() {
-    printf '%s\n(quit)\n' '(format t "FETCH-COUNT=~d~%" (symbol-value (intern "*TOAST-TEST-FETCH-COUNT*")))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-count.out"
+    printf '%s\n(quit)\n' '(format t "FETCH-COUNT=~d~%" (symbol-value (intern "*TOAST-TEST-FETCH-COUNT*")))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-count.out"
     if grep -q ';; error:' "$TMP/toast-fetch-count.out"; then cat "$TMP/toast-fetch-count.out" >&2; exit 1; fi
     awk -F= '/FETCH-COUNT=/{print $2}' "$TMP/toast-fetch-count.out"
 }
@@ -1228,10 +1230,13 @@ toast_fetch_count() {
 [ "$(run -c 'select count(v) from toast_sort_demand')" = 3 ]
 [ "$(toast_fetch_count)" = 3 ]
 [ "$(run -c 'select count(*) from toast_sort_demand where v is not null')" = 3 ]
+[ "$(toast_fetch_count)" = 6 ]
 [ "$(run -c 'select count(*) from toast_sort_demand group by v')" = "$(printf '1\n1\n1')" ]
+[ "$(toast_fetch_count)" = 9 ]
+# Computing length for these values does not use the whole-value fetch path.
 [ "$(run -c 'select count(*) from toast_sort_demand group by id order by min(length(v))')" = "$(printf '1\n1\n1')" ]
-[ "$(toast_fetch_count)" = 12 ]
-printf '%s\n(quit)\n' '(setf (symbol-value (intern "*TOAST-TEST-FETCH-COUNT*")) 0)' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-reset.out"
+[ "$(toast_fetch_count)" = 9 ]
+printf '%s\n(quit)\n' '(setf (symbol-value (intern "*TOAST-TEST-FETCH-COUNT*")) 0)' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-reset.out"
 ! grep -q ';; error:' "$TMP/toast-fetch-reset.out"
 [ "$(run -c 'select id from toast_reuse')" = 1 ]
 [ "$(toast_fetch_count)" = 0 ]
@@ -1252,7 +1257,7 @@ run -c 'explain select id from toast_reuse order by id limit 1' | grep -q 'Top-N
 [ "$(toast_fetch_count)" = 0 ]
 # Sort and top-N must retain unprojected ordering values, while sorting by an
 # alias or ordinal only needs the selected id. Force and count external runs.
-printf '%s\n(quit)\n' '(let ((counter (intern "*TOAST-TEST-SORT-COUNT*")) (original (symbol-function (quote write-query-sort-run)))) (setf (symbol-value counter) 0 (symbol-value (intern "*TOAST-TEST-SORT-ORIGINAL*")) original (symbol-value (intern "*TOAST-TEST-WORK-ORIGINAL*")) *query-work-memory-bytes* *query-work-memory-bytes* 1) (setf (symbol-function (quote write-query-sort-run)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-sort-install.out"
+printf '%s\n(quit)\n' '(let ((counter (intern "*TOAST-TEST-SORT-COUNT*")) (original (symbol-function (quote write-query-sort-run)))) (setf (symbol-value counter) 0 (symbol-value (intern "*TOAST-TEST-SORT-ORIGINAL*")) original (symbol-value (intern "*TOAST-TEST-WORK-ORIGINAL*")) *query-work-memory-bytes* *query-work-memory-bytes* 1) (setf (symbol-function (quote write-query-sort-run)) (lambda (&rest args) (incf (symbol-value counter)) (apply original args))))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-sort-install.out"
 ! grep -q ';; error:' "$TMP/toast-sort-install.out"
 [ "$(run -c 'select id as k from toast_sort_demand order by k')" = "$(printf '1\n2\n3')" ]
 [ "$(run -c 'select id from toast_sort_demand order by 1 limit 2')" = "$(printf '1\n2')" ]
@@ -1263,7 +1268,7 @@ fetch_after_multi_sort=$(toast_fetch_count)
 [ "$fetch_after_multi_sort" = 3 ]
 [ "$(run -c 'select id from toast_sort_demand order by v limit 2')" = "$(printf '2\n3')" ]
 [ "$(toast_fetch_count)" = 6 ]
-printf '%s\n(quit)\n' '(format t "SORT-COUNT=~d~%" (symbol-value (intern "*TOAST-TEST-SORT-COUNT*"))) (setf (symbol-function (quote write-query-sort-run)) (symbol-value (intern "*TOAST-TEST-SORT-ORIGINAL*")) *query-work-memory-bytes* (symbol-value (intern "*TOAST-TEST-WORK-ORIGINAL*")))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-sort-restore.out"
+printf '%s\n(quit)\n' '(format t "SORT-COUNT=~d~%" (symbol-value (intern "*TOAST-TEST-SORT-COUNT*"))) (setf (symbol-function (quote write-query-sort-run)) (symbol-value (intern "*TOAST-TEST-SORT-ORIGINAL*")) *query-work-memory-bytes* (symbol-value (intern "*TOAST-TEST-WORK-ORIGINAL*")))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-sort-restore.out"
 ! grep -q ';; error:' "$TMP/toast-sort-restore.out"
 [ "$(awk -F= '/SORT-COUNT=/{print $2}' "$TMP/toast-sort-restore.out")" -gt 0 ]
 [ "$(run -c 'select id from toast_reuse order by v limit 1')" = 1 ]
@@ -1282,7 +1287,7 @@ fetch_after_filter=$(toast_fetch_count)
 # full materialization even though its result does not use the large value.
 [ "$(run -c 'select (select 1) from toast_reuse')" = 1 ]
 [ "$(toast_fetch_count)" -gt "$fetch_after_filter" ]
-printf '%s\n(quit)\n' '(setf (symbol-function (quote toast-fetch-value)) (symbol-value (intern "*TOAST-TEST-FETCH-ORIGINAL*")))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-restore.out"
+printf '%s\n(quit)\n' '(setf (symbol-function (quote toast-fetch-value)) (symbol-value (intern "*TOAST-TEST-FETCH-ORIGINAL*")))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-restore.out"
 ! grep -q ';; error:' "$TMP/toast-fetch-restore.out"
 mkfifo "$TMP/reuse-reader.sql"
 run < "$TMP/reuse-reader.sql" > "$TMP/reuse-reader.out" 2>&1 &
@@ -1333,7 +1338,7 @@ until grep -Fxq 'replacement-ready' "$TMP/reuse-writer.out"; do
     sleep 0.1
 done
 toast_next_id() {
-    printf '%s\n(quit)\n' '(format t "NEXT-ID=~d~%" *toast-next-value-id*)' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-next-id.out"
+    printf '%s\n(quit)\n' '(format t "NEXT-ID=~d~%" *toast-next-value-id*)' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-next-id.out"
     if grep -q ';; error:' "$TMP/reuse-next-id.out"; then cat "$TMP/reuse-next-id.out" >&2; exit 1; fi
     awk -F= '/NEXT-ID=/{print $2}' "$TMP/reuse-next-id.out"
 }
@@ -1346,7 +1351,7 @@ until waiter_pid=$(awk '/^[0-9]+$/{print; exit}' "$TMP/reuse-waiter.out") && [ -
     kill -0 "$WRITER" 2>/dev/null || { cat "$TMP/reuse-waiter.out" >&2; exit 1; }
     i=$((i + 1)); [ "$i" -lt 100 ] || exit 1; sleep 0.1
 done
-printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-wait.out"
+printf '%s\n(quit)\n' "(loop repeat 100 for backend = (lookup-backend $waiter_pid) when (and backend (backend-waiting-xid backend)) return :waiting do (sleep 0.05) finally (return :timeout))" | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-wait.out"
 grep -Fq ':WAITING' "$TMP/reuse-wait.out" || { cat "$TMP/reuse-wait.out" >&2; exit 1; }
 printf '%s\n' 'commit;' '\q' >&3
 exec 3>&-
@@ -1407,7 +1412,7 @@ run -c 'update toast_reuse set marker = 10 where id = 1' >/dev/null
 [ "$(reuse_pointer)" = "$transaction_pointer" ]
 run -c "update toast_reuse set v = '$other', marker = 11 where id = 1" >/dev/null
 [ "$(run -c "select marker, v = '$other' from toast_reuse where id = 1")" = '11|t' ]
-printf '%s\n(quit)\n' '(let* ((db (gethash "postgres" (catalog-databases *catalog*))) (table (gethash "toast_reuse" (database-tables db))) (snapshot (make-snapshot 0)) (count 0)) (heapam-scan (pg-class-relfilenode table) (pg-class-columns table) snapshot (lambda (tuple) (incf count) (when (heap-external-varlena-p (aref (htup-values tuple) 2)) (error "assigned PLAIN value is external")))) (unless (= count 1) (error "unexpected visible row count")) (format t "PLAIN-OK~%"))' | sbcl --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-plain.out"
+printf '%s\n(quit)\n' '(let* ((db (gethash "postgres" (catalog-databases *catalog*))) (table (gethash "toast_reuse" (database-tables db))) (snapshot (make-snapshot 0)) (count 0)) (heapam-scan (pg-class-relfilenode table) (pg-class-columns table) snapshot (lambda (tuple) (incf count) (when (heap-external-varlena-p (aref (htup-values tuple) 2)) (error "assigned PLAIN value is external")))) (unless (= count 1) (error "unexpected visible row count")) (format t "PLAIN-OK~%"))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/reuse-plain.out"
 grep -Fq 'PLAIN-OK' "$TMP/reuse-plain.out"
 ! grep -q ';; error:' "$TMP/reuse-plain.out"
 run -c 'vacuum toast_reuse' >/dev/null

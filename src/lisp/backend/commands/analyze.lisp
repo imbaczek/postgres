@@ -95,14 +95,17 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
            (decf (fill-pointer sample)))
   sample)
 
-(defun analyze-add-reservoir-tuple (page offset length seen sample capacity)
-  "Retain an owned tuple only when Algorithm R selects its page slice."
-  (let ((end (+ offset length)))
-    (if (< (fill-pointer sample) capacity)
-        (vector-push-extend (subseq page offset end) sample)
-        (let ((slot (funcall *analyze-random-function* seen)))
-          (when (< slot capacity)
-            (setf (aref sample slot) (subseq page offset end))))))
+(defun analyze-add-reservoir-tuple (page offset length seen sample capacity &optional positions)
+  "Retain an owned tuple when Algorithm R selects its page slice.
+POSITIONS, when supplied, tracks the physical ordinal of each retained tuple."
+  (let* ((append-p (< (fill-pointer sample) capacity))
+         (slot (if append-p (fill-pointer sample)
+                   (funcall *analyze-random-function* seen))))
+    (when (< slot capacity)
+      (let ((tuple (subseq page offset (+ offset length))))
+        (if append-p (vector-push-extend tuple sample)
+            (setf (aref sample slot) tuple))
+        (when positions (setf (aref positions slot) seen)))))
   sample)
 
 (defconstant +analyze-wide-value+ :analyze-wide-value
@@ -110,11 +113,16 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
 
 (defun analyze-sample-visible-rows (table relfilenode snapshot)
   "Count visible rows and retain an owned bounded physical tuple reservoir."
-  (declare (ignore table))
-  (let ((row-count 0)
+  (let ((nblocks (buf-nblocks relfilenode))
+        (row-count 0)
         (tuple-bytes 0)
-        (sample (make-array +analyze-sample-size+ :adjustable t :fill-pointer 0)))
-    (dotimes (block (buf-nblocks relfilenode))
+        (sample (make-array +analyze-sample-size+ :adjustable t :fill-pointer 0))
+        (positions (when (some (lambda (column)
+                                 (and (not (pg-column-dropped-p column))
+                                      (member (pg-column-type column) '(:int2 :int4 :int8))))
+                               (pg-class-columns table))
+                     (make-array +analyze-sample-size+))))
+    (dotimes (block nblocks)
       (check-for-interrupts)
       (with-buf-read-page (page relfilenode block)
         (when page
@@ -128,8 +136,13 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
                 (incf row-count)
                 (incf tuple-bytes len)
                 (analyze-add-reservoir-tuple page off len row-count sample
-                                             +analyze-sample-size+)))))))
-    (values row-count (coerce sample 'vector) tuple-bytes)))
+                                             +analyze-sample-size+ positions)))))))
+    (values row-count (coerce sample 'vector) tuple-bytes nblocks
+            (when positions
+              (let ((order (make-array (length sample))))
+                (dotimes (index (length sample))
+                  (setf (svref order index) index))
+                (sort order #'< :key (lambda (index) (aref positions index))))))))
 
 (defun analyze-estimate-distinct-count (row-count sample-count observed
                                         singleton-count doubleton-count)
@@ -152,8 +165,10 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
 
 (defun analyze-byte-vector-content-hash (value)
   "Return a bounded content hash; bucket equality still checks every octet."
-  (loop with hash = #x811C9DC5
-        for byte across value
+  (declare (type (vector (unsigned-byte 8)) value)
+           (optimize (speed 3)))
+  (loop with hash of-type (unsigned-byte 32) = #x811C9DC5
+        for byte of-type (unsigned-byte 8) across value
         do (setf hash
                  (logand #xFFFFFFFF
                          (* (logxor hash byte) #x01000193)))
@@ -169,6 +184,8 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
         ((and (sql-jsonb-p left) (sql-jsonb-p right))
          (zerop (sql-jsonb-compare left right)))
         ((and (sql-uuid-p left) (sql-uuid-p right)) (zerop (sql-uuid-compare left right)))
+        ((and (pg.sql-types::sql-inet-p left) (pg.sql-types::sql-inet-p right))
+         (zerop (compare-sql-inet left right)))
         ((and (sql-timetz-p left) (sql-timetz-p right)) (zerop (sql-timetz-compare left right)))
         ((and (sql-interval-p left) (sql-interval-p right))
          (= (sql-interval-comparison-value left) (sql-interval-comparison-value right)))
@@ -183,6 +200,9 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
   (cond ((sql-array-p value) (sxhash (sql-group-value-payload value)))
         ((sql-jsonb-p value) (sxhash (sql-jsonb-equality-key value)))
         ((sql-uuid-p value) (analyze-byte-vector-content-hash (sql-uuid-bytes value)))
+        ((pg.sql-types::sql-inet-p value)
+         (multiple-value-bind (address prefix) (sql-inet-parts value)
+           (logxor (analyze-byte-vector-content-hash address) (* #x01000193 prefix))))
         ((sql-timetz-p value) (sxhash (multiple-value-list (sql-timetz-comparison-values value))))
         ((sql-interval-p value) (sxhash (sql-interval-comparison-value value)))
         ((floatp value) (sxhash (sql-float-group-key value)))
@@ -226,10 +246,7 @@ collision test without changing the production hash implementation."
           do (if (eq value +null+)
                  (incf null-count)
                  (if (eq value +analyze-wide-value+) (incf wide-count)
-                     (let* ((key (list (if (analyze-byte-vector-p value)
-                                           :byte-vector
-                                           :equal)
-                                       (funcall value-hash value)))
+                     (let* ((key (funcall value-hash value))
                             (bucket (gethash key frequencies))
                             (entry (find value bucket
                                          :key #'car
@@ -261,23 +278,23 @@ collision test without changing the production hash implementation."
     (materialize-select-tuple table tuple snapshot :demand (cons table (list (1+ index))))
     (aref values index)))
 
-(defun analyze-scalar-histogram (entries value-at mcv)
+(defun analyze-scalar-histogram (entries value-at mcv-entries sample-count)
   "Build up to 33 finite equidepth bounds over non-MCV sample values."
   (declare (dynamic-extent value-at))
-  (let ((values (make-array +analyze-sample-size+ :fill-pointer 0)))
-    (dolist (entry entries)
-      (let ((value (funcall value-at (car entry))))
-        (unless (assoc value mcv :test #'analyze-statistics-value-equal-p)
-          (let ((scalar (planner-range-scalar value)))
-            (unless scalar (return-from analyze-scalar-histogram nil))
-            (dotimes (copy (cdr entry))
-              (vector-push scalar values))))))
-    (when (> (length values) 1)
-      (sort values #'<)
-      (let* ((last (1- (length values)))
-             (buckets (min 32 last)))
-        (loop for bucket from 0 to buckets
-              collect (aref values (floor (* bucket last) buckets)))))))
+  (let ((count (- sample-count (reduce #'+ mcv-entries :key #'cdr :initial-value 0))))
+    (when (> count 1)
+      (let ((values (make-array count :fill-pointer 0)))
+        (dolist (entry entries)
+          (unless (member entry mcv-entries :test #'eq)
+            (let ((scalar (planner-range-scalar (funcall value-at (car entry)))))
+              (unless scalar (return-from analyze-scalar-histogram nil))
+              (dotimes (copy (cdr entry))
+                (vector-push scalar values)))))
+        (sort values #'<)
+        (let* ((last (1- (length values)))
+               (buckets (min 32 last)))
+          (loop for bucket from 0 to buckets
+                collect (aref values (floor (* bucket last) buckets))))))))
 
 (defun analyze-rank-mcv-candidates (entries value-at special-scalars-p)
   "Reserve slots within the MCV limit for up to three non-finite scalar values."
@@ -289,8 +306,26 @@ collision test without changing the production hash implementation."
             ((> (cdr entry) 1) (push entry common))))
     (nconc (nreverse special) (stable-sort (nreverse common) #'> :key #'cdr))))
 
+(defun analyze-integer-correlation (sample physical-order)
+  "Measure the correlation of integer sort rank with physical rank.
+NULLs are excluded and equal keys keep physical order, as in analyze.c."
+  (let ((ranks (make-array (length sample) :fill-pointer 0)))
+    (loop for index across physical-order
+          for value = (aref sample index)
+          when (integerp value)
+            do (vector-push (cons value (length ranks)) ranks))
+    (let ((count (length ranks)))
+      (when (> count 1)
+        (stable-sort ranks #'< :key #'car)
+        (let* ((xy (loop for entry across ranks for rank from 0 sum (* rank (cdr entry))))
+               (sum (/ (* (1- count) count) 2))
+               (squares (/ (* (1- count) count (1- (* 2 count))) 6))
+               (sum-squared (* sum sum)))
+          (/ (float (- (* count xy) sum-squared) 1.0d0)
+             (- (* count squares) sum-squared)))))))
+
 (defun analyze-physical-column-statistics (table sample index row-count snapshot remaining
-                                           &key (value-hash #'analyze-statistics-value-hash))
+                                           &key physical-order (value-hash #'analyze-statistics-value-hash))
   "Count values using physical tuple references for representatives.
 REMAINING limits decoded distribution values retained across all columns."
   (let* ((type (pg-column-type (aref (pg-class-columns table) index)))
@@ -307,8 +342,7 @@ REMAINING limits decoded distribution values retained across all columns."
                (when scalar-sample (setf (aref scalar-sample row-index) value))
                (cond ((eq value +null+) (incf null-count))
                      ((eq value +analyze-wide-value+) (incf wide-count))
-                     (t (let* ((key (list (if (analyze-byte-vector-p value) :byte-vector :equal)
-                                          (funcall value-hash value)))
+                     (t (let* ((key (funcall value-hash value))
                                (entry (find-if
                                        (lambda (candidate)
                                          (analyze-statistics-value-equal-p
@@ -322,26 +356,32 @@ REMAINING limits decoded distribution values retained across all columns."
              (ordered (nreverse entries))
              (ranked (analyze-rank-mcv-candidates
                       ordered #'value-at (member type '(:float4 :float8 :numeric))))
-             (mcv nil))
-        (loop for (row-index . frequency) in ranked for rank from 0 below +analyze-mcv-count+
+             (mcv nil)
+             (mcv-entries nil))
+        (loop for entry in ranked for rank from 0 below +analyze-mcv-count+
+              for (row-index . frequency) = entry
               for value = (value-at row-index)
               for size = (analyze-value-memory-estimate value)
               when (<= size (car remaining))
                 do (decf (car remaining) size)
+                   (when scalar-sample (push entry mcv-entries))
                    (push (cons value (/ (float frequency 1.0d0) (max 1 count))) mcv))
         (setf mcv (nreverse mcv))
         (let ((statistics (analyze-finish-column-statistics row-count count null-count wide-count ordered mcv)))
           (when (and scalar-sample (zerop wide-count))
-            (let* ((bounds (analyze-scalar-histogram ordered #'value-at mcv))
+            (let* ((bounds (analyze-scalar-histogram ordered #'value-at mcv-entries (- count null-count)))
                    (size (analyze-value-memory-estimate bounds)))
               (when (<= size (car remaining))
                 (decf (car remaining) size)
                 (setf (pg-column-statistics-histogram-bounds statistics) bounds))))
+          (when (and physical-order (member type '(:int2 :int4 :int8)))
+            (setf (pg-column-statistics-correlation statistics)
+                  (analyze-integer-correlation scalar-sample physical-order)))
           statistics)))))
 
 (defun analyze-table-statistics (table relfilenode snapshot)
   "Sample owned physical tuples and derive each column independently."
-  (multiple-value-bind (row-count sample tuple-bytes)
+  (multiple-value-bind (row-count sample tuple-bytes nblocks physical-order)
       (analyze-sample-visible-rows table relfilenode snapshot)
     (let* ((columns (pg-class-columns table))
            (statistics (make-array (length columns)))
@@ -366,7 +406,9 @@ REMAINING limits decoded distribution values retained across all columns."
                            :null-fraction (if (zerop (length sample)) 0.0d0
                                               (/ (float null-count 1.0d0) (length sample)))
                            :distinct-count 0 :most-common-values nil)))
-                       (t (analyze-physical-column-statistics table sample index row-count snapshot remaining)))))
-      (make-pg-table-statistics :row-count row-count :sample-count (length sample)
-                                :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
-                                :columns statistics))))
+                       (t (analyze-physical-column-statistics table sample index row-count snapshot remaining
+                                                             :physical-order physical-order)))))
+      (values (make-pg-table-statistics :row-count row-count :sample-count (length sample)
+                                       :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
+                                       :columns statistics)
+              nblocks))))

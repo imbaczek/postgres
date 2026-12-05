@@ -14,4 +14,5 @@ if [ -z "${TMPDIR:-}" ]; then
     fi
     export TMPDIR
 fi
+"${PYTHON:-python3}" "$BASE/t/interop/test_disk_space.py" "$TMPDIR"
 exec "${SBCL:-sbcl}" --noinform --disable-debugger --non-interactive --load "$BASE/t/run-system-tests.lisp" --end-toplevel-options "$@"

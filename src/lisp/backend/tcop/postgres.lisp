@@ -2,9 +2,11 @@
 
 (in-package #:pg)
 
-(defun call-with-live-operation (function)
-  "Run one post-read validation phase under ordinary reload admission."
-  (with-live-operation (funcall function)))
+(defun call-with-live-operation (function &optional (wait-p t))
+  "Run FUNCTION under ordinary reload admission, optionally skipping a closed gate."
+  (if wait-p
+      (with-live-operation (funcall function))
+      (with-live-operation-if-admitted (funcall function))))
 
 ;;; ---- startup ----
 
@@ -73,7 +75,7 @@ BEFORE-STARTUP runs after the request code is known to be something other than
 CancelRequest, before the rest of that packet is read."
   (loop
     (multiple-value-bind (body cancel-request-p)
-        (read-startup-packet stream #'call-with-live-operation
+        (read-startup-packet stream
                              :before-body before-startup
                              :bypass-code +cancel-request-code+)
       (when (null body)
@@ -155,31 +157,42 @@ Like C ReportChangedGUCOptions, recovery can only change from on to off."
                          (remhash *backend* *hot-standby-reported-backends*))))))
     (when report (send-parameter-status stream "in_hot_standby" (if standby "on" "off")))))
 
-(defun admit-startup-backend-with-configuration (backend configuration peer)
+(defun admit-startup-backend-with-configuration (backend configuration peer &optional peer-port)
   (postmaster-admit-startup-backend
    backend (startup-configuration-max-connections configuration)
-   (startup-configuration-max-senders configuration) peer))
+   (startup-configuration-max-senders configuration) peer peer-port))
 
-(defun authorize-and-admit-startup-backend (backend configuration user database peer)
+(defun authorize-and-admit-startup-backend (backend configuration user database peer &optional peer-port)
   "Admit a trusted startup or return :SCRAM before claiming any quota."
   (if (eq :scram (authentication-authorize (startup-configuration-authentication configuration)
                                            user database peer (backend-replication-mode backend)))
       :scram
       (progn
-        (authentication-check-role-admission user (backend-replication-mode backend))
-        (admit-startup-backend-with-configuration backend configuration peer))))
+        (authentication-check-role-admission user (backend-replication-mode backend) database)
+        (admit-startup-backend-with-configuration backend configuration peer peer-port))))
+
+(defun startup-database (name)
+  "Resolve the startup database, serializing creation with other catalog writers."
+  (or (with-catalog-lock
+        (gethash name (catalog-databases *catalog*)))
+      (with-write-catalog-locks
+        ;; Another backend may have created it while we waited for the write lock.
+        (or (gethash name (catalog-databases *catalog*))
+            (progn
+              (when (or (recovery-in-progress-p) (rewind-restricted-sql-session-p))
+                (ereport-fatal "3D000" "database ~s does not exist" name))
+              (call-with-catalog-durability-rollback-under-lock
+               (lambda () (remhash name (catalog-databases *catalog*)))
+               (lambda ()
+                 (prog1 (get-database name)
+                   (save-catalog)))))))))
 
 (defun finish-startup (stream params dbname)
   "Send startup parameters for an admitted backend."
   (send-auth-ok stream)
   (session-apply-startup-options params)
-  (with-catalog-lock
-    (unless (or (eq (backend-replication-mode *backend*) :physical)
-                (gethash dbname (catalog-databases *catalog*)))
-      (when (or (recovery-in-progress-p) (rewind-restricted-sql-session-p))
-        (ereport-fatal "3D000" "database ~s does not exist" dbname))
-      (get-database dbname)
-      (save-catalog)))
+  (unless (eq (backend-replication-mode *backend*) :physical)
+    (setf (backend-database-oid *backend*) (database-oid (startup-database dbname))))
   (send-parameter-status stream "server_version" *server-version*)
   (session-report-parameter stream "search_path" (session-search-path))
   (send-parameter-status stream "server_version_num" (princ-to-string *server-version-num*))
@@ -194,20 +207,27 @@ Like C ReportChangedGUCOptions, recovery can only change from on to off."
     (let ((role (authentication-committed-role user)))
       (send-parameter-status stream "is_superuser" (if (or (null role) (pg-role-superuser-p role)) "on" "off"))
       (send-parameter-status stream "session_authorization" (if role user (current-user-name)))))
-  (session-report-parameter stream "application_name" (sql-setting-value "application_name"))
+  (session-report-parameter stream "application_name" (session-publish-application-name))
   (send-parameter-status stream "default_transaction_read_only" "off")
   (report-hot-standby-status stream t)
   (let ((key (random-cancel-key)))
     (setf (backend-cancel-key *backend*) key)
     (send-backend-key-data stream (backend-pid *backend*) key))
+  (finish-backend-activity-startup *backend*)
   (send-ready-for-query stream #\I))
+
+(defun startup-authentication-timeout-seconds (configuration)
+  (or (when configuration
+        (startup-setting-value (startup-configuration-settings configuration)
+                               "authentication_timeout"))
+      60))
 
 (defun process-startup (stream body)
   "Check startup and select HBA under admission.
 Trust reserves quota immediately. SCRAM releases admission for the network
 exchange, then rechecks the configuration before reserving quota.
 Capture the replication source identity for later sender registration."
-  (multiple-value-bind (configuration params user dbname peer)
+  (multiple-value-bind (configuration params user dbname peer peer-port)
       (with-live-operation
         (let* ((configuration (startup-require-configuration))
                (code (bytes-to-u32 body 0))
@@ -230,20 +250,23 @@ Capture the replication source identity for later sender registration."
               (when (and (recovery-in-progress-p) (not (startup-configuration-hot-standby configuration)))
                 (ereport-fatal "57P03" "the database system is not accepting connections"
                                :detail "Hot standby mode is disabled."))
-              (let ((peer (sb-bsd-sockets:socket-peername (backend-socket *backend*))))
+              (multiple-value-bind (peer peer-port) (sb-bsd-sockets:socket-peername (backend-socket *backend*))
                 (unless (eq :scram (authorize-and-admit-startup-backend
-                                    *backend* configuration user dbname peer))
+                                    *backend* configuration user dbname peer peer-port))
                   (return-from process-startup (finish-startup stream params dbname)))
-                (values configuration params user dbname peer))))))
+                (values configuration params user dbname peer peer-port))))))
     (handler-case
-        (authenticate-role-scram stream user)
+        (authenticate-role-scram stream user (startup-authentication-timeout-seconds configuration))
       (sb-ext:timeout ()
-        (ereport-fatal "57014" "canceling authentication due to timeout")))
+        ;; Like PostgreSQL's authentication interrupt, close without a wire error.
+        (return-from process-startup :authentication-timeout)))
     (with-live-operation
       (unless (and (conns-allowed-p) (eq configuration (startup-require-configuration)))
         (ereport-fatal "57P03" "startup configuration changed; retry the connection"))
-      (authentication-check-role-admission user (backend-replication-mode *backend*))
-      (admit-startup-backend-with-configuration *backend* configuration peer)
+      (authentication-check-role-admission user (backend-replication-mode *backend*) dbname)
+      (admit-startup-backend-with-configuration *backend* configuration peer peer-port)
+      (setf (backend-authenticated-system-user *backend*)
+            (concatenate 'string "scram-sha-256:" user))
       (finish-startup stream params dbname))))
 
 ;;; ---- query dispatch ----
@@ -486,9 +509,9 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
   (send-ready-for-query stream (transaction-status-char)))
 
 (defun handle-extended-query-frame (stream type-byte length-bytes payload)
-  ;; Keep the cycle deadline across a suspended Execute; Sync or a completed
-  ;; Execute ends it. Errors discard execution state before waiting for Sync.
-  (let ((state *extended-query-state*) (*extended-execute-suspended-p* nil))
+  ;; Keep the deadline across suspended and empty Executes. Sync and
+  ;; completed nonempty Executes end it. Errors discard execution state.
+  (let ((state *extended-query-state*) (*extended-execute-keep-deadline-p* nil))
     (with-backend-query-execution (:cleanup :query-state)
       (with-live-operation-query-dispatch t
         (handler-case
@@ -520,7 +543,7 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
               (setf (extended-query-state-statement-deadline state)
                     (unless (or (= type-byte (char-code #\S))
                                 (and (= type-byte (char-code #\E))
-                                     (not *extended-execute-suspended-p*)))
+                                     (not *extended-execute-keep-deadline-p*)))
                       (backend-statement-deadline *backend*))))
           (error (condition)
             (when (fatal-error-p condition) (error condition))
@@ -562,7 +585,7 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
             (when (and parsed-p
                        (not (every (lambda (statement)
                                      (member (getf statement :type)
-                                             '(:select :insert :update :delete :set :reset :show :do
+                                             '(:select :insert :update :delete :set :reset :show :do :deallocate
                                                :begin :commit :rollback)))
                                    statements)))
               (setf parsed-p nil)
@@ -760,6 +783,30 @@ finish outer connection accounting after unregistering."
                  (unregister-backend backend)))
           (connection-finished))))))
 
+(defun startup-client-hostname (socket)
+  "Resolve an opted-in TCP peer before acquiring the startup admission lock."
+  (let ((configuration (startup-capture-configuration)))
+    (when (and configuration
+               (startup-setting-value (startup-configuration-settings configuration) "log_hostname"))
+      (let ((peer (sb-bsd-sockets:socket-peername socket)))
+        (when (and (vectorp peer) (member (length peer) '(4 16)))
+          (handler-case
+              (let ((name (sb-bsd-sockets:host-ent-name
+                           (sb-bsd-sockets:get-host-by-address peer))))
+                (when (and (plusp (length name))
+                           (not (every (lambda (character) (find character "0123456789.")) name))
+                           (not (every (lambda (character) (find character "0123456789ABCDEFabcdef:")) name)))
+                  name))
+            (sb-bsd-sockets:name-service-error () nil)))))))
+
+(defun receive-client-startup (stream)
+  "Bound startup packet reads with the configured deadline, as BackendInitialize does."
+  (let ((seconds (startup-authentication-timeout-seconds (startup-capture-configuration))))
+    (handler-case
+        (sb-sys:with-deadline (:seconds seconds)
+          (read-startup-until-ready stream))
+      (sb-sys:deadline-timeout () nil))))
+
 (defun handle-connection (sock)
   (let ((stream nil)
         (backend nil))
@@ -769,6 +816,8 @@ finish outer connection accounting after unregistering."
                (setf stream (socket->stream sock))
                (let ((*backend* (make-backend :stream stream
                                               :socket sock
+                                              :activity-backend-start (backend-activity-now)
+                                              :activity-starting-p t
                                               :database "postgres"
                                               :thread sb-thread:*current-thread*
                                               :pid (sb-thread:thread-os-tid
@@ -785,9 +834,13 @@ finish outer connection accounting after unregistering."
                  (register-backend backend)
                  ;; A dropped connection must not strand an open transaction.
                  (unwind-protect
-                      (let ((body (read-startup-until-ready stream)))
+                      (let ((body (receive-client-startup stream)))
                         (when body
-                          (process-startup stream body)
+                          (when *dead-end-startup-p*
+                            (ereport-fatal "53300" "sorry, too many clients already"))
+                          (setf (backend-client-hostname backend) (startup-client-hostname sock))
+                          (when (eq (process-startup stream body) :authentication-timeout)
+                            (return-from handle-connection))
                           ;; Use the startup identity even if the source changed before registration.
                           (when (backend-replication-mode *backend*)
                             (wal-sender-register *backend* (backend-replication-source-id *backend*)))
@@ -896,6 +949,7 @@ CL's RENAME-FILE merges a relative target with the source's directory."
                     (sb-bsd-sockets:socket-file-descriptor listener)
                     :input 0.1 nil))
             (sock nil)
+            (slot nil)
             (stop nil)
             (accept-error nil))
         ;; ACCEPT is called only after readiness and while holding the same
@@ -909,24 +963,27 @@ CL's RENAME-FILE merges a relative target with the source's directory."
               (error (e)
                 (setf accept-error e)))
             (when sock
-              (connection-started))))
+              (setf slot (connection-started)))))
         (when stop
           (return))
         (when accept-error
           (format *error-output* "~&pg-lisp: backend accept: ~a~%" accept-error)
           (sleep 0.1))
         (when sock
-          (handler-case
-              (sb-thread:make-thread
-               (lambda ()
-                 (let ((*query-temp-session-id*
-                         (next-query-temp-session-id)))
-                   (handle-connection sock)))
-               :name "pg backend")
-            (error (e)
-              (format *error-output* "~&pg-lisp: backend: ~a~%" e)
-              (connection-finished)
-              (ignore-errors (close-connection sock nil)))))))))
+          (if slot
+              (handler-case
+                  (sb-thread:make-thread
+                   (lambda ()
+                     (let ((*query-temp-session-id* (next-query-temp-session-id))
+                           (*dead-end-startup-p* (eq slot :dead-end)))
+                       (handle-connection sock)))
+                   :name "pg backend")
+                (error (e)
+                  (format *error-output* "~&pg-lisp: backend: ~a~%" e)
+                  (let ((*dead-end-startup-p* (eq slot :dead-end)))
+                    (unwind-protect (ignore-errors (close-connection sock nil))
+                      (connection-finished)))))
+              (ignore-errors (close-connection sock nil))))))))
 
 ;;; ---- hot reload (SIGHUP) and control REPL live in tcop/control.lisp ----
 
@@ -1028,7 +1085,8 @@ Hold the drained admission gate and borrow the real postmaster ownership."
           (physical-backup-lease-load-records)
           (physical-source-pin-load)
           (catalog-remove-orphan-relations)
-          (complete-xid-wraparound)))))))
+          (complete-xid-wraparound)
+          (migrate-legacy-constraint-oids)))))))
 
 (defun startup-check-cold-installation-state ()
   "Require no page, CLOG or WAL temporary cleanup debt before a cold stage.
@@ -1156,6 +1214,15 @@ throughout replay and shutdown."
 (defun main ()
   ;; Preflight policy before ownership, then initialize it after owning PGDATA.
   ;; Install resource limits before recovery, and check or report them before listen.
+  ;; Read process flags here so a preloaded image honors its launch environment.
+  (setf *port-positional-relation-io-p*
+        (equal (uiop:getenv "PG_LISP_EXPERIMENTAL_POSITIONAL_RELATION_IO") "1")
+        *wal-lz4-maintenance-mode*
+        (let ((mode (uiop:getenv "PG_LISP_EXPERIMENTAL_WAL_LZ4")))
+          (cond ((equal mode "1") :all)
+                ((equal mode "spill") :spill)))
+        *wal-batch-page-writes-p*
+        (equal (uiop:getenv "PG_LISP_EXPERIMENTAL_WAL_BATCH_WRITES") "1"))
   (let ((arguments (cdr sb-ext:*posix-argv*)))
     (when (equal (first arguments) "--single")
       (run-offline-primary-recovery (rest arguments)))
@@ -1166,7 +1233,7 @@ throughout replay and shutdown."
   ;; space. Bound transient server allocations between collections while
   ;; preserving a smaller interval already selected by the runtime.
   (setf (sb-ext:bytes-consed-between-gcs)
-        (min (sb-ext:bytes-consed-between-gcs) (* 128 1024 1024)))
+        (min (sb-ext:bytes-consed-between-gcs) (* 64 1024 1024)))
   (multiple-value-bind (host port pgdata control-port control-socket
                         swank-port swank-bind-address temp-file-limit-bytes
                         sort-arena-limit-bytes max-slot-wal-keep-bytes startup-settings startup-native startup-overrides)
@@ -1249,6 +1316,7 @@ throughout replay and shutdown."
         (if imported
             (start-postmaster-recovery-workers :imported-primary t)
             (start-postmaster-recovery-workers))
+        (start-maintenance-scheduler)
         (format t "~&pg-lisp: minimal PostgreSQL-compatible server~%")
         (format t "pg-lisp: data directory ~a~%" *pgdata*)
         (format t "pg-lisp: listening on ~a:~a~%" host port)

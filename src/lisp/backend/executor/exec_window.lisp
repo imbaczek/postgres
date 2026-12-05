@@ -4,9 +4,11 @@
 (defun window-rank-step (row-position prior-rank prior-dense peer)
   (if peer (list prior-rank prior-dense) (list row-position (1+ prior-dense))))
 
-(defun window-specification-key (descriptor)
-  (subquery-semantic-key (list (getf descriptor :partition) (getf descriptor :order)
-                               (getf descriptor :frame))))
+(defun window-distribution-function-p (descriptor)
+  (member (getf descriptor :kind) '(:percent-rank :cume-dist :ntile)))
+
+(defun window-specification-key (descriptor &optional (frame (getf descriptor :frame)) offsets)
+  (subquery-semantic-key (list (getf descriptor :partition) (getf descriptor :order) frame offsets)))
 
 (defun window-invariant-sort-key-p (expression)
   "Classify a key without rescanning its arguments under each enclosing call."
@@ -25,10 +27,51 @@
                             (invariant-p (fourth node) inside-call-p)))
                (:unary (invariant-p (third node) inside-call-p))
                (:cast (invariant-p (second node) inside-call-p))
-               (:func (and (not (analyzed-function-volatile-p (second node)))
+               (:func (and (not (analyzed-function-volatile-p node))
                            (loop for argument in (third node) always (invariant-p argument t))))
                (otherwise nil))))
     (invariant-p expression nil)))
+
+(defun normalize-window-plan-stages (stages)
+  "Use the ROWS prefix supported by C's frame-independent window routines.
+Merge with an existing stage only when its keys and retained offset expressions match."
+  (let ((prefix '(:rows :current)))
+    (dolist (stage stages)
+      (let ((functions (getf stage :functions))
+            (frame (getf stage :frame)))
+        (when (and functions (not (equal frame prefix))
+                   (every (lambda (function)
+                            (or (window-distribution-function-p function)
+                                (member (getf function :kind) '(:row-number :rank :dense-rank))))
+                          functions))
+          (let* ((offsets (when (eq (first frame) :range-offset)
+                            (mapcar (lambda (bound) (when (consp bound) (second bound)))
+                                    (list (second frame) (third frame)))))
+                 (key (window-specification-key stage prefix offsets))
+                 (target (find-if (lambda (other)
+                                    (and (not (eq other stage)) (getf other :functions)
+                                         (equal key (getf other :key))))
+                                  stages)))
+            (if target
+                (setf (getf target :functions) (append (getf target :functions) functions)
+                      (getf stage :functions) nil)
+                (setf (getf stage :frame) prefix (getf stage :key) key))))))
+    (remove-if-not (lambda (stage) (getf stage :functions)) stages)))
+
+(defvar *fold-window-frame-offsets-p* t
+  "Defer constant frame offset folding when constructing extended Parse metadata.")
+
+(defun fold-window-frame-offsets (frame)
+  "Fold immutable offset arithmetic in the plan while retaining the original view syntax."
+  (if (and *fold-window-frame-offsets-p* (eq (first frame) :range-offset))
+      (flet ((fold-bound (bound)
+               (if (consp bound)
+                   (list (first bound) (fold-window-key-constant (second bound) t))
+                   bound)))
+        (let* ((start (fold-bound (third frame)))
+               (end (fold-bound (second frame))))
+          (list* :range-offset end start (cdddr frame))))
+      frame))
 
 (defun window-plan-stages (prepared)
   ;; Share stages by specification; function slots remain independently assigned.
@@ -38,9 +81,16 @@
         (base-width (- (getf prepared :window-input-width 0) (length (getf prepared :window-keys)))))
     (loop for descriptor in (getf prepared :windows) for index from 0
           for key = (window-specification-key descriptor)
-          for stage = (find key stages :key (lambda (stage) (getf stage :key)) :test #'equal)
+          for clause-index = (getf descriptor :named-clause-index)
+          for parent = (getf descriptor :window-parent)
+          for stage = (find-if (lambda (stage)
+                                 (and (eql clause-index (getf stage :named-clause-index))
+                                      (equal parent (getf stage :window-parent))
+                                      (equal key (getf stage :key))))
+                               stages)
           do (unless stage
-               (setf stage (list :key key :width width :partition (getf descriptor :partition)
+               (setf stage (list :key key :named-clause-index clause-index :window-parent parent
+                                 :width width :partition (getf descriptor :partition)
                                  :order (getf descriptor :order) :frame (getf descriptor :frame)
                                  :sort-required
                                  (some (lambda (expression)
@@ -54,9 +104,16 @@
              (push (append (list :slot (+ (getf prepared :window-input-width) index))
                            descriptor)
                    (getf stage :functions)))
+    (setf stages (stable-sort (nreverse stages) #'<
+                              :key (lambda (stage) (or (getf stage :named-clause-index) most-positive-fixnum))))
+    ;; C preprocesses named declarations even when no function uses them.
+    (dolist (declaration (getf prepared :named-windows))
+      (fold-window-frame-offsets (getf declaration :frame)))
     (dolist (stage stages)
-      (setf (getf stage :functions) (nreverse (getf stage :functions))))
-    (nreverse stages)))
+      (setf (getf stage :functions) (nreverse (getf stage :functions))
+            (getf stage :frame) (fold-window-frame-offsets (getf stage :frame))
+            (getf stage :key) (window-specification-key stage)))
+    (normalize-window-plan-stages stages)))
 
 (defun window-key-equal-p (left right)
   (and (= (length left) (length right))
@@ -68,7 +125,10 @@
         (origins (and *datum-origin-capture* (make-array (length aggregates) :initial-element nil))))
     (loop for descriptor in aggregates for i from 0
           for expression = (getf descriptor :input)
-          when expression
+          for filter = (getf descriptor :aggregate-filter)
+          if (not (aggregate-filter-passes-p filter environment))
+            do (setf (aref values i) :aggregate-filter-rejected)
+          else when expression
             do (multiple-value-bind (value origin)
                    (if *datum-origin-capture*
                        (eval-expr-with-origin expression environment *query-row-origins*)
@@ -123,22 +183,22 @@
   states origins partition-key peer-key (position 0) (rank 1) (dense 1))
 
 (defun advance-window-transition (transition aggregates environment partition-key peer-key
-                                  &optional flush-group peers-p)
-  "Advance one row after emitting any completed group from its prior state."
+                                  &optional restart-frame)
+  "Advance ranking state and reset aggregate state when a new frame begins."
   (let* ((position (window-transition-position transition))
          (same-partition (and (plusp position)
                               (window-key-equal-p partition-key (window-transition-partition-key transition))))
          (same-peer (and same-partition
                          (window-key-equal-p peer-key (window-transition-peer-key transition)))))
-    (when (and flush-group
-               (or (and (not same-partition) (plusp position)) (and peers-p (not same-peer))))
-      (funcall flush-group))
-    (unless same-partition
+    (when (or (not same-partition)
+              (eq restart-frame :rows)
+              (and (eq restart-frame :range) (not same-peer)))
       (close-aggregate-transition-states (window-transition-states transition))
       (setf (window-transition-states transition) (make-aggregate-transition-states aggregates)
             (window-transition-origins transition)
-            (and *datum-origin-capture* (make-array (length aggregates) :initial-element nil))
-            (window-transition-position transition) 0
+            (and *datum-origin-capture* (make-array (length aggregates) :initial-element nil))))
+    (unless same-partition
+      (setf (window-transition-position transition) 0
             (window-transition-rank transition) 1
             (window-transition-dense transition) 1
             (window-transition-partition-key transition) (copy-query-sort-value partition-key)))

@@ -122,6 +122,86 @@
        (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint)))))
      :objects 1 :owners 2))
 
+(rove:deftest vacuum-target-admission-rejects-locked-or-replaced-storage
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (let* ((database (make-database :name "test"))
+              (table (make-pg-class :name "job" :oid 21 :relfilenode 71)))
+         (setf (gethash "job" (database-tables database)) table)
+         (with-relation-maintenance-locks ('(71))
+           (rove:ok (eq :busy (vacuum-database-table database table 71 :skip-busy-p t)))
+           (rove:ok (= 1 (hash-table-count *relation-maintainers*)))
+           (rove:ok (zerop (hash-table-count *relation-resource-requests*))))
+         (setf (gethash "job" (database-tables database))
+               (make-pg-class :name "job" :oid 22 :relfilenode 72))
+         (let ((failure (handler-case (vacuum-database-table database table 71 :skip-busy-p t)
+                          (pg-error (error) error))))
+           (rove:ok (and (typep failure 'pg-error) (equal (pg-error-sqlstate failure) "42P01"))))
+         (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint))))))
+     :objects 2 :owners 2))
+
+(rove:deftest mandatory-vacuum-picks-oldest-live-incarnation
+    (let* ((*catalog* (make-catalog))
+           (retry-after (make-hash-table :test #'equal))
+           (first-db (make-database :name "first" :oid 100))
+           (other-db (make-database :name "other" :oid 200))
+           (view (make-pg-class :name "view" :oid 101 :relfrozenxid 3))
+           (heap (make-pg-class :name "heap" :oid 102 :relfilenode 500 :relfrozenxid 40))
+           (toast-owner (make-pg-class :name "toast" :oid 201 :relfilenode 501 :relfrozenxid 70
+                                       :toast (make-pg-toast :relfrozenxid 39))))
+      (setf (gethash "first" (catalog-databases *catalog*)) first-db
+            (gethash "other" (catalog-databases *catalog*)) other-db
+            (gethash "heap" (database-tables first-db)) heap
+            (gethash "view" (database-tables first-db)) view
+            (gethash "toast" (database-tables other-db)) toast-owner)
+      (let ((job (mandatory-vacuum-candidate 100 retry-after 10 60)))
+        (rove:ok (eq (first job) other-db))
+        (rove:ok (eq (second job) toast-owner))
+        (setf (gethash (fourth job) retry-after) 20)
+        (rove:ok (null (mandatory-vacuum-candidate 100 retry-after 10 60)))
+        (rove:ok (eq heap (second (mandatory-vacuum-candidate 101 retry-after 10 60))))
+        (rove:ok (eq toast-owner (second (mandatory-vacuum-candidate 101 retry-after 20 60)))))
+      (rove:testing "An expired retry cannot overtake another overdue heap in the round"
+        (let ((attempted (make-hash-table :test #'equal)))
+          (flet ((pick (now)
+                   (next-mandatory-vacuum-job 101 39 retry-after now attempted 60)))
+            (rove:ok (eq toast-owner (second (pick 20))))
+            (rove:ok (eq heap (second (pick 100))))
+            (rove:ok (null (pick 200)))
+            (rove:ok (eq toast-owner (second (pick 201)))))))
+      (rove:testing "A local TOAST deadline opens the mandatory round independently"
+        (setf (pg-class-autovacuum-options toast-owner)
+              (list :autovacuum_freeze_max_age 150000 :toast.autovacuum_freeze_max_age 100000))
+        (let ((attempted (make-hash-table :test #'equal)))
+          (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
+            (rove:ok (= deadline 100039))
+            (rove:ok (null (next-mandatory-vacuum-job
+                            deadline oldest retry-after 201 attempted 200000 deadline)))
+            (rove:ok (eq toast-owner
+                         (second (next-mandatory-vacuum-job
+                                  (1+ deadline) oldest retry-after 201 attempted 200000 deadline)))))))
+      (rove:testing "Missing TOAST metadata remains eligible through the scheduler prefilter"
+        (setf (pg-class-autovacuum-options toast-owner) nil
+              (pg-toast-relfrozenxid (pg-class-toast toast-owner)) nil)
+        (let ((attempted (make-hash-table :test #'equal)))
+          (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
+            (rove:ok (= oldest +first-normal-xid+))
+            (rove:ok (null deadline))
+            (rove:ok (eq toast-owner
+                         (second (next-mandatory-vacuum-job
+                                  (+ +first-normal-xid+ 200001) oldest retry-after 201 attempted
+                                  200000 deadline)))))))))
+
+(rove:deftest ordinary-vacuum-applies-base-and-scale-thresholds
+    (let* ((table (make-pg-class :statistics (make-pg-table-statistics :row-count 100)))
+           (counters (make-maintenance-counters :dead 70 :inserted 1020)))
+      (rove:ok (null (ordinary-vacuum-score table counters)))
+      (incf (maintenance-counters-dead counters))
+      (rove:ok (> (ordinary-vacuum-score table counters) 1))
+      (decf (maintenance-counters-dead counters))
+      (incf (maintenance-counters-inserted counters))
+      (rove:ok (> (ordinary-vacuum-score table counters) 1))))
+
 (cl-spec:defproperty relation-resource-footprint-deduplicates-ownership
     ((count (range integer 0 80)) (offset (range integer 0 15)))
   (:about relation-resource-footprint)
@@ -393,6 +473,9 @@
               (writer (get-current-reader-xid))
               (builder (make-backend))
               (dependencies (make-hash-table :test #'eq)))
+         ;; Let the DDL waiter check the cycle before the index builder does.
+         (setf (gethash "deadlock_timeout" (backend-settings *backend*)) 20
+               (gethash "deadlock_timeout" (backend-settings builder)) 10000)
          ;; PROGV also lets the pre-fix suite load and fail on the missing behavior.
          (progv '(*relation-wait-dependencies*) (list dependencies)
            (register-relation-writer 1 writer)

@@ -6,7 +6,8 @@
   base
   base-version
   object
-  sequence-dependencies)
+  sequence-dependencies
+  index-routine-bindings)
 
 (defstruct (catalog-transaction (:constructor make-catalog-transaction (database)))
   (database nil :read-only t)
@@ -14,11 +15,38 @@
   (dependencies (make-hash-table :test #'equalp) :read-only t)
   (publication-edits (make-hash-table :test #'equal) :read-only t)
   (provisional-nodes (make-hash-table :test #'eql) :read-only t)
+  deferred-provisional-drops
   staged-ddl-p
   capture-ddl-p
   logical-ddl-p
   logical-apply-state
   logical-sequence-dependencies)
+
+(defun capture-catalog-savepoint (transaction)
+  "Retain the private catalog entries and DDL admission flags at a savepoint."
+  (when transaction
+    (let ((entries nil))
+      (maphash (lambda (key entry)
+                 (push (cons key (copy-catalog-transaction-entry entry)) entries))
+               (catalog-transaction-names transaction))
+      (list transaction entries
+            (catalog-transaction-staged-ddl-p transaction)
+            (catalog-transaction-capture-ddl-p transaction)
+            (catalog-transaction-deferred-provisional-drops transaction)))))
+
+(defun restore-catalog-savepoint (backend checkpoint)
+  "Restore savepoint names without consuming the checkpoint on repeated rollback."
+  (destructuring-bind (&optional transaction entries staged-ddl-p capture-ddl-p deferred-drops) checkpoint
+    (when transaction
+      (let ((names (catalog-transaction-names transaction)))
+        (clrhash names)
+        (dolist (entry entries)
+          (setf (gethash (car entry) names) (copy-catalog-transaction-entry (cdr entry))))))
+    (when transaction
+      (setf (catalog-transaction-staged-ddl-p transaction) staged-ddl-p
+            (catalog-transaction-capture-ddl-p transaction) capture-ddl-p
+            (catalog-transaction-deferred-provisional-drops transaction) deferred-drops))
+    (setf (backend-catalog-transaction backend) transaction)))
 
 (defun catalog-transaction-has-changes-p (transaction)
   (and transaction
@@ -33,17 +61,27 @@
   (ecase kind
     (:table (database-tables database))
     (:index (database-indexes database))
-    (:routine (database-routines database))))
+    (:routine (database-routines database))
+    (:sequence (database-sequences database))
+    (:language-acl (database-language-acls database))
+    (:native-routine-namespace (database-native-routine-namespaces database))))
+
+(deftype native-routine-identity-override ()
+  "An immutable catalog namespace or a namespace paired with a renamed routine."
+  '(or (unsigned-byte 32) (cons (unsigned-byte 32) string)))
 
 (defun catalog-relation-definition-version (object)
   "Snapshot structural fields that legacy DDL can change in place.
 Statistics and freeze horizons can advance without changing the definition."
   (etypecase object
-    (null nil)
+    ;; A native routine identity override is replaced atomically.
+    ((or null sql-array native-routine-identity-override) nil)
     (pg-routine (pg-routine-generation object))
+    (pg-sequence (pg-sequence-oid object))
     (pg-index (copy-tree (index-to-sexp object)))
     (pg-class
      (list (pg-class-relfilenode object)
+           (pg-class-definition-revision object)
            (view-definition-to-sexp (pg-class-view-definition object))
            (map 'list #'column-to-sexp (pg-class-columns object))
            (copy-list (pg-class-indexes object))
@@ -54,30 +92,38 @@ Statistics and freeze horizons can advance without changing the definition."
                (list (pg-toast-oid toast) (pg-toast-relfilenode toast)
                      (pg-toast-index-oid toast) (pg-toast-index-relfilenode toast))))))))
 
-(defun catalog-transaction-lookup (transaction kind name)
-  "Resolve NAME against the transaction's own changes and the live catalog."
+(defun catalog-transaction-lookup (transaction kind name &optional committed)
+  "Resolve NAME against private changes, then COMMITTED or the live catalog."
   (let ((entry (gethash (cons kind name) (catalog-transaction-names transaction))))
     (if entry
         (catalog-transaction-entry-object entry)
-        (gethash name (catalog-transaction-name-map (catalog-transaction-database transaction)
-                                                    kind)))))
+        (gethash name (or committed
+                          (catalog-transaction-name-map (catalog-transaction-database transaction)
+                                                        kind))))))
 
-(defun catalog-transaction-find-by-oid (transaction kind oid)
-  (let ((oid-of (ecase kind
-                  (:table #'pg-class-oid)
-                  (:index #'pg-index-oid)
-                  (:routine #'pg-routine-oid))))
-    (or (loop for key being the hash-keys of (catalog-transaction-names transaction)
-                using (hash-value entry)
+(defun catalog-transaction-find-by-oid (transaction kind oid &optional staged-only-p)
+  "Look up a visible object by OID, optionally restricting lookup to the transaction overlay."
+  (let* ((database (catalog-transaction-database transaction))
+         (names (catalog-transaction-names transaction))
+         (oid-of (ecase kind
+                   (:table #'pg-class-oid)
+                   (:index #'pg-index-oid)
+                   (:routine #'pg-routine-oid)))
+         (routine-index (and (eq kind :routine) (database-routine-oid-index database))))
+    (or (loop for key being the hash-keys of names using (hash-value entry)
               for object = (catalog-transaction-entry-object entry)
               when (and object (eq kind (car key)) (= oid (funcall oid-of object)))
                 return object)
-        (loop for name being the hash-keys of (catalog-transaction-name-map
-                                               (catalog-transaction-database transaction) kind)
-                using (hash-value object)
-              when (and (= oid (funcall oid-of object))
-                        (null (gethash (cons kind name) (catalog-transaction-names transaction))))
-                return object))))
+        (unless staged-only-p
+          (if routine-index
+              (let ((routine (gethash oid routine-index)))
+                ;; A staged drop or replacement hides the committed signature.
+                (when (and routine (not (gethash (cons :routine (pg-routine-signature routine)) names)))
+                  routine))
+              (loop for name being the hash-keys of (catalog-transaction-name-map database kind)
+                      using (hash-value object)
+                    when (and (= oid (funcall oid-of object)) (not (gethash (cons kind name) names)))
+                      return object))))))
 
 (defun catalog-transaction-new-table-indexes (transaction table predicate)
   "Enumerate staged indexes whose OIDs are not in the committed table object."
@@ -96,10 +142,10 @@ Statistics and freeze horizons can advance without changing the definition."
                  collect index)
          (catalog-transaction-new-table-indexes transaction table predicate)))
 
-(defun catalog-map-visible-relations (function database kind)
-  "Visit committed objects and this backend's staged additions and replacements."
-  (let* ((transaction (and *backend* (backend-catalog-transaction *backend*)))
-         (live (catalog-transaction-name-map database kind)))
+(defun catalog-map-visible-relations (function database kind &optional committed
+                                (transaction (and *backend* (backend-catalog-transaction *backend*))))
+  "Visit the selected committed map and the transaction's staged additions and replacements."
+  (let ((live (or committed (catalog-transaction-name-map database kind))))
     (if (and transaction (eq database (catalog-transaction-database transaction)))
         (let ((names (catalog-transaction-names transaction)))
           (maphash (lambda (name object)
@@ -112,6 +158,34 @@ Statistics and freeze horizons can advance without changing the definition."
                          (funcall function (cdr key) object))))
                    names))
         (maphash function live))))
+
+(defun catalog-map-visible-routines-named
+    (function database name &optional committed
+     (transaction (and *backend* (backend-catalog-transaction *backend*))))
+  "Visit NAME in the selected routine snapshot and transaction overlay.
+An older accepted portal map can outlive the database's current name index."
+  (declare (dynamic-extent function))
+  (let* ((live (or committed (database-routines database)))
+         (index (database-routine-name-index database))
+         (overlay (and transaction (eq database (catalog-transaction-database transaction))
+                       (catalog-transaction-names transaction))))
+    (flet ((visit (signature routine)
+             (unless (and overlay (gethash (cons :routine signature) overlay))
+               (funcall function signature routine))))
+      (if (eq live (car index))
+          (dolist (entry (gethash name (cdr index)))
+            (visit (car entry) (cdr entry)))
+          (maphash (lambda (signature routine)
+                     (when (string= name (pg-routine-name routine))
+                       (visit signature routine)))
+                   live)))
+    (when overlay
+      (maphash (lambda (key entry)
+                 (let ((routine (catalog-transaction-entry-object entry)))
+                   (when (and routine (eq (car key) :routine)
+                              (string= name (pg-routine-name routine)))
+                     (funcall function (cdr key) routine))))
+               overlay))))
 
 (defun catalog-transaction-observe-table (transaction table)
   "Retain a committed table definition that a staged index depends on."
@@ -127,7 +201,7 @@ Statistics and freeze horizons can advance without changing the definition."
 
 (defun catalog-relation-storage-nodes (object)
   (etypecase object
-    ((or null pg-routine) nil)
+    ((or null pg-routine pg-sequence sql-array native-routine-identity-override) nil)
     (pg-index (list (pg-index-relfilenode object)))
     (pg-class
      (let ((toast (pg-class-toast object)))
@@ -153,19 +227,42 @@ Statistics and freeze horizons can advance without changing the definition."
                    (gethash node (catalog-transaction-provisional-nodes transaction)))
           (unless (and *backend* (eq transaction (backend-catalog-transaction *backend*)))
             (error "cannot discard provisional storage owned by another catalog transaction"))
-          (catalog-transaction-drop-provisional-storage node))))))
+          ;; A savepoint may restore the displaced descriptor and its fork.
+          (if (backend-savepoints *backend*)
+              (pushnew node (catalog-transaction-deferred-provisional-drops transaction) :test #'eql)
+              (catalog-transaction-drop-provisional-storage node)))))))
 
 (defun catalog-table-sequence-dependencies (database table)
   "Return sequence identities bound by a staged table or view definition."
   (let ((view (pg-class-view-definition table)))
     (if view
         (pg-view-definition-sequence-dependencies view)
-        (loop for name in (catalog-table-sequence-names table)
+        (loop for name in (catalog-table-sequence-names table :static-only-p t)
               for sequence = (gethash name (database-sequences database))
               unless sequence do (ereport "42P01" "sequence ~s does not exist" name)
                 collect (cons name (pg-sequence-oid sequence))))))
 
-(defun catalog-transaction-stage (transaction kind name object)
+(defun catalog-routine-sequence-dependencies (database routine)
+  "Snapshot the sequence identities visible while binding argument defaults."
+  (loop for name in (catalog-routine-default-sequence-names routine)
+        for sequence = (gethash name (database-sequences database))
+        when sequence collect (cons name (pg-sequence-oid sequence))))
+
+(defun validate-index-build-routine-bindings (bindings lookup)
+  "Abort publication if a routine changed since an index was analyzed."
+  (dolist (routine bindings)
+    (unless (eq routine (funcall lookup (pg-routine-oid routine)))
+      (ereport "40001" "function ~s changed during index build" (pg-routine-name routine)))))
+
+(defun validate-index-build-logical-capture (bindings database)
+  "Reject publication when logical replay cannot restore a bound routine."
+  (when (and bindings *wal-ready*
+             (sb-thread:with-mutex (*wal-lock*)
+               (wal-transactional-ddl-mode-under-lock (database-oid database))))
+    (ereport "0A000" "routine-backed index expressions are unsupported during logical capture")))
+
+(defun catalog-transaction-stage (transaction kind name object
+                                  &key (routine-sequence-dependencies nil supplied-p) index-routine-bindings)
   "Stage OBJECT, or NIL for a drop, retaining the first base definition.
 Return OBJECT and its sequence dependency snapshot for logical capture."
   (when (and (eq kind :index) object)
@@ -177,9 +274,13 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
   (let* ((names (catalog-transaction-names transaction))
          (key (cons kind name))
          (entry (gethash key names))
-         (sequence-dependencies (when (and object (eq kind :table))
-                                  (catalog-table-sequence-dependencies
-                                   (catalog-transaction-database transaction) object)))
+         (database (catalog-transaction-database transaction))
+         (sequence-dependencies
+           (when object
+             (case kind
+               (:table (catalog-table-sequence-dependencies database object))
+               (:routine (if supplied-p routine-sequence-dependencies
+                             (catalog-routine-sequence-dependencies database object))))))
          (previous (if entry (catalog-transaction-entry-object entry)
                        (gethash name (catalog-transaction-name-map
                                       (catalog-transaction-database transaction) kind)))))
@@ -190,6 +291,11 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
     (cond ((or object (catalog-transaction-entry-base entry))
            (setf (catalog-transaction-entry-object entry) object
                  (catalog-transaction-entry-sequence-dependencies entry) sequence-dependencies
+                 (catalog-transaction-entry-index-routine-bindings entry)
+                 (or index-routine-bindings
+                     (when (and (pg-index-p object) (pg-index-p previous)
+                                (eql (pg-index-relfilenode object) (pg-index-relfilenode previous)))
+                       (catalog-transaction-entry-index-routine-bindings entry)))
                  (gethash key names) entry))
           (t (remhash key names)))
     (when (or previous object)
@@ -210,12 +316,12 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
   (when dependencies
     (push (cons name dependencies) (catalog-transaction-logical-sequence-dependencies transaction))))
 
-(defun validate-catalog-sequence-dependencies (database name dependencies)
+(defun validate-catalog-sequence-dependencies (database name dependencies &optional (kind "table"))
   (dolist (dependency dependencies)
     (let ((current (gethash (car dependency) (database-sequences database))))
       (unless (and current (= (pg-sequence-oid current) (cdr dependency)))
-        (ereport "40001" "sequence ~a referenced by table ~a changed during transaction"
-                 (car dependency) name)))))
+        (ereport "40001" "sequence ~a referenced by ~a ~a changed during transaction"
+                 (car dependency) kind name)))))
 
 (defun catalog-transaction-remove-publication-member (transaction publication table-name)
   "Stage removal of a publication relation dependent on a dropped column."
@@ -231,6 +337,25 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
         (setf (third edit) replacement)
         (setf (gethash name edits)
               (list publication (pg-publication-generation publication) replacement)))))
+
+(defun catalog-transaction-remove-publication-sequences (transaction names)
+  "Remove explicit sequence members without discarding earlier publication edits."
+  (let* ((database (catalog-transaction-database transaction))
+         (edits (catalog-transaction-publication-edits transaction)))
+    (maphash
+     (lambda (name publication)
+       (let ((members (pg-publication-sequences publication)))
+         (when (and (listp members) (intersection names members :test #'string=))
+           (let ((replacement (copy-pg-publication publication))
+                 (edit (gethash name edits)))
+             (setf (pg-publication-sequences replacement)
+                   (remove-if (lambda (member) (member member names :test #'string=)) members))
+             (incf (pg-publication-generation replacement))
+             (if edit
+                 (setf (third edit) replacement)
+                 (setf (gethash name edits)
+                       (list publication (pg-publication-generation publication) replacement)))))))
+     (catalog-transaction-publications transaction database))))
 
 (defun catalog-transaction-publications (transaction database)
   "Return the live publication map or a detached view with staged removals."
@@ -276,37 +401,124 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
     (validate-catalog-sequence-dependencies
      database name (catalog-transaction-entry-sequence-dependencies entry))))
 
-(defun validate-catalog-view-dependencies (transaction)
-  "Ensure the commit image retains objects used by staged and concurrent views."
+(defun catalog-transaction-sql-body-routines (transaction)
+  "Collect surviving bound routines without copying the map for AS-only catalogs."
+  (when (or (loop for routine being the hash-values of
+                  (database-routines (catalog-transaction-database transaction))
+                  thereis (pg-routine-sql-body routine))
+            (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                    using (hash-value entry)
+                  for object = (catalog-transaction-entry-object entry)
+                  thereis (and (eq (car key) :routine) object (pg-routine-sql-body object))))
+    (loop for routine being the hash-values of (catalog-transaction-merged-name-map transaction :routine)
+          when (pg-routine-sql-body routine) collect routine)))
+
+(defun validate-catalog-bound-query-dependencies (transaction)
+  "Ensure the commit image retains the relation and column identities of bound queries."
   (let* ((tables (catalog-transaction-merged-name-map transaction :table))
          (views (loop for table being the hash-values of tables
-                      when (pg-class-view-definition table) collect table)))
-    (when views
+                      when (pg-class-view-definition table) collect table))
+         (routines (catalog-transaction-sql-body-routines transaction)))
+    (when (or views routines)
       (let ((table-oids (make-hash-table :test #'eql))
-            (index-oids (make-hash-table :test #'eql)))
-        (maphash (lambda (name table)
-                   (declare (ignore name))
-                   (setf (gethash (pg-class-oid table) table-oids) table))
-                 tables)
-        (maphash (lambda (name index)
-                   (declare (ignore name))
-                   (when (and (pg-index-logical-visible-p index)
-                              (gethash (pg-index-table-oid index) table-oids))
-                     (setf (gethash (pg-index-oid index) index-oids) t)))
-                 (catalog-transaction-merged-name-map transaction :index))
-        (dolist (view views)
-          (let ((definition (pg-class-view-definition view)))
-            (dolist (oid (pg-view-definition-dependencies definition))
-              (unless (or (gethash oid table-oids) (gethash oid index-oids)
-                          (lookup-sql-system-relation oid))
-                (ereport "40001" "relation with OID ~d referenced by view ~a changed during transaction"
-                         oid (pg-class-name view))))
-            (loop for (oid attnum) in (pg-view-definition-attribute-dependencies definition)
-                  for table = (or (gethash oid table-oids) (lookup-sql-system-relation oid))
-                  for column = (and table (find attnum (pg-class-columns table) :key #'pg-column-attnum))
-                  unless (and column (not (pg-column-dropped-p column)))
-                    do (ereport "40001" "column of relation with OID ~d referenced by view ~a changed during transaction"
-                                oid (pg-class-name view)))))))))
+            (index-oids (make-hash-table :test #'eql))
+            (sequence-oids nil))
+        (loop for table being the hash-values of tables
+              do (setf (gethash (pg-class-oid table) table-oids) table))
+        (loop for index being the hash-values of (catalog-transaction-merged-name-map transaction :index)
+              when (and (pg-index-logical-visible-p index)
+                        (gethash (pg-index-table-oid index) table-oids))
+                do (setf (gethash (pg-index-oid index) index-oids) t))
+        (labels ((check-relations (name kind relations attributes)
+                   (dolist (oid relations)
+                     (unless (or (gethash oid table-oids) (gethash oid index-oids)
+                                 (lookup-sql-system-relation oid))
+                       (ereport "40001" "relation with OID ~d referenced by ~a ~a changed during transaction"
+                                oid kind name)))
+                   (loop for (oid attnum type typmod) in attributes
+                         for table = (or (gethash oid table-oids) (lookup-sql-system-relation oid))
+                         for column = (and table (find attnum (pg-class-columns table) :key #'pg-column-attnum))
+                         unless (and column (not (pg-column-dropped-p column)))
+                           do (ereport "40001"
+                                       "column of relation with OID ~d referenced by ~a ~a changed during transaction"
+                                       oid kind name)
+                         when (and type (or (not (eq type (pg-column-type column)))
+                                            (not (eql (or typmod -1) (or (pg-column-typmod column) -1)))))
+                           do (ereport "40001"
+                                       "type of column of relation with OID ~d referenced by ~a ~a changed during transaction"
+                                       oid kind name)))
+                 (check-sequences (name dependencies)
+                   (when dependencies
+                     (unless sequence-oids
+                       (setf sequence-oids (make-hash-table :test #'eql))
+                       (loop for sequence being the hash-values of
+                             (catalog-transaction-merged-name-map transaction :sequence)
+                             do (setf (gethash (pg-sequence-oid sequence) sequence-oids) t)))
+                     (dolist (oid dependencies)
+                       (unless (gethash oid sequence-oids)
+                         (ereport "40001" "sequence with OID ~d referenced by function ~a changed during transaction"
+                                  oid name))))))
+          (dolist (view views)
+            (let ((definition (pg-class-view-definition view)))
+              (check-relations (pg-class-name view) "view"
+                               (pg-view-definition-dependencies definition)
+                               (pg-view-definition-attribute-dependencies definition))))
+          (dolist (routine routines)
+            (let ((body (pg-routine-sql-body routine))
+                  (name (pg-routine-name routine)))
+              (check-relations name "function"
+                               (pg-sql-routine-body-relation-dependencies body)
+                               (pg-sql-routine-body-attribute-dependencies body))
+              (check-sequences name (pg-sql-routine-body-sequence-dependencies body)))))))))
+
+(defun validate-catalog-routine-dependencies (transaction)
+  "Ensure the commit image retains the callees of stored scalar expressions."
+  (let* ((entries (catalog-transaction-names transaction))
+         (retired-p
+           (loop for key being the hash-keys of entries using (hash-value entry)
+                 for base = (catalog-transaction-entry-base entry)
+                 for object = (catalog-transaction-entry-object entry)
+                 thereis (and (eq (car key) :routine) base
+                              (or (null object) (/= (pg-routine-oid base) (pg-routine-oid object))))))
+         (routines nil)
+         (oids nil))
+    (labels ((check-oid (oid owner)
+               (unless oids
+                 (setf routines (catalog-transaction-merged-name-map transaction :routine)
+                       oids (make-hash-table :test #'eql))
+                 (maphash (lambda (key routine)
+                            (declare (ignore key))
+                            (setf (gethash (pg-routine-oid routine) oids) t))
+                          routines))
+               (unless (gethash oid oids)
+                 (ereport "40001" "function with OID ~d referenced by ~a changed during transaction"
+                          oid owner)))
+             (check-object (object)
+               (typecase object
+                  (pg-index
+                   (map-index-expression-routine-oids
+                    (lambda (oid) (check-oid oid (pg-index-name object))) object))
+                 (pg-routine
+                  (map-routine-dependency-oids
+                   (lambda (oid) (check-oid oid (pg-routine-name object))) object))
+                 (pg-class
+                  (let ((definition (pg-class-view-definition object)))
+                    (if definition
+                        (dolist (oid (pg-view-definition-routine-dependencies definition))
+                          (check-oid oid (pg-class-name object)))
+                        (map-table-expression-routine-oids
+                         (lambda (oid) (check-oid oid (pg-class-name object))) object)))))))
+      (if retired-p
+          (flet ((check-entry (key object)
+                   (declare (ignore key))
+                   (check-object object)))
+            (maphash #'check-entry (catalog-transaction-merged-name-map transaction :routine))
+            (maphash #'check-entry (catalog-transaction-merged-name-map transaction :table))
+             (maphash #'check-entry (catalog-transaction-merged-name-map transaction :index)))
+          (maphash (lambda (key entry)
+                     (declare (ignore key))
+                     (check-object (catalog-transaction-entry-object entry)))
+                   entries)))))
 
 (defun catalog-transaction-validate (transaction database)
   "Reject conflicts under the catalog lock before publishing any WAL."
@@ -330,7 +542,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
   (maphash (lambda (key entry)
              (let* ((name (cdr key))
                     (current (gethash name (catalog-transaction-name-map database (car key)))))
-               (unless (and (eq current (catalog-transaction-entry-base entry))
+               (unless (and (eql current (catalog-transaction-entry-base entry))
                             (equal (catalog-relation-definition-version current)
                                    (catalog-transaction-entry-base-version entry)))
                  (ereport "40001" "catalog definition of relation ~a changed during transaction" name))
@@ -344,6 +556,16 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                  (validate-catalog-table-dependencies
                   database (catalog-transaction-publications transaction database) entry name))
                (let ((object (catalog-transaction-entry-object entry)))
+                 (let ((bindings (catalog-transaction-entry-index-routine-bindings entry)))
+                   (when bindings
+                     (validate-index-build-routine-bindings
+                      bindings (lambda (oid)
+                                 (catalog-transaction-find-by-oid transaction :routine oid)))
+                     (validate-index-build-logical-capture bindings database)))
+                 (when (and (eq (car key) :routine) object)
+                   (validate-catalog-sequence-dependencies
+                    database (pg-routine-name object)
+                    (catalog-transaction-entry-sequence-dependencies entry) "function"))
                  (when (and (eq (car key) :index) object
                             (not (catalog-index-owner-compatible-p
                                   object (catalog-transaction-find-by-oid transaction :table
@@ -351,15 +573,16 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                    (ereport "40001" "catalog index ~a has an incompatible owning table" name)))))
            (catalog-transaction-names transaction))
   (when (plusp (hash-table-count (catalog-transaction-names transaction)))
-    (validate-catalog-view-dependencies transaction))
+    (validate-catalog-bound-query-dependencies transaction)
+    (validate-catalog-routine-dependencies transaction))
   (loop for (name . dependencies) in (catalog-transaction-logical-sequence-dependencies transaction)
         do (validate-catalog-sequence-dependencies database name dependencies))
   (values))
 
-(defun catalog-transaction-merged-name-map (transaction kind)
-  "Build a detached map for the commit image without replacing live objects."
+(defun catalog-transaction-merged-name-map (transaction kind &optional committed)
+  "Overlay private changes on COMMITTED, or on the live map for a commit image."
   (let* ((database (catalog-transaction-database transaction))
-         (live (catalog-transaction-name-map database kind))
+         (live (or committed (catalog-transaction-name-map database kind)))
          (merged (make-hash-table :test (hash-table-test live) :size (hash-table-count live))))
     (maphash (lambda (name object) (setf (gethash name merged) object)) live)
     (maphash (lambda (key entry)
@@ -370,6 +593,15 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                        (remhash name merged)))))
              (catalog-transaction-names transaction))
     merged))
+
+(defun catalog-visible-sequences (database)
+  "Expose private sequence membership to SQL without copying live sequence state."
+  (let ((transaction (and *backend* (backend-catalog-transaction *backend*))))
+    (if (and transaction (eq database (catalog-transaction-database transaction))
+             (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                   thereis (eq (car key) :sequence)))
+        (catalog-transaction-merged-name-map transaction :sequence)
+        (database-sequences database))))
 
 (defun catalog-transaction-adjust-index-membership (database transaction)
   "Set the index lists in a detached catalog image without editing admitted tables."
@@ -444,16 +676,135 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
                             (pg-foreign-key-name constraint) (pg-class-name child)))))))
   (values))
 
+(defun validate-catalog-sequence-drops (transaction image)
+  "Reject a sequence drop whose dependents survived in the commit image."
+  (loop for key being the hash-keys of (catalog-transaction-names transaction)
+          using (hash-value entry)
+        when (and (eq (car key) :sequence) (null (catalog-transaction-entry-object entry)))
+          do (let ((name (cdr key))
+                   (oid (pg-sequence-oid (catalog-transaction-entry-base entry))))
+               (when (or
+                      (loop for routine being the hash-values of (database-routines image)
+                            thereis (member name (catalog-routine-default-sequence-names routine)
+                                            :test #'string=))
+                      (loop for table being the hash-values of (database-tables image)
+                            for view = (pg-class-view-definition table)
+                            thereis (if view
+                                        (rassoc oid (pg-view-definition-sequence-dependencies view)
+                                                :test #'eql)
+                                        (member name (catalog-table-sequence-names table :static-only-p t) :test #'string=)))
+                      (loop for publication being the hash-values of (database-publications image)
+                            for sequences = (pg-publication-sequences publication)
+                            thereis (and (listp sequences) (member name sequences :test #'string=))))
+                 (ereport "40001" "dependencies of sequence ~a changed during transaction" name)))))
+
+(defun catalog-table-expression-relation-matches-p (table matches)
+  "Test MATCHES on bound regclass identities in live column defaults and checks."
+  (or (loop for column across (pg-class-columns table)
+            thereis (and (not (pg-column-dropped-p column))
+                         (catalog-stored-expression-relation-matches-p
+                          (pg-column-default-expression column) matches)))
+      (some (lambda (check)
+              (catalog-stored-expression-relation-matches-p (getf check :expression) matches))
+            (pg-class-checks table))))
+
+(defun validate-catalog-regclass-drops (transaction image)
+  "Reject publication if a surviving expression depends on a displaced relation."
+  (flet ((identity-oid (object)
+           (etypecase object
+             (null nil)
+             (pg-class (pg-class-oid object))
+             (pg-index (pg-index-oid object)))))
+    (let ((oids
+            (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                    using (hash-value entry)
+                  when (member (car key) '(:table :index))
+                    append (let ((old (identity-oid (catalog-transaction-entry-base entry)))
+                                 (new (identity-oid (catalog-transaction-entry-object entry))))
+                             (when (and old (not (eql old new))) (list old))))))
+      (flet ((displaced-p (oid) (member oid oids :test #'eql)))
+        (when (and oids
+                   (or (loop for routine being the hash-values of (database-routines image)
+                             thereis (catalog-routine-relation-matches-p routine #'displaced-p))
+                       (loop for table being the hash-values of (database-tables image)
+                             thereis (catalog-table-expression-relation-matches-p table #'displaced-p))))
+          (ereport "40001" "stored regclass dependencies changed during relation drop"))))))
+
+(defun validate-staged-regclass-references (transaction image)
+  "Reject staged defaults whose bound table or index disappeared before publication."
+  (let ((live-oids nil))
+    (labels ((missing-p (oid)
+               (unless live-oids
+                 (setf live-oids (make-hash-table :test #'eql))
+                 (loop for table being the hash-values of (database-tables image)
+                       do (setf (gethash (pg-class-oid table) live-oids) t))
+                 (loop for index being the hash-values of (database-indexes image)
+                       when (pg-index-logical-visible-p index)
+                         do (setf (gethash (pg-index-oid index) live-oids) t)))
+               (not (gethash oid live-oids))))
+      (loop for key being the hash-keys of (catalog-transaction-names transaction)
+              using (hash-value entry)
+            for object = (catalog-transaction-entry-object entry)
+            when (and object
+                      (case (car key)
+                        (:table (catalog-table-expression-relation-matches-p object #'missing-p))
+                        (:routine (catalog-routine-relation-matches-p object #'missing-p))))
+              do (ereport "40001" "relation referenced by stored expression changed during transaction")))))
+
+(defun validate-staged-native-routine-identities (transaction image)
+  "Check both sides of any changed native/stored signature in the merged catalog."
+  (let ((changed-oids nil))
+    (maphash
+     (lambda (key entry)
+       (case (car key)
+         (:routine
+          (let ((routine (catalog-transaction-entry-object entry)))
+            (when routine
+              (let* ((oid (pg-routine-oid routine))
+                     (name (pg-routine-name routine))
+                     (namespace (sql-namespace-oid (pg-routine-schema routine)))
+                     (signature (mapcar #'sql-native-signature-type-oid
+                                        (pg-routine-argument-types routine))))
+                (when (sql-native-procedure-by-oid oid) (pushnew oid changed-oids))
+                ;; A concurrent rename can restore a bootstrap signature and
+                ;; remove the override before this stored routine is published.
+                (loop for (nil types native-oid) in (visible-native-procedure-entries name image nil)
+                      when (and (eql namespace (sql-native-routine-namespace-oid native-oid image nil))
+                                (equal signature (mapcar #'sql-native-signature-type-oid types))
+                                (sql-native-procedure-by-oid native-oid))
+                        do (pushnew native-oid changed-oids))))))
+         (:native-routine-namespace (pushnew (cdr key) changed-oids))))
+     (catalog-transaction-names transaction))
+    (dolist (oid changed-oids)
+      (validate-native-routine-namespace-signature oid image))))
+
 (defun catalog-transaction-prepare-database (transaction database)
   "Prepare a detached catalog image while holding the catalog and write locks."
   (catalog-transaction-validate transaction database)
   (let ((view (copy-database database)))
     (setf (database-tables view) (catalog-transaction-merged-name-map transaction :table)
           (database-indexes view) (catalog-transaction-merged-name-map transaction :index)
-          (database-routines view) (catalog-transaction-merged-name-map transaction :routine)
           (database-publications view) (catalog-transaction-publications transaction database))
+    (when (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                thereis (eq (car key) :routine))
+      (setf (database-routines view) (catalog-transaction-merged-name-map transaction :routine))
+      (index-database-routines view))
+    (when (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                thereis (eq (car key) :sequence))
+      (setf (database-sequences view) (catalog-transaction-merged-name-map transaction :sequence)))
+    (when (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                thereis (eq (car key) :language-acl))
+      (setf (database-language-acls view) (catalog-transaction-merged-name-map transaction :language-acl)))
+    (when (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                thereis (eq (car key) :native-routine-namespace))
+      (setf (database-native-routine-namespaces view)
+            (catalog-transaction-merged-name-map transaction :native-routine-namespace)))
+    (validate-staged-native-routine-identities transaction view)
     (catalog-transaction-adjust-index-membership view transaction)
     (validate-catalog-foreign-key-dependencies view)
+    (validate-catalog-sequence-drops transaction view)
+    (validate-catalog-regclass-drops transaction view)
+    (validate-staged-regclass-references transaction view)
     view))
 
 (defun catalog-transaction-deferred-deletes (transaction view)
@@ -473,15 +824,41 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
         (maphash #'retain (database-indexes view))))
     (sort (loop for node being the hash-keys of nodes collect node) #'<)))
 
-(defun catalog-transaction-prepare-wal (transaction database)
+(defun reset-table-storage-p (table reset-nodes)
+  (member (pg-class-relfilenode table) reset-nodes :test #'eql))
+
+(defun catalog-invalidate-reset-table-statistics (view reset-nodes)
+  "Advance heap identities in VIEW and clear their superseded statistics."
+  (let ((changed nil))
+    (when reset-nodes
+      (maphash
+       (lambda (name table)
+         (when (reset-table-storage-p table reset-nodes)
+           (let ((copy (copy-pg-class table)))
+             (incf (pg-class-heap-generation copy))
+             (when (pg-class-toast copy)
+               (let ((toast (copy-pg-toast (pg-class-toast copy))))
+                 (setf (pg-toast-vacuum-page-estimate toast) nil
+                       (pg-class-toast copy) toast)))
+             (setf (pg-class-vacuum-page-estimate copy) nil
+                   (pg-class-statistics copy) nil
+                   (gethash name (database-tables view)) copy
+                   changed t))))
+       (database-tables view)))
+    changed))
+
+(defun catalog-transaction-prepare-wal
+    (transaction database &key reset-nodes (catalog-required-p t))
   "Return a validated catalog WAL payload and its detached database."
   (let ((view (catalog-transaction-prepare-database transaction database)))
-    (values (wal-encode-catalog-payload
-             (catalog-image-bytes view) (catalog-transaction-deferred-deletes transaction view))
-            view)))
+    (when (or (catalog-invalidate-reset-table-statistics view reset-nodes)
+              catalog-required-p)
+      (values (wal-encode-catalog-payload
+               (catalog-image-bytes view) (catalog-transaction-deferred-deletes transaction view))
+              view))))
 
 (defun catalog-transaction-prepare-live-tables (transaction database view)
-  "Reuse admitted table descriptors when only their index membership changed."
+  "Reuse admitted table descriptors for derived metadata and index membership changes."
   (let ((updates nil)
         (staged (catalog-transaction-names transaction))
         (tables (database-tables view)))
@@ -490,7 +867,7 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
        (let ((prior (gethash name (database-tables database))))
          (when (and prior (not (eq prior table))
                     (null (gethash (cons :table name) staged)))
-           (push (cons prior (pg-class-indexes table)) updates)
+           (push (cons prior table) updates)
            (setf (gethash name tables) prior))))
      tables)
     updates))
@@ -517,50 +894,90 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
 
 (defun commit-backend-wal (backend xid completion changes source local-durability on-durable on-accepted)
   "Commit the backend's WAL, installing any live catalog at the local visibility boundary."
-  (let ((transaction (backend-catalog-transaction backend)))
-    (unless (or (catalog-transaction-has-changes-p transaction)
-                (catalog-transaction-captured-ddl-p transaction)
-                (and transaction (catalog-transaction-logical-apply-state transaction)))
-      (macrolet ((publish-rows (&rest admission)
-                   `(wal-commit-transaction xid completion :logical-changes changes :source-id source
-                                                           :local-durability local-durability
-                                                           :terminal-durable-function on-durable :accepted-function on-accepted
-                                                           ,@admission)))
-        (return-from commit-backend-wal
-          ;; A transient relation can have row changes with an empty final overlay.
-          (if (and transaction (catalog-transaction-staged-ddl-p transaction))
-              (publish-rows :catalog-database-oid (database-oid (catalog-transaction-database transaction)))
-              (publish-rows)))))
-    (with-write-catalog-locks
-      (let ((database (current-database)))
-        (multiple-value-bind (payload view) (catalog-transaction-prepare-wal transaction database)
-          (let ((changes (prepare-catalog-logical-commit backend transaction database view changes))
-                (oldest (catalog-compute-oldest-relfrozenxid view))
-                (updates (catalog-transaction-prepare-live-tables transaction database view))
-                (fresh-nodes (loop for node being the hash-keys of (catalog-transaction-provisional-nodes transaction)
-                                   collect node)))
-            (wal-commit-transaction
-             xid
-             (lambda (end)
-               ;; WAL has applied the image and CLOG. Pair the live image swap
-               ;; with removal from XIP, then leave relation and resource
-               ;; ownership to normal transaction cleanup after the reply wait.
-               (sb-thread:with-mutex (*xid-lock*)
-                 (dolist (update updates)
-                   (setf (pg-class-indexes (car update)) (cdr update)))
-                 (setf (database-tables database) (database-tables view)
-                       (database-indexes database) (database-indexes view)
-                       (database-routines database) (database-routines view)
-                       (database-publications database) (database-publications view)
-                       *catalog-oldest-relfrozenxid* oldest
-                       *active-xids* (delete xid *active-xids* :test #'eql))
-                 (incf *catalog-durable-generation*))
-               (funcall completion end))
-             :logical-changes changes :source-id source :local-durability :flush
-             :terminal-durable-function on-durable :accepted-function on-accepted
-             :catalog-payload payload :catalog-create-nodes fresh-nodes
-             :catalog-database-oid (database-oid database)
-             :catalog-logical-ddl (catalog-transaction-logical-ddl-p transaction))))))))
+  (let* ((transaction (backend-catalog-transaction backend))
+         (drops (when transaction (catalog-transaction-deferred-provisional-drops transaction))))
+    (when drops
+      ;; Final commit ends every savepoint before retiring its retained forks.
+      (setf (backend-savepoints backend) nil)
+      (dolist (node drops)
+        (catalog-transaction-drop-provisional-storage node))
+      (setf (catalog-transaction-deferred-provisional-drops transaction) nil)))
+  (let* ((transaction (backend-catalog-transaction backend))
+         (catalog-required-p (or (catalog-transaction-has-changes-p transaction)
+                                 (catalog-transaction-captured-ddl-p transaction)
+                                 (and transaction (catalog-transaction-logical-apply-state transaction))))
+         (reset-nodes (when *wal-ready* (backend-main-fork-replacement-nodes backend)))
+         ;; Only actual staged DDL needs admission against logical slots.
+         (catalog-database-oid
+           (when (or catalog-required-p
+                     (and transaction (catalog-transaction-staged-ddl-p transaction)))
+             (database-oid (catalog-transaction-database transaction)))))
+    (block prepare-catalog
+      (when (or catalog-required-p reset-nodes)
+        (with-write-catalog-locks
+          (let* ((database (current-database))
+                 (view-transaction
+                   (when (or catalog-required-p
+                             (loop for table being the hash-values of (database-tables database)
+                                     thereis (reset-table-storage-p table reset-nodes)))
+                     (or transaction (make-catalog-transaction database)))))
+            (unless view-transaction (return-from prepare-catalog))
+            (multiple-value-bind (payload view)
+                (catalog-transaction-prepare-wal view-transaction database
+                                                 :reset-nodes reset-nodes
+                                                 :catalog-required-p catalog-required-p)
+              (when payload
+                (let ((changes (prepare-catalog-logical-commit backend view-transaction database view changes))
+                      (freeze-horizons (multiple-value-list (catalog-compute-oldest-relfrozenxid view)))
+                      (updates (catalog-transaction-prepare-live-tables view-transaction database view))
+                      (fresh-nodes (loop for node being the hash-keys of
+                                                                      (catalog-transaction-provisional-nodes view-transaction)
+                                         collect node)))
+                  (return-from commit-backend-wal
+                    (wal-commit-transaction
+                     xid
+                     (lambda (end)
+                       ;; Publish the durable image with XIP removal, keeping
+                       ;; existing descriptor identities for admitted waiters.
+                       (sb-thread:with-mutex (*xid-lock*)
+                         (dolist (update updates)
+                           (let ((prior (car update)) (prepared (cdr update)))
+                             (setf (pg-class-indexes prior) (pg-class-indexes prepared)
+                                   (pg-class-statistics prior) (pg-class-statistics prepared)
+                                   (pg-class-heap-generation prior) (pg-class-heap-generation prepared)
+                                   (pg-class-vacuum-page-estimate prior) (pg-class-vacuum-page-estimate prepared))
+                             (when (pg-class-toast prior)
+                               (setf (pg-toast-vacuum-page-estimate (pg-class-toast prior))
+                                     (pg-toast-vacuum-page-estimate (pg-class-toast prepared))))))
+                         (setf (database-tables database) (database-tables view)
+                               (database-indexes database) (database-indexes view)
+                               (database-routines database) (database-routines view)
+                               (database-routine-oid-index database) (database-routine-oid-index view)
+                                (database-routine-name-index database) (database-routine-name-index view)
+                               (database-sequences database) (database-sequences view)
+                               (database-publications database) (database-publications view)
+                                (database-language-acls database) (database-language-acls view)
+                               (database-native-routine-namespaces database)
+                               (database-native-routine-namespaces view)
+                               *catalog-oldest-relfrozenxid* (first freeze-horizons)
+                               *catalog-earliest-table-freeze-deadline* (second freeze-horizons)
+                               *active-xids* (delete xid *active-xids* :test #'eql))
+                         (incf *catalog-durable-generation*))
+                       (funcall completion end))
+                     :logical-changes changes :source-id source :local-durability :flush
+                     :terminal-durable-function on-durable :accepted-function on-accepted
+                     :catalog-payload payload :catalog-create-nodes fresh-nodes
+                     :catalog-database-oid catalog-database-oid
+                     :catalog-logical-ddl (catalog-transaction-logical-ddl-p view-transaction))))))))))
+    (macrolet ((publish-rows (&rest admission)
+                 `(wal-commit-transaction xid completion :logical-changes changes :source-id source
+                                                        :local-durability local-durability
+                                                        :terminal-durable-function on-durable
+                                                        :accepted-function on-accepted
+                                                        ,@admission)))
+      (if catalog-database-oid
+          (publish-rows :catalog-database-oid catalog-database-oid)
+          (publish-rows)))))
 
 (defun catalog-transaction-create-storage (relfilenode kind)
   "Create a newly reserved node in the owning backend's private fork store."
@@ -578,6 +995,8 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
              (:heap nil)
              (:btree (btree-init relfilenode)))
            (sb-sys:without-interrupts
+             (when (eq kind :heap)
+               (note-maintenance-storage-reset relfilenode))
              (setf (gethash relfilenode nodes) t
                    completed t)))
       (unless completed
@@ -595,4 +1014,5 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
         (discard-transaction-replacements *backend* relfilenode)
         (setf (backend-dirty-relations *backend*)
               (delete relfilenode (backend-dirty-relations *backend*) :test #'eql))
-        (remhash relfilenode nodes)))))
+        (remhash relfilenode nodes)
+        (note-maintenance-storage-reset relfilenode t)))))

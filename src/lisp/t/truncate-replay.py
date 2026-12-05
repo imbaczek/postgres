@@ -12,15 +12,20 @@ spec.loader.exec_module(wire)
 def run():
     source, target, clone = wire.OwnedLisp(), wire.OwnedLisp(), wire.OwnedLisp()
     connections = []
+    has_statistics = """(let* ((db (gethash "postgres" (catalog-databases *catalog*)))
+                                (table (gethash "truncate_replay" (database-tables db))))
+                           (not (null (pg-class-statistics table))))"""
     try:
         source.start()
         writer = wire.Connection(source.port)
         connections.append(writer)
         writer.query("CREATE TABLE truncate_replay(id int PRIMARY KEY)")
         writer.query("INSERT INTO truncate_replay VALUES " + ",".join(f"({i})" for i in range(1000)))
+        writer.query("ANALYZE truncate_replay")
         target.data.mkdir(mode=0o700)
         source.control(f'(physical-base-backup "{target.data}/" "truncate_replay_base")')
         target.start()
+        assert "T" in target.control(has_statistics).splitlines()
         hooks = wire.LISP / "t/physical-replay-native.lisp"
         source.control(f'(load "{hooks}")')
         target.control(f'(load "{hooks}")')
@@ -59,6 +64,7 @@ def run():
         connections.append(witness)
         assert witness.query("SELECT id FROM truncate_replay") == [["42"]]
         assert witness.query("SELECT id FROM truncate_replay WHERE id=42") == [["42"]]
+        assert "NIL" in target.control(has_statistics).splitlines()
         witness.query("CHECKPOINT")
         target.stop(immediate=True)
         witness.close()

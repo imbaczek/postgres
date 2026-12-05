@@ -160,11 +160,21 @@ OWNER may be an XID or backend; a token without an owner identifies itself."
                      (gethash actor *relation-wait-dependencies*))))
       (follow backend))))
 
+(defvar *relation-acquisition-deadlock-check-at* nil
+  "A lock acquisition's deadline, or :UNARMED before its first sleep.")
+
+(defun relation-deadlock-deadline (now)
+  (+ now (ceiling (* (session-deadlock-timeout-ms *backend*)
+                     internal-time-units-per-second)
+                  1000)))
+
+(defun relation-acquisition-deadlock-check-at (now)
+  (when (eq *relation-acquisition-deadlock-check-at* :unarmed)
+    (setf *relation-acquisition-deadlock-check-at* (relation-deadlock-deadline now)))
+  *relation-acquisition-deadlock-check-at*)
+
 (defun wait-for-relation-dependencies (blockers)
-  "Sleep once with wait edges published under *RELATION-LOCK-MUTEX*.
-Callers recheck their own admission predicates on wakeup. Resolve edges to
-current owners before sleeping so a cycle involving a gate, XID or snapshot
-fails instead of waiting indefinitely. Remove the edges on every exit."
+  "Publish the current wait edges and sleep while BLOCKERS prevent admission."
   (check-for-interrupts)
   (if (null *backend*)
       (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*)
@@ -172,13 +182,18 @@ fails instead of waiting indefinitely. Remove the edges on every exit."
         (unwind-protect
              (progn
                (setf (gethash *backend* *relation-wait-dependencies*) blockers)
-               (when (relation-wait-cycle-p *backend*)
-                 (ereport "40P01" "deadlock detected"))
-               (with-backend-wait-state (*backend* backend-activity-wait-event
-                                                   (if (backend-waiting-xid *backend*)
-                                                       :transactionid :relation))
-                 (sb-sys:with-local-interrupts
-                   (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*))))
+               (let* ((now (get-internal-real-time))
+                      (check-at (relation-acquisition-deadlock-check-at now)))
+                 (when (and (>= now check-at) (relation-wait-cycle-p *backend*))
+                   (ereport "40P01" "deadlock detected"))
+                 (with-backend-wait-state (*backend* backend-activity-wait-event
+                                                     (if (backend-waiting-xid *backend*)
+                                                         :transactionid :relation))
+                   (sb-sys:with-local-interrupts
+                     (multiple-value-prog1
+                         (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*
+                                                      (and (< now check-at) check-at))
+                       (check-for-interrupts))))))
           (remhash *backend* *relation-wait-dependencies*)))))
 
 (defun relation-build-admission-blocker (relfilenode)
@@ -298,9 +313,16 @@ cancellation and the grant handoff both leave no pending reservation."
   (sb-thread:with-mutex (*xact-cv-mutex*)
     (sb-thread:condition-broadcast *xact-cv*)))
 
-(defun condition-wait-with-timeout (waitqueue mutex)
+(defun condition-wait-with-timeout (waitqueue mutex &optional deadline)
   "Wait with bounded interrupt latency, returning with MUTEX held after timeout."
-  (let ((notified (sb-thread:condition-wait waitqueue mutex :timeout (backend-wait-timeout))))
+  (let* ((timeout (backend-wait-timeout))
+         (notified
+           (sb-thread:condition-wait
+            waitqueue mutex :timeout
+            (if deadline
+                (min timeout (max 0.001d0 (/ (- deadline (get-internal-real-time))
+                                             (float internal-time-units-per-second 1d0))))
+                timeout))))
     ;; SBCL returns NIL on timeout without reacquiring MUTEX.
     (unless notified
       (sb-thread:grab-mutex mutex))

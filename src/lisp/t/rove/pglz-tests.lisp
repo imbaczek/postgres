@@ -47,6 +47,59 @@
                       (handler-case (progn (pglz-decompress buffer 1 :start 4 :end 4) nil)
                         (pg-error (condition) (pg-error-sqlstate condition)))))))
 
+(rove:deftest test-pglz-validation-without-output
+  (let ((buffer (make-array 7 :element-type '(unsigned-byte 8)
+                               :initial-contents '(255 2 97 15 1 255 255))))
+    ;; The overlap expands a single literal through a maximum-length match.
+    (rove:ok (pglz-validate buffer 274 :start 1 :end 6))
+    (rove:ok (pglz-validate buffer 0 :start 1 :end 1))
+    (flet ((state (function raw end)
+             (handler-case (progn (funcall function buffer raw :start 1 :end end) :valid)
+               (pg-error (condition) (pg-error-sqlstate condition)))))
+      (loop for raw in '(0 1 2 273 274 275)
+            do (loop for end from 1 to 7
+                     do (rove:ok (equal (state #'pglz-validate raw end)
+                                        (state #'pglz-decompress raw end)))))
+      (dolist (bad-offset '(0 2))
+        (setf (aref buffer 4) bad-offset)
+        (rove:ok (equal "XX001" (state #'pglz-validate 274 6)))))))
+
+(rove:deftest test-pglz-displaced-validation-and-decode
+  (let* ((backing (make-array 8 :element-type '(unsigned-byte 8)
+                                :initial-contents '(255 255 2 97 2 1 255 255)))
+         (span (make-array 5 :element-type '(unsigned-byte 8)
+                            :displaced-to backing :displaced-index-offset 1)))
+    (rove:ok (pglz-validate span 6 :start 1 :end 5))
+    (rove:ok (equalp (pglz-decompress span 6 :start 1 :end 5) #(97 97 97 97 97 97)))
+    (dolist (function (list #'pglz-validate #'pglz-decompress))
+      (rove:ok (equal "XX001"
+                      (handler-case (progn (funcall function span 6 :start 1 :end 4) nil)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))))
+
+(rove:deftest test-pglz-match-expansion-at-copy-boundaries
+  (dolist (offset '(1 4 5 31 32 63 128 255 256 4095))
+    (dolist (match-length '(3 17 18 31 32 33 273))
+      (let* ((raw-size (+ offset match-length))
+             (stream (make-array 0 :element-type '(unsigned-byte 8)
+                                   :adjustable t :fill-pointer 0))
+             (expected (make-array raw-size :element-type '(unsigned-byte 8))))
+        (dotimes (index raw-size)
+          (setf (aref expected index) (logand 255 (* 37 (mod index offset)))))
+        (dotimes (index offset)
+          (when (zerop (mod index 8)) (vector-push-extend 0 stream))
+          (vector-push-extend (aref expected index) stream))
+        (let ((literals (mod offset 8)))
+          (if (zerop literals)
+              (vector-push-extend 1 stream)
+              (setf (aref stream (- (length stream) literals 1)) (ash 1 literals))))
+        (vector-push-extend (logior (ash (ash offset -8) 4) (min 15 (- match-length 3))) stream)
+        (vector-push-extend (logand offset 255) stream)
+        (when (>= match-length 18)
+          (vector-push-extend (- match-length 18) stream))
+        (dolist (input (list stream (coerce stream '(simple-array (unsigned-byte 8) (*)))))
+          (rove:ok (equalp expected (pglz-decompress input raw-size)))
+          (rove:ok (pglz-validate input raw-size)))))))
+
 (rove:deftest test-pglz-callers-use-original-buffer
     (let* ((raw (make-array 5000 :element-type '(unsigned-byte 8) :initial-element 7))
            (payload (toast-compressed-payload raw))

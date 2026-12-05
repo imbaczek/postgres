@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from binary_values import parse
-from returning_portals import bind, close_portal, compare, execute, expect_kinds
+from returning_portals import bind, close_portal, compare, describe, execute, expect_kinds
 from subqueries import QueryConnection
 from subqueries_concurrency import control, spill_counter, assert_no_spill_files
 
@@ -20,6 +20,91 @@ SETUP = (
 
 CASES = [
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
+    "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, 2) OVER w FROM win_input WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id",
+    "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, id % 3 + 1) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS CURRENT ROW) ORDER BY id",
+    "SELECT id, first_value((id + 1) / 2) OVER w, last_value((id + 1) / 2) OVER w, nth_value((id + 1) / 2, 2) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2 RANGE BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY id",
+    "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, 2) OVER w, lag(v) OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) ORDER BY id",
+    "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, 2) OVER w FROM win_input WINDOW w AS (ORDER BY id DESC RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY id",
+    "SELECT id, first_value(label) OVER (), last_value(label) OVER (), nth_value(label, NULL) OVER () FROM win_input ORDER BY id",
+    "SELECT nth_value(v, 0) OVER () FROM win_input",
+    "SELECT id, nth_value(id, CASE WHEN id = 1 THEN NULL ELSE 1 END) OVER (ORDER BY 1::integer RANGE CURRENT ROW) FROM win_input ORDER BY id",
+    "SELECT nth_value(1 / (id - id), 2) OVER (ORDER BY id ROWS CURRENT ROW) FROM win_input",
+    "SELECT id, lead(v, 1, 42) IGNORE NULLS OVER w, lag(v, 1, 42) IGNORE NULLS OVER w, lead(v) RESPECT NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
+    "SELECT id, lead(v, -1) IGNORE NULLS OVER w, lag(v, -1) IGNORE NULLS OVER w, lead(v, 0, 42) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
+    "SELECT id, first_value(v) IGNORE NULLS OVER w, last_value(v) IGNORE NULLS OVER w, nth_value(v, 2) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) ORDER BY id",
+    "SELECT first_value(NULL::int) IGNORE NULLS OVER (), nth_value(NULL::int, 2) IGNORE NULLS OVER () FROM win_input",
+    "SELECT rank() RESPECT NULLS OVER () FROM win_input WHERE false",
+    "SELECT rank() RESPECT NULLS OVER () FROM win_input",
+    "SELECT nth_value(id, 0) OVER w, rank() RESPECT NULLS OVER w FROM win_input WINDOW w AS ()",
+    "SELECT sum(v) IGNORE NULLS OVER () FROM win_input",
+    "SELECT sum(v) IGNORE NULLS OVER missing_window FROM win_input",
+    "SELECT sum(v) RESPECT NULLS FROM win_input",
+    "SELECT abs(1) IGNORE NULLS",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, lead(CASE WHEN nextval('win_seq') % 3 = 0 THEN NULL ELSE id END, 1, -1) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT currval('win_seq')",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, first_value(CASE WHEN nextval('win_seq') % 3 = 0 THEN NULL ELSE id END) IGNORE NULLS OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT currval('win_seq')",
+    "SELECT last_value(1)",
+    "SELECT g, first_value(sum(v)) OVER (ORDER BY g NULLS LAST), nth_value(sum(v), 2) OVER (ORDER BY g NULLS LAST) FROM win_input GROUP BY g ORDER BY g NULLS LAST",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT nth_value(v, 3) OVER (ROWS CURRENT ROW) FROM (SELECT nextval('win_seq') AS v FROM generate_series(1,8)) s LIMIT 1",
+    "SELECT currval('win_seq')",
+    "SELECT id, lead(v) OVER w, lag(label) OVER w FROM win_input WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id",
+    "SELECT id, lead(v, -1, 42) OVER w, lag(v, -1, 42) OVER w, lead(v, 0) OVER w, lag(v, NULL, 42) OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
+    "SELECT id, lead(v, 1, 1::bigint) OVER (ORDER BY id ROWS CURRENT ROW), lag(v, id % 3, 42) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, lead(v, 1, CASE WHEN id = 6 THEN 42 ELSE 1 / (id - id) END) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, lead(v) OVER w, rank() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+    "SELECT id, lag(v) OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
+    "SELECT g, lead(sum(v), 1, count(*)) OVER (ORDER BY g NULLS LAST) FROM win_input GROUP BY g ORDER BY g NULLS LAST",
+    "SELECT id, lead(v) OVER w, cume_dist() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT lead(v, (nextval('win_seq') % 3)::integer, 99) OVER (), ntile(2) OVER () FROM (SELECT nextval('win_seq') AS v FROM generate_series(1,6)) s",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT lead(v, 1) OVER () FROM (SELECT nextval('win_seq') AS v FROM generate_series(1,1000)) s LIMIT 1",
+    "SELECT currval('win_seq')",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT lead(v, 0) OVER (ORDER BY 1::integer RANGE BETWEEN 0 PRECEDING AND CURRENT ROW) FROM (SELECT nextval('win_seq') AS v FROM generate_series(1,8)) s LIMIT 1",
+    "SELECT currval('win_seq')",
+    "SELECT lead(1)",
+    "SELECT lag(1) OVER (ORDER BY id RANGE (-1) PRECEDING) FROM win_input",
+    "SELECT percent_rank() OVER (), cume_dist() OVER ()",
+    "SELECT percent_rank() OVER (), cume_dist() OVER () WHERE false",
+    "SELECT id, ntile(3) OVER (ORDER BY id), ntile(20) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, ntile(NULL) OVER (ORDER BY id), ntile(2) OVER (PARTITION BY g ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, ntile(CASE WHEN id = 1 THEN NULL WHEN id = 2 THEN 3 ELSE 0 END) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, ntile(CASE WHEN id = 1 THEN 3 ELSE 3 / (id - id) END) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT id, ntile(0) OVER (ORDER BY id) FROM win_input",
+    "SELECT id, ntile(-1) OVER (ORDER BY id) FROM win_input",
+    "SELECT id, ntile(0) OVER (ORDER BY id) FROM win_input WHERE false",
+    "SELECT ntile()",
+    "SELECT ntile(1)",
+    "SELECT ntile('abc')",
+    "SELECT ntile(1.0)",
+    "SELECT id, ntile(3) OVER w, cume_dist() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, sum(nextval('win_seq')) OVER (), ntile(nextval('win_seq')::int4) OVER () FROM win_input ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, sum(nextval('win_seq')) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), ntile(nextval('win_seq')::int4) OVER (ORDER BY id) FROM win_input ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, ntile(nextval('win_seq')::int4) OVER b, sum(nextval('win_seq')) OVER a FROM win_input WINDOW a AS (ORDER BY id), b AS (ORDER BY id) ORDER BY id",
+    "SELECT rank() OVER (ORDER BY id RANGE (1 / 0) PRECEDING) FROM win_input",
+    "SELECT rank() OVER (ORDER BY id) FROM win_input WINDOW unused AS (ORDER BY id RANGE (1 / 0) PRECEDING)",
+    "SELECT id FROM win_input WINDOW unused AS (ORDER BY id RANGE (1 / 0) PRECEDING)",
+    "SELECT rank() OVER (ORDER BY id RANGE BETWEEN (1 / 0) PRECEDING AND (2147483647 + 1) FOLLOWING) FROM win_input",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN (id + 1) / 2 = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2) ORDER BY id",
+    "SELECT id, cume_dist() OVER w, array_agg((id + 1) / 2) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2 RANGE BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, sum(nextval('win_seq')) OVER w, ntile(CASE WHEN id = 1 THEN NULL ELSE nextval('win_seq')::int4 END) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+    "SELECT id, percent_rank() OVER (PARTITION BY g ORDER BY v) FROM win_input ORDER BY id",
+    "SELECT id, percent_rank() OVER (PARTITION BY g ORDER BY v), cume_dist() OVER (PARTITION BY g ORDER BY v) FROM win_input ORDER BY id",
+    "SELECT id, percent_rank() OVER (ORDER BY g NULLS FIRST, v DESC), cume_dist() OVER (ORDER BY g NULLS FIRST, v DESC) FROM win_input ORDER BY id",
+    "SELECT id, percent_rank() OVER w, cume_dist() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+    "SELECT id, percent_rank() OVER w, cume_dist() OVER w, count(*) OVER w FROM win_input WINDOW w AS (PARTITION BY g ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
     "SELECT row_number() OVER () WHERE false",
     "SELECT count(*) OVER () WHERE false",
     "SELECT count(*) OVER (),sum(v) OVER () FROM win_input ORDER BY id",
@@ -29,8 +114,75 @@ CASES = [
     "SELECT id,sum(v) OVER (ORDER BY v),sum(v) OVER (ORDER BY id DESC) FROM win_input ORDER BY id",
     "SELECT id,count(*) OVER w,sum(v) OVER w FROM win_input WINDOW w AS (PARTITION BY g ORDER BY v) ORDER BY id",
     "SELECT id,rank() OVER (w ORDER BY v) FROM win_input WINDOW w AS (PARTITION BY g) ORDER BY id",
+    "SELECT sum(v) FROM win_input GROUP BY g WINDOW w AS (ORDER BY id)",
+    "SELECT sum(v),count(*) OVER () FROM win_input GROUP BY g WINDOW w AS (PARTITION BY id)",
+    "SELECT g,sum(v) FROM win_input GROUP BY g WINDOW w AS (ORDER BY g + 1) ORDER BY g",
+    "SELECT g FROM win_input GROUP BY g WINDOW w AS (ORDER BY (SELECT win_input.id))",
+    "SELECT sum(v) FROM win_input WINDOW w AS (ORDER BY v)",
+    "SELECT g, (SELECT 1 WINDOW w AS (ORDER BY o.id)) FROM (VALUES (1, 2)) o(g,id) GROUP BY g",
+    "SELECT g FROM (VALUES (1, 2)) o(g,id) GROUP BY g HAVING EXISTS (SELECT row_number() OVER () WINDOW w AS (ORDER BY o.id))",
+    "SELECT g, (SELECT 1 WINDOW w AS (ORDER BY o.g)) FROM (VALUES (1, 2)) o(g,id) GROUP BY g",
+    "SELECT g, (SELECT (SELECT 1 WINDOW w AS (ORDER BY o.id))) FROM (VALUES (1, 2)) o(g,id) GROUP BY g",
+    "SELECT count(*) OVER (w PARTITION BY missing_column) WINDOW w AS ()",
+    "SELECT count(*) OVER (w ORDER BY missing_column) WINDOW w AS (ORDER BY 1)",
+    "SELECT count(*) OVER w2 WINDOW w AS (ROWS UNBOUNDED PRECEDING), w2 AS (w ORDER BY missing_column)",
+    "SELECT count(*) OVER (w PARTITION BY 1) WINDOW w AS ()",
+    "SELECT count(*) OVER (w ORDER BY 1) WINDOW w AS (ORDER BY 1)",
+    "SELECT count(*) OVER (w ORDER BY 1/0) WINDOW w AS (ORDER BY 1)",
+    """SELECT count(*) OVER (w ORDER BY a || b)
+       FROM (SELECT 'x'::text COLLATE "C" AS a, 'y'::text COLLATE "POSIX" AS b) s
+       WINDOW w AS (ORDER BY 1)""",
+    """SELECT count(*) OVER (ORDER BY a || b)
+       FROM (SELECT 'x'::text COLLATE "C" AS a, 'y'::text COLLATE "POSIX" AS b) s""",
+    "SELECT count(*) OVER (w) WINDOW w AS (ROWS UNBOUNDED PRECEDING)",
+    "SELECT pg_catalog.length('a') OVER (missing_window ORDER BY 1)",
+    "SELECT missing_function(1) OVER missing_window",
+    "SELECT length(missing_column) OVER missing_window",
+    "SELECT count(*) OVER missing_window",
+    "SELECT count(*) OVER (missing_window ORDER BY 1), missing_function(1)",
+    "SELECT count(*) OVER missing_window, missing_function(1)",
+    "SELECT count(*) OVER w, missing_function(1) WINDOW w AS (missing_window)",
+    "SELECT count(*) OVER w WINDOW w AS (missing_window)",
+    "SELECT missing_function(1) WINDOW w AS (), w AS ()",
+    "SELECT 1 WINDOW w AS (), w AS ()",
+    "SELECT DISTINCT count(*) OVER w WINDOW w AS () ORDER BY count(*) OVER ()",
+    "SELECT DISTINCT count(*) OVER w WINDOW w AS () ORDER BY count(*) OVER (w)",
+    "SELECT DISTINCT count(*) OVER w1 WINDOW w1 AS (), w2 AS () ORDER BY count(*) OVER w2",
+    "SELECT lead(v) OVER missing_window FROM win_input",
+    "SELECT pg_catalog.percent_rank(1) OVER missing_window",
+    "SELECT cume_dist(missing_column) OVER missing_window",
+    "SELECT cume_dist() FILTER (WHERE true) OVER missing_window",
+    "SELECT percent_rank() OVER missing_window",
+    "SELECT cume_dist(DISTINCT 1) OVER missing_window",
+    "SELECT ntile('abc') OVER missing_window",
+    "SELECT ntile(1.0) OVER missing_window",
+    "SELECT ntile(1) FILTER (WHERE true) OVER missing_window",
+    "SELECT ntile(1::smallint) OVER missing_window",
+    "SELECT first_value('x') OVER missing_window",
+    "SELECT last_value(missing_column) OVER missing_window",
+    "SELECT first_value() OVER missing_window",
+    "SELECT last_value(1) FILTER(WHERE true) OVER missing_window",
+    "SELECT nth_value(1, 'abc') OVER missing_window",
+    "SELECT nth_value('x', 1) OVER missing_window",
+    "SELECT nth_value(1, 1::bigint) OVER missing_window",
+    "SELECT nth_value(1, 1::smallint) OVER missing_window",
+    "SELECT lead() OVER missing_window",
+    "SELECT lead('x') OVER missing_window",
+    "SELECT lag(1, 'abc') OVER missing_window",
+    "SELECT lag(1, 1, 'bad') OVER missing_window",
+    "SELECT lead('x', 1, 'y') OVER missing_window",
+    "SELECT lead(1, 1, 'x'::text) OVER missing_window",
+    "SELECT lead(1, 1, 1::bigint) OVER missing_window",
+    "SELECT lag(missing_column, 1, 0) OVER missing_window",
+    "SELECT pg_catalog.lag(1, 1, 0) FILTER (WHERE true) OVER missing_window",
+    "SELECT sum('a'::text) OVER missing_window",
+    "SELECT row_number(1) OVER missing_window",
+    "SELECT count(*) FILTER (WHERE 1) OVER missing_window",
+    "SELECT length('a') OVER w WINDOW w AS (ORDER BY 1)",
     "SELECT id,count(*) OVER w FROM win_input WINDOW w AS (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
     "SELECT id,rank() OVER w2 FROM win_input WINDOW w AS (PARTITION BY g),w2 AS (w ORDER BY v) ORDER BY id",
+    "SELECT id, sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM win_input ORDER BY id",
+    "SELECT id, max(v) OVER (ORDER BY id RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM win_input ORDER BY id",
     "SELECT sum(sum(v)) OVER (),count(*) OVER () FROM win_input GROUP BY g ORDER BY g",
     "SELECT g,rank() OVER (ORDER BY sum(v)) FROM win_input GROUP BY g ORDER BY g",
     "SELECT DISTINCT rank() OVER (ORDER BY g) FROM win_input ORDER BY rank() OVER (ORDER BY g)",
@@ -114,6 +266,10 @@ for sql in (
     CASES.extend(("SELECT setval('win_seq',1,false)", sql, "SELECT currval('win_seq')"))
 
 CASES += [
+    "CREATE FUNCTION public.lead(integer) RETURNS integer LANGUAGE SQL AS 'SELECT $1 + 100'",
+    "SELECT lead(1) OVER ()",
+    "SELECT pg_catalog.lead(1) OVER ()",
+    "DROP FUNCTION public.lead(integer)",
     'SELECT row_number() OVER ("partition") WINDOW "partition" AS ()',
     'SELECT row_number() OVER "order" WINDOW "order" AS ()',
     "SELECT row_number()",
@@ -175,6 +331,122 @@ def check_resumed_windows(peers):
     print("windows: resumed ROWS, RANGE peers and whole partitions PASS", flush=True)
 
 
+def check_resumed_distribution_windows(peers, base, socket):
+    name = b"distribution_window"
+    sql = (
+        "SELECT rank() OVER w, percent_rank() OVER w, cume_dist() OVER w, ntile($1) OVER w, sum(id) OVER w "
+        "FROM generate_series(1,2048) AS rows(id) "
+        "WINDOW w AS (PARTITION BY id % 2 ORDER BY id % 29 RANGE BETWEEN CURRENT ROW AND CURRENT ROW)"
+    )
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("SET LOCAL work_mem = '64kB'")
+    expect_kinds(compare(peers, [
+        parse(sql, ()), describe(b"S"), bind((1,), (b"13",), portal=name), describe(b"P" + name),
+    ], "distribution binary description"), [b"1", b"t", b"T", b"2", b"T", b"Z"])
+    expect_kinds(compare(peers, [execute(701, name)], "distribution binary first execute"),
+                 [b"D"] * 701 + [b"s", b"Z"])
+    # The first Execute prepares the sort. The second crosses into the next
+    # 1024-row partition, so its spill delta witnesses partition replay.
+    before_second_partition = spill_counter(base, socket)
+    expect_kinds(compare(peers, [execute(701, name)], "distribution binary second execute"),
+                 [b"D"] * 701 + [b"s", b"Z"])
+    assert spill_counter(base, socket) > before_second_partition
+    expect_kinds(compare(peers, [execute(701, name)], "distribution binary completion"),
+                 [b"D"] * 646 + [b"C", b"Z"])
+    for peer in peers:
+        peer.query("COMMIT")
+    assert_no_spill_files(base, socket)
+    print("windows: spilled distribution windows, binary Describe and resume PASS", flush=True)
+
+
+def check_resumed_relative_windows(peers, base, socket):
+    name = b"relative_window"
+    sql = (
+        "SELECT lead(id, 17, -1) OVER w, "
+        "lag(CASE WHEN id % 7 = 0 THEN NULL ELSE payload END, id % 23) IGNORE NULLS OVER w, "
+        "first_value(payload) RESPECT NULLS OVER w, last_value(id) OVER w, nth_value(id, 4) OVER w "
+        f"FROM (SELECT id, '{'x' * 500}'::text || id::text AS payload "
+        "FROM generate_series(1,2048) AS rows(id)) AS input "
+        "WINDOW w AS (PARTITION BY id % 2 ORDER BY id RANGE BETWEEN 9 PRECEDING AND 5 FOLLOWING)"
+    )
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("SET LOCAL work_mem = '64kB'")
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name)], "relative bind"),
+                 [b"1", b"2", b"Z"])
+    expect_kinds(compare(peers, [execute(701, name)], "relative first execute"),
+                 [b"D"] * 701 + [b"s", b"Z"])
+    before_second_partition = spill_counter(base, socket)
+    expect_kinds(compare(peers, [execute(701, name)], "relative second execute"),
+                 [b"D"] * 701 + [b"s", b"Z"])
+    assert spill_counter(base, socket) > before_second_partition
+    expect_kinds(compare(peers, [execute(701, name)], "relative completion"),
+                 [b"D"] * 646 + [b"C", b"Z"])
+    for peer in peers:
+        peer.query("COMMIT")
+    assert_no_spill_files(base, socket)
+    print("windows: indexed relative and frame windows, binary resume and cleanup PASS", flush=True)
+
+
+def check_named_window_view_round_trip(peers):
+    cases = (
+        ("win_named", "b", "a", "a AS (ORDER BY id), b AS (ORDER BY id)"),
+        ("win_inherited", "(b ORDER BY id)", "(a ORDER BY id)", "a AS (), b AS ()"),
+        (
+            "win_inherited_volatile",
+            "(b)",
+            "(a)",
+            "a AS (ORDER BY nextval('win_seq') % 3), "
+            "b AS (ORDER BY nextval('win_seq') % 4)",
+        ),
+        (
+            "win_inheritance_chain",
+            "child",
+            "(parent ORDER BY id)",
+            "parent AS (PARTITION BY g), child AS (parent ORDER BY id)",
+        ),
+    )
+    for name, bucket_window, sum_window, declarations in cases:
+        observations = []
+        for peer in peers:
+            peer.query(
+                f"CREATE VIEW {name} AS SELECT id, "
+                f"ntile(nextval('win_seq')::int4) OVER {bucket_window}, "
+                f"sum(nextval('win_seq')) OVER {sum_window} FROM win_input "
+                f"WINDOW {declarations} ORDER BY id"
+            )
+            definition, = peer.query(f"SELECT pg_get_viewdef('{name}'::regclass)")[0]
+            peer.query("SELECT setval('win_seq',1,false)")
+            original = peer.query(f"SELECT * FROM {name}")
+            peer.query("SELECT setval('win_seq',1,false)")
+            restored = peer.query(definition)
+            assert restored == original, (definition, original, restored)
+            observations.append(restored)
+        assert observations[0] == observations[1], (name, observations)
+    for peer in peers:
+        peer.query(
+            "CREATE VIEW win_grouped_cte AS WITH grouped AS ("
+            "SELECT g, sum(v) AS total, rank() OVER (w) AS position "
+            'FROM win_input GROUP BY g WINDOW "Order" AS (ORDER BY sum(v)), w AS ("Order")'
+            ") SELECT * FROM grouped ORDER BY g"
+        )
+        definition, = peer.query("SELECT pg_get_viewdef('win_grouped_cte'::regclass)")[0]
+        assert peer.query(definition) == peer.query("SELECT * FROM win_grouped_cte"), definition
+    for peer in peers:
+        peer.query("CREATE TABLE win_unused_input(id int, unused_key int)")
+        peer.query(
+            "CREATE VIEW win_unused AS SELECT id FROM win_unused_input "
+            "WINDOW unused AS (ORDER BY unused_key RANGE (1 / 0) PRECEDING)"
+        )
+        for pretty in ("false", "true"):
+            definition, = peer.query(f"SELECT pg_get_viewdef('win_unused'::regclass, {pretty})")[0]
+            assert peer.observe(definition) == ("error", "22012"), definition
+        drop = "ALTER TABLE win_unused_input DROP COLUMN unused_key"
+        assert peer.observe(drop) == ("error", "2BP01"), drop
+    print("windows: named view definition round trip PASS", flush=True)
+
+
 def check(reference_port, native_port, base, socket):
     peers = [QueryConnection(reference_port, "windows"), QueryConnection(native_port, "windows")]
     try:
@@ -186,7 +458,22 @@ def check(reference_port, native_port, base, socket):
             assert results[0] == results[1], (index, sql, results)
             print(f"windows: {index}: PASS", flush=True)
         print(f"windows: {len(CASES)} C differential cases PASS", flush=True)
+        sql = "SELECT rank() OVER (ORDER BY id RANGE (1 / 0) PRECEDING) FROM win_input"
+        expect_kinds(compare(peers, [parse(sql, ())], sql), [b"1", b"Z"])
+        expect_kinds(compare(peers, [bind(())], sql), [b"E", b"Z"])
+        sql = "SELECT ntile($1) OVER missing_window"
+        for oids in ((), (0,), (23,)):
+            expect_kinds(compare(peers, [parse(sql, oids)], (sql, oids)), [b"E", b"Z"])
+        sql = "SELECT lead(1, $1, $2) OVER missing_window"
+        for oids in ((), (0, 0), (23, 20)):
+            expect_kinds(compare(peers, [parse(sql, oids)], (sql, oids)), [b"E", b"Z"])
+        sql = "SELECT nth_value(1, $1) OVER missing_window"
+        for oids in ((), (0,), (23,)):
+            expect_kinds(compare(peers, [parse(sql, oids)], (sql, oids)), [b"E", b"Z"])
         check_resumed_windows(peers)
+        check_resumed_distribution_windows(peers, base, socket)
+        check_resumed_relative_windows(peers, base, socket)
+        check_named_window_view_round_trip(peers)
     finally:
         for peer in peers:
             peer.close()

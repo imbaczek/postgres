@@ -59,6 +59,8 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
 
 (declaim (notinline sql-array-p sql-array-element-type-id sql-array-elements sql-array-dimensions sql-array-lower-bounds make-sql-array))
 
+(declaim (notinline sql-oidvector-p))
+
 (defun catalog-expression-to-sexp (expression)
   ;; Encode decimals explicitly so persisted expression trees round-trip without
   ;; relying on a Lisp structure reader or losing their display scale.
@@ -73,9 +75,10 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
          (list :pg-catalog-derived-relation
                (catalog-expression-to-sexp (sql-derived-relation-query expression))))
         ((sql-array-p expression)
-         (list :pg-catalog-array (sql-array-element-type-id expression)
-               (copy-list (sql-array-dimensions expression)) (copy-list (sql-array-lower-bounds expression))
-               (map 'list #'catalog-expression-to-sexp (sql-array-elements expression))))
+         (list* :pg-catalog-array (sql-array-element-type-id expression)
+                (copy-list (sql-array-dimensions expression)) (copy-list (sql-array-lower-bounds expression))
+                (map 'list #'catalog-expression-to-sexp (sql-array-elements expression))
+                (when (sql-oidvector-p expression) (list t))))
         ((typep expression '(vector (unsigned-byte 8)))
          (list :pg-catalog-octets (coerce expression 'list)))
         ((sql-uuid-p expression)
@@ -108,9 +111,19 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
         ((and (consp expression) (eq (first expression) :pg-catalog-derived-relation))
          (make-sql-derived-relation :query (catalog-expression-from-sexp (second expression))))
         ((and (consp expression) (eq (first expression) :pg-catalog-array))
-         (make-sql-array :element-type-id (second expression)
-                         :dimensions (third expression) :lower-bounds (fourth expression)
-                         :elements (map 'vector #'catalog-expression-from-sexp (fifth expression))))
+         (let ((elements (map 'vector #'catalog-expression-from-sexp (fifth expression))))
+           (if (sixth expression)
+               (make-sql-oidvector elements)
+               (make-sql-array :element-type-id (second expression)
+                               :dimensions (third expression) :lower-bounds (fourth expression)
+                               :elements elements))))
+        ((and (consp expression) (eq (first expression) :const)
+              (consp (second expression)) (eq (caadr expression) :pg-catalog-array)
+              (eq (getf (cddr expression) :type) :oidvector))
+         ;; Older catalogs used an ordinary array payload for typed constants.
+         (list* :const (make-sql-oidvector (map 'vector #'catalog-expression-from-sexp
+                                                (fifth (second expression))))
+                (catalog-expression-from-sexp (cddr expression))))
         ((and (consp expression) (eq (first expression) :pg-catalog-octets))
          (coerce (second expression) '(vector (unsigned-byte 8))))
         ((and (consp expression) (eq (first expression) :pg-catalog-uuid))
@@ -138,11 +151,13 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:typmod pg-column-typmod :typmod)
   (:attnum pg-column-attnum :attnum)
   (:notnull pg-column-notnull :notnull)
+  (:not-null-constraint pg-column-not-null-constraint :not-null-constraint :omit-default t)
   (:default-sequence pg-column-default-sequence-name :default-sequence-name)
   (:default-expression pg-column-default-expression :default-expression
                        :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:default-sql pg-column-default-sql :default-sql)
   (:storage pg-column-storage :storage)
+  (:collation-oid pg-column-collation-oid :collation-oid :omit-default t)
   (:missing-value pg-column-missing-value :missing-value :default +null+ :omit-default t
                                                          :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:dropped pg-column-dropped-p :dropped-p :omit-default t))
@@ -167,7 +182,8 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:min pg-sequence-min-value :min-value)
   (:max pg-sequence-max-value :max-value)
   (:last pg-sequence-last-value :last-value)
-  (:called pg-sequence-called-p :called-p))
+  (:called pg-sequence-called-p :called-p)
+  (:definition-revision pg-sequence-definition-revision :definition-revision :default 0 :omit-default t))
 
 (defun catalog-decode-publication-oid (oid)
   (unless (typep oid '(integer 1 *))
@@ -190,7 +206,8 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:most-common-values pg-column-statistics-most-common-values
    :most-common-values :encode #'catalog-expression-to-sexp
                        :decode #'catalog-expression-from-sexp)
-  (:histogram-bounds pg-column-statistics-histogram-bounds :histogram-bounds :omit-default t))
+  (:histogram-bounds pg-column-statistics-histogram-bounds :histogram-bounds :omit-default t)
+  (:correlation pg-column-statistics-correlation :correlation :omit-default t))
 
 (define-catalog-codec table-statistics make-pg-table-statistics
   (:row-count pg-table-statistics-row-count :row-count)
@@ -214,14 +231,17 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:match-type pg-foreign-key-match-type :match-type :default :simple)
   (:deferrable pg-foreign-key-deferrable-p :deferrable-p)
   (:initially-deferred pg-foreign-key-initially-deferred-p :initially-deferred-p)
-  (:validated pg-foreign-key-validated-p :validated-p))
+  (:validated pg-foreign-key-validated-p :validated-p)
+  (:trigger-oids pg-foreign-key-trigger-oids :trigger-oids))
 
 (define-catalog-codec toast make-pg-toast
   (:oid pg-toast-oid :oid)
   (:relfilenode pg-toast-relfilenode :relfilenode)
   (:index-oid pg-toast-index-oid :index-oid)
   (:index-relfilenode pg-toast-index-relfilenode :index-relfilenode)
-  (:relfrozenxid pg-toast-relfrozenxid :relfrozenxid))
+  (:relfrozenxid pg-toast-relfrozenxid :relfrozenxid)
+  (:vacuum-page-estimate pg-toast-vacuum-page-estimate :vacuum-page-estimate :omit-default t
+                                                                          :snapshot-copy #'copy-list))
 
 (defun view-definition-to-sexp (definition)
   (when definition
@@ -231,6 +251,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
           :owner (pg-view-definition-owner definition)
           :dependencies (pg-view-definition-dependencies definition)
           :attribute-dependencies (pg-view-definition-attribute-dependencies definition)
+          :routine-dependencies (pg-view-definition-routine-dependencies definition)
           :sequence-dependencies (pg-view-definition-sequence-dependencies definition))))
 
 (defun view-definition-from-sexp (encoded)
@@ -243,12 +264,20 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
      :owner (getf encoded :owner "postgres")
      :dependencies (getf encoded :dependencies)
      :attribute-dependencies (getf encoded :attribute-dependencies)
+     :routine-dependencies (getf encoded :routine-dependencies)
      :sequence-dependencies (getf encoded :sequence-dependencies))))
 
 (define-catalog-codec (class copy-pg-class) make-pg-class
   (:oid pg-class-oid :oid)
   (:name pg-class-name :name)
   (:relfilenode pg-class-relfilenode :relfilenode)
+  (:heap-generation pg-class-heap-generation :heap-generation :default 0 :omit-default t)
+  ;; Preserve the original serialized key for existing catalog images.
+  (:reloptions-revision pg-class-definition-revision :definition-revision :default 0 :omit-default t)
+  (:autovacuum-options pg-class-autovacuum-options :autovacuum-options :omit-default t
+                                                                       :snapshot-copy #'copy-list)
+  (:vacuum-page-estimate pg-class-vacuum-page-estimate :vacuum-page-estimate :omit-default t
+                                                                             :snapshot-copy #'copy-list)
   (:view-definition pg-class-view-definition :view-definition :omit-default t
                                                               :encode #'view-definition-to-sexp :decode #'view-definition-from-sexp)
   (:relfrozenxid pg-class-relfrozenxid :relfrozenxid
@@ -282,6 +311,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:relfilenode pg-index-relfilenode :relfilenode)
   (:table-oid pg-index-table-oid :table-oid)
   (:columns pg-index-columns :columns :snapshot-copy #'copy-list)
+  (:key-names pg-index-key-names :key-names :omit-default t :snapshot-copy #'copy-list)
   (:expression-keys pg-index-expression-keys :expression-keys :omit-default t
                                                               :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
                                                               :snapshot-copy #'copy-tree)
@@ -293,6 +323,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:unique pg-index-unique-p :unique-p)
   (:primary pg-index-primary-p :primary-p)
   (:constraint pg-index-constraint-p :constraint-p)
+  (:constraint-oid pg-index-constraint-oid :constraint-oid :omit-default t)
   (:nulls-not-distinct pg-index-nulls-not-distinct-p :nulls-not-distinct-p)
   (:valid pg-index-valid-p :valid-p)
   ;; Catalogs written before these flags existed describe ordinary live indexes.
@@ -312,16 +343,61 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:result-fields pg-routine-result-fields :result-fields :omit-default t)
   (:language pg-routine-language :language)
   (:source pg-routine-source :source)
+  (:sql-body pg-routine-sql-body :sql-body :omit-default t
+             :encode #'sql-routine-body-to-sexp :decode #'sql-routine-body-from-sexp)
   (:owner pg-routine-owner :owner)
+  (:description pg-routine-description :description :omit-default t)
+  (:cost pg-routine-cost :cost :omit-default t
+        :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+  (:rows pg-routine-rows :rows :omit-default t
+        :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:generation pg-routine-generation :generation :default 0)
   (:volatility pg-routine-volatility :volatility :default :volatile)
+  (:parallel pg-routine-parallel :parallel :default :unsafe :omit-default t)
+  (:leakproof pg-routine-leakproof-p :leakproof-p :omit-default t)
   (:strict pg-routine-strict-p :strict-p)
-  (:returns-set pg-routine-returns-set-p :returns-set-p :omit-default t))
+  (:returns-set pg-routine-returns-set-p :returns-set-p :omit-default t)
+  (:procedure pg-routine-procedure-p :procedure-p :omit-default t)
+  (:parameter-modes pg-routine-parameter-modes :parameter-modes :omit-default t))
+
+(defun sql-routine-body-to-sexp (body)
+  (list :version 1
+        :syntax (catalog-expression-to-sexp (pg-sql-routine-body-syntax body))
+        :relation-dependencies (copy-tree (pg-sql-routine-body-relation-dependencies body))
+        :attribute-dependencies (copy-tree (pg-sql-routine-body-attribute-dependencies body))
+        :routine-dependencies (copy-tree (pg-sql-routine-body-routine-dependencies body))
+        :sequence-dependencies (copy-tree (pg-sql-routine-body-sequence-dependencies body))))
+
+(defun sql-routine-body-from-sexp (encoded)
+  (when encoded
+    (unless (eql (getf encoded :version) 1)
+      (error "Unsupported SQL routine body version ~S" (getf encoded :version)))
+    (make-pg-sql-routine-body
+     :syntax (catalog-expression-from-sexp (getf encoded :syntax))
+     :relation-dependencies (copy-tree (getf encoded :relation-dependencies))
+     :attribute-dependencies (copy-tree (getf encoded :attribute-dependencies))
+     :routine-dependencies (copy-tree (getf encoded :routine-dependencies))
+     :sequence-dependencies (copy-tree (getf encoded :sequence-dependencies)))))
 
 (defun pg-routine-signature (routine)
   "Return the catalog key for a routine overload."
   (list (pg-routine-schema routine) (pg-routine-name routine)
         (pg-routine-argument-types routine)))
+
+(defun catalog-acl-to-sexp (acl)
+  "Serialize ACL entries in catalog order using role OIDs and privilege masks."
+  (map 'list (lambda (item)
+               (list (sql-aclitem-grantee item) (sql-aclitem-grantor item)
+                     (sql-aclitem-privileges item) (sql-aclitem-grant-options item)))
+       (sql-array-elements acl)))
+
+(defun catalog-acl-from-sexp (encoded)
+  "Restore an explicit ACL, including an empty ACL."
+  (sql-routine-metadata-array
+   :aclitem
+   (loop for (grantee grantor privileges grant-options) in encoded
+         collect (make-sql-aclitem :grantee grantee :grantor grantor
+                                   :privileges privileges :grant-options grant-options))))
 
 (defun database-to-sexp (db)
   `(:name ,(database-name db)
@@ -337,6 +413,16 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
     ,@(when (plusp (hash-table-count (database-routines db)))
         (list :routines (loop for routine being the hash-values of (database-routines db)
                               collect (routine-to-sexp routine))))
+    ,@(when (plusp (hash-table-count (database-language-acls db)))
+        (list :language-acls
+              (loop for oid being the hash-keys of (database-language-acls db)
+                    using (hash-value acl)
+                    collect (cons oid (catalog-acl-to-sexp acl)))))
+    ,@(when (plusp (hash-table-count (database-native-routine-namespaces db)))
+        (list :native-routine-namespaces
+              (loop for oid being the hash-keys of (database-native-routine-namespaces db)
+                    using (hash-value namespace)
+                    collect (cons oid namespace))))
     :applied-logical-event-ids
     ,(loop for key being the hash-keys of
                                        (database-applied-logical-event-ids db)
@@ -373,6 +459,12 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
     (dolist (encoded (getf s :routines))
       (let ((routine (routine-from-sexp encoded)))
         (setf (gethash (pg-routine-signature routine) (database-routines db)) routine)))
+    (index-database-routines db)
+    (dolist (entry (getf s :language-acls))
+      (setf (gethash (car entry) (database-language-acls db))
+            (catalog-acl-from-sexp (cdr entry))))
+    (dolist (entry (getf s :native-routine-namespaces))
+      (setf (gethash (car entry) (database-native-routine-namespaces db)) (cdr entry)))
     (dolist (entry (getf s :applied-logical-event-ids))
       (if (consp entry)
           (setf (gethash (car entry) (database-applied-logical-event-ids db))
@@ -392,9 +484,6 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
             (find-if (lambda (character)
                        (member (char-code character) '(0 10 13))) name))
     (ereport "42602" "invalid role name"))
-  (when (and create-p (or (uiop:string-prefix-p "pg_" name)
-                          (member name '("public" "none") :test #'string=)))
-    (ereport "42939" "role name ~s is reserved" name))
   (when (and (string= name "postgres") (equal (assoc :superuser options) '(:superuser)))
     (ereport "0A000" "the bootstrap postgres role must remain a superuser"))
   (when (and (string= name "postgres") (equal (assoc :login options) '(:login)))
@@ -407,6 +496,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                (:login (setf (pg-role-login-p candidate) value))
                (:superuser (setf (pg-role-superuser-p candidate) value))
                (:replication (setf (pg-role-replication-p candidate) value))
+               (:inherit (setf (pg-role-inherit-p candidate) value))
                (:native-rewind (setf (pg-role-native-rewind-p candidate) value))
                (:grant-function (pushnew value (pg-role-function-grants candidate)))
                (:password (setf (pg-role-verifier candidate)
@@ -420,20 +510,94 @@ replacement. The caller holds the catalog writer lock through publication."
   (let ((previous (catalog-roles catalog))
         (next (make-hash-table :test #'equal)))
     (maphash (lambda (name role) (setf (gethash name next) role)) previous)
-    (dolist (change changes next)
+    (dolist (change changes)
       (destructuring-bind (name expected replacement) change
         (unless (eq expected (gethash name previous))
           (ereport "40001" "role ~s changed concurrently" name))
-        (setf (gethash name next) replacement)))))
+        (setf (gethash name next) replacement)))
+    (let ((memberships (sql-role-memberships (loop for role being the hash-values of next collect role))))
+      (dolist (change changes)
+        (dolist (entry (pg-role-memberships (third change)))
+          (when (sql-role-membership-p (second entry) (third entry) :member memberships)
+            (ereport "40001" "role membership changed concurrently")))))
+    next))
 
 (defun catalog-bootstrap-role ()
   (make-pg-role :oid 10 :name "postgres" :login-p t :superuser-p t :replication-p t))
 
+(defun catalog-role-by-name (name roles)
+  (or (find name roles :key #'pg-role-name :test #'string=)
+      (ereport "42704" "role \"~a\" does not exist" name)))
+
+(defun replacement-role-membership (old role-id member options revoke-p)
+  "Build the replacement row, preserving unmentioned grant options and its OID."
+  (when (or (not revoke-p) (and old options))
+    (list (if old (first old) (allocate-oid)) role-id (pg-role-oid member) +bootstrap-role-oid+
+          (getf options :admin (fifth old))
+          (getf options :inherit (if old (sixth old) (pg-role-inherit-p member)))
+          (getf options :set (or (null old) (seventh old))))))
+
+(defun stage-role-membership-change (backend ast)
+  "Stage role memberships on cloned role records, publishing the statement as one change."
+  (with-write-catalog-locks
+    (let* ((roles (sql-visible-roles))
+           (granted-roles (mapcar (lambda (name) (catalog-role-by-name name roles)) (getf ast :roles)))
+           (members (mapcar (lambda (name) (catalog-role-by-name name roles)) (getf ast :members)))
+           (changes (copy-tree (backend-role-changes backend)))
+           (memberships (sql-role-memberships roles))
+           (revoke-p (eq (getf ast :type) :revoke-role-membership))
+           (unchanged nil))
+      (dolist (member members)
+        (let* ((name (pg-role-name member))
+               (pending (assoc name changes :test #'string=))
+               (candidate (copy-pg-role (if pending (third pending) member))))
+          (when (and (< (pg-role-oid member) +first-normal-object-id+)
+                     (/= (pg-role-oid member) +bootstrap-role-oid+))
+            (ereport "0A000" "cannot change membership of a predefined role"))
+          (dolist (granted granted-roles)
+            (let* ((role-id (pg-role-oid granted))
+                   (member-id (pg-role-oid member))
+                   (old (find role-id (pg-role-memberships candidate) :key #'second)))
+              (when (and (not revoke-p) (= role-id 6171))
+                (ereport "0A000" "role \"pg_database_owner\" cannot have explicit members"))
+              (unless (or revoke-p old)
+                (when (or (= member-id role-id)
+                          (sql-role-membership-p role-id member-id :member memberships))
+                  (ereport "0LP01" "role \"~a\" is a member of role \"~a\""
+                           (pg-role-name granted) name)))
+              (let ((new (replacement-role-membership old role-id candidate (getf ast :options) revoke-p)))
+                (cond
+                  ((equal new old)
+                   (when (or (not revoke-p) (null old))
+                     (push (list name (pg-role-name granted)) unchanged)))
+                  (t
+                   (setf (pg-role-memberships candidate)
+                         (remove old (pg-role-memberships candidate) :test #'eq)
+                         memberships (remove old memberships :test #'eq))
+                   (when new
+                     (push new (pg-role-memberships candidate))
+                     (push new memberships)))))))
+          (unless (equal (pg-role-memberships candidate) (pg-role-memberships member))
+            (if pending
+                (setf (third pending) candidate)
+                (push (list name (gethash name (catalog-roles *catalog*)) candidate) changes)))))
+      (setf (backend-role-changes backend) changes)
+      (nreverse unchanged))))
+
 (defun stage-catalog-role-change (backend ast)
   "Prepare a role change visible only inside BACKEND's transaction."
-  (let* ((name (getf ast :name))
+  (let* ((specifier (getf ast :name))
+         (name (if (eq specifier :session-role) (backend-startup-user backend) specifier))
          (options (getf ast :options))
          (create-p (eq (getf ast :type) :create-role)))
+    (when (member (getf ast :type) '(:create-role :alter-role))
+      (cond
+        ((uiop:string-prefix-p "pg_" name)
+         (ereport "42939" "role name \"~a\" is reserved" name :detail
+                  (if create-p "Role names starting with \"pg_\" are reserved."
+                      "Cannot alter reserved roles.")))
+        ((or (string= name "none") (and create-p (string= name "public")))
+         (ereport "42939" "role name \"~a\" is reserved" name))))
     (with-write-catalog-locks
       (let ((actor (gethash (backend-startup-user backend) (catalog-roles *catalog*))))
         (when (and actor (not (pg-role-superuser-p actor)))
@@ -475,9 +639,11 @@ replacement. The caller holds the catalog writer lock through publication."
             (setf (catalog-roles live) next)))))))
 
 (defun catalog-role-to-sexp (role)
-  (list (pg-role-oid role) (pg-role-name role) (pg-role-login-p role)
-        (pg-role-superuser-p role) (pg-role-replication-p role) (pg-role-verifier role)
-        (pg-role-function-grants role) (pg-role-native-rewind-p role)))
+  (list* (pg-role-oid role) (pg-role-name role) (pg-role-login-p role)
+         (pg-role-superuser-p role) (pg-role-replication-p role) (pg-role-verifier role)
+         (pg-role-function-grants role) (pg-role-native-rewind-p role)
+         (cond ((not (pg-role-inherit-p role)) (list (pg-role-memberships role) nil))
+               ((pg-role-memberships role) (list (pg-role-memberships role))))))
 
 (defun catalog-role-verifier-from-sexp (encoded)
   (when encoded
@@ -497,23 +663,38 @@ replacement. The caller holds the catalog writer lock through publication."
   '((:ls-dir "pg_ls_dir" "text" "boolean" "boolean")
     (:stat-file "pg_stat_file" "text" "boolean")
     (:read-binary-file "pg_read_binary_file" "text")
+    (:read-binary-file-all-missing "pg_read_binary_file" "text" "boolean")
+    (:read-binary-file-off-len "pg_read_binary_file" "text" "bigint" "bigint")
     (:read-binary-file-range "pg_read_binary_file" "text" "bigint" "bigint" "boolean")))
 
 (defun catalog-role-from-sexp (encoded)
-  (unless (typep encoded '(cons (unsigned-byte 32)
-                           (cons string (cons boolean (cons boolean (cons boolean
-                                                                     (cons t (or null (cons list (or null (cons boolean null)))))))))))
-    (error "invalid role in catalog image"))
-  (destructuring-bind (oid name login-p superuser-p replication-p verifier &optional grants native-rewind-p) encoded
-    (unless (and (<= 1 (length (string->bytes name)) 63) (not (find (code-char 0) name))
+  (destructuring-bind (oid name login-p superuser-p replication-p verifier
+                       &optional grants native-rewind-p memberships (inherit-p t))
+      encoded
+    (unless (and (typep oid '(unsigned-byte 32)) (stringp name)
+                 (typep login-p 'boolean) (typep superuser-p 'boolean)
+                 (typep replication-p 'boolean) (typep native-rewind-p 'boolean)
+                 (typep inherit-p 'boolean)
+                 (<= 1 (length (string->bytes name)) 63) (not (find (code-char 0) name))
                  (if (string= name "postgres") (= oid 10) (>= oid +first-normal-object-id+)))
       (error "invalid role identity in catalog image"))
     (unless (and (list-length grants)
                  (every (lambda (grant) (assoc grant *rewind-function-grant-signatures*)) grants))
       (error "invalid role function grants in catalog image"))
+    (unless (and (list-length memberships)
+                 (every (lambda (entry)
+                          (and (= (list-length entry) 7)
+                               (every (lambda (value) (typep value '(unsigned-byte 32)))
+                                      (subseq entry 0 4))
+                               (= (third entry) oid)
+                               (= (fourth entry) +bootstrap-role-oid+)
+                               (every (lambda (value) (typep value 'boolean)) (nthcdr 4 entry))))
+                        memberships))
+      (error "invalid role memberships in catalog image"))
     (make-pg-role :oid oid :name name :login-p login-p :superuser-p superuser-p
                   :replication-p replication-p :verifier (catalog-role-verifier-from-sexp verifier)
-                  :function-grants (copy-list grants) :native-rewind-p native-rewind-p)))
+                  :function-grants (copy-list grants) :native-rewind-p native-rewind-p
+                  :memberships (copy-tree memberships) :inherit-p inherit-p)))
 
 (defun catalog-decode-roles (entries)
   (let ((roles (make-hash-table :test #'equal))

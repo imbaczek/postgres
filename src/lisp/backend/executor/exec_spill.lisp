@@ -53,6 +53,13 @@
 (defvar *backend-query-temp-quota-lock*
   (sb-thread:make-mutex :name "pg backend temporary quotas"))
 
+(defun effective-query-temp-file-limit (backend)
+  "Use the backend override in KiB, falling back to the server byte limit."
+  (let ((limit (and backend (gethash "temp_file_limit" (backend-settings backend)))))
+    (if limit
+        (unless (minusp limit) (* 1024 limit))
+        *query-temp-file-limit-bytes*)))
+
 (defun backend-query-temp-quota (backend)
   "Share live temporary-file charges across all queries and portals of BACKEND.
 A scope without a backend gets a private quota. Refresh the limit on reuse."
@@ -62,8 +69,15 @@ A scope without a backend gets a private quota. Refresh the limit on reuse."
         (let ((quota (or (gethash backend *backend-query-temp-quotas*)
                          (setf (gethash backend *backend-query-temp-quotas*)
                                (make-query-temp-quota *query-temp-file-limit-bytes*)))))
-          (setf (query-temp-quota-limit quota) *query-temp-file-limit-bytes*)
+          (setf (query-temp-quota-limit quota) (effective-query-temp-file-limit backend))
           quota))))
+
+(defun refresh-backend-query-temp-quota (backend)
+  "Apply a setting change to any live spill scopes of BACKEND."
+  (sb-thread:with-mutex (*backend-query-temp-quota-lock*)
+    (let ((quota (gethash backend *backend-query-temp-quotas*)))
+      (when quota
+        (setf (query-temp-quota-limit quota) (effective-query-temp-file-limit backend))))))
 
 (defstruct query-temp-stream-entry
   "Scope ownership of a temporary stream and, when required, its pathname."
@@ -247,9 +261,9 @@ on exit unless cleanup has resolved the owner."
               (eq (query-temp-cleanup-owner-thread owner) sb-thread:*current-thread*))
     (error "temporary scope belongs to another thread"))
   (enter-query-temp-owner owner)
-  (unless (query-temp-cleanup-owner-domain owner)
+  (when (or *backend* (not (query-temp-cleanup-owner-domain owner)))
     (setf (query-temp-quota-limit (query-temp-cleanup-owner-quota owner))
-          *query-temp-file-limit-bytes*))
+          (effective-query-temp-file-limit *backend*)))
   (if (eq owner *query-temp-cleanup-owner*)
       (funcall function)
       (let ((*query-temp-cleanup-owner* owner)
@@ -1112,9 +1126,10 @@ The scope retains ownership if closure cannot be confirmed."
           ,@body)
         (lambda (,normal) (finish-query-temp-stream ,stream ,normal))))))
 
-(defmacro with-query-temp-output ((pathname stream &optional bivalent-p) &body body)
+(defmacro with-query-temp-output ((pathname stream &optional bivalent-p on-open) &body body)
   "Own an output stream before opening it; the surrounding file scope owns PATHNAME.
 
+ON-OPEN records the pathname for narrower cleanup before interrupts resume.
 Normal close errors propagate; abnormal cleanup preserves the original exit."
   (let ((normal (gensym "NORMAL-")))
     `(let ((,pathname nil) (,stream nil))
@@ -1123,7 +1138,8 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
         (lambda ()
           (sb-sys:without-interrupts
             (multiple-value-setq (,pathname ,stream)
-              (open-query-temp-output ,@(when bivalent-p (list bivalent-p)))))
+              (open-query-temp-output ,@(when bivalent-p (list bivalent-p))))
+             ,@(when on-open `((funcall ,on-open ,pathname))))
           ,@body)
         (lambda (,normal) (finish-query-temp-stream ,stream ,normal))))))
 
@@ -1137,6 +1153,9 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
     ((integerp value)
      ;; Round the bit length up to a whole byte.
      (+ 16 (ash (+ (integer-length value) 7) -3)))
+    ((typep value 'simple-base-string)
+     ;; The heap and spill decoders retain ASCII in one byte per character.
+     (+ 40 (length value)))
     ((stringp value)
      (+ 40 (* 4 (length value))))
     ((simple-vector-p value)
@@ -1163,6 +1182,8 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
     ((sql-uuid-p value)
      ;; A UUID always owns a sixteen-octet vector.
      (+ 32 +query-spill-vector-overhead+ +sql-uuid-size+))
+    ((pg.sql-types::sql-inet-p value)
+     (+ 32 (query-spill-value-size (sql-inet-parts value))))
     ((sql-decimal-p value) (+ 32 (query-spill-value-size (sql-decimal-coefficient value))))
     ((sql-array-p value)
      (+ 64 (query-spill-value-size (sql-array-element-type-id value))
@@ -1182,12 +1203,27 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
     ((characterp value) 8)
     (t 64)))
 
+(defun make-query-spill-inet (address prefix)
+  "Restore an INET value from a replay-owned address and validate its prefix.
+Adopt a simple compact address and normalize an adjustable general address."
+  (unless (and (typep address '(vector (unsigned-byte 8)))
+               (member (length address) '(4 16))
+               (integerp prefix) (<= 0 prefix (* 8 (length address))))
+    (error "Invalid spill inet"))
+  (make-sql-inet :address (if (typep address '(simple-array (unsigned-byte 8) (*)))
+                              address
+                              (make-array (length address) :element-type '(unsigned-byte 8)
+                                          :initial-contents address))
+                 :prefix prefix))
+
 (defun query-spill-decode (value)
   (cond
     ((and (consp value) (eq (first value) :pg-query-spill-jsonb))
      (make-sql-jsonb (query-spill-decode (second value))))
     ((and (consp value) (eq (first value) :pg-query-spill-uuid))
      (sql-uuid-input (second value)))
+    ((and (consp value) (eq (first value) :pg-query-spill-inet))
+     (make-query-spill-inet (query-spill-decode (second value)) (third value)))
     ((and (consp value) (eq (first value) :pg-query-spill-timetz))
      (make-sql-timetz (second value) (third value)))
     ((and (consp value) (eq (first value) :pg-query-spill-interval))
@@ -1196,6 +1232,8 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
      (sql-float-from-bits (third value) (second value)))
     ((and (consp value) (eq (first value) :pg-query-spill-numeric))
      (make-sql-decimal (second value) (third value)))
+    ((and (consp value) (eq (first value) :pg-query-spill-oidvector))
+     (make-sql-oidvector (query-spill-decode (second value))))
     ((and (consp value) (eq (first value) :pg-query-spill-array))
      (make-sql-array :element-type-id (query-spill-decode (second value))
                      :elements (query-spill-decode (third value))
@@ -1225,7 +1263,7 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
        (loop while (and (consp tail)
                         (not (member (car tail)
                                      '(:pg-query-spill-jsonb :pg-query-spill-timetz
-                                       :pg-query-spill-uuid :pg-query-spill-interval :pg-query-spill-float
+                                       :pg-query-spill-uuid :pg-query-spill-inet :pg-query-spill-interval :pg-query-spill-float
                                        :pg-query-spill-numeric :pg-query-spill-array
                                        :pg-query-spill-record :pg-query-spill-vector))))
              do (when (zerop (mod count 4096)) (check-for-interrupts))
@@ -1253,6 +1291,11 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
      (write-char #\) stream))
     ((sql-uuid-p value)
      (format stream "(:pg-query-spill-uuid ~s)" (sql-uuid-output value)))
+    ((pg.sql-types::sql-inet-p value)
+     (multiple-value-bind (address prefix) (sql-inet-parts value)
+       (write-string "(:pg-query-spill-inet " stream)
+       (query-spill-write-value stream address)
+       (format stream " ~d)" prefix)))
     ((sql-timetz-p value)
      (format stream "(:pg-query-spill-timetz ~d ~d)" (sql-timetz-microseconds value) (sql-timetz-zone-west value)))
     ((sql-interval-p value)
@@ -1263,6 +1306,10 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
        (format stream "(:pg-query-spill-float ~s ~d)" type (sql-float-bits value type))))
     ((sql-decimal-p value)
      (format stream "(:pg-query-spill-numeric ~d ~d)" (sql-decimal-coefficient value) (sql-decimal-scale value)))
+    ((sql-oidvector-p value)
+     (write-string "(:pg-query-spill-oidvector " stream)
+     (query-spill-write-value stream (sql-array-elements value))
+     (write-char #\) stream))
     ;; Preserve the complete array shape, element type and contents for replay.
     ((sql-array-p value)
      (write-string "(:pg-query-spill-array " stream)
@@ -1464,33 +1511,98 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
 (defconstant +hash-spill-int64-tag+ 3)
 (defconstant +hash-spill-int64-record-bytes+ 13)
 
-(defun try-write-hash-spill-integer-record (stream pathname value)
-  "Encode a signed integer key and its single source identity without printing."
+(defconstant +hash-spill-uuid-tag+ 5)
+
+(defconstant +hash-spill-inet4-tag+ 6)
+
+(defconstant +hash-spill-inet6-tag+ 7)
+
+(defun write-hash-spill-address-record (stream pathname tag bytes prefix source)
+  "Encode one UUID or INET key and its single source identity."
+  (let ((size (+ 5 (length bytes) (if prefix 1 0)))
+        (state (hash-spill-state stream)))
+    (query-temp-check-space pathname size)
+    (hash-spill-write-octet stream state tag)
+    (when prefix (hash-spill-write-octet stream state prefix))
+    (hash-spill-write-bytes stream state bytes 0 (length bytes))
+    (write-hash-spill-u32 stream state source)
+    (query-temp-account-space pathname size stream)
+    t))
+
+(defun try-write-hash-spill-scalar-record (stream pathname value)
+  "Encode a supported singleton key with one source identity and no origins."
   (when (and (consp value) (consp (cdr value)) (consp (cddr value)) (null (cdddr value))
              (null (second value)))
     (let ((row (first value))
           (presence (third value)))
       (when (and (typep row '(simple-vector 1)) (typep presence '(simple-vector 1))
-                 (typep (svref row 0) '(signed-byte 64))
                  (typep (svref presence 0) '(unsigned-byte 32)))
-        (let* ((state (hash-spill-state stream))
-               (key (svref row 0))
-               (wide-p (not (typep key '(signed-byte 32))))
-               (size (if wide-p +hash-spill-int64-record-bytes+ +hash-spill-int32-record-bytes+)))
-          (query-temp-check-space pathname size)
-          (hash-spill-write-octet stream state (if wide-p +hash-spill-int64-tag+ +hash-spill-int32-tag+))
-          (write-hash-spill-u32 stream state (ldb (byte 32 0) key))
-          (when wide-p (write-hash-spill-u32 stream state (ldb (byte 32 32) key)))
-          (write-hash-spill-u32 stream state (svref presence 0))
-          (query-temp-account-space pathname size stream))
+        (let ((key (svref row 0))
+              (source (svref presence 0)))
+          (typecase key
+            ((signed-byte 64)
+             (let* ((state (hash-spill-state stream))
+                    (wide-p (not (typep key '(signed-byte 32))))
+                    (size (if wide-p +hash-spill-int64-record-bytes+ +hash-spill-int32-record-bytes+)))
+               (query-temp-check-space pathname size)
+               (hash-spill-write-octet stream state (if wide-p +hash-spill-int64-tag+ +hash-spill-int32-tag+))
+               (write-hash-spill-u32 stream state (ldb (byte 32 0) key))
+               (when wide-p (write-hash-spill-u32 stream state (ldb (byte 32 32) key)))
+               (write-hash-spill-u32 stream state source)
+               (query-temp-account-space pathname size stream)
+               t))
+            (sql-uuid
+             (write-hash-spill-address-record stream pathname +hash-spill-uuid-tag+
+                                             (sql-uuid-bytes key) nil source))
+            (pg.sql-types::sql-inet
+             (multiple-value-bind (address prefix) (sql-inet-parts key)
+               ;; The byte-span writer needs a simple array. The compact encoder
+               ;; already copies any octet vector, including adjustable addresses.
+               (when (typep address '(simple-array (unsigned-byte 8) (*)))
+                 (let ((tag (ecase (length address)
+                              (4 +hash-spill-inet4-tag+)
+                              (16 +hash-spill-inet6-tag+))))
+                   (write-hash-spill-address-record stream pathname tag address prefix source)))))))))))
+
+(defconstant +hash-spill-compact-tag+ 4)
+
+(defconstant +hash-spill-compact-frame-bytes+ 1024
+  "Bound transient scratch while fitting short rows with four-byte UTF-8 characters.")
+
+(defun try-write-hash-spill-compact-record (stream pathname value)
+  "Use bounded stack scratch so open partitions retain only their existing I/O buffers."
+  (let ((buffer (make-array +hash-spill-compact-frame-bytes+ :element-type '(unsigned-byte 8))))
+    (declare (dynamic-extent buffer))
+    (let ((size (encode-query-sort-spill-item value buffer)))
+      (when size
+        (query-temp-check-space pathname (1+ size))
+        (let ((state (hash-spill-state stream)))
+          (hash-spill-write-octet stream state +hash-spill-compact-tag+)
+          (hash-spill-write-bytes stream state buffer 0 size))
+        (query-temp-account-space pathname (1+ size) stream)
         t))))
+
+(defun read-hash-spill-compact-record (stream state)
+  "Read one bounded frame through the existing buffered hash input."
+  (let* ((high (hash-spill-read-octet stream state))
+         (low (hash-spill-read-octet stream state))
+         (size (and high low (logior (ash high 8) low))))
+    (unless (and size (<= 3 size +hash-spill-compact-frame-bytes+))
+      (error "Invalid compact hash spill frame length"))
+    (let ((buffer (make-array +hash-spill-compact-frame-bytes+ :element-type '(unsigned-byte 8))))
+      (declare (dynamic-extent buffer))
+      (unless (= size (hash-spill-read-bytes stream state buffer 2 size))
+        (error "Truncated compact hash spill frame"))
+      (decode-query-sort-spill-item buffer size))))
 
 (defun query-spill-write-record (stream value)
   (let* ((pathname (query-temp-path-for-stream stream))
          (hash-output-p (typep stream 'hash-spill-output))
          (output (cond
                    ((null pathname) stream)
-                   ((and hash-output-p (try-write-hash-spill-integer-record stream pathname value))
+                   ((and hash-output-p
+                         (or (try-write-hash-spill-scalar-record stream pathname value)
+                             (try-write-hash-spill-compact-record stream pathname value)))
                     (return-from query-spill-write-record nil))
                    (hash-output-p
                     (or (hash-spill-quota-writer stream)
@@ -1511,8 +1623,8 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
       (query-spill-write-value output value)
       (terpri output))))
 
-(defun call-with-counted-query-spill-read (stream reader)
-  "Attribute bytes consumed from a spill file to the active execution."
+(defun call-with-counted-query-spill-read (stream reader &optional (prefix-bytes 0))
+  "Attribute spill bytes to the active execution, including a consumed prefix."
   (declare (dynamic-extent reader))
   (let* ((usage *statement-resource-usage*)
          (start (when (and usage (typep stream '(or file-stream hash-spill-input))) (file-position stream))))
@@ -1520,7 +1632,7 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
       (when start
         (let ((end (file-position stream)))
           (when end
-            (incf (statement-resource-usage-spill-read-bytes usage) (- end start))))))))
+            (incf (statement-resource-usage-spill-read-bytes usage) (+ (- end start) prefix-bytes))))))))
 
 (defun query-spill-read-text-record (stream)
   (let ((*read-eval* nil)
@@ -1530,6 +1642,19 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
       (if (eq value +query-spill-eof+)
           +query-spill-eof+
           (query-spill-decode value)))))
+
+(defun read-hash-spill-address-record (stream state tag)
+  "Read one UUID or INET key into owned storage and restore its source identity."
+  (let* ((inet-p (/= tag +hash-spill-uuid-tag+))
+         (width (if (= tag +hash-spill-inet4-tag+) 4 16))
+         (prefix (when inet-p (hash-spill-read-octet stream state)))
+         (bytes (make-array width :element-type '(unsigned-byte 8))))
+    (unless (and (or (not inet-p) prefix)
+                 (= width (hash-spill-read-bytes stream state bytes 0 width)))
+      (error "Truncated hash spill address"))
+    (let ((key (if inet-p (make-query-spill-inet bytes prefix) (%make-sql-uuid bytes)))
+          (source (read-hash-spill-u32 stream state)))
+      (list (vector key) nil (vector source)))))
 
 (defun read-hash-spill-record (stream)
   (let ((tag (loop for character = (read-char stream nil nil)
@@ -1548,6 +1673,10 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
               (source (read-hash-spill-u32 stream state))
               (signed-high (if (logbitp 31 high) (- high #x100000000) high)))
          (list (vector (logior low (ash signed-high 32))) nil (vector source))))
+      ((or (= tag +hash-spill-uuid-tag+) (= tag +hash-spill-inet4-tag+) (= tag +hash-spill-inet6-tag+))
+       (read-hash-spill-address-record stream (hash-spill-state stream) tag))
+      ((= tag +hash-spill-compact-tag+)
+       (read-hash-spill-compact-record stream (hash-spill-state stream)))
       ((= tag +hash-spill-text-tag+)
        (let ((value (query-spill-read-text-record stream)))
          (when (eq value +query-spill-eof+) (error "Truncated text hash spill record"))
@@ -1578,56 +1707,79 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
 Return NIL if the value, nesting depth, or encoded size needs the general format.
 BUFFER is scratch owned by the caller and may be reused after writing."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer))
-  (let ((position 2))
+  (let ((position 2)
+        (limit (length buffer)))
     (declare (type fixnum position))
     (labels ((put-byte (byte)
-               (when (= position +query-sort-spill-buffer-size+)
+               (declare (type (unsigned-byte 8) byte))
+               (when (= position limit)
                  (return-from encode-query-sort-spill-item nil))
                (setf (aref buffer position) byte)
                (incf position))
              (put-size (size)
+               (declare (type (unsigned-byte 16) size))
                (put-byte (ash size -8))
                (put-byte (logand size #xff)))
              (put-string (value)
-               (let* ((size (length value))
-                      (start (+ position 3))
-                      (capacity (- +query-sort-spill-buffer-size+ start)))
-                 (when (> size capacity) (return-from encode-query-sort-spill-item nil))
-                 (if (and (simple-string-p value)
-                          (loop for index below size
-                                for code = (char-code (schar value index))
-                                always (and (< code 128)
-                                            (setf (aref buffer (+ start index)) code))))
-                     (progn
-                       (put-byte 5)
-                       (put-size size)
-                       (incf position size))
-                     (let ((octets (string->bytes value)))
-                       (when (> (length octets) capacity)
-                         (return-from encode-query-sort-spill-item nil))
-                       (put-byte 5)
-                       (put-size (length octets))
-                       (replace buffer octets :start1 position)
-                       (incf position (length octets))))))
+               (let* ((start (+ position 3))
+                      (end (try-copy-utf8-string-to-octets value buffer start limit)))
+                 ;; The general writer handles an oversized or unencodable string.
+                 (unless end (return-from encode-query-sort-spill-item nil))
+                 (put-byte 5)
+                 (put-size (- end start))
+                 (setf position end)))
              (put-value (value depth)
+               (declare (type (integer 0 33) depth))
                (when (> depth 32) (return-from encode-query-sort-spill-item nil))
                (cond
                  ((null value) (put-byte 0))
                  ((eq value +null+) (put-byte 1))
                  ((eq value t) (put-byte 3))
                  ((typep value '(signed-byte 32))
-                  (when (> (+ position 5) +query-sort-spill-buffer-size+)
+                  (when (> (+ position 5) limit)
                     (return-from encode-query-sort-spill-item nil))
                   (setf (aref buffer position) 4)
                   (page-set-u32 buffer (1+ position) value)
                   (incf position 5))
+                 ((typep value '(signed-byte 64))
+                  (when (> (+ position 9) limit)
+                    (return-from encode-query-sort-spill-item nil))
+                  (setf (aref buffer position) 9)
+                  (page-set-u64 buffer (1+ position) value)
+                  (incf position 9))
                  ((stringp value) (put-string value))
+                 ((typep value '(vector (unsigned-byte 8)))
+                  (let ((size (length value)))
+                    (when (> (+ position 3 size) limit)
+                      (return-from encode-query-sort-spill-item nil))
+                    (put-byte 8)
+                    (put-size size)
+                    (replace buffer value :start1 position)
+                    (incf position size)))
                  ((simple-vector-p value)
-                  (when (> (length value) (- +query-sort-spill-buffer-size+ position 3))
+                  (when (> (length value) (- limit position 3))
                     (return-from encode-query-sort-spill-item nil))
                   (put-byte 6)
                   (put-size (length value))
                   (loop for element across value do (put-value element (1+ depth))))
+                 ((and (eq (type-of value) 'sql-array)
+                       (sql-array-type (sql-array-element-type-id value)))
+                  (put-byte 10)
+                  (put-value (type-oid (sql-array-element-type-id value)) (1+ depth))
+                  (put-value (sql-array-dimensions value) (1+ depth))
+                  (put-value (sql-array-lower-bounds value) (1+ depth))
+                  (put-value (sql-array-elements value) (1+ depth)))
+                 ((pg.sql-types::sql-inet-p value)
+                  (multiple-value-bind (address prefix) (sql-inet-parts value)
+                    (put-byte 11)
+                    (put-byte prefix)
+                    (put-value address (1+ depth))))
+                 ((sql-uuid-p value)
+                  (when (> (+ position 1 +sql-uuid-size+) limit)
+                    (return-from encode-query-sort-spill-item nil))
+                  (put-byte 12)
+                  (replace buffer (sql-uuid-bytes value) :start1 position)
+                  (incf position +sql-uuid-size+))
                  ((consp value)
                   (put-byte 7)
                   (put-value (car value) (1+ depth))
@@ -1639,8 +1791,19 @@ BUFFER is scratch owned by the caller and may be reused after writing."
             (aref buffer 1) (logand position #xff))
       position)))
 
-(defun decode-query-sort-spill-item (buffer end)
-  "Decode a compact frame in BUFFER ending at END."
+(defun query-spill-octet-field (buffer start end borrow-p)
+  "Read octets, borrowing wide fields only for a terminal replay consumer."
+  (let ((size (- end start)))
+    (if (and borrow-p (>= size 64))
+        (make-array size :element-type '(unsigned-byte 8)
+                         :displaced-to buffer :displaced-index-offset start)
+        (let ((value (make-array size :element-type '(unsigned-byte 8))))
+          (replace value buffer :start2 start :end2 end)
+          value))))
+
+(defun decode-query-sort-spill-item (buffer end &optional wire-text-slots)
+  "Decode a compact frame in BUFFER ending at END.
+WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum end))
   (let ((position 2))
@@ -1650,7 +1813,7 @@ BUFFER is scratch owned by the caller and may be reused after writing."
                (prog1 (aref buffer position) (incf position)))
              (take-size ()
                (logior (ash (take-byte) 8) (take-byte)))
-             (take-value ()
+             (take-value (&optional text-slots wire-text-p)
                (ecase (take-byte)
                  (0 nil)
                  (1 +null+)
@@ -1659,16 +1822,51 @@ BUFFER is scratch owned by the caller and may be reused after writing."
                   (let ((value (page-u32 buffer position)))
                     (incf position 4)
                     (if (logbitp 31 value) (- value #x100000000) value)))
-                 (5 (let ((length (take-size)))
-                      (when (> (+ position length) end) (error "Truncated sort spill string"))
-                      (prog1 (bytes->string buffer :start position :end (+ position length))
-                        (incf position length))))
-                 (6 (let* ((length (take-size))
-                           (value (make-array length)))
-                      (dotimes (index length value)
-                        (setf (svref value index) (take-value)))))
-                 (7 (cons (take-value) (take-value))))))
-      (let ((value (take-value)))
+                 (5 (let* ((size (take-size))
+                            (last (+ position size)))
+                      (when (> last end) (error "Truncated sort spill string"))
+                      (prog1 (or (and wire-text-p
+                                         (or (%octet-span-ascii-p buffer position last)
+                                             (%walk-short-utf8-octets buffer position last nil))
+                                         (query-spill-octet-field buffer position last t))
+                                  (bytes->string buffer :start position :end last :compact-ascii-p t))
+                         (setf position last))))
+                 (6 (let ((length (take-size)))
+                      (when (> length (- end position)) (error "Truncated spill vector"))
+                      (let ((value (make-array length)))
+                        (if (and text-slots (= length (length text-slots)))
+                             (dotimes (index length value)
+                               (setf (svref value index)
+                                     (take-value nil (= 1 (sbit text-slots index)))))
+                             (dotimes (index length value)
+                               (setf (svref value index) (take-value)))))))
+                 (7 (cons (take-value) (take-value)))
+                 (8 (let* ((length (take-size))
+                           (last (+ position length)))
+                      (when (> last end) (error "Truncated sort spill bytes"))
+                      (prog1 (query-spill-octet-field buffer position last wire-text-p)
+                        (setf position last))))
+                 (9 (when (> (+ position 8) end) (error "Truncated sort spill bigint"))
+                  (let ((value (page-u64 buffer position)))
+                    (incf position 8)
+                    (if (logbitp 63 value) (- value #x10000000000000000) value)))
+                 (10 (let* ((element-type (sql-type-from-oid (take-value)))
+                            (dimensions (take-value))
+                            (bounds (take-value))
+                            (elements (take-value)))
+                       (unless (and element-type (sql-array-type element-type)
+                                    (listp dimensions) (listp bounds) (vectorp elements))
+                         (error "Invalid sort spill array"))
+                       (make-sql-array :element-type-id element-type :dimensions dimensions
+                                       :lower-bounds bounds :elements elements)))
+                 (11 (let ((prefix (take-byte)))
+                       (make-query-spill-inet (take-value) prefix)))
+                 (12 (when (> (+ position +sql-uuid-size+) end)
+                       (error "Truncated sort spill uuid"))
+                   (prog1 (sql-uuid-from-octets buffer position)
+                     (incf position +sql-uuid-size+))))))
+      (declare (inline take-byte take-size))
+      (let ((value (take-value wire-text-slots)))
         (unless (= position end) (error "Invalid sort spill item length"))
         value))))
 
@@ -1685,15 +1883,15 @@ BUFFER is scratch owned by the caller and may be reused after writing."
           (query-temp-account-space pathname 1 stream)
           (query-spill-write-record stream item)))))
 
-(defun read-query-sort-spill-item (stream buffer)
-  "Read one compact or general sort record, returning the spill EOF marker at end."
-  (call-with-counted-query-spill-read
-   stream
-   (lambda ()
-     (let ((header (read-byte stream nil nil)))
-       (cond
-         ((null header) +query-spill-eof+)
-         ((= header #xff)
+(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots)
+  "Read and account for one sort record, or return the spill EOF marker."
+  (let ((header (read-byte stream nil nil)))
+    (cond
+      ((null header) +query-spill-eof+)
+      ((= header #xff)
+       (call-with-counted-query-spill-read
+        stream
+        (lambda ()
           (let ((*read-eval* nil)
                 (*readtable* *query-spill-readtable*)
                 (*package* (find-package '#:pg)))
@@ -1701,12 +1899,17 @@ BUFFER is scratch owned by the caller and may be reused after writing."
               (unless (eql (read-char stream nil nil) #\Newline)
                 (error "Invalid sort spill record terminator"))
               (query-spill-decode item))))
-         (t
-          (let ((size (logior (ash header 8) (read-byte stream))))
-            (unless (and (<= 3 size (length buffer))
-                         (= size (read-sequence buffer stream :start 2 :end size)))
-              (error "Invalid sort spill frame length"))
-            (decode-query-sort-spill-item buffer size))))))))
+        1))
+      (t
+       (let ((size (logior (ash header 8) (read-byte stream))))
+         (unless (and (<= 3 size (length buffer))
+                      (= size (read-sequence buffer stream :start 2 :end size)))
+           (error "Invalid sort spill frame length"))
+         ;; The validated frame length already includes the header bytes.
+         (prog1 (decode-query-sort-spill-item buffer size wire-text-slots)
+           (when (and *statement-resource-usage*
+                      (typep stream '(or file-stream hash-spill-input)))
+             (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size))))))))
 
 (defstruct (query-row-spool (:constructor %make-query-row-spool))
   (rows nil)
@@ -1716,10 +1919,76 @@ BUFFER is scratch owned by the caller and may be reused after writing."
   pathname
   output-stream
   sealed-p
-  hash-spill-p)
+  scroll-p
+  (scroll-anchor-index 0)
+  (scroll-anchor-offset 0)
+  hash-spill-p
+  compact-p
+  compact-output-buffer
+  indexed-p
+  index-pathname
+  index-stream
+  index-buffer)
 
-(defun make-query-row-spool (&optional (memory-limit (effective-query-work-memory-bytes)) hash-spill-p)
-  (%make-query-row-spool :memory-limit (max 1 memory-limit) :hash-spill-p hash-spill-p))
+(defun make-query-row-spool (&optional (memory-limit (effective-query-work-memory-bytes)) hash-spill-p scroll-p)
+  (%make-query-row-spool :memory-limit (max 1 memory-limit)
+                         :hash-spill-p hash-spill-p :scroll-p scroll-p))
+
+(defun make-compact-query-row-spool (&optional (memory-limit (effective-query-work-memory-bytes)) indexed-p)
+  "Use compact spill records and, when INDEXED-P, record their byte offsets."
+  (%make-query-row-spool :memory-limit (max 1 memory-limit) :compact-p t :indexed-p indexed-p))
+
+(defconstant +query-scroll-spool-footer-size+ 17)
+
+(defun append-query-row-spool-offset (spool offset)
+  (let ((stream (query-row-spool-index-stream spool))
+        (pathname (query-row-spool-index-pathname spool))
+        (buffer (query-row-spool-index-buffer spool)))
+    (query-temp-check-space pathname (length buffer))
+    (page-set-u64 buffer 0 offset)
+    (write-sequence buffer stream)
+    (query-temp-account-space pathname (length buffer) stream)))
+
+(defun query-row-spool-offset (spool index)
+  "Return the byte position of a spilled row. Preserve append position for an open spool."
+  (check-type index (integer 0 *))
+  (when (>= index (query-row-spool-count spool))
+    (return-from query-row-spool-offset nil))
+  (let* ((stream (query-row-spool-index-stream spool))
+         (buffer (query-row-spool-index-buffer spool))
+         (append-position (unless (query-row-spool-sealed-p spool)
+                            (finish-output stream)
+                            (file-position stream))))
+    (unwind-protect
+         (progn
+           (file-position stream (* index (length buffer)))
+           (call-with-counted-query-spill-read
+            stream (lambda ()
+                     (unless (= (read-sequence buffer stream) (length buffer))
+                       (error "Truncated query spool offset index"))
+                     (page-u64 buffer 0))))
+      (when append-position (file-position stream append-position)))))
+
+(defun query-row-spool-write-row (spool row)
+  "Write a normal spill record, with a backward link for a scroll spool."
+  (let* ((stream (query-row-spool-output-stream spool))
+         (start (when (or (query-row-spool-scroll-p spool) (query-row-spool-index-stream spool))
+                  (file-position stream))))
+    (if (query-row-spool-compact-p spool)
+        (write-query-sort-spill-item
+         stream (query-row-spool-pathname spool)
+         (or (query-row-spool-compact-output-buffer spool)
+             (setf (query-row-spool-compact-output-buffer spool)
+                   (make-query-sort-spill-buffer)))
+         row)
+        (query-spill-write-record stream row))
+    (when (query-row-spool-index-stream spool)
+      (append-query-row-spool-offset spool start))
+    (when (query-row-spool-scroll-p spool)
+      ;; The ASCII footer has a fixed byte width even for multibyte row values.
+      (let ((output (make-instance 'query-temp-limited-character-stream
+                                    :stream stream :pathname (query-row-spool-pathname spool))))
+        (format output "~16,'0x~%" start)))))
 
 (defun query-row-spool-spill (spool)
   "Move buffered rows to a query temporary file.
@@ -1728,31 +1997,49 @@ Publish the pathname and stream with interrupts masked so spool cleanup owns
 both before writing can be interrupted."
   (unless (query-row-spool-output-stream spool)
     (sb-sys:without-interrupts
-      (multiple-value-bind (pathname stream) (open-query-temp-output nil (query-row-spool-hash-spill-p spool))
+      (multiple-value-bind (pathname stream) (open-query-temp-output (query-row-spool-compact-p spool)
+                                                      (query-row-spool-hash-spill-p spool))
         (setf (query-row-spool-pathname spool) pathname
-              (query-row-spool-output-stream spool) stream)))
+              (query-row-spool-output-stream spool) stream))
+      (when (query-row-spool-indexed-p spool)
+        (multiple-value-bind (pathname stream) (open-query-temp-io)
+          (setf (query-row-spool-index-pathname spool) pathname
+                (query-row-spool-index-stream spool) stream
+                (query-row-spool-index-buffer spool) (make-array 8 :element-type '(unsigned-byte 8))))))
     (dolist (row (nreverse (query-row-spool-rows spool)))
-      (query-spill-write-record (query-row-spool-output-stream spool) row))
+      (query-row-spool-write-row spool row))
     (setf (query-row-spool-rows spool) nil
           (query-row-spool-memory-bytes spool) 0))
   spool)
 
-(defun query-row-spool-append (spool row)
+(defun query-row-spool-append (spool row &optional (spill #'query-row-spool-spill) temp-owner)
+  "Retain ROW, using SPILL when the spool first needs a file.
+TEMP-OWNER lets a producer under a different scope append in memory
+without switching scopes. Open and write spill files under TEMP-OWNER."
+  (declare (dynamic-extent spill))
   (when (query-row-spool-sealed-p spool)
     (error "Cannot append to a sealed query row spool"))
-  (let ((row-bytes (unless (or (query-row-spool-output-stream spool)
-                               (query-row-spool-hash-spill-p spool))
-                     (query-spill-record-size row))))
-    (when (and (null (query-row-spool-output-stream spool))
-               (or (query-row-spool-hash-spill-p spool)
-                   (> (+ row-bytes (query-row-spool-memory-bytes spool))
-                      (query-row-spool-memory-limit spool))))
-      (query-row-spool-spill spool))
-    (if (query-row-spool-output-stream spool)
-        (query-spill-write-record (query-row-spool-output-stream spool) row)
-        (progn
-          (push row (query-row-spool-rows spool))
-          (incf (query-row-spool-memory-bytes spool) row-bytes)))
+  (let* ((output (query-row-spool-output-stream spool))
+         (row-bytes (unless (or output (query-row-spool-hash-spill-p spool))
+                      (if (query-row-spool-compact-p spool)
+                          ;; The list cell and index slot coexist during adoption.
+                          (+ 32 (query-spill-value-size row))
+                          (query-spill-record-size row))))
+         (spill-p (and (not output)
+                       (or (query-row-spool-hash-spill-p spool)
+                           (> (+ row-bytes (query-row-spool-memory-bytes spool))
+                              (query-row-spool-memory-limit spool))))))
+    (flet ((append-row ()
+             (when spill-p (funcall spill spool))
+             (if (query-row-spool-output-stream spool)
+                 (query-row-spool-write-row spool row)
+                 (progn
+                   (push row (query-row-spool-rows spool))
+                   (incf (query-row-spool-memory-bytes spool) row-bytes)))))
+      (declare (inline append-row) (dynamic-extent #'append-row))
+      (if (and temp-owner (or output spill-p))
+          (call-with-query-temp-owner temp-owner #'append-row nil)
+          (append-row)))
     (prog1 (query-row-spool-count spool)
       (incf (query-row-spool-count spool)))))
 
@@ -1762,7 +2049,10 @@ both before writing can be interrupted."
     (when (query-row-spool-output-stream spool)
       (finish-query-temp-stream (query-row-spool-output-stream spool) t)
       (setf (query-row-spool-output-stream spool) nil))
-    (setf (query-row-spool-sealed-p spool) t))
+    (when (query-row-spool-index-stream spool)
+      (finish-output (query-row-spool-index-stream spool)))
+    (setf (query-row-spool-compact-output-buffer spool) nil
+          (query-row-spool-sealed-p spool) t))
   spool)
 
 (defun close-query-row-spool (spool)
@@ -1771,6 +2061,16 @@ both before writing can be interrupted."
     (abort-query-temp-stream (query-row-spool-output-stream spool)
                              (query-row-spool-pathname spool))
     (setf (query-row-spool-output-stream spool) nil))
+  (let ((index (query-row-spool-index-stream spool))
+        (pathname (query-row-spool-index-pathname spool)))
+    (when index
+      (abort-query-temp-stream index pathname)
+      (setf (query-row-spool-index-stream spool) nil))
+    (when pathname
+      (delete-query-temp-file pathname)
+      (setf (query-row-spool-index-pathname spool) nil)))
+  (setf (query-row-spool-compact-output-buffer spool) nil
+        (query-row-spool-index-buffer spool) nil)
   (values))
 
 (defmacro with-query-spill-resource
@@ -1792,19 +2092,85 @@ both before writing can be interrupted."
                ,@(when memory-limit-p (list memory-limit)))
      ,@body))
 
+(defun query-scroll-spool-previous-offset (stream)
+  "Find the preceding record from the byte boundary after its footer."
+  (let* ((end (file-position stream))
+         (footer (- end +query-scroll-spool-footer-size+)))
+    (unless (and (>= footer 0) (file-position stream footer))
+      (error "Invalid scroll spill footer position"))
+    (let* ((line (read-line stream nil nil))
+           (start (and line (= (length line) (1- +query-scroll-spool-footer-size+))
+                       (parse-integer line :radix 16 :junk-allowed nil))))
+      (unless (and start (<= 0 start) (< start footer) (file-position stream start))
+        (error "Invalid scroll spill record offset"))
+      start)))
+
+(defun map-query-scroll-spool-range (spool start end function)
+  "Visit cached zero-based rows START through END inclusive, in either direction."
+  (let ((count (query-row-spool-count spool)))
+    (unless (and (query-row-spool-scroll-p spool) (<= 0 start (1- count)) (<= 0 end (1- count)))
+      (error "Scroll spool range is outside cached rows"))
+    (if (query-row-spool-pathname spool)
+        (progn
+          (when (query-row-spool-output-stream spool)
+            (finish-output (query-row-spool-output-stream spool)))
+          (with-query-temp-input (stream (query-row-spool-pathname spool))
+            (labels ((next-record ()
+                       (prog1 (query-spill-read-record stream)
+                         (when (eql (peek-char nil stream nil nil) #\Newline)
+                           (read-char stream))
+                         (let ((footer (read-line stream nil nil)))
+                           (unless (and footer (= (length footer) (1- +query-scroll-spool-footer-size+)))
+                             (error "Invalid scroll spill footer")))))
+                     (prior-record ()
+                       (let ((offset (query-scroll-spool-previous-offset stream)))
+                         (prog1 (query-spill-read-record stream)
+                           (file-position stream offset))))
+                     (visit (reader)
+                       (check-for-interrupts)
+                       (let ((row (funcall reader)))
+                         (when (eq row +query-spill-eof+) (error "Scroll spool ended early"))
+                         row)))
+              (let* ((ascending-p (<= start end))
+                     (boundary (if ascending-p start (1+ start)))
+                     (anchor (query-row-spool-scroll-anchor-index spool))
+                     (index (cond ((<= (abs (- boundary anchor)) (min boundary (- count boundary)))
+                                   (file-position stream (query-row-spool-scroll-anchor-offset spool))
+                                   anchor)
+                                  ((<= boundary (- count boundary)) 0)
+                                  (t (file-position stream :end) count))))
+                (loop repeat (max 0 (- boundary index)) do (visit #'next-record))
+                (loop repeat (max 0 (- index boundary))
+                      do (check-for-interrupts) (query-scroll-spool-previous-offset stream))
+                (loop repeat (1+ (abs (- end start)))
+                      do (funcall function (visit (if ascending-p #'next-record #'prior-record))))
+                (setf (query-row-spool-scroll-anchor-index spool) (if ascending-p (1+ end) end)
+                      (query-row-spool-scroll-anchor-offset spool) (file-position stream))))))
+        (let* ((ascending-p (<= start end))
+               (rows (query-row-spool-rows spool))
+               (first (if ascending-p start (- count start 1))))
+          (loop repeat (1+ (abs (- end start)))
+                for row in (nthcdr first (if ascending-p (reverse rows) rows))
+                do (check-for-interrupts) (funcall function row)))))
+  (values))
+
 (defun map-query-row-spool-prefix (spool callback)
   ;; Snapshot the record count and flush an active writer before reading.  Values
   ;; passed to CALLBACK are borrowed; callers retaining them must copy them.
   ;; Unlike map-query-row-spool, this does not require a sealed spool.
   (let ((count (query-row-spool-count spool)))
     (if (query-row-spool-pathname spool)
-        (progn
+        (let* ((compact-p (query-row-spool-compact-p spool))
+               (buffer (when compact-p (make-query-sort-spill-buffer))))
           (when (query-row-spool-output-stream spool)
             (finish-output (query-row-spool-output-stream spool)))
-          (with-query-temp-input (stream (query-row-spool-pathname spool) nil (query-row-spool-hash-spill-p spool))
+          (with-query-temp-input (stream (query-row-spool-pathname spool)
+                                         compact-p (query-row-spool-hash-spill-p spool))
             (dotimes (index count)
               (check-for-interrupts)
-              (let ((row (query-spill-read-record stream)))
+              (let ((row (if compact-p
+                              (read-query-sort-spill-item stream buffer)
+                              (query-spill-read-record stream))))
                 (when (eq row +query-spill-eof+) (error "Query spool prefix ended early"))
                 (when (eq (funcall callback row index) :stop)
                   (return-from map-query-row-spool-prefix :stop))))))
@@ -1819,13 +2185,18 @@ both before writing can be interrupted."
   (unless (query-row-spool-sealed-p spool)
     (error "Cannot read an unsealed query row spool"))
   (if (query-row-spool-pathname spool)
-      (with-query-temp-input (stream (query-row-spool-pathname spool) nil (query-row-spool-hash-spill-p spool))
-        (loop for index from 0
-              for row = (query-spill-read-record stream)
-              until (eq row +query-spill-eof+)
-              do (when (eq (funcall callback row index) :stop)
-                   (return-from map-query-row-spool :stop)))
-        (values))
+      (let* ((compact-p (query-row-spool-compact-p spool))
+             (buffer (when compact-p (make-query-sort-spill-buffer))))
+        (with-query-temp-input (stream (query-row-spool-pathname spool)
+                                      compact-p (query-row-spool-hash-spill-p spool))
+          (loop for index from 0
+                for row = (if compact-p
+                              (read-query-sort-spill-item stream buffer)
+                              (query-spill-read-record stream))
+                until (eq row +query-spill-eof+)
+                do (when (eq (funcall callback row index) :stop)
+                     (return-from map-query-row-spool :stop)))
+          (values)))
       (loop for row in (reverse (query-row-spool-rows spool))
             for index from 0
             do (when (eq (funcall callback row index) :stop)
@@ -1889,16 +2260,16 @@ both before writing can be interrupted."
   (prog1 (query-match-map-count match-map)
     (incf (query-match-map-count match-map))))
 
-(defun query-match-map-mark (match-map index)
+(defun query-match-map-mark (match-map index &optional (value 1))
   (unless (<= 0 index (1- (query-match-map-count match-map)))
     (error "Query match-map index is out of bounds: ~a" index))
   (if (query-match-map-io-stream match-map)
       (progn
         (file-position (query-match-map-io-stream match-map) index)
-        (write-byte 1 (query-match-map-io-stream match-map))
+        (write-byte value (query-match-map-io-stream match-map))
         (when *statement-resource-usage*
           (incf (statement-resource-usage-spill-written-bytes *statement-resource-usage*))))
-      (setf (aref (query-match-map-bytes match-map) index) 1))
+      (setf (aref (query-match-map-bytes match-map) index) value))
   (values))
 
 (defun query-match-map-finish (match-map)
@@ -1907,19 +2278,22 @@ both before writing can be interrupted."
   (setf (query-match-map-finished-p match-map) t)
   match-map)
 
+(defun query-match-map-byte (match-map index)
+  "Read a cached byte, including while entries are still being appended."
+  (unless (<= 0 index (1- (query-match-map-count match-map)))
+    (error "Query match-map index is out of bounds: ~a" index))
+  (if (query-match-map-io-stream match-map)
+      (let ((stream (query-match-map-io-stream match-map)))
+        (file-position stream index)
+        (prog1 (read-byte stream)
+          (when *statement-resource-usage*
+            (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*)))))
+      (aref (query-match-map-bytes match-map) index)))
+
 (defun query-match-map-matched-p (match-map index)
   (unless (query-match-map-finished-p match-map)
     (error "Cannot read an unfinished query match map"))
-  (unless (<= 0 index (1- (query-match-map-count match-map)))
-    (error "Query match-map index is out of bounds: ~a" index))
-  (= (if (query-match-map-io-stream match-map)
-         (progn
-           (file-position (query-match-map-io-stream match-map) index)
-           (prog1 (read-byte (query-match-map-io-stream match-map))
-             (when *statement-resource-usage*
-               (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*)))))
-         (aref (query-match-map-bytes match-map) index))
-     1))
+  (= 1 (query-match-map-byte match-map index)))
 
 (defun close-query-match-map (match-map)
   "Abort the match-map stream; the file scope retains unresolved ownership."

@@ -1,0 +1,359 @@
+"""Compare lazy VACUUM CPU, peak RSS and Lisp allocation against C PostgreSQL.
+
+Use a manual VACUUM to time the engine shared with autovacuum without measuring
+the scheduler's polling interval. Forced-freeze mode measures aggressive
+freezing and checks that the relation's freeze horizon advances.
+Each case starts with fresh server processes.
+Both disposable servers run with ordinary autovacuum disabled so background
+heap or TOAST jobs cannot change the measured input or WAL interval.
+Resident snapshots and peak RSS cover the Lisp server and the C query backend,
+respectively. The harness measures allocation only for Lisp.
+Optional WAL insert-position samples bracket each vacuum outside the timed
+measurement. They include record framing, padding, and any concurrent WAL
+activity on the disposable server.
+Optional GC CPU readings share the Lisp allocation probe and can include
+collector work immediately before or after the timed operation.
+Optional cluster counters cover the server's persistent processes and threads.
+An optional timed checkpoint separates writes deferred beyond the first VACUUM.
+"""
+
+import argparse
+import contextlib
+from functools import partial
+from pathlib import Path
+import random
+import re
+import runpy
+import shutil
+import socket
+import subprocess
+import tempfile
+
+
+SUPPORT = runpy.run_path(str(Path(__file__).with_name("foreign-key-performance.py")))
+require_test_disk_space = SUPPORT["require_test_disk_space"]
+CASES = ("int4_index", "int8_index", "ascii127_heap", "external_text", "external_bytea")
+SHUFFLED_CASES = {"int4_index_shuffled": "int4_index", "int8_index_shuffled": "int8_index"}
+MULTI_INDEX_CASES = {"int4_multi_index": "int4_index", "int8_multi_index": "int8_index"}
+NETWORK_CASE = "network_multi_index"
+UNSIGNED_INDEX_CASE = "unsigned64_multi_index"
+SEGMENTED_CASES = {"segmented_text": "text", "segmented_bytea": "bytea"}
+RANDOM_BYTEA_CASE = "external_bytea_random"
+ASCII_PAYLOAD = "a" * 127
+EXTERNAL_PAYLOADS = {
+    "external_text": "PgLisp!" * 512,
+    "external_bytea": r"\x" + "007fff01" * 1792,
+}
+EXTERNAL_CASES = (*EXTERNAL_PAYLOADS, RANDOM_BYTEA_CASE)
+
+
+def random_bytea_payload(row):
+    """Make independently varying, reproducible payloads with the bytea control's width."""
+    return r"\x" + random.Random(row).randbytes(7168).hex()
+
+
+def network_row(number):
+    address = f"10.{number >> 16 & 255}.{number >> 8 & 255}.{number & 255}/24"
+    route = f"2001:db8::{number & 65535:x}/64"
+    return f"({number},'{address}','[-1:1]={{{route},NULL,{address}}}')"
+
+
+def unsigned_index_row(number):
+    value = number + ((1 << 63) if number % 4 < 2 else 0)
+    lsn = f"{value >> 32:X}/{value & 0xffffffff:08X}"
+    return f"({number},'{lsn}','{value}','{value}')"
+
+
+def verify_unsigned_index_reaping(connection, survivors, deleted):
+    expected_high = [[str(number)] for number in survivors if number % 4 < 2]
+    expected_low = [[str(number)] for number in survivors if number % 4 >= 2]
+    for column, boundary in (("lsn", "80000000/0"), ("xid", "9223372036854775808"),
+                             ("obj", "9223372036854775808")):
+        assert connection.query(
+            f"SELECT id FROM vacuum_probe WHERE {column} >= '{boundary}' ORDER BY {column}"
+        ) == expected_high
+        assert connection.query(
+            f"SELECT id FROM vacuum_probe WHERE {column} < '{boundary}' ORDER BY {column}"
+        ) == expected_low
+    connection.query("INSERT INTO vacuum_probe VALUES " + ",".join(map(unsigned_index_row, deleted[:2])))
+
+
+def segmented_payload_literal(case, row):
+    payload = "abcde" * 180 + f"{row:05d}"
+    if SEGMENTED_CASES[case] == "bytea":
+        return "'" + r"\x" + payload.encode("ascii").hex() + "'::bytea"
+    return f"'{payload}'"
+
+
+def verify_index_leaf_entries(server, connection, index_name, rows, segments):
+    [[filenode]] = connection.query(f"SELECT pg_relation_filenode('{index_name}'::regclass)")
+    node = int(filenode)
+    output = server.control(f"""
+      (let ((items 0) (segments 0))
+        (dotimes (block (pg::buf-nblocks {node}))
+          (pg::with-buf-read-page (page {node} block)
+            (when (and page (= (pg::btree-page-type page) pg::+btree-page-leaf+))
+              (pg::do-live-page-items (page slot offset size)
+                (incf items)
+                (when (logbitp 15 (pg::validate-btree-leaf-item page offset size))
+                  (incf segments))))))
+        (format t "~%ITEMS=~d SEGMENTS=~d~%" items segments))
+    """)
+    assert f"ITEMS={rows} SEGMENTS={segments}" in output.splitlines(), (index_name, output)
+
+
+def populate(connection, case, rows):
+    definitions = {
+        "int4_index": "id integer PRIMARY KEY",
+        "int8_index": "id bigint PRIMARY KEY",
+        "ascii127_heap": "id integer, payload varchar(127)",
+        "external_text": "id integer PRIMARY KEY, payload text",
+        "external_bytea": "id bigint PRIMARY KEY, payload bytea",
+        NETWORK_CASE: "id integer PRIMARY KEY, address inet, routes inet[]",
+        UNSIGNED_INDEX_CASE: "id integer PRIMARY KEY, lsn pg_lsn, xid xid8, obj oid8",
+        **{case: f"id integer PRIMARY KEY, payload {kind}"
+           for case, kind in SEGMENTED_CASES.items()},
+    }
+    base_case = "external_bytea" if case == RANDOM_BYTEA_CASE else case
+    definition = definitions[SHUFFLED_CASES.get(base_case, MULTI_INDEX_CASES.get(base_case, base_case))]
+    connection.query(f"CREATE TABLE vacuum_probe ({definition}) WITH (autovacuum_enabled = false)")
+    if case in MULTI_INDEX_CASES:
+        connection.query("CREATE INDEX vacuum_mod17 ON vacuum_probe ((id % 17))")
+        connection.query("CREATE INDEX vacuum_mod31 ON vacuum_probe ((id % 31))")
+    if case == NETWORK_CASE:
+        connection.query("CREATE INDEX vacuum_address ON vacuum_probe (address,id)")
+        connection.query("CREATE INDEX vacuum_routes ON vacuum_probe (routes,id)")
+    if case == UNSIGNED_INDEX_CASE:
+        for column in ("lsn", "xid", "obj"):
+            connection.query(f"CREATE UNIQUE INDEX vacuum_{column} ON vacuum_probe ({column})")
+    if case in SEGMENTED_CASES:
+        connection.query("CREATE INDEX vacuum_payload ON vacuum_probe(payload, id)")
+    payload = ""
+    if case == "ascii127_heap":
+        payload = f",'{ASCII_PAYLOAD}'"
+    elif case in EXTERNAL_CASES:
+        connection.query("ALTER TABLE vacuum_probe ALTER COLUMN payload SET STORAGE EXTERNAL")
+        if case in EXTERNAL_PAYLOADS:
+            payload = ",'" + EXTERNAL_PAYLOADS[case] + "'"
+    batch_size = {"external_text": 32, "external_bytea": 8}.get(base_case, 500)
+    ids = range(1, rows + 1)
+    if case in SHUFFLED_CASES:
+        ids = list(ids)
+        random.Random(123811).shuffle(ids)
+    for start in range(0, rows, batch_size):
+        batch = ids[start:start + batch_size]
+        if case == RANDOM_BYTEA_CASE:
+            values = ",".join(f"({number},'{random_bytea_payload(number)}')" for number in batch)
+        elif case == NETWORK_CASE:
+            values = ",".join(map(network_row, batch))
+        elif case == UNSIGNED_INDEX_CASE:
+            values = ",".join(map(unsigned_index_row, batch))
+        elif case in SEGMENTED_CASES:
+            values = ",".join(f"({number},{segmented_payload_literal(case, number)})" for number in batch)
+        else:
+            values = ",".join(f"({number}{payload})" for number in batch)
+        connection.query("INSERT INTO vacuum_probe VALUES " + values)
+
+
+def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_freeze,
+              measure_analyze=False, measure_wal=False, checkpoint_before_vacuum=False,
+              measure_gc=False, measure_io=False, measure_cluster=False, measure_checkpoint=False,
+              delete_layout="alternating"):
+    if delete_layout == "middle":
+        start = max(2, rows // 4 + 1)
+        deleted = range(start, start + rows // 2)
+        delete = f"DELETE FROM vacuum_probe WHERE id BETWEEN {deleted.start} AND {deleted.stop - 1}"
+    else:
+        deleted = range(2, rows + 1, 2)
+        delete = "DELETE FROM vacuum_probe WHERE id % 2 = 0"
+    survivors = [number for number in range(1, rows + 1) if number not in deleted]
+    with contextlib.closing(SUPPORT["Connection"](port)) as connection:
+        assert connection.query("SHOW autovacuum") == [["off"]]
+        pid = server.process.pid if server else int(connection.query("SELECT pg_backend_pid()")[0][0])
+        cluster_pid = None
+        if measure_cluster:
+            cluster_pid = pid if server else int(
+                re.search(r"^PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(), re.M)[1]
+            )
+        measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
+                          capture_allocations=True, capture_gc=measure_gc, capture_io=measure_io,
+                          cluster_pid=cluster_pid)
+        if measure_setup:
+            measure("setup_insert", partial(populate, case=case, rows=rows))
+        else:
+            populate(connection, case, rows)
+        if server and case in SEGMENTED_CASES:
+            verify_index_leaf_entries(server, connection, "vacuum_payload", rows, rows)
+        if measure_setup:
+            measure("setup_delete", delete)
+        else:
+            connection.query(delete)
+        if checkpoint_before_vacuum:
+            connection.query("CHECKPOINT")
+        if freeze:
+            catalog = (
+                "SELECT relfrozenxid, relpages, relallfrozen FROM pg_catalog.pg_class "
+                "WHERE oid = 'vacuum_probe'::regclass"
+            )
+            before = int(connection.query(catalog)[0][0])
+            measure("vacuum_freeze", "VACUUM (FREEZE) public.vacuum_probe", capture_wal=measure_wal)
+            if measure_checkpoint:
+                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+            after, pages, all_frozen = map(int, connection.query(catalog)[0])
+            assert after > before, (case, before, after)
+            assert pages > 0 and all_frozen == pages, (case, pages, all_frozen)
+            if repeat_freeze:
+                measure("vacuum_freeze_repeat", "VACUUM (FREEZE) public.vacuum_probe", capture_wal=measure_wal)
+                repeated, repeat_pages, repeat_frozen = map(int, connection.query(catalog)[0])
+                assert repeated >= after, (case, after, repeated)
+                assert (repeat_pages, repeat_frozen) == (pages, all_frozen), (
+                    case, repeat_pages, repeat_frozen,
+                )
+        else:
+            measure("vacuum", "VACUUM public.vacuum_probe", capture_wal=measure_wal)
+            if measure_checkpoint:
+                measure("checkpoint_after", "CHECKPOINT", capture_wal=measure_wal)
+        if measure_analyze:
+            measure("analyze", "ANALYZE public.vacuum_probe")
+            estimate, analyzed_pages, analyzed_frozen = connection.query(
+                "SELECT reltuples, relpages, relallfrozen FROM pg_catalog.pg_class "
+                "WHERE oid = 'vacuum_probe'::regclass"
+            )[0]
+            assert float(estimate) > 0 and int(analyzed_pages) > 0, (case, estimate, analyzed_pages)
+            if freeze:
+                assert (int(analyzed_pages), int(analyzed_frozen)) == (pages, all_frozen), (
+                    case, analyzed_pages, analyzed_frozen,
+                )
+        assert connection.query("SELECT id FROM vacuum_probe ORDER BY id") == [
+            [str(number)] for number in survivors
+        ]
+        if case == "ascii127_heap":
+            assert connection.query(
+                "SELECT count(*) FROM vacuum_probe "
+                f"WHERE payload IS NULL OR payload <> '{ASCII_PAYLOAD}'"
+            ) == [["0"]]
+        if case == NETWORK_CASE:
+            assert connection.query("SELECT address, routes FROM vacuum_probe WHERE id = 1") == [
+                ["10.0.0.1/24", "[-1:1]={2001:db8::1/64,NULL,10.0.0.1/24}"],
+            ]
+        if case == UNSIGNED_INDEX_CASE:
+            if server:
+                for column in ("lsn", "xid", "obj"):
+                    verify_index_leaf_entries(
+                        server, connection, f"vacuum_{column}", len(survivors), 0,
+                    )
+            verify_unsigned_index_reaping(connection, survivors, deleted)
+        if case in SEGMENTED_CASES:
+            if server:
+                verify_index_leaf_entries(server, connection, "vacuum_payload", len(survivors), len(survivors))
+            for number, expected in ((survivors[0], [[str(survivors[0])]]), (deleted[0], [])):
+                assert connection.query(
+                    "SELECT id FROM vacuum_probe WHERE payload = " + segmented_payload_literal(case, number)
+                ) == expected
+        if case in EXTERNAL_CASES:
+            toast = connection.query(
+                "SELECT pg_relation_size(t.oid), t.relpages, t.relallfrozen FROM pg_catalog.pg_class p "
+                "JOIN pg_catalog.pg_class t ON t.oid = p.reltoastrelid "
+                "WHERE p.oid = 'vacuum_probe'::regclass"
+            )
+            size, toast_pages, toast_frozen = map(int, toast[0])
+            assert size > 0, (case, toast)
+            if freeze:
+                assert toast_pages > 0 and toast_frozen == toast_pages, (case, toast)
+            if case == RANDOM_BYTEA_CASE:
+                probe_rows = sorted({survivors[0], survivors[-1]})
+                assert connection.query(
+                    f"SELECT payload FROM vacuum_probe WHERE id IN ({survivors[0]}, {survivors[-1]}) ORDER BY id"
+                ) == [[random_bytea_payload(row)] for row in probe_rows]
+            else:
+                assert connection.query("SELECT payload FROM vacuum_probe WHERE id = 1") == [
+                    [EXTERNAL_PAYLOADS[case]]
+                ]
+
+
+def benchmark_c(binaries, **workload):
+    require_test_disk_space(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(prefix="pg-vacuum-reference-") as root:
+        data = Path(root) / "data"
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        subprocess.run([binaries / "initdb", "-A", "trust", "-U", "postgres", "-D", data],
+                       check=True, stdout=subprocess.DEVNULL)
+        pg_ctl = [binaries / "pg_ctl", "-w", "-D", data]
+        subprocess.run(pg_ctl + ["-l", Path(root) / "postgres.log", "-o",
+                                 f"-p {port} -h 127.0.0.1 -c autovacuum=off", "start"],
+                       check=True, stdout=subprocess.DEVNULL)
+        try:
+            benchmark(port, None, **workload)
+        finally:
+            subprocess.run(pg_ctl + ["stop", "-m", "fast"], check=True, stdout=subprocess.DEVNULL)
+
+
+def benchmark_lisp(**workload):
+    server = SUPPORT["OwnedLisp"](parameters=(("autovacuum", "off"),))
+    try:
+        server.start()
+        benchmark(server.port, server, **workload)
+    finally:
+        server.stop()
+        shutil.rmtree(server.root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres-bin", type=Path, required=True)
+    parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--rows", type=int, default=20_000)
+    parser.add_argument("--delete-layout", choices=("alternating", "middle"), default="alternating",
+                        help="delete alternating IDs or a contiguous middle range of IDs")
+    parser.add_argument("--case", choices=(*CASES, *SHUFFLED_CASES, *MULTI_INDEX_CASES,
+                                          RANDOM_BYTEA_CASE, NETWORK_CASE, UNSIGNED_INDEX_CASE,
+                                          *SEGMENTED_CASES),
+                        action="append")
+    parser.add_argument("--engine", choices=("both", "c", "lisp"), default="both")
+    parser.add_argument("--measure-setup", action="store_true",
+                        help="report insertion and deletion phases in addition to VACUUM")
+    parser.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
+    parser.add_argument("--measure-wal", action="store_true",
+                        help="report WAL insert-position advance for each vacuum phase")
+    parser.add_argument("--measure-gc", action="store_true",
+                        help="report Lisp GC CPU alongside total CPU and allocation")
+    parser.add_argument("--measure-io", action="store_true",
+                        help="report per-process Linux I/O counters for each measured phase")
+    parser.add_argument("--measure-cluster", action="store_true",
+                        help="also report CPU and optional I/O for persistent server processes")
+    parser.add_argument("--measure-checkpoint", action="store_true",
+                        help="report a separate CHECKPOINT immediately after the first VACUUM")
+    parser.add_argument("--checkpoint-before-vacuum", action="store_true",
+                        help="checkpoint after deletion and before the first timed vacuum")
+    parser.add_argument("--repeat-freeze", action="store_true",
+                        help="also measure FREEZE on the already-frozen relation")
+    parser.add_argument("--measure-analyze", action="store_true",
+                        help="report a separate ANALYZE phase after VACUUM")
+    args = parser.parse_args()
+    if args.samples < 1 or args.rows < 2:
+        parser.error("require positive samples and at least two rows")
+    if args.repeat_freeze and not args.freeze:
+        parser.error("--repeat-freeze requires --freeze")
+    for case in args.case or CASES:
+        for sample in range(1, args.samples + 1):
+            workload = dict(case=case, rows=args.rows, sample=sample, measure_setup=args.measure_setup,
+                            freeze=args.freeze, repeat_freeze=args.repeat_freeze,
+                            measure_analyze=args.measure_analyze, measure_wal=args.measure_wal,
+                            checkpoint_before_vacuum=args.checkpoint_before_vacuum,
+                            measure_gc=args.measure_gc, measure_io=args.measure_io,
+                            measure_cluster=args.measure_cluster, measure_checkpoint=args.measure_checkpoint,
+                            delete_layout=args.delete_layout)
+            engines = ("c", "lisp") if sample % 2 else ("lisp", "c")
+            for engine in engines:
+                if args.engine not in ("both", engine):
+                    continue
+                if engine == "c":
+                    benchmark_c(args.postgres_bin.resolve(), **workload)
+                else:
+                    benchmark_lisp(**workload)
+
+
+if __name__ == "__main__":
+    main()

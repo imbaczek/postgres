@@ -484,6 +484,7 @@ live promotion notifies them after releasing its fence. NIL notifies immediately
     (wal-refresh-logical-capture-slot-mirror-under-wal-lock))
   (setf *physical-recovery-state* nil *physical-recovery-failed-p* nil
         *physical-replay-seen-relfilenodes* nil)
+  (migrate-legacy-constraint-oids)
   (wal-report-installed-resource-capacity)
   (wal-note-primary-ready)
   (if publication

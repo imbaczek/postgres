@@ -23,49 +23,59 @@
   (let ((types (scalar-builtin-argument-types builtin))
         (policy (scalar-builtin-implicit-arguments-p builtin)))
     (and (= (length arguments) (length types))
+         (or (not (eq policy :array-comparison))
+             (some #'in-unknown-constant-p arguments)
+             (eq (expr-type (first arguments)) (expr-type (second arguments))))
          (loop for argument in arguments for type in types for position from 0
                always (cond ((eq policy :admin) (admin-arg-coercible-p argument type))
                             ((and (eq policy :sequence) (zerop position))
-                             (eq (expr-type argument) :text))
+                             (if (in-unknown-constant-p argument)
+                                  (eq type :regclass)
+                                  (or (eq (expr-type argument) type)
+                                   (and (eq type :regclass)
+                                        (eq (first argument) :const)
+                                        (get-properties (cddr argument)
+                                          '(:view-sequence-oid :view-nonsequence-oid
+                                            :view-missing-regclass-oid))))))
                             ((eq policy :identity) (or (eq type :any) (eq (expr-type argument) type)))
                             ((in-unknown-constant-p argument) t)
-                            ((eq type :anyelement) t)
-                            ((eq type :anyarray)
+                            ((member type '(:any :anyelement :anycompatible)) t)
+                            ((eq type :anynonarray)
+                             (let ((input-type (expr-type argument)))
+                               (not (or (member input-type '(:int2vector :oidvector))
+                                        (sql-array-element-type input-type)))))
+                            ((member type '(:anyarray :anycompatiblearray))
                              (or (eq (expr-type argument) :int2vector)
+                                 (and (eq (expr-type argument) :oidvector)
+                                      (or (member policy '(:array-shape :array-comparison :array-search))
+                                          (eq (scalar-builtin-result-type builtin) :anyelement)))
                                  (sql-array-element-type (expr-type argument))))
                             (policy (sql-implicit-coercion-p (expr-type argument) type))
                             (t (eq (expr-type argument) type)))))))
 
 (declaim (inline resolve-callable-candidate))
 
-(defun resolve-callable-candidate (name candidates arguments score-candidate)
-  "Select the highest-ranked callable. A NIL score means the signature is inapplicable."
-  (declare (dynamic-extent score-candidate))
-  (let ((best nil) (best-score -1) (tied-p nil))
-    (dolist (candidate candidates)
-      (let ((score (funcall score-candidate candidate)))
-        (when score
-          (cond ((or (null best) (> score best-score)) (setf best candidate best-score score tied-p nil))
-                ((= score best-score) (setf tied-p t))))))
-    (cond ((not best)
-           (ereport "42883" "function ~a(~a) does not exist" name (call-signature arguments)))
-          (tied-p
-           (ereport "42725" "function ~a(~a) is not unique" name (call-signature arguments)))
-          (t best))))
+(defun select-ranked-callable (name candidates arguments &optional argument-names procedure-p missing-hint)
+  "Return the unique winning candidate or report the corresponding lookup error."
+  (cond ((null candidates)
+         (ereport "42883" "~:[function~;procedure~] ~a(~a) does not exist"
+                  procedure-p name (call-signature arguments argument-names)
+                  :hint missing-hint))
+        ((rest candidates)
+         (ereport "42725" "~:[function~;procedure~] ~a(~a) is not unique"
+                  procedure-p name (call-signature arguments argument-names)
+                  :hint (when procedure-p "You might need to add explicit type casts.")))
+        (t (first candidates))))
 
 (defun resolve-scalar-builtin (name candidates arguments)
-  "Rank by exact matches, then prefer text for unknown arguments."
-  (let ((substring-p (string= name "substring")))
-    (resolve-callable-candidate
-     name candidates arguments
-     (lambda (candidate)
-       (when (scalar-builtin-match-p candidate arguments)
-         (let ((types (scalar-builtin-argument-types candidate)))
-           (loop for argument in arguments for type in types for position from 0
-                 sum (cond ((in-unknown-constant-p argument)
-                            (if (and (or substring-p (zerop position)) (eq type :text)) 1 0))
-                           ((eq (expr-type argument) type) 4)
-                           (t 0)))))))))
+  "Resolve viable native signatures using the shared callable ranking."
+  (let ((viable (if (rest candidates)
+                    (remove-if-not (lambda (candidate) (scalar-builtin-match-p candidate arguments))
+                                   candidates)
+                    (and candidates (scalar-builtin-match-p (first candidates) arguments) candidates))))
+    (select-ranked-callable
+     name (rank-routine-input-candidates viable arguments #'scalar-builtin-argument-types #'scalar-builtin-p)
+     arguments)))
 
 (defun coerce-scalar-builtin-argument (argument type)
   "Coerce a resolved input, retaining the concrete type for polymorphic arrays."
@@ -80,41 +90,170 @@
      (coerce-numeric-expression-to-oid argument))
     (t (coerce-common-expression argument type))))
 
-(defun analyze-scalar-builtin (name candidates arguments decorated-p)
-  "Resolve a scalar signature and apply its constant coercion policy.
-Use :ALWAYS for signatures whose unknown inputs already used runtime casts."
+(defun catalog-vector-as-array (input)
+  "Adapt catalog vectors to array expressions while retaining their zero lower bound."
+  (case (expr-type input)
+    (:int2vector (list :cast input :type :int2-array :typmod -1))
+    (:oidvector (list :cast input :type :oid-array :typmod -1))
+    (otherwise input)))
+
+(defun array-comparison-input-type (arguments)
+  "Resolve the shared concrete type of two anyarray inputs."
+  (let ((known (find-if-not #'in-unknown-constant-p arguments)))
+    (unless known
+      (ereport "42804" "could not determine polymorphic type because input has type unknown"))
+    (expr-type known)))
+
+(defun coerce-array-comparison-inputs (arguments)
+  "Coerce unknowns to the concrete argument type, retaining catalog vector bounds."
+  (if *defer-function-constant-coercion-p*
+      arguments
+      (let ((type (array-comparison-input-type arguments)))
+        (mapcar (lambda (argument)
+                  (catalog-vector-as-array (coerce-in-constant argument type)))
+                arguments))))
+
+(defun eval-native-array-comparison (call arguments &optional operator)
+  "Apply array comparison after enforcing its element-type and collation rules."
+  (destructuring-bind (left right) arguments
+    (let ((equality-p (member operator '("=" "<>") :test #'equal)))
+      (when equality-p
+        (return-from eval-native-array-comparison
+          (sql-array-equality left right operator (getf (cdddr call) :indeterminate-collation-p))))
+      (unless operator
+        (check-sql-array-ordering left right))
+      (when (getf (cdddr call) :indeterminate-collation-p)
+        (check-indeterminate-array-ordering left right (or operator "<")))
+      (if operator (sql-compare operator left right) (signum (compare-3way left right))))))
+
+(defun array-search-input-types (name arguments)
+  "Resolve a compatible array and its scalar operands in call order."
+  (destructuring-bind (array needle &optional third) arguments
+    (let* ((replacement-p (string= name "array_replace"))
+           (array-type (expr-type array))
+           (element (case array-type
+                      (:int2vector :int2)
+                      (:oidvector :oid)
+                      (otherwise (sql-array-element-type array-type))))
+           (operands (append (when element (list (list :col 0 :type element :typmod -1)))
+                             (list needle)
+                             (when replacement-p (list third))))
+           (type (handler-case (common-expression-type operands name)
+                   (pg-error (condition)
+                     (if (member (pg-error-sqlstate condition) '("42804" "42846") :test #'equal)
+                         (ereport "42883" "function ~a(~a) does not exist" name (call-signature arguments))
+                         (error condition))))))
+      (list* (or (sql-array-type type)
+                 (ereport "42704" "could not find array type for data type ~a"
+                          (sql-format-type-name type -1)))
+             type (when third (list (if replacement-p type :int4)))))))
+
+(defun coerce-array-search-inputs (name arguments)
+  (destructuring-bind (array needle &optional last-argument) arguments
+    (destructuring-bind (array-type element-type &optional last-type) (array-search-input-types name arguments)
+      (list* (coerce-common-expression (catalog-vector-as-array array) array-type)
+             (coerce-common-expression needle element-type)
+             (when last-argument
+               (list (if (string= name "array_replace")
+                         (coerce-common-expression last-argument element-type)
+                         (coerce-scalar-builtin-argument last-argument last-type))))))))
+
+(defun analyze-scalar-builtin (name candidates arguments decorated-p &optional raw-call)
+  "Resolve a scalar signature and apply its constant coercion policy."
   (when (and (scalar-builtin-iterator (first candidates))
-             (eq (scalar-builtin-result-type (first candidates)) :text)
+             (atom (scalar-builtin-result-type (first candidates)))
              (or (not *select-set-functions-allowed-p*) *inside-aggregate-input-p*
                  (some #'analyzed-expression-contains-set-p arguments)))
-    (ereport "0A000" "set-returning functions are not allowed in this context"))
+    (ereport "0A000" "~a"
+              (if *analyzing-call-arguments-p*
+                  "set-returning functions are not allowed in CALL arguments"
+                  "set-returning functions are not allowed in this context")))
   (let* ((builtin (resolve-scalar-builtin name candidates arguments))
+         (name (or (scalar-builtin-name builtin) name))
          (*defer-function-constant-coercion-p*
            (ecase (scalar-builtin-defer-decorated-coercion-p builtin)
              ((t) decorated-p)
-             ((nil) *defer-function-constant-coercion-p*)
-             (:always t))))
+             ((nil) *defer-function-constant-coercion-p*))))
     (let ((inputs
             (case (scalar-builtin-implicit-arguments-p builtin)
               ((:admin :identity) arguments)
+              (:array-comparison (coerce-array-comparison-inputs arguments))
+               (:array-search (coerce-array-search-inputs name arguments))
               (:sequence (coerce-sequence-builtin-arguments arguments
                                                             (scalar-builtin-argument-types builtin)))
               (otherwise
                (mapcar #'coerce-scalar-builtin-argument arguments
                        (scalar-builtin-argument-types builtin)))))
-          (result (scalar-builtin-result-type builtin)))
+          (result (scalar-builtin-result-type builtin))
+          (signature (scalar-builtin-canonical-signature builtin)))
+      (when (scalar-builtin-omitted-defaults builtin)
+        (setf inputs (append inputs
+                             (mapcar #'analyze-routine-argument-default
+                                     (scalar-builtin-omitted-defaults builtin)))))
       (cond
         ((scalar-builtin-iterator builtin)
          (if (consp result)
              (progn (check-record-set-call-context)
                     (make-record-set-call builtin inputs))
-             (list :set-func name inputs :type result :typmod -1)))
-        ;; Preserve the allocation-free evaluator and the stored expression shape.
-        ((eq (scalar-builtin-evaluator builtin) 'sql-array-length)
+             (if (eq result :anyelement)
+                  (let ((array (catalog-vector-as-array (first inputs))))
+                    (inherit-expression-collation
+                     (list :set-func name (list array)
+                           :type (sql-array-element-type (expr-type array)) :typmod -1
+                            :builtin-argument-types signature)
+                     inputs))
+                  (inherit-expression-collation
+                   (list :set-func name inputs :type result :typmod -1
+                          :builtin-argument-types signature) inputs))))
+        ((eq (scalar-builtin-implicit-arguments-p builtin) :array-comparison)
+         (list :func name inputs :type result :typmod -1 :builtin-argument-types signature
+               :indeterminate-collation-p
+               (and (not decorated-p)
+                    (eql (scalar-comparison-collation (first arguments) (second arguments) inputs) 0))))
+        ((eq (scalar-builtin-implicit-arguments-p builtin) :array-search)
+         (let* ((array-result-p (eq result :anycompatiblearray))
+                (collation (if (string= name "array_replace")
+                               (merge-expression-collations inputs)
+                               (scalar-comparison-collation (first arguments) (second arguments) inputs)))
+                (node (list :func name inputs :type (if array-result-p (expr-type (first inputs)) result)
+                            :typmod -1 :builtin-argument-types signature
+                            :indeterminate-collation-p (eql collation 0))))
+           (if array-result-p (inherit-expression-collation node inputs) node)))
+        ;; The short form has no signature slot for binding an alias.
+        ((and (eq (scalar-builtin-evaluator builtin) 'sql-array-length)
+              (or (null raw-call) (equal (second raw-call) name)))
          (list :array-length (first inputs) (second inputs) :type result :typmod -1))
         ((consp result)
-         (list :func name inputs :type :record :typmod -1 :fields (scalar-builtin-record-fields builtin)))
-        (t (list :func name inputs :type result :typmod -1))))))
+         (list :func name inputs :type :record :typmod -1
+                :builtin-argument-types signature
+                :fields (scalar-builtin-record-fields builtin)))
+        ((equal (scalar-builtin-evaluator builtin) '(:call eval-sql-regexp-like))
+         (list :func name inputs :type result :typmod -1 :builtin-argument-types signature
+               :indeterminate-collation-p
+               (and (not (or decorated-p (getf (cdddr raw-call) :call-filter)
+                             (and raw-call (eq raw-call *scalar-call-before-over-check*))))
+                    (eql (merge-expression-collations inputs) 0))))
+        ((member (scalar-builtin-evaluator builtin)
+                 '((:call eval-sql-regex-substring) sql-similar-substring
+                   (:call eval-sql-text-position) (:call eval-sql-starts-with))
+                 :test #'equal)
+         ;; Preserve the chosen SUBSTRING overload and record input collation
+         ;; conflicts for the searches that check them at execution.
+         (inherit-expression-collation
+          (list :func name inputs :type result :typmod -1
+                :builtin-argument-types signature
+                :indeterminate-collation-p
+                (and (member (scalar-builtin-evaluator builtin)
+                             '((:call eval-sql-regex-substring) (:call eval-sql-text-position)
+                               (:call eval-sql-starts-with))
+                             :test #'equal)
+                     (eql (scalar-comparison-collation
+                           (first arguments) (second arguments) inputs) 0)))
+          inputs))
+        (t (inherit-expression-collation
+            (list :func name inputs :type result :typmod -1
+                   :builtin-argument-types signature)
+             inputs))))))
 
 (defun check-json-conversion-input (argument)
   "Keep the concrete SQL type for polymorphic JSON conversion."
@@ -193,16 +332,20 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
                                  stream)
                    (setf printed t)))))))
 
-(defun analyze-minmax-function (name arguments)
-  "Coerce GREATEST and LEAST inputs to a common, orderable type."
-  (let* ((type (common-expression-type arguments (string-upcase name)))
-         (coerced (mapcar (lambda (argument) (coerce-common-expression argument type))
-                          arguments)))
-    (when (analyzed-expression-contains-set-p arguments)
-      (ereport "0A000" "set-returning functions are not allowed in ~a" (string-upcase name)))
-    (when (member type '(:json :json-array))
-      (json-equality-or-order-error type t))
-    (list :func name coerced :type type :typmod (common-expression-typmod coerced))))
+(defun analyze-minmax-function (name inputs scope)
+  "Choose a common, orderable type for GREATEST and LEAST, including bare parameters."
+  (let* ((context (string-upcase name))
+         (arguments (mapcar (lambda (input) (analyze-common-type-input input scope t))
+                            inputs)))
+    (multiple-value-bind (coerced type)
+        (coerce-common-type-inputs inputs arguments scope context)
+      (when (analyzed-expression-contains-set-p arguments)
+        (ereport "0A000" "set-returning functions are not allowed in ~a" context))
+      (when (member type '(:json :json-array))
+        (json-equality-or-order-error type t))
+      (inherit-expression-collation
+       (list :func name coerced :type type :typmod (common-expression-typmod coerced))
+       coerced))))
 
 (defun sql-minmax (better-p arguments)
   "Select an extremum, ignoring NULL unless every input is NULL."
@@ -211,6 +354,367 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
       (unless (eq value +null+)
         (when (or (eq result +null+) (funcall better-p (compare-3way value result)))
           (setf result value))))))
+
+(defparameter +sql-extract-units+
+  '((:hour "h" "hour" "hours" "hr" "hrs")
+    (:minute "m" "min" "mins" "minute" "minutes" "mm")
+    (:second "s" "sec" "second" "seconds" "secs")
+    (:millisecond "ms" "msec" "msecs" "millisecon" "msecond" "mseconds")
+    (:microsecond "us" "usec" "usecs" "microsecon" "usecond" "useconds")
+    (:epoch "epoch")
+    (:timezone "timezone")
+    (:timezone-hour "timezone_h")
+    (:timezone-minute "timezone_m")
+    (:century "c" "cent" "centuries" "century")
+    (:day "d" "day" "days")
+    (:decade "dec" "decade" "decades" "decs")
+    (:millennium "mil" "millennia" "millennium" "mils")
+    (:month "mon" "mons" "month" "months")
+    (:quarter "qtr" "quarter")
+    (:week "w" "week" "weeks")
+    (:year "y" "year" "years" "yr" "yrs")
+    (:dow "dow") (:doy "doy") (:isodow "isodow") (:isoyear "isoyear")
+    (:julian "j" "jd" "julian")))
+
+(defun sql-extract-unit (name type)
+  "Resolve a lowercase date token using PostgreSQL's ten-character unit keys."
+  (let ((key (subseq name 0 (min 10 (length name)))))
+    (or (first (find-if (lambda (entry) (member key (rest entry) :test #'string=))
+                        +sql-extract-units+))
+        (ereport "22023" "unit ~s not recognized for type ~a" name type))))
+
+(defun sql-extract-iso-week (julian)
+  "Return the ISO week number and astronomical week-year."
+  (let* ((thursday (+ julian (- 3 (mod julian 7))))
+         (year (sql-julian-to-date thursday)))
+    (values (1+ (floor (- thursday (sql-date-to-julian year 1 1)) 7)) year)))
+
+(defun sql-extract-calendar-component (unit julian)
+  "Return a date or timestamp calendar component using PostgreSQL's BC numbering."
+  (multiple-value-bind (year month day) (sql-julian-to-date julian)
+    (make-sql-decimal
+     (ecase unit
+       (:day day)
+       (:month month)
+       (:quarter (1+ (floor (1- month) 3)))
+       (:week (sql-extract-iso-week julian))
+       (:year (if (plusp year) year (1- year)))
+       (:decade (if (minusp year) (- (truncate (- 9 year) 10)) (truncate year 10)))
+       (:century (if (plusp year) (ceiling year 100) (- (ceiling (- 1 year) 100))))
+       (:millennium (if (plusp year) (ceiling year 1000) (- (ceiling (- 1 year) 1000))))
+       (:julian julian)
+       (:isoyear (let ((week-year (nth-value 1 (sql-extract-iso-week julian))))
+                   (if (plusp week-year) week-year (1- week-year))))
+       (:dow (mod (1+ julian) 7))
+       (:isodow (1+ (mod julian 7)))
+       (:doy (1+ (- julian (sql-date-to-julian year 1 1))))
+       (:epoch (* (- julian (sql-date-to-julian 1970 1 1)) 86400)))
+     0)))
+
+(defun sql-extract-date-field (field date)
+  "Return a calendar field as an exact numeric, using PostgreSQL's BC numbering."
+  (let* ((name (string-downcase field))
+         (unit (sql-extract-unit name "date"))
+         (oscillating-p (member unit '(:day :month :quarter :week :dow :isodow :doy))))
+    (unless (or oscillating-p
+                (member unit '(:year :decade :century :millennium :julian :isoyear :epoch)))
+      (ereport "0A000" "unit ~s not supported for type date" name))
+    (when (or (= date +int4-min+) (= date +int4-max+))
+      (return-from sql-extract-date-field
+        (cond (oscillating-p +null+)
+              ((minusp date) :numeric-negative-infinity)
+              (t :numeric-positive-infinity))))
+    (sql-extract-calendar-component unit (+ date +postgres-epoch-julian-day+))))
+
+(defun sql-extract-interval-field (field interval)
+  "Extract signed interval fields without converting months or days into clock time."
+  (let* ((name (string-downcase field))
+         (unit (sql-extract-unit name "interval"))
+         (oscillating-p (member unit '(:second :microsecond :millisecond :minute :week :month :quarter)))
+         (infinity (sql-interval-infinity-sign interval)))
+    (unless (or oscillating-p
+                (member unit '(:hour :day :year :decade :century :millennium :epoch)))
+      (ereport "0A000" "unit ~s not supported for type interval" name))
+    (when infinity
+      (return-from sql-extract-interval-field
+        (cond (oscillating-p +null+)
+              ((minusp infinity) :numeric-negative-infinity)
+              (t :numeric-positive-infinity))))
+    (let* ((months (sql-interval-months interval))
+           (days (sql-interval-days interval))
+           (clock (sql-interval-microseconds interval))
+           (seconds (rem clock 60000000)))
+      (multiple-value-bind (years remaining-months) (truncate months 12)
+        (case unit
+          (:second (make-sql-decimal seconds 6))
+          (:millisecond (make-sql-decimal seconds 3))
+          (:epoch
+           ;; PostgreSQL uses 365.25 days for whole years and 30 for remaining months.
+           (make-sql-decimal (+ clock (* (+ (* years 1461)
+                                            (* remaining-months 120)
+                                            (* days 4))
+                                         21600000000))
+                             6))
+          (otherwise
+           (make-sql-decimal
+            (ecase unit
+              (:microsecond seconds)
+              (:minute (rem (truncate clock 60000000) 60))
+              (:hour (truncate clock 3600000000))
+              (:day days)
+              (:week (truncate days 7))
+              (:month remaining-months)
+              (:quarter
+               ;; C negates the month field as int32 before taking its remainder.
+               (if (= months +int4-min+)
+                   (- (1+ (truncate remaining-months 3)))
+                   (* (if (minusp months) -1 1)
+                      (1+ (truncate (abs remaining-months) 3)))))
+              (:year years)
+              (:decade (truncate years 10))
+              (:century (truncate years 100))
+              (:millennium (truncate years 1000)))
+            0)))))))
+
+(defun sql-extract-timestamp-field (field timestamp zoned-p)
+  "Extract calendar and clock fields in the session zone, and epoch on the UTC timeline."
+  (let* ((name (string-downcase field))
+         (type (if zoned-p "timestamp with time zone" "timestamp without time zone"))
+         (unit (sql-extract-unit name type))
+         (clock-p (member unit '(:hour :minute :second :millisecond :microsecond)))
+         (zone-p (member unit '(:timezone :timezone-hour :timezone-minute)))
+         (calendar-p (member unit '(:day :month :quarter :week :dow :isodow :doy)))
+         (monotonic-p (member unit '(:year :decade :century :millennium :julian :isoyear :epoch)))
+         (infinite-p (or (= timestamp +int8-min+) (= timestamp +int8-max+))))
+    (unless (or clock-p calendar-p monotonic-p (and zone-p (or zoned-p infinite-p)))
+      (ereport "0A000" "unit ~s not supported for type ~a" name type))
+    (when infinite-p
+      (return-from sql-extract-timestamp-field
+        (cond ((not monotonic-p) +null+)
+              ((minusp timestamp) :numeric-negative-infinity)
+              (t :numeric-positive-infinity))))
+    (let ((unix-microseconds (+ timestamp 946684800000000)))
+      (when (eq unit :epoch)
+        (return-from sql-extract-timestamp-field
+          (if (< unix-microseconds +int8-max+)
+              (make-sql-decimal unix-microseconds 6)
+              ;; C selects the numeric division scale first, then rounds to six places.
+              (sql-numeric-round-or-trunc
+               (sql-numeric-division (make-sql-decimal unix-microseconds 0)
+                                     (make-sql-decimal 1000000 0))
+               6 t))))
+      (let ((offset (if zoned-p
+                        (sql-timezone-offset-at (sql-session-timezone) (floor unix-microseconds 1000000))
+                        0)))
+        (multiple-value-bind (days clock)
+            (floor (+ timestamp (* offset 1000000)) +sql-microseconds-per-day+)
+          (let ((julian (+ days +postgres-epoch-julian-day+)))
+            (cond ((or clock-p zone-p) (sql-extract-clock-component unit clock (- offset)))
+                  ((eq unit :julian)
+                   (sql-numeric-arithmetic "+"
+                                          (make-sql-decimal julian 0)
+                                          (sql-numeric-division (make-sql-decimal clock 0)
+                                                                (make-sql-decimal +sql-microseconds-per-day+ 0))))
+                  (t (sql-extract-calendar-component unit julian)))))))))
+
+(defun sql-timezone-signed-int32 (value)
+  "Wrap a time-zone displacement as PostgreSQL's C int."
+  (- (ldb (byte 32 0) (+ value (ash 1 31))) (ash 1 31)))
+
+(defun sql-timezone-interval-displacement (interval sign)
+  "Read PostgreSQL's whole-second displacement from a finite clock-only interval."
+  (cond ((sql-interval-infinity-sign interval)
+         (ereport "22023" "interval time zone ~s must be finite" (value->text interval :interval)))
+        ((or (not (zerop (sql-interval-months interval))) (not (zerop (sql-interval-days interval))))
+         (ereport "22023" "interval time zone ~s must not include months or days"
+                  (value->text interval :interval))))
+  (sql-timezone-signed-int32 (* sign (truncate (sql-interval-microseconds interval) 1000000))))
+
+(defun sql-timezone-named-offset (name second instant-p)
+  "Resolve a zone or abbreviation at a Unix instant or local wall-clock second."
+  (let ((session-zone (sql-session-timezone)))
+    (or (and name (sql-decode-timezone-abbreviation name session-zone second instant-p))
+        (let ((zone (if name
+                        (or (ignore-errors (sql-load-timezone name))
+                            (let ((rules (ignore-errors (sql-parse-tzif-footer (string-upcase name) t))))
+                              (when rules
+                                (make-sql-timezone #() #() (vector (first rules)) #() nil rules nil)))
+                            (ereport "22023" "time zone ~s not recognized" name))
+                        session-zone)))
+          (if instant-p (sql-timezone-offset-at zone second)
+              (- second (sql-timezone-resolve-local zone second)))))))
+
+(defun eval-sql-timezone (call values)
+  "Convert between wall time and an instant using the types of the bound signature."
+  (let* ((local-p (null (rest values)))
+         (value (if local-p (first values) (second values)))
+         (inputs (third call))
+         (type (expr-type (if local-p (first inputs) (second inputs))))
+         (zone (unless local-p (first values))))
+    (when (eq type :timetz)
+      (let* ((second (floor (sql-session-unix-microseconds) 1000000))
+             (name (if (and local-p *backend*) (sql-setting-value "timezone") zone))
+             (west (if (sql-interval-p zone)
+                       (sql-timezone-interval-displacement zone -1)
+                       (- (sql-timezone-named-offset name second t))))
+             (shift (sql-timezone-signed-int32 (- (sql-timetz-zone-west value) west))))
+        (return-from eval-sql-timezone
+          (make-sql-timetz (mod (+ (sql-timetz-microseconds value) (* shift 1000000))
+                                +sql-microseconds-per-day+)
+                           west))))
+    (when (or (= value +int8-min+) (= value +int8-max+))
+      (return-from eval-sql-timezone value))
+    (let* ((wall-p (eq type :timestamp))
+           (displacement
+             (if (sql-interval-p zone)
+                 (sql-timezone-interval-displacement zone (if wall-p 1 -1))
+                 (let* ((second (+ 946684800 (floor value 1000000)))
+                        (offset (sql-timezone-named-offset zone second (not wall-p))))
+                   (if wall-p offset (- offset)))))
+           (result (- value (* displacement 1000000))))
+      (unless (<= -211813488000000000 result 9223371331199999999)
+        (ereport "22008" "timestamp out of range"))
+      result)))
+
+(defun eval-sql-pg-typeof (call values)
+  "Return the analyzed argument type, including the UNKNOWNOID of undecorated literals."
+  (declare (ignore values))
+  (let ((argument (first (third call))))
+    (sql-native-signature-type-oid
+     (if (in-unknown-constant-p argument) :unknown (expr-type argument)))))
+
+(defun eval-sql-pg-collation-for (call values)
+  "Report the input expression's collation after evaluating the argument."
+  (declare (ignore values))
+  (let* ((argument (first (third call)))
+         (type (expr-type argument)))
+    (multiple-value-bind (oid explicit-p) (expr-collation argument)
+      (cond
+        ((and (in-unknown-constant-p argument) (not explicit-p)) +null+)
+        ((zerop (sql-type-collation-oid type))
+         (ereport "42804" "collations are not supported by type ~a"
+                  (sql-type-display-name type)))
+        (t (sql-collation-display-name oid))))))
+
+(defun eval-sql-extract (call values)
+  "Dispatch on the analyzed source type because dates and times both use integers."
+  (destructuring-bind (field source) values
+    (ecase (expr-type (second (third call)))
+      (:date (sql-extract-date-field field source))
+      (:interval (sql-extract-interval-field field source))
+      (:timestamp (sql-extract-timestamp-field field source nil))
+      (:timestamptz (sql-extract-timestamp-field field source t))
+      ((:time :timetz) (sql-extract-clock-field field source)))))
+
+(defun sql-extract-clock-component (unit clock zone)
+  "Return a clock or zone component from microseconds and seconds west of UTC."
+  (ecase unit
+    (:hour (make-sql-decimal (truncate clock 3600000000) 0))
+    (:minute (make-sql-decimal (rem (truncate clock 60000000) 60) 0))
+    (:second (make-sql-decimal (rem clock 60000000) 6))
+    (:millisecond (make-sql-decimal (rem clock 60000000) 3))
+    (:microsecond (make-sql-decimal (rem clock 60000000) 0))
+    (:epoch (make-sql-decimal (+ clock (* zone 1000000)) 6))
+    (:timezone (make-sql-decimal (- zone) 0))
+    (:timezone-hour (make-sql-decimal (truncate (- zone) 3600) 0))
+    (:timezone-minute (make-sql-decimal (rem (truncate (- zone) 60) 60) 0))))
+
+(defun sql-extract-clock-field (field value)
+  "Extract wall-clock or zone components, preserving the requested numeric scale."
+  (let* ((name (string-downcase field))
+         (zoned-p (sql-timetz-p value))
+         (clock (if zoned-p (sql-timetz-microseconds value) value))
+         (zone (if zoned-p (sql-timetz-zone-west value) 0))
+         (type (if zoned-p "time with time zone" "time without time zone"))
+         (unit (sql-extract-unit name type)))
+    (unless (or (member unit '(:hour :minute :second :millisecond :microsecond :epoch))
+                (and zoned-p (member unit '(:timezone :timezone-hour :timezone-minute))))
+      (ereport "0A000" "unit ~s not supported for type ~a" name type))
+    (sql-extract-clock-component unit clock zone)))
+
+(defun sql-unicode-normal-form (name)
+  (or (and (every (lambda (character) (< (char-code character) 128)) name)
+           (cdr (assoc name +sql-unicode-normal-forms+ :test #'string-equal)))
+      (ereport "22023" "invalid normalization form: ~a" name)))
+
+(defun sql-unicode-normalize (source form)
+  (sb-unicode:normalize-string source (sql-unicode-normal-form form)))
+
+(defun sql-unicode-normalized-p (source form)
+  (sb-unicode:normalized-p source (sql-unicode-normal-form form)))
+
+(defun sql-trim-ends (source items left-p right-p)
+  "Remove members of ITEMS from the selected ends of a string or octet vector."
+  (let* ((size (length source))
+         (start (if left-p
+                    (or (position-if-not (lambda (item) (find item items)) source) size)
+                    0))
+         (end (if right-p
+                  (let ((last (position-if-not (lambda (item) (find item items))
+                                               source :start start :from-end t)))
+                    (if last (1+ last) start))
+                  size)))
+    (subseq source start end)))
+
+(defun sql-trim-both (source &optional (items " "))
+  (sql-trim-ends source items t t))
+
+(defun sql-trim-leading (source &optional (items " "))
+  (sql-trim-ends source items t nil))
+
+(defun sql-trim-trailing (source &optional (items " "))
+  (sql-trim-ends source items nil t))
+
+(defun sql-position (source needle)
+  "Return the one-based character or byte position of NEEDLE in SOURCE."
+  (let ((index (search needle source)))
+    (if index (1+ index) 0)))
+
+(defun sql-bit-position (source needle)
+  "Return the first one-based match, with zero for an empty source."
+  (if (zerop (length source)) 0 (sql-position source needle)))
+
+(defun eval-sql-text-position (call arguments)
+  "Check the text search's input collation before finding the first match."
+  (when (getf (cdddr call) :indeterminate-collation-p)
+    (report-indeterminate-comparison-collation "="))
+  (apply #'sql-position arguments))
+
+(defun sql-text-starts-with (source prefix)
+  "Compare only the source prefix under the supported deterministic collations."
+  (let ((length (length prefix)))
+    (and (>= (length source) length)
+         (not (mismatch source prefix :end1 length)))))
+
+(defun eval-sql-starts-with (call arguments)
+  "Check the input collation before comparing the text prefix."
+  (when (getf (cdddr call) :indeterminate-collation-p)
+    (report-indeterminate-comparison-collation "^@"))
+  (apply #'sql-text-starts-with arguments))
+
+(defun sql-overlay (source replacement start &optional (count (length replacement)) bit-result-p)
+  "Replace a character, byte, or bit range using one-based bounds.
+Copy both source ranges directly into the result to avoid substring temporaries."
+  (when (<= start 0)
+    (ereport "22011" "negative substring length not allowed"))
+  (let* ((resume (+ start count))
+         (size (length source))
+         (replacement-size (length replacement)))
+    (when (> resume +int4-max+)
+      (ereport "22003" "integer out of range"))
+    (let* ((prefix (min size (1- start)))
+           (suffix (min size (max 0 (1- resume))))
+           (result-length (+ prefix replacement-size (- size suffix))))
+      (when bit-result-p (check-sql-bit-result-length result-length))
+      (let ((result (make-array result-length :element-type (array-element-type source))))
+        (replace result source :end2 prefix)
+        (replace result replacement :start1 prefix)
+        (replace result source :start1 (+ prefix replacement-size) :start2 suffix)
+        result))))
+
+(defun sql-bit-overlay (source replacement start &optional (count (length replacement)))
+  "Apply OVERLAY with the bit-string result length limit."
+  (sql-overlay source replacement start count t))
 
 (defun sql-substring-range (start length length-p)
   "Return a zero-based offset and a count, or NIL count for the tail."
@@ -222,12 +726,22 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
               (max 0 (- (+ start length) adjusted))))))
 
 (defun sql-substring (value start &optional (length nil length-p))
-  "Match text and bytea substring position and length rules."
+  "Apply SQL substring bounds to characters, octets, or bits in VALUE."
   (multiple-value-bind (offset count) (sql-substring-range start length length-p)
     (let* ((size (length value))
            (begin (min size offset))
            (end (if count (min size (+ begin count)) size)))
       (subseq value begin end))))
+
+(defun sql-text-left (text count)
+  "Take COUNT characters from the left, or omit its absolute count from the right."
+  (let ((size (length text)))
+    (subseq text 0 (if (minusp count) (max 0 (+ size count)) (min count size)))))
+
+(defun sql-text-right (text count)
+  "Take COUNT characters from the right, or omit its absolute count from the left."
+  (let ((size (length text)))
+    (subseq text (if (minusp count) (min (- count) size) (max 0 (- size count))))))
 
 (defvar *toast-slice-current* nil)
 
@@ -260,6 +774,17 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
                                      :index-reader #'select-toast-index-reader)
             (toast-fetch-text-slice toast pointer snapshot offset count
                                     :index-reader #'select-toast-index-reader))))))
+
+(defun varchar-text-column-argument (argument &optional (signature nil signature-p))
+  "Unwrap a varchar column's byte-preserving cast to text.
+If supplied, SIGNATURE must be the exact native text binding for inline octet counts."
+  (if (and (consp argument) (eq (first argument) :cast)
+           (eq (expr-type argument) :text)
+           (consp (second argument)) (eq (first (second argument)) :col)
+           (eq (expr-type (second argument)) :varchar)
+           (or (not signature-p) (equal signature '(:text))))
+      (second argument)
+      argument))
 
 (defun toast-length-mode (expression)
   "Identify the TOAST length operation shared by projection planning and evaluation."
@@ -295,41 +820,68 @@ A NULL delimiter splits at character boundaries; empty input yields an empty arr
 
 (defun check-record-set-call-context ()
   (unless *select-set-functions-allowed-p*
-    (ereport "0A000" "set-returning functions are not allowed in this context"))
+    (ereport "0A000" "~a"
+             (if *analyzing-call-arguments-p*
+                 "set-returning functions are not allowed in CALL arguments"
+                 "set-returning functions are not allowed in this context")))
   (when *inside-aggregate-input-p*
     (ereport "0A000" "aggregate function calls cannot contain set-returning functions")))
 
 (defun make-record-set-call (builtin arguments)
   (list :set-func (scalar-builtin-name builtin) arguments :type :record :typmod -1
-                                                          :fields (scalar-builtin-record-fields builtin)))
+        :builtin-argument-types (scalar-builtin-canonical-signature builtin)
+        :fields (scalar-builtin-record-fields builtin)))
 
-(defun random-call-signature (arguments &optional names)
-  "Describe the caller's argument types before overload coercion.
-Unknown literals retain PostgreSQL's unknown type in random/setseed errors;
-NAMES keeps named notation in its original order, before min/max reordering."
-  (format nil "~{~a~^, ~}"
-          (loop for argument in arguments
-                for index from 0
-                for name = (nth index names)
-                for type = (if (in-unknown-constant-p argument)
-                               "unknown" (typed-arg-name argument))
-                collect (if name (format nil "~a => ~a" name type) type))))
+(defun resolve-random-call-overload (name arguments schema signature candidates)
+  "Select a random or setseed overload using the uncoerced call signature."
+  (handler-case
+      (resolve-scalar-builtin name candidates arguments)
+    (pg-error (condition)
+      (let ((state (pg-error-sqlstate condition)))
+        (unless (member state '("42883" "42725") :test #'equal)
+          (error condition))
+        (report-numeric-function-resolution-error
+         name arguments :schema schema :signature signature
+         :ambiguous-p (equal state "42725"))))))
 
-(defun analyze-random-arguments (arguments table &optional (name "random") schema)
+(defun resolve-random-call-parameters (name arguments parameters scope schema signature candidates)
+  "Select the numeric overload before typing deferred random bounds or a seed."
+  (let ((selected (resolve-random-call-overload name arguments schema signature candidates)))
+    (loop for argument in arguments for parameter in parameters
+          for type in (scalar-builtin-argument-types selected)
+          collect (if parameter
+                      (resolve-deferred-query-parameter parameter type scope)
+                      argument))))
+
+(defun report-named-variadic-placement (name &optional signature procedure-p)
+  "Report that the selected overload maps the decorated argument to an earlier slot."
+  (ereport "42883" "~a"
+           (if signature
+               (format nil "~:[function~;procedure~] ~a(~a) does not exist" procedure-p name signature)
+               (format nil "function ~a with these arguments does not exist" name))
+           :hint "The VARIADIC parameter must be placed last, even when using argument names."))
+
+(defun analyze-random-arguments (arguments table name schema variadic candidates)
   "Analyze random/setseed arguments in caller order, then bind random's min/max.
 Return the original signature separately so resolution errors retain argument
 names and unknown types.  setseed has no catalog argument names."
-  (let ((analyzed (mapcar (lambda (argument)
-                            (analyze-expr (if (eq (first argument) :named-arg)
-                                              (third argument) argument) table))
-                          arguments))
-        (argument-names nil) (names nil)
-        (slots (make-array 2 :initial-element nil))
-        (position 0) (invalid nil) (overlapping nil))
+  (let* ((unresolved nil)
+         (analyzed
+           (loop for argument in arguments for index from 0
+                 for input = (if (eq (first argument) :named-arg) (third argument) argument)
+                 collect (or (analyze-common-type-input input table t)
+                             (progn
+                               (push (cons index input) unresolved)
+                               (list :const +null+ :type :text)))))
+         (argument-names nil) (names nil)
+         (slots (make-array 2 :initial-element nil))
+         (parameter-slots (when unresolved (make-array 2 :initial-element nil)))
+        (position 0) (invalid nil) (overlapping nil) (misplaced-variadic-p nil))
     ;; transformFuncCall transforms every argument before ParseFuncOrColumn
     ;; checks named notation; an invalid expression takes precedence.
     (loop for argument in arguments
           for value in analyzed
+          for input-index from 0
           do (let* ((named (eq (first argument) :named-arg))
                     (arg-name (and named (second argument)))
                     (index (if named (position arg-name '("min" "max") :test #'equal)
@@ -339,18 +891,35 @@ names and unknown types.  setseed has no catalog argument names."
                (when (and named (member arg-name names :test #'equal))
                  (ereport "42601" "argument name ~s used more than once" arg-name))
                (when (and named index (< index position)) (setf overlapping t))
-               (when named (push arg-name names))
+               (when (and variadic named index (= input-index (1- (length arguments)))
+                            (/= index input-index))
+                   (setf misplaced-variadic-p t))
+                 (when named (push arg-name names))
                (push arg-name argument-names)
                (if (and index (< index 2) (not (aref slots index)))
-                   (setf (aref slots index) value)
+                   (progn
+                     (setf (aref slots index) value)
+                     (when parameter-slots
+                       (setf (aref parameter-slots index) (cdr (assoc input-index unresolved)))))
                    (setf invalid t))))
-    (let ((signature (random-call-signature analyzed (nreverse argument-names))))
+    (let ((signature (call-signature analyzed (nreverse argument-names))))
       (when (and names
-                 (or (string= name "setseed") invalid
+                 (or (every (lambda (item) (equal (scalar-builtin-name item) "setseed")) candidates)
+                     invalid
                      (not (every #'identity slots))))
         (report-numeric-function-resolution-error
          name analyzed :schema schema :signature signature :named-p t :overlapping-p overlapping))
-      (values (if names (coerce slots 'list) analyzed) signature))))
+      (let ((ordered (if names (coerce slots 'list) analyzed)))
+        (when misplaced-variadic-p
+          (resolve-random-call-overload name ordered schema signature candidates)
+          (report-named-variadic-placement
+           (if schema (format nil "~a.~a" schema name) name) signature))
+        (when unresolved
+          (let ((parameters (if names (coerce parameter-slots 'list)
+                                (loop for index below (length ordered)
+                                      collect (cdr (assoc index unresolved))))))
+            (setf ordered (resolve-random-call-parameters name ordered parameters table schema signature candidates))))
+        (values ordered signature)))))
 
 (defun scalar-builtin-call-policy-p (candidates policies)
   (some (lambda (builtin) (member (scalar-builtin-implicit-arguments-p builtin) policies))
@@ -406,14 +975,23 @@ then argument types. Only ambiguity and type failures carry the cast hint."
     ;; ParseFuncOrColumn detail is reported, using the uncoerced signature.
     (report-numeric-function-resolution-error
      name analyzed :schema schema :named-p t
-     :signature (random-call-signature analyzed (nreverse argument-names)))))
+     :signature (call-signature analyzed (nreverse argument-names)))))
 
-(defun scalar-builtin-named-parameters (candidates)
-  (let ((builtin (first candidates)))
-    (when builtin
-      (let ((evaluator (scalar-builtin-evaluator builtin)))
-        (when (and (consp evaluator) (eq (car evaluator) :named))
-          (cddr evaluator))))))
+(defun native-catalog-named-signature (builtin)
+  "Expose catalogued input names and defaults to named argument resolution."
+  (let* ((name (scalar-builtin-name builtin))
+         (types (scalar-builtin-argument-types builtin))
+         (entry (native-procedure-entry name types)))
+    (loop for parameter in (sixth entry)
+          for type in types
+          for index from 0
+          for default = (nth index (tenth entry))
+          collect (list parameter type
+                        (if default
+                            (ecase (first default)
+                              ((:bool :const) (second default))
+                              (:bound-default (second (second default))))
+                            :required)))))
 
 (defvar *query-parameter-types* nil)
 
@@ -430,16 +1008,85 @@ then argument types. Only ambiguity and type failures carry the cast hint."
       (position (second raw) signature :key #'first :test #'equal)
       position))
 
-(defun analyze-catalog-call-inputs (arguments table &optional signature)
-  "Analyze catalog call arguments in caller order before binding their names."
-  (let ((analyzed (loop for raw in arguments for position from 0
-                        for named = (eq (first raw) :named-arg)
-                        for input = (if named (third raw) raw)
-                        for index = (catalog-call-argument-index raw position signature)
-                        do (when index
+(defun untyped-query-parameter-p (input)
+  (and (eq (first input) :parameter)
+       (null (query-parameter-slot (second input) *query-parameter-types*))))
+
+(defun query-parameter-under-collation (input)
+  "Return the raw parameter operand of a chain of COLLATE clauses."
+  (loop while (eq (first input) :collate)
+        do (setf input (second input)))
+  (when (eq (first input) :parameter) input))
+
+(defun untyped-query-parameter-occurrence-p (input)
+  "Recognize an untyped parameter through any explicit COLLATE wrappers."
+  (untyped-query-parameter-p
+   (if (eq (first input) :collate) (query-parameter-under-collation input) input)))
+
+(defun resolve-deferred-parameter-collation (input)
+  "Resolve nested COLLATE names in the order the parser encounters them."
+  (when (eq (first input) :collate)
+    (resolve-deferred-parameter-collation (second input))
+    (resolve-sql-collation (or (third input) "default") (fourth input))))
+
+(defvar *prepared-coercions* nil
+  "Literal values and parameter collation decisions selected at Parse.")
+
+(defvar *record-prepared-coercions-p* nil)
+
+(defun remember-prepared-coercion (key value)
+  "Save a coercion result for subsequent analyses of the same prepared SQL."
+  (when *record-prepared-coercions-p*
+    (unless *prepared-coercions*
+      (setf *prepared-coercions* (make-hash-table :test #'equal)))
+    (setf (gethash key *prepared-coercions*) value))
+  value)
+
+(defun resolve-deferred-query-parameter (input type table &optional builtin-name)
+  "Assign the selected type to a previously untyped parameter occurrence."
+  (let* ((collate-p (eq (first input) :collate))
+         (parameter (if collate-p (query-parameter-under-collation input) input))
+         (collation (when collate-p (resolve-deferred-parameter-collation input)))
+         (number (second parameter))
+         (inferred (query-parameter-slot number *query-parameter-types*)))
+    (case type
+      (:any (report-unresolved-query-parameter number))
+      ((:anyarray :anyelement)
+       ;; C also has unnest(tsvector) and unnest(anymultirange).
+       (when (equal builtin-name "unnest")
+         (ereport "42725" "function unnest(unknown) is not unique"))
+       (ereport "42804" "could not determine polymorphic type because input has type unknown")))
+    (when (and inferred (not (eq inferred type)))
+      (ereport "42P08" "inconsistent types deduced for parameter $~d" number))
+    (infer-query-parameter-type parameter type)
+    (let ((expression (analyze-expr parameter table)))
+      (when collate-p
+        (if (plusp (sql-type-collation-oid type))
+            (annotate-expression-collation expression collation t)
+            (remember-prepared-coercion input type)))
+      expression)))
+
+(defun analyze-catalog-call-inputs (arguments table &key signature defer-untyped-p before-named-validation)
+  "Analyze catalog arguments in caller order and validate named argument syntax.
+When deferring untyped parameters, also return their raw forms by input position.
+BEFORE-NAMED-VALIDATION lets aggregate FILTER follow its operands and precede lookup."
+  (let* ((unresolved nil)
+         (analyzed
+           (loop for raw in arguments for position from 0
+                 for named = (eq (first raw) :named-arg)
+                 for input = (if named (third raw) raw)
+                 for index = (catalog-call-argument-index raw position signature)
+                 collect (progn
+                           (when index
                              (infer-query-parameter-type input (second (nth index signature))))
-                        collect (analyze-expr input table)))
-        (names nil))
+                           (let ((untyped-p (and defer-untyped-p (untyped-query-parameter-occurrence-p input))))
+                             (when defer-untyped-p (push (and untyped-p input) unresolved))
+                             (if untyped-p
+                                  (progn (resolve-deferred-parameter-collation input)
+                                         (list :const +null+ :type :text))
+                                 (analyze-expr input table))))))
+         (names nil))
+    (when before-named-validation (funcall before-named-validation))
     (dolist (raw arguments)
       (let ((name (and (eq (first raw) :named-arg) (second raw))))
         (when (and (null name) names)
@@ -447,11 +1094,11 @@ then argument types. Only ambiguity and type failures carry the cast hint."
         (when (and name (member name names :test #'equal))
           (ereport "42601" "argument name ~s used more than once" name))
         (when name (push name names))))
-    (values analyzed names)))
+    (values analyzed names (nreverse unresolved))))
 
 (defun analyze-named-builtin-arguments (name arguments table variadic signature)
   "Bind supplied arguments and defaults using the catalog parameter order."
-  (multiple-value-bind (analyzed names) (analyze-catalog-call-inputs arguments table signature)
+  (multiple-value-bind (analyzed names) (analyze-catalog-call-inputs arguments table :signature signature)
     (let* ((assigned (make-array (length signature) :initial-element nil))
            (slots (make-array (length signature) :initial-element nil))
            (bindings nil))
@@ -466,7 +1113,7 @@ then argument types. Only ambiguity and type failures carry the cast hint."
                (setf (aref assigned index) t)
                (push (list index expression type) bindings))
       (when (and variadic names (/= (caar bindings) (1- (length arguments))))
-        (ereport "42883" "function ~a with these arguments does not exist" name))
+        (report-named-variadic-placement name))
       (loop for (parameter type default) in signature for index from 0
             unless (aref assigned index)
               do (when (eq default :required)
@@ -501,37 +1148,71 @@ then argument types. Only ambiguity and type failures carry the cast hint."
 (defun analyze-call-argument-list (name arguments table &optional variadic schema
                                                           (candidates (gethash name *scalar-builtin-descriptors*)))
   "Analyze call arguments, binding supported named arguments."
-  (let ((parameters (scalar-builtin-named-parameters candidates)))
+  (let ((parameters (or (scalar-builtin-named-parameters candidates)
+                        (when (and (not (scalar-builtin-call-policy-p candidates '(:random)))
+                                   (some (lambda (arg) (eq (first arg) :named-arg)) arguments))
+                          (loop for builtin in candidates
+                                for signature = (native-catalog-named-signature builtin)
+                                when (and signature
+                                          (<= (count :required signature :key #'third)
+                                              (length arguments) (length signature))
+                                          (every (lambda (argument)
+                                                   (or (not (eq (first argument) :named-arg))
+                                                       (catalog-call-argument-index argument nil signature)))
+                                                 arguments))
+                                  return signature)))))
     (cond (parameters
            (analyze-named-builtin-arguments name arguments table variadic parameters))
           ((scalar-builtin-call-policy-p candidates '(:catalog-nullary))
            (analyze-catalog-call-inputs arguments table))
+          ((scalar-builtin-call-policy-p candidates '(:format))
+           (loop for input in arguments
+                 for position from 0
+                 collect (cond ((eq (first input) :named-arg)
+                                (ereport "42883" "function ~a with named arguments does not exist" name))
+                               ((and (zerop position) (untyped-query-parameter-p input))
+                                (resolve-deferred-query-parameter input :text table))
+                               ((and variadic (untyped-query-parameter-occurrence-p input))
+                                (list :const +null+ :type :text))
+                               (t (analyze-expr input table)))))
           ((scalar-builtin-call-policy-p candidates '(:random))
-           (analyze-random-arguments arguments table name schema))
+           (analyze-random-arguments arguments table name schema variadic candidates))
           ((and (numeric-function-p name candidates)
                 (some (lambda (argument) (eq (first argument) :named-arg)) arguments))
            (analyze-numeric-call-arguments name arguments table schema))
-          (t (mapcar (lambda (argument)
-                       (when (eq (first argument) :named-arg)
-                         (ereport "0A000" "named arguments are not supported for function ~a" name))
-                       (analyze-expr argument table)) arguments)))))
+          ((some (lambda (argument) (eq (first argument) :named-arg)) arguments)
+           (analyze-catalog-call-inputs arguments table :defer-untyped-p t)
+           (ereport "42883" "function ~a with named arguments does not exist" name))
+          ((or (null candidates)
+               (and variadic (some #'scalar-builtin-variadic-analyzer candidates)))
+           (analyze-catalog-call-inputs arguments table :defer-untyped-p t))
+          (t (mapcar (lambda (argument) (analyze-expr argument table)) arguments)))))
 
 (defun analyze-numeric-overload (name candidates args first-type)
-  "Use the preferred input type to select candidates and let the registry check the full signature."
-  (analyze-scalar-builtin
-   name
-   (remove-if-not (lambda (builtin) (eq first-type (first (scalar-builtin-argument-types builtin))))
-                  candidates)
-   args *defer-function-constant-coercion-p*))
+  "Use the preferred numeric domain when it remains visible in the selected namespace."
+  (flet ((preferred-p (builtin)
+           (eq first-type (first (scalar-builtin-argument-types builtin)))))
+    (let ((preferred (remove-if-not #'preferred-p candidates)))
+      (analyze-scalar-builtin
+       name
+       (if (and (null preferred) candidates (native-call-namespace-overrides-p)
+                (some #'preferred-p (gethash name *scalar-builtin-descriptors*)))
+           candidates
+           preferred)
+       args *defer-function-constant-coercion-p*))))
+
+(defun check-trunc-overload-ambiguity (name arguments)
+  ;; C also considers macaddr and macaddr8 when the unary argument is unknown.
+  (when (and (string= name "trunc") (null (rest arguments))
+             (in-unknown-constant-p (first arguments)))
+    (ereport "42725" "function ~a(~a) is not unique" name (call-signature arguments))))
 
 (defun analyze-basic-numeric-function (name args &optional (candidates (gethash name *scalar-builtin-descriptors*)))
   "Choose the preferred numeric domain before checking the catalog signature."
   (let* ((argument (first args))
          (unknown-p (in-unknown-constant-p argument))
          (type (expr-type argument)))
-    ;; C also considers macaddr and macaddr8 when the unary argument is unknown.
-    (when (and (string= name "trunc") (null (rest args)) unknown-p)
-      (ereport "42725" "function ~a(~a) is not unique" name (call-signature args)))
+    (check-trunc-overload-ambiguity name args)
     (analyze-numeric-overload name candidates args
                               (cond ((= (length args) 2) :numeric)
                                     ((and (not unknown-p)
@@ -567,52 +1248,52 @@ then argument types. Only ambiguity and type failures carry the cast hint."
   "Resolve power operands using the preferred domain and the registry signature."
   (analyze-numeric-overload name candidates args (preferred-numeric-input-type args)))
 
+(defun width-bucket-threshold-type (arguments)
+  "Choose the compatible scalar type for an operand and array of thresholds."
+  (destructuring-bind (operand array) arguments
+    (let ((element (if (eq (expr-type array) :int2vector) :int2
+                       (sql-array-element-type (expr-type array)))))
+      (unless (and (or element (in-unknown-constant-p array))
+                   (or (null element) (in-unknown-constant-p operand)
+                       (eq (sql-type-category element) (sql-type-category (expr-type operand)))))
+        (ereport "42883" "function width_bucket(~a) does not exist" (call-signature arguments)))
+      ;; anycompatible considers the scalar before the array element.
+      (handler-case
+          (common-expression-type
+           (if element (list operand (list :col 0 :type element :typmod -1)) (list operand))
+           "width_bucket")
+        (pg-error (error)
+          (if (member (pg-error-sqlstate error) '("42804" "42846") :test #'string=)
+              (ereport "42883" "function width_bucket(~a) does not exist" (call-signature arguments))
+              (error error)))))))
+
+(defun width-bucket-threshold-array-type (type)
+  (or (sql-array-type type)
+      (ereport "42704" "could not find array type for data type ~a"
+               (typed-arg-name (list :col 0 :type type)))))
+
 (defun analyze-width-bucket (args candidates)
   "Resolve compatible thresholds or select the catalog's preferred range signature."
-  (cond
-    ((= (length args) 2)
-     (let* ((result-type (scalar-builtin-result-type
-                          (find :anycompatible candidates
-                                :key (lambda (builtin) (first (scalar-builtin-argument-types builtin))))))
-            (operand (first args)) (array (second args))
-            (element (if (eq (expr-type array) :int2vector) :int2
-                         (sql-array-element-type (expr-type array)))))
-       (unless (or element (in-unknown-constant-p array))
-         (ereport "42883" "function width_bucket(~a) does not exist" (call-signature args)))
-       (when (and element (not (in-unknown-constant-p operand))
-                  (not (eq (sql-type-category element) (sql-type-category (expr-type operand)))))
-         (ereport "42883" "function width_bucket(~a) does not exist" (call-signature args)))
-       ;; anycompatible considers the scalar before the array element.  Keep
-       ;; this order: equally coercible types can retain the first candidate.
-       (let* ((probe (and element (list :col 0 :type element :typmod -1)))
-              (type (handler-case
-                        (common-expression-type (if probe (list operand probe) (list operand)) "width_bucket")
-                      (pg-error (error)
-                        (if (member (pg-error-sqlstate error) '("42804" "42846") :test #'string=)
-                            (ereport "42883" "function width_bucket(~a) does not exist" (call-signature args))
-                            (error error)))))
-              (array-type (sql-array-type type)))
-         ;; Candidate compatibility is already checked; array type materialization
-         ;; follows the aggregate decoration check in ParseFuncOrColumn.
-         (when *defer-function-constant-coercion-p*
-           (return-from analyze-width-bucket (list :func "width_bucket" args :type result-type :typmod -1)))
-         ;; Like get_array_type in polymorphic resolution, this lookup happens
-         ;; before argument coercion or strict NULL evaluation. Ordinary array
-         ;; types have no array type of their own; int2vector is exceptional
-         ;; because pg_type also defines int2vector[] over it.
-         (unless array-type
-           (ereport "42704" "could not find array type for data type ~a"
-                    (typed-arg-name (list :col 0 :type type))))
-         (list :func "width_bucket"
-               (list (coerce-common-expression operand type)
-                     (if (eq (expr-type array) :int2vector)
-                         (list :cast array :type array-type :typmod -1)
-                         (coerce-common-expression array array-type)))
-               :type result-type :typmod -1))))
-    ((= (length args) 4)
+  (case (length args)
+    (2
+     (let* ((builtin (find :anycompatible candidates
+                           :key (lambda (item) (first (scalar-builtin-argument-types item)))))
+            (signature (scalar-builtin-argument-types builtin))
+            (type (width-bucket-threshold-type args))
+            (inputs (if *defer-function-constant-coercion-p*
+                        args
+                        (let ((array-type (width-bucket-threshold-array-type type))
+                              (array (second args)))
+                          (list (coerce-common-expression (first args) type)
+                                (if (eq (expr-type array) :int2vector)
+                                    (list :cast array :type array-type :typmod -1)
+                                    (coerce-common-expression array array-type)))))))
+       (list :func "width_bucket" inputs :type (scalar-builtin-result-type builtin) :typmod -1
+             :builtin-argument-types signature)))
+    (4
      (analyze-numeric-overload "width_bucket" candidates args
                                (preferred-numeric-input-type (subseq args 0 3))))
-    (t (ereport "42883" "function width_bucket(~a) does not exist" (call-signature args)))))
+    (otherwise (ereport "42883" "function width_bucket(~a) does not exist" (call-signature args)))))
 
 (defun sql-width-bucket-timetz-bytes (elements)
   "Serialize non-NULL timetz elements in the tested C peer's little-endian 16-byte aligned layout.
@@ -636,21 +1317,6 @@ this models that platform-specific behavior rather than a portable C layout."
                  (if (logbitp (1- (* count 8)) word) (- word (ash 1 (* count 8))) word))))
       (make-sql-timetz (signed-word 0 8) (signed-word 8 4)))))
 
-(defun sql-width-bucket-timetz-compare (left right)
-  "Compare the decoded fields using the tested C peer's wrapping int64 time arithmetic.
-Zone-west breaks ties after comparing time plus zone-west in microseconds."
-  (labels ((wrap64 (number)
-             (let ((value (logand number #xffffffffffffffff)))
-               (if (logbitp 63 value) (- value (ash 1 64)) value)))
-           (key (value)
-             (wrap64 (+ (sql-timetz-microseconds value)
-                        (* (sql-timetz-zone-west value) 1000000)))))
-    (let ((a (key left)) (b (key right)))
-      (cond ((< a b) -1) ((> a b) 1)
-            ((< (sql-timetz-zone-west left) (sql-timetz-zone-west right)) -1)
-            ((> (sql-timetz-zone-west left) (sql-timetz-zone-west right)) 1)
-            (t 0)))))
-
 (defun sql-width-bucket-array (value array)
   ;; C width_bucket_array searches ascending thresholds for the first greater value.
   (when (> (length (sql-array-dimensions array)) 1)
@@ -664,7 +1330,7 @@ Zone-west breaks ties after comparing time plus zone-west in microseconds."
       (loop while (< left right)
             for mid = (floor (+ left right) 2)
             for comparison = (if timetz-p
-                                 (sql-width-bucket-timetz-compare value (sql-width-bucket-timetz-at bytes mid))
+                                 (sql-timetz-compare-wrapping value (sql-width-bucket-timetz-at bytes mid))
                                  (compare-3way value (aref elements mid)))
             do (if (< comparison 0) (setf right mid) (setf left (1+ mid))))
       left)))
@@ -710,17 +1376,21 @@ Zone-west breaks ties after comparing time plus zone-west in microseconds."
 Argument transformation and named-notation validation happen before this call,
 so a nested argument error keeps its own diagnostics."
   (handler-case
-      (cond
-        ((string= name "width_bucket")
-         (analyze-width-bucket args candidates))
-        ((member name '("abs" "sign" "round" "trunc" "ceil" "ceiling" "floor"
-                        "sqrt" "exp" "ln" "log" "log10")
-                 :test #'string=)
-         (analyze-basic-numeric-function name args candidates))
-        ((member name '("power" "pow") :test #'string=)
-         (analyze-power-function name args candidates))
-        (t (analyze-scalar-builtin name candidates args
-                                   *defer-function-constant-coercion-p*)))
+      (let* ((canonical-name (scalar-builtin-name (first candidates)))
+             (implementation (when (every (lambda (item)
+                                             (equal canonical-name (scalar-builtin-name item)))
+                                           candidates)
+                               canonical-name)))
+        (cond
+          ((equal implementation "width_bucket")
+           (analyze-width-bucket args candidates))
+          ((member implementation '("abs" "sign" "round" "trunc" "ceil" "ceiling" "floor"
+                                    "sqrt" "exp" "ln" "log" "log10")
+                   :test #'equal)
+           (analyze-basic-numeric-function implementation args candidates))
+          ((member implementation '("power" "pow") :test #'equal)
+           (analyze-power-function implementation args candidates))
+          (t (analyze-scalar-builtin name candidates args *defer-function-constant-coercion-p*))))
     (pg-error (condition)
       (if (member (pg-error-sqlstate condition) '("42883" "42725") :test #'string=)
           (report-numeric-function-resolution-error
@@ -728,46 +1398,35 @@ so a nested argument error keeps its own diagnostics."
                      :ambiguous-p (string= (pg-error-sqlstate condition) "42725"))
           (error condition)))))
 
-(defun report-qualified-numeric-call-error (name schema arguments table order)
-  "Report lookup failure for a supported numeric name outside pg_catalog."
-  ;; C transformFuncCall transforms every argument before ParseFuncOrColumn
-  ;; checks named notation; FuncnameGetCandidates then resolves the explicit
-  ;; schema.  Preserve that order even when the schema cannot contain the
-  ;; supported builtin, and retain the uncoerced types for the signature.
-  (let ((args (mapcar (lambda (argument)
-                        (analyze-expr (if (eq (first argument) :named-arg)
-                                          (third argument) argument) table))
-                      arguments))
-        (names nil)
-        (argument-names nil))
-    (dolist (argument arguments)
-      (let ((arg-name (and (eq (first argument) :named-arg) (second argument))))
-        (when (and (null arg-name) names)
-          (ereport "42601" "positional argument cannot follow named argument"))
-        (when (and arg-name (member arg-name names :test #'equal))
-          (ereport "42601" "argument name \"~a\" used more than once" arg-name))
-        (when arg-name (push arg-name names))
-        (push arg-name argument-names)))
-    (unless (member schema '("public" "pg_catalog") :test #'string=)
-      (ereport "3F000" "schema \"~a\" does not exist" schema))
-    ;; ParseFuncOrColumn adds this aggregate hint only for multiple sort keys.
+(defun report-qualified-routine-lookup-failure (name schema arguments table order analyzed-arguments)
+  "Report a qualified lookup failure using the types seen before FILTER."
+  (let* ((args (or analyzed-arguments
+                   (analyze-catalog-call-inputs arguments table :defer-untyped-p t)))
+         (names (mapcar (lambda (argument)
+                          (when (eq (first argument) :named-arg)
+                            (second argument)))
+                        arguments))
+         (misplaced-order-p (> (length order) 1)))
+    (unless (sql-namespace-oid schema)
+      (ereport "3F000" "schema ~s does not exist" schema))
     (ereport "42883" "function ~a.~a(~a) does not exist"
-             schema name (random-call-signature args (nreverse argument-names))
-             :detail (when (> (length order) 1)
+             schema name (call-signature args names)
+             :detail (when misplaced-order-p
                        "No aggregate function matches the given name and argument types.")
-             :hint (when (> (length order) 1)
+             :hint (when misplaced-order-p
                      "Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the aggregate."))))
-
-(defun check-qualified-numeric-function-call (expr table)
-  (let ((schema (getf (cdddr expr) :schema))
-        (name (second expr)))
-    (when (and schema (not (string= schema "pg_catalog"))
-               (numeric-function-p name))
-      (report-qualified-numeric-call-error name schema (third expr) table
-                                           (getf (cdddr expr) :call-order)))))
 
 (defvar *view-literal-bindings* nil
   "Map view syntax nodes to constants resolved at definition time.")
+
+(defvar *view-routine-bindings* nil
+  "Map raw call sites to their selected identity during CREATE VIEW.")
+
+(defvar *view-routine-array-tails* nil
+  "Canonical array arguments retained when saving a bound call.")
+
+(defvar *rendering-bound-view-p* nil
+  "Preserve qualification needed to recreate the view's native calls.")
 
 (defun record-view-regclass-literal (syntax name sequence relation &optional numeric-oid)
   (when syntax
@@ -784,9 +1443,9 @@ so a nested argument error keeps its own diagnostics."
                 (t (list :view-unresolved-regclass name numeric-oid))))))
 
 (defun coerce-sequence-builtin-arguments (arguments types)
-  "Validate sequence-function literals and bind their regclass identity in views."
+  "Resolve unknown sequence inputs as regclass and retain view dependencies."
   (let ((argument (first arguments)))
-    (when (and (not *defer-function-constant-coercion-p*)
+    (when (and *view-literal-bindings* (not *defer-function-constant-coercion-p*)
                (in-unknown-constant-p argument) (stringp (second argument)))
       (let ((literal (second argument))
             (syntax (and *view-literal-bindings* (view-constant-source argument))))
@@ -798,7 +1457,7 @@ so a nested argument error keeps its own diagnostics."
                  (when syntax
                    (record-view-regclass-literal
                     syntax literal
-                    (loop for sequence being the hash-values of (database-sequences (current-database))
+                    (loop for sequence being the hash-values of (catalog-visible-sequences (current-database))
                           when (eql oid (pg-sequence-oid sequence)) return sequence)
                     (or (find-table-by-oid oid) (find-index-by-oid oid)
                         (lookup-sql-system-relation oid))
@@ -806,7 +1465,11 @@ so a nested argument error keeps its own diagnostics."
               (t
                (multiple-value-bind (name sequence relation) (check-sequence-function-relation literal)
                  (record-view-regclass-literal syntax name sequence relation))))))
-    (cons argument (mapcar #'coerce-common-expression (rest arguments) (rest types)))))
+    (cons (if (and (eq (first types) :regclass)
+                   (not *defer-function-constant-coercion-p*))
+              (coerce-in-constant argument :regclass)
+              argument)
+          (mapcar #'coerce-common-expression (rest arguments) (rest types)))))
 
 (defun check-sequence-function-relation (name &optional require-sequence-p)
   "Resolve a sequence call's relation without relocking an analysis caller.
@@ -825,8 +1488,15 @@ only when a non-NULL call executes; explicit text arguments arrive here then."
         (check-relation)
         (with-write-lock (check-relation)))))
 
-(defun analyze-json-constructor (name candidates args variadic)
-  "Resolve a variadic-any JSON constructor while retaining the caller's argument types."
+(defun sql-array-argument-element-type (type)
+  "Return the element type of arrays and the catalog's array-shaped vector types."
+  (case type
+    (:int2vector :int2)
+    (:oidvector :oid)
+    (otherwise (sql-array-element-type type))))
+
+(defun analyze-variadic-any-call (name candidates args variadic)
+  "Resolve a variadic-any native call while retaining the caller's argument types."
   (let ((arity (length args)))
     (when (> arity 100)
       (ereport "54023" "cannot pass more than 100 arguments to a function"))
@@ -834,11 +1504,87 @@ only when a non-NULL call executes; explicit text arguments arrive here then."
       (unless (= arity 1)
         (ereport "42883" "function ~a(~a) does not exist" name (call-signature args)))
       (let ((type (expr-type (first args))))
-        (unless (or (sql-array-element-type type) (eq type :int2vector))
+        (unless (sql-array-argument-element-type type)
           (ereport "42804" "VARIADIC argument must be an array"))))
     (let ((builtin (scalar-builtin-for-evaluation candidates arity (first args))))
       (list :func name args :type (scalar-builtin-result-type builtin) :typmod -1
-                            :variadic variadic))))
+                            :variadic variadic
+                            :builtin-argument-types (scalar-builtin-argument-types builtin)))))
+
+(defun analyze-format-call (name candidates arguments variadic)
+  "Coerce the leading text argument and preserve the output types of variadic values."
+  (let* ((control (first arguments))
+         (candidate (and control
+                         (scalar-builtin-for-evaluation candidates (length arguments) control)))
+         (packed-p (and variadic candidate
+                        (eq (car (last (scalar-builtin-argument-types candidate))) :variadic-any))))
+    (unless (and candidate
+                 (or (in-unknown-constant-p control)
+                     (sql-implicit-coercion-p (expr-type control) :text))
+                 (or (not packed-p) (= (length arguments) 2)))
+      (ereport "42883" "function ~a(~a) does not exist" name (call-signature arguments)))
+    (when (> (length arguments) 100)
+      (ereport "54023" "cannot pass more than 100 arguments to a function"))
+    (when packed-p
+      (let ((type (expr-type (second arguments))))
+        (unless (sql-array-argument-element-type type)
+          (ereport "42804" "VARIADIC argument must be an array"))))
+    (let ((inputs (cons (coerce-scalar-builtin-argument control :text) (rest arguments))))
+      (inherit-expression-collation
+       (list :func name inputs :type :text :typmod -1 :variadic packed-p
+             :builtin-argument-types (scalar-builtin-argument-types candidate))
+       inputs))))
+
+(defun eval-sql-format (call values)
+  (let ((types (mapcar #'expr-type (rest (third call))))
+        (control (first values)))
+    (when (typep control '(vector (unsigned-byte 8)))
+      (setf control (bytes->string control)))
+    (if (getf (cdddr call) :variadic)
+        (let* ((array (second values))
+               (type (sql-array-argument-element-type (first types)))
+               (elements (cond ((eq array +null+) nil)
+                               ((sql-array-p array) (sql-array-elements array))
+                               (t array))))
+          (sql-text-format control elements (make-list (length elements) :initial-element type)))
+        (sql-text-format control (rest values) types))))
+
+(defun analyze-concat-call (name candidates arguments variadic)
+  "Resolve CONCAT through the variadic-any registry and derive its text collation."
+  (unless arguments
+    (ereport "42883" "function ~a() does not exist" name))
+  (inherit-expression-collation (analyze-variadic-any-call name candidates arguments variadic) arguments))
+
+(defun join-sql-concat-values (separator values inputs packed-p)
+  "Write each non-NULL value using the output function for its expression type."
+  (when (or (eq separator +null+) (and packed-p (eq (first values) +null+)))
+    (return-from join-sql-concat-values +null+))
+  (when (typep separator '(vector (unsigned-byte 8)))
+    (setf separator (bytes->string separator)))
+  (with-output-to-string (out)
+    (let ((first-p t))
+      (flet ((emit (value type)
+               (unless (eq value +null+)
+                 (unless first-p (write-string separator out))
+                 (write-string (pg.sql-runtime::sql-format-value-text value type) out)
+                 (setf first-p nil))))
+        (if packed-p
+            (let* ((array (first values))
+                   (elements (if (sql-array-p array) (sql-array-elements array) array))
+                   (type (sql-array-argument-element-type (expr-type (first inputs)))))
+              (loop for element across elements for index from 1
+                    when (zerop (logand index 4095)) do (check-for-interrupts)
+                    do (emit element type)))
+            (loop for value in values for input in inputs
+                  do (emit value (expr-type input))))))))
+
+(defun eval-sql-concat (call values)
+  (join-sql-concat-values "" values (third call) (getf (cdddr call) :variadic)))
+
+(defun eval-sql-concat-ws (call values)
+  "Join non-NULL values using their PostgreSQL text output and the supplied separator."
+  (join-sql-concat-values (first values) (rest values) (rest (third call))
+                          (getf (cdddr call) :variadic)))
 
 (defun scalar-builtin-variadic-analyzer (builtin)
   "Find the input-packing policy for a registered variadic evaluator."

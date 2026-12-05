@@ -20,7 +20,9 @@
         (let ((names (mapcar (lambda (column) (getf column :name)) columns)))
           (unless (= (length names) (length (remove-duplicates names :test #'string=)))
             (ereport "42701" "column specified more than once")))
-        (setf class (make-table-definition (catalog-transaction-database transaction) name columns))
+        (setf class (make-table-definition (catalog-transaction-database transaction) name columns
+                                           (getf ast :autovacuum-options)
+                                           (table-not-null-reserved-names columns constraints)))
         (install-table-expressions class columns constraints)
         (setf sequence-dependencies
               (nth-value 1 (catalog-transaction-stage transaction :table name class)))))
@@ -48,6 +50,7 @@
   (let ((column (make-pg-column :name (getf definition :name)
                                 :type (getf definition :type)
                                 :typmod (getf definition :typmod)
+                                :collation-oid (column-definition-collation-oid definition)
                                 :attnum attnum))
         (raw-default (getf definition :default-expression)))
     (when raw-default
@@ -75,15 +78,19 @@
       (if (getf ast :column-if-not-exists)
           (return-from prepare-staged-column-addition nil)
           (ereport "42701" "column ~s already exists" name)))
-    (when (or (getf ast :column-keys) (getf definition :checks)
-              (getf definition :notnull))
-      (ereport "0A000" "ADD COLUMN currently requires a nullable column without constraints"))
+    (when (or (getf ast :column-keys) (getf definition :checks))
+      (ereport "0A000" "ADD COLUMN does not support key or CHECK constraints"))
     (admit-staged-column-evolution transaction)
-    (let ((replacement (copy-pg-class table)))
-      (setf (pg-class-columns replacement)
-            (concatenate 'vector columns
-                         (vector (make-added-column definition (1+ (length columns))))))
-      replacement)))
+    (let* ((replacement (copy-pg-class table))
+           (attnum (1+ (length columns)))
+           (column (make-added-column definition attnum))
+           (required-p (getf definition :notnull)))
+      (setf (pg-class-columns replacement) (concatenate 'vector columns (vector column)))
+      (when required-p
+        (catalog-set-column-not-null replacement column t (getf definition :notnull-name) nil nil))
+      ;; Existing tuples lack this attribute and read its immutable missing value.
+      (values replacement
+              (and required-p (eq +null+ (pg-column-missing-value column)) attnum)))))
 
 (defun stored-expression-references-attnum-p (expression attnum)
   "Find a cooked column reference for this table's physical attribute number."
@@ -128,8 +135,13 @@
   "Return a replacement descriptor and the attribute that needs validation."
   (let* ((name (getf ast :column))
          (original (resolve-column-or-error table name))
-         (required-p (eq (getf ast :action) :set-not-null)))
+         (required-p (eq (getf ast :action) :set-not-null))
+         (constraint-name (getf ast :constraint-name)))
     (let ((attnum (pg-column-attnum original)))
+      (when (and required-p constraint-name (pg-column-notnull original)
+                 (not (equal constraint-name (getf (pg-column-not-null-constraint original) :name))))
+        (ereport "55000" "cannot create not-null constraint ~s on column ~s of table ~s"
+                 constraint-name name (pg-class-name table)))
       (when (eql required-p (pg-column-notnull original))
         (return-from prepare-staged-column-not-null nil))
       (when (and (not required-p)
@@ -140,7 +152,7 @@
         (ereport "42P16" "column ~s is in a primary key" name))
       (admit-staged-column-evolution transaction)
       (with-copied-column-descriptor (replacement column) table original
-        (setf (pg-column-notnull column) required-p)
+        (catalog-set-column-not-null replacement column required-p constraint-name nil nil)
         (values replacement (and required-p attnum))))))
 
 (defun reject-drop-column-publication-dependency (transaction table column cascade-p)
@@ -158,6 +170,43 @@
                        (ereport "2BP01" "publication ~s depends on column ~s"
                                 (pg-publication-name publication) (pg-column-name column)))))))))
 
+(defun indexes-dependent-on-column (table attnum)
+  "Identify the indexes automatically removed with this attribute."
+  (remove-if-not (lambda (index)
+                   (member attnum (or (pg-index-referenced-columns index) (pg-index-columns index))))
+                 (table-indexes table)))
+
+(defun foreign-keys-dependent-on-column-indexes (table attnum indexes)
+  "Collect index dependents beyond foreign keys owned by the dropped attribute."
+  (when indexes
+    (let ((oids (mapcar #'pg-index-oid indexes))
+          (table-oid (pg-class-oid table)))
+      (loop for (child . constraint) in (referencing-foreign-keys-locked table)
+            when (and (member (pg-foreign-key-referenced-index-oid constraint) oids)
+                      (not (and (eql (pg-class-oid child) table-oid)
+                                (member attnum (pg-foreign-key-columns constraint)))))
+              collect (cons child constraint)))))
+
+(defun stage-column-index-foreign-key-drops (transaction table column indexes cascade-p)
+  "Remove referencing constraints using the same relation gates as other column dependents."
+  (dolist (entry (foreign-keys-dependent-on-column-indexes table (pg-column-attnum column) indexes))
+    (destructuring-bind (child . constraint) entry
+      (unless cascade-p
+        (ereport "2BP01" "foreign key ~s on table ~s depends on column ~s"
+                 (pg-foreign-key-name constraint) (pg-class-name child) (pg-column-name column)))
+      (let* ((oid (pg-class-oid child))
+             (local-p (eql oid (pg-class-oid table)))
+             (current (if local-p table (find-table-by-oid oid)))
+             (replacement (copy-pg-class current)))
+        (unless (transaction-held-relation-lock-p (pg-class-relfilenode current) *backend*)
+          (ereport "40001" "column cascade dependencies changed while acquiring relation locks"))
+        (setf (pg-class-foreign-keys replacement)
+              (remove constraint (pg-class-foreign-keys current)))
+        (if local-p
+            (setf table replacement)
+            (catalog-transaction-stage transaction :table (pg-class-name current) replacement)))))
+  table)
+
 (defun prepare-staged-column-drop (transaction table ast)
   "Keep the physical layout and retire the dropped attribute's owned dependencies."
   (let* ((name (getf ast :column))
@@ -170,22 +219,20 @@
     (when (logical-capture-xid-needed-p (backend-xid *backend*))
       (ereport "0A000" "DROP COLUMN requires a logical protocol that can project dropped attributes"))
     (reject-drop-column-publication-dependency transaction table original (getf ast :cascade))
-    (let ((attnum (pg-column-attnum original)))
-      (stage-dependent-view-drops transaction (list table) (getf ast :cascade) attnum)
-      (dolist (index (table-indexes table))
-        (when (member attnum (or (pg-index-referenced-columns index) (pg-index-columns index)))
-          (loop for (child . constraint) in (referencing-foreign-keys-locked table)
-                when (and (eql (pg-index-oid index) (pg-foreign-key-referenced-index-oid constraint))
-                          (not (and (eql (pg-class-oid child) (pg-class-oid table))
-                                    (member attnum (pg-foreign-key-columns constraint)))))
-                  do (ereport "2BP01" "foreign key ~s on table ~s depends on column ~s"
-                              (pg-foreign-key-name constraint) (pg-class-name child) name))
-          (stage-dependent-view-drops transaction (list index) (getf ast :cascade))
-          (catalog-transaction-stage transaction :index (pg-index-name index) nil)))
+    (let* ((attnum (pg-column-attnum original))
+           (indexes (indexes-dependent-on-column table attnum))
+           (cascade-p (getf ast :cascade)))
+      (setf table (stage-routine-column-drop-dependencies transaction table original cascade-p indexes))
+      (stage-dependent-view-drops transaction (list table) cascade-p attnum)
+      (setf table (stage-column-index-foreign-key-drops transaction table original indexes cascade-p))
+      (dolist (index indexes)
+        (stage-dependent-view-drops transaction (list index) cascade-p)
+        (catalog-transaction-stage transaction :index (pg-index-name index) nil))
       (with-copied-column-descriptor (replacement column) table original
         (setf (pg-column-name column) (format nil "........pg.dropped.~d........" attnum)
               (pg-column-dropped-p column) t
               (pg-column-notnull column) nil
+              (pg-column-not-null-constraint column) nil
               (pg-column-default-expression column) nil
               (pg-column-default-sql column) nil
               (pg-column-default-sequence-name column) nil
@@ -200,20 +247,25 @@
                          (pg-class-checks table)))
         replacement))))
 
-(defun column-evolution-action-pass (action)
+(defun table-alteration-action-pass (action)
   "Use PostgreSQL's ALTER TABLE catalog pass order for column actions."
   (case (getf action :action)
     ((:drop-column :drop-not-null :drop-default) 0)
     (:add-column 1)
     (:set-not-null 2)
     (:set-default 3)
+    ((:set-autovacuum-options :reset-autovacuum-options) 4)
     (otherwise
-     (ereport "0A000" "unsupported action in a multi-action column ALTER TABLE"))))
+     (ereport "0A000" "unsupported action in a multi-action ALTER TABLE"))))
 
 (defun prepare-staged-column-default (transaction table ast)
   "Change the insert default without changing the missing datum for existing tuples."
   (let ((original (resolve-column-or-error table (getf ast :column))))
     (admit-staged-column-evolution transaction)
+    (when (and (eq (getf ast :action) :drop-default)
+               (not (or (pg-column-default-expression original)
+                        (pg-column-default-sequence-name original))))
+      (return-from prepare-staged-column-default nil))
     (with-copied-column-descriptor (replacement column) table original
       (let* ((raw (getf ast :expression))
              (cooked (when raw (cook-column-default raw column))))
@@ -223,7 +275,53 @@
               (when cooked (canonical-stored-expression cooked (getf ast :sql) raw nil))))
       replacement)))
 
-(defun prepare-staged-column-actions (transaction table actions)
+(defun prepare-staged-autovacuum-options (transaction table ast)
+  "Change maintenance policy in a detached descriptor without replacing storage."
+  (admit-staged-catalog-change transaction)
+  (reject-logical-transaction-ddl-private-table (pg-class-name table))
+  (let* ((replacement (copy-pg-class table))
+         (options (copy-list (pg-class-autovacuum-options table)))
+         (requested (getf ast :autovacuum-options)))
+    (if (eq (getf ast :action) :reset-autovacuum-options)
+        (dolist (key requested) (remf options key))
+        (loop for (key value) on requested by #'cddr do (setf (getf options key) value)))
+    (setf (pg-class-autovacuum-options replacement) options)
+    replacement))
+
+(defun prepare-staged-not-null-constraint-change (transaction table ast)
+  (let* ((name (getf ast :constraint-name))
+         (column (find-not-null-constraint-column table name)))
+    (unless column
+      (ereport "42704" "constraint ~s of relation ~s does not exist"
+               name (pg-class-name table)))
+    (if (eq :drop-constraint (getf ast :action))
+        (prepare-staged-column-not-null
+         transaction table (list :action :drop-not-null :column (pg-column-name column)))
+        (let ((new-name (getf ast :new-name)))
+          (when (table-constraint-name-used-p table new-name nil)
+            (ereport "42710" "constraint ~s for relation ~s already exists"
+                     new-name (pg-class-name table)))
+          (admit-staged-column-evolution transaction)
+          (with-copied-column-descriptor (replacement copy) table column
+            (let ((identity (copy-list (pg-column-not-null-constraint copy))))
+              (setf (getf identity :name) new-name
+                    (pg-column-not-null-constraint copy) identity))
+            replacement)))))
+
+(defun prepare-staged-foreign-key-rename (transaction table constraint new-name)
+  "Rename a foreign key in the private catalog without replacing its enforcing hooks."
+  (when (table-constraint-name-used-p table new-name nil)
+    (ereport "42710" "constraint ~s for relation ~s already exists"
+             new-name (pg-class-name table)))
+  (admit-staged-foreign-key-ddl transaction)
+  (let ((replacement (copy-pg-class table))
+        (renamed (copy-pg-foreign-key constraint)))
+    (setf (pg-foreign-key-name renamed) new-name
+          (pg-class-foreign-keys replacement)
+          (substitute renamed constraint (pg-class-foreign-keys table)))
+    replacement))
+
+(defun prepare-staged-table-actions (transaction table actions)
   "Apply catalog passes to a detached descriptor and collect final scan requirements."
   (let ((descriptor table)
         (validate nil)
@@ -234,15 +332,36 @@
             (:add-column (prepare-staged-column-addition transaction descriptor ast))
             (:drop-column (prepare-staged-column-drop transaction descriptor ast))
             (:rename-column (prepare-staged-column-rename transaction descriptor ast))
+            (:rename-constraint
+             (let ((foreign-key (find (getf ast :constraint-name) (pg-class-foreign-keys descriptor)
+                                      :key #'pg-foreign-key-name :test #'string=)))
+               (if foreign-key
+                   (prepare-staged-foreign-key-rename transaction descriptor foreign-key
+                                                       (getf ast :new-name))
+                   (prepare-staged-not-null-constraint-change transaction descriptor ast))))
+            (:drop-constraint
+             (prepare-staged-not-null-constraint-change transaction descriptor ast))
             ((:set-not-null :drop-not-null)
              (prepare-staged-column-not-null transaction descriptor ast))
             ((:set-default :drop-default)
-             (prepare-staged-column-default transaction descriptor ast)))
+             (prepare-staged-column-default transaction descriptor ast))
+            ((:set-autovacuum-options :reset-autovacuum-options)
+             (prepare-staged-autovacuum-options transaction descriptor ast)))
         (when attnum (pushnew attnum validate))
         (cond (replacement (setf descriptor replacement))
               ((eq :add-column (getf ast :action))
                (push (getf (getf ast :column-definition) :name) skipped)))))
+    (unless (eq descriptor table)
+      (setf (pg-class-definition-revision descriptor)
+            (1+ (pg-class-definition-revision table))))
     (values descriptor (nreverse validate) (nreverse skipped))))
+
+(defun stage-built-index (transaction index routine-bindings)
+  "Recheck the build inputs and retain them until the catalog commit."
+  (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
+  (validate-index-build-logical-capture routine-bindings (catalog-transaction-database transaction))
+  (catalog-transaction-stage transaction :index (pg-index-name index) index
+                             :index-routine-bindings routine-bindings))
 
 (defun prepare-column-type-rewrite (transaction source ast)
   "Reserve a descriptor and index definitions for the supported conversion matrix."
@@ -259,6 +378,9 @@
                       (stored-expression-references-attnum-p (getf check :expression) attnum))
                     (pg-class-checks source)))
       (ereport "0A000" "ALTER TYPE cannot yet convert a dependent default or CHECK"))
+    (when (routines-dependent-on-column (catalog-transaction-database transaction)
+                                        (pg-class-oid source) attnum)
+      (ereport "0A000" "cannot alter type of a column used by a function or procedure"))
     (reject-drop-column-publication-dependency transaction source old nil)
     (admit-staged-catalog-change transaction)
     (let* ((target (copy-pg-class source))
@@ -276,17 +398,18 @@
             (pg-class-statistics target) nil
             (pg-class-columns target) columns
             (pg-column-type column) target-type
+              (pg-column-collation-oid column) nil
             (pg-column-typmod column) (getf ast :target-typmod)
             (pg-column-storage column) nil)
       (loop for copy across columns do (setf (pg-column-missing-value copy) +null+))
       (let ((raw (or using (list :column name))))
-        (validate-stored-expression raw :check source)
-        (let ((expression (analyze-expr raw source)))
+        (let ((expression (analyze-stored-expression raw :check source)))
           (validate-index-expression
            expression "ALTER TYPE USING" (constantly nil)
            :replay-sql-p (or *applying-transaction-ddl*
                              (catalog-transaction-capture-ddl-p transaction)))
-          (values target indexes attnum (analyze-subquery-assignment expression column)))))))
+          (values target indexes attnum (analyze-subquery-assignment expression column)
+                  (mapcar #'index-build-routine-bindings indexes)))))))
 
 (defun copy-column-type-rewrite-rows (source target attnum expression)
   "Convert visible rows into the transaction's replacement heap and TOAST."
@@ -324,7 +447,7 @@
                    (some (lambda (reference) (member attnum (pg-foreign-key-referenced-columns (cdr reference))))
                          (referencing-foreign-keys source)))
            (ereport "0A000" "ALTER TYPE cannot yet rewrite a foreign key column")))
-       (multiple-value-bind (target indexes attnum expression)
+       (multiple-value-bind (target indexes attnum expression index-routine-bindings)
            (with-write-catalog-locks
              (ensure-current-table source)
              (reject-logical-transaction-ddl-private-table (pg-class-name source))
@@ -336,11 +459,11 @@
              (prepare-column-type-rewrite transaction source ast))
          (catalog-transaction-create-storage (pg-class-relfilenode target) :heap)
          (create-table-toast-storage target t)
-         ;; Every replacement heap and TOAST tuple carries this transaction's XID.
-         (let ((xid (backend-xid *backend*)))
-           (setf (pg-class-relfrozenxid target) xid)
+         ;; An older active transaction can insert after the rewrite commits.
+         (let ((horizon (oldest-xmin)))
+           (setf (pg-class-relfrozenxid target) horizon)
            (when (pg-class-toast target)
-             (setf (pg-toast-relfrozenxid (pg-class-toast target)) xid)))
+             (setf (pg-toast-relfrozenxid (pg-class-toast target)) horizon)))
          (let ((*current-snapshot* (refresh-statement-snapshot)))
            (copy-column-type-rewrite-rows source target attnum expression)
            ;; Index validation must see the tuples written by this same command.
@@ -355,8 +478,8 @@
          (with-write-catalog-locks
            (ensure-current-table source)
            (catalog-transaction-stage transaction :table (pg-class-name source) target)
-           (dolist (index indexes)
-             (catalog-transaction-stage transaction :index (pg-index-name index) index)))
+            (loop for index in indexes for bindings in index-routine-bindings
+                  do (stage-built-index transaction index bindings)))
          (capture-staged-transaction-ddl (transaction)
            (list :type :alter-table :table (pg-class-name source) :action :alter-column-type
                  :column (getf ast :column) :target-type (getf ast :target-type)
@@ -366,29 +489,50 @@
       (t (ereport "42P01" "relation ~s does not exist" reference))))
   (send-command-complete stream "ALTER TABLE"))
 
-(defun exec-stage-column-evolution (stream ast)
+(defun staged-table-alteration-lock-nodes (transaction table actions)
+  "Include tables whose expressions may be removed by a column cascade."
+  (let ((nodes (list (pg-class-relfilenode table)))
+        (database (catalog-transaction-database transaction))
+        (oid (pg-class-oid table)))
+    (when (find :drop-column actions :key (lambda (item) (getf item :action)))
+      (setf nodes (nconc (mapcar #'pg-index-relfilenode (table-indexes table)) nodes)))
+    (dolist (action actions)
+      (when (and (eq (getf action :action) :drop-column) (getf action :cascade))
+        (let ((column (find-column table (getf action :column))))
+          (when column
+            (let* ((attnum (pg-column-attnum column))
+                   (roots (routines-dependent-on-column database oid attnum))
+                   (indexes (indexes-dependent-on-column table attnum)))
+              (dolist (entry (foreign-keys-dependent-on-column-indexes table attnum indexes))
+                (pushnew (pg-class-relfilenode (car entry)) nodes))
+              (multiple-value-bind (routines views dependencies dependent-indexes)
+                  (plan-bound-column-cascade transaction table attnum roots indexes)
+                (declare (ignore routines views))
+                (setf nodes (nconc (cascade-index-relation-locks dependent-indexes) nodes))
+                (dolist (entry dependencies)
+                  (pushnew (pg-class-relfilenode (first entry)) nodes))))))))
+    nodes))
+
+(defun exec-stage-table-alteration (stream ast)
   "Retain relation admission through validation and descriptor publication."
   (when (eq (getf ast :action) :alter-column-type)
-    (return-from exec-stage-column-evolution (exec-stage-column-type-rewrite stream ast)))
+    (return-from exec-stage-table-alteration (exec-stage-column-type-rewrite stream ast)))
   (let* ((reference (getf ast :table))
          (actions (if (getf ast :actions)
                       (stable-sort (copy-list (getf ast :actions)) #'<
-                                   :key #'column-evolution-action-pass)
+                                   :key #'table-alteration-action-pass)
                       (list ast)))
          (transaction (begin-catalog-ddl))
          (table (with-write-lock (lookup-sql-user-relation reference))))
     (cond
       (table
        (acquire-transaction-relation-locks
-        (with-write-lock
-          (cons (pg-class-relfilenode table)
-                (when (find :drop-column actions :key (lambda (item) (getf item :action)))
-                  (mapcar #'pg-index-relfilenode (table-indexes table))))))
+        (with-write-lock (staged-table-alteration-lock-nodes transaction table actions)))
        (multiple-value-bind (descriptor validate skipped)
            (with-write-catalog-locks
              (ensure-current-table table)
              (check-truncate-table-not-in-use table)
-             (prepare-staged-column-actions transaction table actions))
+             (prepare-staged-table-actions transaction table actions))
          (unless (eq descriptor table)
            (when validate
              (let ((*current-snapshot* (refresh-statement-snapshot)))
@@ -398,7 +542,13 @@
              (create-table-toast-storage descriptor t))
            (with-write-catalog-locks
              (ensure-current-table table)
-             (catalog-transaction-stage transaction :table (pg-class-name table) descriptor)))
+             (catalog-transaction-stage transaction :table (pg-class-name table) descriptor))
+            (dolist (action actions)
+              (when (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options))
+                (capture-staged-transaction-ddl (transaction)
+                  (list :type :alter-table :table (pg-class-name table)
+                        :action (getf action :action)
+                        :autovacuum-options (copy-list (getf action :autovacuum-options)))))))
          (dolist (name skipped)
            (send-notice stream (format nil "column ~s already exists, skipping" name)
                         "NOTICE" "42701"))))
@@ -418,12 +568,22 @@
     (dolist (target targets)
       (unless (or (cdr target) (getf ast :if-exists))
         (ereport "42P01" "table ~s does not exist" (car target))))
-    (let ((tables (remove nil (mapcar #'cdr targets))))
+    (let* ((tables (remove-duplicates (remove nil (mapcar #'cdr targets)) :test #'eq :from-end t))
+           (cascade-p (getf ast :cascade))
+           (cascade (when (and tables cascade-p)
+                      (with-write-lock
+                        (multiple-value-list
+                         (plan-stored-regclass-cascade
+                          transaction
+                          (append tables (loop for table in tables append (table-indexes table)))))))))
       (acquire-transaction-relation-locks
        (with-write-lock
-         (loop for table in tables
-               append (append (catalog-relation-storage-nodes table)
-                              (mapcar #'pg-index-relfilenode (table-indexes table))))))
+         (append (loop for table in tables
+                       append (append (catalog-relation-storage-nodes table)
+                                      (mapcar #'pg-index-relfilenode (table-indexes table))))
+                 (cascade-index-relation-locks (fourth cascade))
+                   (loop for dependency in (third cascade)
+                       collect (pg-class-relfilenode (first dependency))))))
       (with-write-catalog-locks
         (dolist (table tables)
           (ensure-current-table table)
@@ -438,9 +598,11 @@
             (ereport "0A000" "transactional DROP TABLE does not yet support explicit publication membership")))
         (when tables
           (admit-staged-catalog-change transaction)
-          (stage-dependent-view-drops
-           transaction (append tables (loop for table in tables append (table-indexes table)))
-           (getf ast :cascade)))
+          (let ((roots (append tables (loop for table in tables append (table-indexes table)))))
+            (if cascade-p
+                (apply #'stage-stored-regclass-cascade transaction cascade)
+                (check-stored-regclass-drop-dependencies database roots))
+            (stage-dependent-view-drops transaction roots cascade-p)))
         (dolist (table tables)
           (catalog-transaction-stage transaction :table (pg-class-name table) nil)))
       (when tables
@@ -463,7 +625,8 @@
          (table (with-write-lock (resolve-table-or-error (getf ast :table))))
          (name (getf ast :name))
          (unique (getf ast :unique))
-         (index nil))
+         (index nil)
+         (routine-bindings nil))
     (acquire-transaction-relation-locks (list (pg-class-relfilenode table)))
     (with-write-catalog-locks
       (ensure-current-table table)
@@ -478,13 +641,15 @@
                 (reserve-index-definition-identity
                  (or definition
                      (make-index-object nil name table attnums :unique unique
-                                                               :nulls-not-distinct (getf ast :nulls-not-distinct))))))))
+                                                               :nulls-not-distinct (getf ast :nulls-not-distinct))))
+                routine-bindings (index-build-routine-bindings index)))))
     (cond (index
            (let ((*current-snapshot* (refresh-statement-snapshot)))
              (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
              (build-index-entries index table :unique unique :name name))
            (with-write-catalog-locks
-             (catalog-transaction-stage transaction :index name index))
+             (stage-built-index transaction index routine-bindings)
+             (accept-relation-catalog-changes))
            (capture-staged-transaction-ddl (transaction)
              (catalog-index-replay-ast (catalog-standalone-index-definition-sql index table))))
           ((getf ast :if-not-exists)
@@ -497,12 +662,21 @@
   (let* ((transaction (begin-catalog-ddl))
          (entries (with-write-lock
                     (loop for name in (remove-duplicates (getf ast :names) :test #'equal :from-end t)
-                          collect (cons name (lookup-index name))))))
+                          collect (cons name (lookup-index name)))))
+         (indexes (remove nil (mapcar #'cdr entries)))
+         (cascade-p (getf ast :cascade))
+         (cascade (when (and indexes cascade-p)
+                    (with-write-lock
+                      (multiple-value-list (plan-stored-regclass-cascade transaction indexes))))))
     (dolist (entry entries)
       (unless (or (cdr entry) (getf ast :if-exists))
         (ereport "42704" "index ~s does not exist" (car entry))))
     (acquire-transaction-relation-locks
-     (with-write-lock (drop-index-relation-lock-set entries #'find-table-by-oid)))
+     (with-write-lock
+       (append (drop-index-relation-lock-set entries #'find-table-by-oid)
+               (cascade-index-relation-locks (fourth cascade))
+                 (loop for dependency in (third cascade)
+                     collect (pg-class-relfilenode (first dependency))))))
     (with-write-catalog-locks
       (loop for (name . index) in entries
             when index
@@ -516,12 +690,16 @@
                          when (eql (pg-index-oid index) (pg-foreign-key-referenced-index-oid constraint))
                            do (ereport "2BP01" "foreign key ~s on table ~s depends on index ~s"
                                        (pg-foreign-key-name constraint) (pg-class-name child) name))))
-      (let ((indexes (remove nil (mapcar #'cdr entries))))
-        (when indexes
-          (admit-staged-catalog-change transaction)
-          (stage-dependent-view-drops transaction indexes (getf ast :cascade))))
+      (when indexes
+        (admit-staged-catalog-change transaction)
+        (if cascade-p
+            (apply #'stage-stored-regclass-cascade transaction cascade)
+            (check-stored-regclass-drop-dependencies (catalog-transaction-database transaction) indexes))
+        (stage-dependent-view-drops transaction indexes cascade-p))
       (loop for (nil . index) in entries
-            when index do (catalog-transaction-stage transaction :index (pg-index-name index) nil)))
+            when index do (catalog-transaction-stage transaction :index (pg-index-name index) nil))
+      (when (some #'cdr entries)
+        (accept-relation-catalog-changes)))
     (when (some #'cdr entries)
       (capture-staged-transaction-ddl (transaction)
         (list :type :drop-index :names (loop for (nil . index) in entries

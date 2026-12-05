@@ -14,7 +14,20 @@
                                       ;; A strict conjunct with a NULL parameter admits no rows.
                                       (when (eq value +null+)
                                         (return-from resolve-select-index-range nil))
-                                      (list (first term) (second term) value))
+                                      (let* ((attnum (first term))
+                                              (operator (second term))
+                                              (input-type (fourth term))
+                                              (column-type (when (member input-type '(:date :timestamp))
+                                                             (pg-column-type
+                                                              (aref (pg-class-columns table) (1- attnum))))))
+                                         (when (mixed-datetime-index-pair-p column-type input-type)
+                                           (setf (values operator value)
+                                                 (mixed-datetime-index-bound column-type input-type
+                                                                             operator value))
+                                           ;; No key equals a timestamp between two date midnights.
+                                           (unless operator
+                                             (return-from resolve-select-index-range nil)))
+                                         (list attnum operator value)))
                                     term)))
            (equality-count (select-index-range-equality-count range))
            (resolved (build-select-index-range (subseq terms 0 equality-count)
@@ -206,6 +219,35 @@ Use a fresh list and finish the releases after a timeout before reporting it."
       (when pending (error pending))))
   (values))
 
+(defun select-index-tid-chunk-length (chunk)
+  (unless (and (typep chunk '(simple-array (unsigned-byte 8) (*)))
+               (<= +select-index-tid-bytes+ (length chunk) +select-index-tid-chunk-bytes+)
+               (zerop (mod (length chunk) +select-index-tid-bytes+)))
+    (ereport "XX001" "invalid detached index TID chunk"))
+  (length chunk))
+
+(defun spool-select-index-tids (cursor spool)
+  "Copy unread TIDs in order as bounded blocks of heap block and offset pairs."
+  (let ((chunk (make-array +select-index-tid-chunk-bytes+ :element-type '(unsigned-byte 8)))
+        (position 0)
+        ;; A clone can share its current leaf with the original. Only
+        ;; newly visited leaves can use the private copy.
+        (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))
+    (loop for tid = (if leaf-scratch
+                       (btree-scan-next-tid cursor leaf-scratch)
+                       (select-index-cursor-next-tid cursor))
+          while tid
+          do (check-for-interrupts)
+             (when (= position +select-index-tid-chunk-bytes+)
+               (query-row-spool-append spool chunk)
+               (setf chunk (make-array +select-index-tid-chunk-bytes+ :element-type '(unsigned-byte 8))
+                     position 0))
+             (page-set-u32 chunk position (car tid))
+             (page-set-u16 chunk (+ position 4) (cdr tid))
+             (incf position +select-index-tid-bytes+))
+    (when (plusp position)
+      (query-row-spool-append spool (if (= position (length chunk)) chunk (subseq chunk 0 position))))))
+
 (defun stream-select-index-cursor (scan callback)
   "Deliver TIDs from the cursor or its detached spool.
 
@@ -216,9 +258,12 @@ spool delivery without invoking the callback for the remaining tail."
       (return
         (map-query-row-spool
          (select-index-scan-spool scan)
-         (lambda (row index)
+         (lambda (chunk index)
            (declare (ignore index))
-           (funcall callback (cons (aref row 0) (aref row 1)))))))
+           (loop for offset from 0 below (select-index-tid-chunk-length chunk) by +select-index-tid-bytes+
+                 when (eq :stop (funcall callback
+                                         (cons (page-u32 chunk offset) (page-u16 chunk (+ offset 4)))))
+                   return :stop)))))
     (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan))))
       (unless tid (return (values)))
       (when (eq (funcall callback tid) :stop) (return :stop)))))
@@ -276,14 +321,11 @@ left to its group. On failure before publication, close the partial spool and
 retain the original cursor and lease. An existing spool keeps its position."
   (unless (select-index-scan-spool scan)
     (let ((cursor (clone-select-index-cursor (select-index-scan-cursor scan)))
-          (spool (make-query-row-spool 1))
+          (spool (make-compact-query-row-spool 1))
           (installed nil))
       (unwind-protect
            (progn
-             (loop for tid = (select-index-cursor-next-tid cursor)
-                   while tid
-                   do (check-for-interrupts)
-                      (query-row-spool-append spool (vector (car tid) (cdr tid))))
+             (spool-select-index-tids cursor spool)
              (query-row-spool-seal spool)
              (sb-sys:without-interrupts
                (setf (select-index-scan-spool scan) spool

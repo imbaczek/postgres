@@ -1,8 +1,11 @@
 """Verify transactional catalog visibility and recovery over the SQL wire protocol."""
 
+import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import random
 import runpy
 import shutil
 import struct
@@ -14,7 +17,7 @@ from pathlib import Path
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp, Connection = fixture["OwnedLisp"], fixture["Connection"]
 
-from parking_wire import RawConnection, WireError
+from parking_wire import RawConnection, WireError, explain_text
 from binary_values import bind, cycle, frame, parse
 
 
@@ -45,6 +48,190 @@ def verify_committed(connection):
     absent(connection, "abort_heap")
     absent(connection, "drop_heap")
     assert connection.query("SELECT id, value FROM commit_heap") == [["42", "private"]]
+
+
+def verify_and_commit_language_acl(port):
+    acls = "SELECT lanacl FROM pg_catalog.pg_language WHERE lanname IN ('plpgsql', 'sql') ORDER BY lanname"
+    privileges = (
+        "SELECT has_language_privilege('p13_language_reader', 'sql', 'USAGE'), "
+        "has_language_privilege('p13_language_reader', 'sql', 'USAGE WITH GRANT OPTION')"
+    )
+    initial = [[None], [None]]
+    granted = [["{=U/postgres,postgres=U/postgres,p13_language_reader=U*/postgres}"]] * 2
+    with contextlib.closing(Connection(port)) as writer, contextlib.closing(Connection(port)) as observer:
+        writer.query("CREATE ROLE p13_language_reader")
+        writer.query("CREATE ROLE p13_language_member LOGIN")
+        writer.query("CREATE ROLE p13_language_delegate")
+        writer.query("GRANT p13_language_reader TO p13_language_member")
+        assert writer.query(acls) == initial
+        writer.query("BEGIN")
+        try:
+            writer.query("GRANT USAGE ON LANGUAGE sql, plpgsql TO p13_language_reader WITH GRANT OPTION")
+            writer.query("GRANT USAGE ON LANGUAGE sql TO CURRENT_USER GRANTED BY SESSION_USER")
+            assert writer.query(acls) == granted
+            assert observer.query(acls) == initial
+            writer.query("SAVEPOINT language_grant")
+            writer.query(
+                "GRANT USAGE ON LANGUAGE sql TO p13_language_delegate "
+                "WITH GRANT OPTION GRANTED BY p13_language_reader"
+            )
+            result = cycle(writer, [
+                parse("REVOKE GRANT OPTION FOR USAGE ON LANGUAGE sql FROM p13_language_reader RESTRICT"),
+                bind(), frame(b"E", bytes(5)),
+            ], with_message=True)
+            assert result == [(b"E", "2BP01", "dependent privileges exist")], result
+            writer.query("ROLLBACK TO language_grant")
+            writer.query(
+                "GRANT USAGE ON LANGUAGE sql TO p13_language_delegate "
+                "WITH GRANT OPTION GRANTED BY p13_language_reader"
+            )
+            assert writer.query(acls)[1] == [
+                "{=U/postgres,postgres=U/postgres,p13_language_reader=U*/postgres,"
+                "p13_language_delegate=U*/p13_language_reader}"
+            ]
+            writer.query("REVOKE GRANT OPTION FOR ALL PRIVILEGES ON LANGUAGE sql FROM p13_language_reader CASCADE")
+            writer.query("REVOKE USAGE ON LANGUAGE sql FROM PUBLIC")
+            assert writer.query(privileges) == [["t", "f"]]
+            assert writer.query(acls) == [granted[0], ["{postgres=U/postgres,p13_language_reader=U/postgres}"]]
+            writer.query("ROLLBACK TO language_grant")
+            assert writer.query(privileges) == [["t", "t"]]
+            assert writer.query(acls) == granted
+        finally:
+            writer.query("ROLLBACK")
+        assert writer.query(acls) == initial
+        assert writer.query(privileges) == [["t", "f"]]
+
+        writer.query("BEGIN READ ONLY")
+        try:
+            result = cycle(writer, [
+                parse("GRANT USAGE ON LANGUAGE sql TO p13_language_reader"), bind(), frame(b"E", bytes(5)),
+            ], with_message=True)
+            assert result == [(b"E", "25006", "cannot execute GRANT in a read-only transaction")], result
+        finally:
+            writer.query("ROLLBACK")
+        for sql, state, message in (
+            ("GRANT EXECUTE ON LANGUAGE sql TO p13_language_reader", "0LP01",
+             "invalid privilege type EXECUTE for language"),
+            ("GRANT USAGE ON LANGUAGE c TO p13_language_reader", "42809", 'language "c" is not trusted'),
+            ("GRANT USAGE ON LANGUAGE missing_language TO p13_language_reader", "42704",
+             'language "missing_language" does not exist'),
+            ("GRANT USAGE ON LANGUAGE sql TO PUBLIC WITH GRANT OPTION", "0LP01",
+             "grant options can only be granted to roles"),
+        ):
+            result = cycle(writer, [parse(sql), bind(), frame(b"E", bytes(5))], with_message=True)
+            assert result == [(b"E", state, message)], result
+        assert writer.query(acls) == initial
+
+        writer.query("REVOKE USAGE ON LANGUAGE sql FROM p13_language_reader")
+        assert writer.query(acls) == [[None], ["{=U/postgres,postgres=U/postgres}"]]
+        result = cycle(writer, [
+            parse("GRANT USAGE ON LANGUAGE sql TO p13_language_reader WITH GRANT OPTION"),
+            bind(), frame(b"E", bytes(5)),
+        ])
+        assert result == [], result
+        writer.query("BEGIN")
+        writer.query("REVOKE USAGE ON LANGUAGE sql FROM PUBLIC")
+        writer.query("REVOKE USAGE ON LANGUAGE plpgsql FROM PUBLIC, postgres")
+        writer.query("COMMIT")
+        verify_persisted_language_acl(observer)
+        assert cycle(observer, [
+            parse("SELECT lanacl FROM pg_catalog.pg_language WHERE lanname = 'sql'"),
+            bind((), results=(1,)), frame(b"E", bytes(5)),
+        ]) == [(b"E", "42883")]
+
+
+def verify_persisted_language_acl(connection):
+    assert connection.query(
+        "SELECT lanacl FROM pg_catalog.pg_language WHERE lanname IN ('plpgsql', 'sql') ORDER BY lanname"
+    ) == [["{}"], ["{postgres=U/postgres,p13_language_reader=U*/postgres}"]]
+    assert connection.query(
+        "SELECT has_language_privilege('p13_language_reader','sql','USAGE WITH GRANT OPTION'), "
+        "has_language_privilege('p13_language_member','sql','USAGE'), "
+        "has_language_privilege('p13_language_reader','plpgsql','USAGE'), "
+        "has_language_privilege('public','sql','USAGE')"
+    ) == [["t", "t", "f", "f"]]
+
+
+def verify_language_delegation_login(port, *, scoped=True):
+    with contextlib.closing(RawConnection(port, user="p13_language_member")) as grantor:
+        with contextlib.closing(Connection(port)) as observer:
+            grant = "GRANT USAGE ON LANGUAGE sql TO p13_language_delegate"
+            revoke = "REVOKE USAGE ON LANGUAGE sql FROM p13_language_delegate"
+            acl = "SELECT lanacl::text FROM pg_language WHERE lanname = 'sql'"
+            grantor.query(grant)
+            assert observer.query(acl) == [[
+                "{postgres=U/postgres,p13_language_reader=U*/postgres,"
+                "p13_language_delegate=U/p13_language_reader}"
+            ]]
+            grantor.query("BEGIN")
+            grantor.query("SAVEPOINT delegated_revoke")
+            assert cycle(grantor, [parse(revoke), bind(), frame(b"E", bytes(5))]) == []
+            grantor.query("ROLLBACK TO delegated_revoke")
+            grantor.query("RELEASE delegated_revoke")
+            grantor.query(revoke)
+            grantor.query("COMMIT")
+            verify_persisted_language_acl(observer)
+            if scoped:
+                assert cycle(grantor, [parse("CREATE TABLE out_of_scope (id integer)")]) == [
+                    (b"E", "42501")
+                ]
+                statement = b"delegation_before_revocation"
+                assert cycle(grantor, [parse(grant, name=statement)]) == []
+                observer.query(
+                    "REVOKE GRANT OPTION FOR USAGE ON LANGUAGE sql FROM p13_language_reader"
+                )
+                try:
+                    assert cycle(grantor, [
+                        bind(statement=statement), frame(b"E", bytes(5)),
+                    ]) == [(b"E", "42501")]
+                finally:
+                    observer.query(
+                        "GRANT USAGE ON LANGUAGE sql TO p13_language_reader WITH GRANT OPTION"
+                    )
+                verify_persisted_language_acl(observer)
+
+
+def committed_role_memberships(connection):
+    return connection.query(
+        "SELECT m.oid, m.admin_option, m.inherit_option, m.set_option "
+        "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
+        "WHERE r.rolname = 'p13_replay_member'"
+    )
+
+
+def verify_role_membership_commit(server):
+    with contextlib.closing(Connection(server.port)) as writer, contextlib.closing(
+        Connection(server.port)
+    ) as observer:
+        writer.query("BEGIN")
+        writer.query("CREATE ROLE p13_replay_group")
+        writer.query("CREATE ROLE p13_replay_member NOINHERIT")
+        writer.query("GRANT p13_replay_group TO p13_replay_member WITH ADMIN TRUE, INHERIT TRUE, SET FALSE")
+        staged = committed_role_memberships(writer)
+        assert len(staged) == 1 and staged[0][1:] == ["t", "t", "f"], staged
+        assert committed_role_memberships(observer) == []
+        writer.query("COMMIT")
+        assert committed_role_memberships(observer) == staged
+        return staged
+
+
+def verify_role_membership_write_boundary(server):
+    execute = frame(b"E", bytes(5))
+    with contextlib.closing(Connection(server.port)) as connection:
+        connection.query("CREATE TABLE p13_role_write_boundary (id integer)")
+        grant = "GRANT p13_replay_group TO p13_replay_member WITH SET TRUE"
+        for statements in (
+            (grant, "INSERT INTO p13_role_write_boundary VALUES (1)"),
+            ("INSERT INTO p13_role_write_boundary VALUES (1)", grant),
+            ("CREATE TABLE p13_role_queued_catalog (id integer)", grant),
+        ):
+            frames = [message for sql in statements for message in (parse(sql), bind(), execute)]
+            result = cycle(connection, frames)
+            assert result == [(b"E", "0A000")], (statements, result)
+            assert connection.query("SELECT * FROM p13_role_write_boundary") == []
+            absent(connection, "p13_role_queued_catalog")
+            assert committed_role_memberships(connection)[0][1:] == ["t", "t", "f"]
+        connection.query("DROP TABLE p13_role_write_boundary")
 
 
 def verify_drop(server):
@@ -260,11 +447,11 @@ def verify_expression_index_plan(connection):
     for qualifying in (probe + " AND active > 0 AND id IS NOT NULL",
                        probe + " AND active >= 1 AND id >= 0",
                        probe + " AND active = 1 AND id >= 0"):
-        assert "Index Scan using expression_plan_ix" in connection.query("EXPLAIN " + qualifying)[0][0]
+        assert "Index Scan using expression_plan_ix" in explain_text(connection, "EXPLAIN " + qualifying)
         assert connection.query(qualifying) == [["7"]]
     for query in (probe, probe + " AND (active = 0 OR active = 1)",
                   probe + " AND active >= 0 AND id >= 0"):
-        assert "expression_plan_ix" not in connection.query("EXPLAIN " + query)[0][0]
+        assert "expression_plan_ix" not in explain_text(connection, "EXPLAIN " + query)
         assert sorted(connection.query(query)) == [["607"], ["7"]]
     statement = b"expression_parameter"
     parsed = cycle(connection, [
@@ -284,7 +471,7 @@ def verify_expression_index_plan(connection):
         "WHERE id IS NOT NULL"
     )
     query = probe + " AND active = 1 AND id >= 0"
-    assert "Index Scan using expression_composite_ix" in connection.query("EXPLAIN " + query)[0][0]
+    assert "Index Scan using expression_composite_ix" in explain_text(connection, "EXPLAIN " + query)
     assert connection.query(query) == [["7"]]
 
 
@@ -884,6 +1071,31 @@ def verify_view_crash_boundaries(server):
                 raise AssertionError("recovered view lost its attribute dependency")
 
 
+def verify_sequence_default_bootstrap(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE SEQUENCE bootstrap_sequence_probe")
+        [[source_oid]] = connection.query("SELECT 'bootstrap_sequence_probe'::regclass::oid")
+        connection.query(
+            f"CREATE TABLE bootstrap_sequence_target (n bigint DEFAULT nextval('{source_oid}'))"
+        )
+        [[bootstrap]] = connection.query("SELECT pg_lisp_replication_bootstrap()")
+        connection.query("SET search_path = pg_catalog")
+        assert connection.query("SELECT pg_lisp_replication_bootstrap()") == [[bootstrap]]
+        connection.query("RESET search_path")
+        table_sql = '"CREATE TABLE IF NOT EXISTS \\"bootstrap_sequence_target\\"'
+        ddl, _ = json.JSONDecoder().raw_decode(bootstrap[bootstrap.index(table_sql):])
+        assert 'public."bootstrap_sequence_probe"' in ddl, ddl
+        connection.query("DROP TABLE bootstrap_sequence_target; DROP SEQUENCE bootstrap_sequence_probe")
+        connection.query("CREATE SEQUENCE bootstrap_sequence_probe START WITH 40")
+        try:
+            [[target_oid]] = connection.query("SELECT 'bootstrap_sequence_probe'::regclass::oid")
+            assert source_oid != target_oid
+            connection.query(ddl)
+            assert connection.query("INSERT INTO bootstrap_sequence_target DEFAULT VALUES RETURNING n") == [["40"]]
+        finally:
+            connection.query("DROP TABLE IF EXISTS bootstrap_sequence_target; DROP SEQUENCE bootstrap_sequence_probe")
+
+
 def verify_view_logical_ddl_rejected(server):
     with contextlib.closing(Connection(server.port)) as writer:
         writer.query("CREATE VIEW view_before_capture AS SELECT 1 AS id")
@@ -919,12 +1131,7 @@ def verify_view_logical_ddl_rejected(server):
             assert writer.query("SELECT id FROM view_before_capture") == [["1"]]
             absent(writer, "view_during_capture")
         finally:
-            deadline = time.monotonic() + 10
-            while writer.query(
-                "SELECT active FROM pg_replication_slots WHERE slot_name='view_capture'"
-            ) == [["t"]]:
-                assert time.monotonic() < deadline, "view capture sender did not release the slot"
-                time.sleep(0.05)
+            wait_for_inactive_slot(writer, "view_capture")
             writer.query("SELECT pg_drop_replication_slot('view_capture')")
             writer.query("DROP PUBLICATION view_capture_all")
 
@@ -981,6 +1188,12 @@ def verify_grouped_view_definition(server):
             "FROM view_group_base WHERE amount > 0 GROUP BY category "
             "HAVING category > 0 AND sum(amount) > 3 ORDER BY total DESC"
         )
+        connection.query(
+            "CREATE VIEW view_aggregate_ordered AS "
+            "SELECT string_agg(category::text, ',' ORDER BY amount DESC) AS ordered, "
+            "string_agg(DISTINCT category::text, ',' ORDER BY category::text) AS unique_categories "
+            "FROM view_group_base"
+        )
         connection.query("ALTER TABLE view_group_base RENAME COLUMN amount TO renamed_amount")
         connection.query("ALTER TABLE view_group_base RENAME COLUMN category TO renamed_category")
         definition, = connection.query(
@@ -990,6 +1203,13 @@ def verify_grouped_view_definition(server):
         assert connection.query(definition) == connection.query("SELECT * FROM view_grouped") == [
             ["2", "1", "8"], ["1", "2", "5"]
         ]
+        aggregate_definition, = connection.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'view_aggregate_ordered'"
+        )[0]
+        assert "renamed_amount" in aggregate_definition and "DISTINCT" in aggregate_definition
+        assert connection.query(aggregate_definition) == connection.query(
+            "SELECT * FROM view_aggregate_ordered"
+        ) == [["0,2,1,1", "0,1,2"]]
 
 
 def verify_union_view_definition(server):
@@ -1173,13 +1393,15 @@ def verify_variadic_view_definition(server):
 def verify_view_definition_by_name(server):
     with contextlib.closing(Connection(server.port)) as connection:
         connection.query('CREATE VIEW public."Mixed.View" AS SELECT 17 AS id')
-        qualified, unqualified, oid = connection.query("""
+        qualified, unqualified, oid, pretty_oid = connection.query("""
             SELECT pg_get_viewdef('public."Mixed.View"'),
-                   pg_get_viewdef('"Mixed.View"', true), pg_get_viewdef(oid)
+                   pg_get_viewdef('"Mixed.View"', true), pg_get_viewdef(oid),
+                   pg_get_viewdef(oid, true)
             FROM pg_class WHERE relname = 'Mixed.View'
         """)[0]
-        assert qualified == unqualified == oid
-        assert connection.query(qualified) == [["17"]]
+        assert qualified == oid
+        assert unqualified == pretty_oid == " SELECT 17 AS id;"
+        assert connection.query(qualified) == connection.query(unqualified) == [["17"]]
         try:
             connection.query("SELECT pg_get_viewdef('missing_view')")
         except WireError as error:
@@ -1293,13 +1515,13 @@ def verify_partial_range_index(connection):
     )
     base = "SELECT id FROM partial_ranges WHERE active = 1 AND id >= 790 AND id < 1100"
     ordered = base + " ORDER BY id DESC LIMIT 3"
-    assert "Index Scan using expression_partial_range" in connection.query("EXPLAIN " + base)[0][0]
-    plan = connection.query("EXPLAIN " + ordered)[0][0]
+    assert "Index Scan using expression_partial_range" in explain_text(connection, "EXPLAIN " + base)
+    plan = explain_text(connection, "EXPLAIN " + ordered)
     assert plan.startswith("Limit") and "Index Scan using expression_partial_range" in plan, plan
     assert connection.query(ordered) == [["1000"], ["900"], ["800"]]
     excluded = ("SELECT id FROM partial_ranges WHERE active = 0 AND id >= 790 AND id < 1100 "
                 "ORDER BY id DESC LIMIT 3")
-    assert "expression_partial_range" not in connection.query("EXPLAIN " + excluded)[0][0]
+    assert "expression_partial_range" not in explain_text(connection, "EXPLAIN " + excluded)
     assert connection.query(excluded) == [["1099"], ["1098"], ["1097"]]
 
 
@@ -1340,10 +1562,14 @@ def verify_catalog_capture_records(server):
            (flet ((operation-kind (change)
                     (let ((kind (pg::logical-change-kind change)))
                       (if (eq kind :transaction-ddl)
-                          (or (getf (pg::logical-decode-transaction-ddl
-                                 (pg::logical-change-event-payload change)
-                                 (pg::logical-change-database-oid change)) :type)
-                              :schema-contract)
+                           (let ((ast (pg::logical-decode-transaction-ddl
+                                      (pg::logical-change-event-payload change)
+                                      (pg::logical-change-database-oid change))))
+                             (when (equal (getf ast :name) "capture_items")
+                               (let ((options (getf ast :autovacuum-options)))
+                                 (assert (= 7 (getf options :autovacuum_vacuum_threshold)))
+                                 (assert (= 0.25d0 (getf options :autovacuum_vacuum_scale_factor)))))
+                             (or (getf ast :type) :schema-contract))
                           kind))))
              (format t "~&CATALOG-CAPTURE=~s~%"
                (loop for transaction in (pg::wal-logical-slot-read-transactions "catalog_capture")
@@ -1451,6 +1677,15 @@ def verify_transactional_slot_handshake(server):
         )
         client.query("DROP_REPLICATION_SLOT legacy_slot")
     return create_confirmed_transactional_slot(server, "transactional_slot", binary=True)
+
+
+def wait_for_inactive_slot(connection, name):
+    deadline = time.monotonic() + 10
+    while connection.query(
+        f"SELECT active FROM pg_replication_slots WHERE slot_name='{name}'"
+    ) == [["t"]]:
+        assert time.monotonic() < deadline, f"sender did not release replication slot {name}"
+        time.sleep(0.05)
 
 
 def create_confirmed_transactional_slot(server, name, binary=False):
@@ -1589,6 +1824,7 @@ def verify_commit_dependency_races(server):
             expect_conflict("sequence_race")
             absent(concurrent, "sequence_race_table")
         finally:
+            wait_for_inactive_slot(concurrent, "transient_dependency")
             concurrent.query("SELECT pg_drop_replication_slot('transient_dependency')")
 
 
@@ -1608,6 +1844,12 @@ def verify_legacy_slot_noops(server):
                 "(proto_version '1', publication_names 'test', transactional_ddl 'true')",
                 "private replication option", sqlstate="42601",
             )
+        writer.query("SET search_path = pg_catalog")
+        before_noop = writer.query("SELECT pg_current_wal_insert_lsn()")
+        writer.query("DROP TABLE IF EXISTS legacy_noop")
+        assert writer.query("SELECT pg_current_wal_insert_lsn()") == before_noop
+        assert concurrent.query("SELECT to_regclass('public.legacy_noop') IS NOT NULL") == [["t"]]
+        writer.query("RESET search_path")
         writer.query("BEGIN")
         writer.query("CREATE TABLE IF NOT EXISTS legacy_noop (id int)")
         writer.query("CREATE INDEX IF NOT EXISTS legacy_noop_index ON legacy_noop(id)")
@@ -1659,7 +1901,8 @@ def verify_ordered_catalog_capture(server):
         concurrent.query("SELECT pg_drop_replication_slot('late_legacy')")
 
         writer.query("BEGIN")
-        writer.query("CREATE TABLE capture_items (id int primary key)")
+        writer.query("CREATE TABLE capture_items (id int primary key) WITH "
+                     "(autovacuum_vacuum_threshold = 7, autovacuum_vacuum_scale_factor = 0.25)")
         writer.query("CREATE TABLE IF NOT EXISTS capture_items (id int)")
         writer.query("INSERT INTO capture_items VALUES (42)")
         writer.query("CREATE UNIQUE INDEX capture_index ON capture_items ((id + 1)) WHERE id > 0")
@@ -2109,6 +2352,31 @@ def verify_logical_column_type_rewrite():
                         "JOIN pg_catalog.pg_class c ON a.attrelid=c.oid "
                         "WHERE c.relname='logical_retype' AND a.attname='code'"
                     ) == [["23"]]
+                    options = ('(let* ((db (pg::get-database "postgres")) '
+                               '(table (gethash "logical_retype" (pg::database-tables db))) '
+                               '(options (pg::pg-class-autovacuum-options table))) '
+                               '(list (getf options :autovacuum_enabled :absent) '
+                               '(getf options :autovacuum_vacuum_threshold :absent) '
+                               '(getf options :toast.autovacuum_freeze_max_age :absent)))')
+                    writer.query("BEGIN")
+                    writer.query("ALTER TABLE logical_retype SET (autovacuum_enabled=false, "
+                                 "autovacuum_vacuum_threshold=17, toast.autovacuum_freeze_max_age=100000)")
+                    writer.query("UPDATE logical_retype SET code=46 WHERE id=3")
+                    writer.query("COMMIT")
+                    await_rows(reader, rows, [["2", "43"], ["3", "46"]])
+                    assert "(NIL 17 100000)" in target.control(options).splitlines()
+                    writer.query("BEGIN")
+                    writer.query("ALTER TABLE logical_retype RESET (toast.autovacuum_freeze_max_age)")
+                    writer.query("ROLLBACK")
+                    writer.query("BEGIN")
+                    writer.query("ALTER TABLE logical_retype SET (autovacuum_enabled=true), "
+                                 "RESET (autovacuum_enabled, autovacuum_vacuum_threshold), "
+                                 "SET (autovacuum_vacuum_threshold=21, "
+                                 "autovacuum_vacuum_scale_factor=0, autovacuum_vacuum_insert_threshold=-1)")
+                    writer.query("UPDATE logical_retype SET code=47 WHERE id=3")
+                    writer.query("COMMIT")
+                    await_rows(reader, rows, [["2", "43"], ["3", "47"]])
+                    assert "(:ABSENT 21 100000)" in target.control(options).splitlines()
                 finally:
                     worker.terminate()
                     try:
@@ -2116,6 +2384,22 @@ def verify_logical_column_type_rewrite():
                     except subprocess.TimeoutExpired:
                         worker.kill()
                         worker.wait()
+        target.stop(immediate=True)
+        target.start()
+        assert "(:ABSENT 21 100000)" in target.control(options).splitlines()
+        with contextlib.closing(Connection(target.port)) as recovered:
+            assert recovered.query(rows) == [["2", "43"], ["3", "47"]]
+            for _ in range(22):
+                recovered.query("UPDATE logical_retype SET code=code WHERE id=3")
+            outcome = ('(let ((job (getf (pg::autovacuum-status) :last))) '
+                       '(and (equal (getf job :relation) "logical_retype") '
+                       '(eq (getf job :outcome) :completed) '
+                       '(plusp (getf job :tuples-reclaimed))))')
+            deadline = time.monotonic() + 10
+            while "T" not in target.control(outcome).splitlines():
+                assert time.monotonic() < deadline, "replayed policy did not trigger autovacuum"
+                time.sleep(0.1)
+            assert recovered.query(rows) == [["2", "43"], ["3", "47"]]
     finally:
         target.stop()
         source.stop()
@@ -2203,9 +2487,283 @@ def verify_scalar_sql_routine_transactions(port):
         writer.query("DROP FUNCTION p12_overload(bigint)")
 
 
+def verify_cached_scalar_sql_replacement(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        definition = (
+            "FUNCTION p12_cached_inc(n bigint) RETURNS bigint "
+            "LANGUAGE sql IMMUTABLE AS $$SELECT n {} 1$$"
+        )
+        writer.query("CREATE " + definition.format("+"))
+        statement = b"p12_cached_inc"
+        assert cycle(reader, [parse("SELECT p12_cached_inc($1)", (), name=statement)]) == []
+
+        def result(argument, expected):
+            payload = struct.pack("!Hi", 1, len(expected)) + expected
+            assert cycle(reader, [bind((argument,), statement=statement),
+                                  frame(b"E", bytes(5))]) == [(b"D", payload)]
+
+        result(b"7", b"8")
+        writer.query("BEGIN")
+        writer.query("CREATE OR REPLACE " + definition.format("-"))
+        assert writer.query("SELECT p12_cached_inc(7)") == [["6"]]
+        result(b"7", b"8")
+        writer.query("ROLLBACK")
+        result(b"20", b"21")
+        writer.query("CREATE OR REPLACE " + definition.format("*"))
+        result(b"7", b"7")
+        writer.query("CREATE OR REPLACE " + definition.format("-").replace("IMMUTABLE", "VOLATILE"))
+        result(b"7", b"6")
+        writer.query("DROP FUNCTION p12_cached_inc(bigint)")
+
+
+def verify_scalar_evaluator_portal_slices(server):
+    server.control("""
+      (progn
+        (defparameter pg::*slice-cache-test-count* 0)
+        (defparameter pg::*slice-cache-test-original*
+            (symbol-function 'pg::make-portal-unary-routine-evaluator))
+          (setf (symbol-function 'pg::make-portal-unary-routine-evaluator)
+                (lambda (routine expression)
+                  (let ((evaluate (funcall pg::*slice-cache-test-original* routine expression)))
+                  (when (and evaluate
+                             (string= (pg::pg-routine-name routine) "p12_slice_cache_probe"))
+                    (incf pg::*slice-cache-test-count*))
+                  evaluate))))
+    """)
+    try:
+        with contextlib.closing(Connection(server.port)) as connection:
+            connection.query(
+                "CREATE FUNCTION p12_slice_cache_probe(n bigint) RETURNS bigint "
+                "LANGUAGE sql IMMUTABLE AS $$SELECT n + 1$$"
+            )
+            connection.query("BEGIN")
+            try:
+                portal = b"slice_cache_portal"
+                execute = frame(b"E", portal + b"\0" + struct.pack("!I", 2))
+                sql = "SELECT p12_slice_cache_probe(n) FROM generate_series(1, 5) AS g(n)"
+                initial = [parse(sql), bind(portal=portal)]
+                for expected in ((b"2", b"3"), (b"4", b"5"), (b"6",)):
+                    assert cycle(connection, [*initial, execute]) == [
+                        (b"D", struct.pack("!Hi", 1, len(value)) + value)
+                        for value in expected
+                    ]
+                    initial = []
+                    observed = server.control("pg::*slice-cache-test-count*")
+                    assert "1" in observed.splitlines(), observed
+                fresh = b"slice_cache_fresh"
+                execute_fresh = frame(b"E", fresh + b"\0" + struct.pack("!I", 2))
+                assert cycle(connection, [bind(portal=fresh), execute_fresh]) == [
+                    (b"D", struct.pack("!Hi", 1, len(value)) + value)
+                    for value in (b"2", b"3")
+                ]
+                observed = server.control("pg::*slice-cache-test-count*")
+                assert "2" in observed.splitlines(), observed
+            finally:
+                connection.query("ROLLBACK")
+                connection.query("DROP FUNCTION p12_slice_cache_probe(bigint)")
+    finally:
+        server.control("""
+            (setf (symbol-function 'pg::make-portal-unary-routine-evaluator)
+                pg::*slice-cache-test-original*)
+        """)
+
+
+def verify_suspended_ordered_index_snapshot(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        writer.query("CREATE TABLE index_snapshot (id int PRIMARY KEY, payload text)")
+        try:
+            writer.query("ALTER TABLE index_snapshot ALTER COLUMN payload SET STORAGE EXTERNAL")
+            writer.query(
+                "INSERT INTO index_snapshot SELECT g, 'old' "
+                "FROM generate_series(1,1000) g WHERE g <> 102"
+            )
+            external = "x" * 6000
+            writer.query(f"UPDATE index_snapshot SET payload = '{external}' WHERE id = 103")
+            assert writer.query(
+                "SELECT pg_relation_size(reltoastrelid) > 0 FROM pg_class "
+                "WHERE oid = 'index_snapshot'::regclass"
+            ) == [["t"]]
+            sql = "SELECT id, payload FROM index_snapshot WHERE id >= 101 ORDER BY id LIMIT 3"
+            plan = writer.query("EXPLAIN " + sql)
+            assert any("Index Scan" in row[0] for row in plan), plan
+            reader.query("BEGIN")
+            try:
+                reader.query("DECLARE snapshot_probe NO SCROLL CURSOR FOR " + sql)
+                assert reader.query("FETCH 1 FROM snapshot_probe") == [["101", "old"]]
+                writer.query("UPDATE index_snapshot SET payload = 'new' WHERE id = 103")
+                writer.query("DELETE FROM index_snapshot WHERE id = 104")
+                writer.query("INSERT INTO index_snapshot VALUES (102, 'added')")
+                writer.query("VACUUM index_snapshot")
+                assert reader.query("FETCH ALL FROM snapshot_probe") == [
+                    ["103", external], ["104", "old"],
+                ]
+            finally:
+                reader.query("ROLLBACK")
+            assert writer.query(sql) == [["101", "old"], ["102", "added"], ["103", "new"]]
+        finally:
+            writer.query("DROP TABLE index_snapshot")
+
+
+def verify_unbounded_index_costs_heap_order(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET work_mem = '64kB'")
+        for order, expected in (("g.id", "Index Scan"), ("g.id * 7919 % 4000", "Sort")):
+            connection.query("CREATE TABLE index_order_cost (id int PRIMARY KEY, payload bigint)")
+            try:
+                connection.query(
+                    "INSERT INTO index_order_cost SELECT g.id, g.id::bigint "
+                    f"FROM generate_series(0,3999) AS g(id) ORDER BY {order}"
+                )
+                sql = "SELECT payload FROM index_order_cost WHERE id >= 0 ORDER BY id"
+                before = "\n".join(row[0] for row in connection.query("EXPLAIN " + sql))
+                assert "Sort" in before, before
+                if expected == "Index Scan":
+                    bounded = "SELECT payload FROM index_order_cost ORDER BY id LIMIT 3000"
+                    plan = "\n".join(row[0] for row in connection.query("EXPLAIN " + bounded))
+                    assert "Index Scan" in plan and "Sort" not in plan, plan
+                    assert connection.query(bounded) == [[str(value)] for value in range(3000)]
+                connection.query("ANALYZE index_order_cost")
+                after = "\n".join(row[0] for row in connection.query("EXPLAIN " + sql))
+                assert expected in after, after
+                assert ("Sort" in after) == (expected == "Sort"), after
+                assert connection.query(sql) == [[str(value)] for value in range(4000)]
+            finally:
+                connection.query("DROP TABLE index_order_cost")
+
+
+def verify_prepared_routine_overload_dependencies(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        writer.query(
+            "CREATE FUNCTION p12_pick(bigint) RETURNS text LANGUAGE sql AS $$SELECT 'wide'::text$$; "
+            "CREATE TABLE p12_pick_input (x integer); "
+            "INSERT INTO p12_pick_input VALUES (1); "
+            "CREATE VIEW p12_pick_view AS SELECT x FROM p12_pick_input"
+        )
+        statements = {
+            b"pick_scalar": "SELECT p12_pick(1)",
+            b"pick_cte": "WITH value AS (SELECT p12_pick(1) AS x) SELECT x FROM value",
+            b"pick_dml": "INSERT INTO p12_pick_input (x) VALUES (1) RETURNING p12_pick(x)",
+            b"pick_view": "SELECT p12_pick(x) FROM p12_pick_view LIMIT 1",
+        }
+        cursor = b"pick_cursor"
+
+        def result(expected, *, table_calls=None):
+            for name in statements:
+                value = table_calls if table_calls is not None and name in (b"pick_dml", b"pick_view") else expected
+                payload = struct.pack("!Hi", 1, len(value)) + value
+                assert cycle(reader, [bind(statement=name), frame(b"E", bytes(5))]) == [(b"D", payload)], name
+            reader.query("BEGIN")
+            try:
+                assert cycle(reader, [bind(statement=cursor), frame(b"E", bytes(5))]) == []
+                assert reader.query("FETCH 1 FROM p12_pick_cursor") == [[expected.decode()]]
+            finally:
+                reader.query("ROLLBACK")
+
+        try:
+            for name, query in statements.items():
+                assert cycle(reader, [parse(query, name=name)]) == []
+            assert cycle(reader, [parse("DECLARE p12_pick_cursor CURSOR FOR SELECT p12_pick(1)", name=cursor)]) == []
+            result(b"wide")
+            writer.query("CREATE FUNCTION p12_pick(integer) RETURNS text LANGUAGE sql AS $$SELECT 'exact'::text$$")
+            assert reader.query("SELECT p12_pick(1)") == [["exact"]]
+            result(b"wide")
+            writer.query("CREATE INDEX p12_pick_input_idx ON p12_pick_input (x)")
+            result(b"wide", table_calls=b"exact")
+            writer.query(
+                "CREATE OR REPLACE FUNCTION p12_pick(bigint) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'revised'::text$$"
+            )
+            result(b"exact")
+            writer.query("DROP FUNCTION p12_pick(integer)")
+            result(b"revised")
+        finally:
+            writer.query("DROP FUNCTION IF EXISTS p12_pick(integer), p12_pick(bigint)")
+            writer.query("DROP VIEW p12_pick_view")
+            writer.query("DROP TABLE p12_pick_input")
+
+
+def verify_prepared_native_routine_binding(port):
+    for sql, declaration, native, stored in (
+        ("SELECT length('abc'::text)", "length(text) RETURNS integer", b"3", b"90"),
+        ("SELECT sum(7)", "sum(integer) RETURNS bigint", b"7", b"90"),
+    ):
+        verify_prepared_native_binding(port, sql, declaration, native, stored)
+
+
+def verify_prepared_native_binding(port, sql, declaration, native, stored):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        reader.query("SET search_path TO public, pg_catalog")
+        name = b"native_call"
+        assert cycle(reader, [parse(sql, name=name)]) == []
+
+        def result(expected):
+            payload = struct.pack("!Hi", 1, len(expected)) + expected
+            assert cycle(reader, [bind(statement=name), frame(b"E", bytes(5))]) == [(b"D", payload)]
+
+        writer.query(f"CREATE FUNCTION public.{declaration} LANGUAGE sql AS $$SELECT 90$$")
+        try:
+            assert reader.query(sql) == [[stored.decode()]]
+            result(native)
+            reader.query("SET search_path TO pg_catalog, public")
+            result(native)
+            reader.query("SET search_path TO public, pg_catalog")
+            result(stored)
+        finally:
+            writer.query(f"DROP FUNCTION public.{declaration.split(' RETURNS ', 1)[0]}")
+
+
+def verify_prepared_record_routine_binding(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        reader.query("SET search_path TO public, pg_catalog")
+        name = b"native_record"
+        call = "pg_stat_file('base', false)"
+        assert cycle(reader, [parse(f"SELECT ({call}).*", name=name)]) == []
+        execute = [bind(statement=name), frame(b"E", bytes(5))]
+        original = cycle(reader, execute)
+        assert len(original) == 1 and original[0][0] == b"D", original
+        writer.query(
+            "CREATE FUNCTION public.pg_stat_file(text, boolean) RETURNS text "
+            "LANGUAGE sql AS $$SELECT 'shadow'::text$$"
+        )
+        try:
+            assert reader.query(f"SELECT {call}") == [["shadow"]]
+            response = cycle(reader, execute)
+            assert len(response) == 1 and response[0][0] == b"D", response
+            assert response[0][1][:2] == original[0][1][:2]
+        finally:
+            writer.query("DROP FUNCTION public.pg_stat_file(text, boolean)")
+
+
+def verify_prepared_routine_result_description(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        writer.query("CREATE FUNCTION p12_shape(bigint) RETURNS integer LANGUAGE sql AS $$SELECT 1$$")
+        name = b"routine_shape"
+        describe = frame(b"D", b"S" + name + b"\0")
+        try:
+            assert cycle(reader, [parse("SELECT p12_shape(1)", name=name)]) == []
+            original = cycle(reader, [describe])
+            assert len(original) == 1 and original[0][0] == b"T", original
+            writer.query("CREATE FUNCTION p12_shape(integer) RETURNS text LANGUAGE sql AS $$SELECT 'new'::text$$")
+            assert cycle(reader, [describe]) == original
+            writer.query("CREATE OR REPLACE FUNCTION p12_shape(bigint) RETURNS integer LANGUAGE sql AS $$SELECT 2$$")
+            assert cycle(reader, [describe]) == [(b"E", "0A000")]
+        finally:
+            writer.query("DROP FUNCTION IF EXISTS p12_shape(integer), p12_shape(bigint)")
+
+
 def verify_recovered_scalar_sql_routine(port):
     with contextlib.closing(Connection(port)) as connection:
         assert connection.query("SELECT p12_sum(3)") == [["7"]]
+        assert connection.query(
+            "SELECT pronargdefaults, proargnames, proisstrict FROM pg_catalog.pg_proc "
+            "WHERE proname = 'p12_sum'"
+        ) == [["1", "{x,y}", "t"]]
         connection.query("DROP FUNCTION public.p12_sum(integer, integer)")
         try:
             connection.query("SELECT p12_sum(3)")
@@ -2213,6 +2771,1716 @@ def verify_recovered_scalar_sql_routine(port):
             assert error.sqlstate == "42883", error
         else:
             raise AssertionError("dropped routine remains callable")
+
+
+def verify_procedure_catalog(port):
+    select = (
+        "SELECT oid, pronamespace, prokind, proisstrict, proretset, provolatile, "
+        "proparallel, pronargs, pronargdefaults, prorettype, proargtypes, proallargtypes, "
+        "proargmodes, proargnames, prosrc "
+        "FROM pg_catalog.pg_proc WHERE proname = 'p12_catalog_probe'"
+    )
+    with contextlib.closing(Connection(port)) as writer, contextlib.closing(Connection(port)) as reader:
+        visibility = (
+            "SELECT pg_catalog.pg_type_is_visible(23::oid), "
+            "pg_catalog.pg_type_is_visible(1007::oid), "
+            "pg_catalog.pg_type_is_visible(0::oid), "
+            "pg_catalog.pg_type_is_visible(NULL::oid)"
+        )
+        assert reader.query(visibility) == [["t", "t", None, None]]
+        reader.query("SET search_path TO public, pg_catalog")
+        assert reader.query(visibility) == [["t", "t", None, None]]
+        reader.query("RESET search_path")
+        assert reader.query(
+            "SELECT proname, proargtypes, prorettype, procost, proisstrict, provolatile "
+            "FROM pg_catalog.pg_proc WHERE oid IN (1081, 1597, 1642, 2079, 2080, 2081) ORDER BY oid"
+        ) == [
+            ["format_type", "26 23", "25", "1", "f", "s"],
+            ["pg_encoding_to_char", "23", "19", "1", "t", "s"],
+            ["pg_get_userbyid", "26", "19", "1", "t", "s"],
+            ["pg_table_is_visible", "26", "16", "10", "t", "s"],
+            ["pg_type_is_visible", "26", "16", "10", "t", "s"],
+            ["pg_function_is_visible", "26", "16", "10", "t", "s"],
+        ]
+        assert reader.query(
+            "SELECT pg_get_userbyid(10::oid), pg_get_userbyid(0::oid), pg_get_userbyid(NULL::oid)"
+        ) == [["postgres", "unknown (OID=0)", None]]
+        assert reader.query(
+            "SELECT obj_description(1344::oid, 'pg_proc'), obj_description(0::oid, 'pg_proc'), "
+            "obj_description(1344::oid, 'pg_class'), obj_description(NULL::oid, 'pg_proc')"
+        ) == [["square root", None, None, None]]
+        assert reader.query(
+            "SELECT oid, proname, pronamespace, proargtypes, proargnames, prorettype, "
+            "proisstrict, provolatile, proparallel, prosrc FROM pg_catalog.pg_proc "
+            "WHERE oid IN (936, 1397, 1598, 2073, 2074, 6339, 6431, 6432, 6433) ORDER BY oid"
+        ) == [
+            ["936", "substring", "11", "25 23 23", None, "25", "t", "i", "s", "text_substr"],
+            ["1397", "abs", "11", "23", None, "23", "t", "i", "s", "int4abs"],
+            ["1598", "random", "11", "", None, "701", "t", "v", "r", "drandom"],
+            ["2073", "substring", "11", "25 25", None, "25", "t", "i", "s", "textregexsubstr"],
+            ["2074", "substring", "11", "25 25 25", None, "25", "t", "i", "s", ""],
+            ["6339", "random", "11", "23 23", "{min,max}", "23", "t", "v", "r", "int4random"],
+            ["6431", "random", "11", "1082 1082", "{min,max}", "1082", "t", "v", "r", "date_random"],
+            ["6432", "random", "11", "1114 1114", "{min,max}", "1114", "t", "v", "r", "timestamp_random"],
+            ["6433", "random", "11", "1184 1184", "{min,max}", "1184", "t", "v", "r", "timestamptz_random"],
+        ]
+        assert reader.query(
+            "SELECT oid, proname, proargtypes, prorettype, prosrc, pg_function_is_visible(oid) "
+            "FROM pg_catalog.pg_proc WHERE oid IN (1344, 1345, 1346, 1368, 1730, 1738, 2169) ORDER BY oid"
+        ) == [
+            ["1344", "sqrt", "701", "701", "dsqrt", "t"],
+            ["1345", "cbrt", "701", "701", "dcbrt", "t"],
+            ["1346", "pow", "701 701", "701", "dpow", "t"],
+            ["1368", "power", "701 701", "701", "dpow", "t"],
+            ["1730", "sqrt", "1700", "1700", "numeric_sqrt", "t"],
+            ["1738", "pow", "1700 1700", "1700", "numeric_power", "t"],
+            ["2169", "power", "1700 1700", "1700", "numeric_power", "t"],
+        ]
+        assert reader.query(
+            "SELECT p.oid, p.proname, p.proargtypes, p.prosrc, l.lanname "
+            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON p.prolang = l.oid "
+            "WHERE p.proname IN ('exp', 'ln', 'log', 'log10') ORDER BY p.oid"
+        ) == [
+            ["1194", "log10", "701", "dlog10", "internal"],
+            ["1340", "log", "701", "dlog10", "internal"],
+            ["1341", "ln", "701", "dlog1", "internal"],
+            ["1347", "exp", "701", "dexp", "internal"],
+            ["1481", "log10", "1700", "", "sql"],
+            ["1732", "exp", "1700", "numeric_exp", "internal"],
+            ["1734", "ln", "1700", "numeric_ln", "internal"],
+            ["1736", "log", "1700 1700", "numeric_log", "internal"],
+            ["1741", "log", "1700", "", "sql"],
+        ]
+        assert reader.query(
+            "SELECT oid, proname, proargtypes, prorettype, prosrc "
+            "FROM pg_catalog.pg_proc WHERE oid IN "
+            "(1342, 1343, 1707, 1708, 1709, 1710, 1711, 1712, 2167, 2308, 2309, 2320) ORDER BY oid"
+        ) == [
+            ["1342", "round", "701", "701", "dround"],
+            ["1343", "trunc", "701", "701", "dtrunc"],
+            ["1707", "round", "1700 23", "1700", "numeric_round"],
+            ["1708", "round", "1700", "1700", ""],
+            ["1709", "trunc", "1700 23", "1700", "numeric_trunc"],
+            ["1710", "trunc", "1700", "1700", ""],
+            ["1711", "ceil", "1700", "1700", "numeric_ceil"],
+            ["1712", "floor", "1700", "1700", "numeric_floor"],
+            ["2167", "ceiling", "1700", "1700", "numeric_ceil"],
+            ["2308", "ceil", "701", "701", "dceil"],
+            ["2309", "floor", "701", "701", "dfloor"],
+            ["2320", "ceiling", "701", "701", "dceil"],
+        ]
+        assert reader.query(
+            "SELECT oid, proname, proargtypes, prosrc FROM pg_catalog.pg_proc "
+            "WHERE proname IN ('sign', 'mod', 'div', 'factorial', 'gcd', 'lcm') ORDER BY oid"
+        ) == [
+            ["940", "mod", "21 21", "int2mod"],
+            ["941", "mod", "23 23", "int4mod"],
+            ["947", "mod", "20 20", "int8mod"],
+            ["1376", "factorial", "20", "numeric_fac"],
+            ["1706", "sign", "1700", "numeric_sign"],
+            ["1728", "mod", "1700 1700", "numeric_mod"],
+            ["1973", "div", "1700 1700", "numeric_div_trunc"],
+            ["2310", "sign", "701", "dsign"],
+            ["5044", "gcd", "23 23", "int4gcd"],
+            ["5045", "gcd", "20 20", "int8gcd"],
+            ["5046", "lcm", "23 23", "int4lcm"],
+            ["5047", "lcm", "20 20", "int8lcm"],
+            ["5048", "gcd", "1700 1700", "numeric_gcd"],
+            ["5049", "lcm", "1700 1700", "numeric_lcm"],
+        ]
+        assert reader.query(
+            "SELECT oid, proname, proargtypes, prorettype, prosrc "
+            "FROM pg_catalog.pg_proc WHERE oid BETWEEN 1600 AND 1610 "
+            "OR oid BETWEEN 2462 AND 2467 OR oid BETWEEN 2731 AND 2738 ORDER BY oid"
+        ) == [
+            ["1600", "asin", "701", "701", "dasin"],
+            ["1601", "acos", "701", "701", "dacos"],
+            ["1602", "atan", "701", "701", "datan"],
+            ["1603", "atan2", "701 701", "701", "datan2"],
+            ["1604", "sin", "701", "701", "dsin"],
+            ["1605", "cos", "701", "701", "dcos"],
+            ["1606", "tan", "701", "701", "dtan"],
+            ["1607", "cot", "701", "701", "dcot"],
+            ["1608", "degrees", "701", "701", "degrees"],
+            ["1609", "radians", "701", "701", "radians"],
+            ["1610", "pi", "", "701", "dpi"],
+            ["2462", "sinh", "701", "701", "dsinh"],
+            ["2463", "cosh", "701", "701", "dcosh"],
+            ["2464", "tanh", "701", "701", "dtanh"],
+            ["2465", "asinh", "701", "701", "dasinh"],
+            ["2466", "acosh", "701", "701", "dacosh"],
+            ["2467", "atanh", "701", "701", "datanh"],
+            ["2731", "asind", "701", "701", "dasind"],
+            ["2732", "acosd", "701", "701", "dacosd"],
+            ["2733", "atand", "701", "701", "datand"],
+            ["2734", "atan2d", "701 701", "701", "datan2d"],
+            ["2735", "sind", "701", "701", "dsind"],
+            ["2736", "cosd", "701", "701", "dcosd"],
+            ["2737", "tand", "701", "701", "dtand"],
+            ["2738", "cotd", "701", "701", "dcotd"],
+        ]
+        writer.query("BEGIN")
+        writer.query(
+            "CREATE FUNCTION p12_catalog_probe(x integer DEFAULT 1) "
+            "RETURNS TABLE(a integer, b text) LANGUAGE sql STABLE STRICT "
+            "AS $$SELECT x, 'value'::text$$"
+        )
+        assert reader.query(select) == []
+        row, = writer.query(select)
+        writer.query(
+            "CREATE FUNCTION p12_language_probe() RETURNS integer LANGUAGE plpgsql "
+            "AS $$BEGIN RETURN 1; END$$"
+        )
+        assert writer.query(
+            "SELECT p.proname, l.lanname, l.lanispl, l.lanpltrusted "
+            "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+            "WHERE p.oid IN (1397, 2074) OR p.proname IN ('p12_catalog_probe', 'p12_language_probe') "
+            "ORDER BY p.oid"
+        ) == [
+            ["abs", "internal", "f", "f"], ["substring", "sql", "f", "t"],
+            ["p12_catalog_probe", "sql", "f", "t"], ["p12_language_probe", "plpgsql", "t", "t"],
+        ]
+        assert writer.query(
+            "SELECT proname, procost, prorows FROM pg_catalog.pg_proc "
+            "WHERE oid IN (1397, 2074) OR proname IN ('p12_catalog_probe', 'p12_language_probe') "
+            "ORDER BY oid"
+        ) == [
+            ["abs", "1", "0"], ["substring", "1", "0"],
+            ["p12_catalog_probe", "100", "1000"], ["p12_language_probe", "100", "0"],
+        ]
+        writer.query("DROP FUNCTION p12_language_probe()")
+        assert writer.query(
+            "SELECT r.rolname FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_roles r ON p.proowner = r.oid "
+            "WHERE p.proname = 'p12_catalog_probe' OR p.oid = 1397 ORDER BY p.oid"
+        ) == [["postgres"], ["postgres"]]
+        oid, *metadata = row
+        assert int(oid) > 0
+        assert metadata == [
+            "2200", "f", "t", "t", "s", "u", "1", "1", "2249",
+            "23", "{23,23,25}", "{i,t,t}", "{x,a,b}", "SELECT x, 'value'::text",
+        ]
+        writer.query("COMMIT")
+        assert reader.query(select) == [row]
+        assert reader.query(
+            "SELECT proargtypes[0], proargtypes[1], proargtypes::oid[] "
+            "FROM pg_catalog.pg_proc WHERE proname = 'p12_catalog_probe'"
+        ) == [["23", None, "[0:0]={23}"]]
+        binary_query = "SELECT proargtypes FROM pg_catalog.pg_proc WHERE proname = 'p12_catalog_probe'"
+        binary_value = struct.pack("!7I", 1, 0, 26, 1, 0, 4, 23)
+        response = cycle(reader, [parse(binary_query), bind(results=(1,)), frame(b"E", bytes(5))])
+        assert response == [(b"D", struct.pack("!Hi", 1, len(binary_value)) + binary_value)], response
+        writer.query("BEGIN")
+        writer.query(
+            "CREATE OR REPLACE FUNCTION p12_catalog_probe(x integer DEFAULT 1) "
+            "RETURNS TABLE(a integer, b text) LANGUAGE sql VOLATILE STRICT "
+            "AS $$SELECT x, 'new'::text$$"
+        )
+        assert writer.query(select)[0][0] == oid
+        assert writer.query(select)[0][5] == "v"
+        assert reader.query(select) == [row]
+        writer.query("ROLLBACK")
+        assert writer.query(select) == [row]
+        writer.query("DROP FUNCTION p12_catalog_probe(integer)")
+        assert reader.query(select) == []
+
+
+def verify_json_procedure_catalog(port):
+    with contextlib.closing(Connection(port)) as connection:
+        rows = connection.query(
+            "SELECT oid, proname, proargtypes, prorettype, prosrc, provolatile, "
+            "proisstrict, proparallel, pg_function_is_visible(oid), obj_description(oid, 'pg_proc') "
+            "FROM pg_catalog.pg_proc WHERE proname IN "
+            "('array_to_json', 'row_to_json', 'to_json', 'to_jsonb', "
+            "'json_array_length', 'jsonb_array_length', 'json_typeof', 'jsonb_typeof') ORDER BY oid"
+        )
+        assert rows == [
+            ["3153", "array_to_json", "2277", "114", "array_to_json", "s", "t", "s", "t", "map array to json"],
+            ["3154", "array_to_json", "2277 16", "114", "array_to_json_pretty", "s", "t", "s", "t",
+             "map array to json with optional pretty printing"],
+            ["3155", "row_to_json", "2249", "114", "row_to_json", "s", "t", "s", "t", "map row to json"],
+            ["3156", "row_to_json", "2249 16", "114", "row_to_json_pretty", "s", "t", "s", "t",
+             "map row to json with optional pretty printing"],
+            ["3176", "to_json", "2283", "114", "to_json", "s", "t", "s", "t", "map input to json"],
+            ["3207", "jsonb_array_length", "3802", "23", "jsonb_array_length", "i", "t", "s", "t",
+             "length of jsonb array"],
+            ["3210", "jsonb_typeof", "3802", "25", "jsonb_typeof", "i", "t", "s", "t",
+             "get the type of a jsonb value"],
+            ["3787", "to_jsonb", "2283", "3802", "to_jsonb", "s", "t", "s", "t", "map input to jsonb"],
+            ["3956", "json_array_length", "114", "23", "json_array_length", "i", "t", "s", "t",
+             "length of json array"],
+            ["3968", "json_typeof", "114", "25", "json_typeof", "i", "t", "s", "t",
+             "get the type of a json value"],
+        ]
+        assert connection.query(
+            "SELECT json_array_length(pg_catalog.array_to_json(ARRAY[1, 2])), "
+            "json_typeof(pg_catalog.row_to_json(ROW(1, 's'::text))), "
+            "json_typeof(pg_catalog.to_json(2)), jsonb_typeof(pg_catalog.to_jsonb(false))"
+        ) == [["2", "object", "number", "boolean"]]
+
+
+def verify_json_constructor_catalog(port):
+    with contextlib.closing(Connection(port)) as connection:
+        rows = connection.query(
+            "SELECT oid, proname, prosrc, proargtypes, provariadic, proallargtypes, "
+            "proargmodes, proisstrict, pg_get_function_identity_arguments(oid), "
+            "pg_get_function_arguments(oid), pg_function_is_visible(oid) "
+            "FROM pg_catalog.pg_proc WHERE proname IN "
+            "('json_build_array', 'json_build_object', 'jsonb_build_array', 'jsonb_build_object') "
+            "ORDER BY oid"
+        )
+        expected = []
+        for oid, name in (
+            (3198, "json_build_array"), (3200, "json_build_object"),
+            (3271, "jsonb_build_array"), (3273, "jsonb_build_object"),
+        ):
+            variadic = 'VARIADIC "any"'
+            expected.extend([
+                [str(oid), name, name, "2276", "2276", "{2276}", "{v}", "f", variadic, variadic, "t"],
+                [str(oid + 1), name, name + "_noargs", "", "0", None, None, "f", "", "", "t"],
+            ])
+        assert rows == expected
+        assert connection.query("SELECT typname, format_type(oid, -1) FROM pg_type WHERE oid = 2276") == [
+            ["any", '"any"']
+        ]
+        assert connection.query(
+            "SELECT json_array_length(pg_catalog.json_build_array()), "
+            "json_array_length(pg_catalog.json_build_array(1, NULL, true)), "
+            "jsonb_array_length(pg_catalog.jsonb_build_array(VARIADIC ARRAY[1, 2])), "
+            "pg_catalog.json_build_object()::text, pg_catalog.jsonb_build_object('k', 2) ->> 'k'"
+        ) == [["0", "3", "2", "{}", "2"]]
+
+
+def verify_mixed_native_variadic_calls(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                "CREATE FUNCTION public.jsonb_build_array(integer) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'stored array'$$"
+            )
+            connection.query(
+                "CREATE FUNCTION public.format(integer) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'stored format'$$"
+            )
+            connection.query(
+                "CREATE FUNCTION public.format(text, integer) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'stored substitution'$$"
+            )
+            assert connection.query(
+                "SELECT jsonb_build_array(7), jsonb_build_array(7::bigint), "
+                "jsonb_build_array(VARIADIC ARRAY[7]), jsonb_build_array(), "
+                "format(7), format('%s'::text, 7), format('%s'::text, 7::bigint), "
+                "format('%s'::text, VARIADIC ARRAY[7]), "
+                "format(VARIADIC 7), pg_catalog.format(VARIADIC '%%')"
+            ) == [["stored array", "[7]", "[7]", "[]",
+                   "stored format", "stored substitution", "7", "7", "stored format", "%"]]
+            execute = frame(b"E", b"\0" + struct.pack("!I", 0))
+            for oids, expected_oid, value, output in (
+                ((23,), 23, b"7", b"stored format"),
+                ((), 25, b"literal", b"literal"),
+            ):
+                response = cycle(
+                    connection,
+                    [parse("SELECT format($1)", oids), frame(b"D", b"S\0"),
+                     bind((value,)), execute],
+                    parameter_description=True,
+                )
+                assert (b"t", struct.pack("!HI", 1, expected_oid)) in response, response
+                assert (b"D", struct.pack("!Hi", 1, len(output)) + output) in response, response
+            connection.query(
+                "CREATE FUNCTION public.format(template text, values_arg integer[]) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'stored packed array'$$"
+            )
+            assert connection.query(
+                "SELECT format('%s', VARIADIC ARRAY[7]), "
+                "pg_catalog.format('%s', VARIADIC ARRAY[7]), "
+                "format('%s', VARIADIC ARRAY['text value']), "
+                "format(template => '%s', VARIADIC values_arg => ARRAY[7]), "
+                "format(values_arg => ARRAY[7], template => '%s')"
+            ) == [["stored packed array", "7", "text value",
+                   "stored packed array", "stored packed array"]]
+            assert connection.query(
+                "SELECT pg_catalog.jsonb_build_array(VARIADIC '1 2'::oidvector), "
+                "pg_catalog.json_build_array(VARIADIC '1 2'::int2vector), "
+                "pg_catalog.format('%s %s', VARIADIC '1 2'::oidvector)"
+            ) == [['["1", "2"]', "[1, 2]", "1 2"]]
+            packed_query = "SELECT format($1, VARIADIC $2)"
+            fixed_response = cycle(
+                connection,
+                [parse("SELECT pg_catalog.format(VARIADIC $1)", ()), frame(b"D", b"S\0"),
+                 bind((b"%%",)), execute],
+                parameter_description=True,
+            )
+            assert (b"t", struct.pack("!HI", 1, 25)) in fixed_response, fixed_response
+            assert (b"D", struct.pack("!Hi", 1, 1) + b"%") in fixed_response, fixed_response
+            defaulted = cycle(
+                connection,
+                [parse("SELECT pg_catalog.jsonb_set($1, '{x}'::text[], VARIADIC $2)", ()),
+                 frame(b"D", b"S\0"), bind((b"{}", b"1")), execute],
+                parameter_description=True,
+            )
+            assert (b"t", struct.pack("!HII", 2, 3802, 3802)) in defaulted, defaulted
+            updated_json = b'{"x": 1}'
+            assert (b"D", struct.pack("!Hi", 1, len(updated_json)) + updated_json) in defaulted, defaulted
+            response = cycle(
+                connection,
+                [parse(packed_query, (0, 1007)), frame(b"D", b"S\0"),
+                 bind((b"%s", b"{7}")), execute],
+                parameter_description=True,
+            )
+            assert (b"t", struct.pack("!HII", 2, 25, 1007)) in response, response
+            packed_result = b"stored packed array"
+            assert (b"D", struct.pack("!Hi", 1, len(packed_result)) + packed_result) in response, response
+            connection.query("SAVEPOINT packed_parameters")
+            response = cycle(connection, [parse(packed_query, ())])
+            assert (b"E", "42725") in response, response
+            connection.query("ROLLBACK TO packed_parameters")
+            for native_query in (
+                "SELECT pg_catalog.format($1, VARIADIC $2)",
+                "SELECT pg_catalog.jsonb_build_array(VARIADIC $1)",
+            ):
+                response = cycle(connection, [parse(native_query, ())])
+                assert (b"E", "42804") in response, (native_query, response)
+                connection.query("ROLLBACK TO packed_parameters")
+            connection.query("RELEASE packed_parameters")
+            connection.query("DROP FUNCTION public.format(text, integer[])")
+            connection.query(
+                "CREATE FUNCTION public.format(integer, integer[]) RETURNS text "
+                "LANGUAGE sql AS $$SELECT 'stored integer control'$$"
+            )
+            connection.query("SAVEPOINT packed_native_winner")
+            response = cycle(connection, [parse("SELECT format('%s'::text, VARIADIC $1)", ())])
+            assert (b"E", "42804") in response, response
+            connection.query("ROLLBACK TO packed_native_winner")
+            connection.query("RELEASE packed_native_winner")
+            connection.query(
+                "CREATE FUNCTION public.jsonb_set(replacement jsonb, jsonb_in jsonb, path text[]) "
+                "RETURNS jsonb LANGUAGE sql AS $$SELECT '{}'::jsonb$$"
+            )
+            connection.query("SET LOCAL search_path TO public, pg_catalog")
+            connection.query("SAVEPOINT misplaced_variadic")
+            response = cycle(connection, [parse(
+                "SELECT jsonb_set(jsonb_in => '{}'::jsonb, path => $1, VARIADIC replacement => $1)", ()
+            )])
+            assert (b"E", "42883") in response, response
+            connection.query("ROLLBACK TO misplaced_variadic")
+            connection.query("RELEASE misplaced_variadic")
+            try:
+                connection.query("SELECT jsonb_build_array('x')")
+            except WireError as error:
+                assert error.sqlstate == "42725", error
+            else:
+                raise AssertionError("ambiguous variadic overload was accepted")
+        finally:
+            connection.query("ROLLBACK")
+
+
+NATIVE_CALL_VIEWS = (
+    ("p12_native_count_view", "count(7)", "pg_catalog.count(", [["1"]]),
+    ("p12_native_count_window", "count(7) OVER ()", "pg_catalog.count(", [["1"]]),
+    ("p12_native_count_star", "count(*) FROM p12_native_call_input", "pg_catalog.count(*)", [["2"]]),
+    ("p12_native_count_star_window", "count(*) OVER () FROM p12_native_call_input",
+     "pg_catalog.count(*) OVER", [["2"], ["2"]]),
+    ("p12_native_ranking_window", "row_number() OVER (ORDER BY n) FROM p12_native_call_input",
+     "pg_catalog.row_number() OVER", [["1"], ["2"]]),
+    ("p12_native_sum_view", "sum(n) FROM p12_native_call_input", "sum(", [["3"]]),
+    ("p12_native_named_window",
+     "string_agg(delimiter => ','::text, value => n::text) OVER "
+     "(ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM p12_native_call_input",
+     "string_agg(delimiter =>", [["1,2"], ["1,2"]]),
+)
+
+NATIVE_CALL_ROUTINES = (
+    ("p12_native_count_atomic", "BEGIN ATOMIC SELECT count(*) FROM p12_native_call_input; END",
+     "pg_catalog.count(*)", "2"),
+    ("p12_native_count_atomic_no_from", "BEGIN ATOMIC SELECT count(*); END", "pg_catalog.count(*)", "1"),
+    ("p12_native_rank_atomic_no_from", "BEGIN ATOMIC SELECT row_number() OVER (); END",
+     "pg_catalog.row_number()", "1"),
+    ("p12_native_count_return", "RETURN count(*) + 1", "pg_catalog.count(*)", "2"),
+)
+
+
+def create_native_call_definitions(connection):
+    connection.query("CREATE TABLE p12_native_call_input (n integer)")
+    connection.query("INSERT INTO p12_native_call_input VALUES (1), (2)")
+    for name, expression, _, _ in NATIVE_CALL_VIEWS:
+        call, separator, source = expression.partition(" FROM ")
+        connection.query(f"CREATE VIEW {name} AS SELECT {call} AS n{separator}{source}")
+    for name, body, _, _ in NATIVE_CALL_ROUTINES:
+        connection.query(f"CREATE FUNCTION {name}() RETURNS bigint LANGUAGE SQL {body}")
+    connection.query(
+        "CREATE FUNCTION public.count(integer) RETURNS integer "
+        "LANGUAGE sql AS $$SELECT 44$$"
+    )
+    connection.query("CREATE FUNCTION public.count() RETURNS integer LANGUAGE sql AS 'SELECT 42'")
+    connection.query("CREATE FUNCTION public.row_number() RETURNS integer LANGUAGE sql AS 'SELECT 42'")
+    connection.query("CREATE FUNCTION public.sum(bigint) RETURNS integer LANGUAGE sql AS 'SELECT 42'")
+    connection.query(
+        "CREATE FUNCTION public.string_agg(integer, integer) RETURNS integer LANGUAGE sql AS 'SELECT 42'"
+    )
+
+
+def verify_native_call_definitions(connection):
+    assert connection.query("SELECT count(7)") == [["44"]]
+    for name in ("p12_native_count_view", "p12_native_count_window"):
+        definition, = connection.query(f"SELECT pg_get_viewdef('{name}'::regclass)")[0]
+        assert connection.query(definition) == [["1"]], definition
+    connection.query("SET search_path TO public, pg_catalog")
+    try:
+        assert connection.query("SELECT count(7), count(), row_number()") == [["44", "42", "42"]]
+        for name, _, spelling, expected in NATIVE_CALL_VIEWS:
+            assert connection.query(f"SELECT n FROM {name}") == expected
+            definition, = connection.query(f"SELECT pg_get_viewdef('{name}'::regclass)")[0]
+            assert spelling in definition, definition
+            assert "pg_catalog.sum(" not in definition and "pg_catalog.string_agg(" not in definition, definition
+            assert connection.query(definition) == expected, definition
+        for name, _, spelling, expected in NATIVE_CALL_ROUTINES:
+            assert connection.query(f"SELECT {name}()") == [[expected]]
+            definition, = connection.query(f"SELECT pg_get_functiondef('{name}()'::regprocedure)")[0]
+            assert spelling in definition, definition
+            replay = f"{name}_replay"
+            connection.query(definition.replace(f"{name}(", f"{replay}(", 1))
+            assert connection.query(f"SELECT {replay}()") == [[expected]]
+            connection.query(f"DROP FUNCTION {replay}()")
+    finally:
+        connection.query("RESET search_path")
+
+
+def verify_aggregate_and_stored_overloads(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT oid, proname, prokind, proisstrict, proargtypes, prorettype "
+            "FROM pg_catalog.pg_proc WHERE oid BETWEEN 2100 AND 2114 "
+            "AND oid <> 2112 ORDER BY oid"
+        ) == [
+            [str(oid), name, "a", "f", str(argument), str(result)]
+            for oid, name, argument, result in (
+                (2100, "avg", 20, 1700), (2101, "avg", 23, 1700),
+                (2102, "avg", 21, 1700), (2103, "avg", 1700, 1700),
+                (2104, "avg", 700, 701), (2105, "avg", 701, 701),
+                (2106, "avg", 1186, 1186), (2107, "sum", 20, 1700),
+                (2108, "sum", 23, 20), (2109, "sum", 21, 20),
+                (2110, "sum", 700, 700), (2111, "sum", 701, 701),
+                (2113, "sum", 1186, 1186), (2114, "sum", 1700, 1700),
+            )
+        ]
+        assert connection.query(
+            "SELECT 'pg_catalog.sum(integer)'::regprocedure::oid, "
+            "'pg_catalog.avg(interval)'::regprocedure::oid, "
+            "avg(6::integer)::integer, sum(7::integer)"
+        ) == [["2108", "2106", "6", "7"]]
+        assert connection.query(
+            "SELECT oid, proname, prokind, provolatile, proargnames, prorettype "
+            "FROM pg_catalog.pg_proc WHERE oid IN "
+            "('min(integer)'::regprocedure::oid, 'max(pg_lsn)'::regprocedure::oid, "
+            "'array_agg(anynonarray)'::regprocedure::oid, "
+            "'json_agg(anyelement)'::regprocedure::oid, "
+            "'string_agg(text,text)'::regprocedure::oid, "
+            "'string_agg(bytea,bytea)'::regprocedure::oid) ORDER BY oid"
+        ) == [
+            ["2132", "min", "a", "i", None, "23"],
+            ["2335", "array_agg", "a", "i", None, "2277"],
+            ["3175", "json_agg", "a", "s", None, "114"],
+            ["3538", "string_agg", "a", "i", "{value,delimiter}", "25"],
+            ["3545", "string_agg", "a", "i", "{value,delimiter}", "17"],
+            ["4189", "max", "a", "i", None, "3220"],
+        ]
+        assert connection.query("SELECT array_agg('x'::text)") == [["{x}"]]
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                "CREATE FUNCTION public.array_agg(text[]) RETURNS integer LANGUAGE sql AS 'SELECT 41'"
+            )
+            connection.query(
+                "CREATE FUNCTION public.array_agg(text) RETURNS integer LANGUAGE sql AS 'SELECT 42'"
+            )
+            assert connection.query(
+                "SELECT array_agg(ARRAY['x']::text[]), array_agg('x'::text), "
+                "pg_catalog.array_agg('x'::text)"
+            ) == [["41", "42", "{x}"]]
+            create_native_call_definitions(connection)
+            connection.query(
+                "CREATE FUNCTION public.sum(value text) RETURNS integer "
+                "LANGUAGE sql AS $$SELECT 42$$"
+            )
+            assert connection.query(
+                "SELECT count(7), sum('x'::text), count(*), sum(7), sum(value => 'x')"
+            ) == [["44", "42", "1", "7", "42"]]
+            assert connection.query(
+                "SELECT sum(VARIADIC 'x'::text), sum(VARIADIC value => 'x'::text)"
+            ) == [["42", "42"]]
+            connection.query(
+                "CREATE FUNCTION public.sum(value integer) RETURNS integer "
+                "LANGUAGE sql AS $$SELECT 71$$"
+            )
+            assert connection.query("SELECT sum(VARIADIC 7)") == [["7"]]
+            connection.query("SET LOCAL search_path TO public, pg_catalog")
+            assert connection.query(
+                "SELECT sum(VARIADIC 7), pg_catalog.sum(VARIADIC 7)"
+            ) == [["71", "7"]]
+            connection.query("SET LOCAL search_path TO DEFAULT")
+            connection.query("DROP FUNCTION public.sum(integer)")
+            verify_native_call_definitions(connection)
+            assert connection.query(
+                "SELECT id, count(7) FROM generate_series(1, 2) AS x(id) "
+                "WHERE sum('x'::text) = 42 ORDER BY id"
+            ) == [["1", "44"], ["2", "44"]]
+            assert connection.query(
+                "SELECT sum(id::text), count(*) FROM generate_series(1, 2) AS x(id) "
+                "GROUP BY sum(id::text)"
+            ) == [["42", "2"]]
+            assert connection.query(
+                "SELECT sum(count(*)::text) FROM generate_series(1, 2)"
+            ) == [["42"]]
+            assert connection.query(
+                "SELECT sum(sum(id)) OVER () FROM generate_series(1, 2) AS x(id)"
+            ) == [["3"]]
+            connection.query(
+                "CREATE TABLE p12_aggregate_spelling (x integer DEFAULT sum('x'::text), "
+                "CHECK (sum(x::text) = 42))"
+            )
+            assert connection.query(
+                "INSERT INTO p12_aggregate_spelling DEFAULT VALUES RETURNING x"
+            ) == [["42"]]
+            for sql, sqlstate in (
+                ("SELECT sum('x'::text) OVER ()", "42809"),
+                ("SELECT sum('x'::text) OVER missing_window", "42809"),
+                ("SELECT sum(DISTINCT 'x'::text)", "42809"),
+                ("SELECT sum('x'::text ORDER BY 'x'::text)", "42809"),
+                ("SELECT sum(sum(id)) FROM generate_series(1, 2) AS x(id)", "42803"),
+            ):
+                connection.query("SAVEPOINT invalid_aggregate_syntax")
+                try:
+                    connection.query(sql)
+                except WireError as error:
+                    assert error.sqlstate == sqlstate, (sql, error)
+                else:
+                    raise AssertionError(f"invalid aggregate syntax was accepted: {sql}")
+                finally:
+                    connection.query("ROLLBACK TO invalid_aggregate_syntax")
+                    connection.query("RELEASE invalid_aggregate_syntax")
+            try:
+                connection.query("CREATE TABLE p12_native_aggregate_default (x integer DEFAULT sum(7))")
+            except WireError as error:
+                assert error.sqlstate == "42803", error
+            else:
+                raise AssertionError("DEFAULT accepted a native aggregate")
+        finally:
+            connection.query("ROLLBACK")
+
+
+def verify_count_overloads(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            """SELECT oid, prokind, prorettype FROM pg_proc WHERE oid IN
+               ('pg_catalog.count()'::regprocedure::oid,
+                'pg_catalog.count("any")'::regprocedure::oid) ORDER BY oid"""
+        ) == [["2147", "a", "20"], ["2803", "a", "20"]]
+        connection.query("BEGIN")
+        try:
+            connection.query("CREATE FUNCTION public.count() RETURNS integer LANGUAGE sql AS 'SELECT 42'")
+            assert connection.query("SELECT count(*), count(1)") == [["1", "1"]]
+            connection.query("SET LOCAL search_path TO public, pg_catalog")
+            assert connection.query("SELECT count(), pg_catalog.count(*)") == [["42", "1"]]
+            assert connection.query("SELECT pg_catalog.count(*) OVER ()") == [["1"]]
+            for call, message in (
+                ("count(*)", "count(*) specified, but count is not an aggregate function"),
+                ("public.count(*)", "public.count(*) specified, but public.count is not an aggregate function"),
+                ("pg_catalog.count()", "pg_catalog.count(*) must be used to call a parameterless aggregate function"),
+            ):
+                connection.query("SAVEPOINT count_call")
+                try:
+                    connection.query(f"SELECT {call}")
+                except WireError as error:
+                    assert error.sqlstate == "42809", error
+                    assert error.fields["M"] == message, error
+                else:
+                    raise AssertionError(f"unexpected success for {call}")
+                finally:
+                    connection.query("ROLLBACK TO count_call")
+                    connection.query("RELEASE count_call")
+        finally:
+            connection.query("ROLLBACK")
+
+
+def verify_window_ranking_overloads(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT oid, proname, prokind, prorettype, pg_function_is_visible(oid) "
+            "FROM pg_catalog.pg_proc WHERE oid IN "
+            "('pg_catalog.row_number()'::regprocedure::oid, "
+            "'pg_catalog.rank()'::regprocedure::oid, "
+            "'pg_catalog.dense_rank()'::regprocedure::oid) ORDER BY oid"
+        ) == [["3100", "row_number", "w", "20", "t"],
+              ["3101", "rank", "w", "20", "t"],
+              ["3102", "dense_rank", "w", "20", "t"]]
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                "CREATE FUNCTION public.rank() RETURNS bigint LANGUAGE sql AS $$SELECT 42::bigint$$"
+            )
+            assert connection.query("SELECT rank() OVER ()") == [["1"]]
+            connection.query("SAVEPOINT standalone_rank")
+            try:
+                connection.query("SELECT rank()")
+            except WireError as error:
+                assert error.sqlstate == "42809", error
+            else:
+                raise AssertionError("native rank() was accepted without OVER")
+            finally:
+                connection.query("ROLLBACK TO standalone_rank")
+                connection.query("RELEASE standalone_rank")
+            connection.query("SET LOCAL search_path TO public, pg_catalog")
+            assert connection.query("SELECT rank(), pg_catalog.rank() OVER ()") == [["42", "1"]]
+            assert connection.query(
+                "SELECT 'rank()'::regprocedure::oid = 'public.rank()'::regprocedure::oid, "
+                "pg_function_is_visible(3101::oid)"
+            ) == [["t", "f"]]
+            for name in ("rank", "public.rank"):
+                connection.query("SAVEPOINT stored_rank")
+                try:
+                    connection.query(f"SELECT {name}() OVER ()")
+                except WireError as error:
+                    assert error.sqlstate == "42809", error
+                else:
+                    raise AssertionError(f"OVER accepted the stored {name}() scalar")
+                finally:
+                    connection.query("ROLLBACK TO stored_rank")
+                    connection.query("RELEASE stored_rank")
+        finally:
+            connection.query("ROLLBACK")
+
+
+def verify_native_required_arguments(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT count(*) FROM pg_catalog.pg_partition_ancestors(partitionid => NULL::regclass)"
+        ) == [["0"]]
+        assert connection.query(
+            "SELECT count(*) FROM pg_catalog.pg_get_publication_tables("
+            "target_relid => NULL::oid, pubnames => NULL::text[])"
+        ) == [["0"]]
+
+
+def verify_native_typed_variadic_overload(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE TABLE native_variadic_table (id integer)")
+        connection.query("CREATE PUBLICATION native_variadic_pub FOR TABLE native_variadic_table")
+        for marker, oid, value in (
+            ("VARIADIC ", 1009, b"{native_variadic_pub}"),
+            ("", 25, b"native_variadic_pub"),
+        ):
+            statement = b"publication_parameter_" + str(oid).encode()
+            query = (
+                "SELECT relid::regclass::text FROM "
+                f"pg_catalog.pg_get_publication_tables({marker}$1)"
+            )
+            description = cycle(
+                connection, [parse(query, name=statement), frame(b"D", b"S" + statement + b"\0")],
+                parameter_description=True,
+            )
+            assert [body for kind, body in description if kind == b"t"] == [struct.pack("!HI", 1, oid)]
+            bound = cycle(connection, [bind((value,), statement=statement), frame(b"E", bytes(5))])
+            expected = b"native_variadic_table"
+            assert bound == [(b"D", struct.pack("!Hi", 1, len(expected)) + expected)], bound
+        connection.query("ALTER PUBLICATION native_variadic_pub DROP TABLE native_variadic_table")
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                "CREATE FUNCTION public.pg_get_publication_tables(text) RETURNS integer "
+                "LANGUAGE sql AS 'SELECT 42'"
+            )
+            call = "pg_get_publication_tables('native_variadic_pub'::text)"
+            assert connection.query(f"SELECT {call}") == []
+            connection.query("SET LOCAL search_path TO public, pg_catalog")
+            assert connection.query(f"SELECT {call}") == [["42"]]
+            assert connection.query(f"SELECT pg_catalog.{call}") == []
+            assert connection.query(
+                "SELECT pg_get_publication_tables(VARIADIC ARRAY['native_variadic_pub']::text[])"
+            ) == []
+            assert connection.query(
+                "SELECT pg_get_publication_tables('native_variadic_pub'::text, 'native_variadic_pub'::text)"
+            ) == []
+            assert connection.query(
+                "SELECT pg_get_publication_tables(ARRAY['native_variadic_pub']::text[], NULL::integer)"
+            ) == []
+            assert connection.query(
+                "SELECT pg_catalog.pg_get_publication_tables("
+                "ARRAY['native_variadic_pub']::text[], VARIADIC NULL::integer)"
+            ) == []
+        finally:
+            connection.query("ROLLBACK")
+            connection.query("DROP PUBLICATION native_variadic_pub")
+            connection.query("DROP TABLE native_variadic_table")
+
+
+def verify_json_native_defaults(port):
+    with contextlib.closing(Connection(port)) as connection:
+        rows = connection.query(
+            "SELECT oid, proname, proargtypes, pronargs, pronargdefaults, "
+            "pg_get_function_identity_arguments(oid), pg_get_function_arguments(oid) "
+            "FROM pg_proc WHERE proname IN ('jsonb_set', 'jsonb_insert') ORDER BY oid"
+        )
+        prefix = "jsonb_in jsonb, path text[], replacement jsonb, "
+        assert rows == [
+            ["3305", "jsonb_set", "3802 1009 3802 16", "4", "1",
+             prefix + "create_if_missing boolean", prefix + "create_if_missing boolean DEFAULT true"],
+            ["3579", "jsonb_insert", "3802 1009 3802 16", "4", "1",
+             prefix + "insert_after boolean", prefix + "insert_after boolean DEFAULT false"],
+        ]
+        assert connection.query(
+            "SELECT pg_catalog.jsonb_set('{}'::jsonb, ARRAY['a'], '1'::jsonb) ->> 'a', "
+            "pg_catalog.jsonb_set('{}'::jsonb, ARRAY['a'], '1'::jsonb, false) ->> 'a', "
+            "pg_catalog.jsonb_insert('[2]'::jsonb, ARRAY['0'], '1'::jsonb) ->> 0, "
+            "pg_catalog.jsonb_insert('[2]'::jsonb, ARRAY['0'], '1'::jsonb, true) ->> 0"
+        ) == [["1", None, "1", "2"]]
+        statement = b"jsonb_default_call"
+        description = cycle(
+            connection,
+            [parse("SELECT pg_catalog.jsonb_set($1, $2, $3) ->> 'a'", name=statement),
+             frame(b"D", b"S" + statement + b"\0")],
+            parameter_description=True,
+        )
+        assert description[0] == (b"t", struct.pack("!HIII", 3, 3802, 1009, 3802)), description
+        for value in (b"1", b"2"):
+            assert cycle(
+                connection,
+                [bind((b"{}", b"{a}", value), statement=statement), frame(b"E", bytes(5))],
+            ) == [(b"D", struct.pack("!Hi", 1, 1) + value)]
+        assert connection.query(
+            "SELECT pg_catalog.jsonb_set(replacement => '1'::jsonb, jsonb_in => '{}'::jsonb, "
+            "path => ARRAY['a']) ->> 'a', "
+            "pg_catalog.jsonb_insert('[2]'::jsonb, replacement => '1'::jsonb, "
+            "path => ARRAY['0']) ->> 0, "
+            "pg_catalog.jsonb_insert(insert_after => true, replacement => '1'::jsonb, "
+            "path => ARRAY['0'], jsonb_in => '[2]'::jsonb) ->> 0"
+        ) == [["1", "1", "2"]]
+        connection.query(
+            "CREATE FUNCTION public.jsonb_set(jsonb_in jsonb, path text[], replacement jsonb) "
+            'RETURNS jsonb LANGUAGE SQL IMMUTABLE AS $$ SELECT \'{"a":42}\'::jsonb $$'
+        )
+        call = (
+            "SELECT jsonb_set(replacement => '1'::jsonb, jsonb_in => '{}'::jsonb, "
+            "path => ARRAY['a']) ->> 'a'"
+        )
+        assert connection.query(call) == [["1"]]
+        connection.query("SET search_path TO public, pg_catalog")
+        assert connection.query(call) == [["42"]]
+        assert connection.query("SELECT jsonb_set('{}'::jsonb, ARRAY['a'], '1'::jsonb) ->> 'a'") == [["42"]]
+        connection.query("RESET search_path")
+        connection.query("DROP FUNCTION public.jsonb_set(jsonb, text[], jsonb)")
+
+
+def verify_routine_array_types(port, *, recovered=False):
+    with contextlib.closing(Connection(port)) as connection:
+        if not recovered:
+            connection.query(
+                "CREATE FUNCTION p12_array_result(items text[] DEFAULT ARRAY['default']) "
+                "RETURNS text[] LANGUAGE SQL IMMUTABLE AS $$ SELECT items $$"
+            )
+            connection.query(
+                "CREATE FUNCTION p12_array_table(int[]) RETURNS TABLE(items int[]) "
+                "LANGUAGE SQL IMMUTABLE AS $$ SELECT $1 $$"
+            )
+        assert connection.query(
+            "SELECT p12_array_result(), p12_array_result(ARRAY['x', 'y'])"
+        ) == [["{default}", "{x,y}"]]
+        assert connection.query("SELECT items FROM p12_array_table(ARRAY[2, 3])") == [["{2,3}"]]
+        if recovered:
+            connection.query("DROP FUNCTION p12_array_result(text[]), p12_array_table(int[])")
+
+
+def verify_varbit_columns(port, *, recovered=False):
+    wide = "10101" * 6000
+    wide_uncompressible = f"{random.Random(13).getrandbits(32000):032000b}"
+    with contextlib.closing(Connection(port)) as connection:
+        if not recovered:
+            connection.query(
+                "CREATE TABLE varbit_columns (id int PRIMARY KEY, "
+                "bounded bit varying(5) DEFAULT B'01', wide varbit, "
+                "items bit varying(5)[] DEFAULT ARRAY[B'01'::varbit, NULL])"
+            )
+            connection.query("INSERT INTO varbit_columns(id, wide) VALUES (1, '111'), (2, NULL)")
+            connection.query(
+                f"INSERT INTO varbit_columns(id, bounded, wide) VALUES (3, B'10101', '{wide}'::varbit)"
+            )
+            connection.query(
+                f"INSERT INTO varbit_columns(id, bounded, wide) VALUES (4, B'0', '{wide_uncompressible}'::varbit)"
+            )
+            connection.query("UPDATE varbit_columns SET bounded = B'1101' WHERE id = 1")
+            connection.query("UPDATE varbit_columns SET items = '[-2:-1]={10101,NULL}' WHERE id = 1")
+            connection.query("UPDATE varbit_columns SET items[-1] = B'111' WHERE id = 1")
+            for assignment in (
+                "bounded = '110110'", "bounded = B'110110'", "bounded = B'110110'::varbit",
+                "items = '{110110,NULL}'", "items[-1] = B'110110'",
+            ):
+                try:
+                    connection.query(f"UPDATE varbit_columns SET {assignment} WHERE id = 1")
+                except WireError as error:
+                    assert error.sqlstate == "22001", (assignment, error)
+                else:
+                    raise AssertionError(f"expected oversized assignment to fail: {assignment}")
+        assert connection.query(
+            "SELECT id, bounded, length(wide), octet_length(wide) FROM varbit_columns ORDER BY id"
+        ) == [["1", "1101", "3", "1"], ["2", "01", None, None],
+              ["3", "10101", "30000", "3750"], ["4", "0", "32000", "4000"]]
+        assert connection.query("SELECT items FROM varbit_columns WHERE id IN (1, 2) ORDER BY id") == [
+            ["[-2:-1]={10101,111}"], ["{01,NULL}"]
+        ]
+        assert connection.query(f"SELECT wide = '{wide}'::varbit FROM varbit_columns WHERE id = 3") == [
+            ["t"]
+        ]
+        assert connection.query(
+            f"SELECT wide = '{wide_uncompressible}'::varbit FROM varbit_columns WHERE id = 4"
+        ) == [["t"]]
+        if recovered:
+            connection.query("DROP TABLE varbit_columns")
+
+
+def verify_fixed_bit_columns(port, *, recovered=False):
+    with contextlib.closing(Connection(port)) as connection:
+        if not recovered:
+            connection.query(
+                "CREATE TABLE fixed_bit_columns (id int PRIMARY KEY, flag bit, "
+                "mask bit(3) DEFAULT B'001', masks bit(3)[])"
+            )
+            connection.query("INSERT INTO fixed_bit_columns(id, flag, masks) VALUES (1, '1', '{001,NULL}')")
+            connection.query("UPDATE fixed_bit_columns SET mask = B'1'::bit(3), masks[2] = B'110' WHERE id = 1")
+            for assignment in ("flag = B'01'", "mask = '11'", "mask = B'1111'::varbit",
+                               "masks = '{11}'", "masks[2] = B'01'"):
+                try:
+                    connection.query(f"UPDATE fixed_bit_columns SET {assignment} WHERE id = 1")
+                except WireError as error:
+                    assert error.sqlstate == "22026", (assignment, error)
+                else:
+                    raise AssertionError(f"expected wrong width to fail: {assignment}")
+        assert connection.query("SELECT flag, mask, masks FROM fixed_bit_columns") == [
+            ["1", "100", "{001,110}"]
+        ]
+        if recovered:
+            connection.query("DROP TABLE fixed_bit_columns")
+
+
+def verify_bit_indexes(port, *, recovered=False, check_plans=False):
+    wide_prefix = "0" * 4900
+    with contextlib.closing(Connection(port)) as connection:
+        if not recovered:
+            connection.query("CREATE TABLE bit_index_probe (id int, mask bit(3), bits varbit)")
+            connection.query("CREATE INDEX bit_index_probe_mask ON bit_index_probe (mask)")
+            connection.query(
+                "CREATE UNIQUE INDEX bit_index_probe_bits ON bit_index_probe (id, bits)"
+            )
+            connection.query(
+                "INSERT INTO bit_index_probe VALUES "
+                "(1,B'000',B''),(1,B'001',B'0'),(1,B'010',B'00'),"
+                "(1,B'011',B'001'),(1,B'100',B'01'),(1,B'101',B'1'),"
+                "(1,B'110',NULL),(1,B'111',NULL),(2,B'011',B'001')"
+            )
+            try:
+                connection.query("INSERT INTO bit_index_probe VALUES (1,B'111',B'00')")
+            except WireError as error:
+                assert error.sqlstate == "23505", error
+            else:
+                raise AssertionError("the composite bit index accepted a duplicate key")
+            # These keys share several complete groups and differ immediately
+            # after a group boundary, or at the end of a proper prefix.
+            connection.query(
+                f"INSERT INTO bit_index_probe VALUES "
+                f"(3000,B'111',B'{wide_prefix}'),"
+                f"(3000,B'111',B'{wide_prefix}0'),"
+                f"(3000,B'111',B'{wide_prefix}1')"
+            )
+        range_query = (
+            "SELECT bits FROM bit_index_probe WHERE id=1 AND bits >= '0' "
+            "AND bits < '1' ORDER BY bits DESC"
+        )
+        equality_query = "SELECT bits FROM bit_index_probe WHERE mask=B'000'"
+        if check_plans:
+            connection.query(
+                "INSERT INTO bit_index_probe "
+                "SELECT i,B'111',B'0' FROM generate_series(3,2000) AS g(i)"
+            )
+            connection.query("ANALYZE bit_index_probe")
+            for query, index in ((range_query, "bit_index_probe_bits"),
+                                 (equality_query, "bit_index_probe_mask")):
+                plan = connection.query("EXPLAIN " + query)
+                assert any(f"Index Scan using {index}" in row[0] for row in plan), plan
+        assert connection.query(range_query) == [["01"], ["001"], ["00"], ["0"]]
+        assert connection.query(equality_query) == [[""]]
+        assert connection.query(
+            "SELECT c.opcname, f.opfname, a.amname, t.typname, c.opcdefault, "
+            "pg_catalog.pg_opclass_is_visible(c.oid), pg_catalog.pg_opfamily_is_visible(f.oid) "
+            "FROM pg_catalog.pg_opclass c JOIN pg_catalog.pg_opfamily f ON f.oid=c.opcfamily "
+            "JOIN pg_catalog.pg_am a ON a.oid=c.opcmethod "
+            "JOIN pg_catalog.pg_type t ON t.oid=c.opcintype "
+            "WHERE a.amname='btree' AND (c.opcname='bit_ops' OR c.opcname='varbit_ops') "
+            "ORDER BY c.opcname"
+        ) == [["bit_ops", "bit_ops", "btree", "bit", "t", "t", "t"],
+              ["varbit_ops", "varbit_ops", "btree", "varbit", "t", "t", "t"]]
+        assert connection.query(
+            "SELECT pg_opclass_is_visible(0::oid), pg_opfamily_is_visible(0::oid)"
+        ) == [[None, None]]
+        assert connection.query(
+            "SELECT cl.relname, i.indclass FROM pg_catalog.pg_index i "
+            "JOIN pg_catalog.pg_class cl ON cl.oid=i.indexrelid "
+            "WHERE cl.relname IN ('bit_index_probe_mask','bit_index_probe_bits') "
+            "ORDER BY cl.relname"
+        ) == [["bit_index_probe_bits", "1978 10043"], ["bit_index_probe_mask", "10002"]]
+        if not recovered:
+            connection.query("BEGIN")
+            connection.query("CREATE INDEX bit_index_pending ON bit_index_probe (length(mask))")
+            pending = (
+                "SELECT i.indclass FROM pg_catalog.pg_index i "
+                "JOIN pg_catalog.pg_class cl ON cl.oid=i.indexrelid "
+                "WHERE cl.relname='bit_index_pending'"
+            )
+            assert connection.query(pending) == [["1978"]]
+            with contextlib.closing(Connection(port)) as observer:
+                assert observer.query(pending) == []
+            connection.query("ROLLBACK")
+            assert connection.query(pending) == []
+            connection.query("CREATE TABLE bit_index_toast_probe (payload text)")
+            assert connection.query(
+                "SELECT i.indclass FROM pg_catalog.pg_index i "
+                "JOIN pg_catalog.pg_class cl ON i.indrelid=cl.reltoastrelid "
+                "WHERE cl.relname='bit_index_toast_probe'"
+            ) == [["1981 1978"]]
+            connection.query("DROP TABLE bit_index_toast_probe")
+        assert connection.query(
+            "SELECT bits FROM bit_index_probe WHERE id=3000 ORDER BY bits"
+        ) == [[wide_prefix], [wide_prefix + "0"], [wide_prefix + "1"]]
+        if recovered:
+            connection.query("DROP TABLE bit_index_probe")
+
+
+def verify_pg_typeof(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT pg_typeof('x'), pg_typeof(NULL), pg_typeof(NULL::varchar(7)), "
+            "pg_typeof(ARRAY[1::bigint]), pg_typeof(ROW(1, 'x')), "
+            "pg_typeof(pg_typeof(1)), pg_typeof(NULL)::oid"
+        ) == [["unknown", "unknown", "character varying", "bigint[]", "record", "regtype", "705"]]
+        assert connection.query(
+            "SELECT proargtypes,prorettype,provolatile,proisstrict,prosrc "
+            "FROM pg_catalog.pg_proc WHERE oid=1619"
+        ) == [["2276", "2206", "s", "f", "pg_typeof"]]
+        assert connection.query(
+            """SELECT 'pg_catalog.pg_typeof("any")'::regprocedure::oid,
+                      pg_get_function_identity_arguments(1619)"""
+        ) == [["1619", '"any"']]
+        try:
+            connection.query("SELECT pg_typeof(1/0)")
+        except WireError as error:
+            assert error.sqlstate == "22012", error
+        else:
+            raise AssertionError("expected pg_typeof to evaluate its argument")
+        connection.query("CREATE FUNCTION typeof_int(x bigint) RETURNS pg_catalog.regtype "
+                         "LANGUAGE SQL AS $$ SELECT pg_catalog.pg_typeof(x) $$")
+        try:
+            assert connection.query("SELECT typeof_int(NULL), typeof_int(NULL)::oid") == [["bigint", "20"]]
+        finally:
+            connection.query("DROP FUNCTION typeof_int(bigint)")
+    with contextlib.closing(RawConnection(port)) as connection:
+        assert cycle(connection, [parse("SELECT pg_typeof($1)")]) == [(b"E", "42P18")]
+        result = cycle(
+            connection, [parse("SELECT pg_catalog.pg_typeof($1)", oids=(23,)),
+                         frame(b"D", b"S\0"), bind((struct.pack("!i", 42),), (1,)),
+                         frame(b"E", bytes(5))], parameter_description=True,
+        )
+        assert result[0] == (b"t", struct.pack("!HI", 1, 23)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, 7) + b"integer"), result
+
+
+def verify_at_timezone(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET TIME ZONE 'UTC'")
+        assert connection.query(
+            "SELECT TIMESTAMP '2024-03-10 02:30' AT TIME ZONE 'America/New_York', "
+            "TIMESTAMP '2024-11-03 01:30' AT TIME ZONE 'America/New_York', "
+            "TIMESTAMPTZ '2024-07-01 00:00+00' AT TIME ZONE 'America/New_York'"
+        ) == [["2024-03-10 07:30:00+00", "2024-11-03 06:30:00+00", "2024-06-30 20:00:00"]]
+        assert connection.query(
+            "SELECT TIMESTAMP '2000-01-01' AT TIME ZONE '+05:30', "
+            "TIMESTAMP '2000-01-01' AT TIME ZONE INTERVAL '5:30:00.9', "
+            "TIMESTAMPTZ '2000-01-01 00:00+00' AT TIME ZONE INTERVAL '5:30:00.9', "
+            "'23:45:00-02'::timetz AT TIME ZONE INTERVAL '5:30', "
+            "TIMESTAMP '2000-01-01' AT TIME ZONE 'EST5EDT,M3.2.0,M11.1.0' "
+            "AT TIME ZONE 'UTC' + INTERVAL '1 day', "
+            "TIMESTAMP '2000-01-01' AT TIME ZONE 'STD5DST4;M3.2.0,M11.1.0'"
+        ) == [["2000-01-01 05:30:00+00", "1999-12-31 18:30:00+00",
+               "2000-01-01 05:30:00", "07:15:00+05:30", "2000-01-02 05:00:00",
+               "2000-01-01 05:00:00+00"]]
+        assert connection.query(
+            "SELECT TIMESTAMP 'infinity' AT TIME ZONE 'invalid/timezone', "
+            "NULL::timestamptz AT LOCAL, DATE '2000-01-01' AT TIME ZONE 'UTC'"
+        ) == [["infinity", None, "2000-01-01 00:00:00"]]
+        connection.query("SET TIME ZONE 'Asia/Kathmandu'")
+        assert connection.query(
+            "SELECT TIMESTAMP '2000-01-01' AT LOCAL, "
+            "TIMESTAMPTZ '2000-01-01 00:00+00' AT LOCAL, "
+            "'20:00:00+00'::timetz AT LOCAL, "
+            "'20:00:00+00'::timetz AT TIME ZONE 'Asia/Kathmandu', "
+            "pg_catalog.timezone('EST', TIMESTAMPTZ '2024-07-01 00:00+00')"
+        ) == [["2000-01-01 00:00:00+05:45", "2000-01-01 05:45:00",
+               "01:45:00+05:45", "01:45:00+05:45", "2024-06-30 19:00:00"]]
+        connection.query("SET search_path=public,pg_catalog")
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                """CREATE FUNCTION public.timezone(text, timestamptz) RETURNS text
+                   LANGUAGE SQL AS $$ SELECT 'shadow'::text $$"""
+            )
+            assert connection.query(
+                "SELECT timezone('UTC', TIMESTAMPTZ '2000-01-01 00:00+00'), "
+                "TIMESTAMPTZ '2000-01-01 00:00+00' AT TIME ZONE 'UTC'"
+            ) == [["shadow", "2000-01-01 00:00:00"]]
+        finally:
+            connection.query("ROLLBACK")
+        for zone in ("'unknown/timezone'", "'STD5DST;M3.2.0,M11.1.0'",
+                     "INTERVAL '1 day'", "INTERVAL 'infinity'"):
+            try:
+                connection.query(f"SELECT TIMESTAMP '2000-01-01' AT TIME ZONE {zone}")
+            except WireError as error:
+                assert error.sqlstate == "22023", error
+            else:
+                raise AssertionError(f"expected time zone conversion to reject {zone}")
+        assert connection.query(
+            "SELECT oid,provolatile,prosrc FROM pg_catalog.pg_proc "
+            "WHERE oid IN (1026,1159,2037,2038,2069,2070,6334,6335,6336) ORDER BY oid"
+        ) == [["1026", "i", "timestamptz_izone"], ["1159", "i", "timestamptz_zone"],
+              ["2037", "s", "timetz_zone"], ["2038", "i", "timetz_izone"],
+              ["2069", "i", "timestamp_zone"], ["2070", "i", "timestamp_izone"],
+              ["6334", "s", "timestamptz_at_local"], ["6335", "s", "timestamp_at_local"],
+              ["6336", "s", "timetz_at_local"]]
+    with contextlib.closing(RawConnection(port)) as connection:
+        result = cycle(
+            connection, [parse("SELECT TIMESTAMPTZ '2000-01-01 00:00+00' AT TIME ZONE $1"),
+                         frame(b"D", b"S\0"), bind((b"UTC",)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        expected = b"2000-01-01 00:00:00"
+        assert result[0] == (b"t", struct.pack("!HI", 1, 25)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, len(expected)) + expected), result
+
+
+def verify_system_user(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            'SELECT SYSTEM_USER, pg_catalog.system_user(), "system_user"()'
+        ) == [[None, None, None]]
+        assert connection.query(
+            "SELECT proname,proargtypes,prorettype,provolatile,proisstrict,prosrc "
+            "FROM pg_catalog.pg_proc WHERE oid=6311"
+        ) == [["system_user", "", "25", "s", "t", "system_user"]]
+        try:
+            connection.query("SELECT SYSTEM_USER()")
+        except WireError as error:
+            assert error.sqlstate == "42601", error
+        else:
+            raise AssertionError("expected the SYSTEM_USER keyword to reject parentheses")
+        connection.query("SET search_path=public,pg_catalog")
+        connection.query("BEGIN")
+        try:
+            connection.query(
+                """CREATE FUNCTION public."system_user"() RETURNS text
+                   LANGUAGE SQL AS $$ SELECT 'shadow'::text $$"""
+            )
+            assert connection.query('SELECT SYSTEM_USER, "system_user"()') == [[None, "shadow"]]
+        finally:
+            connection.query("ROLLBACK")
+
+
+def verify_timestamp_extract(port):
+    with contextlib.closing(Connection(port)) as connection:
+        value = "TIMESTAMP '2000-01-01 12:34:56.123456'"
+        fields = ("isoyear", "week", "isodow", "hour", "minute", "second",
+                  "milliseconds", "microseconds")
+        assert connection.query(
+            "SELECT " + ", ".join(f"extract({field} FROM {value})" for field in fields)
+        ) == [["1999", "52", "6", "12", "34", "56.123456", "56123.456", "56123456"]]
+        assert connection.query(
+            "SELECT extract(julian FROM TIMESTAMP '2000-01-01 12:00'), "
+            "extract(epoch FROM TIMESTAMP '1969-12-31 23:59:59.999999'), "
+            "extract(year FROM TIMESTAMP '0001-01-01 BC'), "
+            "extract(timezone FROM TIMESTAMP 'infinity'), "
+            "extract(julian FROM TIMESTAMPTZ '-infinity'), "
+            "extract(day FROM NULL::timestamptz)"
+        ) == [["2451545.50000000000000000000", "-0.000001", "-1", None, "-Infinity", None]]
+        connection.query("SET TIME ZONE 'America/New_York'")
+        assert connection.query(
+            "SELECT extract(day FROM TIMESTAMPTZ '2000-01-01 02:00+00'), "
+            "extract(julian FROM TIMESTAMPTZ '2000-01-01 17:00+00'), "
+            "extract(epoch FROM TIMESTAMPTZ '1970-01-01 00:00+00')"
+        ) == [["31", "2451545.50000000000000000000", "0.000000"]]
+        for time, hour, offset in (("06:59:59.999999", "1", "-18000"), ("07:00", "3", "-14400")):
+            value = f"TIMESTAMPTZ '2024-03-10 {time}+00'"
+            assert connection.query(
+                f"SELECT extract(hour FROM {value}), extract(timezone FROM {value})"
+            ) == [[hour, offset]]
+        connection.query("SET TIME ZONE 'America/St_Johns'")
+        assert connection.query(
+            "SELECT extract(timezone_hour FROM TIMESTAMPTZ '2000-01-01 00:00+00'), "
+            "extract(timezone_minute FROM TIMESTAMPTZ '2000-01-01 00:00+00')"
+        ) == [["-3", "-30"]]
+        assert connection.query(
+            "SELECT oid,proargtypes,provolatile,prosrc FROM pg_catalog.pg_proc "
+            "WHERE oid IN (6202,6203) ORDER BY oid"
+        ) == [["6202", "25 1114", "i", "extract_timestamp"],
+              ["6203", "25 1184", "s", "extract_timestamptz"]]
+        for field, state in (("timezone", "0A000"), ("unrecognized", "22023")):
+            try:
+                connection.query(f"SELECT extract({field} FROM TIMESTAMP '2000-01-01')")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected timestamp EXTRACT to reject {field}")
+    for type_name, oid in (("timestamp", 1114), ("timestamptz", 1184)):
+        with contextlib.closing(RawConnection(port)) as connection:
+            result = cycle(
+                connection, [parse(f"SELECT extract(epoch FROM $1::{type_name})"),
+                             frame(b"D", b"S\0"),
+                             bind((struct.pack("!q", 9223371331199999999),), (1,)),
+                             frame(b"E", bytes(5))],
+                parameter_description=True,
+            )
+            # The C numeric division fallback rounds before setting the six-place scale.
+            expected = b"9224318016000.000000"
+            assert result[0] == (b"t", struct.pack("!HI", 1, oid)), result
+            assert result[-1] == (b"D", struct.pack("!Hi", 1, len(expected)) + expected), result
+
+
+def verify_interval_extract(port):
+    with contextlib.closing(Connection(port)) as connection:
+        value = "'-13 months -8 days -25:02:03.456789'::interval"
+        fields = ("year", "month", "quarter", "week", "day", "hour", "minute",
+                  "second", "milliseconds", "microseconds")
+        assert connection.query(
+            "SELECT " + ", ".join(f"extract({field} FROM {value})" for field in fields)
+        ) == [["-1", "-1", "-1", "-1", "-8", "-25", "-2", "-3.456789", "-3456.789", "-3456789"]]
+        assert connection.query(
+            "SELECT extract(epoch FROM INTERVAL '1 year 1 month 1 day 1 second'), "
+            "extract(epoch FROM INTERVAL '-1 year -1 month -1 day -1 second'), "
+            "extract(quarter FROM INTERVAL '-12 months'), "
+            "extract(quarter FROM INTERVAL '-2147483648 months'), "
+            "extract(week FROM INTERVAL 'infinity'), "
+            "extract(hour FROM INTERVAL '-infinity'), extract(epoch FROM INTERVAL 'infinity'), "
+            "extract(second FROM NULL::interval)"
+        ) == [["34236001.000000", "-34236001.000000", "-1", "1", None,
+               "-Infinity", "Infinity", None]]
+        assert connection.query(
+            "SELECT proargtypes,prorettype,prosrc FROM pg_catalog.pg_proc WHERE oid=6204"
+        ) == [["25 1186", "1700", "extract_interval"]]
+        for field, state in (("dow", "0A000"), ("unrecognized", "22023")):
+            try:
+                connection.query(f"SELECT extract({field} FROM INTERVAL 'infinity')")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected interval EXTRACT to reject {field}")
+    with contextlib.closing(RawConnection(port)) as connection:
+        result = cycle(
+            connection, [parse("SELECT extract(epoch FROM $1::interval)"), frame(b"D", b"S\0"),
+                         bind((struct.pack("!qii", 1, 2147483647, 0),), (1,)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        expected = b"185542587100800.000001"
+        assert result[0] == (b"t", struct.pack("!HI", 1, 1186)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, len(expected)) + expected), result
+
+
+def verify_date_extract(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT extract(day FROM DATE '2024-02-29'), extract(doy FROM DATE '2024-02-29'), "
+            "extract(quarter FROM DATE '2024-12-01'), extract(week FROM DATE '2021-01-01'), "
+            "extract(isoyear FROM DATE '2021-01-01'), extract(isodow FROM DATE '2021-01-03'), "
+            "extract(dow FROM DATE '2021-01-03'), extract(julian FROM DATE '2000-01-01'), "
+            "extract(epoch FROM DATE '1969-12-31'), extract(year FROM DATE '0001-01-01 BC'), "
+            "extract(century FROM DATE '0101-01-01 BC'), extract(decade FROM DATE '0010-01-01 BC'), "
+            "extract(millennium FROM DATE '2001-01-01'), extract(month FROM DATE 'infinity'), "
+            "extract(year FROM DATE '-infinity'), extract(epoch FROM DATE 'infinity'), "
+            "extract(day FROM NULL::date)"
+        ) == [["29", "60", "4", "53", "2020", "7", "0", "2451545", "-86400", "-1",
+               "-2", "-1", "3", None, "-Infinity", "Infinity", None]]
+        assert connection.query(
+            "SELECT proargtypes,prorettype,prosrc FROM pg_catalog.pg_proc WHERE oid=6199"
+        ) == [["25 1082", "1700", "extract_date"]]
+        for field, state in (("hour", "0A000"), ("unrecognized", "22023")):
+            try:
+                connection.query(f"SELECT extract({field} FROM DATE 'infinity')")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected date EXTRACT to reject {field}")
+    with contextlib.closing(RawConnection(port)) as connection:
+        result = cycle(
+            connection, [parse("SELECT extract(julian FROM $1::date)"), frame(b"D", b"S\0"),
+                         bind((struct.pack("!i", 0),), (1,)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        assert result[0] == (b"t", struct.pack("!HI", 1, 1082)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, 7) + b"2451545"), result
+
+
+def verify_clock_extract(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT extract(hour FROM '24:00'::time), "
+            "extract(minute FROM '12:34:56.123456'::time), "
+            "extract(second FROM '12:34:56.123456'::time), "
+            "extract(milliseconds FROM '12:34:56.123456'::time), "
+            "extract('US' FROM '12:34:56.123456'::time), "
+            "extract(epoch FROM '12:34:56.123456'::time), "
+            "extract(epoch FROM '00:00+05:30'::timetz), "
+            "extract(timezone FROM '12:00-05:30:45'::timetz), "
+            "extract(timezone_hour FROM '12:00-05:30:45'::timetz), "
+            "extract(timezone_minute FROM '12:00-05:30:45'::timetz), "
+            "extract(second FROM NULL::time)"
+        ) == [["24", "34", "56.123456", "56123.456", "56123456", "45296.123456",
+               "-19800.000000", "-19845", "-5", "-30", None]]
+        assert connection.query(
+            "SELECT extract(mm FROM '12:34:56.123456'::time), "
+            "extract(msecond FROM '12:34:56.123456'::time), "
+            "extract(usecond FROM '12:34:56.123456'::time)"
+        ) == [["34", "56123.456", "56123456"]]
+        assert connection.query(
+            "SELECT oid,proargtypes,prorettype,prosrc FROM pg_catalog.pg_proc "
+            "WHERE oid IN (6200,6201) ORDER BY oid"
+        ) == [["6200", "25 1083", "1700", "extract_time"],
+              ["6201", "25 1266", "1700", "extract_timetz"]]
+        for field, state in (("day", "0A000"), ("timezone", "0A000"), ("jd", "0A000"),
+                             ("microsec", "22023"), ("unrecognized", "22023")):
+            try:
+                connection.query(f"SELECT extract({field} FROM '12:00'::time)")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected EXTRACT to reject {field}")
+        connection.query("SET search_path TO public, pg_catalog")
+        connection.query("BEGIN")
+        connection.query(
+            """CREATE FUNCTION public."extract"(text,time) RETURNS numeric LANGUAGE SQL AS 'SELECT 99::numeric'"""
+        )
+        assert connection.query(
+            """SELECT extract(hour FROM '12:34'::time), "extract"('hour','12:34'::time)"""
+        ) == [["12", "99"]]
+        connection.query("ROLLBACK")
+    with contextlib.closing(RawConnection(port)) as connection:
+        result = cycle(
+            connection, [parse("SELECT extract(second FROM $1::time)"), frame(b"D", b"S\0"),
+                         bind((struct.pack("!q", 2123456),), (1,)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        assert result[0] == (b"t", struct.pack("!HI", 1, 1083)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, 8) + b"2.123456"), result
+
+
+def verify_unicode_normalization(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT normalize('é'), normalize('é', nfd), normalize('ﬁ', NFKC), "
+            "normalize('ﬁ', NFKD), 'é' IS NORMALIZED, 'é' IS NFD NORMALIZED, "
+            "'é' IS NOT NORMALIZED, NULL::text IS NOT NORMALIZED, "
+            "pg_catalog.normalize('é','nfd'), is_normalized('é')"
+        ) == [["é", "é", "fi", "fi", "t", "t", "t", None, "é", "t"]]
+        assert connection.query(
+            "SELECT oid,proargtypes,prorettype,pronargdefaults,prosrc "
+            "FROM pg_catalog.pg_proc WHERE oid IN (4350,4351) ORDER BY oid"
+        ) == [["4350", "25 25", "25", "1", "unicode_normalize_func"],
+              ["4351", "25 25", "16", "1", "unicode_is_normalized"]]
+        assert connection.query(
+            "SELECT pg_get_function_arguments(4350::oid), pg_get_function_arguments(4351::oid)"
+        ) == [["text, text DEFAULT 'NFC'::text", "text, text DEFAULT 'NFC'::text"]]
+        for expression, state in (
+            ("pg_catalog.normalize('x','bad')", "22023"),
+            ("normalize('x','NFC')", "42601"),
+        ):
+            try:
+                connection.query("SELECT " + expression)
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected rejection for {expression}")
+        connection.query("SET search_path TO public, pg_catalog")
+        connection.query("BEGIN")
+        connection.query(
+            """CREATE FUNCTION public."normalize"(text) RETURNS text LANGUAGE SQL AS 'SELECT ''shadow''::text'"""
+        )
+        assert connection.query(
+            """SELECT normalize('é'), "normalize"('é')"""
+        ) == [["é", "shadow"]]
+        connection.query("ROLLBACK")
+    with contextlib.closing(RawConnection(port)) as connection:
+        result = cycle(
+            connection, [parse("SELECT normalize($1,NFD)"), frame(b"D", b"S\0"),
+                         bind(("é".encode(),), (), (1,)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        assert result[0] == (b"t", struct.pack("!HI", 1, 25)), result
+        decomposed = "é".encode()
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, len(decomposed)) + decomposed), result
+
+
+def verify_sql_format(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT format('100%%'), format('%I.%I', 'select'::name, 'a\"b'::name), "
+            "format('%L %L %s', 'O''Brien', NULL, true), "
+            "format('%2$-*1$s|%s', 5, 'é', 123), "
+            "format('%*s|%*s', -4, 'a', NULL, 'b'), "
+            "format('%s:%I', VARIADIC ARRAY['a','select']), "
+            "format('empty', VARIADIC NULL::text[]), format(NULL, 1)"
+        ) == [["100%", '"select"."a""b"', "'O''Brien' NULL t", "é    |123",
+               "a   |b", 'a:"select"', "empty", None]]
+        assert connection.query("SELECT format('%L', 'a' || chr(92) || 'b')") == [[r"E'a\\b'"]]
+        assert connection.query(
+            "SELECT oid, proargtypes, provariadic, prosrc FROM pg_catalog.pg_proc "
+            "WHERE proname='format' ORDER BY oid"
+        ) == [["3539", "25 2276", "2276", "text_format"], ["3540", "25", "0", "text_format_nv"]]
+        for expression, state in (
+            ("format('%I', NULL)", "22004"),
+            ("format('%')", "22023"),
+            ("format('%0$s', 'a')", "22023"),
+            ("format('%q', 'a')", "22023"),
+            ("format('%١s', 'a')", "22023"),
+            ("format('%*2s', 2, 'a')", "22023"),
+            ("format('%2$s', 'a')", "22023"),
+            ("format('%2147483648s', 'a')", "22003"),
+            ("format('%*s', '-2147483648'::int4, 'a')", "22003"),
+        ):
+            try:
+                connection.query("SELECT " + expression)
+            except WireError as error:
+                assert error.sqlstate == state, (expression, error)
+            else:
+                raise AssertionError(f"expected format() to reject {expression}")
+        for specifier, message in (
+            ("%x", 'unrecognized format() type specifier "x"'),
+            ("%1$", "unterminated format() type specifier"),
+            ("%1$1", "unterminated format() type specifier"),
+        ):
+            try:
+                connection.query(f"SELECT format('{specifier}', 1)")
+            except WireError as error:
+                assert error.sqlstate == "22023", error
+                assert error.fields.get("M") == message, error.fields
+                assert error.fields.get("H") == 'For a single "%" use "%%".', error.fields
+            else:
+                raise AssertionError(f"expected format() to reject {specifier}")
+    with contextlib.closing(RawConnection(port)) as connection:
+        execute = frame(b"E", bytes(5))
+        describe = frame(b"D", b"S\0")
+        result = cycle(
+            connection,
+            [parse("SELECT format($1, $2)", (0, 23)), describe,
+             bind((b"[%s]", struct.pack("!i", 17)), (0, 1), (1,)), execute],
+            parameter_description=True,
+        )
+        assert result[0] == (b"t", struct.pack("!HII", 2, 25, 23)), result
+        assert result[-1] == (b"D", struct.pack("!Hi", 1, 4) + b"[17]"), result
+        assert cycle(connection, [parse("SELECT format('%s', $1)")]) == [(b"E", "42P18")]
+
+
+def verify_bit_btree_procedures(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT oid, proname, proargtypes, prorettype, proleakproof "
+            "FROM pg_catalog.pg_proc WHERE oid IN (1596,1672,5051) ORDER BY oid"
+        ) == [["1596", "bitcmp", "1560 1560", "23", "t"],
+              ["1672", "varbitcmp", "1562 1562", "23", "t"],
+              ["5051", "btequalimage", "26", "16", "f"]]
+        assert connection.query(
+            "SELECT bitcmp(B'001', B'010') < 0, bitcmp(B'110', B'100') > 0, "
+            "bitcmp(B'101', B'101'), varbitcmp(B'0000000'::varbit, B'00000000'::varbit), "
+            "varbitcmp(B''::varbit, B'1'::varbit) < 0, "
+            "bitcmp(NULL::bit, B'1'), btequalimage(1560::oid), btequalimage(NULL::oid)"
+        ) == [["t", "t", "0", "-1", "t", None, "t", None]]
+        assert connection.query(
+            "SELECT oid,amprocfamily,amproclefttype,amprocrighttype,amprocnum,amproc,amproc::oid "
+            "FROM pg_catalog.pg_amproc WHERE amprocfamily IN (423,2002) ORDER BY oid"
+        ) == [["10001", "423", "1560", "1560", "1", "bitcmp", "1596"],
+              ["10002", "423", "1560", "1560", "4", "btequalimage", "5051"],
+              ["10102", "2002", "1562", "1562", "1", "varbitcmp", "1672"],
+              ["10103", "2002", "1562", "1562", "4", "btequalimage", "5051"]]
+        assert connection.query(
+            "SELECT 'pg_catalog.bitcmp'::regproc, '-'::regproc, '123456789'::regproc, "
+            "3539::oid::regproc"
+        ) == [["bitcmp", "-", "123456789", "pg_catalog.format"]]
+        assert connection.query(
+            "SELECT 'pg_catalog.bitcmp(bit(3),bit)'::regprocedure, "
+            "'varbitcmp(bit varying,varbit)'::regprocedure, "
+            "3539::oid::regprocedure, 'format(text)'::regprocedure::oid, "
+            "'format(text,\"any\")'::regprocedure::oid, "
+            "'btequalimage'::regproc::regprocedure, '-'::regprocedure, "
+            "'123456789'::regprocedure"
+        ) == [["bitcmp(bit,bit)", "varbitcmp(bit varying,bit varying)",
+              'format(text,"any")', "3540", "3539", "btequalimage(oid)", "-", "123456789"]]
+        for name, state in (("format", "42725"), ("absent_regproc_probe", "42883")):
+            try:
+                connection.query(f"SELECT '{name}'::regproc")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected regproc to reject {name}")
+        for signature, state in (("bitcmp", "22P02"), ("bitcmp(integer,integer)", "42883")):
+            try:
+                connection.query(f"SELECT '{signature}'::regprocedure")
+            except WireError as error:
+                assert error.sqlstate == state, error
+            else:
+                raise AssertionError(f"expected regprocedure to reject {signature}")
+        connection.query("SET search_path TO public, pg_catalog")
+        connection.query("BEGIN")
+        connection.query("CREATE FUNCTION public.bitcmp(bit,bit) RETURNS int "
+                         "LANGUAGE SQL AS 'SELECT 0'")
+        connection.query('CREATE FUNCTION public."p13.sig"() RETURNS int LANGUAGE SQL AS \'SELECT 0\'')
+        assert connection.query(
+            "SELECT 'bitcmp'::regproc::oid <> 1596::oid, "
+            "'pg_catalog.bitcmp'::regproc::oid = 1596::oid, 1596::oid::regproc, "
+            "1596::oid::regprocedure, 'bitcmp(bit,bit)'::regprocedure::oid <> 1596::oid"
+        ) == [["t", "t", "pg_catalog.bitcmp", "pg_catalog.bitcmp(bit,bit)", "t"]]
+        assert connection.query(
+            """SELECT 'public."p13.sig"()'::regprocedure"""
+        ) == [['"p13.sig"()']]
+        connection.query("ROLLBACK")
+    with contextlib.closing(RawConnection(port)) as connection:
+        for type_name, text, oid in (("regproc", b"bitcmp", 24),
+                                     ("regprocedure", b"bitcmp(bit,bit)", 2202)):
+            for value, input_format in ((text, 0), (struct.pack("!I", 1596), 1)):
+                result = cycle(
+                    connection, [parse(f"SELECT $1::{type_name}"), frame(b"D", b"S\0"),
+                                 bind((value,), (input_format,), (1,)), frame(b"E", bytes(5))],
+                    parameter_description=True,
+                )
+                assert result[0] == (b"t", struct.pack("!HI", 1, oid)), result
+                assert result[-1] == (b"D", struct.pack("!HiI", 1, 4, 1596)), result
+
+
+def verify_bit_btree_operators(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT a.amopstrategy, o.oprname, a.amopopr::regoperator, p.proname, "
+            "p.proleakproof, a.amoppurpose, a.amopmethod "
+            "FROM pg_catalog.pg_amop a JOIN pg_catalog.pg_operator o ON o.oid=a.amopopr "
+            "JOIN pg_catalog.pg_proc p ON p.oid=o.oprcode "
+            "WHERE a.amopfamily=423 OR a.amopfamily=2002 "
+            "ORDER BY a.amopfamily,a.amopstrategy"
+        ) == [
+            [str(strategy), operator, f"{operator}({display},{display})",
+             prefix + suffix, "t", "s", "403"]
+            for display, prefix in (("bit", "bit"), ("bit varying", "varbit"))
+            for strategy, (operator, suffix) in enumerate(
+                (("<", "lt"), ("<=", "le"), ("=", "eq"), (">=", "ge"), (">", "gt")), 1
+            )
+        ]
+        assert connection.query(
+            "SELECT 'pg_catalog.>=(bit varying,varbit)'::regoperator::oid, "
+            "0::oid::regoperator, 123456789::oid::regoperator, "
+            "biteq(B'01',B'01'), bitne(B'01',B'1'), "
+            "varbitge(B'001'::varbit,B'001'::varbit), "
+            "varbitlt(B'00'::varbit,B'000'::varbit), bitgt(NULL::bit,B'1')"
+        ) == [["1809", "0", "123456789", "t", "t", "t", "t", None]]
+        assert connection.query(
+            "SELECT oprcom,oprnegate,oprrest,oprjoin,oprrest::regprocedure,oprjoin::regprocedure "
+            "FROM pg_catalog.pg_operator WHERE oid=1784"
+        ) == [["1784", "1785", "eqsel", "eqjoinsel",
+              "eqsel(internal,oid,internal,integer)",
+              "eqjoinsel(internal,oid,internal,smallint,internal)"]]
+        assert connection.query(
+            "SELECT p.oid,p.proargtypes,p.prorettype,p.proisstrict,p.provolatile, "
+            "pg_function_is_visible(p.oid), obj_description(p.oid,'pg_proc') "
+            "FROM pg_catalog.pg_proc p WHERE p.oid='eqsel'::regproc::oid "
+            "AND p.oid='eqsel(internal,oid,internal,integer)'::regprocedure::oid"
+        ) == [["101", "2281 26 2281 23", "701", "t", "s", "t",
+              "restriction selectivity of = and related operators"]]
+        assert connection.query(
+            "SELECT typname,typlen,oid::regtype,'internal'::regtype::oid, "
+            "obj_description(oid,'pg_type') FROM pg_catalog.pg_type WHERE oid=2281"
+        ) == [["internal", "8", "internal", "2281", "pseudo-type representing an internal data structure"]]
+    with contextlib.closing(RawConnection(port)) as connection:
+        for value, input_format in ((b"=(bit,bit)", 0), (struct.pack("!I", 1784), 1)):
+            result = cycle(
+                connection, [parse("SELECT $1::regoperator"), frame(b"D", b"S\0"),
+                             bind((value,), (input_format,), (1,)), frame(b"E", bytes(5))],
+                parameter_description=True,
+            )
+            assert result[0] == (b"t", struct.pack("!HI", 1, 2204)), result
+            assert result[-1] == (b"D", struct.pack("!HiI", 1, 4, 1784)), result
+
+
+def verify_bit_inspection_routines(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT oid, proname, proargtypes, prolang, procost, prosrc, "
+            "obj_description(oid, 'pg_proc') FROM pg_proc "
+            "WHERE oid IN (1681, 1682, 1810, 1811, 1812, 6162, 6163) ORDER BY oid"
+        ) == [
+            ["1681", "length", "1560", "12", "1", "bitlength", "bitstring length"],
+            ["1682", "octet_length", "1560", "12", "1", "bitoctetlength", "octet length"],
+            ["1810", "bit_length", "17", "14", "1", "", "length in bits"],
+            ["1811", "bit_length", "25", "14", "1", "", "length in bits"],
+            ["1812", "bit_length", "1560", "14", "1", "", "length in bits"],
+            ["6162", "bit_count", "1560", "12", "1", "bit_bit_count", "number of set bits"],
+            ["6163", "bit_count", "17", "12", "1", "bytea_bit_count", "number of set bits"],
+        ]
+        assert connection.query(
+            "SELECT bit_length(B'11001'), bit_length('é'::text), "
+            "bit_length('\\x0001'::bytea), bit_length(NULL::varbit), octet_length(B'')"
+        ) == [["5", "16", "16", None, "0"]]
+        description = cycle(connection, [parse("SELECT bit_length($1)"), frame(b"D", b"S\0")],
+                            parameter_description=True)
+        assert description[0] == (b"t", struct.pack("!HI", 1, 25)), description
+        assert connection.query("SELECT bit_count('10101'::varbit), bit_count(B''), bit_count(NULL::varbit)") == [
+            ["3", "0", None]
+        ]
+        assert cycle(connection, [parse("SELECT bit_count($1)")]) == [(b"E", "42725")]
+        for oid, payload, result in (
+            (1560, struct.pack("!IB", 5, 0xAF), 3),
+            (1562, struct.pack("!IB", 9, 0xE7) + b"\x80", 7),
+            (17, b"\x07\x80", 4),
+        ):
+            assert cycle(
+                connection,
+                [parse("SELECT bit_count($1)", (oid,)), bind((payload,), (1,), (1,)), frame(b"E", bytes(5))],
+            ) == [(b"D", struct.pack("!Hiq", 1, 8, result))]
+
+
+def verify_function_visibility(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query("SELECT pg_function_is_visible(1397), pg_function_is_visible(0)") == [
+            ["t", None]
+        ]
+        assert connection.query(
+            "SELECT oid, prosrc, prorettype, provolatile, proisstrict, proparallel, "
+            "obj_description(oid, 'pg_proc'), pg_function_is_visible(oid), pg_backend_pid() > 0 "
+            "FROM pg_catalog.pg_proc WHERE oid = 'pg_backend_pid()'::regprocedure"
+        ) == [["2026", "pg_backend_pid", "23", "s", "t", "r",
+               "statistics: current backend PID", "t", "t"]]
+        connection.query("BEGIN")
+        connection.query(
+            "CREATE FUNCTION public.abs(integer) RETURNS integer LANGUAGE sql AS $$SELECT 42$$"
+        )
+        visible = (
+            "SELECT pg_catalog.pg_function_is_visible(1397), pg_catalog.pg_function_is_visible(oid) "
+            "FROM pg_catalog.pg_proc WHERE proname = 'abs' AND pronamespace = 2200"
+        )
+        assert connection.query(visible) == [["t", "f"]]
+        connection.query("SET search_path TO public, pg_catalog")
+        assert connection.query(visible) == [["f", "t"]]
+        connection.query("SET search_path TO pg_catalog")
+        assert connection.query(visible) == [["t", "f"]]
+        connection.query("ROLLBACK")
+        assert connection.query(visible) == []
+
+
+def verify_integer_comparison_catalog(port):
+    with contextlib.closing(Connection(port)) as connection:
+        integer_oids = {2: 21, 4: 23, 8: 20}
+        for left, right, equality_oid, operator_oid in (
+            (2, 2, 63, 94), (2, 4, 158, 532), (2, 8, 1850, 1862),
+            (4, 2, 159, 533), (4, 4, 65, 96), (4, 8, 852, 15),
+            (8, 2, 1856, 1868), (8, 4, 474, 416), (8, 8, 467, 410),
+        ):
+            name = f"int{left}{right if left != right else ''}eq"
+            assert connection.query(
+                "SELECT o.oid, p.oid, p.proname, p.proisstrict, p.proleakproof, a.amopstrategy "
+                "FROM pg_operator o JOIN pg_proc p ON p.oid = o.oprcode "
+                "JOIN pg_amop a ON a.amopopr = o.oid AND a.amopfamily = 1976 "
+                f"WHERE o.oprname = '=' AND o.oprleft = {integer_oids[left]} "
+                f"AND o.oprright = {integer_oids[right]}"
+            ) == [[str(operator_oid), str(equality_oid), name, "t", "t", "3"]]
+            assert connection.query(
+                f"SELECT pg_catalog.{name}(1::int{left}, 1::int{right}), "
+                f"pg_catalog.{name}(1::int{left}, 2::int{right}), "
+                f"pg_catalog.{name}(NULL::int{left}, 1::int{right}), "
+                f"'=(int{left},int{right})'::regoperator::oid"
+            ) == [["t", "f", None, str(operator_oid)]]
+
+
+def verify_integer_btree_support(port):
+    with contextlib.closing(Connection(port)) as connection:
+        rows = connection.query(
+            "SELECT p.proname, a.amprocnum FROM pg_amproc a JOIN pg_proc p ON p.oid = a.amproc "
+            "WHERE a.amprocfamily = 1976 AND a.amprocnum IN (1, 4) ORDER BY a.oid"
+        )
+        assert rows == [
+            ["btint2cmp", "1"], ["btequalimage", "4"], ["btint24cmp", "1"], ["btint28cmp", "1"],
+            ["btint4cmp", "1"], ["btequalimage", "4"], ["btint48cmp", "1"], ["btint42cmp", "1"],
+            ["btint8cmp", "1"], ["btequalimage", "4"], ["btint84cmp", "1"], ["btint82cmp", "1"],
+        ]
+        assert connection.query(
+            "SELECT btint2cmp(32767::int2, '-32768'::int2), "
+            "btint48cmp(2147483647, '-9223372036854775808'::int8), "
+            "btint84cmp('-9223372036854775808'::int8, 2147483647), "
+            "btint8cmp(NULL::int8, 0::int8)"
+        ) == [["65535", "1", "-1", None]]
+        assert connection.query(
+            "SELECT count(*) FROM pg_amproc a JOIN pg_proc p ON p.oid = a.amproc "
+            "WHERE a.amprocfamily = 1976"
+        ) == [["25"]]
+        assert connection.query(
+            "SELECT in_range(0::int2, 0::int2, 1::int4, false, true), "
+            "in_range(1, 1, 9223372036854775807::int8, false, false), "
+            "in_range('-9223372036854775808'::int8, '-9223372036854775808'::int8, "
+            "1::int8, true, true), in_range(NULL::int2, 0::int2, 1::int4, false, true)"
+        ) == [["t", "f", "f", None]]
+
+
+def verify_function_result_catalog(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query("SELECT pg_get_function_result(1397), pg_get_function_result(0)") == [
+            ["integer", None]
+        ]
+        assert connection.query(
+            "SELECT pg_get_function_identity_arguments(1397), "
+            "pg_get_function_identity_arguments(1598), pg_get_function_identity_arguments(6339), "
+            "pg_get_function_identity_arguments(0), pg_get_function_identity_arguments(2232), "
+            "pg_get_function_arguments(6339), pg_get_function_arguments(2162), pg_get_function_arguments(0)"
+        ) == [["integer", "", "min integer, max integer", None, "oid",
+               "min integer, max integer", "oid", None]]
+        connection.query("BEGIN")
+        connection.query(
+            "CREATE FUNCTION p12_result_scalar() RETURNS varchar LANGUAGE sql AS $$SELECT 'x'::varchar$$; "
+            "CREATE FUNCTION p12_result_set() RETURNS SETOF integer LANGUAGE sql AS $$SELECT 7$$; "
+            'CREATE FUNCTION p12_result_table(integer DEFAULT 7, "select" varchar DEFAULT NULL) '
+            'RETURNS TABLE (plain integer, "select_out" text, "Mixed Case" bigint) '
+            "LANGUAGE sql AS $$SELECT 7, 'x'::text, 9::bigint$$"
+        )
+        sql = (
+            "SELECT proname, pg_get_function_result(oid), pg_get_function_identity_arguments(oid), "
+            "pg_get_function_arguments(oid) "
+            "FROM pg_catalog.pg_proc "
+            "WHERE proname IN ('p12_result_scalar', 'p12_result_set', 'p12_result_table') ORDER BY proname"
+        )
+        assert connection.query(sql) == [
+            ["p12_result_scalar", "character varying", "", ""], ["p12_result_set", "SETOF integer", "", ""],
+            ["p12_result_table", 'TABLE(plain integer, select_out text, "Mixed Case" bigint)',
+             'integer, "select" character varying',
+             'integer DEFAULT 7, "select" character varying DEFAULT NULL::character varying'],
+        ]
+        connection.query("ROLLBACK")
+        assert connection.query(sql) == []
+
+
+def create_session_bound_routine_default(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET DateStyle TO 'ISO, MDY'")
+        connection.query(
+            "CREATE FUNCTION p12_session_bound(d date DEFAULT '01/02/2003'::date) "
+            "RETURNS date LANGUAGE sql AS $$SELECT d$$"
+        )
+
+
+def verify_session_bound_routine_default(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET DateStyle TO 'ISO, DMY'")
+        assert connection.query("SELECT p12_session_bound()") == [["2003-01-02"]]
+        declaration, = connection.query(
+            "SELECT pg_get_function_arguments(oid) FROM pg_catalog.pg_proc "
+            "WHERE proname = 'p12_session_bound'"
+        )
+        assert "2003-01-02" in declaration[0], declaration
 
 
 def create_durable_routine_expressions(port):
@@ -2232,14 +4500,18 @@ def create_durable_routine_expressions(port):
         assert connection.query("INSERT INTO p12_expressions DEFAULT VALUES RETURNING x") == [["7"]]
 
 
-def verify_recovered_routine_expressions(port):
+def verify_recovered_routine_expressions(port, *, logical_bootstrap=False):
     with contextlib.closing(Connection(port)) as connection:
         assert connection.query("SELECT x FROM p12_expressions") == [["7"]]
-        for sql, sqlstate in (
+        rejected = [
             ("DROP FUNCTION p12_expr_default()", "2BP01"),
             ("DROP FUNCTION p12_expr_check(integer)", "2BP01"),
             ("INSERT INTO p12_expressions VALUES (-1)", "23514"),
-        ):
+        ]
+        bootstrap_sql = "SELECT pg_lisp_replication_bootstrap()"
+        if logical_bootstrap:
+            rejected.append((bootstrap_sql, "0A000"))
+        for sql, sqlstate in rejected:
             try:
                 connection.query(sql)
             except WireError as error:
@@ -2253,6 +4525,15 @@ def verify_recovered_routine_expressions(port):
         assert connection.query("INSERT INTO p12_expressions DEFAULT VALUES RETURNING x") == [["9"]]
 
         drop = "DROP FUNCTION p12_expr_default(), p12_expr_check(integer) CASCADE"
+        if logical_bootstrap:
+            connection.query("ALTER TABLE p12_expressions ALTER COLUMN x DROP DEFAULT")
+            try:
+                connection.query(bootstrap_sql)
+            except WireError as error:
+                assert error.sqlstate == "0A000", error
+            else:
+                raise AssertionError("logical bootstrap accepted a routine-backed CHECK")
+            connection.query("ALTER TABLE p12_expressions ALTER COLUMN x SET DEFAULT p12_expr_default()")
         connection.query("BEGIN")
         connection.query(drop)
         assert connection.query("INSERT INTO p12_expressions DEFAULT VALUES RETURNING x") == [[None]]
@@ -2266,6 +4547,10 @@ def verify_recovered_routine_expressions(port):
         assert connection.query("SELECT x FROM p12_expressions ORDER BY x") == [
             ["-1"], ["7"], ["9"], ["9"], [None]
         ]
+        if logical_bootstrap:
+            [[schema]] = connection.query(bootstrap_sql)
+            assert "p12_expressions" in schema
+            assert "p12_expr_default" not in schema and "p12_expr_check" not in schema
         connection.query("DROP TABLE p12_expressions")
 
 
@@ -2273,7 +4558,9 @@ def create_durable_plpgsql_routine(port):
     with contextlib.closing(Connection(port)) as connection:
         connection.query(
             "CREATE FUNCTION p12_durable_plpgsql(n integer) RETURNS integer LANGUAGE plpgsql STRICT "
-            "AS $$DECLARE doubled integer := n * 2; BEGIN RETURN doubled; END$$"
+            "AS $$DECLARE doubled integer := 0; BEGIN "
+            "<<twice>> FOR i IN 1..2 LOOP doubled := doubled + n; "
+            "EXIT twice WHEN i = 2; END LOOP twice; $1 := doubled; RETURN n; END$$"
         )
 
 
@@ -2402,6 +4689,11 @@ def verify_sql_set_routines(port, *, require_index=True):
         assert connection.query("SELECT p12_records(2)") == [["(2,2)"], ["(3,3)"]]
         assert connection.query("SELECT output_id FROM p12_one() AS renamed") == [["7"]]
         connection.query(
+            "CREATE FUNCTION p12_sorted_projection() RETURNS SETOF bigint LANGUAGE sql STABLE "
+            "AS $$SELECT id * 2 FROM p12_set_input ORDER BY id % 2, id DESC$$"
+        )
+        assert connection.query("SELECT * FROM p12_sorted_projection()") == [["4"], ["6"], ["2"]]
+        connection.query(
             "CREATE FUNCTION p12_set_subquery() RETURNS SETOF integer LANGUAGE sql STABLE "
             "AS $$SELECT (SELECT id FROM p12_set_input WHERE id = 1); SELECT 11$$"
         )
@@ -2425,6 +4717,8 @@ def verify_sql_set_routines(port, *, require_index=True):
         assert connection.query("SELECT currval('p12_set_seq')") == [["3"]]
         assert connection.query("SELECT * FROM p12_effects() LIMIT 1") == [["4"]]
         assert connection.query("SELECT currval('p12_set_seq')") == [["6"]]
+        assert connection.query("SELECT * FROM p12_effects() LIMIT 0") == []
+        assert connection.query("SELECT currval('p12_set_seq')") == [["6"]]
 
         rows = ",".join(f"({value})" for value in range(4, 104))
         connection.query("INSERT INTO p12_set_input VALUES " + rows)
@@ -2443,12 +4737,13 @@ def verify_sql_set_routines(port, *, require_index=True):
             f"AS $$SELECT sum(a.id::bigint + e.id) FROM {sources}$$"
         )
         connection.query("SET statement_timeout = '30ms'")
-        try:
-            connection.query("SELECT p12_cancel_set()")
-        except WireError as error:
-            assert error.sqlstate == "57014", error
-        else:
-            raise AssertionError("expected cancellation during a routine set pull")
+        for query in ("SELECT p12_cancel_set()", "SELECT * FROM p12_cancel_set()"):
+            try:
+                connection.query(query)
+            except WireError as error:
+                assert error.sqlstate == "57014", error
+            else:
+                raise AssertionError(f"expected cancellation for {query}")
         connection.query("RESET statement_timeout")
         assert connection.query("SELECT p12_numbers(103)") == [["103"]]
 
@@ -2483,20 +4778,1202 @@ def verify_sql_set_routines(port, *, require_index=True):
         )
         if require_index:
             assert any("Index" in line[0] for line in plan), plan
-        try:
-            connection.query("SELECT p12_index_error(2)")
-        except WireError as error:
-            assert error.sqlstate == "22012", error
-        else:
-            raise AssertionError("expected the routine body division error")
+        for query in ("SELECT p12_index_error(2)", "SELECT * FROM p12_index_error(2)"):
+            try:
+                connection.query(query)
+            except WireError as error:
+                assert error.sqlstate == "22012", error
+            else:
+                raise AssertionError(f"expected division by zero for {query}")
         assert connection.query("SELECT p12_numbers(103)") == [["103"]]
 
         connection.query(
             "DROP FUNCTION p12_numbers(integer), p12_records(integer), p12_one(), p12_effects(), "
-            "p12_cancel_set(), p12_set_subquery(), p12_index_error(integer), p12_wide_set()"
+            "p12_cancel_set(), p12_set_subquery(), p12_index_error(integer), p12_wide_set(), "
+            "p12_sorted_projection()"
         )
         connection.query("DROP SEQUENCE p12_set_seq")
         connection.query("DROP TABLE p12_set_input")
+
+
+def verify_builtin_and_stored_routine_overloads(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE FUNCTION public.abs(x integer) RETURNS integer LANGUAGE sql AS $$SELECT 91$$")
+        connection.query(
+            "CREATE FUNCTION public.abs(x integer, y integer) RETURNS integer LANGUAGE sql "
+            "AS $$SELECT x + y$$"
+        )
+        connection.query("CREATE FUNCTION public.abs(x text) RETURNS integer LANGUAGE sql AS $$SELECT 92$$")
+        connection.query("CREATE FUNCTION public.abs(x varchar) RETURNS integer LANGUAGE sql AS $$SELECT 93$$")
+        assert connection.query("SELECT abs(-7), pg_catalog.abs(-7), public.abs(-7), abs(4, 5), abs('x'::text)") == [
+            ["7", "7", "91", "9", "92"]
+        ]
+        assert connection.query("SELECT abs('3')") == [["92"]]
+        execute = frame(b"E", b"\0" + struct.pack("!I", 0))
+        for oids in ((), (0,), (25,)):
+            response = cycle(
+                connection,
+                [parse("SELECT abs($1)", oids), frame(b"D", b"S\0"), bind((b"abc",)), execute],
+                parameter_description=True,
+            )
+            assert (b"t", struct.pack("!HI", 1, 25)) in response, response
+            assert (b"D", struct.pack("!Hi2s", 1, 2, b"92")) in response, response
+        connection.query("SET search_path TO public, pg_catalog")
+        assert connection.query("SELECT abs(-7), abs(-7::bigint), pg_catalog.abs(-7), abs('3')") == [
+            ["91", "7", "7", "92"]
+        ]
+        connection.query("RESET search_path")
+        connection.query("DROP FUNCTION public.abs(text)")
+        assert connection.query("SELECT abs('x')") == [["93"]]
+        response = cycle(
+            connection,
+            [parse("SELECT abs($1)"), frame(b"D", b"S\0"), bind((b"abc",)), execute],
+            parameter_description=True,
+        )
+        assert (b"t", struct.pack("!HI", 1, 1043)) in response, response
+        assert (b"D", struct.pack("!Hi2s", 1, 2, b"93")) in response, response
+        connection.query("DROP FUNCTION public.abs(varchar)")
+        response = cycle(
+            connection,
+            [parse("SELECT abs($1)"), frame(b"D", b"S\0"), bind((b"-7",)), execute],
+            parameter_description=True,
+        )
+        assert (b"t", struct.pack("!HI", 1, 701)) in response, response
+        assert (b"D", struct.pack("!Hi1s", 1, 1, b"7")) in response, response
+        connection.query("DROP FUNCTION public.abs(integer), public.abs(integer, integer)")
+        connection.query(
+            "CREATE FUNCTION public.gcd(x integer, y boolean) RETURNS integer LANGUAGE sql AS $$SELECT 94$$"
+        )
+        assert connection.query("SELECT gcd(4, '6'), gcd(4, true)") == [["2", "94"]]
+        assert connection.query("SELECT gcd(y => true, x => 4)") == [["94"]]
+        named_response = cycle(
+            connection,
+            [parse("SELECT gcd(4, y => $1)"), frame(b"D", b"S\0"), bind((b"true",)), execute],
+            parameter_description=True,
+        )
+        assert (b"t", struct.pack("!HI", 1, 16)) in named_response, named_response
+        assert (b"D", struct.pack("!Hi2s", 1, 2, b"94")) in named_response, named_response
+        response = cycle(
+            connection,
+            [parse("SELECT gcd(4, $1)"), frame(b"D", b"S\0"), bind((b"6",)), execute],
+            parameter_description=True,
+        )
+        assert (b"t", struct.pack("!HI", 1, 23)) in response, response
+        assert (b"D", struct.pack("!Hi1s", 1, 1, b"2")) in response, response
+        connection.query(
+            "CREATE FUNCTION public.gcd(x smallint, y integer) RETURNS integer LANGUAGE sql AS $$SELECT 95$$"
+        )
+        assert connection.query("SELECT gcd(NULL, 1::integer), gcd(1::smallint, 1::integer)") == [[None, "95"]]
+        connection.query("DROP FUNCTION public.gcd(integer, boolean), public.gcd(smallint, integer)")
+
+
+def verify_drop_builtin_shadow(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE FUNCTION public.abs(integer) RETURNS integer LANGUAGE sql AS $$SELECT 91$$")
+        connection.query(
+            "CREATE FUNCTION public.setseed(double precision) RETURNS integer LANGUAGE sql AS $$SELECT 92$$"
+        )
+        try:
+            for query, sqlstate in (
+                ("DROP FUNCTION abs", "42725"),
+                ("DROP FUNCTION abs(integer)", "2BP01"),
+                ("DROP FUNCTION setseed", "2BP01"),
+                ("DROP FUNCTION public.setseed(double precision), abs(integer), missing_drop_probe()", "42883"),
+                ("DROP FUNCTION public.setseed(double precision), abs(integer)", "2BP01"),
+                ("DROP FUNCTION IF EXISTS pg_catalog.abs(integer)", "2BP01"),
+                ('DROP FUNCTION pg_catalog.pg_typeof(arg pg_catalog."any")', "2BP01"),
+                ('DROP FUNCTION pg_catalog.jsonb_build_array("any")', "2BP01"),
+                ('DROP FUNCTION pg_catalog.jsonb_build_array(VARIADIC args "any")', "2BP01"),
+                ('DROP FUNCTION pg_catalog.jsonb_build_array(args VARIADIC "any")', "2BP01"),
+                ("DROP FUNCTION pg_catalog.unnest(anyarray)", "2BP01"),
+                ("DROP FUNCTION pg_catalog.width_bucket("
+                 "double precision,double precision,double precision,integer)", "2BP01"),
+                ("DROP FUNCTION pg_catalog.width_bucket(numeric,numeric,numeric,integer)", "2BP01"),
+                ("DROP FUNCTION pg_catalog.width_bucket(anycompatible,anycompatiblearray)", "2BP01"),
+                ("DROP FUNCTION pg_catalog.abs(IN integer, OUT ignored text)", "2BP01"),
+                ("DROP FUNCTION pg_catalog.pg_typeof(anyarray)", "42883"),
+            ):
+                try:
+                    connection.query(query)
+                except WireError as error:
+                    assert error.sqlstate == sqlstate, error
+                else:
+                    raise AssertionError(f"{query} should fail with {sqlstate}")
+            assert connection.query("SELECT abs(-7), public.abs(-7), public.setseed(0.5)") == [["7", "91", "92"]]
+            connection.query("SET search_path TO public, pg_catalog")
+            try:
+                connection.query("DROP FUNCTION pg_catalog.abs(integer)")
+            except WireError as error:
+                assert str(error) == (
+                    "2BP01: cannot drop function pg_catalog.abs(integer) "
+                    "because it is required by the database system"
+                ), error
+            else:
+                raise AssertionError("qualified DROP should reject the pinned function")
+            connection.query("DROP FUNCTION abs(value IN OUT integer, OUT ignored text)")
+            connection.query("DROP FUNCTION setseed")
+            assert connection.query("SELECT abs(-7)") == [["7"]]
+            assert connection.query("SELECT pg_catalog.setseed(0.5)") == [[""]]
+        finally:
+            connection.query("DROP FUNCTION IF EXISTS public.abs(integer)")
+            connection.query("DROP FUNCTION IF EXISTS public.setseed(double precision)")
+
+
+def create_routine_argument_default_dependencies(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET search_path TO public, pg_catalog")
+        connection.query(
+            "CREATE FUNCTION public.length(value text) RETURNS integer LANGUAGE sql AS $$SELECT 99$$; "
+            "CREATE FUNCTION p12_dep_seed() RETURNS bigint LANGUAGE sql AS $$SELECT 40::bigint$$; "
+            "CREATE FUNCTION p12_dep_step(x integer DEFAULT p12_dep_seed()) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT x + 1$$; "
+            "CREATE FUNCTION p12_dep_leaf(x integer DEFAULT p12_dep_step()) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT x + 1$$; "
+            "CREATE FUNCTION p12_dep_pair(a integer DEFAULT p12_dep_step(), b integer DEFAULT 0) "
+            "RETURNS integer LANGUAGE sql AS $$SELECT a + b$$; "
+            "CREATE FUNCTION p12_dep_overload(a integer) "
+            "RETURNS integer LANGUAGE sql AS $$SELECT a + 1$$; "
+            "CREATE FUNCTION p12_dep_overload(other integer, tail text DEFAULT '') "
+            "RETURNS integer LANGUAGE sql AS $$SELECT other$$; "
+            "CREATE FUNCTION p12_dep_named(x integer DEFAULT p12_dep_pair(b => pg_catalog.length('12345'))) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT x$$; "
+            "CREATE TABLE p12_dep_target (x integer DEFAULT p12_dep_leaf(), "
+            "y integer DEFAULT GREATEST(p12_dep_overload(a => 17), pg_catalog.length('one')), "
+            "CHECK (x IS NULL OR x = p12_dep_leaf()))"
+        )
+
+
+def verify_routine_argument_default_dependencies(port):
+    with contextlib.closing(Connection(port)) as connection:
+        try:
+            connection.query("SET search_path TO public, pg_catalog")
+            assert connection.query("SELECT p12_dep_leaf()") == [["42"]]
+            assert connection.query("SELECT p12_dep_named()") == [["46"]]
+            [[arguments]] = connection.query(
+                "SELECT pg_get_function_arguments(oid) FROM pg_proc WHERE proname = 'p12_dep_named'"
+            )
+            connection.query(
+                f"CREATE FUNCTION p12_dep_copy({arguments}) RETURNS integer LANGUAGE sql AS $$SELECT x$$"
+            )
+            assert connection.query("SELECT p12_dep_copy()") == [["46"]]
+            try:
+                connection.query("DROP FUNCTION p12_dep_seed()")
+            except WireError as error:
+                assert error.sqlstate == "2BP01", error
+            else:
+                raise AssertionError("DROP RESTRICT should preserve a routine used by an argument default")
+            connection.query("BEGIN")
+            connection.query("DROP FUNCTION p12_dep_seed() CASCADE")
+            assert connection.query(
+                "SELECT proname FROM pg_proc WHERE proname IN "
+                "('p12_dep_seed', 'p12_dep_step', 'p12_dep_leaf', 'p12_dep_pair', 'p12_dep_named', 'p12_dep_copy')"
+            ) == []
+            insert = "INSERT INTO p12_dep_target VALUES (DEFAULT, DEFAULT) RETURNING x, y"
+            assert connection.query(insert) == [[None, "18"]]
+            connection.query("ROLLBACK")
+            assert connection.query("SELECT p12_dep_leaf()") == [["42"]]
+            assert connection.query(insert) == [["42", "18"]]
+            connection.query(
+                "CREATE OR REPLACE FUNCTION p12_dep_step(x integer DEFAULT 50) RETURNS integer "
+                "LANGUAGE sql AS $$SELECT x + 1$$"
+            )
+            connection.query("DROP FUNCTION p12_dep_seed()")
+            assert connection.query("SELECT p12_dep_leaf()") == [["52"]]
+            assert connection.query("SELECT p12_dep_named(), p12_dep_copy()") == [["56", "56"]]
+            assert connection.query(insert) == [["52", "18"]]
+        finally:
+            connection.query("ROLLBACK")
+            connection.query("DROP TABLE IF EXISTS p12_dep_target")
+            connection.query(
+                "DROP FUNCTION IF EXISTS p12_dep_leaf(integer), p12_dep_named(integer), "
+                "p12_dep_copy(integer), p12_dep_pair(integer, integer), p12_dep_step(integer), p12_dep_seed(), "
+                "p12_dep_overload(integer), p12_dep_overload(integer, text), public.length(text)"
+            )
+
+
+def verify_sequence_used_by_routine_default(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE SEQUENCE p12_dep_sequence")
+        connection.query(
+            "CREATE FUNCTION p12_dep_sequence_use(x bigint DEFAULT nextval('p12_dep_sequence')) "
+            "RETURNS bigint LANGUAGE sql AS $$SELECT x$$"
+        )
+        connection.query("CREATE TABLE p12_dep_sequence_target (x bigint DEFAULT p12_dep_sequence_use())")
+        try:
+            insert = "INSERT INTO p12_dep_sequence_target VALUES (DEFAULT) RETURNING x"
+            assert connection.query(insert) == [["1"]]
+            try:
+                connection.query("DROP SEQUENCE p12_dep_sequence")
+            except WireError as error:
+                assert error.sqlstate == "2BP01", error
+            else:
+                raise AssertionError("DROP SEQUENCE should preserve a sequence used by a function default")
+            connection.query(
+                "CREATE OR REPLACE FUNCTION p12_dep_sequence_use(x bigint DEFAULT 9) "
+                "RETURNS bigint LANGUAGE sql AS $$SELECT x$$"
+            )
+            connection.query("DROP SEQUENCE p12_dep_sequence")
+            assert connection.query(insert) == [["9"]]
+            connection.query("CREATE SEQUENCE p12_dep_sequence START WITH 20")
+            connection.query(
+                "CREATE OR REPLACE FUNCTION p12_dep_sequence_use("
+                "x bigint DEFAULT nextval('p12_dep_sequence'::text)) "
+                "RETURNS bigint LANGUAGE sql AS $$SELECT x$$"
+            )
+            assert connection.query(insert) == [["20"]]
+            connection.query("DROP SEQUENCE p12_dep_sequence")
+            connection.query("CREATE SEQUENCE p12_dep_sequence START WITH 41")
+            assert connection.query(insert) == [["41"]]
+        finally:
+            connection.query("DROP TABLE IF EXISTS p12_dep_sequence_target")
+            connection.query("DROP FUNCTION IF EXISTS p12_dep_sequence_use(bigint)")
+            connection.query("DROP SEQUENCE IF EXISTS p12_dep_sequence")
+
+
+def verify_routine_comment_replacement_race(port):
+    with contextlib.closing(Connection(port)) as first, contextlib.closing(Connection(port)) as second:
+        first.query("CREATE FUNCTION p12_comment_race() RETURNS int RETURN 1")
+        comment = "COMMENT ON FUNCTION p12_comment_race() IS"
+        inspect = (
+            "SELECT p12_comment_race(), "
+            "obj_description('p12_comment_race()'::regprocedure, 'pg_proc')"
+        )
+        try:
+            first.query(f"{comment} 'published'")
+            first.query("BEGIN")
+            first.query(f"{comment} 'uncommitted'")
+            assert first.query(inspect) == [["1", "uncommitted"]]
+            assert second.query(inspect) == [["1", "published"]]
+            second.query("CREATE OR REPLACE FUNCTION p12_comment_race() RETURNS int RETURN 2")
+            try:
+                first.query("COMMIT")
+            except WireError as error:
+                assert error.sqlstate == "40001", error
+            else:
+                raise AssertionError("a stale comment replaced a newer routine descriptor")
+            assert second.query(inspect) == [["2", "published"]]
+        finally:
+            first.query("ROLLBACK")
+            second.query("DROP FUNCTION p12_comment_race()")
+
+
+def verify_sequence_drop_races_with_regclass_default(port):
+    with contextlib.closing(Connection(port)) as first, contextlib.closing(Connection(port)) as second:
+        first.query("CREATE SEQUENCE p12_regclass_race_sequence")
+        first.query("BEGIN")
+        first.query("DROP SEQUENCE p12_regclass_race_sequence CASCADE")
+        second.query(
+            "CREATE FUNCTION p12_regclass_race_default("
+            "s regclass DEFAULT 'p12_regclass_race_sequence'::regclass) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT s'"
+        )
+        try:
+            first.query("COMMIT")
+        except WireError as error:
+            assert error.sqlstate == "40001", error
+        else:
+            raise AssertionError("sequence drop committed with a new dependent routine default")
+        assert second.query("SELECT p12_regclass_race_default()") == [["p12_regclass_race_sequence"]]
+        second.query("DROP SEQUENCE p12_regclass_race_sequence CASCADE")
+
+
+def verify_table_drop_races_with_regclass_default(port):
+    with contextlib.closing(Connection(port)) as first, contextlib.closing(Connection(port)) as second:
+        first.query("CREATE TABLE p12_regclass_race_table (id integer)")
+        first.query("BEGIN")
+        first.query("DROP TABLE p12_regclass_race_table")
+        second.query(
+            "CREATE FUNCTION p12_regclass_race_table_default("
+            "r regclass DEFAULT 'p12_regclass_race_table'::regclass) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT r'"
+        )
+        try:
+            first.query("COMMIT")
+        except WireError as error:
+            assert error.sqlstate == "40001", error
+        else:
+            raise AssertionError("table drop committed with a new dependent routine default")
+        first.query("ROLLBACK")
+        assert second.query("SELECT p12_regclass_race_table_default()") == [["p12_regclass_race_table"]]
+        second.query("DROP FUNCTION p12_regclass_race_table_default(regclass)")
+
+        first.query("BEGIN")
+        first.query(
+            "CREATE FUNCTION p12_regclass_race_table_default("
+            "r regclass DEFAULT 'p12_regclass_race_table'::regclass) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT r'"
+        )
+        second.query("DROP TABLE p12_regclass_race_table")
+        try:
+            first.query("COMMIT")
+        except WireError as error:
+            assert error.sqlstate == "40001", error
+        else:
+            raise AssertionError("routine default committed after its referenced table disappeared")
+        assert second.query(
+            "SELECT to_regprocedure('p12_regclass_race_table_default(regclass)')"
+        ) == [[None]]
+
+
+def verify_regclass_cascade_races_with_routine_default(port):
+    with contextlib.closing(Connection(port)) as first, contextlib.closing(Connection(port)) as second:
+        first.query("CREATE TABLE p12_regclass_cascade_race (id integer)")
+        first.query(
+            "CREATE FUNCTION p12_regclass_cascade_root("
+            "r regclass DEFAULT 'p12_regclass_cascade_race'::regclass) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT r'"
+        )
+        first.query("BEGIN")
+        first.query("DROP TABLE p12_regclass_cascade_race CASCADE")
+        second.query(
+            "CREATE FUNCTION p12_regclass_cascade_leaf("
+            "r regclass DEFAULT p12_regclass_cascade_root()) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT r'"
+        )
+        try:
+            first.query("COMMIT")
+        except WireError as error:
+            assert error.sqlstate == "40001", error
+        else:
+            raise AssertionError("cascade removed the callee of a new routine default")
+        first.query("ROLLBACK")
+        assert second.query("SELECT p12_regclass_cascade_leaf()") == [["p12_regclass_cascade_race"]]
+        second.query("DROP TABLE p12_regclass_cascade_race CASCADE")
+        assert second.query(
+            "SELECT to_regclass('p12_regclass_cascade_race'), "
+            "to_regprocedure('p12_regclass_cascade_root(regclass)'), "
+            "to_regprocedure('p12_regclass_cascade_leaf(regclass)')"
+        ) == [[None, None, None]]
+
+
+def verify_regclass_cascade_recovery(server):
+    with contextlib.closing(Connection(server.port)) as connection:
+        connection.query("CREATE TABLE p12_regclass_recovery_target (id integer)")
+        connection.query(
+            "CREATE TABLE p12_regclass_recovery_owner ("
+            "id bigint DEFAULT ('p12_regclass_recovery_target'::regclass::oid::bigint))"
+        )
+        connection.query(
+            "CREATE FUNCTION p12_regclass_recovery_default("
+            "r regclass DEFAULT 'p12_regclass_recovery_target'::regclass) "
+            "RETURNS regclass LANGUAGE SQL AS 'SELECT r'"
+        )
+    server.stop(immediate=True)
+    server.start()
+    with contextlib.closing(Connection(server.port)) as connection:
+        try:
+            connection.query("DROP TABLE p12_regclass_recovery_target")
+        except WireError as error:
+            assert error.sqlstate == "2BP01", error
+        else:
+            raise AssertionError("restart lost a stored regclass dependency")
+        connection.query("DROP TABLE p12_regclass_recovery_target CASCADE")
+    server.stop(immediate=True)
+    server.start()
+    with contextlib.closing(Connection(server.port)) as connection:
+        assert connection.query(
+            "SELECT to_regclass('p12_regclass_recovery_target'), "
+            "to_regprocedure('p12_regclass_recovery_default(regclass)')"
+        ) == [[None, None]]
+        assert connection.query(
+            "INSERT INTO p12_regclass_recovery_owner DEFAULT VALUES RETURNING id"
+        ) == [[None]]
+        connection.query("DROP TABLE p12_regclass_recovery_owner")
+
+
+def verify_routine_index_omission_recovery(server):
+    with contextlib.closing(RawConnection(server.port)) as connection:
+        connection.query("CREATE TABLE p12_restart_rows (v int NOT NULL)")
+        connection.query("INSERT INTO p12_restart_rows VALUES (1), (2)")
+        connection.query("CREATE SEQUENCE p12_restart_seq")
+        connection.query(
+            "CREATE FUNCTION p12_restart_key(v int, ignored bigint DEFAULT nextval('p12_restart_seq')) "
+            "RETURNS int LANGUAGE SQL IMMUTABLE RETURN v + 1"
+        )
+        connection.query("CREATE UNIQUE INDEX p12_restart_ix ON p12_restart_rows (p12_restart_key(v))")
+    server.stop(immediate=True)
+    server.start()
+    with contextlib.closing(RawConnection(server.port)) as connection:
+        execute = frame(b"E", bytes(5))
+        connection.query("INSERT INTO p12_restart_rows VALUES (3)")
+        duplicate = cycle(connection, [parse("INSERT INTO p12_restart_rows VALUES (2)"), bind(), execute])
+        assert duplicate == [(b"E", "23505")], duplicate
+        connection.query(
+            "CREATE OR REPLACE FUNCTION p12_restart_key(v int, ignored bigint DEFAULT nextval('p12_restart_seq')) "
+            "RETURNS int LANGUAGE SQL IMMUTABLE RETURN v + ignored::int"
+        )
+        stale = cycle(connection, [parse("INSERT INTO p12_restart_rows VALUES (4)"), bind(), execute])
+        assert stale == [(b"E", "42P17")], stale
+        assert connection.query("SELECT v FROM p12_restart_rows ORDER BY v") == [["1"], ["2"], ["3"]]
+        assert connection.query("SELECT nextval('p12_restart_seq')") == [["1"]]
+        connection.query("DROP FUNCTION p12_restart_key(int,bigint) CASCADE")
+        assert connection.query("SELECT to_regclass('p12_restart_ix') IS NULL") == [["t"]]
+        connection.query("DROP TABLE p12_restart_rows")
+        connection.query("DROP SEQUENCE p12_restart_seq")
+
+
+def create_routine_bound_views(port):
+    with contextlib.closing(Connection(port)) as writer:
+        writer.query(
+            "CREATE FUNCTION p12_view_pick(n bigint, delta bigint DEFAULT 1) RETURNS bigint "
+            "LANGUAGE sql AS $$SELECT n + delta$$; "
+            "CREATE FUNCTION p12_view_wrap(n bigint) RETURNS bigint LANGUAGE sql AS $$SELECT n * 2$$; "
+            "CREATE VIEW p12_bound_view AS SELECT p12_view_wrap(p12_view_pick(n => 40)) AS value; "
+            "CREATE VIEW p12_bound_child AS SELECT value FROM p12_bound_view"
+        )
+
+
+def verify_routine_bound_views(port):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        select = "SELECT value FROM p12_bound_child"
+        assert reader.query(select) == [["82"]]
+        statement = b"view_routine_dependency"
+        assert cycle(reader, [parse("SELECT p12_view_pick(40) + value FROM p12_bound_child", name=statement)]) == []
+        execute = [bind(statement=statement), frame(b"E", bytes(5))]
+        assert cycle(reader, execute) == [(b"D", struct.pack("!Hi3s", 1, 3, b"123"))]
+        writer.query("CREATE FUNCTION p12_view_pick(n integer) RETURNS bigint LANGUAGE sql AS $$SELECT 90$$")
+        assert reader.query("SELECT p12_view_pick(40)") == [["90"]]
+        assert reader.query(select) == [["82"]]
+        assert cycle(reader, execute) == [(b"D", struct.pack("!Hi3s", 1, 3, b"123"))]
+        writer.query(
+            "CREATE OR REPLACE FUNCTION p12_view_wrap(n bigint) RETURNS bigint LANGUAGE sql AS $$SELECT n * 2$$"
+        )
+        assert cycle(reader, execute) == [(b"D", struct.pack("!Hi3s", 1, 3, b"172"))]
+        writer.query(
+            "CREATE OR REPLACE FUNCTION p12_view_pick(n bigint, delta bigint DEFAULT 2) "
+            "RETURNS bigint LANGUAGE sql AS $$SELECT n + delta$$"
+        )
+        assert reader.query(select) == [["84"]]
+        [[definition]] = reader.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'p12_bound_view'"
+        )
+        reader.query(f"CREATE VIEW p12_bound_copy AS {definition}")
+        assert reader.query("SELECT value FROM p12_bound_copy") == [["84"]]
+        reader.query("DROP VIEW p12_bound_copy")
+        try:
+            writer.query("DROP FUNCTION p12_view_pick(bigint, bigint)")
+        except WireError as error:
+            assert error.sqlstate == "2BP01", error
+        else:
+            raise AssertionError("DROP RESTRICT accepted a routine used by a view")
+        writer.query("BEGIN")
+        writer.query("DROP FUNCTION p12_view_pick(bigint, bigint) CASCADE")
+        names = "SELECT count(*) FROM pg_class WHERE relname IN ('p12_bound_view', 'p12_bound_child')"
+        assert writer.query(names) == [["0"]]
+        assert reader.query(names) == [["2"]]
+        writer.query("ROLLBACK")
+        assert reader.query(select) == [["84"]]
+        writer.query("DROP FUNCTION p12_view_pick(bigint, bigint) CASCADE")
+        assert reader.query(names) == [["0"]]
+        writer.query("DROP FUNCTION p12_view_pick(integer), p12_view_wrap(bigint)")
+
+
+def verify_view_native_binding(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET search_path TO public, pg_catalog")
+        connection.query("CREATE VIEW p12_view_native AS SELECT length('abc'::text) AS n")
+        connection.query("CREATE FUNCTION public.length(text) RETURNS integer LANGUAGE sql AS $$SELECT 99$$")
+        assert connection.query("SELECT length('abc'::text)") == [["99"]]
+        assert connection.query("SELECT n FROM p12_view_native") == [["3"]]
+        [[definition]] = connection.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'p12_view_native'"
+        )
+        connection.query(f"CREATE VIEW p12_view_native_copy AS {definition}")
+        assert connection.query("SELECT n FROM p12_view_native_copy") == [["3"]]
+        connection.query("DROP VIEW p12_view_native, p12_view_native_copy")
+        connection.query("DROP FUNCTION public.length(text)")
+
+
+def verify_view_set_routine_binding(port):
+    with contextlib.closing(Connection(port)) as connection:
+        declaration = (
+            "FUNCTION p12_view_rows(n bigint DEFAULT {}) RETURNS TABLE(value bigint) "
+            "LANGUAGE sql AS $$SELECT n$$"
+        )
+        connection.query("CREATE " + declaration.format(7))
+        connection.query("CREATE VIEW p12_view_rows_v AS SELECT value FROM p12_view_rows()")
+        assert connection.query("SELECT value FROM p12_view_rows_v") == [["7"]]
+        connection.query("CREATE OR REPLACE " + declaration.format(8))
+        assert connection.query("SELECT value FROM p12_view_rows_v") == [["8"]]
+        [[definition]] = connection.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'p12_view_rows_v'"
+        )
+        connection.query(f"CREATE VIEW p12_view_rows_copy AS {definition}")
+        assert connection.query("SELECT value FROM p12_view_rows_copy") == [["8"]]
+        connection.query("CREATE TABLE p12_view_rows_input(n integer)")
+        connection.query("INSERT INTO p12_view_rows_input VALUES (41)")
+        connection.query(
+            "CREATE VIEW p12_view_rows_lateral AS SELECT value FROM p12_view_rows_input s "
+            "CROSS JOIN LATERAL p12_view_rows((SELECT s.n)) AS r"
+        )
+        connection.query(
+            "CREATE FUNCTION p12_view_rows(n integer) RETURNS TABLE(value bigint) "
+            "LANGUAGE sql AS $$SELECT 90::bigint$$"
+        )
+        [[definition]] = connection.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'p12_view_rows_lateral'"
+        )
+        connection.query(f"CREATE VIEW p12_view_rows_lateral_copy AS {definition}")
+        assert connection.query("SELECT value FROM p12_view_rows_lateral_copy") == [["41"]]
+        connection.query("DROP FUNCTION p12_view_rows(bigint) CASCADE")
+        assert connection.query(
+            "SELECT count(*) FROM pg_class WHERE relname IN "
+            "('p12_view_rows_v', 'p12_view_rows_copy', 'p12_view_rows_lateral', 'p12_view_rows_lateral_copy')"
+        ) == [["0"]]
+        connection.query("DROP FUNCTION p12_view_rows(integer)")
+        connection.query("DROP TABLE p12_view_rows_input")
+
+
+def verify_spilled_from_routine_materialization(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE TABLE p12_set_spill (n integer PRIMARY KEY, payload varchar(127))")
+        payload = "x" * 127
+        connection.query(
+            f"INSERT INTO p12_set_spill SELECT n, '{payload}' FROM generate_series(1, 4000) AS g(n)"
+        )
+        connection.query(
+            "CREATE FUNCTION p12_spilled_rows(lo integer) RETURNS TABLE(n integer, payload varchar) "
+            "LANGUAGE sql VOLATILE AS $$SELECT t.n, t.payload FROM p12_set_spill t WHERE t.n >= lo$$"
+        )
+        connection.query("SET work_mem TO '64kB'")
+        query = "SELECT count(*), sum(n), sum(length(payload)) FROM p12_spilled_rows(3000)"
+        assert connection.query(query) == [["1001", "3503500", "127127"]]
+        connection.query("SET temp_file_limit TO 0")
+        try:
+            connection.query(query)
+        except WireError as error:
+            assert error.sqlstate == "53400", error
+        else:
+            raise AssertionError("materialized routine should spill under the 64 KiB budget")
+        connection.query("RESET temp_file_limit")
+        assert connection.query(query) == [["1001", "3503500", "127127"]]
+        connection.query("DROP FUNCTION p12_spilled_rows(integer)")
+        connection.query("DROP TABLE p12_set_spill")
+        large_payload = "y" * 8192
+        connection.query(
+            "CREATE FUNCTION p12_mixed_spill() RETURNS SETOF text LANGUAGE sql VOLATILE AS $$"
+            f"SELECT CASE WHEN n % 2 = 0 THEN '{large_payload}'::text ELSE 'x'::text END "
+            "FROM generate_series(1,20) AS g(n)$$"
+        )
+        assert connection.query(
+            "SELECT length(value) FROM p12_mixed_spill() AS rows(value)"
+        ) == [["1"], ["8192"]] * 10
+        connection.query("DROP FUNCTION p12_mixed_spill()")
+
+
+def verify_view_from_routine_materialization(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "CREATE FUNCTION p12_view_materialize() RETURNS TABLE(n integer) "
+            "LANGUAGE sql VOLATILE AS $$SELECT 100/i FROM (VALUES (2),(0)) AS nums(i)$$"
+        )
+        assert connection.query("SELECT p12_view_materialize() LIMIT 1") == [["50"]]
+        with contextlib.closing(RawConnection(port)) as reader:
+            try:
+                reader.query("SELECT n FROM p12_view_materialize() LIMIT 1")
+            except WireError as error:
+                assert error.sqlstate == "22012", error
+                assert reader.rows_seen == []
+            else:
+                raise AssertionError("FROM exposed a row before the body finished")
+        connection.query("CREATE VIEW p12_view_materialized AS SELECT n FROM p12_view_materialize() LIMIT 1")
+        [[definition]] = connection.query(
+            "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname = 'p12_view_materialized'"
+        )
+        connection.query(f"CREATE VIEW p12_view_materialized_copy AS {definition}")
+        for name in ("p12_view_materialized", "p12_view_materialized_copy"):
+            try:
+                connection.query(f"SELECT n FROM {name}")
+            except WireError as error:
+                assert error.sqlstate == "22012", error
+            else:
+                raise AssertionError(f"{name} suppressed an error from the routine's second row")
+        connection.query("DROP FUNCTION p12_view_materialize() CASCADE")
+
+
+def verify_sequence_cascade(port, *, cleanup=True, publication=False):
+    with (contextlib.closing(Connection(port)) as writer,
+          contextlib.closing(Connection(port)) as reader):
+        writer.query(
+            "CREATE SEQUENCE p12_cascade_seed; "
+            "CREATE FUNCTION p12_cascade_inner(n bigint DEFAULT nextval('p12_cascade_seed')) "
+            "RETURNS bigint LANGUAGE sql AS $$SELECT n$$; "
+            "CREATE FUNCTION p12_cascade_outer(n bigint DEFAULT p12_cascade_inner()) "
+            "RETURNS bigint LANGUAGE sql AS $$SELECT n$$; "
+            "CREATE TABLE p12_cascade_keep (x bigint DEFAULT p12_cascade_outer(), "
+            "y bigint DEFAULT nextval('p12_cascade_seed'::regclass), "
+            "CONSTRAINT p12_cascade_guard CHECK (x >= nextval('p12_cascade_seed'))); "
+            "CREATE VIEW p12_cascade_view AS SELECT nextval('p12_cascade_seed'); "
+            "CREATE VIEW p12_cascade_child AS SELECT * FROM p12_cascade_view; "
+            "CREATE VIEW p12_cascade_routine_view AS SELECT p12_cascade_outer()"
+        )
+        if publication:
+            writer.query("CREATE SEQUENCE p12_cascade_spare")
+            writer.query(
+                "CREATE PUBLICATION p12_cascade_pub FOR TABLE p12_cascade_keep "
+                "SEQUENCES (p12_cascade_seed, p12_cascade_spare)"
+            )
+        relations = (
+            "SELECT count(*) FROM pg_class WHERE relname IN "
+            "('p12_cascade_seed', 'p12_cascade_view', 'p12_cascade_child', 'p12_cascade_routine_view')"
+        )
+        routines = (
+            "SELECT count(*) FROM pg_proc WHERE proname IN ('p12_cascade_inner', 'p12_cascade_outer')"
+        )
+        insert = "INSERT INTO p12_cascade_keep VALUES (DEFAULT, DEFAULT) RETURNING x, y"
+        writer.query("BEGIN")
+        writer.query("DROP SEQUENCE p12_cascade_seed CASCADE")
+        assert writer.query(relations) == [["0"]] and writer.query(routines) == [["0"]]
+        assert reader.query(relations) == [["4"]] and reader.query(routines) == [["2"]]
+        assert writer.query("SELECT count(*) FROM pg_constraint WHERE conname = 'p12_cascade_guard'") == [["0"]]
+        assert writer.query(insert) == [[None, None]]
+        writer.query("ROLLBACK")
+        assert writer.query(relations) == [["4"]] and writer.query(routines) == [["2"]]
+        assert writer.query("SELECT count(*) FROM pg_constraint WHERE conname = 'p12_cascade_guard'") == [["1"]]
+        writer.query("DROP SEQUENCE p12_cascade_seed CASCADE")
+        assert reader.query(relations) == [["0"]] and reader.query(routines) == [["0"]]
+        assert reader.query(insert) == [[None, None]]
+        if cleanup:
+            writer.query("DROP TABLE p12_cascade_keep")
+
+
+def verify_recovered_sequence_cascade(server):
+    verify_sequence_cascade(server.port, cleanup=False, publication=True)
+    server.stop(immediate=True)
+    server.start()
+    with contextlib.closing(Connection(server.port)) as connection:
+        assert connection.query(
+            "SELECT count(*) FROM pg_class WHERE relname IN "
+            "('p12_cascade_seed', 'p12_cascade_view', 'p12_cascade_child', 'p12_cascade_routine_view')"
+        ) == [["0"]]
+        assert connection.query(
+            "SELECT count(*) FROM pg_proc WHERE proname IN ('p12_cascade_inner', 'p12_cascade_outer')"
+        ) == [["0"]]
+        assert connection.query(
+            "INSERT INTO p12_cascade_keep VALUES (DEFAULT, DEFAULT) RETURNING x, y"
+        ) == [[None, None]]
+        assert connection.query(
+            "SELECT count(*) FROM pg_constraint WHERE conname = 'p12_cascade_guard'"
+        ) == [["0"]]
+        connection.query("CREATE SEQUENCE p12_cascade_seed")
+        assert connection.query(
+            "SELECT sequencename FROM pg_publication_sequences WHERE pubname = 'p12_cascade_pub'"
+        ) == [["p12_cascade_spare"]]
+        connection.query("DROP PUBLICATION p12_cascade_pub")
+        connection.query("DROP SEQUENCE p12_cascade_seed, p12_cascade_spare")
+        connection.query("DROP TABLE p12_cascade_keep")
+
+
+def verify_sequence_cascade_preserves_late_defaults(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE SEQUENCE p12_cascade_late")
+        connection.query(
+            "CREATE TABLE p12_cascade_mixed (x bigint DEFAULT nextval('p12_cascade_late'::text), "
+            "y bigint DEFAULT nextval('p12_cascade_late'))"
+        )
+        try:
+            connection.query("DROP SEQUENCE IF EXISTS p12_cascade_mixed CASCADE")
+        except WireError as error:
+            assert error.sqlstate == "42809", error
+        else:
+            raise AssertionError("DROP SEQUENCE accepted a table")
+        connection.query("DROP SEQUENCE p12_cascade_late CASCADE")
+        connection.query("CREATE SEQUENCE p12_cascade_late START WITH 20")
+        assert connection.query(
+            "INSERT INTO p12_cascade_mixed VALUES (DEFAULT, DEFAULT) RETURNING x, y"
+        ) == [["20", None]]
+        connection.query("DROP TABLE p12_cascade_mixed")
+        connection.query("DROP SEQUENCE p12_cascade_late")
+
+
+def verify_stored_routine_input_ranking(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("BEGIN")
+        for signature, result in (
+            ("x integer", 1),
+            ("x varchar", 2),
+            ("x numeric, y integer DEFAULT 0", 3),
+            ("x double precision, y integer DEFAULT 0", 4),
+            ("x integer, y varchar", 5),
+            ("y bigint, x varchar", 6),
+        ):
+            connection.query(
+                f"CREATE FUNCTION p12_input_rank({signature}) RETURNS integer "
+                f"LANGUAGE sql AS $$SELECT {result}$$"
+            )
+        assert connection.query(
+            "SELECT public.p12_input_rank(x => 'word'), "
+            "public.p12_input_rank(y => 0, x => 1), "
+            "public.p12_input_rank(y => 'word', x => 1), "
+            "public.p12_input_rank(x => 'word', y => 1::bigint)"
+        ) == [["2", "4", "5", "6"]]
+        response = cycle(
+            connection,
+            [parse("SELECT public.p12_input_rank(x => $1)"), frame(b"D", b"S\0"),
+             bind((b"word",)), frame(b"E", bytes(5))],
+            parameter_description=True,
+        )
+        assert (b"t", struct.pack("!HI", 1, 1043)) in response, response
+        assert (b"D", struct.pack("!Hi1s", 1, 1, b"2")) in response, response
+        connection.query(
+            "CREATE FUNCTION public.random(min integer, max integer) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT 96$$; "
+            "CREATE FUNCTION public.random(min text, max text) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT 97$$"
+        )
+        assert connection.query(
+            "SELECT random(max => 4, min => 4), random(max => 'a', min => 'b')"
+        ) == [["4", "97"]]
+        assert connection.query(
+            "SELECT random(4, 4), random('a'::text, 'b'::text)"
+        ) == [["4", "97"]]
+        connection.query("SET search_path TO public, pg_catalog")
+        assert connection.query(
+            "SELECT random(max => 4, min => 4), random(4, 4), pg_catalog.random(4, 4)"
+        ) == [["96", "96", "4"]]
+        connection.query("RESET search_path")
+        connection.query(
+            "CREATE FUNCTION public.pg_promote(wait text) RETURNS boolean "
+            "LANGUAGE sql AS $$SELECT true$$"
+        )
+        assert connection.query(
+            "SELECT pg_promote(wait => NULL::boolean), pg_promote(wait => 'stored'::text), "
+            "pg_promote('stored'::text)"
+        ) == [[None, "t", "t"]]
+        for signature in ("", "wait boolean, wait_seconds integer"):
+            connection.query(
+                f"CREATE FUNCTION public.pg_promote({signature}) RETURNS integer "
+                "LANGUAGE sql AS $$SELECT 77$$"
+            )
+        assert connection.query(
+            "SELECT oid, pronargdefaults, proargnames, pg_get_function_arguments(oid) "
+            "FROM pg_catalog.pg_proc "
+            "WHERE oid = 'pg_catalog.pg_promote(boolean,integer)'::regprocedure::oid"
+        ) == [["3436", "2", "{wait,wait_seconds}",
+               "wait boolean DEFAULT true, wait_seconds integer DEFAULT 60"]]
+        assert connection.query("SELECT pg_promote(NULL::boolean, 1)") == [[None]]
+        response = cycle(connection, [parse("SELECT pg_promote()"), frame(b"D", b"S\0")])
+        assert response == [
+            (b"T", b"\0\1pg_promote\0" + struct.pack("!IhIhih", 0, 0, 16, 1, -1, 0)),
+        ], response
+        connection.query("SET LOCAL search_path TO public, pg_catalog")
+        assert connection.query(
+            "SELECT pg_promote(), pg_promote(false, 1), pg_catalog.pg_promote(NULL::boolean, 1)"
+        ) == [["77", "77", None]]
+        connection.query(
+            "CREATE FUNCTION public.pg_drop_replication_slot(slot name) RETURNS integer "
+            "LANGUAGE sql AS $$SELECT 78$$"
+        )
+        assert connection.query(
+            "SELECT pg_drop_replication_slot(NULL::name), pg_catalog.pg_drop_replication_slot(NULL::name)"
+        ) == [["78", None]]
+        connection.query("SET LOCAL search_path TO DEFAULT")
+        assert connection.query("SELECT pg_drop_replication_slot(NULL::name)") == [[None]]
+        connection.query("ROLLBACK")
+
+
+def verify_substring_routine_syntax(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("BEGIN")
+        connection.query(
+            "CREATE FUNCTION public.substring(text, integer, integer) RETURNS text "
+            "LANGUAGE sql IMMUTABLE AS $$SELECT 'stored'::text$$"
+        )
+        connection.query("SET search_path TO public, pg_catalog")
+        assert connection.query(
+            "SELECT substring('abcdef'::text, 2, 3), "
+            "       substring('abcdef' FROM 2 FOR 3), "
+            "       substring('abcdef' FOR 3 FROM 2), "
+            "       substring('abcdef' FROM 2), "
+            "       substring('abcdef' FOR '3'), "
+            "       substring('\\x616263'::bytea FROM 2 FOR 1)"
+        ) == [["stored", "bcd", "bcd", "bcdef", "abc", "\\x62"]]
+        assert connection.query("SELECT * FROM substring('abcdef' FROM 2 FOR 3)") == [["bcd"]]
+        connection.query("ROLLBACK")
+
+
+def verify_regex_substring(port):
+    with contextlib.closing(Connection(port)) as connection:
+        assert connection.query(
+            "SELECT substring('é🦉x' FROM '(🦉)'), substring('book', 'oo'), "
+            "       substring('foo' FROM 'foo(bar)?'), substring('foo' FROM '^x'), "
+            "       substring('foo' FROM '()'), substring(NULL::text FROM 'x')"
+        ) == [["🦉", "oo", None, None, "", None]]
+        assert connection.query(
+            "SELECT substring('abc' SIMILAR '%#\"b#\"%' ESCAPE '#'), "
+            "       substring('x123y', '%#\"[[:digit:]]+#\"%', '#'), "
+            "       substring('a%c' SIMILAR 'a#%c' ESCAPE '#'), "
+            "       substring('abc' SIMILAR 'a_c' ESCAPE ''), "
+            "       substring('aaaXbbb' SIMILAR '%#\"%#\"%' ESCAPE '#'), "
+            "       substring('abc' SIMILAR '%🦉\"b🦉\"%' ESCAPE '🦉'), "
+            "       substring('éx' SIMILAR '[é]%' ESCAPE '🦉'), "
+            "       substring('é%' SIMILAR '[é]%' ESCAPE '🦉'), "
+            "       substring('abc' SIMILAR 'b' ESCAPE ''), "
+            "       substring('abc' SIMILAR 'abc' ESCAPE NULL)"
+        ) == [["b", "123", "a%c", "abc", "aaaXbbb", "b", None, "é%", None, None]]
+        for sql, sqlstate in (
+            ("SELECT substring('text' FROM '[z-a]')", "2201B"),
+            ("SELECT substring('abc' SIMILAR 'abc' ESCAPE 'ab')", "22025"),
+            ("SELECT substring('abc' SIMILAR '#\"#\"#\"' ESCAPE '#')", "2200C"),
+        ):
+            try:
+                connection.query(sql)
+            except WireError as error:
+                assert error.sqlstate == sqlstate, error
+            else:
+                raise AssertionError(f"invalid substring regular expression was accepted: {sql}")
+
+
+def verify_repeated_routine_parameters(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "CREATE FUNCTION public.p12_repeat(a smallint, b integer) "
+            "RETURNS integer LANGUAGE sql AS $$SELECT b$$"
+        )
+        try:
+            for sql in ("SELECT p12_repeat($1, $1)",
+                        "SELECT public.p12_repeat(a => $1, b => $1)"):
+                response = cycle(connection, [parse(sql)])
+                assert response == [(b"E", "42P08")], response
+                response = cycle(
+                    connection, [parse(sql, (21,)), bind((b"7",)), frame(b"E", bytes(5))]
+                )
+                assert (b"D", struct.pack("!Hi1s", 1, 1, b"7")) in response, response
+        finally:
+            connection.query("DROP FUNCTION public.p12_repeat(smallint, integer)")
+
+
+def verify_sql_routine_recursion(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "CREATE FUNCTION p12_scalar_depth(n integer) RETURNS integer LANGUAGE sql VOLATILE "
+            "AS $$SELECT CASE WHEN n = 0 THEN 7 ELSE p12_scalar_depth(n - 1) END$$"
+        )
+        connection.query(
+            "CREATE FUNCTION p12_set_depth(n integer) RETURNS SETOF integer LANGUAGE sql VOLATILE "
+            "AS $$SELECT p12_set_depth(n - 1) WHERE n > 0$$"
+        )
+        for function, expected in (("p12_scalar_depth", [["7"]]), ("p12_set_depth", [])):
+            assert connection.query(f"SELECT {function}(3)") == expected
+            connection.query("BEGIN")
+            connection.query("SAVEPOINT before_recursion")
+            for query, sqlstate in (
+                (f"SELECT {function}(10000)", "54001"),
+                ("SELECT 1", "25P02"),
+            ):
+                try:
+                    connection.query(query)
+                except WireError as error:
+                    assert error.sqlstate == sqlstate, error
+                else:
+                    raise AssertionError(f"expected {sqlstate} from {query}")
+            connection.query("ROLLBACK TO before_recursion")
+            assert connection.query(f"SELECT {function}(3)") == expected
+            connection.query("COMMIT")
+            connection.query(f"DROP FUNCTION {function}(integer)")
+
+
+def verify_sql_set_returning_dml(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE TABLE p12_mutations (id integer, label text)")
+        connection.query("CREATE TABLE p12_mutation_input (id integer)")
+        connection.query("INSERT INTO p12_mutation_input VALUES " + ",".join(f"({i})" for i in range(1, 101)))
+        connection.query(
+            "CREATE FUNCTION p12_mutate(n integer) RETURNS TABLE(output_id bigint, label text) "
+            "LANGUAGE sql VOLATILE AS $$INSERT INTO p12_mutations VALUES (0, 'prior'); "
+            f"INSERT INTO p12_mutations SELECT id, '{'x' * 2048}' "
+            "FROM p12_mutation_input WHERE id <= n ORDER BY id "
+            "RETURNING p12_mutations.id, p12_mutations.label$$"
+        )
+        connection.query("SET work_mem = '64kB'")
+        connection.query("BEGIN")
+        execute_one = frame(b"E", b"\0" + struct.pack("!I", 1))
+        first = cycle(connection, [parse("SELECT (p12_mutate(100)).output_id"), bind(), execute_one])
+        assert first == [(b"D", struct.pack("!Hi1s", 1, 1, b"1"))], first
+        assert cycle(connection, [execute_one]) == [(b"D", struct.pack("!Hi1s", 1, 1, b"2"))]
+        assert cycle(connection, [frame(b"C", b"P\0")]) == []
+        assert connection.query("SELECT count(*) FROM p12_mutations") == [["101"]]
+        connection.query("ROLLBACK")
+        assert connection.query("SELECT count(*) FROM p12_mutations") == [["0"]]
+        connection.query("INSERT INTO p12_mutations VALUES (1, 'a'), (2, 'b')")
+        connection.query(
+            "CREATE FUNCTION p12_update() RETURNS SETOF bigint LANGUAGE sql "
+            "AS $$UPDATE p12_mutations SET id = id + 10 RETURNING id$$"
+        )
+        assert connection.query("SELECT * FROM p12_update() AS r(id) ORDER BY id") == [["11"], ["12"]]
+        connection.query(
+            "CREATE FUNCTION p12_delete(n integer) RETURNS SETOF integer LANGUAGE sql "
+            "AS $$DELETE FROM p12_mutations WHERE id >= n RETURNING id$$"
+        )
+        assert connection.query("SELECT p12_delete(20)") == []
+        assert connection.query("SELECT p12_delete(12)") == [["12"]]
+        assert connection.query("SELECT id FROM p12_mutations") == [["11"]]
+        connection.query("CREATE TABLE p12_overflow (id bigint)")
+        for result in ("integer", "SETOF integer"):
+            connection.query(
+                f"CREATE FUNCTION p12_cast_result() RETURNS {result} LANGUAGE sql "
+                "AS $$INSERT INTO p12_overflow VALUES (1), (2147483648) RETURNING id$$"
+            )
+            try:
+                connection.query("SELECT p12_cast_result() LIMIT 1")
+            except WireError as error:
+                assert error.sqlstate == "22003", error
+            else:
+                raise AssertionError(f"LIMIT hid an out-of-range {result} RETURNING value")
+            assert connection.query("SELECT count(*) FROM p12_overflow") == [["0"]]
+            connection.query("DROP FUNCTION p12_cast_result()")
+        connection.query("DROP TABLE p12_overflow")
+        connection.query("DROP FUNCTION p12_delete(integer), p12_update()")
+        connection.query("DROP FUNCTION p12_mutate(integer)")
+        connection.query("DROP TABLE p12_mutations")
+        connection.query("DROP TABLE p12_mutation_input")
+
+
+def verify_plpgsql_control_labels(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "DO $$<<body>> DECLARE n int := 0; BEGIN "
+            "<<outer>> FOR i IN 1..4 LOOP "
+            "LOOP CONTINUE outer WHEN i = 2; EXIT outer WHEN i = 4; EXIT; END LOOP; "
+            "n := n * 10 + i; END LOOP outer; "
+            "IF n <> 13 OR NOT FOUND THEN RAISE 'wrong nested loop result'; END IF; "
+            "EXIT body; RAISE 'missed block exit'; END body$$"
+        )
+        connection.query(
+            'DO $$DECLARE n int := 0; BEGIN <<"Scope">> WHILE n < 2 LOOP '
+            '<<"Scope">> BEGIN n := n + 1; EXIT "Scope"; RAISE \'missed inner block exit\'; '
+            'END "Scope"; EXIT "Scope" WHEN n = 2; END LOOP "Scope"; '
+            "IF n <> 2 THEN RAISE 'label did not shadow'; END IF; END$$"
+        )
+        connection.query("CREATE TABLE p12_label_exit_writes (id integer)")
+        connection.query(
+            "DO $$<<body>> BEGIN INSERT INTO p12_label_exit_writes VALUES (1); "
+            "EXIT body; EXCEPTION WHEN others THEN NULL; END body$$"
+        )
+        assert connection.query("SELECT id FROM p12_label_exit_writes") == [["1"]]
+        connection.query("DROP TABLE p12_label_exit_writes")
+        connection.query(
+            'DO $$BEGIN <<"when">> LOOP EXIT "when" WHEN true; END LOOP "when"; END$$'
+        )
+        for body in (
+            "BEGIN LOOP EXIT absent; END LOOP; END",
+            "<<b>> BEGIN LOOP CONTINUE b; END LOOP; END b",
+            "<<l>> BEGIN NULL; END different",
+            "BEGIN LOOP EXIT; END LOOP absent; END",
+            "BEGIN LOOP <<l>> NULL; END LOOP; END",
+            "BEGIN <<if>> LOOP EXIT; END LOOP; END",
+            'BEGIN <<"if">> LOOP EXIT if; END LOOP; END',
+            'BEGIN <<"if">> LOOP EXIT; END LOOP if; END',
+        ):
+            try:
+                connection.query(f"DO $$ {body} $$")
+            except WireError as error:
+                assert error.sqlstate == "42601", (body, error)
+            else:
+                raise AssertionError(f"expected invalid PL/pgSQL label to fail: {body}")
+
+
+def verify_plpgsql_qualified_reads(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "CREATE FUNCTION p12_qualified_reads(n int) RETURNS int LANGUAGE plpgsql AS $$"
+            "<<scope>> DECLARE x int := n; BEGIN "
+            "<<scope>> DECLARE y int := scope.x; BEGIN "
+            "DECLARE x int := 100; BEGIN "
+            "RETURN scope.x + p12_qualified_reads.n + x + y; "
+            "END; END scope; END scope; $$"
+        )
+        assert connection.query("SELECT p12_qualified_reads(3)") == [["109"]]
+        connection.query("DROP FUNCTION p12_qualified_reads(int)")
+        connection.query(
+            "DO $$ <<b>> BEGIN "
+            "<<series>> FOR i IN 1..3 LOOP "
+            "DECLARE i int := 8; BEGIN "
+            "IF series.i IS NULL OR series.i >= i THEN RAISE 'wrong loop binding'; END IF; "
+            "END; END LOOP series; "
+            "RAISE EXCEPTION 'handled'; "
+            "EXCEPTION WHEN raise_exception THEN "
+            "IF b.sqlstate IS NULL OR b.sqlstate <> 'P0001' OR "
+            "b.sqlerrm IS NULL OR b.sqlerrm <> 'handled' "
+            "THEN RAISE 'wrong exception binding'; END IF; END b; $$"
+        )
+
+
+def verify_plpgsql_qualified_targets(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE TABLE p12_qualified_target_values (id int)")
+        connection.query(
+            "CREATE FUNCTION p12_qualified_targets(n int) RETURNS int LANGUAGE plpgsql AS $$"
+            "<<outer_scope>> DECLARE x int := 0; status text; BEGIN "
+            "<<outer_scope>> DECLARE x int := 100; BEGIN "
+            "outer_scope.x := outer_scope.x + 1; "
+            "p12_qualified_targets.n := n + outer_scope.x; "
+            "<<series>> FOR i IN 1..2 LOOP series.i := series.i + 10; END LOOP series; "
+            "END outer_scope; "
+            "SELECT $1 INTO outer_scope.x; "
+            "EXECUTE 'SELECT $1 + 1' INTO outer_scope.x USING x; "
+            "INSERT INTO p12_qualified_target_values VALUES (x + 1) "
+            "RETURNING id INTO outer_scope.x; "
+            "BEGIN RAISE EXCEPTION 'handled'; EXCEPTION WHEN raise_exception THEN "
+            "GET STACKED DIAGNOSTICS outer_scope.status = RETURNED_SQLSTATE; END; "
+            "IF status IS NULL OR status <> 'P0001' THEN RAISE 'wrong status'; END IF; "
+            "RETURN x; END outer_scope; $$"
+        )
+        assert connection.query("SELECT p12_qualified_targets(3)") == [["106"]]
+        connection.query("DROP FUNCTION p12_qualified_targets(int)")
+        connection.query(
+            "DO $$ <<strict>> DECLARE x int := 0; BEGIN "
+            "<<get>> DECLARE y int := 0; BEGIN "
+            "<<exception>> DECLARE z int := 0; BEGIN "
+            "get.y := 1; exception.z := 2; "
+            "SELECT y + z INTO strict.x; "
+            "EXECUTE 'SELECT $1 + 1' INTO STRICT strict.x USING strict.x; "
+            "INSERT INTO p12_qualified_target_values VALUES (strict.x + 1) "
+            "RETURNING id INTO strict.x; "
+            "IF strict.x IS NULL OR strict.x <> 5 THEN RAISE 'wrong targets'; END IF; "
+            "END exception; END get; END strict; $$"
+        )
+        connection.query("DROP TABLE p12_qualified_target_values")
+        connection.query(
+            "DO $$ BEGIN inline_code_block.found := true; "
+            "IF NOT inline_code_block.found THEN RAISE 'wrong FOUND'; END IF; END $$"
+        )
+        connection.query(
+            'DO $$ <<"if">> DECLARE x int; BEGIN "if".x := 1; '
+            'SELECT x + 1 INTO "if".x; '
+            "IF x IS NULL OR x <> 2 THEN RAISE 'wrong quoted target'; END IF; "
+            'END "if" $$'
+        )
+        for body, sqlstate in (
+            ("DECLARE x int; BEGIN absent.x := 1; END", "42601"),
+            ('<<"if">> DECLARE x int; BEGIN if.x := 1; END "if"', "42601"),
+            ('<<"if">> DECLARE x int; BEGIN SELECT 1 INTO if.x; END "if"', "42601"),
+            ("<<b>> BEGIN RAISE 'caught'; EXCEPTION WHEN others THEN "
+             "b.sqlstate := '00000'; END b", "22005"),
+            ("BEGIN EXIT inline_code_block; RAISE 'missed EXIT'; END", "2F005"),
+            ("BEGIN LOOP CONTINUE inline_code_block; END LOOP; END", "42601"),
+        ):
+            try:
+                connection.query(f"DO $$ {body} $$")
+            except WireError as error:
+                assert error.sqlstate == sqlstate, (body, error)
+            else:
+                raise AssertionError(f"expected invalid qualified target to fail: {body}")
+
+
+def verify_plpgsql_positional_targets(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("CREATE TABLE p12_positional_target_values (id int)")
+        connection.query(
+            "CREATE FUNCTION p12_positional_targets(n int, int) RETURNS int LANGUAGE plpgsql AS $$"
+            "BEGIN "
+            "$1 := n + $2; "
+            "SELECT n + 1, n + 2 INTO $1, $2; "
+            "EXECUTE 'SELECT $1 + 1' INTO $2 USING $2; "
+            "INSERT INTO p12_positional_target_values VALUES (n + $2) RETURNING id INTO $1; "
+            "RETURN n * 100 + $1 + $2; END $$"
+        )
+        assert connection.query("SELECT p12_positional_targets(2, 3)") == [["1422"]]
+        connection.query("DROP FUNCTION p12_positional_targets(int, int)")
+        connection.query(
+            'CREATE FUNCTION p12_argument_alias_dml("$2" int) RETURNS int LANGUAGE plpgsql AS $$ '
+            'BEGIN $2 := $2 + 1; '
+            "EXECUTE 'INSERT INTO p12_positional_target_values VALUES (4) RETURNING id' INTO $2; "
+            'IF $1 IS DISTINCT FROM 4 THEN RAISE \'wrong slot without USING\'; END IF; '
+            "EXECUTE 'INSERT INTO p12_positional_target_values VALUES ($1) RETURNING id' "
+            'INTO $1 USING $2 + 1; '
+            'RETURN $1 + $2 + p12_argument_alias_dml."$2"; END $$'
+        )
+        assert connection.query("SELECT p12_argument_alias_dml(2)") == [["15"]]
+        connection.query("DROP FUNCTION p12_argument_alias_dml(int)")
+        connection.query("DROP TABLE p12_positional_target_values")
+        connection.query(
+            'CREATE FUNCTION p12_quoted_alias(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN '
+            '"$1" := 7; p12_quoted_alias."$1" := "$1" + 1; '
+            'DECLARE "$1" int := 30; "$01" int; BEGIN '
+            '$1 := "$1" + 2; $01 := 3; '
+            'IF $1 + "$1" + "$01" + p12_quoted_alias."$1" IS DISTINCT FROM 75 '
+            "THEN RAISE 'wrong argument alias'; END IF; "
+            'END; RETURN "$1"; END $$'
+        )
+        assert connection.query("SELECT p12_quoted_alias(0)") == [["8"]]
+        connection.query("DROP FUNCTION p12_quoted_alias(int)")
+        for arguments in ('"$1" int', '"$2" int, int', 'int, "$1" int'):
+            try:
+                connection.query(
+                    f"CREATE FUNCTION p12_duplicate_alias({arguments}) RETURNS int "
+                    "LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END $$"
+                )
+            except WireError as error:
+                assert error.sqlstate == "42P13", (arguments, error)
+            else:
+                raise AssertionError(f"expected duplicate argument alias to fail: {arguments}")
+        for target in ("$2", "$01"):
+            try:
+                connection.query(
+                    "CREATE FUNCTION p12_bad_positional_target(int) RETURNS int LANGUAGE plpgsql AS $$ "
+                    f"BEGIN {target} := 1; RETURN $1; END $$"
+                )
+            except WireError as error:
+                assert error.sqlstate == "42601", (target, error)
+            else:
+                raise AssertionError(f"expected invalid positional target to fail: {target}")
+
+
+def verify_plpgsql_integer_for(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query(
+            "DO $$DECLARE i integer := 7; total integer := 0; BEGIN "
+            "PERFORM 1; FOR i IN REVERSE i..1 BY 2 LOOP "
+            "IF i = 7 AND NOT FOUND THEN RAISE 'FOUND changed on loop entry'; END IF; "
+            "CONTINUE WHEN i = 3; total := total + i; i := 99; "
+            "PERFORM 1 WHERE false; END LOOP; "
+            "IF total <> 13 OR i <> 7 OR NOT FOUND THEN RAISE 'wrong loop result'; END IF; "
+            "FOR i IN 2..1 LOOP RAISE 'empty loop executed'; END LOOP; "
+            "IF FOUND THEN RAISE 'empty loop set FOUND'; END IF; "
+            "FOR i IN 1..5 LOOP EXIT WHEN i = 2; total := total + i; END LOOP; "
+            "IF total <> 14 OR NOT FOUND THEN RAISE 'wrong EXIT result'; END IF; END$$"
+        )
+        connection.query(
+            "DO $$DECLARE visits integer := 0; BEGIN "
+            "FOR i IN 2147483647..2147483647 BY 2 LOOP visits := visits + 1; END LOOP; "
+            "FOR i IN REVERSE -2147483648..-2147483648 BY 2 LOOP visits := visits + 1; END LOOP; "
+            "IF visits <> 2 THEN RAISE 'integer overflow looped'; END IF; END$$"
+        )
+        connection.query("CREATE SEQUENCE p12_for_bounds")
+        connection.query(
+            "DO $$BEGIN FOR i IN nextval('p12_for_bounds')..nextval('p12_for_bounds') "
+            "BY nextval('p12_for_bounds') LOOP "
+            "IF i <> 1 THEN RAISE 'bounds evaluated out of order'; END IF; END LOOP; "
+            "IF NOT FOUND THEN RAISE 'bounds skipped loop'; END IF; END$$"
+        )
+        assert connection.query("SELECT currval('p12_for_bounds')") == [["3"]]
+        connection.query("DROP SEQUENCE p12_for_bounds")
+        for bounds, sqlstate in (
+            ("NULL..2", "22004"),
+            ("1..NULL", "22004"),
+            ("1..2 BY NULL", "22004"),
+            ("1..2 BY 0", "22023"),
+            ("1..2 BY -1", "22023"),
+            ("1..2147483648::bigint", "22003"),
+        ):
+            try:
+                connection.query(f"DO $$BEGIN FOR i IN {bounds} LOOP NULL; END LOOP; END$$")
+            except WireError as error:
+                assert error.sqlstate == sqlstate, (bounds, error)
+            else:
+                raise AssertionError(f"expected integer FOR bounds to fail: {bounds}")
+        connection.query("SET statement_timeout = '100ms'")
+        try:
+            connection.query("DO $$BEGIN FOR i IN 1..2147483647 LOOP NULL; END LOOP; END$$")
+        except WireError as error:
+            assert error.sqlstate == "57014", error
+        else:
+            raise AssertionError("expected statement timeout in integer FOR")
+        finally:
+            connection.query("RESET statement_timeout")
+        assert connection.query("SELECT 1") == [["1"]]
 
 
 def verify_plpgsql_scalar_routines(port):
@@ -2513,6 +5990,12 @@ def verify_plpgsql_scalar_routines(port):
         )
         assert connection.query("SELECT p12_plpgsql(1), p12_plpgsql(7)") == [["4", "13"]]
         connection.query(
+            "CREATE FUNCTION p12_nested_control(n integer) RETURNS integer LANGUAGE plpgsql AS "
+            "$$DECLARE x integer := 0; BEGIN LOOP LOOP x := p12_plpgsql(n); EXIT; END LOOP; "
+            "x := x + 1; EXIT; END LOOP; RETURN x; END$$"
+        )
+        assert connection.query("SELECT p12_nested_control(1), p12_nested_control(7)") == [["5", "14"]]
+        connection.query(
             "CREATE FUNCTION p12_plpgsql_dynamic(n integer) RETURNS integer LANGUAGE plpgsql AS "
             "$$BEGIN PERFORM 1 WHERE false; EXECUTE 'SELECT $1 + 1' INTO n USING n; "
             "IF FOUND THEN RAISE 'EXECUTE changed FOUND'; END IF; RETURN $1; END$$"
@@ -2523,6 +6006,17 @@ def verify_plpgsql_scalar_routines(port):
             "$$DECLARE n integer := 1; BEGIN RETURN n + p12_plpgsql_qualified.n; END$$"
         )
         assert connection.query("SELECT p12_plpgsql_qualified(7)") == [["8"]]
+        connection.query(
+            "CREATE FUNCTION p12_plpgsql_loop_shadow(n integer) RETURNS bigint LANGUAGE plpgsql AS "
+            "$$DECLARE i integer := n; total bigint := 0; BEGIN "
+            "WHILE i < n + 2 LOOP i := i + 1; "
+            "DECLARE i bigint := 10; BEGIN "
+            "WHILE i > 8 LOOP i := i - 1; total := total + i; END LOOP; END; "
+            "total := total + i; END LOOP; RETURN total; END$$"
+        )
+        assert connection.query(
+            "SELECT p12_plpgsql_loop_shadow(1), p12_plpgsql_loop_shadow(6), p12_plpgsql_loop_shadow(NULL)"
+        ) == [["39", "49", "0"]]
         connection.query("CREATE TABLE p12_plpgsql_values (n integer)")
         connection.query("INSERT INTO p12_plpgsql_values VALUES (1),(2),(3)")
         connection.query(
@@ -2568,12 +6062,39 @@ def verify_plpgsql_scalar_routines(port):
         else:
             raise AssertionError("expected the PL/pgSQL error")
         assert connection.query("SELECT p12_plpgsql_dynamic(8)") == [["9"]]
+        connection.query("DROP FUNCTION p12_nested_control(integer)")
         connection.query(
             "DROP FUNCTION p12_plpgsql(integer), p12_plpgsql_dynamic(integer), "
             "p12_plpgsql_raise(integer), p12_plpgsql_subquery(), p12_plpgsql_qualified(integer)"
         )
         connection.query("DROP SEQUENCE p12_plpgsql_seq")
         connection.query("DROP TABLE p12_plpgsql_values")
+
+
+def verify_plpgsql_first_call_validation(port):
+    with contextlib.closing(Connection(port)) as connection:
+        connection.query("SET check_function_bodies = off")
+        connection.query("BEGIN")
+        connection.query(
+            "CREATE FUNCTION p12_invalid_cached() RETURNS integer LANGUAGE plpgsql AS "
+            "$$BEGIN IF false THEN missing := 1; END IF; RETURN 2; END$$"
+        )
+        connection.query("SAVEPOINT before_invalid_call")
+        for _ in range(2):
+            try:
+                connection.query("SELECT p12_invalid_cached()")
+            except WireError as error:
+                assert error.sqlstate == "42601", error
+            else:
+                raise AssertionError("invalid procedural body became executable")
+            connection.query("ROLLBACK TO SAVEPOINT before_invalid_call")
+        connection.query("RELEASE SAVEPOINT before_invalid_call")
+        connection.query(
+            "CREATE OR REPLACE FUNCTION p12_invalid_cached() RETURNS integer "
+            "LANGUAGE plpgsql AS $$BEGIN RETURN 3; END$$"
+        )
+        assert connection.query("SELECT p12_invalid_cached(), p12_invalid_cached()") == [["3", "3"]]
+        connection.query("ROLLBACK")
 
 
 def verify_plpgsql_exception_routines(port):
@@ -2625,21 +6146,111 @@ def verify_plpgsql_exception_routines(port):
         connection.query("DROP TABLE p12_exc_rows")
 
 
-def main():
+def main(server_log=None):
     server = OwnedLisp()
     try:
         server.start()
         verify_scalar_sql_routine_transactions(server.port)
+        verify_cached_scalar_sql_replacement(server.port)
+        verify_scalar_evaluator_portal_slices(server)
+        verify_suspended_ordered_index_snapshot(server.port)
+        verify_unbounded_index_costs_heap_order(server.port)
+        verify_prepared_routine_overload_dependencies(server.port)
+        verify_prepared_native_routine_binding(server.port)
+        verify_prepared_record_routine_binding(server.port)
+        verify_prepared_routine_result_description(server.port)
+        verify_procedure_catalog(server.port)
+        verify_json_procedure_catalog(server.port)
+        verify_json_constructor_catalog(server.port)
+        verify_mixed_native_variadic_calls(server.port)
+        verify_aggregate_and_stored_overloads(server.port)
+        verify_count_overloads(server.port)
+        verify_window_ranking_overloads(server.port)
+        verify_native_required_arguments(server.port)
+        verify_native_typed_variadic_overload(server.port)
+        verify_json_native_defaults(server.port)
+        verify_routine_array_types(server.port)
+        verify_varbit_columns(server.port)
+        verify_fixed_bit_columns(server.port)
+        verify_bit_indexes(server.port, check_plans=True)
+        verify_sql_format(server.port)
+        verify_unicode_normalization(server.port)
+        verify_clock_extract(server.port)
+        verify_date_extract(server.port)
+        verify_interval_extract(server.port)
+        verify_timestamp_extract(server.port)
+        verify_system_user(server.port)
+        verify_at_timezone(server.port)
+        verify_pg_typeof(server.port)
+        verify_bit_btree_procedures(server.port)
+        verify_bit_btree_operators(server.port)
+        verify_bit_inspection_routines(server.port)
+        verify_function_visibility(server.port)
+        verify_integer_comparison_catalog(server.port)
+        verify_integer_btree_support(server.port)
+        verify_function_result_catalog(server.port)
         create_durable_plpgsql_routine(server.port)
+        create_session_bound_routine_default(server.port)
+        verify_session_bound_routine_default(server.port)
         create_durable_routine_expressions(server.port)
+        create_routine_argument_default_dependencies(server.port)
+        create_routine_bound_views(server.port)
+        verify_and_commit_language_acl(server.port)
+        verify_language_delegation_login(server.port)
+        with contextlib.closing(Connection(server.port)) as connection:
+            create_native_call_definitions(connection)
         server.stop(immediate=True)
         server.start()
+        with contextlib.closing(Connection(server.port)) as connection:
+            verify_persisted_language_acl(connection)
+            verify_native_call_definitions(connection)
+            connection.query("DROP VIEW " + ", ".join(name for name, *_ in NATIVE_CALL_VIEWS))
+            connection.query(
+                "DROP FUNCTION public.count(integer), public.count(), public.row_number(), "
+                "public.sum(bigint), public.string_agg(integer, integer), "
+                + ", ".join(f"{name}()" for name, *_ in NATIVE_CALL_ROUTINES)
+            )
+            connection.query("DROP TABLE p12_native_call_input")
         verify_recovered_scalar_sql_routine(server.port)
+        verify_routine_array_types(server.port, recovered=True)
+        verify_varbit_columns(server.port, recovered=True)
+        verify_fixed_bit_columns(server.port, recovered=True)
+        verify_bit_indexes(server.port, recovered=True)
+        verify_session_bound_routine_default(server.port)
         verify_recovered_plpgsql_routine(server.port)
-        verify_recovered_routine_expressions(server.port)
+        verify_routine_argument_default_dependencies(server.port)
+        verify_routine_bound_views(server.port)
+        verify_recovered_routine_expressions(server.port, logical_bootstrap=True)
         verify_sql_routine_dml(server.port)
         verify_sql_set_routines(server.port)
+        verify_builtin_and_stored_routine_overloads(server.port)
+        verify_drop_builtin_shadow(server.port)
+        verify_sequence_used_by_routine_default(server.port)
+        verify_routine_comment_replacement_race(server.port)
+        verify_sequence_drop_races_with_regclass_default(server.port)
+        verify_table_drop_races_with_regclass_default(server.port)
+        verify_regclass_cascade_races_with_routine_default(server.port)
+        verify_regclass_cascade_recovery(server)
+        verify_routine_index_omission_recovery(server)
+        verify_view_native_binding(server.port)
+        verify_view_set_routine_binding(server.port)
+        verify_spilled_from_routine_materialization(server.port)
+        verify_view_from_routine_materialization(server.port)
+        verify_recovered_sequence_cascade(server)
+        verify_sequence_cascade_preserves_late_defaults(server.port)
+        verify_stored_routine_input_ranking(server.port)
+        verify_substring_routine_syntax(server.port)
+        verify_regex_substring(server.port)
+        verify_repeated_routine_parameters(server.port)
+        verify_sql_routine_recursion(server.port)
+        verify_sql_set_returning_dml(server.port)
         verify_plpgsql_scalar_routines(server.port)
+        verify_plpgsql_integer_for(server.port)
+        verify_plpgsql_control_labels(server.port)
+        verify_plpgsql_qualified_reads(server.port)
+        verify_plpgsql_qualified_targets(server.port)
+        verify_plpgsql_positional_targets(server.port)
+        verify_plpgsql_first_call_validation(server.port)
         verify_plpgsql_exception_routines(server.port)
         verify_create(server)
         verify_drop(server)
@@ -2664,6 +6275,7 @@ def main():
         verify_apply_requires_schema_contract(server)
         verify_commit_dependency_races(server)
         verify_legacy_slot_noops(server)
+        verify_sequence_default_bootstrap(server.port)
         verify_view_logical_ddl_rejected(server)
         verify_view_transaction_visibility(server.port)
         verify_view_read_only_and_acyclic(server.port)
@@ -2677,11 +6289,16 @@ def main():
         verify_bounded_view_sort(server.port)
         verify_ordered_catalog_capture(server)
         transactional_birth = verify_transactional_slot_handshake(server)
+        role_grants = verify_role_membership_commit(server)
         server.stop(immediate=True)
         server.start()
         verify_catalog_capture_records(server)
         verify_view_definition_context(server.port)
         with contextlib.closing(Connection(server.port)) as connection:
+            assert committed_role_memberships(connection) == role_grants
+            assert connection.query(
+                "SELECT rolinherit FROM pg_roles WHERE rolname = 'p13_replay_member'"
+            ) == [["f"]]
             assert connection.query(
                 "SELECT plugin,confirmed_flush_lsn FROM pg_replication_slots "
                 "WHERE slot_name='transactional_slot'"
@@ -2696,6 +6313,7 @@ def main():
             verify_restored_expression_index(connection)
             assert connection.query("SELECT id FROM implicit_heap") == [["9"]]
             absent(connection, "implicit_abort")
+        verify_role_membership_write_boundary(server)
         verify_transactional_slot_resume(server, transactional_birth)
         verify_crash_boundary(server, "after-page-images", "uncommitted_heap", False)
         verify_crash_boundary(
@@ -2720,9 +6338,15 @@ def main():
         verify_view_definition_by_name(server)
         verify_logical_column_type_rewrite()
     finally:
-        server.stop()
-        shutil.rmtree(server.root)
+        try:
+            server.stop()
+        finally:
+            if server_log is not None and (server.root / "server.log").is_file():
+                shutil.copyfile(server.root / "server.log", server_log)
+            shutil.rmtree(server.root)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server-log", type=Path, help="save the disposable server log before cleanup")
+    main(parser.parse_args().server_log)

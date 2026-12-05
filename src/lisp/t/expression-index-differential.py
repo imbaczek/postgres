@@ -12,7 +12,7 @@ from pathlib import Path
 
 range_fixture = runpy.run_path(str(Path(__file__).with_name("btree-range.py")))
 OwnedLisp, Connection = (range_fixture[key] for key in ("OwnedLisp", "Connection"))
-from parking_wire import WireError
+from parking_wire import WireError, explain_text
 
 
 def outcome(connection, statement):
@@ -154,7 +154,7 @@ def verify_temporal_acceptance(peers):
     compare(peers, "ANALYZE events", [])
     query = ("SELECT id FROM events WHERE status = 'active' AND tenant_id = 42 "
              "AND created_at::date = '2026-11-26'::date")
-    plan = peers[0].query("EXPLAIN " + query)[0][0]
+    plan = explain_text(peers[0], "EXPLAIN " + query)
     assert "Index Scan using active_tenant_bucket" in plan, plan
     node = json.loads(peers[0].query("EXPLAIN (FORMAT JSON) " + query)[0][0])[0]["Plan"]
     while node["Node Type"] != "Index Scan":

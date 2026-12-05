@@ -86,7 +86,9 @@
      (:file "utils/adt/float")
      (:file "utils/adt/timezone")
      (:file "utils/adt/datetime")
+     (:file "utils/adt/hash-bytes")
      (:file "utils/adt/uuid")
+     (:file "utils/adt/varbit")
      (:module "access"
       :serial t
       :components
@@ -149,8 +151,7 @@
                    (:file "analyze")))
      (:module "sql-runtime"
       :pathname "utils/adt"
-      :components ((:file "varbit")
-                   (:file "sql-casts" :depends-on ("varbit"))
+      :components ((:file "sql-casts")
                    (:file "sql-text" :depends-on ("sql-casts"))
                    (:file "regex" :depends-on ("sql-text"))))
      (:module "parser"

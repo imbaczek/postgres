@@ -238,6 +238,24 @@ behavior of the supported C peer's libc and is not portable across all hosts."
         ((sb-ext:float-nan-p right) -1)
         ((< left right) -1) ((> left right) 1) (t 0)))
 
+(defun sql-float-in-range (value base offset subtract-p less-p)
+  "Check a floating RANGE bound with PostgreSQL's NaN and infinity rules."
+  (when (or (sb-ext:float-nan-p offset) (minusp offset))
+    (ereport "22013" "invalid preceding or following size in window function"))
+  (let ((comparison
+          (cond
+            ((or (sb-ext:float-nan-p value) (sb-ext:float-nan-p base))
+             (sql-float-compare value base))
+            ((and (sb-ext:float-infinity-p offset) (sb-ext:float-infinity-p base)
+                  (if subtract-p (plusp base) (minusp base)))
+             ;; Opposite infinite terms admit every non-NaN value.
+             0)
+            (t
+             ;; Frame bounds may overflow to infinity, unlike SQL arithmetic.
+             (sb-int:with-float-traps-masked (:overflow :underflow :inexact)
+               (sql-float-compare value (if subtract-p (- base offset) (+ base offset))))))))
+    (if less-p (not (plusp comparison)) (not (minusp comparison)))))
+
 (sb-alien:define-alien-routine ("acos" sql-libm-acos) sb-alien:double (x sb-alien:double))
 
 (sb-alien:define-alien-routine ("asin" sql-libm-asin) sb-alien:double (x sb-alien:double))

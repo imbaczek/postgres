@@ -8,6 +8,7 @@
     (when (and expected-oid
                (not (and sequence (eql expected-oid (pg-sequence-oid sequence)))))
       (ereport "42P01" "view references missing sequence with OID ~d" expected-oid))
+    (when sequence (accept-relation-catalog-changes))
     sequence))
 
 (defun sequence-nextval (name &optional expected-oid)
@@ -129,8 +130,12 @@
                         (or (null oid) (= oid (pg-class-oid table))))))
                (pg-publication-tables publication)))))
 
-(defun catalog-expression-sequence-names (expression &key validate-p)
-  "Collect stored sequence dependencies, optionally validating their names."
+(defun catalog-sequence-by-oid (oid sequences)
+  (loop for sequence being the hash-values of sequences
+        when (= oid (pg-sequence-oid sequence)) return sequence))
+
+(defun catalog-expression-sequence-names (expression &key validate-p static-only-p)
+  "Collect stored sequence dependencies, optionally excluding late-bound text."
   ;; The registry's structure is defined after the catalog loads.
   (declare (special *scalar-builtin-descriptors*)
            (notinline scalar-builtin-implicit-arguments-p))
@@ -140,13 +145,28 @@
     (some-local-plan-expression
      (lambda (node walk)
        (declare (ignore walk))
+       (when (and (eq (first node) :const) (eq (expr-type node) :regclass)
+                  (integerp (second node)))
+         (let* ((database (current-database))
+                (oid (second node))
+                ;; Commit validation also visits expressions while their
+                ;; sequence is staged for removal from the visible catalog.
+                (sequence (or (sql-visible-sequence-by-oid oid database)
+                              (catalog-sequence-by-oid oid (database-sequences database)))))
+           (when sequence (pushnew (pg-sequence-name sequence) names :test #'string=))))
        (when (and (eq (first node) :func)
                   (not (getf (cdddr node) :routine-oid))
                   (let ((builtin (first (gethash (second node) *scalar-builtin-descriptors*))))
                     (and builtin (eq (scalar-builtin-implicit-arguments-p builtin) :sequence))))
          (let* ((argument (first (third node)))
                 (value (and (eq (first argument) :const) (second argument))))
-           (cond ((stringp value)
+           (cond ((eq (expr-type argument) :regclass)
+                  ;; Only existing typed constants create dependencies.
+                  ;; The sequence evaluator opens the resolved OID at execution.
+                  nil)
+                 ((and static-only-p (eq (first argument) :const)
+                       (getf (cddr argument) :explicit-cast)) nil)
+                 ((stringp value)
                   (let ((name (strip-schema value)))
                     (when (and validate-p (not (lookup-sequence name)))
                       (ereport "42P01" "sequence ~a does not exist" name))
@@ -157,25 +177,147 @@
      expression)
     names))
 
+(defun catalog-routine-default-sequence-names (routine)
+  "Collect sequence names referenced by the routine's bound argument defaults."
+  (remove-duplicates
+   (loop for default in (pg-routine-argument-defaults routine)
+         when (eq (first default) :bound-default)
+           append (catalog-expression-sequence-names (second default) :static-only-p t))
+   :test #'string=))
+
+(defun catalog-stored-expression-relation-matches-p (expression matches)
+  "Test MATCHES on each bound regclass identity in a stored scalar expression."
+  (and expression
+       (some-local-plan-expression
+        (lambda (node walk)
+          (declare (ignore walk))
+          (let ((oid (and (eq (first node) :const)
+                          (getf (cddr node) :stored-relation-literal-oid))))
+            (and oid (funcall matches oid))))
+        expression)))
+
+(defun catalog-sql-routine-body-relation-matches-p (routine matches)
+  (let ((body (pg-routine-sql-body routine)))
+    (and body (some matches (pg-sql-routine-body-relation-dependencies body)))))
+
+(defun catalog-sql-routine-body-uses-sequence-p (routine oid)
+  (let ((body (pg-routine-sql-body routine)))
+    (and body (member oid (pg-sql-routine-body-sequence-dependencies body) :test #'eql))))
+
+(defun catalog-routine-relation-matches-p (routine matches)
+  "Test MATCHES on bound regclass identities in argument defaults."
+  (some (lambda (default)
+          (and (eq (first default) :bound-default)
+               (catalog-stored-expression-relation-matches-p (second default) matches)))
+        (pg-routine-argument-defaults routine)))
+
+(defun catalog-routine-call-oid (node)
+  (when (eq (first node) :func)
+    (getf (cdddr node) :routine-oid)))
+
+(defun catalog-routine-dependency-oid (node)
+  (if (eq (first node) :const)
+      (getf (cddr node) :stored-routine-literal-oid)
+      (catalog-routine-call-oid node)))
+
 (defun catalog-expression-uses-routine-p (expression &optional oids)
   "Find a bound routine identity, optionally restricted to OIDS."
   (and expression
        (some-local-plan-expression
         (lambda (node walk)
           (declare (ignore walk))
-          (when (eq (first node) :func)
-            (let ((oid (getf (cdddr node) :routine-oid)))
-              (and oid (or (null oids) (member oid oids :test #'eql))))))
+          (let ((oid (catalog-routine-dependency-oid node)))
+            (and oid (or (null oids) (member oid oids :test #'eql)))))
         expression)))
 
-(defun catalog-table-sequence-names (table)
+(defun map-stored-expression-routine-oids (function expression)
+  "Visit bound routine identities in one persistent scalar expression."
+  (when expression
+    (some-local-plan-expression
+     (lambda (node walk)
+       (declare (ignore walk))
+       (let ((oid (catalog-routine-dependency-oid node)))
+         (when oid (funcall function oid)))
+       nil)
+     expression)))
+
+(defun map-routine-dependency-oids (function routine)
+  "Visit bound routine identities in defaults and the stored SQL body."
+  (dolist (default (pg-routine-argument-defaults routine))
+    (when (eq (first default) :bound-default)
+      (map-stored-expression-routine-oids function (second default))))
+  (let ((body (pg-routine-sql-body routine)))
+    (when body
+      (dolist (oid (pg-sql-routine-body-routine-dependencies body))
+        (funcall function oid)))))
+
+(defun map-class-dependency-addresses (function relation-oids attributes)
+  "Visit each relation dependency, replacing whole objects with referenced columns."
+  (let ((parts (make-hash-table :test #'eql)))
+    (dolist (oid relation-oids)
+      (setf (gethash oid parts) nil))
+    ;; C's eliminate_duplicate_dependencies prefers the column addresses.
+    (dolist (attribute attributes)
+      (destructuring-bind (oid attnum &rest metadata) attribute
+        (declare (ignore metadata))
+        (unless (zerop attnum)
+          (pushnew attnum (gethash oid parts) :test #'eql))))
+    (maphash (lambda (oid columns)
+               (if columns
+                   (dolist (attnum columns) (funcall function oid attnum))
+                   (funcall function oid 0)))
+             parts)))
+
+(defun map-routine-class-dependencies (function routine database)
+  "Visit relation and column identities from the stored body and defaults."
+  (let* ((body (pg-routine-sql-body routine))
+         (oids (when body
+                 (append (pg-sql-routine-body-relation-dependencies body)
+                         (pg-sql-routine-body-sequence-dependencies body)))))
+    (dolist (default (pg-routine-argument-defaults routine))
+      (when (eq (first default) :bound-default)
+        (some-local-plan-expression
+         (lambda (node walk)
+           (declare (ignore walk))
+           (when (eq (first node) :const)
+             (let* ((value (second node))
+                    (oid (or (getf (cddr node) :stored-relation-literal-oid)
+                             (and (eq (expr-type node) :regclass) (integerp value)
+                                  (sql-visible-sequence-by-oid value database)
+                                  value))))
+               (when oid (pushnew oid oids :test #'eql))))
+           nil)
+         (second default))))
+    (map-class-dependency-addresses function oids
+                                    (when body (pg-sql-routine-body-attribute-dependencies body)))))
+
+(defun map-index-expression-routine-oids (function index &optional part)
+  "Visit bound routine identities in both index parts, or only PART."
+  (when (or (null part) (eq part :keys))
+    (dolist (key (pg-index-expression-keys index))
+      (unless (integerp key)
+        (map-stored-expression-routine-oids function key))))
+  (when (or (null part) (eq part :predicate))
+    (map-stored-expression-routine-oids function (pg-index-predicate index))))
+
+(defun map-table-expression-routine-oids (function table)
+  "Visit bound routine dependencies in live column defaults and CHECK constraints."
+  (loop for column across (pg-class-columns table)
+        unless (pg-column-dropped-p column)
+          do (map-stored-expression-routine-oids function (pg-column-default-expression column)))
+  (dolist (check (pg-class-checks table))
+    (map-stored-expression-routine-oids function (getf check :expression))))
+
+(defun catalog-table-sequence-names (table &key static-only-p)
   (remove-duplicates
    (append (loop for column across (pg-class-columns table)
                  append (append (when (pg-column-default-sequence-name column)
                                   (list (pg-column-default-sequence-name column)))
-                                (catalog-expression-sequence-names (pg-column-default-expression column))))
+                                (catalog-expression-sequence-names
+                                 (pg-column-default-expression column) :static-only-p static-only-p)))
            (loop for check in (pg-class-checks table)
-                 append (catalog-expression-sequence-names (getf check :expression))))
+                 append (catalog-expression-sequence-names
+                         (getf check :expression) :static-only-p static-only-p)))
    :test #'string=))
 
 (defun publication-sequence-names (publication db)

@@ -6,6 +6,17 @@ from threading import Barrier
 from pathlib import Path
 from subqueries import QueryConnection
 
+JSON_PREDICATE_CATALOG_PROBES = (
+    "SELECT doc FROM dc_json_object_view ORDER BY doc",
+    "SELECT pg_get_viewdef('dc_json_object_view'::regclass, true)",
+    "SELECT pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conname = 'dc_json_document_check'",
+    "SELECT pg_get_indexdef('dc_json_array_idx'::regclass)",
+    "SELECT pg_get_indexdef('dc_json_array_idx'::regclass, 0, true)",
+    "INSERT INTO dc_json_documents VALUES ('broken')",
+    "SELECT doc FROM dc_json_documents WHERE doc IS JSON ARRAY ORDER BY doc",
+)
+
+
 CASES = (
     "SELECT pg_catalog.random(max=>7, min=>7)",
     "SELECT pg_catalog.setseed(0)",
@@ -52,6 +63,12 @@ CASES = (
     "SELECT pg_catalog.array_to_json(DISTINCT NULL)",
     "SELECT pg_catalog.to_jsonb(NULL)",
     "CREATE TABLE dc_typed_json_default (a json DEFAULT to_json(ARRAY[1,NULL]), b jsonb DEFAULT to_jsonb('null'::json))",
+    "CREATE TABLE dc_json_documents (doc text CONSTRAINT dc_json_document_check CHECK (doc IS JSON))",
+    """INSERT INTO dc_json_documents VALUES ('{"k":1}'), ('{"k":1,"k":2}'), ('[]')""",
+    "CREATE VIEW dc_json_object_view AS "
+    "SELECT doc FROM dc_json_documents WHERE doc IS JSON OBJECT WITH UNIQUE KEYS",
+    "CREATE INDEX dc_json_array_idx ON dc_json_documents (doc) WHERE doc IS JSON ARRAY",
+    *JSON_PREDICATE_CATALOG_PROBES,
     "SELECT pg_catalog.round('1.234', 2::smallint), pg_catalog.log('2', 8), power(2, 3::numeric), 2 ^ 3::numeric",
     "SELECT pg_catalog.round('bad', 2::bigint)",
     "SELECT pg_catalog.log10('bad', 10)",
@@ -227,6 +244,16 @@ CASES = (
     "SELECT json_build_object(ARRAY[1],2)",
     "SELECT to_json(NULL)",
     "CREATE SEQUENCE dc_seq",
+    "CREATE VIEW dc_mode_view AS SELECT mode() WITHIN GROUP (ORDER BY v DESC) AS winner FROM (VALUES (1),(2)) s(v)",
+    "SELECT winner FROM dc_mode_view",
+    "CREATE VIEW dc_percentile_view AS SELECT percentile_disc(f) WITHIN GROUP (ORDER BY v) AS result FROM (VALUES (0,0.75::float8,1),(0,0.75::float8,2)) s(unused,f,v) GROUP BY f",
+    "SELECT result FROM dc_percentile_view",
+    "CREATE VIEW dc_cont_percentile_view AS SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) AS result FROM (VALUES ('1 day'::interval),('3 days'::interval)) s(v)",
+    "SELECT result FROM dc_cont_percentile_view",
+    "CREATE VIEW dc_array_percentile_view AS SELECT percentile_disc('[0:1]={1,0}'::float8[]) WITHIN GROUP (ORDER BY v) AS result FROM (VALUES (1),(2)) s(v)",
+    "SELECT result FROM dc_array_percentile_view",
+    "CREATE VIEW dc_hypothetical_view AS SELECT rank(g,2) WITHIN GROUP (ORDER BY a,b DESC) AS result FROM (VALUES (1,1,3),(1,1,2)) s(g,a,b) GROUP BY g",
+    "SELECT result FROM dc_hypothetical_view",
     "CREATE TABLE dc_rows(id int PRIMARY KEY,a int DEFAULT 2+3 CHECK(a>0),b int DEFAULT nextval('dc_seq')+10,label varchar(12) DEFAULT lower('OK'),CONSTRAINT ordered CHECK(b>=a))",
     "INSERT INTO dc_rows(id) VALUES(1),(2) RETURNING *",
     "INSERT INTO dc_rows VALUES(3,NULL,DEFAULT,DEFAULT) RETURNING *",
@@ -293,6 +320,13 @@ CASES = (
     "SELECT avg(x) FROM (SELECT 1 AS x UNION ALL SELECT 0 UNION ALL SELECT 0) d",
     "SELECT avg(x) FROM (SELECT -1 AS x UNION ALL SELECT 0 UNION ALL SELECT 0) d",
     "SELECT avg(x),sum(x),min(x),max(x) FROM (SELECT '1.00'::numeric AS x UNION ALL SELECT '2.0'::numeric) d",
+    "CREATE TABLE dc_derived_sum (id int, b bytea, c varchar(127))",
+    r"INSERT INTO dc_derived_sum VALUES (1,'\x010203','abcd'),(2,NULL,NULL),(3,'\x00','z')",
+    "SELECT sum(octet_length(x)) FROM (SELECT b FROM dc_derived_sum) d(x)",
+    "SELECT sum(length(x)) FROM (SELECT c || 'x' FROM dc_derived_sum) d(x)",
+    "SELECT sum(x) FROM (SELECT id::bigint+1 FROM dc_derived_sum WHERE id>1) d(x)",
+    "SELECT sum(length(x)) FROM (SELECT b FROM dc_derived_sum ORDER BY id LIMIT 1) d(x)",
+    "SELECT sum(length(x)) FROM (SELECT b FROM dc_derived_sum WHERE false) d(x)",
     "SELECT DISTINCT x FROM (SELECT '1.0'::numeric AS x UNION ALL SELECT '1.00'::numeric) d",
     "SELECT x,count(*) FROM (SELECT '1.0'::numeric AS x UNION ALL SELECT '1.00'::numeric) d GROUP BY x",
     "SELECT '1.5'::numeric::integer,'-1.5'::numeric::integer,'0.5'::numeric::smallint",
@@ -585,6 +619,234 @@ CASES = (
     "SELECT pg_catalog.dpow(2::numeric,'3'), pg_catalog.numeric_power(2::smallint,'3')",
     "SELECT pg_catalog.numeric_power(2::real,3)",
     "SELECT pg_catalog.dlog1(DISTINCT 'bad')",
+    "CREATE ROLE pg_reserved_probe",
+    "ALTER ROLE pg_reserved_probe LOGIN",
+    "ALTER ROLE pg_read_all_stats LOGIN",
+    "ALTER ROLE none LOGIN",
+    "CREATE ROLE CURRENT_USER",
+    "CREATE ROLE CURRENT_ROLE",
+    "CREATE ROLE SESSION_USER",
+    'ALTER ROLE "current_user" LOGIN',
+    "ALTER ROLE CURRENT_USER LOGIN",
+    "ALTER ROLE CURRENT_ROLE LOGIN",
+    "ALTER ROLE SESSION_USER LOGIN",
+    "DO $$BEGIN RAISE SQLSTATE '22023' USING MESSAGE = 'outer', DETAIL = 'detail', HINT = 'hint'; END$$",
+    "DO $$BEGIN RAISE EXCEPTION 'value %', 7 USING DETAIL = 'detail'; END$$",
+    "DO $$BEGIN RAISE USING MESSAGE = 'default state'; END$$",
+    "DO $$BEGIN RAISE USING ERRCODE = 'unique_violation'; END$$",
+    "DO $$BEGIN RAISE USING ERRCODE := '23505'; END$$",
+    "DO $$BEGIN RAISE EXCEPTION 'value %', 7 USING ERRCODE = '23' || '505'; END$$",
+    "DO $$BEGIN RAISE USING ERRCODE = '00000'; END$$",
+    "DO $$BEGIN RAISE USING ERRCODE = '2350a'; END$$",
+    "DO $$BEGIN RAISE SQLSTATE '22023' USING ERRCODE = '23505'; END$$",
+    "DO $$DECLARE s text; BEGIN BEGIN RAISE USING ERRCODE = '23' || '505'; "
+    "EXCEPTION WHEN unique_violation THEN GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE; "
+    "IF s <> '23505' THEN RAISE 'lost SQLSTATE'; END IF; END; END$$",
+    "DO $$BEGIN RAISE USING MESSAGE = 'null detail', DETAIL = NULL; END$$",
+    "DO $$BEGIN RAISE USING HINT = 'first', HINT = 'second'; END$$",
+    "DO $$BEGIN IF false THEN RAISE 'missing %'; END IF; END$$",
+    "DO $$BEGIN IF false THEN RAISE 'literal %%', 1; END IF; END$$",
+    "DO $$BEGIN IF false THEN RAISE 'literal %%%', 1; END IF; END$$",
+    "DO $$DECLARE i integer := 0; total integer := 0; BEGIN "
+    "WHILE i < 4 LOOP i := i + 1; CONTINUE WHEN i % 2 = 0; "
+    "CONTINUE WHEN NULL; total := total + i; END LOOP; "
+    "IF total <> 4 THEN RAISE 'unexpected total %', total; END IF; END$$",
+    "DO $$DECLARE i integer := 0; j integer := 0; BEGIN LOOP i := i + 1; "
+    "LOOP j := j + 1; IF j = 1 THEN CONTINUE; END IF; EXIT; END LOOP; EXIT; END LOOP; "
+    "IF i <> 1 OR j <> 2 THEN RAISE 'continued wrong loop'; END IF; END$$",
+    "DO $$BEGIN CONTINUE; END$$",
+    "CREATE TABLE dc_loop_control (id integer)",
+    "DO $$DECLARE i integer := 0; BEGIN LOOP i := i + 1; BEGIN "
+    "EXECUTE 'INSERT INTO dc_loop_control VALUES ($1)' USING i; CONTINUE WHEN i < 3; EXIT; "
+    "EXCEPTION WHEN OTHERS THEN RAISE 'unexpected handler'; END; END LOOP; END$$",
+    "SELECT id FROM dc_loop_control ORDER BY id",
+    "DO $$DECLARE i integer := 0; BEGIN BEGIN LOOP i := i + 1; BEGIN "
+    "EXECUTE 'INSERT INTO dc_loop_control VALUES ($1)' USING i + 10; CONTINUE WHEN i < 3; EXIT; "
+    "EXCEPTION WHEN OTHERS THEN RAISE 'unexpected inner handler'; END; END LOOP; "
+    "RAISE 'rollback outer block'; EXCEPTION WHEN raise_exception THEN NULL; END; END$$",
+    "SELECT id FROM dc_loop_control ORDER BY id",
+    "DROP TABLE dc_loop_control",
+    "CREATE TABLE dc_procedural_dml (id integer)",
+    "DO $$DECLARE v integer := 7; BEGIN INSERT INTO dc_procedural_dml VALUES(v); "
+    "IF NOT FOUND THEN RAISE 'insert did not set FOUND'; END IF; "
+    "UPDATE dc_procedural_dml SET id = v + 1 WHERE id = v; "
+    "IF NOT FOUND THEN RAISE 'update did not set FOUND'; END IF; "
+    "DELETE FROM dc_procedural_dml WHERE id = v; "
+    "IF FOUND THEN RAISE 'empty delete set FOUND'; END IF; END$$",
+    "SELECT id FROM dc_procedural_dml",
+    "DO $$BEGIN BEGIN INSERT INTO dc_procedural_dml VALUES (9); RAISE 'rollback'; "
+    "EXCEPTION WHEN raise_exception THEN NULL; END; END$$",
+    "SELECT id FROM dc_procedural_dml",
+    "CREATE FUNCTION dc_stable_write() RETURNS integer LANGUAGE plpgsql STABLE AS "
+    "$$BEGIN INSERT INTO dc_procedural_dml VALUES (99); RETURN 1; END$$",
+    "SELECT dc_stable_write()",
+    "DROP FUNCTION dc_stable_write()",
+    "DO $$BEGIN INSERT INTO dc_procedural_dml VALUES (99) RETURNING id; END$$",
+    "DO $$BEGIN DELETE FROM dc_procedural_dml WHERE id = 8; "
+    "IF NOT FOUND THEN RAISE 'delete did not set FOUND'; END IF; END$$",
+    "SELECT id FROM dc_procedural_dml",
+    "CREATE FUNCTION dc_stable_reader() RETURNS integer LANGUAGE sql STABLE AS "
+    "$$SELECT count(*)::integer FROM dc_procedural_dml$$",
+    "CREATE FUNCTION dc_volatile_writer() RETURNS integer LANGUAGE plpgsql VOLATILE AS "
+    "$$BEGIN INSERT INTO dc_procedural_dml VALUES (1); RETURN dc_stable_reader(); END$$",
+    "SELECT (SELECT count(*) FROM dc_procedural_dml), dc_volatile_writer(), dc_volatile_writer()",
+    "SELECT count(*) FROM dc_procedural_dml",
+    "DROP FUNCTION dc_volatile_writer()",
+    "DROP FUNCTION dc_stable_reader()",
+    "DELETE FROM dc_procedural_dml",
+    "DROP TABLE dc_procedural_dml",
+    "CREATE FUNCTION dc_literal_target(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'",
+    "CREATE VIEW dc_literal_view AS SELECT 'dc_literal_target(integer)'::regprocedure AS n",
+    "CREATE FUNCTION dc_literal_default(n regproc DEFAULT 'dc_literal_target'::regproc) "
+    "RETURNS boolean LANGUAGE sql AS 'SELECT $1 = ''dc_literal_target''::regproc'",
+    "SELECT n = 'dc_literal_target(integer)'::regprocedure FROM dc_literal_view",
+    "SELECT dc_literal_default()",
+    "CREATE OR REPLACE FUNCTION dc_literal_target(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1 + 1'",
+    "DROP FUNCTION dc_literal_target(integer)",
+    "DROP FUNCTION dc_literal_target(integer) CASCADE",
+    "SELECT n FROM dc_literal_view",
+    "SELECT dc_literal_default()",
+    "CREATE TABLE dc_procedural_returning (id integer)",
+    "DO $$DECLARE a bigint; b integer; BEGIN "
+    "INSERT INTO dc_procedural_returning VALUES (7) RETURNING id, id + 1 INTO STRICT a, b; "
+    "IF NOT FOUND OR a <> 7 OR b <> 8 THEN RAISE 'bad returning row'; END IF; "
+    "UPDATE dc_procedural_returning SET id = id + 1 RETURNING id INTO a; "
+    "IF NOT FOUND OR a <> 8 THEN RAISE 'bad update return'; END IF; "
+    "DELETE FROM dc_procedural_returning WHERE id = 7 RETURNING id INTO a; "
+    "IF FOUND OR a IS NOT NULL THEN RAISE 'bad empty result'; END IF; "
+    "BEGIN DELETE FROM dc_procedural_returning WHERE id = 7 RETURNING id INTO STRICT a; "
+    "RAISE 'expected strict error'; EXCEPTION WHEN no_data_found THEN NULL; END; END$$",
+    "DO $$DECLARE a integer; BEGIN BEGIN "
+    "INSERT INTO dc_procedural_returning VALUES (9), (10) RETURNING id INTO a; "
+    "RAISE 'expected multiple row error'; EXCEPTION WHEN too_many_rows THEN NULL; END; END$$",
+    "SELECT id FROM dc_procedural_returning ORDER BY id",
+    "DO $$DECLARE a integer; BEGIN "
+    "EXECUTE 'INSERT INTO dc_procedural_returning VALUES ($1), ($2) RETURNING id' INTO a USING 11, 12; "
+    "IF FOUND OR a IS DISTINCT FROM 11 THEN RAISE 'bad dynamic returning row'; END IF; "
+    "PERFORM 1; EXECUTE 'DELETE FROM dc_procedural_returning WHERE id = 99 RETURNING id' INTO a; "
+    "IF NOT FOUND OR a IS NOT NULL THEN RAISE 'bad dynamic empty result'; END IF; END$$",
+    "DO $$DECLARE a integer; BEGIN BEGIN "
+    "EXECUTE 'INSERT INTO dc_procedural_returning VALUES (13), (14) RETURNING id' INTO STRICT a; "
+    "RAISE 'expected multiple row error'; EXCEPTION WHEN too_many_rows THEN NULL; END; END$$",
+    "DO $$DECLARE a integer; BEGIN "
+    "EXECUTE 'DELETE FROM dc_procedural_returning WHERE id = 99 RETURNING id' INTO STRICT a; END$$",
+    "DO $$DECLARE a integer; BEGIN EXECUTE 'INSERT INTO dc_procedural_returning VALUES (15)' INTO a; END$$",
+    "SELECT id FROM dc_procedural_returning ORDER BY id",
+    "CREATE SEQUENCE dc_invalid_destination_sequence",
+    "DO $$DECLARE a integer; BEGIN BEGIN "
+    "EXECUTE 'INSERT INTO dc_procedural_returning VALUES (nextval(''dc_invalid_destination_sequence''))' INTO a; "
+    "RAISE 'expected INTO error'; EXCEPTION WHEN SQLSTATE '42601' THEN "
+    "IF FOUND OR currval('dc_invalid_destination_sequence') <> 1 THEN RAISE 'bad dynamic effects'; END IF; "
+    "END; END$$",
+    "DO $$BEGIN BEGIN INSERT INTO dc_procedural_returning "
+    "VALUES (nextval('dc_invalid_destination_sequence')) RETURNING id; "
+    "RAISE 'expected destination error'; EXCEPTION WHEN SQLSTATE '42601' THEN "
+    "IF NOT FOUND OR currval('dc_invalid_destination_sequence') <> 2 THEN RAISE 'bad static effects'; END IF; "
+    "END; END$$",
+    "SELECT id FROM dc_procedural_returning ORDER BY id",
+    "DROP SEQUENCE dc_invalid_destination_sequence",
+    "DROP TABLE dc_procedural_returning",
+    "CREATE TABLE dc_returning_retention (id integer)",
+    "CREATE SEQUENCE dc_returning_retention_seq",
+    "SET work_mem = '64kB'",
+    "DO $$DECLARE n bigint; BEGIN "
+    "EXECUTE 'INSERT INTO dc_returning_retention SELECT generate_series(1, 4096) "
+    "RETURNING nextval(''dc_returning_retention_seq'')' INTO n; "
+    "IF n IS DISTINCT FROM 1 THEN RAISE 'wrong retained row'; END IF; END$$",
+    "SELECT count(*), currval('dc_returning_retention_seq') FROM dc_returning_retention",
+    "RESET work_mem",
+    "DROP TABLE dc_returning_retention",
+    "DROP SEQUENCE dc_returning_retention_seq",
+    "SELECT trim(' x '), trim(LEADING FROM ' x '), trim(TRAILING FROM ' x '), "
+    "trim(BOTH 'é' FROM 'éabcé'), trim(TRAILING ';' FROM 'end;;'), "
+    "trim(FROM ' x '), trim('ábá', 'á'), trim('x',''), trim(NULL::text)",
+    "SELECT trim(BOTH '\\x00ff'::bytea FROM '\\x00ff1200ff'::bytea), "
+    "ltrim('\\x00ff1200ff'::bytea, '\\x00ff'::bytea), "
+    "rtrim('\\x00ff1200ff'::bytea, '\\x00ff'::bytea)",
+    "SELECT oid, prosrc, obj_description(oid, 'pg_proc') FROM pg_catalog.pg_proc "
+    "WHERE proname IN ('btrim', 'ltrim', 'rtrim') ORDER BY oid",
+    "CREATE FUNCTION public.btrim(text) RETURNS text LANGUAGE sql AS 'SELECT ''stored''::text'",
+    "SET search_path TO public, pg_catalog",
+    "SELECT btrim(' x '), trim(' x '), trim(\"leading\") "
+    "FROM (VALUES (' y ')) AS inputs(\"leading\")",
+    "RESET search_path",
+    "DROP FUNCTION public.btrim(text)",
+    "SELECT NULLIF(1, 1), NULLIF(1, NULL), NULLIF(NULL, 1), NULLIF('a', 'b'), "
+    "NULLIF(1, 2::numeric), NULLIF(1::real, 2::double precision), "
+    "NULLIF(16777216::real, 16777217::integer), NULLIF(1::real, 2::numeric), "
+    "NULLIF(date '2024-01-01', timestamp '2024-01-02 00:00:00'), "
+    "NULLIF('one'::varchar(4), 'two'::varchar(4))",
+    "CREATE SEQUENCE dc_nullif_once",
+    "SELECT NULLIF(nextval('dc_nullif_once'), nextval('dc_nullif_once'))",
+    "SELECT currval('dc_nullif_once')",
+    "DROP SEQUENCE dc_nullif_once",
+    "CREATE TABLE dc_nullif_default (i integer DEFAULT NULLIF(1, 2))",
+    "INSERT INTO dc_nullif_default DEFAULT VALUES RETURNING i",
+    "ALTER TABLE dc_nullif_default ADD COLUMN j integer DEFAULT NULLIF(2, 1)",
+    "SELECT j, NULLIF(i, 0)::integer FROM dc_nullif_default",
+    "SELECT NULLIF(i, 0), NULLIF(i, 1) FROM dc_nullif_default",
+    "CREATE UNIQUE INDEX dc_nullif_index ON dc_nullif_default ((NULLIF(i, 0)))",
+    "INSERT INTO dc_nullif_default VALUES (0), (0)",
+    "INSERT INTO dc_nullif_default VALUES (1)",
+    "DROP TABLE dc_nullif_default",
+    "CREATE TABLE dc_nullif_temporal (d date, ts timestamptz)",
+    "CREATE INDEX dc_nullif_temporal_index ON dc_nullif_temporal ((NULLIF(d, ts)))",
+    "DROP TABLE dc_nullif_temporal",
+    "CREATE VIEW dc_xid_expr AS SELECT NULLIF('4294967295'::xid, -1) AS matched, "
+    "NULLIF('42'::xid, -1) AS survivor",
+    "SELECT * FROM dc_xid_expr",
+    "DROP VIEW dc_xid_expr",
+    "SELECT overlay('a世界z' PLACING '🐘' FROM 2), "
+    "overlay('abc' PLACING 'X' FROM 2 FOR -1), "
+    "overlay('abc' PLACING 'X' FROM 8 FOR 2), "
+    "overlay('abc' PLACING '' FROM 2 FOR 1), "
+    "overlay(NULL::text PLACING 'X' FROM 1)",
+    "SELECT overlay('\\x000102'::bytea PLACING '\\xff'::bytea FROM 2), "
+    "pg_catalog.overlay('\\x000102'::bytea, '\\xff'::bytea, 2, 0)",
+    "SELECT overlay(B'0110' PLACING B'10' FROM 2), "
+    "overlay(B'0110' PLACING B'10' FROM 2 FOR 0)",
+    "SELECT overlay('abc' PLACING 'X' FROM 0)",
+    "SELECT overlay('abc' PLACING 'X' FROM 2147483647)",
+    "SELECT oid, proargtypes::text, prosrc, obj_description(oid, 'pg_proc') "
+    "FROM pg_catalog.pg_proc WHERE proname = 'overlay' ORDER BY oid",
+    "CREATE FUNCTION public.overlay(text,text,integer) RETURNS text "
+    "LANGUAGE sql AS 'SELECT ''stored''::text'",
+    "SET search_path TO public, pg_catalog",
+    "SELECT overlay('abc', 'X', 2), overlay('abc' PLACING 'X' FROM 2)",
+    "RESET search_path",
+    "DROP FUNCTION public.overlay(text,text,integer)",
+    "CREATE SEQUENCE dc_raise_values",
+    "DO $$BEGIN RAISE 'escaped %%: %, %, %', nextval('dc_raise_values'), NULL, "
+    "nextval('dc_raise_values'); END$$",
+    "SELECT currval('dc_raise_values')",
+    "DROP SEQUENCE dc_raise_values",
+    "CREATE FUNCTION dc_invalid_raise() RETURNS integer LANGUAGE plpgsql AS "
+    "$$BEGIN IF false THEN RAISE 'missing %'; END IF; RETURN 1; END$$",
+    "DO $$DECLARE d text; h text; BEGIN BEGIN RAISE EXCEPTION 'value' USING DETAIL = 'd', HINT = 'h'; "
+    "EXCEPTION WHEN raise_exception THEN GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT; "
+    "IF d <> 'd' OR h <> 'h' THEN RAISE 'lost diagnostics'; END IF; END; END$$",
+    "SELECT oid,proname,proargtypes,prorettype,prosrc,provolatile,proparallel,proisstrict,"
+    "pg_function_is_visible(oid),obj_description(oid,'pg_proc') "
+    "FROM pg_catalog.pg_proc "
+    "WHERE oid IN (720,721,722,723,724,870,1317,1369,1374,1381,2010,2963,3032,3033,3412) ORDER BY oid",
+    "SELECT oid,proname,proargtypes,prorettype,prosrc,provolatile,proparallel,proisstrict,"
+    "proretset,prorows,pg_get_function_arguments(oid),pg_get_function_result(oid),"
+    "pg_function_is_visible(oid),obj_description(oid,'pg_proc') "
+    "FROM pg_catalog.pg_proc "
+    "WHERE oid IN (376,384,394,395,1066,1067,1068,1069,1387,1643,1716,2091,2092,2176,2331,2507,2508,2509,3259,3260) "
+    "ORDER BY oid",
+    "SELECT generate_series(1.0,1.201,0.100)",
+    "SELECT n FROM generate_series(1.00,-0.4,-0.5) AS n",
+    "SELECT generate_series(1,2.5)",
+    "SELECT generate_series(1.0,2.0,-1.0)",
+    "SELECT generate_series(NULL::numeric,2.0,0.0)",
+    "SELECT generate_series('NaN'::numeric,2.0)",
+    "SELECT generate_series(1.0,'Infinity'::numeric)",
+    "SELECT generate_series(1.0,2.0,'-Infinity'::numeric)",
+    "SELECT generate_series(1.0,2.0,0.0)",
+    "SELECT oid,typname,typlen,typalign,typstorage,typcollation,format_type(oid,NULL),"
+    "obj_description(oid,'pg_type'),"
+    "pg_type_is_visible(oid) FROM pg_catalog.pg_type WHERE oid IN (2277,2283) ORDER BY oid",
     "CREATE TABLE dc_float_alias_default (a real DEFAULT float4abs('-0'), b float8 DEFAULT dpow(2,3), c numeric DEFAULT numeric_power(2,3))",
     "SELECT power(0::numeric,0::numeric),power(2.00::numeric,0.0::numeric),power((-2)::numeric,3::numeric),power((-2)::numeric,4::numeric)",
     "SELECT power(2::numeric,(-3)::numeric),power(9::numeric,0.5::numeric),power(0::numeric,0.5::numeric)",
@@ -1266,6 +1528,9 @@ def check_smallint_casts(reference, native):
     peers = [NumericErrorConnection(port, "smallint-casts") for port in (reference, native)]
     try:
         for sql in ("SELECT 32767::bigint::smallint, (-32768)::bigint::smallint",
+                    "SELECT 2147483647::bigint::integer, (-2147483648)::bigint::integer",
+                    "SELECT (-32768)::smallint::bigint, 2147483647::integer::bigint, "
+                    "NULL::bigint::integer",
                     "SELECT 32766.5::float8::smallint, (-32768.5)::float4::smallint",
                     "SELECT 32766.5::numeric::smallint, (-32768.4)::numeric::smallint"):
             outcomes = [peer.observe(sql) for peer in peers]
@@ -1273,6 +1538,8 @@ def check_smallint_casts(reference, native):
         for sql, state, message in (
                 ("SELECT 9223372036854775807::bigint::smallint", "22003", "smallint out of range"),
                 ("SELECT (-9223372036854775808)::bigint::smallint", "22003", "smallint out of range"),
+                ("SELECT 2147483648::bigint::integer", "22003", "integer out of range"),
+                ("SELECT (-2147483649)::bigint::integer", "22003", "integer out of range"),
                 ("SELECT 1e30::numeric::smallint", "22003", "smallint out of range"),
                 ("SELECT 32767.5::numeric::smallint", "22003", "smallint out of range"),
                 ("SELECT (-32768.5)::numeric::smallint", "22003", "smallint out of range"),
@@ -1427,7 +1694,8 @@ def check_restart(reference, native):
     try:
         for peer in peers:
             peer.observe("SET TIME ZONE 'UTC'")
-        for sql in ("INSERT INTO dc_json_constructor DEFAULT VALUES RETURNING v",
+        for sql in (*JSON_PREDICATE_CATALOG_PROBES,
+                    "INSERT INTO dc_json_constructor DEFAULT VALUES RETURNING v",
                     "INSERT INTO dc_minmax_default DEFAULT VALUES RETURNING v,w",
                     "INSERT INTO dc_typed_json_default DEFAULT VALUES RETURNING a,b",
                     "INSERT INTO dc_overloaded_math_default DEFAULT VALUES RETURNING a,b,c",
@@ -1447,6 +1715,11 @@ def check_restart(reference, native):
                     "INSERT INTO dc_decimal VALUES(5)",
                     "ALTER TABLE dc_decimal VALIDATE CONSTRAINT decimal_later",
                     "SELECT avg(a) FROM dc_decimal",
+                      "SELECT winner FROM dc_mode_view",
+                      "SELECT result FROM dc_percentile_view",
+                      "SELECT result FROM dc_cont_percentile_view",
+                      "SELECT result FROM dc_array_percentile_view",
+                      "SELECT result FROM dc_hypothetical_view",
                      "INSERT INTO dc_rows(id) VALUES(9) RETURNING *",
                      "SELECT id,n FROM dc_numeric ORDER BY id",
                      "SELECT n,count(*) FROM dc_numeric_raw GROUP BY n ORDER BY n",

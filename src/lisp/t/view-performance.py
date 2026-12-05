@@ -16,6 +16,7 @@ support = runpy.run_path(str(Path(__file__).with_name("foreign-key-performance.p
 Connection = support["Connection"]
 OwnedLisp = support["OwnedLisp"]
 measure = support["measure"]
+require_test_disk_space = support["require_test_disk_space"]
 
 TYPES = {
     "int4": ("integer", str),
@@ -27,12 +28,14 @@ TYPES = {
 
 @contextlib.contextmanager
 def c_server(binaries):
+    require_test_disk_space(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix="pg-view-c-") as root:
         data = Path(root) / "data"
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
-        subprocess.run([binaries / "initdb", "-A", "trust", "-U", "postgres", "-D", data],
+        subprocess.run([binaries / "initdb", "-A", "trust", "-U", "postgres",
+                        "-E", "UTF8", "--locale=C", "-D", data],
                        check=True, stdout=subprocess.DEVNULL)
         command = [binaries / "pg_ctl", "-w", "-D", data]
         subprocess.run(command + ["-l", Path(root) / "postgres.log",

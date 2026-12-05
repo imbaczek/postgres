@@ -462,18 +462,19 @@
                (let* ((*dml-returning-spool* (make-query-row-spool 1))
                       (borrowed *dml-returning-spool*)
                       (*dml-returning-receiver*
-                        (lambda (spool receiver-targets tag)
-                          (setf seen (list spool receiver-targets tag)))))
+                        (lambda (spool receiver-targets tag count)
+                          (setf seen (list spool receiver-targets tag count)))))
                  (call-with-dml-returning-spool
                   targets
                   (lambda ()
                     (rove:ok (eq borrowed *dml-returning-spool*))
                     (query-row-spool-append *dml-returning-spool* (vector "large value"))
                     (setf path (query-row-spool-pathname *dml-returning-spool*))
-                    (finish-dml-command nil targets "UPDATE 1")))
+                    (finish-dml-command nil targets "UPDATE 1" 1)))
                  (rove:ok (eq borrowed (first seen)))
                  (rove:ok (eq targets (second seen)))
                  (rove:ok (equal "UPDATE 1" (third seen)))
+                 (rove:ok (= 1 (fourth seen)))
                  (rove:ok (query-row-spool-sealed-p borrowed))
                  (rove:ok (zerop close-count))
                  (let ((rows nil))
@@ -507,8 +508,8 @@
                  (*dml-returning-spool* spool)
                  (called nil)
                  (*dml-returning-receiver*
-                   (lambda (received targets tag)
-                     (declare (ignore targets tag))
+                   (lambda (received targets tag count)
+                     (declare (ignore targets tag count))
                      (setf called (eq received spool))
                      (ecase mode
                        (:error (error "injected receiver failure"))
