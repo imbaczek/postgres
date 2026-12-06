@@ -1108,6 +1108,7 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                               (getf prepared :source-assignments)))
          (*datum-origin-capture* (simple-datum-origin-plan-p (query-plan-physical source) relations))
          (*query-row-origins* nil)
+         (*btree-equality-probe-pages* (cons nil nil))
          (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
          (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
     (map-query-plan-rows source relations

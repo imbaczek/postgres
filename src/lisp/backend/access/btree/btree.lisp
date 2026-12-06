@@ -870,39 +870,67 @@ With SCALAR-P, an ordered page with one result can return the block directly."
    (lambda (lease)
      (funcall function (open-btree-equal-cursor-unlocked relfilenode key) lease))))
 
+(defvar *btree-equality-probe-pages* nil
+  "Optional statement workspace for the simultaneously held equality root and leaf.")
+
 (defun call-with-btree-equal-tid-probe-unlocked (relfilenode function)
   "Call FUNCTION with an equality probe under the caller's index lease.
 A probe also returns the insertion leaf block when no separator is ambiguous."
-  (multiple-value-bind (root-level root-block) (btree-read-meta relfilenode)
-    (with-buf-read-page (root relfilenode root-block)
-      (unless root (ereport "XX000" "index page ~a is missing" root-block))
-      (call-with-buf-read-page-cache
-       relfilenode
-       (lambda (read-leaf)
-         (flet ((probe (key predicate)
-                  (let ((logical (btree-logical-key key)))
-                    (labels ((visit-child (level block)
-                               (if (zerop level)
-                                   (let ((leaf (funcall read-leaf block)))
-                                     (unless leaf
-                                       (ereport "XX000" "index page ~a is missing" block))
-                                     (values (btree-equal-page-some-tid leaf logical predicate) block))
-                                   (with-buf-read-page (child relfilenode block)
-                                     (unless child
-                                       (ereport "XX000" "index page ~a is missing" block))
-                                     (visit level block child))))
-                             (visit (level block page)
-                               (if (zerop level)
-                                   (values (btree-equal-page-some-tid page logical predicate) block)
-                                   (let ((children (btree-equal-page-children page logical t))
-                                         (child-level (1- level)))
-                                     (if (integerp children)
-                                         (visit-child child-level children)
-                                         (loop for block across children
-                                                 thereis (nth-value 0 (visit-child child-level block))))))))
-                      (visit root-level root-block root)))))
-           (declare (dynamic-extent #'probe))
-           (funcall function #'probe)))))))
+  (let* ((workspace *btree-equality-probe-pages*)
+         (scratch (when (and workspace (or (car workspace) *wal-dirty-store*))
+                    (unless (car workspace)
+                      (setf (cdr workspace) (make-page)
+                            (car workspace) (make-buf-spill-read-cache)))
+                    workspace))
+         ;; A callback may run another equality probe before either read ends.
+         (*btree-equality-probe-pages* nil))
+    (multiple-value-bind (root-level root-block) (btree-read-meta relfilenode)
+      (with-buf-read-page (root relfilenode root-block :main (and scratch (car scratch)))
+        (unless root (ereport "XX000" "index page ~a is missing" root-block))
+        (flet ((search-key (key predicate read-leaf)
+                 (let ((logical (btree-logical-key key)))
+                   (labels ((visit-child (level block)
+                              (if (zerop level)
+                                  (let ((leaf (funcall read-leaf block)))
+                                    (unless leaf
+                                      (ereport "XX000" "index page ~a is missing" block))
+                                    (values (btree-equal-page-some-tid leaf logical predicate) block))
+                                  (with-buf-read-page (child relfilenode block)
+                                    (unless child
+                                      (ereport "XX000" "index page ~a is missing" block))
+                                    (visit level block child))))
+                            (visit (level block page)
+                              (if (zerop level)
+                                  (values (btree-equal-page-some-tid page logical predicate) block)
+                                  (let ((children (btree-equal-page-children page logical t))
+                                        (child-level (1- level)))
+                                    (if (integerp children)
+                                        (visit-child child-level children)
+                                        (loop for block across children
+                                              thereis (nth-value 0 (visit-child child-level block))))))))
+                     (visit root-level root-block root)))))
+          (call-with-buf-read-page-cache
+           relfilenode
+           (lambda (read-leaf)
+             (let ((probing-p nil))
+               (flet ((probe (key predicate)
+                        (cond ((null scratch)
+                               (search-key key predicate read-leaf))
+                              (probing-p
+                               ;; Reentry through this same closure must not refill
+                               ;; the leaf still being walked by the outer probe.
+                               (call-with-buf-read-page-cache
+                                relfilenode
+                                (lambda (nested-reader)
+                                  (search-key key predicate nested-reader))))
+                              (t
+                               (setf probing-p t)
+                               (unwind-protect
+                                    (search-key key predicate read-leaf)
+                                 (setf probing-p nil))))))
+                 (declare (dynamic-extent #'probe))
+                 (funcall function #'probe))))
+           (and scratch (cdr scratch))))))))
 
 (defun call-with-btree-equal-tid-probe (relfilenode function)
   "Call FUNCTION with an equality probe sharing a read lease."

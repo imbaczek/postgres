@@ -1702,13 +1702,15 @@ Adopt a simple compact address and normalize an adjustable general address."
 (defun make-query-sort-spill-buffer ()
   (make-array +query-sort-spill-buffer-size+ :element-type '(unsigned-byte 8)))
 
-(defun encode-query-sort-spill-item (value buffer)
+(defun encode-query-sort-spill-item (value buffer &optional (start 0) (limit (length buffer)))
   "Encode VALUE into BUFFER and return the frame size.
 Return NIL if the value, nesting depth, or encoded size needs the general format.
-BUFFER is scratch owned by the caller and may be reused after writing."
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer))
-  (let ((position 2)
-        (limit (length buffer)))
+Write within [START, LIMIT) and leave the frame length relative to START."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start limit))
+  (unless (<= 0 start (+ start 3) limit (length buffer))
+    (return-from encode-query-sort-spill-item nil))
+  (let ((position (+ start 2)))
     (declare (type fixnum position))
     (labels ((put-byte (byte)
                (declare (type (unsigned-byte 8) byte))
@@ -1787,9 +1789,10 @@ BUFFER is scratch owned by the caller and may be reused after writing."
                  (t (return-from encode-query-sort-spill-item nil)))))
       (declare (inline put-byte put-size))
       (put-value value 0)
-      (setf (aref buffer 0) (ash position -8)
-            (aref buffer 1) (logand position #xff))
-      position)))
+      (let ((size (- position start)))
+        (setf (aref buffer start) (ash size -8)
+              (aref buffer (1+ start)) (logand size #xff))
+        size))))
 
 (defun query-spill-octet-field (buffer start end borrow-p)
   "Read octets, borrowing wide fields only for a terminal replay consumer."
@@ -1801,12 +1804,14 @@ BUFFER is scratch owned by the caller and may be reused after writing."
           (replace value buffer :start2 start :end2 end)
           value))))
 
-(defun decode-query-sort-spill-item (buffer end &optional wire-text-slots)
-  "Decode a compact frame in BUFFER ending at END.
+(defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0))
+  "Decode a compact frame in BUFFER spanning [START, END).
 WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (type fixnum end))
-  (let ((position 2))
+           (type fixnum start end))
+  (unless (<= 0 start (+ start 3) end (length buffer))
+    (error "Invalid sort spill frame bounds"))
+  (let ((position (+ start 2)))
     (declare (type fixnum position))
     (labels ((take-byte ()
                (when (= position end) (error "Truncated sort spill item"))

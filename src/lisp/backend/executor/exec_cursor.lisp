@@ -284,6 +284,40 @@ The enclosing scan can share terminal transaction statuses across pages."
          (= (aref page (+ start +heap-tuple-hoff-off+)) header)
          (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
 
+(defun make-canonical-index-row-reader (columns wire-text-slots)
+  "Prepare a reader for canonical fixed rows or a final plain varlena.
+Return NIL on other tuple layouts. Values returned to the index iterator own
+their payload, so parking the scan can release the source page."
+  (let* ((count (length columns))
+         (slot (1- count))
+         (type (when (>= slot 0) (pg-column-type (aref columns slot))))
+         (varlena-type (and (member type '(:bytea :text :varchar)) type))
+         (layout (and (notany #'pg-column-dropped-p columns)
+                      (make-fixed-heap-row-layout (if varlena-type (subseq columns 0 slot) columns)))))
+    (when layout
+      (if (not varlena-type)
+          (lambda (page start limit infomask)
+            (decode-fixed-heap-row page start limit infomask layout))
+          (let ((alignment (heap-varlena-alignment varlena-type))
+                (wire-text-p (member slot wire-text-slots)))
+            (lambda (page start limit infomask)
+              (when (canonical-inline-heap-row-p page start limit infomask count)
+                (let ((cursor (+ start (car layout))))
+                  (unless (and (< cursor limit) (not (zerop (aref page cursor))))
+                    (setf cursor (+ start (align-up (car layout) alignment))))
+                  (when (and (< cursor limit)
+                             (/= 1 (aref page cursor))
+                             (/= 2 (logand 3 (aref page cursor))))
+                    (multiple-value-bind (begin end) (heap-inline-varlena-range page cursor limit)
+                      (let ((row (make-array count)))
+                        (fill-fixed-heap-row row page start (cdr layout) 0 slot)
+                        (setf (aref row slot)
+                              (if (eq varlena-type :bytea)
+                                  (subseq page begin end)
+                                  (or (and wire-text-p (copy-validated-utf8-span page begin end))
+                                      (bytes->string page :start begin :end end :compact-ascii-p t))))
+                        row)))))))))))
+
 (defun make-inline-octet-column-reader (columns slot row)
   "Read the raw length of one inline value after a fixed prefix, or fall back."
   (let ((prefix (heap-fixed-prefix-end columns slot))
@@ -689,11 +723,13 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
 
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots)
   "Read TIDs against SNAPSHOT, retaining at most one immutable heap page."
-  (let ((tids (make-select-index-tid-iterator table path environment))
+  (let* ((tids (make-select-index-tid-iterator table path environment))
         (presence (vector (ensure-select-source-identity relation)))
         (placement (make-select-scan-row-placement relations relation))
         (node (pg-class-relfilenode table))
         (columns (pg-class-columns table))
+        (canonical-reader (unless capture-p
+                            (make-canonical-index-row-reader columns wire-text-slots)))
         (handle (make-buf-page-handle))
         (cached-block nil)
         (visible-row nil)
@@ -727,15 +763,22 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                  (with-live-page-item (page offnum offset length)
                    (when (< length +size-of-heap-tuple-header+)
                      (ereport "XX001" "invalid heap tuple bounds"))
-                   (when (funcall visible-row offset (and *backend* (backend-xid *backend*)))
-                     (multiple-value-bind (values physical-compressed)
-                         (deform-heap-tuple page columns :start offset :limit (+ offset length)
-                           :metadata :compression :wire-text-slots wire-text-slots)
-                       (multiple-value-bind (row origins)
-                           (materialize-select-row table values snapshot physical-compressed :demand demand)
-                         (multiple-value-bind (projected-row projected-origins)
-                             (if placement (funcall placement row origins) (values row origins))
-                           (return (values projected-row t projected-origins nil presence)))))))))))))
+                   (multiple-value-bind (visible-p infomask)
+                       (funcall visible-row offset (and *backend* (backend-xid *backend*)))
+                     (when visible-p
+                       (let* ((limit (+ offset length))
+                              (canonical-row (and canonical-reader
+                                                  (funcall canonical-reader page offset limit infomask))))
+                         (multiple-value-bind (row origins)
+                             (if canonical-row
+                                 (values canonical-row nil)
+                                 (multiple-value-bind (values physical-compressed)
+                                     (deform-heap-tuple page columns :start offset :limit limit
+                                       :metadata :compression :wire-text-slots wire-text-slots)
+                                   (materialize-select-row table values snapshot physical-compressed :demand demand)))
+                           (multiple-value-bind (projected-row projected-origins)
+                               (if placement (funcall placement row origins) (values row origins))
+                             (return (values projected-row t projected-origins nil presence))))))))))))))
      (lambda () (close-sql-iterator tids))
      (lambda ()
        (setf terminal-status-cache nil visible-row nil)
@@ -2040,6 +2083,49 @@ Only direct column reads and constants may move from scan order to replay."
                       (values (map 'vector (lambda (column) (eval-expr column row)) projection) t)))))
         (values (make-select-sort-iterator rows sort-order :raw-projection-p t) remapped)))))
 
+(defun direct-string-aggregate-bindings (descriptors)
+  "Bind column slots and constant delimiters for already ordered STRING_AGG.
+The general aggregate input evaluator handles expressions, FILTER, and sorting."
+  (loop for descriptor in descriptors
+        for input = (getf descriptor :input)
+        for arguments = (second input)
+        unless (and (eq (getf descriptor :kind) :string-agg)
+                    (not (getf descriptor :aggregate-sort))
+                    (not (getf descriptor :aggregate-filter))
+                    (eq (first input) :array)
+                    (not (getf (cddr input) :multidims))
+                    (= (length arguments) 2)
+                    (eq (caar arguments) :col)
+                    (eq (first (second arguments)) :const))
+          do (return-from direct-string-aggregate-bindings nil)
+        collect (cons (1- (second (first arguments))) (second (second arguments)))))
+
+(defun make-direct-string-aggregate-iterator (input descriptors bindings)
+  "Consume already ordered rows with the existing STRING_AGG transition.
+The private argument pairs are reused because stepping copies their contents."
+  (let ((done nil)
+        (pairs (map 'vector (lambda (binding) (vector +null+ (cdr binding))) bindings))
+        (slots (map 'vector #'car bindings)))
+    (make-sql-iterator
+     (lambda ()
+       (unless done
+         (setf done t)
+         (with-query-temp-files ()
+           (let ((states nil))
+             (unwind-protect
+                  (progn
+                    (setf states (make-aggregate-transition-states descriptors))
+                    (loop
+                      (multiple-value-bind (row present) (sql-iterator-next input)
+                        (unless present (return))
+                        (dotimes (index (length pairs))
+                          (let ((pair (svref pairs index)))
+                            (setf (svref pair 0) (aref row (svref slots index)))
+                            (append-string-aggregate-value (svref states index) pair)))))
+                    (values (aggregate-transition-results states descriptors t #()) t nil))
+               (close-aggregate-transition-states states))))))
+     (lambda () (close-sql-iterator input)))))
+
 (defun make-sorted-aggregate-iterator (input group-keys descriptors &optional scan-polls-p)
   "Finalize one group per pull, preserving the first row of the next group.
 The current group's transition states are closed before the row is returned,
@@ -2055,6 +2141,11 @@ including when finalization or input evaluation fails."
             (make-shared-string-aggregate-input input order descriptors)
           (return-from make-sorted-aggregate-iterator
             (make-sorted-aggregate-iterator sorted nil remapped))))))
+  (when (and (null group-keys) (not *datum-origin-capture*))
+    (let ((bindings (direct-string-aggregate-bindings descriptors)))
+      (when bindings
+        (return-from make-sorted-aggregate-iterator
+          (make-direct-string-aggregate-iterator input descriptors bindings)))))
   (let* ((width (length group-keys))
          (keys (loop for key in group-keys for position from 1
                      collect (annotate-expression-collation

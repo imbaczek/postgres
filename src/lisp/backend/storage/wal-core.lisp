@@ -900,9 +900,10 @@ directly and permits recycling. NIL transfers it without recycling."
         destination)
     (error (condition) (error 'wal-dirty-store-error :cause condition))))
 
-(defun wal-dirty-read-reference (key reference &optional reuse-retired-page-p)
+(defun wal-dirty-read-reference (key reference &optional reuse-retired-page-p scratch)
   "Read a validated transient page without retaining another resident copy.
-REUSE-RETIRED-PAGE-P lets an owned read take a private buffer from the pool."
+SCRATCH is an optional private page for spilled bytes. Without it,
+REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
   (if (not (wal-dirty-reference-p reference))
       reference
       (progn
@@ -910,7 +911,7 @@ REUSE-RETIRED-PAGE-P lets an owned read take a private buffer from the pool."
           (error 'wal-dirty-store-error :cause "scratch page key mismatch"))
         (or (wal-dirty-reference-page reference)
             (wal-dirty-fill-spilled-page
-              key reference (or (and reuse-retired-page-p (wal-take-recycled-dirty-page))
+              key reference (or scratch (and reuse-retired-page-p (wal-take-recycled-dirty-page))
                                 (make-page))
               0)))))
 

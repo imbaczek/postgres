@@ -185,6 +185,167 @@
          (setf (symbol-function 'wal-dirty-fill-spilled-page) original)
          (clear-wal-test-page-cache))))))
 
+(rove:deftest spilled-wal-reads-reuse-only-the-callers-private-page
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*query-temp-directory* *pgdata*)
+            (*wal-temp-cleanup-domain* nil)
+            (*query-temp-file-limit-bytes* 0)
+            (*wal-dirty-resident-limit-pages* 0)
+            (*wal-dirty-store* nil)
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-page-cache-xids* (make-hash-table :test #'equal))
+            (*wal-ready* t)
+            (*wal-poisoned* nil)
+            (*wal-insert-spill-buffer* nil)
+            (*backend* (make-backend :xid 44))
+            (node 7311)
+            (scratch (make-page))
+            (other (make-page))
+            (handle (make-buf-page-handle)))
+       (unwind-protect
+            (progn
+              (loop for value in '(17 29) for block from 0
+                    do (let ((page (page-init)))
+                         (setf (aref page 100) value)
+                         (wal-buffer-write node block page :main :recycle)))
+              (with-buf-read-page (page node 0 :main scratch handle)
+                (rove:ok (eq page scratch))
+                (rove:ok (null (buf-page-handle-clean-key handle)))
+                (with-buf-read-page (nested node 1 :main other)
+                  (rove:ok (eq nested other))
+                  (rove:ok (= (aref nested 100) 29)))
+                (rove:ok (= (aref page 100) 17)))
+              (with-buf-read-page (page node 1 :main scratch handle)
+                (rove:ok (eq page scratch))
+                (rove:ok (= (aref page 100) 29)))
+              (let ((reference (gethash (wal-page-key node 1) *wal-page-cache*)))
+                (setf (wal-dirty-reference-checksum reference)
+                      (logxor 1 (wal-dirty-reference-checksum reference)))
+                (rove:ok (rove:signals
+                          (with-buf-read-page (page node 1 :main scratch handle) page)
+                          'wal-dirty-store-error)))
+              (rove:ok (null (buf-page-handle-page handle))))
+         (clear-wal-test-page-cache))))))
+
+(rove:deftest reentrant-equality-probe-keeps-the-outer-spilled-leaf
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*query-temp-directory* *pgdata*)
+            (*wal-temp-cleanup-domain* nil)
+            (*query-temp-file-limit-bytes* 0)
+            (*wal-dirty-resident-limit-pages* 0)
+            (*wal-dirty-store* nil)
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-page-cache-xids* (make-hash-table :test #'equal))
+            (*relation-streams* (make-hash-table :test #'equal))
+            (*wal-control-metadata* nil)
+            (*wal-ready* t)
+            (*wal-poisoned* nil)
+            (*wal-insert-spill-buffer* nil)
+            (*backend* (make-backend :xid 44))
+            (*btree-equality-probe-pages* (cons nil nil))
+            (node 7311)
+            (left (encode-index-key '(10) '(:int4)))
+            (right (encode-index-key '(20) '(:int4)))
+            (meta (page-init))
+            (outer nil)
+            (nested nil))
+       (unwind-protect
+            (progn
+              (smgr-create node)
+              (set-btree-page-type meta +btree-page-meta+)
+              (page-set-u32 meta 24 +btree-meta-magic+)
+              (page-set-u16 meta 28 1)
+              (page-set-u32 meta 30 1)
+              (loop for page in (list meta
+                                      (btree-page-build (list (cons (empty-key) 2) (cons right 3)) t)
+                                      (btree-page-build (list (list left 10 1) (list left 10 2)) nil)
+                                      (btree-page-build (list (list right 20 1)) nil))
+                    for block from 0
+                    do (wal-buffer-write node block page :main :recycle))
+              (call-with-btree-equal-tid-probe
+               node
+               (lambda (probe)
+                 (funcall probe left
+                          (lambda (block offset)
+                            (push (cons block offset) outer)
+                            (when (= offset 1)
+                              (funcall probe right
+                                       (lambda (block offset)
+                                         (push (cons block offset) nested)
+                                         nil)))
+                            nil))))
+              (rove:ok (equal (nreverse outer) '((10 . 1) (10 . 2))))
+              (rove:ok (equal nested '((20 . 1))))
+              (rove:ok (and (car *btree-equality-probe-pages*)
+                            (cdr *btree-equality-probe-pages*))))
+         (clear-wal-test-page-cache)
+         (smgr-close-all))))))
+
+(rove:deftest spilled-wal-cache-tracks-the-exact-current-reference
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let* ((*query-temp-directory* *pgdata*)
+            (*wal-temp-cleanup-domain* nil)
+            (*query-temp-file-limit-bytes* 0)
+            (*wal-dirty-resident-limit-pages* 0)
+            (*wal-dirty-store* nil)
+            (*wal-page-cache* (make-hash-table :test #'equal))
+            (*wal-page-cache-xids* (make-hash-table :test #'equal))
+            (*relation-streams* (make-hash-table :test #'equal))
+            (*wal-control-metadata* nil)
+            (*wal-ready* t)
+            (*wal-poisoned* nil)
+            (*wal-insert-spill-buffer* nil)
+            (*backend* (make-backend :xid 44))
+            (node 8311)
+            (clean-node 8312)
+            (cache (make-buf-spill-read-cache))
+            (fill (symbol-function 'wal-dirty-fill-spilled-page))
+            (reads 0))
+       (flet ((make-test-page (value)
+                (let ((page (page-init)))
+                  (setf (aref page 100) value)
+                  page))
+              (verify (relfilenode expected count)
+                (with-buf-read-page (page relfilenode 0 :main cache)
+                  (rove:ok (eq page (buf-spill-read-cache-page cache)))
+                  (rove:ok (= (aref page 100) expected)))
+                (rove:ok (= reads count))))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'wal-dirty-fill-spilled-page)
+                      (lambda (key reference destination start)
+                        (when (eq destination (buf-spill-read-cache-page cache))
+                          (incf reads))
+                        (funcall fill key reference destination start)))
+                (smgr-create clean-node)
+                (smgr-write clean-node 0 (make-test-page 41))
+                (wal-buffer-write node 0 (make-test-page 17) :main :recycle)
+                (verify node 17 1)
+                (verify node 17 1)
+                (wal-buffer-write node 0 (make-test-page 29) :main :recycle)
+                (verify node 29 2)
+                (verify clean-node 41 2)
+                (verify node 29 3)
+                (let ((wrong-key (wal-page-key node 1)))
+                  (unwind-protect
+                       (progn
+                         (setf (gethash wrong-key *wal-page-cache*)
+                               (gethash (wal-page-key node 0) *wal-page-cache*))
+                         (rove:ok (rove:signals
+                                   (with-buf-read-page (page node 1 :main cache) page)
+                                   'wal-dirty-store-error)))
+                    (remhash wrong-key *wal-page-cache*)))
+                (rove:ok (null (buf-spill-read-cache-reference cache))))
+           (setf (symbol-function 'wal-dirty-fill-spilled-page) fill)
+           (clear-wal-test-page-cache)
+         (smgr-close-all)))))))
+
 (rove:deftest test-wal-dirty-scratch-resident-budget
     (let* ((directory (merge-pathnames
                        (format nil "pg-dirty-budget-~d-~d/" (sb-posix:getpid) (random 1000000))

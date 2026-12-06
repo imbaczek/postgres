@@ -109,6 +109,22 @@
         (rove:ok (equalp expected (subseq buffer 0 end)))
         (rove:ok (string= value (decode-query-sort-spill-item buffer end)))))))
 
+(rove:deftest sort-spill-compact-frame-at-offset
+  (let* ((item (make-query-sort-item 12 nil #("é" ":" -2147483648 2147483647)))
+         (reference (make-query-sort-spill-buffer))
+         (length (encode-query-sort-spill-item item reference))
+         (start 7)
+         (end (+ start length))
+         (arena (make-array (+ end 5) :element-type '(unsigned-byte 8)
+                            :initial-element 201)))
+    (rove:ok (null (encode-query-sort-spill-item item arena start (1- end))))
+    (rove:ok (= length (encode-query-sort-spill-item item arena start end)))
+    (rove:ok (equalp (subseq reference 0 length) (subseq arena start end)))
+    (rove:ok (equalp item (decode-query-sort-spill-item arena end nil start)))
+    (rove:ok (every (lambda (octet) (= octet 201)) (subseq arena 0 start)))
+    (rove:ok (every (lambda (octet) (= octet 201)) (subseq arena end)))
+    (rove:ok (rove:signals (decode-query-sort-spill-item arena (1- end) nil start) 'error))))
+
 (rove:deftest sort-spill-compact-array-and-inet
   (let* ((buffer (make-query-sort-spill-buffer))
          (array (make-sql-array :element-type-id :inet :dimensions '(1 3) :lower-bounds '(-2 0)

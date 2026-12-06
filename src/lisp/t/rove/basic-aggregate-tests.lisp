@@ -105,6 +105,37 @@
                       (multiple-value-list (expr-collation target)))
                sql))))
 
+(rove:deftest direct-string-aggregate-consumes-reused-input-and-preserves-nulls
+  (let* ((comma '(:kind :string-agg :type :text
+                  :input (:array ((:col 1 :type :text) (:const "," :type :text)))))
+         (without-delimiter
+           (list :kind :string-agg :type :text
+                 :input (list :array (list '(:col 1 :type :text) (list :const +null+ :type :text)))))
+         (descriptors (list comma without-delimiter))
+         (*datum-origin-capture* nil))
+    (rove:ok (direct-string-aggregate-bindings descriptors))
+    (rove:ok (null (direct-string-aggregate-bindings
+                    (list (append comma '(:aggregate-filter (:bool nil)))))))
+    (flet ((run (values)
+             (let* ((row (make-array 1))
+                    (closed 0)
+                    (input (make-sql-iterator
+                            (lambda ()
+                              (when values
+                                (setf (svref row 0) (pop values))
+                                (values row t)))
+                            (lambda () (incf closed))))
+                    (aggregate (make-sorted-aggregate-iterator input nil descriptors)))
+               (unwind-protect
+                    (multiple-value-bind (result present) (sql-iterator-next aggregate)
+                      (rove:ok present)
+                      (rove:ok (not (nth-value 1 (sql-iterator-next aggregate))))
+                      result)
+                 (close-sql-iterator aggregate)
+                 (rove:ok (= 1 closed))))))
+      (rove:ok (equalp (run (list "" +null+ "é" "last")) #(",é,last" "élast")))
+      (rove:ok (equalp (run nil) (vector +null+ +null+))))))
+
 (rove:deftest sorted-aggregate-keeps-origins-for-ordinary-min
   (let* ((origin (make-datum-origin :compressed (make-heap-compressed-varlena :payload #(1 2))))
          (count-descriptor '(:kind :count :type :int8))

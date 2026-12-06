@@ -719,13 +719,15 @@ reject external and compressed datums and lengths outside BYTES."
   "Validate tuple bounds and recognize rows addressed by the fixed layout."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length bytes))
     (ereport "XX001" "invalid heap tuple bounds"))
-  (when (and (not (logtest +heap-hasnull+ infomask))
-             (= (aref bytes (+ start +heap-tuple-hoff-off+))
-                (maxalign +size-of-heap-tuple-header+))
-             (= (page-u16 bytes (+ start +heap-tuple-natts-off+)) (length (cdr layout))))
-    (when (> (+ start (car layout)) limit)
-      (ereport "XX001" "truncated heap attribute"))
-    t))
+  (let ((header (maxalign +size-of-heap-tuple-header+)))
+    (when (and (not (logtest +heap-hasnull+ infomask))
+               (= (aref bytes (+ start +heap-tuple-hoff-off+)) header)
+               (= (page-u16 bytes (+ start +heap-tuple-natts-off+)) (length (cdr layout))))
+      (when (> (+ start (car layout)) limit)
+        (when (> (+ start header) limit)
+          (ereport "XX001" "invalid heap tuple header length"))
+        (ereport "XX001" "truncated heap attribute"))
+      t)))
 
 (declaim (inline fill-fixed-heap-row))
 

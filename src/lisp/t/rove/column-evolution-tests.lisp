@@ -74,6 +74,31 @@
         (rove:ok (heap-external-varlena-p (aref row 0)))
         (rove:ok external-values-p))))
 
+(rove:deftest canonical-index-rows-own-payload-and-defer-noncanonical-tuples
+  (let* ((id (make-pg-column :type :int8))
+         (columns (vector id (make-pg-column :type :bytea)))
+         (reader (make-canonical-index-row-reader columns nil))
+         (bytes (make-array 127 :element-type '(unsigned-byte 8) :initial-element 65))
+         (wide (make-array 5000 :element-type '(unsigned-byte 8) :initial-element 66))
+         (compressed (make-heap-compressed-varlena :payload (toast-compressed-payload wide)))
+         (external (make-heap-external-varlena :raw-size 1100004 :external-info 1100000
+                                               :value-id 1 :relation-id 1 :id-width 4)))
+    (flet ((read-row (tuple &optional (start 0))
+             (funcall reader tuple start (length tuple)
+                      (page-u16 tuple (+ start +heap-tuple-infomask-off+)))))
+      (let* ((tuple (form-heap-tuple (vector 42 bytes) columns 1 0 0 0 1))
+             (start 3)
+             (page (make-array (+ start (length tuple)) :element-type '(unsigned-byte 8))))
+        (replace page tuple :start1 start)
+        (let ((row (read-row page start)))
+          (fill page 0)
+          (rove:ok (equalp row (vector 42 bytes)))))
+      (dolist (physical (list +null+ compressed external))
+        (rove:ok (null (read-row (form-heap-tuple (vector 42 physical) columns 1 0 0 0 1)))))
+      (rove:ok (null (read-row (form-heap-tuple #(42) (vector id) 1 0 0 0 1)))))
+    (rove:ok (null (make-canonical-index-row-reader
+                    (vector id (make-pg-column :type :bytea :dropped-p t)) nil)))))
+
 (rove:deftest fixed-heap-row-layout-respects-tuple-boundaries
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                          '(:int4 :int8 :uuid)))
@@ -90,6 +115,10 @@
       (rove:ok (equalp row (decode-fixed-heap-row page start limit 0 layout)))
       (rove:ok (null (decode-fixed-heap-row nullable 0 (length nullable) +heap-hasnull+ layout)))
       (rove:ok (null (decode-fixed-heap-row older 0 (length older) 0 layout)))
+      (rove:ok (equal "invalid heap tuple header length"
+                      (handler-case
+                          (decode-fixed-heap-row page start (+ start +size-of-heap-tuple-header+) 0 layout)
+                        (pg-error (condition) (pg-error-message condition)))))
       (rove:ok (equal "XX001"
                       (handler-case
                           (progn (decode-fixed-heap-row page start (1- limit) 0 layout) nil)

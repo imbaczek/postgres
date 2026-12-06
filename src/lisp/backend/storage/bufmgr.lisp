@@ -238,6 +238,12 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
                   page)
               nil t))))
 
+(defstruct buf-spill-read-cache
+  "An immutable spilled page retained in private scratch.
+The reference is valid only until the next acquire using this cache."
+  (page (make-page) :read-only t)
+  reference)
+
 (defun buf-acquire-read-page (handle relfilenode block &optional (fork :main) scratch)
   "Fill an empty, already owned HANDLE and return the page for read-only use.
 Install cleanup before acquiring HANDLE and release it on every exit, including
@@ -245,10 +251,16 @@ when acquisition or validation fails.  A private replacement shadows the whole
 fork.  Otherwise WAL visibility precedes the clean storage cache.  Resident
 dirty pages can be borrowed under the WAL lock; scratch and compatibility
 entries use owned reads.  When the borrow budget is full, return an owned
-copy instead. SCRATCH is an optional caller-owned page for a clean cache miss.
+copy instead. SCRATCH may receive a spilled page or a clean cache miss.
+It can be a private page or a BUF-SPILL-READ-CACHE that owns one.
 Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
   (assert (null (buf-page-handle-page handle)))
-  (let ((replacement (current-relation-replacement relfilenode fork)))
+  (let* ((cache (and scratch (buf-spill-read-cache-p scratch) scratch))
+         (scratch (if cache (buf-spill-read-cache-page cache) scratch))
+         (cached-reference (when cache
+                             (shiftf (buf-spill-read-cache-reference cache) nil)))
+         (spill-reference nil)
+         (replacement (current-relation-replacement relfilenode fork)))
     (multiple-value-bind (page copy-p validated-p)
         (cond
           (replacement (replacement-read-page replacement block))
@@ -266,12 +278,21 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
                         ;; A retired dirty vector may be reused once its WAL lock is released.
                         (copy-seq resident))))
                  ((wal-dirty-reference-p reference)
-                  (wal-dirty-read-reference key reference))
+                  (setf spill-reference reference)
+                  (if (and (eq reference cached-reference)
+                           (equal key (wal-dirty-reference-key reference)))
+                      scratch
+                      (wal-dirty-read-reference key reference nil
+                                                (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
+                                                     (= (length scratch) +blcksz+)
+                                                     scratch))))
                  (reference (values reference t))
                  (t (buf-read-clean-page handle relfilenode block fork scratch)))))))
       (setf page (if copy-p (copy-seq page) page)
             (buf-page-handle-page handle) page)
-      (if validated-p page (buf-verify-page page relfilenode block fork)))))
+      (prog1 (if validated-p page (buf-verify-page page relfilenode block fork))
+        (when (and cache spill-reference (eq page scratch))
+          (setf (buf-spill-read-cache-reference cache) spill-reference))))))
 
 (defun buf-clean-source-current-p (handle page relfilenode block fork)
   "Check a scratch read held by HANDLE while the write and WAL locks are held.
@@ -292,7 +313,8 @@ The caller's relation maintenance lock excludes dropping or replacing its file."
 
 (defmacro with-buf-read-page ((page relfilenode block &optional (fork :main) scratch handle) &body body)
   "Bind PAGE to a read-only vector for the dynamic extent of BODY.
-SCRATCH can receive a clean cache miss and must remain private until BODY exits.
+SCRATCH can receive a spilled page or a clean cache miss. Keep it private
+until BODY exits.
 Supply an empty, caller-owned HANDLE for exclusive use across acquisitions."
   (let ((lease (gensym "PAGE-HANDLE-")))
     `(let ((,lease (or ,handle (make-buf-page-handle))))
@@ -303,17 +325,18 @@ Supply an empty, caller-owned HANDLE for exclusive use across acquisitions."
               ,@body)
          (sb-sys:without-interrupts (buf-release-page ,lease))))))
 
-(defun call-with-buf-read-page-cache (relfilenode function)
+(defun call-with-buf-read-page-cache (relfilenode function &optional scratch)
   "Call FUNCTION with a reader retaining one borrowed page of RELFILENODE.
 The caller establishes that retaining a page across reads satisfies its
-visibility and locking requirements. Readers and pages stay within FUNCTION."
+visibility and locking requirements. Readers and pages stay within FUNCTION.
+SCRATCH is private to this reader for that entire extent."
   (let ((handle (make-buf-page-handle))
         (cached-block nil))
     (flet ((read-page (block)
              (unless (eql block cached-block)
                (setf cached-block nil)
                (buf-release-page handle)
-               (when (buf-acquire-read-page handle relfilenode block)
+               (when (buf-acquire-read-page handle relfilenode block :main scratch)
                  (setf cached-block block)))
              (buf-page-handle-page handle)))
       (declare (dynamic-extent #'read-page))
