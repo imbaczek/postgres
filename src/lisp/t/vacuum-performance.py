@@ -158,14 +158,16 @@ def populate(connection, case, rows):
 def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_freeze,
               measure_analyze=False, measure_wal=False, checkpoint_before_vacuum=False,
               measure_gc=False, measure_io=False, measure_cluster=False, measure_checkpoint=False,
-              delete_layout="alternating"):
+              *, delete_layout):
     if delete_layout == "middle":
         start = max(2, rows // 4 + 1)
         deleted = range(start, start + rows // 2)
         delete = f"DELETE FROM vacuum_probe WHERE id BETWEEN {deleted.start} AND {deleted.stop - 1}"
-    else:
+    elif delete_layout == "alternating":
         deleted = range(2, rows + 1, 2)
         delete = "DELETE FROM vacuum_probe WHERE id % 2 = 0"
+    else:
+        raise ValueError(f"unknown deletion layout {delete_layout!r}")
     survivors = [number for number in range(1, rows + 1) if number not in deleted]
     with contextlib.closing(SUPPORT["Connection"](port)) as connection:
         assert connection.query("SHOW autovacuum") == [["off"]]

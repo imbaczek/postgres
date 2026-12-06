@@ -74,10 +74,10 @@
      (call-with-btree-relation-read-lease
       node (lambda (lease) (funcall function (open-select-index-cursor-unlocked node key) lease))))))
 
-(defun select-index-cursor-next-tid (cursor)
+(defun select-index-cursor-next-tid (cursor &optional leaf-scratch)
   (etypecase cursor
     (btree-equal-cursor (btree-cursor-next-tid cursor))
-    (btree-scan-cursor (btree-scan-next-tid cursor))))
+    (btree-scan-cursor (btree-scan-next-tid cursor leaf-scratch))))
 
 (defun clone-select-index-cursor (cursor)
   (etypecase cursor
@@ -88,10 +88,15 @@
              (mapcar #'copy-btree-scan-frame (btree-scan-cursor-stack cursor)))
        copy))))
 
-(defstruct select-index-scan
+(defstruct (select-index-scan
+            (:constructor make-select-index-scan
+                (&key cursor lease spool borrowed-lease-p
+                 &aux (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))))
   "A cursor and lease, or a sealed spool of its unread TIDs.
-A borrowed lease belongs to the enclosing group and is released by that group."
-  cursor lease spool borrowed-lease-p)
+A borrowed lease belongs to the enclosing group and is released by that group.
+LEAF-SCRATCH holds one private image for the live range cursor. Detachment
+borrows the current frame image and uses a separate buffer for later leaves."
+  cursor lease spool borrowed-lease-p leaf-scratch)
 
 (defvar *select-index-scans* nil)
 (defvar *iterator-index-scan-domain-p* nil)
@@ -264,7 +269,8 @@ spool delivery without invoking the callback for the remaining tail."
                  when (eq :stop (funcall callback
                                          (cons (page-u32 chunk offset) (page-u16 chunk (+ offset 4)))))
                    return :stop)))))
-    (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan))))
+    (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan)
+                                             (select-index-scan-leaf-scratch scan))))
       (unless tid (return (values)))
       (when (eq (funcall callback tid) :stop) (return :stop)))))
 
@@ -330,12 +336,16 @@ retain the original cursor and lease. An existing spool keeps its position."
              (sb-sys:without-interrupts
                (setf (select-index-scan-spool scan) spool
                      (select-index-scan-cursor scan) nil
+                     (select-index-scan-leaf-scratch scan) nil
                      installed t)
                (if (select-index-scan-borrowed-lease-p scan)
                    (setf (select-index-scan-lease scan) nil)
                    (release-btree-read-lease (select-index-scan-lease scan)))))
         (sb-sys:without-interrupts
-          (unless installed (close-query-row-spool spool))))))
+          (unless installed
+            (close-query-row-spool spool)
+            (let ((path (query-row-spool-pathname spool)))
+              (when path (delete-query-temp-file path))))))))
   (values))
 
 (defun detach-select-index-scans ()

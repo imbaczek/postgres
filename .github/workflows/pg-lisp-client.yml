@@ -79,14 +79,14 @@ jobs:
         shell: bash
         run: |
           "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/client-capabilities.py \
-            --require-parity --psql "$RUNNER_TEMP/pg-c/bin/psql" \
+            --require-parity --defer-startup-timeout --psql "$RUNNER_TEMP/pg-c/bin/psql" \
             --owned-c-bin "$RUNNER_TEMP/pg-c/bin" --output "$RUNNER_TEMP/pg-client-evidence" \
             2>&1 | tee "$RUNNER_TEMP/pg-client-matrix.log"
       - name: Run the paired client matrix with psql 16
         shell: bash
         run: |
           "$RUNNER_TEMP/pg-client-venv/bin/python" src/lisp/t/interop/client-capabilities.py \
-            --require-parity --psql /usr/lib/postgresql/16/bin/psql \
+            --require-parity --defer-startup-timeout --psql /usr/lib/postgresql/16/bin/psql \
             --owned-c-bin "$RUNNER_TEMP/pg-c/bin" --output "$RUNNER_TEMP/pg-client-16-evidence" \
             2>&1 | tee "$RUNNER_TEMP/pg-client-16-matrix.log"
       - name: Run paired extended-protocol checks

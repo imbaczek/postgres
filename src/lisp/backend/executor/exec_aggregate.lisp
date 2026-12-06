@@ -376,6 +376,31 @@ Resolve backing arrays once so displacement and fill pointers stay out of the co
                     do (setf (schar output write-index) character)
                     finally (return t))))))))
 
+#+sbcl
+(defun append-short-string-aggregate-span (buffer value delimiter delimiter-length added)
+  "Copy short typed inputs into already reserved storage, then extend the fill pointer.
+The transition owns BUFFER as a non-displaced adjustable vector."
+  (declare (type fixnum delimiter-length added))
+  (let* ((start (fill-pointer buffer))
+         (middle (+ start delimiter-length))
+         (end (+ start added))
+         (data (sb-ext:array-storage-vector buffer)))
+    (declare (type fixnum start middle end))
+    (macrolet ((copy-inputs (target source)
+                 `(progn
+                    (loop for index of-type fixnum below delimiter-length
+                          do (setf (aref (the ,target data) (+ start index))
+                                   (aref (the ,source delimiter) index)))
+                    (loop for index of-type fixnum below (- added delimiter-length)
+                          do (setf (aref (the ,target data) (+ middle index))
+                                   (aref (the ,source value) index))))))
+      (etypecase data
+        ((simple-array (unsigned-byte 8) (*))
+         (copy-inputs (simple-array (unsigned-byte 8) (*)) (simple-array (unsigned-byte 8) (*))))
+        ((simple-array character (*))
+         (copy-inputs (simple-array character (*)) simple-string))))
+    (setf (fill-pointer buffer) end)))
+
 (defun append-string-aggregate-value (state pair)
   "Append a STRING_AGG input, widening an ASCII transition only when needed."
   (let* ((arguments (if (sql-array-p pair) (sql-array-elements pair) pair))
@@ -388,7 +413,19 @@ Resolve backing arrays once so displacement and fill pointers stay out of the co
              (compact-p (typep buffer 'base-string))
              (delimiter-length (if use-delimiter-p (length delimiter) 0))
              (added (+ delimiter-length (length value))))
-        ;; Small wide text and bytea inputs use the fast push path.
+        #+sbcl
+        (when (and (not compact-p) (<= added 16)
+                   (<= (+ (fill-pointer buffer) added) (array-total-size buffer))
+                   (if (typep buffer 'string)
+                       (and (typep value 'simple-string)
+                            (or (not use-delimiter-p) (typep delimiter 'simple-string)))
+                       (and (typep value '(simple-array (unsigned-byte 8) (*)))
+                            (or (not use-delimiter-p)
+                                (typep delimiter '(simple-array (unsigned-byte 8) (*)))))))
+          (append-short-string-aggregate-span buffer value delimiter delimiter-length added)
+          (return-from append-string-aggregate-value
+            (setf (string-aggregate-transition-seen-p state) t)))
+        ;; Keep the existing growth path and support other vector layouts.
         (if (and (not compact-p) (<= added 16))
             (progn
               (when use-delimiter-p

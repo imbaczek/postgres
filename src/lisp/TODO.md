@@ -2902,6 +2902,51 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    CPU target. The 20,000-row bytea case measured 3.64× C CPU.
    Peak RSS ranged from 4.05× to 5.37× C. Logs are under
    `/var/tmp/pg-lisp-p12-insert-spill-qualified.LlsbKq/`.
+   In that comparison, 1.17 ms of the 5.34 ms median for cold
+   20,000-row bytea was collection CPU. Subtracting per-sample
+   collection put the remaining median at 2.84× C.
+   Across 64 checked fresh-server runs on the checkpointed source,
+   an explicit generation-zero collection before timing moved the cold
+   20,000-row bytea median from 5.31 to 3.80 ms and ASCII127 from
+   10.04 to 8.35 ms. Both had zero collection CPU during the timed
+   query after the intervention. Read and allocation counts were
+   effectively flat. At 50,000 rows, ASCII127's second query lost its
+   3.86 ms median collection while its first query rose 10.9%. Several
+   cases already had no timed collections. Collection before timing
+   shifts work outside the sample and remains diagnostic only.
+   Logs are under `/var/tmp/pg-lisp-p12-routine-phase-gc.781FFo/`.
+   A disposable INSERT SELECT trial reused the first TOAST layout's
+   offset and payload vectors per statement and deferred allocating
+   compression-attempt flags. The REPL matched the current planner's
+   physical values and externalization decisions in 160 cases across
+   storage policies, input widths and externalization settings.
+   In 64 fresh-server runs, setup allocation fell 1.83–1.86 MiB at
+   20,000 rows and 4.49–4.61 MiB at 50,000 rows. The cold 50,000-row
+   integer routines avoided collections seen in the baseline, and
+   the 20,000-row bytea routine changed by 0.3%. Peak RSS rose
+   12.27 MiB for 50,000-row ASCII127 and 2.47 MiB for 20,000-row
+   bytea127. The workspace stayed experimental. Logs are under
+   `/var/tmp/pg-lisp-p12-toast-workspace-ab.EMkfva/`.
+   A separate trial omitted the input copy when no reusable descriptors
+   needed replacing and deferred compression-attempt flags. It saved
+   1.20–1.26 MiB at 20,000 rows and 3.02–3.09 MiB at 50,000 rows,
+   with setup CPU within 1.6%. At 50,000 rows, the cold int4 and int8
+   routines both picked up about 1.8 ms of collection and used
+   33–36% more CPU, while ASCII127 lost a 4.04 ms collection.
+   The trial stayed out of production. Logs are under
+   `/var/tmp/pg-lisp-p12-toast-lazy-planning-ab.n20CyD/`.
+   C's heap insert checks the formed tuple's length and external
+   attributes before invoking the toaster. A disposable Lisp trial
+   used a conservative width bound before forming the tuple. The
+   REPL matched 360 existing planner results, including NULL, short
+   header boundaries, multibyte text, compression and externalization.
+   All 208 tuples accepted by the bound fit the real layout target.
+   Across 64 checked SQL runs, setup CPU fell 0.9–6.0% and allocation
+   fell 1.83–11.45 MiB. Peak RSS fell up to 5.43 MiB for ASCII127
+   but rose 2.21–2.53 MiB for bytea127. A 1.34 ms collection moved
+   into the first 20,000-row ASCII127 query, raising its CPU 20.5%.
+   The trial stayed experimental. Logs are under
+   `/var/tmp/pg-lisp-p12-toast-inline-bound-ab.aAuxSa/`.
    A second disposable trial carried the final TOAST layout through
    tuple formation when the plan selected no new external values.
    The REPL checked 64 bytea and varchar combinations spanning NULL
@@ -3126,6 +3171,139 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   dirty-page spill on Lisp. The committed rows survived an
   immediate restart. Logs and scripts are under
   `/var/tmp/pg-lisp-p12-gc-after-reuse.bktVo9/`.
+  A saved-image run on bounded tmpfs covered all 22 routine cases at
+  20,000 rows, with five fresh samples per engine. Strict compilation
+  and all result checks passed, including prepared binary results and
+  64 KiB set verification. Twenty cases met the 3× C CPU target
+  (1.96–2.88×). The 127-byte bytea set used 3.66× C CPU and the
+  PL/pgSQL branch used 3.20×. Peak RSS was 96.1–99.4 MiB, or
+  4.15–5.36× C. The many-expression WHILE control allocated 55.84 MiB
+  per execution while meeting the CPU target. The runner archived the
+  reports and removed the RAM workspace. Logs are under
+  `/var/tmp/pg-lisp-p12-broad-routine-qualified.JLk6Et/`.
+  Phase measurements for six cases showed median ready RSS near
+  67.4 MiB. Population and routine creation took the median peak to
+  95.9–97.3 MiB before the measured statement. The statement added
+  0.3–2.6 MiB to the median peak. Even the ready server exceeded the
+  3× peak budget for the scalar integer and PL/pgSQL branch cases.
+  Separate warm profiles verified 80 results each for the branch,
+  both WHILE widths, and the ASCII and bytea SQL sets. GETF accounted
+  for 5.3–8.5% of CPU samples across the three PL/pgSQL cases.
+  MAKE-PLPGSQL-VARIABLE was on the stack for 35.8% of branch allocation
+  samples. The initial bytea CPU profile collected only 20 samples. Logs are under
+  `/var/tmp/pg-lisp-p12-branch-and-bytea-profile.5Z7rAj/`.
+  At 200,000 rows, 120 verified warm executions per case yielded
+  2,401 branch CPU samples, with 11.7% in GETF and 5.4% directly in
+  MAKE-PLPGSQL-VARIABLE. The 421 bytea CPU samples attributed 17.8%
+  to read and included the inline column reader in 19.5% of stacks.
+  The 1,133 ASCII control samples included heap tuple deformation in
+  41.4% of stacks. Separately, subtracting measured GC CPU from the
+  original 20,000-row samples gives a diagnostic bytea ratio of 2.85×
+  and leaves the branch at 3.20×. The acceptance ratios still include
+  GC. The larger profiles are under
+  `/var/tmp/pg-lisp-p12-branch-and-bytea-deep-profile.yCTBKY/`.
+  A bounded PL/pgSQL cell workspace trial reused cells only within a
+  SELECT slice. In 56 alternating pairs across separately built images,
+  allocation fell 15.2–35.5% for all five procedural cases. Median
+  paired CPU changed by −2.0% to +1.8%. Peak RSS fell 1.3–3.4%,
+  including 1.3–2.0% in the unchanged SQL controls, so only part of
+  the RSS difference can be attributed to cell reuse. REPL checks
+  covered scope shadowing, initializer failure, overflow and reentrant
+  set-result delivery. A first runtime-redefinition comparison changed
+  ready RSS and GC timing and was superseded by the two-image run.
+  Logs are under `/var/tmp/pg-lisp-p12-plpgsql-variable-pool-built-ab.QiBM7L/`.
+  Inlining cell checkout and declaring the bounded cursor a fixnum
+  brought procedural CPU down 1.2–8.0% across the same five cases.
+  The allocation reductions held. Current peak RSS fell 0.4–2.1%,
+  including 0.5–0.7% in the SQL controls, and SQL control CPU changed
+  by −2.0% to +3.3%. A paired prepared binary fixture matched C for
+  recursive scalar calls, a nested INOUT write-back, and an initializer
+  failure caught by an outer block. Logs are under
+  `/var/tmp/pg-lisp-p12-plpgsql-variable-pool-inline-ab.Yp3XJq/`.
+  Strict compilation, four focused Rove tests and 90 paired runs at
+  20,000 and 50,000 rows passed. Across the procedural cases, median
+  Lisp/C CPU was 2.30–3.09× at 20,000 rows and 2.42–3.77× at 50,000.
+  The branch was above the 3× target at both sizes. All nine cases
+  exceeded the peak RSS target at both sizes (4.03–5.39× C). The
+  20,000-row wide set CPU samples varied substantially on both
+  engines. The 50,000-row ASCII and bytea sets used 2.23× and 2.34×
+  C CPU. Logs are under
+  `/var/tmp/pg-lisp-p12-plpgsql-variable-pool-qualified.9X0hv2/`.
+  The owned client suite passed all 189 executed scenarios on each
+  engine. This run used the existing startup-timeout deferral. The
+  focused declaration-scope Rove test also passed after applying the
+  formatter's indentation changes to the touched forms. Client logs
+  are under `/var/tmp/pg-lisp-p12-pool-client-parity.NdZIe8/`.
+  The post-pool warm profiles verified 120 executions each for the
+  branch and both WHILE widths at 200,000 rows. The synchronized
+  integer expression template lookup was on 12.8% of branch CPU
+  stacks, 10.4% of int4 WHILE stacks and 9.9% of int8 WHILE stacks.
+  Logs are under `/var/tmp/pg-lisp-p12-post-pool-routine-profile.7EZO1L/`.
+  A slice-local memo for the current shared template tables reduced
+  median paired CPU by 10.4–15.1% across the branch, both WHILE widths,
+  dynamic FOR and handled exceptions. Forty alternating pairs at
+  20,000 rows also covered both integer SQL controls and the 127-byte
+  ASCII set. Control CPU changed by −1.3% to +0.1%. Allocation and peak
+  RSS changed by less than 0.1% across the eight cases.
+  Logs are under `/var/tmp/pg-lisp-p12-plpgsql-variable-template-memo-ab.8zm16x/`.
+  Strict compilation, four focused Rove tests and 90 fresh pairs
+  passed. The five PL/pgSQL median CPU ratios were 2.04–2.78× C at
+  20,000 rows and 2.14–2.99× at 50,000. The branch measured 2.73×
+  and 2.99× respectively. Across the 18 combinations, only the cold
+  20,000-row bytea set exceeded 3× CPU, at 3.71×. Peak RSS remained
+  3.95–5.39× C. Reports are under
+  `/var/tmp/pg-lisp-p12-plpgsql-template-memo-qualified.rXyBu6/`.
+  The cold 20,000-row bytea run used 5.66 ms median CPU, including
+  1.30 ms of collection, and allocated 3.56 MiB. Subtracting per-sample
+  collection leaves 2.86× C diagnostically. At 50,000 rows, the scan
+  already uses scratch for clean misses. The measured routine
+  allocated 0.66 MiB and spent no median CPU in collection.
+  The final owned client comparison passed all 189 executed cases
+  per engine with the prior startup-timeout deferral. It archived
+  reports and removed the RAM workspace. Logs are under
+  `/var/tmp/pg-lisp-p12-template-client-parity.qZs7n8/`.
+  A regular-filesystem comparison ran five fresh pairs for int4, int8,
+  ASCII and bytea SQL sets at both 20,000 and 50,000 rows. The cold
+  20,000-row bytea miss reproduced at 3.53× C CPU. It allocated
+  3.56 MiB there and 0.66 MiB at 50,000 rows. The other seven CPU
+  ratios were 1.81–2.27× C, and peak RSS was 3.95–5.39× C. The runner
+  checked space on the regular-filesystem data device and used tmpfs
+  for its saved image. Logs are under
+  `/var/tmp/pg-lisp-p12-cold-cache-regular-disk.ANxUMU/`.
+  A retirement probe counted resident recyclable WAL page vectors before
+  the owner was drained, then checked the populated row count. The
+  20,000-row int4 and int8 loads retired 89 eligible heap vectors each.
+  The ASCII and bytea loads retired 409 each, enough to supply about
+  3.2 MiB of clean-read buffers. None were borrowed. The 50,000-row
+  narrow loads retired 222 each, while the two wide loads retired 508
+  each and accounted for 513 spilled references each. The 50,000-row
+  wide scans already bypass clean-cache admission on misses, so they
+  are retention and CPU controls for any reuse experiment. This probe
+  did not transfer pages or time the retirement hook. Logs are under
+  `/var/tmp/pg-lisp-p12-recyclable-page-inventory.Wvyw6g/`.
+  A disposable same-image overlay passed all results across 64 servers.
+  At 20,000 rows, clean misses consumed all 89 retired vectors for
+  each integer case and all 409 for each wide case. Cold allocation
+  fell 0.70 MiB for each integer width and 3.22–3.25 MiB for the
+  wide cases. Reads were unchanged, including two on each warm run.
+  Neither arm collected during the 20,000-row wide routine phase after
+  overlay compilation, so this run does not qualify the cold CPU miss.
+  At 50,000 rows the scratch scans consumed none of the 508 retained
+  vectors. The ASCII case moved a collection from the warm to the cold
+  run. The trial is evidence for reuse on clean misses, with an
+  outstanding retention problem for oversized publications. Logs are
+  under `/var/tmp/pg-lisp-p12-retired-buffer-handoff-ab.ESSN8v/`.
+  The capped handoff skipped publications larger than the available
+  clean cache. Across 64 runs on separately built images, cold
+  20,000-row wide results saved 3.14–3.17 MiB and cold narrow results
+  saved 0.70–0.73 MiB. Cold bytea CPU improved 26.1%, but collection
+  moved into the warm run. Its median cold-plus-warm CPU rose from
+  7.88 to 8.76 ms, and peak RSS rose 2.82 MiB. Cold ASCII CPU rose
+  4.6%. Physical read counts stayed the same throughout. The three
+  existing clean-cache Rove tests passed. The storage changes were
+  reverted. Logs are under
+  `/var/tmp/pg-lisp-p12-retired-buffer-capped-ab.FnFGWQ/`.
+
   After native scalar ranking was unified, three paired measurements
   for each of eight cases at 20,000 rows gave 2.31–3.10× C CPU for the
   source-loaded server. It peaked at 143.7–151.1 MiB, or 6.19–8.03× C.
@@ -7575,6 +7753,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   both engines (94 psql, 62 psycopg, and five psycopg2).
 - [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
+  The local owned comparison after the range-buffer and STRING_AGG
+  changes passed with psql 16.15, the pinned Python clients and
+  required parity. Each engine passed 182 scenarios and produced
+  seven expected diagnostics. The startup-timeout scenario used the
+  existing deferral. The checked-in workflow passed actionlint.
+  The run archived its reports and released its RAM workspace.
+  Logs are under `/var/tmp/pg-lisp-p12-p13-final-psql16-parity.oHpi6r/`.
   The local source-loaded matrix after procedural transaction control
   passed 188 scenarios per engine with psql 20devel and 181 scenarios
   plus seven expected diagnostics per engine with psql 16.15. The
@@ -7604,6 +7789,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   corrected wrapper excluded the deferred entry for psql 16. Logs
   are under `/var/tmp/pg-lisp-p13-index-clog-client-qualification.oNo3qa/`
   and `/var/tmp/pg-lisp-p13-index-clog-psql16.YwQLbo/`.
+  The continuous workflow now defers `startup_packet_timeout` through
+  the owned client runner's explicit option. Both reports record that
+  scenario under `deferred_scenarios`, and strict parity still checks
+  each executed scenario. The local workflow commands passed with
+  189 cases per engine on psql 20devel and 182 cases plus seven matched
+  diagnostics on psql 16.15. Actionlint passed. The runner archives
+  the Lisp server log before removing its disposable workspace after
+  success or test failure. A log archive failure leaves the workspace
+  available for inspection. Logs are under
+  `/var/tmp/pg-lisp-p13-client-workflow-defer.fbNDHe/`.
   Extended Parse, Bind and Execute support CREATE FUNCTION,
   CREATE OR REPLACE FUNCTION and DROP FUNCTION. The paired wire fixture
   checks NoData and command tags, visibility after Sync, rollback of
@@ -7885,6 +8080,112 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+  At 50,000 rows on the regular filesystem, all nine client cases
+  passed three fresh pairs at both 64 KiB and 4 MiB work_mem. Median
+  CPU was 2.45–5.90× C and peak RSS was 2.04–4.35× C. The 4 MiB
+  interleaved ASCII aggregate met both gates. The indexed ordered
+  bytea cases were the largest CPU misses at 5.59–5.90× C, and the
+  interleaved UTF-8 case took 3.70–4.22×. Before the client operation,
+  median Lisp peak RSS was already 103.3–122.1 MiB. The operation
+  added 0.23–0.38 MiB on the binary cursors and up to 11.30 MiB
+  on the ordered aggregate cases. The data device was space-checked,
+  and only the image and test artifacts used bounded tmpfs.
+  Logs are under `/var/tmp/pg-lisp-p13-client-regular-50000.6NzLjH/`.
+  A saved-image profile at 50,000 rows and 64 KiB verified each
+  indexed and interleaved aggregate during 32 CPU-profile and eight
+  allocation-profile executions. Heap deformation was on 22–32%
+  of indexed bytea CPU stacks. In indexed single-aggregate bytea,
+  B-tree leaf copies accounted for 40% of allocation samples and
+  tuple deformation's subsequences for 37%. The interleaved bytea
+  and UTF-8 cases spent 17–18% of CPU samples in the compact spill
+  value decoder. The decoder accounted for 53–54% of allocation
+  samples there. Logs are under
+  `/var/tmp/pg-lisp-p13-ordered-50000-profile.BdixWH/`.
+  Live SELECT range scans now reuse a private buffer across B-tree
+  leaves. Detaching a live scan borrows its current frame for the
+  first leaf and retains a separate decode buffer for later leaves.
+  At 50,000 rows, 48 pairs across separately built images saved
+  1.86–1.90 MiB on the indexed bytea variants and reduced CPU there
+  14.3–16.2% at both work_mem budgets. Peak RSS on those variants
+  fell 4.50–5.24 MiB. The binary and interleaved controls changed
+  by −4.3% to +2.1% CPU and by at most 0.03 MiB of allocation.
+  A failed detach also deletes its unpublished spool promptly, so
+  the original cursor can resume without holding extra temp quota.
+  The focused Rove fixture injected failure at the seal after the
+  detaching clone crossed leaf boundaries in both directions. It
+  verified that the spool file was removed, the group lease and
+  live leaf stayed intact, and the original resumed with the exact
+  remaining TIDs while reusing its buffer. A separate REPL check
+  interleaved two real range scans under one group lease and
+  verified distinct buffers and exact detached replay. Equality
+  and spool-only scans construct no leaf scratch cell.
+  Logs are under `/var/tmp/pg-lisp-p13-live-index-leaf-buffers-ab.fz69o0/`.
+  Strict compilation and all 108 paired client runs at 50,000 rows
+  passed with the range-only constructor and failed-spool cleanup.
+  Indexed shared and single bytea used 4.66–5.01× C CPU and
+  3.74–3.81× peak RSS. The indexed aggregate operation added
+  0.43–0.75 MiB to the pre-operation peak. Interleaved ASCII met
+  both 3× targets at both work_mem budgets. The portal lifecycle,
+  binary Bind and DataRow, and external TOAST checks passed.
+  Five physical Rove tests covered backward scans across a writer,
+  nested parking, survival of an inner detach after outer spool
+  failure, seal failure and interruption during stream acquisition.
+  The legacy interruption fixture now forwards the spool opener's
+  arguments so the test reaches the intended cancellation.
+  Logs are under `/var/tmp/pg-lisp-p13-live-index-leaf-buffers-qualified.bkQazj/`.
+  An isolated STRING_AGG transition probe compared 50,000 appends
+  with identical result bytes. Reserving the span once and copying
+  into the typed byte buffer used 0.60, 0.85 and 1.17 ms for 1-, 8-
+  and 15-byte inputs with a one-byte delimiter, against 1.21, 3.36
+  and 6.07 ms with the general transition. The typed loop regressed
+  at 127 bytes (7.22 vs. 4.30 ms), so the SQL trial kept the existing
+  large-input path. These are isolated transition timings.
+  The first SQL overlay ran 30 pairs across indexed and interleaved
+  bytea plus the two interleaved text controls. Bytea CPU changed by
+  −1.3% to +1.2% and allocation rose 0.06–0.13 MiB. The overlay
+  duplicated length work and changed when the buffer was grown,
+  so it stayed experimental. The wide-character transition showed
+  a similar isolated speedup at widths 1, 8 and 15, with a slowdown
+  at 127. A follow-up prototype leaves reallocation to the existing
+  push path. Its REPL checks matched both bytea and wide text at
+  widths 0, 1, 8, 15, 16 and 127, including NULL inputs and
+  delimiters. Logs are under
+  `/var/tmp/pg-lisp-p13-small-bytea-append-ab.XJ8j4o/`.
+  The reserved-capacity overlay passed another 30 SQL pairs. Across
+  the two budgets, the three bytea cases changed −4.2% to −0.1% CPU
+  and the interleaved text cases changed −0.9% to +0.9%. Allocation
+  stayed within 0.04 MiB, while peak RSS varied from −0.16 to
+  +5.82 MiB. The largest apparent CPU saving was the 4 MiB shared
+  bytea case. The one-byte SQL inputs still need wider holdouts to
+  establish a general benefit. Logs are under
+  `/var/tmp/pg-lisp-p13-small-reserved-span-ab.exNDFv/`.
+  The wider SQL sweep passed all 30 pairs. Indexed bytea CPU fell
+  9.1–11.0% at eight bytes and 15.3–15.4% at fifteen. Interleaved
+  wide text fell 0.6–13.5% across both widths and budgets. The
+  unchanged 127-byte control varied by 2.3–9.3% CPU and roughly
+  ±6 MiB peak RSS, so individual timing and RSS shifts still have
+  a noise floor. Allocation moved by less than 0.06 MiB throughout.
+  The production path uses typed copying only for short values in
+  already reserved space. Logs are under
+  `/var/tmp/pg-lisp-p13-short-span-width-literal-sweep.glVC7y/`.
+  The paired client qualification passed all 108 cases at 30,000
+  rows, the portal lifecycle fixture, binary Bind and DataRow, and
+  external TOAST. Indexed bytea CPU was 4.44–4.75× C. Interleaved
+  ASCII met the CPU and RSS targets at both work_mem settings.
+  Five focused Rove tests passed with the final fixnum declarations.
+  After loading the final helper into the saved test image, a further
+  24 paired binary cases matched C across both memory settings,
+  six input widths, NULL values and delimiters, FILTER and distinct
+  orderings. Logs are under
+  `/var/tmp/pg-lisp-p13-short-string-agg-qualified.KKK9rU/`.
+  An isolated UTF-8 trial decoded into a reused character buffer and
+  copied the exact result out. It matched valid two-, three- and
+  four-byte scalars and mixed strings at widths 1, 8, 15 and 127.
+  At one scalar per field, all three non-ASCII cases were slower
+  (1.27–1.76 ms versus 0.82–1.25 ms for 50,000 decodes). Larger
+  fields showed mixed changes depending on width and byte density.
+  This kept the existing exact-size allocation and light scalar
+  count in the production spill decoder.
   In a pinned profile of analyzed 50,000-row indexed binary cursors,
   copying unread TIDs during suspension accounted for 36.8% and 36.7%
   of allocation samples for int4 and int8. Most of those samples were
@@ -9726,6 +10027,146 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
          and 4.82–6.56× for the ordered bytea workloads. Peak RSS ratios
          were 3.07–4.39× across the matrix. Both 3× targets remain open.
          Logs are under `/var/tmp/pg-lisp-p13-packed-fetch-c-reference.dzTsWy/`.
+         An 84-run same-image trial called the existing STRING_AGG
+         transition directly while replaying sorted rows. It kept the
+         existing DISTINCT peer check and sort ownership. At 4 MiB,
+         aggregate CPU changed by 0.1–1.7% lower across bytea and text.
+         At 64 KiB, the indexed bytea case fell 3.1%, but interleaved
+         bytea and ASCII rose 1.1% and 2.3%, and short UTF-8 rose
+         28.6%. Cursor controls moved between −5.2% and +4.5%.
+         All result checks passed. The trial stayed out of production.
+         Logs are under `/var/tmp/pg-lisp-p13-direct-ordered-replay-ab.ZTNBHP/`.
+         The client benchmark now includes explicit ordered TEXT and
+         VARCHAR(127) holdouts with alternating values and exact result
+         checks. A paired run checked 108 client operations at 20,000
+         rows, using three fresh samples per engine, case and budget.
+         At 64 KiB, short UTF-8 TEXT used 4.29× C CPU and 4.43× peak
+         RSS, while ASCII VARCHAR(127) used 2.97× CPU and 3.19× peak
+         RSS. At 4 MiB those ratios were 2.43× and 4.40× for short
+         text and 2.51× and 2.85× for wide ASCII. Lisp allocation
+         for short text was 11.47 MiB at 64 KiB and 4.37 MiB at
+         4 MiB. Across the complete matrix, CPU ratios ranged from
+         2.43× to 4.73× and peak RSS from 2.85× to 4.43×.
+         Logs are under `/var/tmp/pg-lisp-p13-ordered-text-holdouts-qualified.tNgaBQ/`.
+         A disposable intermediate merge trial wrote each validated
+         compact frame directly from its source run's scratch buffer.
+         It still decoded every row for comparison, and retained the
+         existing writer for fallback frames. A forced REPL merge
+         checked 180 rows with repeated keys and compact and oversized
+         payloads, and released all temporary files. In 48 checked
+         runs at 30,000 rows, each 64 KiB ordered aggregate trial
+         copied 30,000 compact frames. The cursor controls and all
+         4 MiB trials copied none. At 64 KiB, interleaved bytea and
+         ASCII used 2.2% and 3.6% less CPU, respectively. Short UTF-8
+         used 3.8% more, and allocation stayed within 0.04 MiB in all
+         cases. The raw copy stayed experimental. Logs are under
+         `/var/tmp/pg-lisp-p13-raw-sort-run-copy-ab.NhA3Qo/`.
+         The sort merge now shares one decode buffer across its input
+         runs. Each heap entry keeps the decoded owned item and its
+         input stream. A forced merge retained 180 mixed text and
+         bytea rows, including oversized fallback records, and
+         verified exact stable order and temporary-file cleanup.
+         Across 72 alternating runs at 30,000 rows, the 64 KiB
+         interleaved bytea, ASCII and short UTF-8 aggregates saved
+         0.42, 0.60 and 0.37 MiB of allocation. Their median CPU
+         changed −5.9%, −2.1% and +0.4%, respectively. At 4 MiB,
+         aggregate CPU changed −0.2% to −2.8% with at most 0.04 MiB
+         saved. The 4 MiB cursor timings varied widely despite flat
+         allocation. Logs are under
+         `/var/tmp/pg-lisp-p13-shared-sort-read-buffer-ab.FbLLCc/`.
+         Strict compilation, seven Rove tests and paired binary wire
+         checks passed. The production implementation passed all 108
+         client checks at 64 KiB and 4 MiB against C. Across the 18
+         case and budget combinations, median CPU ranged from 2.39× to
+         4.48× C and median peak RSS ranged from 2.82× to 4.39× C.
+         Logs are under
+         `/var/tmp/pg-lisp-p13-shared-sort-read-buffer-qualified.zGLUEg/`.
+         A 128-input fan-in trial at 64 KiB removed one intermediate
+         pass from the 30,000-row interleaved bytea and short UTF-8
+         cases. Direct REPL counts were 115 and 96 initial runs.
+         Wide ASCII started with 327 runs and still needed an
+         intermediate pass at the effective fan-in of 92.
+         In 72 checked SQL runs, bytea and short UTF-8 used 22.3%
+         and 23.9% less median CPU at 64 KiB and allocated about
+         4.62 MiB less each. ASCII used 2.5% more CPU with essentially
+         flat allocation. The larger cap stays experimental. An
+         SBCL bivalent input stream allocates a 32 KiB read buffer,
+         and each Lisp run opens its own descriptor. C's logical
+         tapes share a buffered file and budget prereads by merge order.
+         Logs are under `/var/tmp/pg-lisp-p13-sort-fanin-ab.nhpSRI/`.
+         A disposable reader adapted the existing spill-stream
+         machinery to compact binary frames and UTF-8 fallback
+         records with a 4 KiB input buffer per run. A file-backed
+         REPL test checked stable order and mixed compact and
+         oversized text. In 72 checked SQL runs, keeping fan-in at
+         32 increased median CPU by 5.2–12.0% and allocation by
+         1.96–2.14 MiB across the 64 KiB ordered aggregates.
+         Pairing the reader with cap 128 recovered gains at 64 KiB,
+         but the 4 MiB ordered cases still used 8.0–23.2% more CPU
+         in the two reader modes. Both modes stayed experimental.
+         Logs are under `/var/tmp/pg-lisp-p13-bounded-sort-input-ab.vhkwAF/`.
+         A follow-up called the narrow reader's compact-frame
+         operations directly. In the REPL, reading 30,000 raw frames
+         used about 0.48 ms with the bounded reader and 0.85 ms with
+         the native stream, with zero measured allocation in either
+         path. Reading and decoding took 3.82 ms and 4.35 ms with
+         about 4.8 MB allocated in each. The 72-run SQL comparison
+         still measured 5.2–32.5% higher CPU and roughly 1.6 MiB
+         more allocation on 4 MiB ordered workloads. Cap 128 used
+         6.8–9.1% less CPU for all three 64 KiB ordered workloads.
+         The direct reader also stayed experimental. Logs are under
+         `/var/tmp/pg-lisp-p13-direct-bounded-sort-input-ab.Mwl22U/`.
+         The production merge closes each exhausted input during
+         iteration. In a REPL probe with three one-row runs,
+         tracked input streams fell from three to zero across the
+         pulls. Previously all three stayed open until teardown.
+         The Rove regression checks stream retirement with both
+         merged and carried runs and leaves file deletion to the
+         existing ownership teardown. A separately injected EOF
+         close failure propagated and the teardown reclaimed all
+         stream registrations and temporary files.
+         Strict compilation, seven Rove tests, the live portal
+         lifecycle test, binary parity and all 108 paired client
+         checks passed. Median CPU remained 2.57–4.85× C and
+         peak RSS 2.56–4.11× C across both memory budgets.
+         Logs are under
+         `/var/tmp/pg-lisp-p13-sort-close-exhausted-qualified.xB9cml/`.
+         The final merge now removes exhausted runs and releases
+         their temp-file quota before returning the next row.
+         Intermediate merges still leave deletion to the writer
+         after its output closes. In the three-run REPL check,
+         live files fell from three to zero along with the open
+         streams. The Rove case checks file quota entries while
+         consuming both carried and merged runs.
+         An injected unlink failure retained the file and charge
+         until close retried it. Strict compilation, seven Rove
+         tests, the live portal lifecycle test, binary parity and
+         108 paired client checks passed. Median CPU was 2.68–4.95×
+         C and peak RSS was 2.52–4.08× C. The 64 KiB ordered ASCII
+         case used 2.96× CPU and 2.88× peak RSS. Logs are under
+         `/var/tmp/pg-lisp-p13-sort-release-exhausted-qualified.bexXj9/`.
+         The bounded intermediate pass now merges only enough runs
+         to reach the final fan-in when possible. Runs outside the
+         selected groups carry forward as existing files, and the
+         per-merge input bound stays 32. The REPL checked 4,077
+         combinations of run count and fan-in. A file-backed check
+         preserved equal-key sequence order and removed all runs
+         when the final reader closed.
+         Across 72 alternating SQL runs with 30,000 rows, 64 KiB
+         interleaved bytea, ASCII and short UTF-8 CPU fell 11.6%,
+         11.5% and 8.0%, with allocation down 1.16, 1.52 and
+         1.40 MiB, respectively. Their median peak RSS rose no more
+         than 0.14 MiB. The 4 MiB short-text CPU readings were noisy
+         with flat allocation. The matching REPL shape made two
+         initial runs at 4 MiB, below the intermediate-pass threshold.
+         Logs are under `/var/tmp/pg-lisp-p13-partial-sort-merge-ab.2IGd3T/`.
+         The updated source passed strict compilation, eight focused
+         Rove tests, paired binary checks and 108 paired client
+         checks at 30,000 rows. Median CPU was 2.57–4.99× C and
+         peak RSS was 2.56–4.15× C. At 64 KiB the ordered ASCII
+         case used 2.77× C CPU and 2.92× peak RSS. Short UTF-8 used
+         3.99× CPU and 3.94× peak RSS. Logs are under
+         `/var/tmp/pg-lisp-p13-partial-sort-merge-qualified.CcIpU2/`.
 
          Saved-image profiles repeated each ordered bytea query 50 times
          for CPU and eight times for allocation at both work_mem budgets.
@@ -10330,6 +10771,72 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
 - [ ] Tune the shared lazy-vacuum path against C CPU, peak RSS and allocation.
+   At 12,000 rows on the regular filesystem, all six workloads and
+   both deletion layouts passed three fresh pairs each. First-FREEZE
+   CPU was 4.72–7.63× C. Adding cluster checkpoint CPU gave ratios
+   of 2.11–4.33×, with four of the twelve combinations within 3×.
+   Peak RSS was 1.10–4.39× C. External cases allocated 36.4–55.8 MiB
+   during first FREEZE, compared with 2.2–6.1 MiB for inline cases.
+   First-pass WAL was 0.33–1.38× C. All 36 repeat freezes wrote zero
+   Lisp WAL. The data device was space-checked before the runs and
+   the saved image was on tmpfs. Logs are under
+   `/var/tmp/pg-lisp-p14-freeze-regular-12000.dMXHoN/`.
+   A same-image trial sized the next maintenance page and contributor
+   maps from the preceding publication, capped at 2,048 entries.
+   Across 36 pairs, first-FREEZE allocation changed by less than
+   0.04 MiB in inline cases and fell 0.42–1.18 MiB in the external
+   cases. First-FREEZE CPU ranged from 5.4% lower to 10.4% higher.
+   Peak RSS rose as much as 7.21 MiB. All survivor checks passed,
+   paired first-pass WAL volumes matched, and all 72 repeats wrote
+   zero WAL. The sizing hint stayed experimental. Logs are under
+   `/var/tmp/pg-lisp-p14-wal-map-size-ab.IlMHGf/`.
+   A maintenance-map handoff detached the two empty maps from the
+   exact drained owner and reused them within the current heap scan.
+   Across 36 pairs, external allocations fell 0.79–1.77 MiB and
+   external first-FREEZE CPU fell 0.2–5.5%. Peak RSS rose 4.02 MiB
+   for alternating external text. Inline allocations changed by at
+   most 0.09 MiB and inline CPU changed by −4.0% to +25.0%. All paired
+   WAL volumes matched, survivor checks passed and all 72 repeats
+   wrote zero WAL. Logs are under
+   `/var/tmp/pg-lisp-p14-wal-map-reuse-ab.gP1VBq/`.
+   A second 36-pair trial permitted reuse only between publications
+   triggered by the dirty-page watermark. External allocations fell
+   0.69–1.64 MiB. Alternating bytea CPU fell 7.1%, middle external
+   text CPU rose 6.8%, and alternating external text peak RSS rose
+   11.66 MiB. WAL and result checks again matched. Neither map reuse
+   trial was adopted. Logs are under
+   `/var/tmp/pg-lisp-p14-wal-map-watermark-reuse-ab.lzID9G/`.
+   A REPL comparison for 100,000 dirty-page lookups, with one hit,
+   allocated 4,812,208 bytes for heap keys and zero after inlining
+   the existing key constructor and declaring the read-only key's
+   dynamic extent. A VM read handle did not show a corresponding
+   reduction from a dynamic-extent declaration.
+   The first 36-pair comparison of stack keys used independently
+   built images. External allocations fell 0.60–1.14 MiB. Both
+   external-bytea layouts used 6.6–6.7% less first-FREEZE CPU.
+   The two external-text layouts used 0.5–2.8% less CPU, while
+   alternating text peak RSS rose 7.07 MiB. Inline CPU changes
+   ranged from 10.0% lower to 12.9% higher. All WAL and survivor
+   checks matched, repeat WAL was zero, and twelve focused storage
+   Rove tests passed. Logs are under
+   `/var/tmp/pg-lisp-p14-lookup-key-built-ab.wJywwQ/`.
+   A same-image comparison confirmed external allocation savings
+   of 0.56–1.14 MiB and a 6.5–7.1% CPU improvement in external
+   bytea. Alternating int4 first-FREEZE CPU rose 29.5%, with a
+   collection in all three trial runs and none in the baseline.
+   The ownership review confirmed stack construction in both
+   compiled readers and found no escaping lookup key. The change
+   was reverted because the inline CPU regression reproduced.
+   WAL volumes matched and all 72 repeats wrote zero WAL. Logs are
+   under `/var/tmp/pg-lisp-p14-lookup-key-same-image.71n530/`.
+   Passing VACUUM's existing, released comparison handle to the
+   visibility-map read saved 0.11–0.29 MiB in external cases.
+   First-FREEZE CPU ranged from 0.6% lower to 4.0% higher there,
+   with no consistent CPU benefit in the inline controls. Peak
+   RSS changed by at most 1.09 MiB across the matrix. All 36 pairs
+   passed their result checks with matching WAL volumes, and all
+   72 repeats wrote zero WAL. This remained a disposable trial.
+   Logs are under `/var/tmp/pg-lisp-p14-vm-read-handle-ab.dqjEV8/`.
    A current-tree run without an intervening checkpoint measured both
    deletion layouts across six 6,000-row workloads, with three fresh
    samples per engine. First FREEZE process CPU was 5.26–23.53× C.
@@ -10398,6 +10905,67 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    trace to the existing visibility-fork PROBE-FILE in SMGR-READ-LOCKED.
    The earlier missing-fork cache trial below found inconsistent gains.
    Logs are under `/var/tmp/pg-lisp-p14-spilled-scratch-counts.r9enqA/`.
+   A fresh attribution pass after the prepared-path change confirmed
+   that the alternating workloads used the native probe for all 220
+   integer, 658 network, 3 ASCII, 10,132 external-text and 153
+   external-bytea misses per case. The corrected middle-layout runs
+   used the prepared probe for every miss, with three per inline case
+   and six per external case. All result checks passed. The first
+   harness left its middle-labeled runs on the default alternating
+   deletion layout. Use the separate middle archive for that layout.
+   In four alternating REPL pairs of 25,000 misses, the native path
+   used 5.75 ms median CPU and allocated zero bytes. The pathname
+   path used 53.51 ms and allocated about 21.4 MiB. On this evidence,
+   even removing all native misses would save roughly 2.3 ms of
+   the alternating external-text case's 133–141 ms timed CPU.
+   Logs are under `/var/tmp/pg-lisp-p14-vm-probe-fresh-attribution.lks6oO/`
+   and `/var/tmp/pg-lisp-p14-vm-probe-middle-attribution.6XStwT/`.
+   Fresh CPU profiles used two servers per workload and deletion
+   layout at 90,000 inline or 10,000 external rows. All 24 runs
+   checked survivors and complete freezing and wrote zero repeat
+   WAL. B-tree leaf validation and copying accounted for 17 of 59
+   int8 self samples. Read and write calls accounted for 27 of 109
+   external-text samples and 43 of 172 random-bytea samples.
+   The bytea CRC32C kernel accounted for 14 more. Page-field stores
+   also appeared in the narrow indexed profiles. A bounded native
+   32-bit store matched the current writer at all 8,189 valid byte
+   offsets in a page. In four alternating REPL pairs of 500,000
+   writes, median CPU fell from 5.55 ms to 1.19 ms in isolation.
+   Profiles are under
+   `/var/tmp/pg-lisp-p14-current-freeze-post-checkpoint-profile.ZGhtOr/`.
+   The native store also matched the byte writer in 196 unaligned,
+   terminal, out-of-range and non-simple-vector cases, including
+   values wider than 32 bits. In 36 alternating pairs with both
+   delete layouts checked, first-FREEZE median CPU fell in ten of
+   twelve combinations. Int4 fell 7.3–12.2%, network keys 2.1–8.0%,
+   ASCII 1.6–2.6%, and external text 4.8–9.4%. Int8 fell 7.0% on
+   alternating deletes and rose 5.5% on middle deletes. Random bytea
+   moved +1.5% and −8.1% respectively. Allocation was effectively
+   flat. No case's median peak rose during first FREEZE, but peak RSS
+   entering the operation rose 3.87–7.09 MiB on random bytea.
+   First-pass WAL volumes matched and all 72 repeats wrote zero WAL.
+   Logs are under `/var/tmp/pg-lisp-p14-packed-page-write-ab.w0S6EG/`.
+   The page writer uses the packed store on x86-64 when the whole
+   span is in a simple octet vector and the value fits in 32 bits.
+   The paired C run completed 360 phase measurements on the
+   production implementation. First-FREEZE CPU ranged from
+   3.01× to 7.40× C and cluster CPU through CHECKPOINT ranged from
+   1.18× to 3.65×. Peak RSS ranged from 1.76× to 4.80× C. All 36 Lisp
+   repeats wrote zero WAL. Strict compilation, six focused Rove
+   tests, five live vacuum and recovery fixtures, and paired binary
+   Bind and DataRow checks passed.
+   Logs are under `/var/tmp/pg-lisp-p14-packed-page-write-qualified.Bof8kY/`.
+   Separate 16-bit native load and store trials matched the existing
+   accessors at all 8,191 valid byte offsets. In four alternating
+   REPL pairs of 500,000 operations, the load changed from 1.32 ms to
+   1.26 ms and the store from 2.97 ms to 1.08 ms. The 108-run vacuum
+   comparison used both deletion layouts and three fresh servers per
+   variant and case. The load variant ranged from 12.6% lower to
+   35.4% higher first-FREEZE CPU. The store ranged from 15.0% lower to
+   10.6% higher. Allocation was flat. First-pass WAL volumes matched
+   within each case and layout, and all 108 repeats wrote zero WAL.
+   Both variants stayed experimental. Logs are under
+   `/var/tmp/pg-lisp-p14-packed-page-u16-ab.QEWibr/`.
    A call-count pass observed 10,132 missing visibility-fork reads for
    alternating external text, versus 6 for its middle-delete layout.
    All other combinations ranged from 3 to 658 missing reads. The
@@ -10518,6 +11086,13 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
     CRC32C calls. Random bytea had 30 samples, including five reads
     and three CRC32C calls. Logs are under
     `/var/tmp/pg-lisp-p14-current-freeze-profile.TU5UWS/`.
+    A harness audit found that the disposable page-zero, index-pool,
+    clean-read witness and heap-reap-window comparisons below relied on
+    the helper's default deletion layout. Their middle-labeled samples
+    repeated alternating deletes. The reported samples still measure
+    alternating workloads. The paired C runs passed the layout through
+    the CLI and cover both layouts. The benchmark helper now requires
+    direct callers to supply the layout explicitly.
     A disposable leaf-rebuild trial validated and checked membership
     in one walk, copying survivors after the first deletion. It
     matched 288 byte-for-byte leaf cases, kept the source unchanged,
@@ -10575,6 +11150,16 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
     first-pass WAL byte counts matched and every repeat wrote zero
     WAL. Logs are under
     `/var/tmp/pg-lisp-p14-index-pool-final-ab.ixG0lv/`.
+    A fresh 72-run A/B supplied both layouts explicitly. The existing
+    pool saved 0.26–1.77 MiB in each indexed workload and layout.
+    ASCII allocation stayed flat. Int4 first-FREEZE CPU fell
+    0.4–3.3%, int8 fell 2.9–10.8%, and middle-layout network fell
+    10.3%. Alternating network rose 58.4% in a noisy cell with
+    elapsed times spanning 7.5–34.0 ms across six samples. The
+    unchanged ASCII control moved −5.5% and +5.3%. All first-pass
+    WAL volumes matched within case and layout, and all 72 repeats
+    wrote zero WAL. Both CLI layout smoke runs passed against C.
+    Logs are under `/var/tmp/pg-lisp-p14-index-pool-layout-recheck.FI5fDt/`.
     A fresh paired comparison covered 360 phases and all 36 Lisp
     repeats wrote zero WAL. First-FREEZE CPU was 3.13–7.06× C and
     cluster CPU through CHECKPOINT was 1.19–3.66× C. Peak RSS
@@ -10582,8 +11167,8 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
     five live VACUUM and recovery checks, and the paired binary wire
     suite passed. Logs are under
     `/var/tmp/pg-lisp-p14-index-pool-qualified.R51VUt/`.
-    A physical-read probe counted publication checks in all twelve
-    checkpointed case/layout combinations. The existing clean-read
+    A physical-read probe counted publication checks in two runs
+    of each of the six checkpointed alternating cases. The existing clean-read
     witness succeeded for every check, from 54 per indexed integer
     run to 9,090 per random-bytea run. No compare handle was acquired
     and no physical compare read was issued. All result checks passed
@@ -10600,10 +11185,10 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
     Logs are under `/var/tmp/pg-lisp-p14-index-reap-window-ab.SCX6Sz/`.
     Across 72 regular-filesystem runs at 12,000 rows, read byte counts
     and first-pass WAL matched, and all repeats wrote zero WAL.
-    Alternating random bytea issued 77 fewer first-FREEZE
+    In one alternating random-bytea group first-FREEZE issued 77 fewer
     reads, but median CPU rose 7.0% and elapsed time rose from 1.07
-    to 4.74 seconds across three samples per arm. The middle-delete
-    random-bytea case rose 8.6% in CPU and 13.8% in elapsed time.
+    to 4.74 seconds across three samples per arm. In the other alternating
+    group, CPU rose 8.6% and elapsed time rose 13.8%.
     The prototype stayed
     out of production because the read-call savings did not give a
     consistent end-to-end gain. Logs are under

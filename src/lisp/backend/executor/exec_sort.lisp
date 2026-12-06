@@ -57,10 +57,13 @@ across runs, while preserving the order of equal keys."
 
 (defun make-query-sort-merge-iterator (runs order &key delete-runs-p)
   "Pull stable sort items from runs, keeping one decoded item per input.
-The iterator closes its input streams. DELETE-RUNS-P also removes the run files
-when the reader closes, including after an early stop."
+Each decoded item owns its payload, so the iterator shares one decode buffer.
+The iterator closes inputs at EOF and closes any active inputs on teardown.
+DELETE-RUNS-P also releases exhausted run files and removes the remaining
+runs at teardown, including after an early stop."
   (let ((heap (make-array (length runs)))
         (streams nil)
+        (buffer nil)
         (count 0)
         (initialized nil))
     (labels ((less-p (left right)
@@ -77,26 +80,38 @@ when the reader closes, including after an early stop."
                        do (setf (aref heap position) (aref heap child)
                                 position child))
                  (setf (aref heap position) entry)))
+             (retire-input (input)
+               (let ((path (and delete-runs-p (query-temp-owned-stream-pathname input))))
+                 (finish-query-temp-stream input t)
+                 (setf streams (delete input streams :test #'eq :count 1))
+                 (when path
+                   (delete-query-temp-file path)
+                   ;; A failed unlink keeps the path for teardown to retry.
+                   (unless (member path *query-temp-files* :test #'equal)
+                     (setf runs (remove path runs :test #'equal :count 1))))))
              (initialize ()
+               (setf buffer (make-query-sort-spill-buffer))
                (dolist (path runs)
                  (let ((input (sb-sys:without-interrupts
                                 (let ((stream (open-query-temp-input path t)))
                                   (push stream streams)
-                                  stream)))
-                       (buffer (make-query-sort-spill-buffer)))
+                                  stream))))
                    (let ((item (read-query-sort-spill-item input buffer)))
-                     (unless (eq item +query-spill-eof+)
-                       (setf (aref heap count) (list item input buffer))
-                       (incf count)))))
+                     (if (eq item +query-spill-eof+)
+                         (retire-input input)
+                         (progn
+                           (setf (aref heap count) (cons item input))
+                           (incf count))))))
                (loop for position downfrom (1- (floor count 2)) to 0
                      do (sift-down position))
                (setf initialized t))
              (advance ()
                (when (plusp count)
                  (let* ((entry (aref heap 0))
-                        (next (read-query-sort-spill-item (second entry) (third entry))))
+                        (next (read-query-sort-spill-item (cdr entry) buffer)))
                    (if (eq next +query-spill-eof+)
                        (progn
+                         (retire-input (cdr entry))
                          (decf count)
                          (setf (aref heap 0) (aref heap count)
                                (aref heap count) nil))
@@ -161,12 +176,18 @@ when the reader closes, including after an early stop."
     merged))
 
 (defun merge-query-sort-run-pass (runs order fan-in register-run)
-  (loop while runs
-        for group = (loop repeat fan-in
-                          while runs collect (pop runs))
-        collect (if (endp (cdr group))
-                    (car group)
-                    (merge-query-sort-runs group order register-run))))
+  "Reduce RUNS to the final fan-in or by one full pass when more are needed.
+Carry runs that do not need merging forward without rewriting their records."
+  (let* ((count (length runs))
+         (target (max fan-in (ceiling count fan-in)))
+         (reductions-left (- count target))
+         (merged
+           (loop while (plusp reductions-left)
+                 for width = (min fan-in (1+ reductions-left))
+                 for group = (loop repeat width collect (pop runs))
+                 collect (merge-query-sort-runs group order register-run)
+                 do (decf reductions-left (1- width)))))
+    (nconc merged runs)))
 
 (declaim (inline sql-grouping-value-equal-p))
 

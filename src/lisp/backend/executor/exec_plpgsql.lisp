@@ -67,21 +67,38 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (defparameter *plpgsql-condition-expression-templates*
   (make-hash-table :test 'eq :weakness :key :synchronized t))
 
-(defun plpgsql-integer-expression-template (syntax boolean-p)
+(defun shared-plpgsql-integer-expression-template (cache syntax boolean-p)
   "Share typed syntax and its result type without retaining any invocation's variables."
-  (let ((cache (if boolean-p *plpgsql-condition-expression-templates*
-                   *plpgsql-value-expression-templates*)))
-    (multiple-value-bind (entry present-p) (gethash syntax cache)
-      (if present-p
-          entry
-          (setf (gethash syntax cache)
-                (multiple-value-bind (typed bindings names)
-                    (analyze-plpgsql-integer-expression syntax boolean-p)
-                  (when typed
-                    (list typed names (map 'vector #'plpgsql-variable-type bindings)
-                          (when (simple-routine-expression-p typed t)
-                            (make-simple-routine-expression-evaluator typed :vector))
-                          (expr-type typed)))))))))
+  (multiple-value-bind (entry present-p) (gethash syntax cache)
+    (if present-p
+        entry
+        (setf (gethash syntax cache)
+              (multiple-value-bind (typed bindings names)
+                  (analyze-plpgsql-integer-expression syntax boolean-p)
+                (when typed
+                  (list typed names (map 'vector #'plpgsql-variable-type bindings)
+                        (when (simple-routine-expression-p typed t)
+                          (make-simple-routine-expression-evaluator typed :vector))
+                        (expr-type typed))))))))
+
+(defvar *select-plpgsql-template-cache* nil
+  "Typed templates used by the current SELECT slice, initialized on first lookup.")
+(defun plpgsql-integer-expression-template (syntax boolean-p)
+  "Reuse typed templates within one SELECT slice without taking the shared table lock."
+  (let* ((cache (if boolean-p *plpgsql-condition-expression-templates*
+                    *plpgsql-value-expression-templates*))
+         (local (if (eq *select-plpgsql-template-cache* :pending)
+                    (setf *select-plpgsql-template-cache* (make-hash-table :test 'eq :size 8))
+                    *select-plpgsql-template-cache*))
+         (entry (and local (gethash syntax local))))
+    ;; Table identity distinguishes condition and value templates and invalidates
+    ;; entries after table replacement, including cached NIL templates.
+    (if (eq cache (car entry))
+        (cdr entry)
+        (let ((template (shared-plpgsql-integer-expression-template cache syntax boolean-p)))
+          (when (and local (or entry (< (hash-table-count local) 64)))
+            (setf (gethash syntax local) (cons cache template)))
+          template))))
 
 (defun plpgsql-template-bindings (names types &optional read-values-p output)
   "Rebind parameters in OUTPUT, or allocate an owned vector for a cached plan."
@@ -243,6 +260,51 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (setf (plpgsql-variable-value variable) coerced)
     (when slot (setf (svref *plpgsql-argument-values* slot) coerced))))
 
+(defvar *plpgsql-variable-pool* nil
+  "Cell workspace for the current SELECT slice, initialized on its first PL/pgSQL call.")
+(defvar *plpgsql-variable-pool-position* 0)
+(declaim (type fixnum *plpgsql-variable-pool-position*))
+(defun release-plpgsql-variables (start)
+  (declare (type fixnum start))
+  (let ((pool *plpgsql-variable-pool*))
+    (loop for index of-type fixnum from start below *plpgsql-variable-pool-position*
+          do (setf (plpgsql-variable-value (svref pool index)) nil))
+    (setf *plpgsql-variable-pool-position* start)))
+
+(defmacro with-plpgsql-variable-pool-scope (&body body)
+  "Keep cells live through nested execution, including nonlocal exits."
+  (let ((start (gensym "START")))
+    `(let ((,start *plpgsql-variable-pool-position*))
+       (when (eq *plpgsql-variable-pool* :pending)
+         (setf *plpgsql-variable-pool* (make-array 32 :initial-element nil)))
+       (unwind-protect (progn ,@body)
+         (when (< ,start *plpgsql-variable-pool-position*)
+           (release-plpgsql-variables ,start))))))
+
+(declaim (inline borrow-plpgsql-variable))
+
+(defun borrow-plpgsql-variable (&key name qualifier type typmod value collation-oid
+                                  argument-slot positional-name)
+  (let ((pool *plpgsql-variable-pool*)
+        (position *plpgsql-variable-pool-position*))
+    (if (and pool (< position (length (the simple-vector pool))))
+        (let ((cell (or (svref pool position)
+                        (setf (svref pool position) (make-plpgsql-variable)))))
+          (setf (plpgsql-variable-name cell) name
+                (plpgsql-variable-qualifier cell) qualifier
+                (plpgsql-variable-type cell) type
+                (plpgsql-variable-typmod cell) typmod
+                (plpgsql-variable-value cell) value
+                (plpgsql-variable-collation-oid cell) collation-oid
+                (plpgsql-variable-argument-slot cell) argument-slot
+                (plpgsql-variable-positional-name cell) positional-name
+                (plpgsql-variable-constant-p cell) nil)
+          (incf *plpgsql-variable-pool-position*)
+          cell)
+        (make-plpgsql-variable :name name :qualifier qualifier :type type
+                               :typmod typmod :value value :collation-oid collation-oid
+                               :argument-slot argument-slot :positional-name positional-name))))
+
 (defun initialize-plpgsql-block-variables (declarations qualifier)
   (let ((names nil))
     (dolist (declaration declarations)
@@ -250,9 +312,9 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
         (when (member name names :test #'equal)
           (ereport "42601" "duplicate declaration of variable \"~a\"" name))
         (push name names)
-        (let ((variable (make-plpgsql-variable :name name :qualifier qualifier
-                                               :type type :typmod typmod :value +null+
-                                               :collation-oid collation)))
+        (let ((variable (borrow-plpgsql-variable :name name :qualifier qualifier
+                                                 :type type :typmod typmod :value +null+
+                                                 :collation-oid collation)))
           (when default
             (multiple-value-bind (value source) (eval-plpgsql-expression default)
               (assign-plpgsql-variable variable value source)))
@@ -732,14 +794,15 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
   (if name (acons name tag *plpgsql-control-labels*) *plpgsql-control-labels*))
 
 (defun execute-plpgsql-scoped-block (stream ast)
-  (let ((*plpgsql-variables* *plpgsql-variables*)
-        (label (getf ast :label)))
-    (initialize-plpgsql-block-variables (getf ast :declarations) label)
-    (if label
-        (let* ((tag (cons nil nil))
-               (*plpgsql-control-labels* (extend-plpgsql-control-labels label tag)))
-          (catch tag (execute-plpgsql-block-body stream ast)))
-        (execute-plpgsql-block-body stream ast))))
+  (with-plpgsql-variable-pool-scope
+    (let ((*plpgsql-variables* *plpgsql-variables*)
+          (label (getf ast :label)))
+      (initialize-plpgsql-block-variables (getf ast :declarations) label)
+      (if label
+          (let* ((tag (cons nil nil))
+                 (*plpgsql-control-labels* (extend-plpgsql-control-labels label tag)))
+            (catch tag (execute-plpgsql-block-body stream ast)))
+          (execute-plpgsql-block-body stream ast)))))
 
 (defmacro with-plpgsql-loop-context ((label) &body body)
   "Give loop control a fresh target and keep cached expressions in their lexical scope."
@@ -1038,71 +1101,72 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 
 (defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields)
   "Execute a validated block with a fresh procedural frame."
-  (let* ((qualifier (plpgsql-invocation-label routine))
-         (exit-tag (cons nil nil))
-         (*plpgsql-routine* routine)
-         (*plpgsql-result-receiver* receive)
-         (*plpgsql-expected-record-fields* expected-record-fields)
-         (*plpgsql-execution-p* t)
-         (*statement-nested-p* t)
-         (*plpgsql-found-variable*
-           (make-plpgsql-variable :name "found" :qualifier qualifier
-                                  :type :bool :typmod -1 :value nil))
-         (*plpgsql-exception* nil)
-         (*plpgsql-loop-tag* nil)
-         (*plpgsql-control-labels* (list (cons qualifier exit-tag)))
-         (*plpgsql-loop-expressions* nil)
-         ;; CATCH needs distinct object identity for each invocation.
-         (*plpgsql-return-tag* (cons nil nil))
-         (*sql-routine-parse-context* routine)
-         (*sql-routine-input-collation* input-collation)
-         (*query-parameter-types* (when routine (coerce (pg-routine-argument-types routine) 'vector)))
-         (*plpgsql-argument-values* (when routine (coerce arguments 'vector)))
-         (*query-parameter-values* *plpgsql-argument-values*)
-         (procedure-variables
-           (when (and routine (pg-routine-declared-outputs-p routine))
-             (plpgsql-procedure-variables routine qualifier *plpgsql-argument-values*)))
-         (*plpgsql-result-variables*
-           (if procedure-variables
-               (car procedure-variables)
-               (when routine
-                 (loop for (name type) in (pg-routine-result-fields routine)
-                       for position from (1+ (length (pg-routine-argument-types routine)))
-                       collect (make-plpgsql-variable :name name :qualifier qualifier
-                                                      :type type :typmod -1 :value +null+
-                                                      :positional-name (plpgsql-positional-name position))))))
-         (*plpgsql-variables*
-           (cons *plpgsql-found-variable*
-                 (if procedure-variables
-                     (cdr procedure-variables)
-                     (append *plpgsql-result-variables*
-                             (when routine
-                               (loop for name in (pg-routine-argument-names routine)
-                                     for type in (pg-routine-argument-types routine)
-                                     for slot from 0
-                                     collect (make-plpgsql-variable :name name :qualifier qualifier
-                                                                    :type type :typmod -1
-                                                                    :argument-slot slot
-                                                                    :positional-name (plpgsql-positional-name (1+ slot))
-                                                                    :value (svref *plpgsql-argument-values* slot)))))))))
+  (with-plpgsql-variable-pool-scope
+    (let* ((qualifier (plpgsql-invocation-label routine))
+           (exit-tag (cons nil nil))
+           (*plpgsql-routine* routine)
+           (*plpgsql-result-receiver* receive)
+           (*plpgsql-expected-record-fields* expected-record-fields)
+           (*plpgsql-execution-p* t)
+           (*statement-nested-p* t)
+           (*plpgsql-found-variable*
+             (borrow-plpgsql-variable :name "found" :qualifier qualifier
+                                      :type :bool :typmod -1 :value nil))
+           (*plpgsql-exception* nil)
+           (*plpgsql-loop-tag* nil)
+           (*plpgsql-control-labels* (list (cons qualifier exit-tag)))
+           (*plpgsql-loop-expressions* nil)
+           ;; CATCH needs distinct object identity for each invocation.
+           (*plpgsql-return-tag* (cons nil nil))
+           (*sql-routine-parse-context* routine)
+           (*sql-routine-input-collation* input-collation)
+           (*query-parameter-types* (when routine (coerce (pg-routine-argument-types routine) 'vector)))
+           (*plpgsql-argument-values* (when routine (coerce arguments 'vector)))
+           (*query-parameter-values* *plpgsql-argument-values*)
+           (procedure-variables
+             (when (and routine (pg-routine-declared-outputs-p routine))
+               (plpgsql-procedure-variables routine qualifier *plpgsql-argument-values*)))
+           (*plpgsql-result-variables*
+             (if procedure-variables
+                 (car procedure-variables)
+                 (when routine
+                   (loop for (name type) in (pg-routine-result-fields routine)
+                         for position from (1+ (length (pg-routine-argument-types routine)))
+                         collect (borrow-plpgsql-variable :name name :qualifier qualifier
+                                                          :type type :typmod -1 :value +null+
+                                                          :positional-name (plpgsql-positional-name position))))))
+           (*plpgsql-variables*
+             (cons *plpgsql-found-variable*
+                   (if procedure-variables
+                       (cdr procedure-variables)
+                       (append *plpgsql-result-variables*
+                               (when routine
+                                 (loop for name in (pg-routine-argument-names routine)
+                                       for type in (pg-routine-argument-types routine)
+                                       for slot from 0
+                                       collect (borrow-plpgsql-variable :name name :qualifier qualifier
+                                                                        :type type :typmod -1
+                                                                        :argument-slot slot
+                                                                        :positional-name (plpgsql-positional-name (1+ slot))
+                                                                        :value (svref *plpgsql-argument-values* slot)))))))))
 
-    (let ((result (catch *plpgsql-return-tag*
-                    (let ((completed (catch exit-tag
-                                       (execute-do-statement stream block)
-                                       t)))
-                      (when (or (and routine (not procedure-variables)
-                                  (not (pg-routine-procedure-p routine)) (not receive))
-                                (eq completed :do-exit))
-                        (ereport "2F005" "control reached end of function without RETURN"))))))
-      (if (and procedure-variables (not receive))
-          (if (or (pg-routine-procedure-p routine) (eq (pg-routine-result-type routine) :record))
-              (make-sql-record :fields (pg-routine-result-fields routine)
-                               :values (map 'vector
-                                            (lambda (variable)
-                                              (copy-subquery-value (plpgsql-variable-value variable)))
-                                            *plpgsql-result-variables*))
-              (copy-subquery-value (plpgsql-variable-value (first *plpgsql-result-variables*))))
-          result))))
+      (let ((result (catch *plpgsql-return-tag*
+                      (let ((completed (catch exit-tag
+                                         (execute-do-statement stream block)
+                                         t)))
+                        (when (or (and routine (not procedure-variables)
+                                       (not (pg-routine-procedure-p routine)) (not receive))
+                                  (eq completed :do-exit))
+                          (ereport "2F005" "control reached end of function without RETURN"))))))
+        (if (and procedure-variables (not receive))
+            (if (or (pg-routine-procedure-p routine) (eq (pg-routine-result-type routine) :record))
+                (make-sql-record :fields (pg-routine-result-fields routine)
+                                 :values (map 'vector
+                                              (lambda (variable)
+                                                (copy-subquery-value (plpgsql-variable-value variable)))
+                                              *plpgsql-result-variables*))
+                (copy-subquery-value (plpgsql-variable-value (first *plpgsql-result-variables*))))
+            result)))))
 
 (defun execute-inline-plpgsql (stream ast &optional atomic-p)
   "Execute an anonymous block and leave completion to its caller."

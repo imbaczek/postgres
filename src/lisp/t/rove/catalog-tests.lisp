@@ -104,6 +104,35 @@
                  END"))
             (pg-error (error) (pg-error-sqlstate error))))))
 
+(rove:deftest plpgsql-variable-pool-unwinds-declaration-scopes
+    (let ((*plpgsql-variable-pool* :pending)
+          (*plpgsql-variable-pool-position* 0)
+          (block (compile-do-source
+                  "DECLARE n integer := 4; BEGIN
+                   <<inner_block>>
+                   DECLARE n bigint := n + 1; BEGIN
+                     IF n <> 5 THEN RAISE 'wrong initializer binding'; END IF;
+                     EXIT inner_block;
+                   END;
+                   IF n <> 4 THEN RAISE 'outer binding was overwritten'; END IF;
+                 END"))
+          (failure (compile-do-source
+                    "DECLARE n integer := 0; BEGIN
+                     DECLARE inner_value integer := 1 / n; BEGIN NULL; END;
+                   END")))
+      (run-plpgsql-block nil block)
+      (let ((cell (svref *plpgsql-variable-pool* 2)))
+        (rove:ok (plpgsql-variable-p cell))
+        (rove:ok (equal "22012"
+                        (handler-case (run-plpgsql-block nil failure)
+                          (pg-error (error) (pg-error-sqlstate error)))))
+        (rove:ok (zerop *plpgsql-variable-pool-position*))
+        (rove:ok (every (lambda (variable)
+                          (or (null variable) (null (plpgsql-variable-value variable))))
+                        *plpgsql-variable-pool*))
+        (run-plpgsql-block nil block)
+        (rove:ok (eq cell (svref *plpgsql-variable-pool* 2))))))
+
 (rove:deftest plpgsql-loop-copy-reads-the-live-lexical-binding
   (let* ((outer (make-plpgsql-variable :name "source" :type :text :typmod -1 :value "outer"))
          (inner (make-plpgsql-variable :name "source" :type :int4 :typmod -1))
@@ -496,6 +525,29 @@
     (rove:ok (= 4 (run-plpgsql-block nil body routine '(2))))
     (rove:ok (= 2 (hash-table-count *plpgsql-value-expression-templates*)))
     (rove:ok (= 1 (hash-table-count *plpgsql-condition-expression-templates*)))))
+
+(rove:deftest select-plpgsql-template-cache-tracks-shared-table
+  (let* ((*plpgsql-value-expression-templates* (make-hash-table :test #'eq))
+         (*plpgsql-condition-expression-templates* (make-hash-table :test #'eq))
+         (*select-plpgsql-template-cache* :pending)
+         (syntax (list :synthetic))
+         (value-template (list :value))
+         (condition-template (list :condition)))
+    (setf (gethash syntax *plpgsql-value-expression-templates*) value-template
+          (gethash syntax *plpgsql-condition-expression-templates*) condition-template)
+    (rove:ok (eq value-template (plpgsql-integer-expression-template syntax nil)))
+    (let ((entry (gethash syntax *select-plpgsql-template-cache*)))
+      (rove:ok (eq *plpgsql-value-expression-templates* (car entry)))
+      (rove:ok (eq value-template (cdr entry))))
+    (rove:ok (eq condition-template (plpgsql-integer-expression-template syntax t)))
+    (rove:ok (eq value-template (plpgsql-integer-expression-template syntax nil)))
+    (let ((*plpgsql-value-expression-templates* (make-hash-table :test #'eq)))
+      (setf (gethash syntax *plpgsql-value-expression-templates*) nil)
+      (rove:ok (null (plpgsql-integer-expression-template syntax nil)))
+      (let ((entry (gethash syntax *select-plpgsql-template-cache*)))
+        (rove:ok (eq *plpgsql-value-expression-templates* (car entry)))
+        (rove:ok (null (cdr entry)))))
+    (rove:ok (eq value-template (plpgsql-integer-expression-template syntax nil)))))
 
 (rove:deftest stored-plpgsql-expression-templates-preserve-positional-aliases
   (let* ((routine (make-pg-routine :name "increment" :language :plpgsql

@@ -352,6 +352,84 @@
                             (close-aggregate-transition-states states)))))))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest sort-merge-pass-keeps-unneeded-runs
+  (let* ((directory (merge-pathnames (format nil "pg-partial-merge-~a/" (gensym))
+                                     (uiop:temporary-directory)))
+         (*query-temp-directory* directory)
+         (order (ordered-aggregate-sort-order (list :keys (list (list 0 :int4 nil))))))
+    (ensure-directories-exist directory)
+    (unwind-protect
+         (with-query-temp-files ()
+           (let* ((runs (loop for index from 3 downto 0
+                              collect (write-query-sort-run
+                                       (list (make-query-sort-item index nil (vector 7 index)))
+                                       order)))
+                  (untouched (nthcdr 2 runs))
+                  (merged (merge-query-sort-run-pass runs order 3 #'identity)))
+             (rove:ok (= (length merged) 3))
+             (rove:ok (equal (cdr merged) untouched))
+             (rove:ok (every #'probe-file untouched))
+             (rove:ok (notany #'probe-file (subseq runs 0 2)))
+             (let ((iterator (make-query-sort-merge-iterator merged order :delete-runs-p t)))
+               (unwind-protect
+                    (progn
+                      (rove:ok
+                       (equal
+                        (loop for (item present) = (multiple-value-list (sql-iterator-next iterator))
+                              while present
+                              collect (list (aref (query-sort-item-row item) 1)
+                                            (hash-table-count
+                                             (query-temp-quota-stream-paths *query-temp-quota*))
+                                            (hash-table-count
+                                             (query-temp-quota-file-sizes *query-temp-quota*))))
+                        '((0 3 3) (1 2 2) (2 1 1) (3 1 1))))
+                      (rove:ok (zerop (hash-table-count
+                                       (query-temp-quota-stream-paths *query-temp-quota*))))
+                      (rove:ok (zerop (hash-table-count
+                                       (query-temp-quota-file-sizes *query-temp-quota*)))))
+                 (close-sql-iterator iterator)))
+             (rove:ok (null (uiop:directory-files directory)))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest merging-sort-runs-owns-each-decoded-row
+  (let* ((directory (merge-pathnames (format nil "pg-sort-merge-~a/" (gensym))
+                                     (uiop:temporary-directory)))
+         (*query-temp-directory* directory)
+         (*query-sort-arena-limit-bytes* nil)
+         (sort (list :keys (list (list 1 :int4 nil))))
+         (rows (loop for index below 18
+                     for size = (if (zerop (mod index 3)) 4500 (+ 128 index))
+                     collect (vector (if (oddp index)
+                                         (make-array size :element-type '(unsigned-byte 8)
+                                                          :initial-element index)
+                                         (make-string size :initial-element (code-char (+ #x400 index))))
+                                     (mod index 3))))
+         (expected (stable-sort (copy-list rows) #'< :key (lambda (row) (aref row 1)))))
+    (ensure-directories-exist directory)
+    (unwind-protect
+         (progn
+           (with-query-temp-files ()
+             (let ((state (make-ordered-aggregate-state sort 128)))
+               (unwind-protect
+                    (progn
+                      (dolist (row rows) (append-ordered-aggregate-row state row))
+                      (rove:ok (> (length (query-sort-run-buffer-runs
+                                           (ordered-aggregate-transition-buffer state)))
+                                  2))
+                      (call-with-ordered-aggregate-input
+                       state sort
+                       (lambda (iterator order budget buffer)
+                         (declare (ignore order budget))
+                         (let ((actual
+                                 (loop
+                                   for (row present) = (multiple-value-list
+                                                        (next-ordered-aggregate-row iterator buffer))
+                                   while present collect row)))
+                           (rove:ok (equalp actual expected))))))
+                 (close-aggregate-transition-state state))))
+           (rove:ok (null (uiop:directory-files directory))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
 (rove:deftest continuous-percentile-interpolates-across-sorted-runs
   (let* ((directory (merge-pathnames (format nil "pg-percentile-cont-~a/" (gensym))
                                      (uiop:temporary-directory)))
@@ -575,6 +653,31 @@
       (append-string-aggregate-value delimiter-state (vector "first" ","))
       (append-string-aggregate-value delimiter-state (vector "last" "-🙂-"))
       (rove:ok (string= "first-🙂-last" (string-aggregate-transition-buffer delimiter-state))))))
+
+(rove:deftest short-string-aggregate-spans-preserve-growth-and-delimiters
+  (loop for type in '(:bytea :text)
+        for text-p = (eq type :text)
+        for element-type = (if text-p 'character '(unsigned-byte 8))
+        for value = (make-array 15 :element-type element-type
+                                :initial-element (if text-p #\猫 97))
+        for delimiter = (make-array 1 :element-type element-type
+                                    :initial-element (if text-p #\: 0))
+        for empty = (subseq value 0 0)
+        for large = (make-array 127 :element-type element-type
+                                :initial-element (if text-p #\月 98))
+        for state = (make-aggregate-transition-state (list :kind :string-agg :type type) 4096)
+        do (append-string-aggregate-value state (vector +null+ delimiter))
+           (append-string-aggregate-value state (vector value delimiter))
+           (dotimes (index 40)
+             (append-string-aggregate-value state (vector value delimiter)))
+           (append-string-aggregate-value state (vector empty delimiter))
+           (append-string-aggregate-value state (vector value +null+))
+           (append-string-aggregate-value state (vector large +null+))
+           (let* ((result (string-aggregate-transition-buffer state))
+                  (parts (append (list value)
+                                 (loop repeat 40 append (list delimiter value))
+                                 (list delimiter value large))))
+             (rove:ok (equalp result (apply #'concatenate 'vector parts))))))
 
 (rove:deftest aggregate-sort-uses-positional-argument-slots
   (flet ((sort-spec (sql)

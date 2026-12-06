@@ -888,8 +888,8 @@
          (unwind-protect
               (progn
                 (setf (symbol-function 'pg::open-query-temp-output)
-                      (lambda ()
-                        (multiple-value-bind (path opened) (funcall open)
+                      (lambda (&rest arguments)
+                        (multiple-value-bind (path opened) (apply open arguments)
                           (setf stream opened)
                           (sb-thread:interrupt-thread
                            sb-thread:*current-thread*

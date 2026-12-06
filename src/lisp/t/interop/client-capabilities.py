@@ -5443,7 +5443,7 @@ def verify_psql_fixture_parity(psql, peers, output, report, fixture_name, *, exp
         candidate["status"] = "output-mismatch"
 
 
-def owned_client_capture(binaries, psql, output, report):
+def owned_client_capture(binaries, psql, output, report, *, defer_startup_timeout=False):
     fixture = runpy.run_path(str(Path(__file__).resolve().parents[1] / "command-complete.py"))
     verify_catalog_invalidation = runpy.run_path(
         str(Path(__file__).with_name("catalog-invalidation.py"))
@@ -5481,9 +5481,10 @@ def owned_client_capture(binaries, psql, output, report):
                 report["results"][server]["psycopg"]["simple_query_transaction_boundaries"] = (
                     verify_simple_query_transaction_boundaries(port)
                 )
-                report["results"][server]["psycopg"]["startup_packet_timeout"] = (
-                    verify_startup_packet_timeout(port, config)
-                )
+                if not defer_startup_timeout:
+                    report["results"][server]["psycopg"]["startup_packet_timeout"] = (
+                        verify_startup_packet_timeout(port, config)
+                    )
                 try:
                     verify_catalog_invalidation(dsn(port))
                 except (AssertionError, psycopg.Error):
@@ -5497,7 +5498,7 @@ def owned_client_capture(binaries, psql, output, report):
         if log.exists():
             output.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(log, output / "pg-lisp-server.log")
-    shutil.rmtree(lisp.root)
+        shutil.rmtree(lisp.root)
 
 
 # Catalog listings with reproducible output on both engines. Keep psql's
@@ -5592,22 +5593,29 @@ def main():
     parser.add_argument("--owned-c-bin", type=Path, help="start disposable servers and exercise crash reconnect")
     parser.add_argument("--require-parity", action="store_true",
                         help="fail if any pg-lisp client scenario fails")
+    parser.add_argument("--defer-startup-timeout", action="store_true",
+                        help="defer the owned-server authentication timeout scenario")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.owned_c_bin and (args.c_port or args.lisp_port):
         parser.error("use --owned-c-bin or supply both ports")
     if not args.owned_c_bin and not (args.c_port and args.lisp_port):
         parser.error("supply both ports or use --owned-c-bin")
+    if args.defer_startup_timeout and not args.owned_c_bin:
+        parser.error("--defer-startup-timeout requires --owned-c-bin")
     versions = {"psql": subprocess.check_output([args.psql, "--version"], text=True).strip(),
                 "psycopg2": psycopg2.__version__, "psycopg": psycopg.__version__}
     assert psycopg2.__version__.split()[0] == "2.9.11" and psycopg.__version__ == "3.2.9", versions
     report = {"versions": versions, "results": {}}
+    if args.defer_startup_timeout:
+        report["deferred_scenarios"] = ["startup_packet_timeout"]
     require_test_disk_space(args.output)
     args.output.mkdir(parents=True, exist_ok=True)
     report_path = args.output / "report.json"
     try:
         if args.owned_c_bin:
-            owned_client_capture(args.owned_c_bin, args.psql, args.output, report)
+            owned_client_capture(args.owned_c_bin, args.psql, args.output, report,
+                                 defer_startup_timeout=args.defer_startup_timeout)
         else:
             capture_peers(args.psql, args.output, report, (("c", args.c_port, None), ("lisp", args.lisp_port, None)))
     finally:

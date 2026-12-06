@@ -693,10 +693,12 @@
               (call-with-btree-relation-read-lease
                node
                (lambda (lease)
-                 (declare (ignore lease))
                  (dolist (backward '(nil t))
                    (let* ((cursor (open-btree-scan-cursor-unlocked node nil nil :backward-p backward))
-                          (first-tid (btree-scan-next-tid cursor))
+                          (scan (make-select-index-scan :cursor cursor :lease lease
+                                                        :borrowed-lease-p t))
+                          (live-scratch (select-index-scan-leaf-scratch scan))
+                          (first-tid (select-index-cursor-next-tid cursor live-scratch))
                           (frame (first (btree-scan-cursor-stack cursor)))
                           (page (btree-scan-frame-page frame))
                           (saved (copy-seq page))
@@ -706,6 +708,7 @@
                           (expected (loop for i from 1 below rows
                                           collect (if backward (- rows i 1) i))))
                      (rove:ok (eql (car first-tid) (if backward (1- rows) 0)))
+                     (rove:ok (eq page (car live-scratch)))
                      (rove:ok (equal expected
                                      (loop for tid = (btree-scan-next-tid clone scratch)
                                            while tid
@@ -716,9 +719,32 @@
                      (rove:ok (eq first-scratch-page (car scratch))
                               "subsequent leaves reuse the first scratch image")
                      (rove:ok (equalp saved page) "the original leaf image is still intact")
+                     (with-query-temp-files
+                       (let ((seal (symbol-function 'query-row-spool-seal))
+                             (failed-path nil))
+                         (unwind-protect
+                              (progn
+                                (setf (symbol-function 'query-row-spool-seal)
+                                      (lambda (spool)
+                                        (setf failed-path (query-row-spool-pathname spool))
+                                        (rove:ok (and failed-path (probe-file failed-path)))
+                                        (error "Injected detach seal failure")))
+                                (rove:ok (rove:signals (detach-select-index-scan scan) 'error))
+                                (rove:ok (and failed-path (not (probe-file failed-path)))))
+                           (setf (symbol-function 'query-row-spool-seal) seal)))
+                       (rove:ok (null *query-temp-files*))
+                       (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))))
+                     (rove:ok (and (eq cursor (select-index-scan-cursor scan))
+                                   (eq live-scratch (select-index-scan-leaf-scratch scan))
+                                   (eq lease (select-index-scan-lease scan))
+                                   (btree-read-lease-active-p lease)
+                                   (null (select-index-scan-spool scan))
+                                   (equalp saved page)))
                      (rove:ok (equal expected
-                                     (loop for tid = (btree-scan-next-tid cursor)
-                                           while tid collect (car tid)))))))))
+                                     (loop for tid = (select-index-cursor-next-tid cursor live-scratch)
+                                           while tid collect (car tid))))
+                     (rove:ok (and (eq page (car live-scratch))
+                                   (not (equalp saved page)))))))))
          (smgr-close-all)
          (btree-forget node))))))
 

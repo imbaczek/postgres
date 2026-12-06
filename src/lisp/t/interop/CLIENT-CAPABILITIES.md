@@ -373,6 +373,10 @@ python src/lisp/t/interop/client-capabilities.py \
 The output contains `report.json` and per-server logs. The psql logs include
 the generated SQL from `-E`, the psycopg2 logs contain the executed SQL exposed
 by the cursor, and the psycopg 3 logs contain libpq frontend/backend traces.
+The continuous workflow passes `--defer-startup-timeout` while authentication
+work is deferred. This owned-server option records `startup_packet_timeout`
+under `deferred_scenarios` in the report. Strict parity still applies to every
+executed scenario.
 The role membership run passed 181 scenarios per engine with each of
 psql 16.15 and 20devel. Each run covered 108 psql, 68 psycopg 3.2.9,
 and five psycopg2 2.9.11 scenarios. Both psql versions rendered

@@ -665,7 +665,8 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                  (progn
                    (unless (btree-read-lease-active-p (select-index-scan-lease scan))
                      (error "iterator index scan outlived its group lease"))
-                   (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan))))
+                   (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan)
+                                                            (select-index-scan-leaf-scratch scan))))
                      (if tid
                          (progn
                            (setf (svref tid-row 0) (car tid) (svref tid-row 1) (cdr tid))

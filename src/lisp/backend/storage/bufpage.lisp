@@ -106,6 +106,13 @@ both spans in bytes. Word equality is independent of byte order."
   v)
 
 (defun page-set-u32 (page off v)
+  #+x86-64
+  (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+             (typep off 'fixnum) (<= 0 off (- (length page) 4))
+             (typep v '(unsigned-byte 32)))
+    (sb-sys:with-pinned-objects (page)
+      (setf (sb-sys:sap-ref-32 (sb-sys:vector-sap page) off) v))
+    (return-from page-set-u32 v))
   (setf (aref page off) (logand v #xFF)
         (aref page (+ off 1)) (logand (ash v -8) #xFF)
         (aref page (+ off 2)) (logand (ash v -16) #xFF)

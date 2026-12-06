@@ -20,6 +20,10 @@ CURSOR_TEXT_PAYLOADS = {
 }
 MIXED_CURSOR_PREFIXES = ("a" * 112, "é" * 112, "猫" * 112, "🙂" * 112)
 ALTERNATING_BYTEA = ("bytea", r"CASE WHEN id % 2 = 0 THEN '\x61'::bytea ELSE '\x62'::bytea END")
+ORDERED_TEXT_CASES = {
+    "ordered_text_interleaved": ("text", "é", "月"),
+    "ordered_ascii127_interleaved": ("varchar(127)", "a" * 127, "z" * 127),
+}
 TYPES = {
     "cursor_int4": ("integer", "id"),
     "cursor_int8": ("bigint", "id::bigint"),
@@ -29,6 +33,10 @@ TYPES = {
 }
 DEFAULT_CASES = tuple(TYPES)
 TYPES["ordered_bytea_shared"] = ALTERNATING_BYTEA
+TYPES.update(
+    (case, (kind, f"CASE WHEN id % 2 = 0 THEN '{even}' ELSE '{odd}' END"))
+    for case, (kind, even, odd) in ORDERED_TEXT_CASES.items()
+)
 TYPES.update(
     (case, ("varchar(127)", f"'{payload}'"))
     for case, payload in CURSOR_TEXT_PAYLOADS.items()
@@ -83,8 +91,9 @@ def ordered_aggregate(connection, rows):
 
 
 def interleaved_aggregate(connection, expected):
+    delimiter = r"'\x00'::bytea" if isinstance(expected, bytes) else "':'"
     result = connection.execute(
-        r"SELECT string_agg(payload, '\x00'::bytea ORDER BY id % 31, id DESC) FROM client_probe",
+        f"SELECT string_agg(payload, {delimiter} ORDER BY id % 31, id DESC) FROM client_probe",
         prepare=True,
     ).fetchone()
     assert result == (expected,)
@@ -119,9 +128,13 @@ def benchmark(port, server, case, rows, sample, work_mem_kib, analyze=False, mea
                 measure("analyze", analyze_table)
             else:
                 analyze_table(connection)
-        if case == "ordered_bytea_interleaved":
+        if case == "ordered_bytea_interleaved" or case in ORDERED_TEXT_CASES:
             ordered_ids = sorted(range(rows), key=lambda index: (index % 31, -index))
-            expected = b"\0".join(b"b" if index % 2 else b"a" for index in ordered_ids)
+            if case in ORDERED_TEXT_CASES:
+                _, even, odd = ORDERED_TEXT_CASES[case]
+                expected = ":".join(odd if index % 2 else even for index in ordered_ids)
+            else:
+                expected = b"\0".join(b"b" if index % 2 else b"a" for index in ordered_ids)
             operation = partial(interleaved_aggregate, expected=expected)
         elif case == "ordered_bytea":
             operation = partial(ordered_aggregate, rows=rows)

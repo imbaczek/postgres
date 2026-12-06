@@ -233,6 +233,20 @@
       (rove:ok (equalp page fresh)))
     (rove:ok (= (aref backing 0) (aref backing (1+ +blcksz+)) 255))))
 
+(rove:deftest page-u32-writes-preserve-surrounding-bytes
+  (let* ((backing (make-array 10 :element-type '(unsigned-byte 8) :initial-element 99))
+         (displaced (make-array 8 :element-type '(unsigned-byte 8)
+                                :displaced-to backing :displaced-index-offset 1)))
+    (dolist (bytes (list (make-array 8 :element-type '(unsigned-byte 8) :initial-element 99)
+                         displaced))
+      (rove:ok (= (page-set-u32 bytes 1 #x01020304) #x01020304))
+      (rove:ok (equalp bytes #(99 4 3 2 1 99 99 99)))
+      (rove:ok (= (page-set-u32 bytes 4 #x89abcdef) #x89abcdef))
+      (rove:ok (equalp bytes #(99 4 3 2 #xef #xcd #xab #x89)))
+      (rove:ok (= (page-set-u32 bytes 4 #xabcdef0123) #xabcdef0123))
+      (rove:ok (equalp bytes #(99 4 3 2 #x23 #x01 #xef #xcd))))
+    (rove:ok (= (aref backing 0) (aref backing 9) 99))))
+
 (rove:deftest test-page-compaction
     (let ((p (page-init (make-page))))
       (dotimes (i 64)
