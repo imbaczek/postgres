@@ -1267,6 +1267,34 @@
                           (3,'b'::text,NULL::text,'/'::text),
                           (4,'c'::text,':'::text,'!'::text)) d(n,v,sep,alt)"))))
 
+(rove:deftest large-string-aggregate-snapshots-retain-previous-spans
+    (let* ((state (make-aggregate-transition-state '(:kind :string-agg :type :text) 65536))
+           (prefix (make-string +string-aggregate-span-elements+
+                                :element-type 'base-char :initial-element #\a))
+           (middle (make-string (1- +string-aggregate-span-elements+)
+                                :element-type 'base-char :initial-element #\b)))
+      (append-string-aggregate-value state (vector prefix ":"))
+      (let ((compact (string-aggregate-result state)))
+        (append-string-aggregate-value state (vector +null+ ":"))
+        (append-string-aggregate-value state (vector middle "|"))
+        (append-string-aggregate-value state (vector "猫" ":"))
+        (rove:ok (= 2 (length (string-aggregate-transition-previous-spans state))))
+        (let ((wide (string-aggregate-result state)))
+          (append-string-aggregate-value state (vector "x" +null+))
+          (rove:ok (string= compact prefix))
+          (rove:ok (string= wide (concatenate 'string prefix "|" middle ":猫")))
+          (rove:ok (string= (string-aggregate-result state)
+                            (concatenate 'string prefix "|" middle ":猫x"))))))
+  (let* ((state (make-aggregate-transition-state '(:kind :string-agg :type :bytea) 65536))
+         (prefix (make-array (1+ +string-aggregate-span-elements+) :element-type '(unsigned-byte 8)
+                                                                   :initial-element 7))
+         (delimiter (make-array 1 :element-type '(unsigned-byte 8) :initial-element 0))
+         (suffix (make-array 1 :element-type '(unsigned-byte 8) :initial-element 255)))
+    (append-string-aggregate-value state (vector prefix delimiter))
+    (append-string-aggregate-value state (vector suffix delimiter))
+    (rove:ok (equalp (string-aggregate-result state)
+                     (concatenate '(vector (unsigned-byte 8)) prefix delimiter suffix)))))
+
 (rove:deftest ungrouped-ordered-string-aggregate-preserves-filter-and-row-arguments
     (rove:ok
      (equalp (subquery-test-expected '(("b:a!c")))

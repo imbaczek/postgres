@@ -350,8 +350,13 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
                                                          :external-format :utf-8) out)))
       (write-char #\] out))))
 
+(defconstant +string-aggregate-span-elements+ (* 512 1024))
+
 (defstruct string-aggregate-transition
   buffer
+  ;; Completed buffers are immutable and newest first. The current buffer
+  ;; stays wide after any span has needed non-base characters.
+  previous-spans
   seen-p)
 
 (defun copy-string-aggregate-base-span (target source start)
@@ -403,7 +408,8 @@ The transition owns BUFFER as a non-displaced adjustable vector."
     (setf (fill-pointer buffer) end)))
 
 (defun append-string-aggregate-value (state pair)
-  "Append a STRING_AGG input, widening an ASCII transition only when needed."
+  "Append a STRING_AGG input, widening an ASCII transition only when needed.
+Keep completed spans so a large result does not repeatedly copy its prefix."
   (let* ((arguments (if (sql-array-p pair) (sql-array-elements pair) pair))
          (value (aref arguments 0)))
     (unless (eq value +null+)
@@ -413,10 +419,13 @@ The transition owns BUFFER as a non-displaced adjustable vector."
              (buffer (string-aggregate-transition-buffer state))
              (compact-p (typep buffer 'base-string))
              (delimiter-length (if use-delimiter-p (length delimiter) 0))
-             (added (+ delimiter-length (length value))))
+             (added (+ delimiter-length (length value)))
+             (start (fill-pointer buffer))
+             (end (+ start added))
+             (span-capacity +string-aggregate-span-elements+))
         #+sbcl
         (when (and (not compact-p) (<= added 16)
-                   (<= (+ (fill-pointer buffer) added) (array-total-size buffer))
+                   (<= end (array-total-size buffer))
                    (if (typep buffer 'string)
                        (and (typep value 'simple-string)
                             (or (not use-delimiter-p) (typep delimiter 'simple-string)))
@@ -426,18 +435,25 @@ The transition owns BUFFER as a non-displaced adjustable vector."
           (append-short-string-aggregate-span buffer value delimiter delimiter-length added)
           (return-from append-string-aggregate-value
             (setf (string-aggregate-transition-seen-p state) t)))
+        (when (and (> end span-capacity) (> end (array-total-size buffer)) (plusp start))
+          (let ((next (make-array (max span-capacity added)
+                                  :element-type (array-element-type buffer)
+                                  :adjustable t :fill-pointer 0)))
+            (push buffer (string-aggregate-transition-previous-spans state))
+            (setf (string-aggregate-transition-buffer state) next
+                  buffer next
+                  start 0
+                  end added)))
         ;; Keep the existing growth path and support other vector layouts.
         (if (and (not compact-p) (<= added 16))
             (progn
               (when use-delimiter-p
                 (loop for element across delimiter do (vector-push-extend element buffer)))
               (loop for element across value do (vector-push-extend element buffer)))
-            (let* ((start (fill-pointer buffer))
-                   (value-start (+ start delimiter-length))
-                   (end (+ start added))
-                   (capacity (array-total-size buffer)))
+            (let ((value-start (+ start delimiter-length))
+                  (capacity (array-total-size buffer)))
               (when (> end capacity)
-                (adjust-array buffer (max end (* 2 capacity))))
+                (adjust-array buffer (max end (min span-capacity (* 2 capacity)))))
               (setf (fill-pointer buffer) end)
               (unless (and compact-p
                            (or (not use-delimiter-p)
@@ -454,6 +470,22 @@ The transition owns BUFFER as a non-displaced adjustable vector."
                   (replace buffer delimiter :start1 start))
                 (replace buffer value :start1 value-start))))
         (setf (string-aggregate-transition-seen-p state) t)))))
+
+(defun string-aggregate-result (state)
+  "Snapshot the transition into a contiguous result that owns its storage.
+Copy completed spans backwards so a later window row can reuse the same state."
+  (unless (string-aggregate-transition-seen-p state)
+    (return-from string-aggregate-result +null+))
+  (let ((tail (string-aggregate-transition-buffer state))
+        (previous (string-aggregate-transition-previous-spans state)))
+    (if previous
+        (let* ((spans (cons tail previous))
+               (offset (reduce #'+ spans :key #'length))
+               (result (make-array offset :element-type (array-element-type tail))))
+          (dolist (span spans result)
+            (decf offset (length span))
+            (replace result span :start1 offset)))
+        (subseq tail 0))))
 
 (defstruct ordered-aggregate-transition
   spool buffer (sequence 0))
@@ -960,10 +992,7 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
   (map 'vector
        (lambda (state descriptor)
          (cond ((json-aggregate-transition-p state) (json-aggregate-result state seal-p))
-               ((string-aggregate-transition-p state)
-                (if (string-aggregate-transition-seen-p state)
-                    (subseq (string-aggregate-transition-buffer state) 0)
-                    +null+))
+               ((string-aggregate-transition-p state) (string-aggregate-result state))
                ((array-input-aggregate-p state)
                 (array-input-aggregate-result state seal-p))
                ((query-row-spool-p state)

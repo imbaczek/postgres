@@ -8593,6 +8593,56 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+  At 50,000 rows and 64 KiB work_mem, the tmpfs benchmark's 72 MiB
+  launcher exhausted its dynamic heap growing the ASCII127 ordered
+  STRING_AGG result from about 4 MiB to 8 MiB. The same core with a
+  96 MiB launcher returned the exact C result and reached 100.1 MiB
+  peak RSS in the client phase. The server logs and measurements are
+  under `/var/tmp/pg-lisp-p13-ordered-aggregate-heap-check.vIqog9/`.
+  Inlining the existing inline-varlena decoder reduced median REPL
+  decoder CPU by 5.5–13.5% across six bytea, varchar and text inputs
+  with effectively unchanged allocation. The 96 MiB tmpfs run matched
+  all 84 C/Lisp result pairs across both code versions. Comparing
+  per-version medians at 64 KiB, the five ordered aggregates used
+  0.5–7.5% less Lisp CPU. At
+  4 MiB four used 0.8–1.7% less CPU and interleaved bytea used 1.2%
+  more. The fixed-width cursor controls, outside the inlined path,
+  varied by −2.7% to +4.8% in Lisp and −8.1% to +10.3% in C. The
+  candidate met 3× CPU in 10 of 14 groups and 3× peak RSS in 12 of
+  14. Logs are under `/var/tmp/pg-lisp-p13-inline-varlena-paired.CuWwZJ/`.
+  An experimental STRING_AGG transition retained completed 512 Ki
+  element spans. The REPL prototype matched the original results and
+  reduced allocation 17–38% on four larger bytea and text inputs.
+  At 72 MiB the ASCII127 SQL case reached finalization at both work
+  memory settings, then exhausted the heap allocating its contiguous
+  6.4 MB result. The terminal allocation is smaller than the 8.4 MB
+  growth allocation that previously failed. Server logs are under
+  `/var/tmp/pg-lisp-p13-string-spans-heap-check.6Dqs12/`.
+  The first CPU-pinned A/B completed five exact ASCII127 comparisons
+  at 20,000 rows and 64 KiB. Median Lisp client CPU fell 8.1%,
+  allocation fell 4.5 MiB, and peak RSS fell 3.9 MiB. The following
+  bytea setup used an unavailable SQL `repeat(text, integer)`
+  overload, so the repeat constructs equivalent bytea literals
+  before sending the SQL. The partial report is under
+  `/var/tmp/pg-lisp-p13-string-spans-paired.bc8iPa/`.
+  The corrected pinned matrix matched C in all 60 baseline and
+  60 candidate runs. Across the two work memory settings, the
+  candidate saved 8.36–8.40 MiB of allocation and 4.73–6.42 MiB
+  of peak RSS on ASCII127. Bytea127 saved 4.46–4.52 MiB of
+  allocation and 2.92–3.19 MiB of peak RSS. Wide text saved
+  0.62–3.26 MiB of peak RSS with flat allocation, though its
+  64 KiB CPU rose 5.8%. Small bytea CPU fell 11.4% at 64 KiB
+  and rose 8.1% at 4 MiB. The follow-up puts the existing short
+  append ahead of the rollover check. The first corrected matrix
+  is under `/var/tmp/pg-lisp-p13-string-spans-paired.sZkKx6/`.
+  The reordered path again matched C in all 40 baseline and 40
+  candidate runs. Small bytea used 4.0–8.5% less CPU and the
+  fixed-width cursor control used 1.0–2.3% less. ASCII127 saved
+  5.34–6.65 MiB peak RSS and 8.39–8.43 MiB of allocation. Wide
+  text used 1.4–3.7% less CPU and saved 0.08–1.41 MiB peak RSS,
+  but still used 3.22–3.32× C CPU. The 72 MiB launcher remains
+  below the heap needed for that ASCII127 result. Logs are under
+  `/var/tmp/pg-lisp-p13-string-spans-short-path.D5hc5U/`.
   The current heap-layout image passed all 27 client pairs at 64 KiB.
   Eight of nine CPU medians met the target. The int8 cursor measured
   3.076× C, with Lisp samples at 29.29–31.39 ms and C samples at
