@@ -363,6 +363,30 @@
       (rove:ok reused-p)
       (rove:ok (eql slot 2)))))
 
+(cl-spec:defproperty unit-heap-tuple-keeps-layout-header-size
+    ((column-count (range integer 1 64))
+     (null-position (range integer 0 63))
+     (has-null-p boolean))
+  (:about form-heap-tuple)
+  (:trials (:normal 160))
+  (let* ((column (make-pg-column :name "n" :type :int4))
+         (columns (make-array column-count :initial-element column))
+         (values (make-array column-count :initial-element 7))
+         (expected (maxalign (+ +size-of-heap-tuple-header+
+                               (if has-null-p (ceiling column-count 8) 0)))))
+    (when has-null-p
+      (setf (aref values (mod null-position column-count)) +null+))
+    (multiple-value-bind (size offsets varlena-data infomask header)
+        (heap-tuple-layout values columns)
+      (declare (ignore offsets varlena-data infomask))
+      (let ((tuple (form-heap-tuple values columns 1 0 0 0 0)))
+        (and (= header expected (aref tuple +heap-tuple-hoff-off+))
+             (= size (length tuple))
+             (equalp values (deform-heap-tuple tuple columns :metadata :none)))))))
+
+(rove:deftest generated-unit-heap-tuple-header-matches-layout
+  (unit-check-property 'unit-heap-tuple-keeps-layout-header-size))
+
 (rove:deftest generated-bit-shifts
   (unit-check-property 'unit-bit-shifts-keep-width))
 

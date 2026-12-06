@@ -283,13 +283,21 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
   (page-compact page)
   (>= (page-free-space page) (+ extra aligned)))
 
-(defun page-first-unused-slot (page)
-  "Return the first reusable line pointer, or NIL when there is none."
-  (let ((end (- (the fixnum (page-lower page)) +size-of-item-id+)))
+(defun page-first-unused-slot (page &optional (start-slot 1))
+  "Return the first reusable line pointer at or after the 1-based START-SLOT.
+Return NIL when no slot remains, including when START-SLOT is past the end."
+  (check-type start-slot (integer 1 #.most-positive-fixnum))
+  (let* ((lower (the fixnum (page-lower page)))
+         (slot-count (floor (- lower +size-of-page-header+) +size-of-item-id+))
+         (start (if (<= start-slot slot-count)
+                    (+ +size-of-page-header+ (* (1- start-slot) +size-of-item-id+))
+                    (return-from page-first-unused-slot nil)))
+         (end (- lower +size-of-item-id+)))
+    (declare (type fixnum start end))
     (flet ((scan (page)
              ;; The two ItemIdData flag bits straddle bytes 1 and 2.
-             (loop for offset fixnum from +size-of-page-header+ to end by +size-of-item-id+
-                   for slot fixnum from 1
+             (loop for offset fixnum from start to end by +size-of-item-id+
+                   for slot fixnum from start-slot
                    when (and (zerop (logand (aref page (+ offset 1)) #x80))
                              (zerop (logand (aref page (+ offset 2)) #x01)))
                      return slot)))
@@ -299,15 +307,17 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
           (scan page)))))
 
 (defun page-add-item (page data &key allow-reuse offset-number
-                                     (start 0 start-p) (end (length data) end-p))
+                                     (start 0 start-p) (end (length data) end-p)
+                                     (reuse-start-slot 1))
   "Copy the span of DATA from START to END into PAGE and return its 1-based line pointer.
 Return NIL if there is no room or OFFSET-NUMBER is outside the insertion range.
 An explicit OFFSET-NUMBER inserts a pointer and shifts subsequent pointers,
 as PageAddItemExtended does; callers must allow existing pointer numbers to change.
 When the offset is omitted and ALLOW-REUSE is true, LP_UNUSED slots may be
 recycled. LP_DEAD slots remain unavailable until VACUUM has removed every
-index entry that can reference them and changed them to LP_UNUSED. The second
-value indicates whether the returned slot was recycled."
+index entry that can reference them and changed them to LP_UNUSED.
+A caller can advance REUSE-START-SLOT after consuming the earliest free slot
+on a private page. The second value indicates whether the slot was recycled."
   (when (or start-p end-p)
     (unless (and (integerp start) (integerp end) (<= 0 start end (length data)))
       (error "invalid page item span [~s, ~s)" start end)))
@@ -320,7 +330,7 @@ value indicates whether the returned slot was recycled."
        (unless (<= 1 offset-number (1+ (page-lp-count page)))
          (return-from page-add-item nil)))
       (allow-reuse
-       (setf slot (page-first-unused-slot page)
+       (setf slot (page-first-unused-slot page reuse-start-slot)
              reused-p (not (null slot)))))
     (unless (page-ensure-space page (if slot 0 +size-of-item-id+) aligned)
       (return-from page-add-item nil))

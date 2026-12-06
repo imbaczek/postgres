@@ -56,10 +56,10 @@
   (min (1- +heap-fsm-category-count+)
        (floor (max 0 space) +heap-fsm-category-size+)))
 
-(defun heap-page-insert-capacity (page)
-  "Return free bytes plus one line pointer when LP_UNUSED can be reused."
+(defun heap-page-insert-capacity (page &optional (reuse-start-slot 1))
+  "Return free bytes plus one line pointer if an LP_UNUSED slot remains."
   (+ (page-free-space page)
-     (if (page-first-unused-slot page) +size-of-item-id+ 0)))
+     (if (page-first-unused-slot page reuse-start-slot) +size-of-item-id+ 0)))
 
 (defun heap-fsm-forget (relfilenode)
   (sb-thread:with-mutex (*heap-fsm-lock*)
@@ -287,7 +287,7 @@ a max tree over approximate categories instead of these exact-space buckets."
 
 (defun heap-tuple-layout (values columns &optional cached-varlena scratch)
   "Compute the exact physical layout used to form a heap tuple.
-Return size, attribute offsets, encoded varlena data and infomask.
+Return size, attribute offsets, encoded varlena data, infomask and header size.
 CACHED-VARLENA, when supplied, must correspond to the same columns and unchanged
 inline values at each cached index. Clear an entry when its inline value or type
 changes; external descriptors are always encoded afresh. The cache vector is
@@ -303,44 +303,55 @@ caller-owned offset and varlena vectors that can be overwritten next time."
                              (t (make-array natts :initial-element nil))))
          (cursor hoff)
          (infomask 0)
-         (has-null nil))
+         (has-null nil)
+         (has-external nil)
+         (has-varwidth nil))
     (loop for i from 0 below natts
           for v = (aref values i)
           for col = (aref columns i)
-          do (cond
-               ((eq v +null+) (setf has-null t))
+          for type = (pg-column-type col)
+          for null-p = (eq v +null+)
+          ;; Preserve the variable-width flag even for a NULL attribute.
+          for varlena-p = (and (or (not null-p) (not has-varwidth))
+                               (heap-varlena-type-p type))
+          for external-p = (and (not null-p) (heap-external-varlena-p v))
+          do (when varlena-p (setf has-varwidth t))
+             (when external-p (setf has-external t))
+             (cond
+               (null-p (setf has-null t))
                (t
-                (let* ((type (pg-column-type col))
-                       (varlena-p (heap-varlena-type-p type)))
-                  (when varlena-p
-                    (setf (aref varlena-data i)
-                          (if (heap-external-varlena-p v)
-                              (heap-encode-external-varlena v)
-                              (or (and (heap-compressed-varlena-p v) (heap-compressed-varlena-payload v))
-                                  (aref varlena-data i)
-                                  (case type
-                                    (:bytea (check-type v (vector (unsigned-byte 8))) v)
-                                    (:jsonb (sql-jsonb-to-octets v))
-                                    (:inet (heap-encode-inet-payload v))
-                                    (:numeric (sql-numeric-to-varlena-payload v))
-                                    ((:bit :varbit) (heap-encode-bit-payload v))
-                                    (otherwise
-                                     (let ((element (heap-varlena-array-element-type type)))
-                                       (if element (sql-varlena-array-encode v element)
-                                           (string->bytes v)))))))))
-                  (let* ((data (aref varlena-data i))
-                         (header-size (and varlena-p (heap-varlena-header-size v data col))))
-                    (when (or (null header-size) (= header-size 4))
-                      (setf cursor (align-up cursor (column-align col))))
-                    (setf (aref offsets i) cursor)
-                    (incf cursor (if header-size (+ header-size (length data))
-                                     (column-fixed-size col))))))))
+                (when varlena-p
+                  (setf (aref varlena-data i)
+                        (if external-p
+                            (heap-encode-external-varlena v)
+                            (or (and (heap-compressed-varlena-p v) (heap-compressed-varlena-payload v))
+                                (aref varlena-data i)
+                                (case type
+                                  (:bytea (check-type v (vector (unsigned-byte 8))) v)
+                                  (:jsonb (sql-jsonb-to-octets v))
+                                  (:inet (heap-encode-inet-payload v))
+                                  (:numeric (sql-numeric-to-varlena-payload v))
+                                  ((:bit :varbit) (heap-encode-bit-payload v))
+                                  (otherwise
+                                   (let ((element (heap-varlena-array-element-type type)))
+                                     (if element (sql-varlena-array-encode v element)
+                                         (string->bytes v)))))))))
+                (let* ((data (aref varlena-data i))
+                       (header-size (and varlena-p (heap-varlena-header-size v data col))))
+                  (when (or (null header-size) (= header-size 4))
+                    (setf cursor (align-up cursor (column-align col))))
+                  (setf (aref offsets i) cursor)
+                  (incf cursor (if header-size (+ header-size (length data))
+                                   (column-fixed-size col)))))))
     (when has-null (setf infomask (logior infomask +heap-hasnull+)))
-    (when (some #'heap-external-varlena-p values)
+    ;; Keep the flag behavior for a value vector longer than its columns.
+    (when (or has-external
+              (loop for index from natts below (length values)
+                    thereis (heap-external-varlena-p (aref values index))))
       (setf infomask (logior infomask +heap-hasexternal+)))
-    (when (some (lambda (column) (heap-varlena-type-p (pg-column-type column))) columns)
+    (when has-varwidth
       (setf infomask (logior infomask +heap-hasvarwidth+)))
-    (values cursor offsets varlena-data infomask)))
+    (values cursor offsets varlena-data infomask hoff)))
 
 (defun heap-write-name (value bytes start)
   "Copy a normalized name into a zero-filled NameData field."
@@ -363,10 +374,9 @@ physical external descriptors, written unaligned with HEAP_HASEXTERNAL set.
 This codec does not create or fetch TOAST data. RETURN-VARLENA-P also returns
 the encoded varlena payloads for reuse within this row. A caller supplying
 LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads."
-  (multiple-value-bind (cursor offsets varlena-data infomask)
+  (multiple-value-bind (cursor offsets varlena-data infomask hoff)
       (heap-tuple-layout values columns nil layout-scratch)
     (let ((natts (length columns))
-          (hoff (heap-tuple-header-size values))
           (bytes (make-array cursor :element-type '(unsigned-byte 8)
                                     :initial-element 0)))
       ;; HeapTupleHeaderData stores 32-bit TransactionIds. The allocator keeps
@@ -951,9 +961,10 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
         (publish)))
   (mark-dirty relfilenode))
 
-(defun heap-page-add-tuple (page tuple block allow-reuse)
+(defun heap-page-add-tuple (page tuple block allow-reuse &optional (reuse-start-slot 1))
   "Add TUPLE and associate its header with the stable line pointer."
-  (multiple-value-bind (offnum reused-p) (page-add-item page tuple :allow-reuse allow-reuse)
+  (multiple-value-bind (offnum reused-p)
+      (page-add-item page tuple :allow-reuse allow-reuse :reuse-start-slot reuse-start-slot)
     (when offnum
       (let ((offset (page-get-lp page offnum)))
         (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
@@ -1003,18 +1014,23 @@ copy and publication are shared across rows, while each row gets a stable TID."
     (let ((fsm (heap-fsm-for-relation relfilenode))
           (tids nil))
       (flet ((fill-page (page block allow-reuse)
-               (let ((offsets nil))
+               (let ((offsets nil)
+                     (reuse-start-slot 1))
                  (loop while tuples
                        for tuple = (first tuples)
                        while (or allow-reuse
                                  (<= (+ +size-of-item-id+ (maxalign (length tuple)))
                                      (page-free-space page)))
-                       for offnum = (heap-page-add-tuple page tuple block allow-reuse)
+                       for offnum = (heap-page-add-tuple page tuple block allow-reuse reuse-start-slot)
                        while offnum
-                       do (pop tuples)
+                       ;; No earlier slot becomes unused while filling this private page.
+                       do (setf reuse-start-slot (1+ offnum))
+                          (pop tuples)
                           (push offnum offsets)
                           (push (cons block offnum) tids))
-                 (let ((capacity (heap-page-insert-capacity page)))
+                 (let ((capacity (if allow-reuse
+                                     (heap-page-insert-capacity page reuse-start-slot)
+                                     (page-free-space page))))
                    (when offsets
                      (publish-heap-insert-page relfilenode block page offsets xmin t))
                    (heap-fsm-record-page fsm block capacity))
