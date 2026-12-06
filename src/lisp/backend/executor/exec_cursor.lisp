@@ -655,9 +655,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
         (buffered nil)
         (store nil)
         (reader nil)
-        (chunk nil)
-        (offset 0)
-        (chunk-size 0)
+        (chunk-reader nil)
         (tid-row (make-array 2))
         (started-p nil))
     (make-sql-iterator
@@ -690,16 +688,17 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                  (progn
                    (unless reader
                      (setf store (adopt-sealed-query-row-spool spool)
-                           reader (make-query-replay-reader store)))
-                   (when (= offset chunk-size)
+                           ;; The chunk reader only reads bytes from the sealed store.
+                           reader (make-query-replay-reader store :borrow-memory-p t)
+                           chunk-reader (make-select-index-tid-chunk-reader)))
+                   (loop
+                     (multiple-value-bind (block offnum) (next-select-index-chunk-tid chunk-reader)
+                       (when block
+                         (setf (svref tid-row 0) block (svref tid-row 1) offnum)
+                         (return (values tid-row t))))
                      (multiple-value-bind (row present-p) (sql-iterator-next reader)
                        (unless present-p (return-from next (values nil nil)))
-                       (setf chunk row offset 0 chunk-size (select-index-tid-chunk-length row))))
-                   (let ((block (page-u32 chunk offset))
-                         (offnum (page-u16 chunk (+ offset 4))))
-                     (incf offset +select-index-tid-bytes+)
-                     (setf (svref tid-row 0) block (svref tid-row 1) offnum)
-                    (values tid-row t)))
+                       (reset-select-index-tid-chunk-reader chunk-reader row))))
                  (progn
                    (unless (btree-read-lease-active-p (select-index-scan-lease scan))
                      (error "iterator index scan outlived its group lease"))

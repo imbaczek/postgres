@@ -249,6 +249,92 @@
                (close-query-row-spool spool))))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest detached-index-tid-runs-preserve-order-across-raw-fallback
+  (dolist (placement '(:ordered :shuffle-first :shuffle-last))
+    (dolist (step '(1 -1))
+      (let* ((expected
+               (loop for index below 380
+                     for shuffled-p = (case placement
+                                        (:shuffle-first (< index 256))
+                                        (:shuffle-last (>= index 124)))
+                     collect (cons (if shuffled-p (+ 3 (mod index 3)) 2)
+                                   (1+ index))))
+             (entries (loop for tid in expected
+                            for index from 0
+                            collect (list (encode-index-key (list index) '(:int4))
+                                          (car tid) (cdr tid))))
+             (page (btree-page-build entries nil))
+             (n (length entries))
+             (frame (make-btree-scan-frame :level 0 :page page
+                                          :next (if (plusp step) 1 n)
+                                          :end (if (plusp step) n 1)))
+             (cursor (make-btree-scan-cursor :step step :stack (list frame)))
+             (scan (make-select-index-scan))
+             (ordered (if (plusp step) expected (reverse expected)))
+             (replayed nil)
+             (formats nil))
+        (with-query-temp-files
+          (let ((spool (make-compact-query-row-spool (* 64 1024))))
+            (unwind-protect
+                 (progn
+                   (spool-select-index-tids cursor spool)
+                   (query-row-spool-seal spool)
+                   (setf (select-index-scan-spool scan) spool)
+                   (map-query-row-spool
+                    spool (lambda (chunk index)
+                            (declare (ignore index))
+                            (push (if (oddp (length chunk)) :runs :raw) formats)
+                            nil))
+                   (rove:ok (equal (nreverse formats)
+                                   (cond ((minusp step) '(:raw :raw))
+                                         ((eq placement :ordered) '(:runs :runs))
+                                         ((eq placement :shuffle-last) '(:runs :raw))
+                                         (t '(:raw :raw)))))
+                   (stream-select-index-cursor
+                    scan (lambda (tid) (push tid replayed) nil))
+                   (rove:ok (equal ordered (nreverse replayed)))
+                   (let ((visited 0))
+                     (rove:ok
+                      (eq :stop
+                          (stream-select-index-cursor
+                           scan (lambda (tid)
+                                  (declare (ignore tid))
+                                  (when (= (incf visited) 257) :stop)))))
+                     (rove:ok (= visited 257))))
+              (close-query-row-spool spool))))))))
+
+(rove:deftest detached-index-tid-run-reader-rejects-invalid-extents
+  (let ((reader (make-select-index-tid-chunk-reader))
+        (chunk (make-array 9 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (flet ((invalid-p (thunk)
+             (handler-case (progn (funcall thunk) nil)
+               (pg-error (condition) (string= "XX001" (pg-error-sqlstate condition))))))
+      (rove:ok (invalid-p (lambda () (reset-select-index-tid-chunk-reader reader chunk))))
+      (setf (aref chunk 0) +select-index-tid-run-marker+)
+      (dolist (extent '((0 1) (1 0) (65535 2) (1 257)))
+        (page-set-u16 chunk 5 (first extent))
+        (page-set-u16 chunk 7 (second extent))
+        (reset-select-index-tid-chunk-reader reader chunk)
+        (rove:ok (invalid-p (lambda () (next-select-index-chunk-tid reader)))))
+      (let ((oversized (make-array 17 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (setf (aref oversized 0) +select-index-tid-run-marker+)
+        (page-set-u16 oversized 5 1)
+        (page-set-u16 oversized 7 +select-index-tid-chunk-size+)
+        (page-set-u16 oversized 13 1)
+        (page-set-u16 oversized 15 1)
+        (reset-select-index-tid-chunk-reader reader oversized)
+        (dotimes (index +select-index-tid-chunk-size+)
+          (multiple-value-bind (block offset) (next-select-index-chunk-tid reader)
+            (rove:ok (and (eql block 0) (eql offset (1+ index))))))
+        (rove:ok (invalid-p (lambda () (next-select-index-chunk-tid reader)))))
+      (page-set-u16 chunk 5 #xffff)
+      (page-set-u16 chunk 7 1)
+      (page-set-u32 chunk 1 #xffffffff)
+      (reset-select-index-tid-chunk-reader reader chunk)
+      (rove:ok (equal '(#xffffffff #xffff)
+                      (multiple-value-list (next-select-index-chunk-tid reader))))
+      (rove:ok (null (next-select-index-chunk-tid reader))))))
+
 (rove:deftest materialized-routine-set-transfers-owned-memory-rows
   (let* ((first (copy-seq "first"))
          (second (copy-seq "second"))

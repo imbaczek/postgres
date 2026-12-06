@@ -231,7 +231,87 @@ Use a fresh list and finish the releases after a timeout before reporting it."
     (ereport "XX001" "invalid detached index TID chunk"))
   (length chunk))
 
-(defun spool-select-index-tids (cursor spool)
+(defconstant +select-index-tid-run-bytes+ 8)
+(defconstant +select-index-tid-run-marker+ 1)
+(defconstant +select-index-tid-run-buffer-bytes+
+  (1+ (* +select-index-tid-chunk-size+ +select-index-tid-run-bytes+)))
+
+(defstruct select-index-tid-chunk-reader
+  (chunk nil)
+  (position 0 :type fixnum)
+  (end 0 :type fixnum)
+  (encoded-runs-p nil :type boolean)
+  (run-block 0 :type (unsigned-byte 32))
+  (run-offset 0 :type fixnum)
+  (run-left 0 :type fixnum)
+  (run-rows 0 :type fixnum))
+
+(defun reset-select-index-tid-chunk-reader (reader chunk)
+  "Prepare a raw chunk or a marker followed by block, first offset and count runs."
+  (unless (typep chunk '(simple-array (unsigned-byte 8) (*)))
+    (ereport "XX001" "invalid detached index TID chunk"))
+  (let* ((end (length chunk))
+         ;; A run chunk has odd length, whereas every raw TID is six bytes.
+         (encoded-runs-p (oddp end)))
+    (if encoded-runs-p
+        (unless (and (< 1 end) (<= end +select-index-tid-run-buffer-bytes+)
+                     (= 1 (mod end +select-index-tid-run-bytes+))
+                     (= +select-index-tid-run-marker+ (aref chunk 0)))
+          (ereport "XX001" "invalid detached index TID run chunk"))
+        (select-index-tid-chunk-length chunk))
+    (setf (select-index-tid-chunk-reader-chunk reader) chunk
+          (select-index-tid-chunk-reader-position reader) (if encoded-runs-p 1 0)
+          (select-index-tid-chunk-reader-end reader) end
+          (select-index-tid-chunk-reader-encoded-runs-p reader) encoded-runs-p
+          (select-index-tid-chunk-reader-run-left reader) 0
+          (select-index-tid-chunk-reader-run-rows reader) 0))
+  reader)
+
+(declaim (inline next-select-index-chunk-tid))
+
+(defun next-select-index-chunk-tid (reader)
+  "Return the next heap block and offset, or NIL at the end of the chunk."
+  (let ((page (select-index-tid-chunk-reader-chunk reader))
+        (position (select-index-tid-chunk-reader-position reader)))
+    (declare (type fixnum position))
+    (cond
+      ((plusp (select-index-tid-chunk-reader-run-left reader))
+       (decf (select-index-tid-chunk-reader-run-left reader))
+       (values (select-index-tid-chunk-reader-run-block reader)
+               (prog1 (select-index-tid-chunk-reader-run-offset reader)
+                 (incf (select-index-tid-chunk-reader-run-offset reader)))))
+      ((= position (select-index-tid-chunk-reader-end reader)) nil)
+      ((select-index-tid-chunk-reader-encoded-runs-p reader)
+       (let ((block (page-u32 page position))
+             (first-offset (page-u16 page (+ position 4)))
+             (count (page-u16 page (+ position 6))))
+         (unless (and (plusp first-offset) (plusp count)
+                      (<= (+ first-offset count -1) #xffff)
+                      (<= (+ count (select-index-tid-chunk-reader-run-rows reader))
+                          +select-index-tid-chunk-size+))
+           (ereport "XX001" "invalid detached index TID run extent"))
+         (incf (select-index-tid-chunk-reader-position reader) +select-index-tid-run-bytes+)
+         (incf (select-index-tid-chunk-reader-run-rows reader) count)
+         (setf (select-index-tid-chunk-reader-run-block reader) block
+               (select-index-tid-chunk-reader-run-offset reader) (1+ first-offset)
+               (select-index-tid-chunk-reader-run-left reader) (1- count))
+         (values block first-offset)))
+      (t
+       (incf (select-index-tid-chunk-reader-position reader) +select-index-tid-bytes+)
+       (values (page-u32 page position) (page-u16 page (+ position 4)))))))
+
+(defun unpack-select-index-tid-runs (chunk rows)
+  "Write a raw chunk for a batch whose run representation was larger."
+  (let ((reader (reset-select-index-tid-chunk-reader
+                 (make-select-index-tid-chunk-reader) chunk))
+        (raw (make-array (* rows +select-index-tid-bytes+) :element-type '(unsigned-byte 8))))
+    (loop for position from 0 below (length raw) by +select-index-tid-bytes+
+          do (multiple-value-bind (block offset) (next-select-index-chunk-tid reader)
+               (page-set-u32 raw position block)
+               (page-set-u16 raw (+ position 4) offset)))
+    raw))
+
+(defun spool-raw-select-index-tids (cursor spool)
   "Copy unread TIDs in order as bounded blocks of heap block and offset pairs."
   (let ((chunk (make-array +select-index-tid-chunk-bytes+ :element-type '(unsigned-byte 8)))
         (position 0)
@@ -253,6 +333,54 @@ Use a fresh list and finish the releases after a timeout before reporting it."
     (when (plusp position)
       (query-row-spool-append spool (if (= position (length chunk)) chunk (subseq chunk 0 position))))))
 
+(defun spool-select-index-tids (cursor spool)
+  "Save unread TIDs in order, compacting consecutive slots on one heap page.
+Use raw chunks for forced spill and after the first full batch that cannot
+be encoded in fewer bytes."
+  (when (<= (query-row-spool-memory-limit spool) 1)
+    (return-from spool-select-index-tids (spool-raw-select-index-tids cursor spool)))
+  (let ((scratch (make-array +select-index-tid-run-buffer-bytes+
+                             :element-type '(unsigned-byte 8)))
+        (position 1) (rows 0) (run 0) (first-offset 0) (block nil)
+        ;; Only newly visited leaves may use this private copy.
+        (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))
+    (setf (aref scratch 0) +select-index-tid-run-marker+)
+    (labels ((finish-run ()
+               (when (plusp run)
+                 (page-set-u32 scratch position block)
+                 (page-set-u16 scratch (+ position 4) first-offset)
+                 (page-set-u16 scratch (+ position 6) run)
+                 (incf position +select-index-tid-run-bytes+)
+                 (setf run 0)))
+             (flush-chunk ()
+               (finish-run)
+               (let* ((encoded (subseq scratch 0 position))
+                      (smaller-p (< position (* rows +select-index-tid-bytes+))))
+                 (query-row-spool-append spool
+                                         (if smaller-p
+                                             encoded
+                                             (unpack-select-index-tid-runs encoded rows)))
+                 (setf position 1 rows 0)
+                 smaller-p)))
+      (loop for tid = (if leaf-scratch
+                         (btree-scan-next-tid cursor leaf-scratch)
+                         (select-index-cursor-next-tid cursor))
+            while tid
+            for next-block = (car tid)
+            for next-offset = (cdr tid)
+            do (check-for-interrupts)
+               (if (and (plusp run) (= block next-block)
+                        (= (+ first-offset run) next-offset))
+                   (incf run)
+                   (progn
+                     (finish-run)
+                     (setf block next-block first-offset next-offset run 1)))
+               (incf rows)
+               ;; The cursor is at the next unread TID when switching writers.
+               (when (and (= rows +select-index-tid-chunk-size+) (not (flush-chunk)))
+                 (return-from spool-select-index-tids (spool-raw-select-index-tids cursor spool))))
+      (when (plusp rows) (flush-chunk)))))
+
 (defun stream-select-index-cursor (scan callback)
   "Deliver TIDs from the cursor or its detached spool.
 
@@ -261,14 +389,17 @@ spool delivery without invoking the callback for the remaining tail."
   (loop
     (when (select-index-scan-spool scan)
       (return
-        (map-query-row-spool
-         (select-index-scan-spool scan)
-         (lambda (chunk index)
-           (declare (ignore index))
-           (loop for offset from 0 below (select-index-tid-chunk-length chunk) by +select-index-tid-bytes+
-                 when (eq :stop (funcall callback
-                                         (cons (page-u32 chunk offset) (page-u16 chunk (+ offset 4)))))
-                   return :stop)))))
+        (let ((reader (make-select-index-tid-chunk-reader)))
+          (map-query-row-spool
+           (select-index-scan-spool scan)
+           (lambda (chunk index)
+             (declare (ignore index))
+             (reset-select-index-tid-chunk-reader reader chunk)
+             (loop
+               (multiple-value-bind (block offset) (next-select-index-chunk-tid reader)
+                 (unless block (return))
+                 (when (eq :stop (funcall callback (cons block offset)))
+                   (return :stop)))))))))
     (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan)
                                              (select-index-scan-leaf-scratch scan))))
       (unless tid (return (values)))
@@ -318,7 +449,7 @@ spool delivery without invoking the callback for the remaining tail."
         (error "index scan ownership mismatch"))))
   (values))
 
-(defun detach-select-index-scan (scan)
+(defun detach-select-index-scan (scan &optional (memory-limit 1))
   "Save unread TIDs before releasing SCAN's cursor.
 
 Read a cursor copy without fetching or evaluating tuples.  Publish the sealed
@@ -327,7 +458,7 @@ left to its group. On failure before publication, close the partial spool and
 retain the original cursor and lease. An existing spool keeps its position."
   (unless (select-index-scan-spool scan)
     (let ((cursor (clone-select-index-cursor (select-index-scan-cursor scan)))
-          (spool (make-compact-query-row-spool 1))
+          (spool (make-compact-query-row-spool memory-limit))
           (installed nil))
       (unwind-protect
            (progn
@@ -348,8 +479,9 @@ retain the original cursor and lease. An existing spool keeps its position."
               (when path (delete-query-temp-file path))))))))
   (values))
 
-(defun detach-select-index-scans ()
+(defun detach-select-index-scans (&optional (memory-limit 1))
   "Detach owned scans and release group leases before parking.
+MEMORY-LIMIT is the compact spool budget for each detached scan.
 
 If a later scan fails, earlier completed detachments remain published for their
 scopes to clean up."
@@ -358,7 +490,8 @@ scopes to clean up."
              (null *btree-read-leases*))
     (return-from detach-select-index-scans (values)))
   (check-select-index-scan-ownership)
-  (dolist (scan *select-index-scans*) (detach-select-index-scan scan))
+  (dolist (scan *select-index-scans*)
+    (detach-select-index-scan scan memory-limit))
   (release-select-index-lease-groups)
   (when (some #'btree-read-lease-active-p *btree-read-leases*)
     (error "index detachment left a held B-tree read lease"))

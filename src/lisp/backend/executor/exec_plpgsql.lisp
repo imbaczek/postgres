@@ -109,29 +109,6 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
           (return-from plpgsql-template-bindings nil))
         (setf (svref bindings slot) (if read-values-p (plpgsql-variable-value variable) variable))))))
 
-(defstruct (plpgsql-integer-expression-plan
-            (:constructor make-plpgsql-integer-expression-plan
-                (expression bindings values &optional evaluator
-                  (result-type (expr-type expression)))))
-  expression
-  result-type
-  (bindings #() :type simple-vector)
-  (values #() :type simple-vector)
-  evaluator)
-
-(defun prepare-plpgsql-integer-expression (syntax boolean-p)
-  (if *plpgsql-routine*
-      (let ((template (plpgsql-integer-expression-template syntax boolean-p)))
-        (when template
-          (destructuring-bind (typed names types evaluator result-type) template
-            (let ((bindings (plpgsql-template-bindings names types)))
-              (when bindings
-                (make-plpgsql-integer-expression-plan typed bindings
-                                                      (make-array (length bindings)) evaluator result-type))))))
-      (multiple-value-bind (typed bindings) (analyze-plpgsql-integer-expression syntax boolean-p)
-        (when typed
-          (make-plpgsql-integer-expression-plan typed bindings (make-array (length bindings)))))))
-
 (declaim (inline eval-plpgsql-integer-values))
 
 (defun eval-plpgsql-integer-values (expression values evaluator result-type)
@@ -139,6 +116,36 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
               (funcall evaluator values)
               (let ((*query-parameter-values* values)) (eval-expr expression #())))
           result-type))
+
+(defun make-plpgsql-integer-evaluator (expression bindings evaluator result-type)
+  "Return a closure that reads live local variables and returns a value and SQL type."
+  (if (plpgsql-variable-p bindings)
+      (let ((values (make-array 1)))
+        (lambda ()
+          (setf (svref values 0) (plpgsql-variable-value bindings))
+          (eval-plpgsql-integer-values expression values evaluator result-type)))
+      (let ((values (make-array (length bindings))))
+        (lambda ()
+          (dotimes (slot (length bindings))
+            (setf (svref values slot) (plpgsql-variable-value (svref bindings slot))))
+          (eval-plpgsql-integer-values expression values evaluator result-type)))))
+
+(defun prepare-plpgsql-integer-expression (syntax boolean-p)
+  (if *plpgsql-routine*
+      (let ((template (plpgsql-integer-expression-template syntax boolean-p)))
+        (when template
+          (destructuring-bind (typed names types evaluator result-type) template
+            (let* ((size (length names))
+                   (bindings (if (= size 1)
+                                 (let ((variable (find-plpgsql-variable (svref names 0))))
+                                   (when (and variable (eq (plpgsql-variable-type variable) (svref types 0)))
+                                     variable))
+                                 (plpgsql-template-bindings names types))))
+              (when bindings
+                (make-plpgsql-integer-evaluator typed bindings evaluator result-type))))))
+      (multiple-value-bind (typed bindings) (analyze-plpgsql-integer-expression syntax boolean-p)
+        (when typed
+          (make-plpgsql-integer-evaluator typed bindings nil (expr-type typed))))))
 
 (defun eval-transient-plpgsql-integer-expression (syntax boolean-p)
   "Evaluate a one-shot cached expression without retaining a bound plan."
@@ -158,16 +165,6 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                 (evaluate values))
               ;; Bound stack use even for large user-supplied expressions.
               (evaluate (make-array (length names)))))))))
-
-(defun eval-plpgsql-integer-expression (plan)
-  (let ((expression (plpgsql-integer-expression-plan-expression plan))
-        (bindings (plpgsql-integer-expression-plan-bindings plan))
-        (values (plpgsql-integer-expression-plan-values plan))
-        (evaluator (plpgsql-integer-expression-plan-evaluator plan))
-        (result-type (plpgsql-integer-expression-plan-result-type plan)))
-    (dotimes (slot (length bindings))
-      (setf (svref values slot) (plpgsql-variable-value (svref bindings slot))))
-    (eval-plpgsql-integer-values expression values evaluator result-type)))
 
 (defun plpgsql-expression-needs-snapshot-p (expression)
   "Recognize calls that can observe prior writes by the current invocation."
@@ -192,13 +189,13 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
   (cond ((and *plpgsql-loop-expressions*
               (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*))
          (let* ((entry (assoc syntax (cdr *plpgsql-loop-expressions*) :test #'eq))
-                (plan (if entry
+                (evaluator (if entry
                           (cdr entry)
-                          (let ((plan (prepare-plpgsql-integer-expression syntax boolean-p)))
-                            (push (cons syntax plan) (cdr *plpgsql-loop-expressions*))
-                            plan))))
-           (when plan
-             (return-from eval-plpgsql-expression (eval-plpgsql-integer-expression plan)))))
+                          (let ((evaluator (prepare-plpgsql-integer-expression syntax boolean-p)))
+                            (push (cons syntax evaluator) (cdr *plpgsql-loop-expressions*))
+                            evaluator))))
+           (when evaluator
+             (return-from eval-plpgsql-expression (funcall evaluator)))))
         (*plpgsql-routine*
          (multiple-value-bind (value type handled-p)
              (eval-transient-plpgsql-integer-expression syntax boolean-p)
@@ -822,7 +819,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (find-plpgsql-variable (second syntax))))
 
 (defun execute-plpgsql-loop-body (stream statements assignments)
-  "Reuse local source bindings and integer plans after the first assignment."
+  "Reuse local source bindings and integer evaluators after the first assignment."
   (check-for-interrupts)
   (catch *plpgsql-loop-tag*
     (loop for statement in statements for slot from 0
@@ -842,7 +839,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                        (multiple-value-bind (value type)
                            (if (plpgsql-variable-p source)
                                (values (plpgsql-variable-value source) (plpgsql-variable-type source))
-                               (eval-plpgsql-integer-expression source))
+                               (funcall source))
                          (assign-plpgsql-variable (car entry) value type))))
                    (execute-do-statement stream statement))))))
 

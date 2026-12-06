@@ -901,6 +901,21 @@
                                    (btree-read-lease-active-p lease)
                                    (null (select-index-scan-spool scan))
                                    (equalp saved page)))
+                     (with-query-temp-files
+                       (let ((managed (make-select-index-scan
+                                       :cursor (clone-select-index-cursor cursor)
+                                       :lease lease :borrowed-lease-p t))
+                             (replayed nil))
+                         (detach-select-index-scan managed (* 64 1024))
+                         (let ((spool (select-index-scan-spool managed)))
+                           (unwind-protect
+                                (progn
+                                  (rove:ok (null (query-row-spool-pathname spool)))
+                                  (rove:ok (btree-read-lease-active-p lease))
+                                  (stream-select-index-cursor
+                                   managed (lambda (tid) (push (car tid) replayed) nil))
+                                  (rove:ok (equal expected (nreverse replayed))))
+                             (close-query-row-spool spool)))))
                      (rove:ok (equal expected
                                      (loop for tid = (select-index-cursor-next-tid cursor live-scratch)
                                            while tid collect (car tid))))
@@ -908,6 +923,41 @@
                                    (not (equalp saved page)))))))))
          (smgr-close-all)
          (btree-forget node))))))
+
+(rove:deftest btree-packed-split-preserves-postings-and-defers-compactable-leaves
+  (flet ((key (number) (encode-index-key (list number) '(:int4))))
+    (let* ((posting-key (key 0))
+           (posting (make-btree-leaf-posting
+                     :key posting-key :count 3
+                     :entries (loop for block from 1 to 3 collect (list posting-key block 1))))
+           (entries (cons posting (loop for i from 1 to 406 collect (list (key i) i 1))))
+           (page (btree-page-build entries nil))
+           (original (copy-seq page))
+           (incoming (list (key 407) 407 1)))
+      (multiple-value-bind (left right separator)
+          (btree-packed-leaf-split page (first incoming) 407 1 t)
+        (multiple-value-bind (expected-left expected-right)
+            (btree-split-entries (append entries (list incoming)) nil t)
+          (rove:ok (equalp left (btree-page-build expected-left nil)))
+          (rove:ok (equalp right (btree-page-build expected-right nil)))
+          (rove:ok (equalp separator (btree-leaf-entry-key (first expected-right))))))
+      (rove:ok (equalp page original))
+      (rove:ok (null (btree-packed-leaf-split page posting-key 2 2 nil))))
+    (let* ((entries (loop for i from 1 to 408 collect (list (key (max 2 i)) i 1)))
+           (page (btree-page-build entries nil)))
+      (rove:ok (null (btree-packed-leaf-split page (key 409) 409 1 t))))
+    (let* ((entries (loop for i from 1 to 408 collect (list (key i) i 1)))
+           (page (btree-page-build entries nil)))
+      (multiple-value-bind (first-start first-flags first-size) (page-get-lp page 1)
+        (multiple-value-bind (second-start second-flags second-size) (page-get-lp page 2)
+          (page-set-lp page 1 second-start second-flags second-size)
+          (page-set-lp page 2 first-start first-flags first-size)))
+      (rove:ok (null (btree-packed-leaf-split page (key 409) 409 1 t))))
+    (let* ((entries (list (list (key 1) 1 1)))
+           (page (btree-page-build entries nil)))
+      (page-set-u16 page +pd-upper-off+ (page-lower page))
+      (rove:ok (null (btree-insert-plain-leaf page (key 2) 2 1)))
+      (rove:ok (null (btree-packed-leaf-split page (key 2) 2 1 t))))))
 
 (rove:deftest btree-insertion-biases-only-global-rightmost-appends
     (call-with-wal-scan-test-files
@@ -917,16 +967,16 @@
              (*wal-ready* nil)
              (*backend* (make-backend :xid 44))
              (node 7312)
-             (split (symbol-function 'btree-split-entries))
+             (split (symbol-function 'btree-split-index))
              (leaf-splits nil))
          (unwind-protect
               (flet ((insert-key (key tid)
                        (btree-insert node (encode-index-key (list key) '(:int4)) tid 1)))
-                (setf (symbol-function 'btree-split-entries)
-                      (lambda (entries internal-p &optional rightmost-append-p)
-                        (unless internal-p
-                          (push rightmost-append-p leaf-splits))
-                        (funcall split entries internal-p rightmost-append-p)))
+                (setf (symbol-function 'btree-split-index)
+                      (lambda (sizes capacity total rightmost-append-p)
+                        ;; This fixture only splits leaves.
+                        (push rightmost-append-p leaf-splits)
+                        (funcall split sizes capacity total rightmost-append-p)))
                 (btree-init node)
                 (dotimes (i 1500)
                   (insert-key (* i 1000) i))
@@ -958,7 +1008,7 @@
                                          (list 1499))
                                  (loop for tid = (btree-scan-next-tid cursor)
                                        while tid collect (car tid))))))))))
-           (setf (symbol-function 'btree-split-entries) split)
+           (setf (symbol-function 'btree-split-index) split)
            (smgr-close-all)
            (btree-forget node))))))
 

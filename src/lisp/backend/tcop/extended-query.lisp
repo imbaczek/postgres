@@ -485,7 +485,11 @@ On completion or error, close the iterators while those leases are still held."
                          (setf count delivered
                                (extended-select-execution-at-end-p execution) at-end)
                          (unless at-end
-                           (detach-select-index-scans)
+                           ;; Preserve spill accounting under finite temp quotas.
+                           (if (effective-query-temp-file-limit *backend*)
+                               (detach-select-index-scans)
+                               (detach-select-index-scans
+                                (effective-query-work-memory-bytes)))
                            (setf suspend-p t))))
                   (unless suspend-p
                     (sb-sys:without-interrupts

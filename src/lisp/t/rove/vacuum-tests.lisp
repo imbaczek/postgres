@@ -807,6 +807,49 @@
         (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
         (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
+(rove:deftest btree-packed-prefix-pages-handle-segmented-postings-and-holes
+  (flet ((octets (&rest bytes)
+           (make-array (length bytes) :element-type '(unsigned-byte 8)
+                       :initial-contents bytes)))
+    (let* ((prefix (octets 42))
+           (logical (octets 42 43))
+           (payload (octets 1 2 0 0 0 1 0 0 0 0 42 0 1 0 0 0 1 0 0 0 43))
+           (key (make-btree-storage-key :logical logical :payload payload))
+           (posting (make-btree-leaf-posting
+                     :key key :count 3 :entries (list (list key 3 1)
+                                                      (list key 4 2)
+                                                      (list key 5 3))))
+           (branch (btree-page-build
+                    (list (cons (octets 40) 10) (cons prefix 11)
+                          (cons logical 12) (cons (octets 43) 13)) t))
+           (leaf (btree-page-build
+                  (list (list prefix 2 1) posting
+                        (list logical 6 4) (list (octets 43) 7 5)) nil)))
+      (rove:ok (equal (btree-prefix-page-children branch prefix) '(10 11 12)))
+      (page-set-lp branch 2 0 +lp-unused+ 0)
+      (page-set-lp leaf 3 0 +lp-unused+ 0)
+      (rove:ok (null (btree-prefix-page-entries leaf (octets 255 255))))
+      (let ((end-leaf (btree-page-build
+                       (list (list (octets 254 255) 98 1)
+                             (list (octets 255) 99 1)
+                             (list (octets 255 255) 100 1)) nil)))
+        (rove:ok (equal (mapcar #'rest (btree-prefix-page-entries end-leaf (octets 255)))
+                        '((99 1) (100 1)))))
+      (let ((corrupt-leaf (copy-seq leaf)))
+        (page-set-lp corrupt-leaf 4 0 +lp-normal+ 8)
+        (rove:ok (rove:signals (btree-prefix-page-entries corrupt-leaf prefix) 'pg-error)))
+      (rove:ok (= (length (btree-prefix-page-entries leaf (octets))) 5))
+      (rove:ok (equal (mapcar #'rest (btree-prefix-page-entries leaf prefix))
+                      '((2 1) (3 1) (4 2) (5 3))))
+      (rove:ok (equal (btree-prefix-page-children branch prefix) '(10 12)))
+      (let ((entries (btree-prefix-page-entries leaf logical)))
+        (rove:ok (equal (mapcar #'rest entries) '((3 1) (4 2) (5 3))))
+        (rove:ok (every (lambda (entry)
+                          (equalp (btree-logical-key (first entry)) logical))
+                        entries))
+        (fill leaf 0)
+        (rove:ok (equalp (btree-storage-key-payload (caar entries)) payload))))))
+
 (rove:deftest vacuum-leaf-probes-validate-segmented-keys-on-miss
   (let* ((logical (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(42 43)))
          (payload (make-array 21 :element-type '(unsigned-byte 8) :initial-element 0))

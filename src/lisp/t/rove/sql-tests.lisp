@@ -1082,25 +1082,25 @@
         (rove:ok (string= "<insufficient privilege>" (aref row 4)))
         (rove:ok (= 3 (aref row 17))))))
 
-(rove:deftest plpgsql-integer-expression-plans-preserve-result-type
+(rove:deftest plpgsql-integer-evaluators-preserve-result-type
   (let* ((variable (make-plpgsql-variable :name "n" :type :int4))
          (*plpgsql-variables* (list variable))
          (arithmetic '(:binop "+" (:column "n") (:const 1)))
          (condition '(:binop ">" (:column "n") (:const 1))))
     (dolist (routine (list nil (make-pg-routine)))
       (let* ((*plpgsql-routine* routine)
-             (value-plan (prepare-plpgsql-integer-expression arithmetic nil))
-             (condition-plan (prepare-plpgsql-integer-expression condition t)))
+             (value-evaluator (prepare-plpgsql-integer-expression arithmetic nil))
+             (condition-evaluator (prepare-plpgsql-integer-expression condition t)))
         (setf (plpgsql-variable-value variable) +null+)
         (rove:ok (equal (list +null+ :int4)
-                        (multiple-value-list (eval-plpgsql-integer-expression value-plan))))
+                        (multiple-value-list (funcall value-evaluator))))
         (rove:ok (equal (list +null+ :bool)
-                        (multiple-value-list (eval-plpgsql-integer-expression condition-plan))))
+                        (multiple-value-list (funcall condition-evaluator))))
         (setf (plpgsql-variable-value variable) 2)
         (rove:ok (equal '(3 :int4)
-                        (multiple-value-list (eval-plpgsql-integer-expression value-plan))))
+                        (multiple-value-list (funcall value-evaluator))))
         (rove:ok (equal '(t :bool)
-                        (multiple-value-list (eval-plpgsql-integer-expression condition-plan))))
+                        (multiple-value-list (funcall condition-evaluator))))
         (when routine
           (rove:ok (equal '(3 :int4 t)
                           (multiple-value-list

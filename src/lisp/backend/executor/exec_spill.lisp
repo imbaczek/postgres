@@ -1796,13 +1796,13 @@ Write within [START, LIMIT) and leave the frame length relative to START."
 
 (defun query-spill-octet-field (buffer start end borrow-p)
   "Read octets, borrowing wide fields only for a terminal replay consumer."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start end))
   (let ((size (- end start)))
     (if (and borrow-p (>= size 64))
         (make-array size :element-type '(unsigned-byte 8)
                          :displaced-to buffer :displaced-index-offset start)
-        (let ((value (make-array size :element-type '(unsigned-byte 8))))
-          (replace value buffer :start2 start :end2 end)
-          value))))
+        (subseq buffer start end))))
 
 (defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0)
                                                        projected-key-slots projected-keys)
