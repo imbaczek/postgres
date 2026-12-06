@@ -217,7 +217,7 @@
                (aggregate-expression-signature
                 (list :func "f" (list aggregate literal) :type :int4 :metadata metadata)
                 (vector descriptor))))
-        (rove:ok (equal (third signature) (list '(:aggregate :sum (:col 2 :type :int4) nil) literal)))
+        (rove:ok (equal (third signature) (list '(:aggregate :sum (:col 2 :type :int4) nil nil nil) literal)))
         (rove:ok (eq (getf (cdddr signature) :metadata) metadata)))))
 
 (rove:deftest aggregate-owner-ignores-opaque-local-columns
@@ -235,16 +235,16 @@
       (rove:ok (zerop (aggregate-input-owner-depth (list :whole-row 0 (list outer)))))))
 
 (rove:deftest aggregate-owner-tracks-nested-aggregate-depth
-  (let* ((aggregate '(:col 1 :type :int8 :aggregate-output t))
-         (outer (list :outer-ref 2 aggregate))
-         (subplan (make-sql-subplan :prepared (list :where outer)))
-         (subquery (list :subplan subplan))
-         (local '(:col 2 :type :int4)))
-    (rove:ok (equal '(1 1) (multiple-value-list (aggregate-input-owner-depth subquery))))
-    (rove:ok (equal '(0 1)
-                    (multiple-value-list
-                     (aggregate-input-owner-depth (list :array (list local subquery))))))
-    (rove:ok (equal '(0 0) (multiple-value-list (aggregate-input-owner-depth aggregate))))))
+    (let* ((aggregate '(:col 1 :type :int8 :aggregate-output t))
+           (outer (list :outer-ref 2 aggregate))
+           (subplan (make-sql-subplan :prepared (list :where outer)))
+           (subquery (list :subplan subplan))
+           (local '(:col 2 :type :int4)))
+      (rove:ok (equal '(1 1 nil nil nil) (multiple-value-list (aggregate-input-owner-depth subquery))))
+      (rove:ok (equal '(0 1 0 nil nil)
+                      (multiple-value-list
+                       (aggregate-input-owner-depth (list :array (list local subquery))))))
+      (rove:ok (equal '(0 0 nil nil nil) (multiple-value-list (aggregate-input-owner-depth aggregate))))))
 
 (rove:deftest subquery-consumer-stop-crosses-limit
     (let* ((visited 0)
@@ -327,25 +327,25 @@
       (rove:ok (and condition (string= (pg-error-sqlstate condition) (second case))) (first case)))))
 
 (rove:deftest native-length-of-concatenation
-  (let ((text-concat (symbol-function 'sql-text-concat))
-        (bytea-concat (symbol-function 'sql-bytea-concat)))
-    (flet ((unexpected-concat (left right)
-             (declare (ignore left right))
-             (error "Length evaluation materialized the concatenation")))
-      (unwind-protect
-           (progn
-             (setf (symbol-function 'sql-text-concat) #'unexpected-concat
-                   (symbol-function 'sql-bytea-concat) #'unexpected-concat)
-             (rove:ok (equal '((3 9))
-                             (subquery-test-rows
-                              "SELECT length(lhs || rhs), octet_length(lhs || rhs)
+    (let ((text-concat (symbol-function 'sql-text-concat))
+          (bytea-concat (symbol-function 'sql-bytea-concat)))
+      (flet ((unexpected-concat (left right)
+               (declare (ignore left right))
+               (error "Length evaluation materialized the concatenation")))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'sql-text-concat) #'unexpected-concat
+                     (symbol-function 'sql-bytea-concat) #'unexpected-concat)
+               (rove:ok (equal '((3 9))
+                               (subquery-test-rows
+                                "SELECT length(lhs || rhs), octet_length(lhs || rhs)
                                  FROM (VALUES ('é猫'::varchar(127), '𝄞'::text)) t(lhs, rhs)")))
-             (rove:ok (equal '((3 3))
-                             (subquery-test-rows
-                              "SELECT length(lhs || rhs), octet_length(lhs || rhs)
+               (rove:ok (equal '((3 3))
+                               (subquery-test-rows
+                                "SELECT length(lhs || rhs), octet_length(lhs || rhs)
                                  FROM (VALUES ('\\x00ff'::bytea, '\\xab'::bytea)) t(lhs, rhs)"))))
-        (setf (symbol-function 'sql-text-concat) text-concat
-              (symbol-function 'sql-bytea-concat) bytea-concat))))
+          (setf (symbol-function 'sql-text-concat) text-concat
+                (symbol-function 'sql-bytea-concat) bytea-concat))))
   (rove:ok (equal (list (list +null+ +null+))
                   (subquery-test-rows
                    "SELECT length(lhs || rhs), octet_length(rhs || lhs)
@@ -606,10 +606,8 @@
     (rove:ok (eq :do-execute (getf statement :type)))
     (rove:ok (equal '("n") (getf statement :names)))
     (rove:ok (equal '((:const 1)) (getf statement :using))))
-  (dolist (source '("BEGIN COMMIT; END;"))
-    (rove:ok (handler-case (progn (compile-do-source source) nil)
-               (pg-error (condition) (string= "0A000" (pg-error-sqlstate condition))))
-             source)))
+  (rove:ok (equal '((:type :do-commit :chain-p nil))
+                  (getf (compile-do-source "BEGIN COMMIT; END;") :statements))))
 
 (cl-spec:defproperty txid-current-preserves-full-xid-bits
     ((high (range integer 0 4294967295)) (low (range integer 3 4294967295)))
@@ -934,11 +932,13 @@
       (setf (gethash 20 *relation-reader-blockers*) :blocked)
       (rove:ok (handler-case (progn (register-relation-accesses '(10) '(10 20) 42) nil)
                  (pg-error (condition) (string= (pg-error-sqlstate condition) "57014"))))
-      (rove:ok (null (gethash 10 *relation-writers*)) "blocked reads install no partial writer")
+      (rove:ok (zerop (hash-table-count *relation-writers*)) "blocked admission installs no writer")
+      (rove:ok (zerop (hash-table-count *relation-readers*)) "blocked admission installs no reader")
       (remhash 20 *relation-reader-blockers*)
       (register-relation-accesses '(10) '(10 20) 42)
       (rove:ok (equal '(42) (gethash 10 *relation-writers*)))
-      (rove:ok (null (gethash 10 *relation-readers*)) "self-read needs no read-to-write upgrade")
+      (rove:ok (equal '(42) (gethash 10 *relation-readers*))
+               "overlapping access retains read ownership")
       (rove:ok (equal '(42) (gethash 20 *relation-readers*)))))
 
 (rove:deftest subquery-version-key-detects-change

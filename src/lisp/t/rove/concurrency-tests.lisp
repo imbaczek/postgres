@@ -32,7 +32,6 @@
                   (test-query-message "SELECT 'COMMIT'"))))
            "a transaction keyword inside a string cannot enter drain admission")
   (rove:ok (handler-case
-               (progn (parse-statements "COMMIT; SELECT") nil)
-             (pg-error () t)
-             (error () t))
+               (progn (parse-statements "COMMIT; SELECT (") nil)
+             (pg-error (condition) (equal (pg-error-sqlstate condition) "42601")))
            "a syntax error after COMMIT is detected while parsing the full message"))

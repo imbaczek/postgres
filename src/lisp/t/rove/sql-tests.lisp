@@ -3,27 +3,27 @@
 
 #-big-endian
 (rove:deftest postgres-octet-hash-matches-c-tail-and-block-lengths
-  ;; C's hashtext and hashtextextended under C collation, on a little-endian host.
-  (let ((bytes (sb-ext:string-to-octets "PostgreSQL-inet-UUID-octets_1234567890"
-                                       :external-format :ascii)))
-    (dolist (sample '((0 -1477818771 -3572798848792235293)
-                      (1 279666139 3074797806689124241)
-                      (2 -1548174891 5123953437724247702)
-                      (3 1674701388 7090944502392879272)
-                      (4 1500751045 5463752478078516941)
-                      (5 935807550 -2689572576532305728)
-                      (6 -431798747 -5994009785997659807)
-                      (7 -1148297526 -4831808600698699939)
-                      (8 -1181047618 -6974017251959423063)
-                      (9 -420006211 9048643521468229637)
-                      (10 -1696465276 714426876057922416)
-                      (11 12732993 -8778467512458004696)
-                      (12 1313312856 -1404081788407003705)
-                      (24 -824322397 -1451714139628765388)))
-      (destructuring-bind (size hash seeded-hash) sample
-        (let ((prefix (subseq bytes 0 size)))
-          (rove:ok (= (postgres-hash-octets prefix) hash))
-          (rove:ok (= (postgres-hash-octets-extended prefix -17) seeded-hash)))))))
+    ;; C's hashtext and hashtextextended under C collation, on a little-endian host.
+    (let ((bytes (sb-ext:string-to-octets "PostgreSQL-inet-UUID-octets_1234567890"
+                                          :external-format :ascii)))
+      (dolist (sample '((0 -1477818771 -3572798848792235293)
+                        (1 279666139 3074797806689124241)
+                        (2 -1548174891 5123953437724247702)
+                        (3 1674701388 7090944502392879272)
+                        (4 1500751045 5463752478078516941)
+                        (5 935807550 -2689572576532305728)
+                        (6 -431798747 -5994009785997659807)
+                        (7 -1148297526 -4831808600698699939)
+                        (8 -1181047618 -6974017251959423063)
+                        (9 -420006211 9048643521468229637)
+                        (10 -1696465276 714426876057922416)
+                        (11 12732993 -8778467512458004696)
+                        (12 1313312856 -1404081788407003705)
+                        (24 -824322397 -1451714139628765388)))
+        (destructuring-bind (size hash seeded-hash) sample
+          (let ((prefix (subseq bytes 0 size)))
+            (rove:ok (= (postgres-hash-octets prefix) hash))
+            (rove:ok (= (postgres-hash-octets-extended prefix -17) seeded-hash)))))))
 
 (rove:deftest numeric-hash-join-key-preserves-scale-independent-equality
     (let ((slots #(0)) (types #(:numeric)))
@@ -97,84 +97,84 @@
               (rove:ok (null *query-temp-files*))))))))
 
 (rove:deftest full-hash-join-reads-single-block-probe-partitions-once
-  (let ((*query-temp-directory* (uiop:temporary-directory))
-        (*statement-resource-usage* (make-statement-resource-usage))
-        (stats (make-hash-join-stats)))
-    (flet ((partition (key)
-             (logand (hash-join-row-hash (vector key) #(0) #(:int4))
-                     (1- +hash-join-batch-count+)))
-           (input (rows)
-             (make-sql-iterator (lambda () (when rows (values (pop rows) t))))))
-      (let* ((other (loop for key from 1 to 100
-                          unless (= (partition key) (partition 0)) return key))
-             (build (list #(0 12) (vector other 20)))
-             (charge (hash-join-row-charge (first build) nil nil))
-             (actual nil))
-        (with-query-temp-files
-          (let ((join (make-hash-join-iterator
-                       (input (list #(0 10) (vector other 20))) (input build)
-                       #(0) #(0) #(:int4) :stats stats
-                       ;; The one-eighth match-map reserve leaves exactly CHARGE.
-                       :memory-limit (floor (* 8 charge) 7)
-                       :preserve-probe-width 2 :preserve-build-width 2
-                       :residual (lambda (row) (= (aref row 1) (aref row 3))))))
-            (unwind-protect
-                 (map-sql-iterator join (lambda (row) (push (list (aref row 1) (aref row 3)) actual)))
-              (close-sql-iterator join)))
-          (rove:ok (null *query-temp-files*)))
-        (rove:ok (= (hash-join-stats-spill-batches stats) 2))
-        (rove:ok (= (hash-join-stats-build-blocks stats) 2))
-        (rove:ok (and (= (length actual) 3)
-                      (null (set-exclusive-or actual (list (list 10 +null+) (list +null+ 12) '(20 20))
-                                              :test #'equal))))
-        (let ((written (statement-resource-usage-spill-written-bytes *statement-resource-usage*))
-              (read (statement-resource-usage-spill-read-bytes *statement-resource-usage*)))
-          (rove:ok (and (plusp written) (= written read))))))))
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (*statement-resource-usage* (make-statement-resource-usage))
+          (stats (make-hash-join-stats)))
+      (flet ((partition (key)
+               (logand (hash-join-row-hash (vector key) #(0) #(:int4))
+                       (1- +hash-join-batch-count+)))
+             (input (rows)
+               (make-sql-iterator (lambda () (when rows (values (pop rows) t))))))
+        (let* ((other (loop for key from 1 to 100
+                            unless (= (partition key) (partition 0)) return key))
+               (build (list #(0 12) (vector other 20)))
+               (charge (hash-join-row-charge (first build) nil nil))
+               (actual nil))
+          (with-query-temp-files
+            (let ((join (make-hash-join-iterator
+                         (input (list #(0 10) (vector other 20))) (input build)
+                         #(0) #(0) #(:int4) :stats stats
+                         ;; The one-eighth match-map reserve leaves exactly CHARGE.
+                         :memory-limit (floor (* 8 charge) 7)
+                         :preserve-probe-width 2 :preserve-build-width 2
+                         :residual (lambda (row) (= (aref row 1) (aref row 3))))))
+              (unwind-protect
+                   (map-sql-iterator join (lambda (row) (push (list (aref row 1) (aref row 3)) actual)))
+                (close-sql-iterator join)))
+            (rove:ok (null *query-temp-files*)))
+          (rove:ok (= (hash-join-stats-spill-batches stats) 2))
+          (rove:ok (= (hash-join-stats-build-blocks stats) 2))
+          (rove:ok (and (= (length actual) 3)
+                        (null (set-exclusive-or actual (list (list 10 +null+) (list +null+ 12) '(20 20))
+                                                :test #'equal))))
+          (let ((written (statement-resource-usage-spill-written-bytes *statement-resource-usage*))
+                (read (statement-resource-usage-spill-read-bytes *statement-resource-usage*)))
+            (rove:ok (and (plusp written) (= written read))))))))
 
 (rove:deftest hash-join-initial-fanout-reserves-writer-memory
-  (let* ((work-memory 65536)
-         (replay-limit (hash-join-replay-build-memory work-memory (floor work-memory 8))))
-    (rove:ok (= (hash-join-initial-batch-count work-memory nil replay-limit nil) 8))
-    (rove:ok (= (hash-join-initial-batch-count work-memory (* 8 replay-limit) replay-limit nil) 8))
-    (rove:ok (= (hash-join-initial-batch-count work-memory (1+ (* 8 replay-limit)) replay-limit nil) 16))
-    (let ((fanout (hash-join-initial-batch-count work-memory (* 80 replay-limit) replay-limit nil)))
-      (rove:ok (= fanout 32))
-      (rove:ok (<= (* fanout +hash-join-writer-charge+) (floor work-memory 2)))
-      (rove:ok (= (+ (hash-join-initial-build-memory work-memory t)
-                     +hash-join-writer-reserve+)
-                  work-memory)))
-    (dolist (filter-p '(nil t))
-      (let ((threshold (+ (* 2 16 +hash-join-writer-charge+)
-                          (if filter-p +hash-join-spill-filter-bytes+ 0)))
-            (estimate (* 80 replay-limit)))
-        (rove:ok (= (hash-join-initial-batch-count (1- threshold) estimate replay-limit filter-p) 8))
-        (rove:ok (= (hash-join-initial-batch-count threshold estimate replay-limit filter-p) 16))))))
+    (let* ((work-memory 65536)
+           (replay-limit (hash-join-replay-build-memory work-memory (floor work-memory 8))))
+      (rove:ok (= (hash-join-initial-batch-count work-memory nil replay-limit nil) 8))
+      (rove:ok (= (hash-join-initial-batch-count work-memory (* 8 replay-limit) replay-limit nil) 8))
+      (rove:ok (= (hash-join-initial-batch-count work-memory (1+ (* 8 replay-limit)) replay-limit nil) 16))
+      (let ((fanout (hash-join-initial-batch-count work-memory (* 80 replay-limit) replay-limit nil)))
+        (rove:ok (= fanout 32))
+        (rove:ok (<= (* fanout +hash-join-writer-charge+) (floor work-memory 2)))
+        (rove:ok (= (+ (hash-join-initial-build-memory work-memory t)
+                       +hash-join-writer-reserve+)
+                    work-memory)))
+      (dolist (filter-p '(nil t))
+        (let ((threshold (+ (* 2 16 +hash-join-writer-charge+)
+                            (if filter-p +hash-join-spill-filter-bytes+ 0)))
+              (estimate (* 80 replay-limit)))
+          (rove:ok (= (hash-join-initial-batch-count (1- threshold) estimate replay-limit filter-p) 8))
+          (rove:ok (= (hash-join-initial-batch-count threshold estimate replay-limit filter-p) 16))))))
 
 (rove:deftest hash-join-build-admission-ignores-an-overestimate
-  (let* ((*query-temp-directory* (uiop:temporary-directory))
-         (work-memory 65536)
-         (row-charge (hash-join-row-charge #(65535) nil nil))
-         (row-count (floor (hash-join-initial-build-memory work-memory t) row-charge))
-         (stats (make-hash-join-stats))
-         (found nil))
-    (with-query-temp-files
-      (flet ((input ()
-               (let ((key 0))
-                 (make-sql-iterator
-                  (lambda ()
-                    (when (< key row-count)
-                      (values (vector (prog1 key (incf key))) t)))))))
-        (let ((join (make-hash-join-iterator
-                     (input) (input) #(0) #(0) #(:int4) :stats stats
-                     :memory-limit work-memory :estimated-build-bytes (* 16 work-memory)
-                     :preserve-probe-width 1 :preserve-build-width 1)))
-          (unwind-protect
-               (map-sql-iterator join (lambda (row) (push row found)))
-            (close-sql-iterator join))))
-      (rove:ok (null *query-temp-files*)))
-    (rove:ok (= (length found) row-count))
-    (rove:ok (every (lambda (row) (eql (aref row 0) (aref row 1))) found))
-    (rove:ok (zerop (hash-join-stats-spill-batches stats)))))
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (work-memory 65536)
+           (row-charge (hash-join-row-charge #(65535) nil nil))
+           (row-count (floor (hash-join-initial-build-memory work-memory t) row-charge))
+           (stats (make-hash-join-stats))
+           (found nil))
+      (with-query-temp-files
+        (flet ((input ()
+                 (let ((key 0))
+                   (make-sql-iterator
+                    (lambda ()
+                      (when (< key row-count)
+                        (values (vector (prog1 key (incf key))) t)))))))
+          (let ((join (make-hash-join-iterator
+                       (input) (input) #(0) #(0) #(:int4) :stats stats
+                       :memory-limit work-memory :estimated-build-bytes (* 16 work-memory)
+                       :preserve-probe-width 1 :preserve-build-width 1)))
+            (unwind-protect
+                 (map-sql-iterator join (lambda (row) (push row found)))
+              (close-sql-iterator join))))
+        (rove:ok (null *query-temp-files*)))
+      (rove:ok (= (length found) row-count))
+      (rove:ok (every (lambda (row) (eql (aref row 0) (aref row 1))) found))
+      (rove:ok (zerop (hash-join-stats-spill-batches stats)))))
 
 (rove:deftest left-hash-join-replays-unmatched-rows-once
     (let ((*query-temp-directory* (uiop:temporary-directory)))
@@ -390,38 +390,38 @@
                         (pg-error (condition) (pg-error-sqlstate condition)))) sql)))
 
 (rove:deftest distinct-on-keys-use-aliases-ordinals-and-hidden-expressions
-  (let* ((ast (first (parse-statements
-                      "SELECT DISTINCT ON (chosen, 2, 1 + 4) 7 AS chosen, 2 AS other")))
-         (chosen (analyze-expr (getf (first (getf ast :targets)) :expr) nil))
-         (other (analyze-expr (getf (second (getf ast :targets)) :expr) nil))
-         (targets (list (list :name "chosen" :expr chosen)
-                        (list :name "other" :expr other)))
-         (keys (analyze-select-distinct-on
-                (getf ast :distinct-on) nil targets (list (cons other t) (cons chosen nil)))))
-    (rove:ok (eq (first keys) chosen))
-    (rove:ok (eq (second keys) other))
-    (rove:ok (= (eval-expr (third keys) #()) 5))
-    (dolist (sql '("SELECT DISTINCT ON (1) 7 AS chosen, 2 AS other ORDER BY other, chosen"
-                   "SELECT DISTINCT ON (3) 7 AS chosen, 2 AS other"
-                   "SELECT DISTINCT ON (1) x, x FROM (VALUES (7)) AS q(x) ORDER BY 2"))
-      (rove:ok (equal "42P10"
-                      (handler-case (progn (subquery-test-rows sql) nil)
-                        (pg-error (condition) (pg-error-sqlstate condition))))
-               sql))))
+    (let* ((ast (first (parse-statements
+                        "SELECT DISTINCT ON (chosen, 2, 1 + 4) 7 AS chosen, 2 AS other")))
+           (chosen (analyze-expr (getf (first (getf ast :targets)) :expr) nil))
+           (other (analyze-expr (getf (second (getf ast :targets)) :expr) nil))
+           (targets (list (list :name "chosen" :expr chosen)
+                          (list :name "other" :expr other)))
+           (keys (analyze-select-distinct-on
+                  (getf ast :distinct-on) nil targets (list (cons other t) (cons chosen nil)))))
+      (rove:ok (eq (first keys) chosen))
+      (rove:ok (eq (second keys) other))
+      (rove:ok (= (eval-expr (third keys) #()) 5))
+      (dolist (sql '("SELECT DISTINCT ON (1) 7 AS chosen, 2 AS other ORDER BY other, chosen"
+                     "SELECT DISTINCT ON (3) 7 AS chosen, 2 AS other"
+                     "SELECT DISTINCT ON (1) x, x FROM (VALUES (7)) AS q(x) ORDER BY 2"))
+        (rove:ok (equal "42P10"
+                        (handler-case (progn (subquery-test-rows sql) nil)
+                          (pg-error (condition) (pg-error-sqlstate condition))))
+                 sql))))
 
 (rove:deftest instrumented-distinct-on-closes-sort-readers
-  (let* ((ast (first (parse-statements
-                      "SELECT DISTINCT ON (k) k FROM (VALUES (1),(1),(2)) v(k) ORDER BY k")))
-         (plan (plan-select-query ast))
-         (relations (getf (query-plan-prepared plan) :relations))
-         (*query-plan-instrumentation-p* :rows))
-    (dolist (pull-p '(nil t))
-      (let* ((*sql-open-iterators* (make-hash-table :test #'eq))
-             (input (make-resumable-query-plan-iterator plan relations)))
-        (unwind-protect
-             (when pull-p (rove:ok (nth-value 1 (sql-iterator-next input))))
-          (close-sql-iterator input))
-        (rove:ok (zerop (hash-table-count *sql-open-iterators*)))))))
+    (let* ((ast (first (parse-statements
+                        "SELECT DISTINCT ON (k) k FROM (VALUES (1),(1),(2)) v(k) ORDER BY k")))
+           (plan (plan-select-query ast))
+           (relations (getf (query-plan-prepared plan) :relations))
+           (*query-plan-instrumentation-p* :rows))
+      (dolist (pull-p '(nil t))
+        (let* ((*sql-open-iterators* (make-hash-table :test #'eq))
+               (input (make-resumable-query-plan-iterator plan relations)))
+          (unwind-protect
+               (when pull-p (rove:ok (nth-value 1 (sql-iterator-next input))))
+            (close-sql-iterator input))
+          (rove:ok (zerop (hash-table-count *sql-open-iterators*)))))))
 
 (cl-spec:defproperty record-prefix-determines-comparison
     ((prefix (range integer -10000 10000)) (delta (range integer 1 100)))
@@ -563,13 +563,16 @@
                  "ordinary calls use the existing function evaluator"))))
 
 (rove:deftest test-sql-current-wal-lsn
-    (let* ((*wal-end-lsn* #x123456789)
+    (let* ((*wal-end-lsn* #x123456799)
+           (*wal-durable-lsn* #x123456789)
+           (*wal-explicit-write-frontier* nil)
+           (*wal-output-stream* nil)
            (statement (first (parse-statements "SELECT pg_current_wal_lsn()")))
            (target (first (getf statement :targets)))
            (expression (analyze-expr (getf target :expr) nil)))
       (rove:ok (and (eq (expr-type expression) :pg-lsn)
-                    (= (eval-expr expression nil) *wal-end-lsn*))
-               "pg_current_wal_lsn exposes a typed numeric SQL commit barrier")
+                    (= (eval-expr expression nil) #x123456789))
+               "pg_current_wal_lsn returns the written position as a typed numeric LSN")
       (rove:ok (string= (value->text (eval-expr expression nil) :pg-lsn) "1/23456789")
                "pg_current_wal_lsn retains C text output")))
 
@@ -581,9 +584,9 @@
                "TRUNCATE parses an explicit table list")))
 
 (rove:deftest test-sql-standard-routine-body-parser
-  (let ((statement (first (parse-statements "CREATE FUNCTION f() RETURNS int RETURN 51"))))
-    (rove:ok (equal (getf statement :sql-body) '(:return (:const 51))))
-    (rove:ok (null (getf statement :options))))
+    (let ((statement (first (parse-statements "CREATE FUNCTION f() RETURNS int RETURN 51"))))
+      (rove:ok (equal (getf statement :sql-body) '(:return (:const 51))))
+      (rove:ok (null (getf statement :options))))
   (let* ((statements (parse-statements
                       "CREATE FUNCTION f(int) RETURNS int LANGUAGE SQL BEGIN ATOMIC
                        ; SELECT CASE WHEN true THEN $1 ELSE 0 END; RETURN $1; END; SELECT 51"))
@@ -600,15 +603,15 @@
     (rove:ok (equal (cdr (assoc :source (getf statement :options))) "SELECT 51"))))
 
 (rove:deftest test-sql-standard-routine-body-nesting-limit
-  (let ((nested (with-output-to-string (stream)
-                  (dotimes (index 65)
-                    (write-string "CREATE FUNCTION f() RETURNS integer BEGIN ATOMIC " stream))
-                  (write-string "SELECT 1; " stream)
-                  (dotimes (index 65)
-                    (write-string "END; " stream)))))
-    (rove:ok (equal "54001"
-                    (handler-case (progn (parse-statements nested) nil)
-                      (pg-error (condition) (pg-error-sqlstate condition))))))
+    (let ((nested (with-output-to-string (stream)
+                    (dotimes (index 65)
+                      (write-string "CREATE FUNCTION f() RETURNS integer BEGIN ATOMIC " stream))
+                    (write-string "SELECT 1; " stream)
+                    (dotimes (index 65)
+                      (write-string "END; " stream)))))
+      (rove:ok (equal "54001"
+                      (handler-case (progn (parse-statements nested) nil)
+                        (pg-error (condition) (pg-error-sqlstate condition))))))
   (rove:ok (eq :select (getf (first (parse-statements "SELECT 1")) :type))))
 
 (rove:deftest top-n-spill-charge-matches-serialized-item-estimate
@@ -970,8 +973,8 @@
                      (rove:ok (= 21 (aref hidden 18)))
                      (rove:ok (string= "postgres" (aref hidden 1)))
                      (multiple-value-bind (octets prefix) (sql-inet-parts (aref row 7))
-                  (rove:ok (equalp address octets))
-                  (rove:ok (= 32 prefix)))
+                       (rove:ok (equalp address octets))
+                       (rove:ok (= 32 prefix)))
                      (rove:ok (eq +null+ (aref hidden 7)))
                      (rove:ok (string= "test.example" (aref row 8)))
                      (rove:ok (eq +null+ (aref hidden 8)))
@@ -1011,51 +1014,51 @@
         (rove:ok (>= (aref row 13) (aref row 12))))))
 
 (rove:deftest activity-details-follow-inherited-role-privileges
-  (let* ((*catalog* (make-catalog))
-         (*backend* (make-backend :startup-user "observer"))
-         (*backend-registry* (make-hash-table))
-         (*backend-admission-classes* (make-hash-table :test #'eq))
-         (*backend-client-addresses* (make-hash-table :test #'eq))
-         (*backend-client-ports* (make-hash-table :test #'eq))
-         (*active-xid-backends* (make-hash-table :test #'eql))
-         (owner (make-backend :startup-user "owner" :pid 42 :database-oid 5))
-         (observer (make-pg-role :oid 10001 :name "observer"))
-         (roles (catalog-roles *catalog*)))
-    (setf (gethash "owner" roles) (make-pg-role :oid 10002 :name "owner")
-          (gethash "observer" roles) observer
-          (gethash 42 *backend-registry*) owner
-          (gethash owner *backend-admission-classes*) :ordinary
-          (gethash owner *backend-client-ports*) 54321
-          (backend-activity-query owner) "SELECT 42"
-          (backend-replication-mode owner) :physical)
-    (flet ((check (memberships expected-port expected-query expected-backend-type)
-             (setf (pg-role-memberships observer) memberships)
-             (let* ((view (first (sql-activity-view-rows)))
-                    (direct (first (sql-activity-snapshot-rows 42 #'sql-native-activity-row))))
-               (rove:ok (eql expected-port (aref view 9)))
-               (rove:ok (eql expected-port (aref direct 14)))
-               (rove:ok (equal expected-query (aref view 20)))
-               (rove:ok (equal expected-query (aref direct 5)))
-               (rove:ok (equal expected-backend-type (aref view 21)))
-               (rove:ok (equal expected-backend-type (aref direct 17))))))
-      (check nil +null+ "<insufficient privilege>" +null+)
-      (check '((11000 10002 10001 10 nil nil t)) +null+ "<insufficient privilege>" +null+)
-      (check '((11000 10002 10001 10 nil t nil)) 54321 "SELECT 42" "walsender")
-      (check '((11001 3373 10001 10 nil nil t)) +null+ "<insufficient privilege>" +null+)
-      (check '((11001 3373 10001 10 nil t nil)) 54321 "SELECT 42" "walsender"))))
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :startup-user "observer"))
+           (*backend-registry* (make-hash-table))
+           (*backend-admission-classes* (make-hash-table :test #'eq))
+           (*backend-client-addresses* (make-hash-table :test #'eq))
+           (*backend-client-ports* (make-hash-table :test #'eq))
+           (*active-xid-backends* (make-hash-table :test #'eql))
+           (owner (make-backend :startup-user "owner" :pid 42 :database-oid 5))
+           (observer (make-pg-role :oid 10001 :name "observer"))
+           (roles (catalog-roles *catalog*)))
+      (setf (gethash "owner" roles) (make-pg-role :oid 10002 :name "owner")
+            (gethash "observer" roles) observer
+            (gethash 42 *backend-registry*) owner
+            (gethash owner *backend-admission-classes*) :ordinary
+            (gethash owner *backend-client-ports*) 54321
+            (backend-activity-query owner) "SELECT 42"
+            (backend-replication-mode owner) :physical)
+      (flet ((check (memberships expected-port expected-query expected-backend-type)
+               (setf (pg-role-memberships observer) memberships)
+               (let* ((view (first (sql-activity-view-rows)))
+                      (direct (first (sql-activity-snapshot-rows 42 #'sql-native-activity-row))))
+                 (rove:ok (eql expected-port (aref view 9)))
+                 (rove:ok (eql expected-port (aref direct 14)))
+                 (rove:ok (equal expected-query (aref view 20)))
+                 (rove:ok (equal expected-query (aref direct 5)))
+                 (rove:ok (equal expected-backend-type (aref view 21)))
+                 (rove:ok (equal expected-backend-type (aref direct 17))))))
+        (check nil +null+ "<insufficient privilege>" +null+)
+        (check '((11000 10002 10001 10 nil nil t)) +null+ "<insufficient privilege>" +null+)
+        (check '((11000 10002 10001 10 nil t nil)) 54321 "SELECT 42" "walsender")
+        (check '((11001 3373 10001 10 nil nil t)) +null+ "<insufficient privilege>" +null+)
+        (check '((11001 3373 10001 10 nil t nil)) 54321 "SELECT 42" "walsender"))))
 
 (rove:deftest activity-snapshot-xmins-by-backend
-  (let ((backend (make-backend))
-        (other (make-backend))
-        (*active-snapshot-set* (make-hash-table :test #'eq)))
-    (setf (gethash (make-snapshot-struct :xmin (+ +xid-cycle+ 7)) *active-snapshot-set*) backend
-          (gethash (make-snapshot-struct :xmin (- +xid-cycle+ 1)) *active-snapshot-set*) backend
-          (gethash (make-snapshot-struct :xmin 23) *active-snapshot-set*) other
-          (gethash (make-snapshot-struct :xmin 3) *active-snapshot-set*) t)
-    (let ((xmins (active-snapshot-xmins-by-backend)))
-      (rove:ok (= 2 (hash-table-count xmins)))
-      (rove:ok (= (- +xid-cycle+ 1) (gethash backend xmins)))
-      (rove:ok (= 23 (gethash other xmins))))))
+    (let ((backend (make-backend))
+          (other (make-backend))
+          (*active-snapshot-set* (make-hash-table :test #'eq)))
+      (setf (gethash (make-snapshot-struct :xmin (+ +xid-cycle+ 7)) *active-snapshot-set*) backend
+            (gethash (make-snapshot-struct :xmin (- +xid-cycle+ 1)) *active-snapshot-set*) backend
+            (gethash (make-snapshot-struct :xmin 23) *active-snapshot-set*) other
+            (gethash (make-snapshot-struct :xmin 3) *active-snapshot-set*) t)
+      (let ((xmins (active-snapshot-xmins-by-backend)))
+        (rove:ok (= 2 (hash-table-count xmins)))
+        (rove:ok (= (- +xid-cycle+ 1) (gethash backend xmins)))
+        (rove:ok (= 23 (gethash other xmins))))))
 
 (rove:deftest test-sql-statement-statistics-rows
     (let ((*statement-statistics-store* (make-statement-statistics-store 4 64 :shards 1))
@@ -1083,75 +1086,75 @@
         (rove:ok (= 3 (aref row 17))))))
 
 (rove:deftest plpgsql-integer-evaluators-preserve-result-type
-  (let* ((variable (make-plpgsql-variable :name "n" :type :int4))
-         (*plpgsql-variables* (list variable))
-         (arithmetic '(:binop "+" (:column "n") (:const 1)))
-         (condition '(:binop ">" (:column "n") (:const 1))))
-    (dolist (routine (list nil (make-pg-routine)))
-      (let* ((*plpgsql-routine* routine)
-             (value-evaluator (prepare-plpgsql-integer-expression arithmetic nil))
-             (condition-evaluator (prepare-plpgsql-integer-expression condition t)))
-        (setf (plpgsql-variable-value variable) +null+)
-        (rove:ok (equal (list +null+ :int4)
-                        (multiple-value-list (funcall value-evaluator))))
-        (rove:ok (equal (list +null+ :bool)
-                        (multiple-value-list (funcall condition-evaluator))))
-        (setf (plpgsql-variable-value variable) 2)
-        (rove:ok (equal '(3 :int4)
-                        (multiple-value-list (funcall value-evaluator))))
-        (rove:ok (equal '(t :bool)
-                        (multiple-value-list (funcall condition-evaluator))))
-        (when routine
-          (rove:ok (equal '(3 :int4 t)
-                          (multiple-value-list
-                           (eval-transient-plpgsql-integer-expression arithmetic nil)))))))))
+    (let* ((variable (make-plpgsql-variable :name "n" :type :int4))
+           (*plpgsql-variables* (list variable))
+           (arithmetic '(:binop "+" (:column "n") (:const 1)))
+           (condition '(:binop ">" (:column "n") (:const 1))))
+      (dolist (routine (list nil (make-pg-routine)))
+        (let* ((*plpgsql-routine* routine)
+               (value-evaluator (prepare-plpgsql-integer-expression arithmetic nil))
+               (condition-evaluator (prepare-plpgsql-integer-expression condition t)))
+          (setf (plpgsql-variable-value variable) +null+)
+          (rove:ok (equal (list +null+ :int4)
+                          (multiple-value-list (funcall value-evaluator))))
+          (rove:ok (equal (list +null+ :bool)
+                          (multiple-value-list (funcall condition-evaluator))))
+          (setf (plpgsql-variable-value variable) 2)
+          (rove:ok (equal '(3 :int4)
+                          (multiple-value-list (funcall value-evaluator))))
+          (rove:ok (equal '(t :bool)
+                          (multiple-value-list (funcall condition-evaluator))))
+          (when routine
+            (rove:ok (equal '(3 :int4 t)
+                            (multiple-value-list
+                             (eval-transient-plpgsql-integer-expression arithmetic nil)))))))))
 
 (rove:deftest test-stored-routine-owner-permissions
-  (let* ((*catalog* (make-catalog :roles (make-hash-table :test #'equal)))
-         (*backend* (make-backend :startup-user "routine_owner"))
-         (routine (make-pg-routine :oid 17000 :name "routine_probe" :owner "routine_owner")))
-    (setf (gethash "routine_owner" (catalog-roles *catalog*))
-          (make-pg-role :oid 17001 :name "routine_owner"))
-    (flet ((denial (owner)
-             (handler-case (progn (stage-routine-owner nil routine owner) nil)
-               (pg-error (condition)
-                 (list (pg-error-sqlstate condition) (pg-error-message condition))))))
-      (rove:ok (null (denial "routine_owner")))
-      (rove:ok (equal '("42501" "must be able to SET ROLE \"another_role\"") (denial "another_role")))
-      (setf (backend-startup-user *backend*) "other_actor"
-            (gethash "other_actor" (catalog-roles *catalog*))
-            (make-pg-role :oid 17002 :name "other_actor"))
-      (rove:ok (null (denial "routine_owner")))
-      (rove:ok (equal '("42501" "must be owner of function routine_probe") (denial "other_actor"))))
-    (let ((role (make-pg-role :oid 17002 :name "other_actor" :superuser-p t)))
-      (setf (gethash (pg-role-name role) (catalog-roles *catalog*)) role)
-      (rove:ok (null (check-routine-owner routine))))))
+    (let* ((*catalog* (make-catalog :roles (make-hash-table :test #'equal)))
+           (*backend* (make-backend :startup-user "routine_owner"))
+           (routine (make-pg-routine :oid 17000 :name "routine_probe" :owner "routine_owner")))
+      (setf (gethash "routine_owner" (catalog-roles *catalog*))
+            (make-pg-role :oid 17001 :name "routine_owner"))
+      (flet ((denial (owner)
+               (handler-case (progn (stage-routine-owner nil routine owner) nil)
+                 (pg-error (condition)
+                   (list (pg-error-sqlstate condition) (pg-error-message condition))))))
+        (rove:ok (null (denial "routine_owner")))
+        (rove:ok (equal '("42501" "must be able to SET ROLE \"another_role\"") (denial "another_role")))
+        (setf (backend-startup-user *backend*) "other_actor"
+              (gethash "other_actor" (catalog-roles *catalog*))
+              (make-pg-role :oid 17002 :name "other_actor"))
+        (rove:ok (null (denial "routine_owner")))
+        (rove:ok (equal '("42501" "must be owner of function routine_probe") (denial "other_actor"))))
+      (let ((role (make-pg-role :oid 17002 :name "other_actor" :superuser-p t)))
+        (setf (gethash (pg-role-name role) (catalog-roles *catalog*)) role)
+        (rove:ok (null (check-routine-owner routine))))))
 
 (rove:deftest test-native-routine-drop-uses-role-identity
-  (let* ((*catalog* (make-catalog :roles (make-hash-table :test #'equal)))
-         (*backend* (make-backend :startup-user "drop_actor"))
-         (transaction (make-catalog-transaction (current-database)))
-         (role (make-pg-role :oid 17001 :name "drop_actor")))
-    (setf (gethash "drop_actor" (catalog-roles *catalog*)) role)
-    (flet ((denial (name types routine-p)
-             (handler-case
-                 (progn
-                   (collect-sql-routines-to-drop
-                    transaction
-                    (list :routine-p routine-p :signatures (list (list name t types)))
-                    (lambda (&rest args) (error "Unexpected missing target ~s" args)))
-                   nil)
-               (pg-error (condition)
-                 (list (pg-error-sqlstate condition) (pg-error-message condition))))))
-      (rove:ok (equal '("42501" "must be owner of routine pg_backend_pid")
-                      (denial "pg_backend_pid" nil t)))
-      (rove:ok (equal '("42809" "\"sum\" is an aggregate function")
-                      (denial "sum" '(:int4) nil)))
-      (setf (pg-role-superuser-p role) t)
-      (rove:ok (equal '("2BP01" "cannot drop function pg_backend_pid() because it is required by the database system")
-                      (denial "pg_backend_pid" nil t)))
-      (rove:ok (equal '("2BP01" "cannot drop function sum(integer) because it is required by the database system")
-                      (denial "sum" '(:int4) t))))))
+    (let* ((*catalog* (make-catalog :roles (make-hash-table :test #'equal)))
+           (*backend* (make-backend :startup-user "drop_actor"))
+           (transaction (make-catalog-transaction (current-database)))
+           (role (make-pg-role :oid 17001 :name "drop_actor")))
+      (setf (gethash "drop_actor" (catalog-roles *catalog*)) role)
+      (flet ((denial (name types routine-p)
+               (handler-case
+                   (progn
+                     (collect-sql-routines-to-drop
+                      transaction
+                      (list :routine-p routine-p :signatures (list (list name t types)))
+                      (lambda (&rest args) (error "Unexpected missing target ~s" args)))
+                     nil)
+                 (pg-error (condition)
+                   (list (pg-error-sqlstate condition) (pg-error-message condition))))))
+        (rove:ok (equal '("42501" "must be owner of routine pg_backend_pid")
+                        (denial "pg_backend_pid" nil t)))
+        (rove:ok (equal '("42809" "\"sum\" is an aggregate function")
+                        (denial "sum" '(:int4) nil)))
+        (setf (pg-role-superuser-p role) t)
+        (rove:ok (equal '("2BP01" "cannot drop function pg_backend_pid() because it is required by the database system")
+                        (denial "pg_backend_pid" nil t)))
+        (rove:ok (equal '("2BP01" "cannot drop function sum(integer) because it is required by the database system")
+                        (denial "sum" '(:int4) t))))))
 
 (rove:deftest test-sql-statement-statistics-reset
     (let ((*statement-statistics-store* (make-statement-statistics-store 2 0))
@@ -1279,10 +1282,10 @@
       (rove:ok (= 2044300642419585876 (statement-shape-id shape)))))
 
 (rove:deftest aggregate-subquery-fingerprint-can-be-unsupported
-  (dolist (sql '("SELECT sum((SELECT v)) FROM (VALUES (1),(2)) s(v)"
-                 "SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY v) FROM (VALUES (1),(2)) s(v)"
-                 "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY (SELECT v)) FROM (VALUES (1),(2)) s(v)"))
-    (rove:ok (null (statement-select-fingerprint (prepare-select (first (parse-statements sql))))))))
+    (dolist (sql '("SELECT sum((SELECT v)) FROM (VALUES (1),(2)) s(v)"
+                   "SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY v) FROM (VALUES (1),(2)) s(v)"
+                   "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY (SELECT v)) FROM (VALUES (1),(2)) s(v)"))
+      (rove:ok (null (statement-select-fingerprint (prepare-select (first (parse-statements sql))))))))
 
 (rove:deftest test-statement-select-fingerprint
     (flet ((fingerprint (sql)
@@ -1344,17 +1347,17 @@
                            (fingerprint "select count(*) where 2 > 1 having count(*) > 1")))))))
 
 (rove:deftest aggregate-filter-statement-fingerprint
-  (flet ((fingerprint (sql)
-           (statement-select-fingerprint (prepare-select (first (parse-statements sql))))))
-    (dolist (over '("" " OVER ()"))
-      (let ((plain (fingerprint (concatenate 'string "SELECT count(*)" over)))
-            (equality (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 1 = 2)" over)))
-            (other-values (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 3 = 4)" over)))
-            (inequality (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 1 <> 2)" over))))
-        (rove:ok (every #'integerp (list plain equality other-values inequality)))
-        (rove:ok (eql equality other-values))
-        (rove:ok (not (eql plain equality)))
-        (rove:ok (not (eql equality inequality)))))))
+    (flet ((fingerprint (sql)
+             (statement-select-fingerprint (prepare-select (first (parse-statements sql))))))
+      (dolist (over '("" " OVER ()"))
+        (let ((plain (fingerprint (concatenate 'string "SELECT count(*)" over)))
+              (equality (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 1 = 2)" over)))
+              (other-values (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 3 = 4)" over)))
+              (inequality (fingerprint (concatenate 'string "SELECT count(*) FILTER (WHERE 1 <> 2)" over))))
+          (rove:ok (every #'integerp (list plain equality other-values inequality)))
+          (rove:ok (eql equality other-values))
+          (rove:ok (not (eql plain equality)))
+          (rove:ok (not (eql equality inequality)))))))
 
 (rove:deftest test-statement-fingerprint-rejects-unknown-node
     (let ((unknown '(:unknown-analyzed-node :type :int4 :typmod -1)))
@@ -1444,12 +1447,12 @@
         (rove:ok (= 1 (length (snapshot-statement-statistics store)))))))
 
 (rove:deftest index-range-integer-parameter-widths
-  (dolist (entry '((:int2 :int2) (:int4 :int2 :int4) (:int8 :int2 :int4 :int8)))
-    (destructuring-bind (key-type &rest accepted) entry
-      (dolist (input-type '(:int2 :int4 :int8 :numeric))
-        (let ((comparison (list 1 ">=" nil input-type nil (list :parameter 1 :type input-type))))
-          (rove:ok (eq (not (null (member input-type accepted)))
-                       (not (null (index-comparison-usable-p comparison key-type))))))))))
+    (dolist (entry '((:int2 :int2) (:int4 :int2 :int4) (:int8 :int2 :int4 :int8)))
+      (destructuring-bind (key-type &rest accepted) entry
+        (dolist (input-type '(:int2 :int4 :int8 :numeric))
+          (let ((comparison (list 1 ">=" nil input-type nil (list :parameter 1 :type input-type))))
+            (rove:ok (eq (not (null (member input-type accepted)))
+                         (not (null (index-comparison-usable-p comparison key-type))))))))))
 
 (rove:deftest test-ordered-limit-restores-sort-after-index-replacement
     (let* ((table (make-pg-class :oid 91011 :name "stale_ordered_table"))
@@ -1470,52 +1473,52 @@
                "stale index admission still sorts the fallback before applying LIMIT")))
 
 (rove:deftest test-ordered-aggregate-restores-sort-after-index-replacement
-  (let* ((table (make-pg-class :oid 91011 :name "stale_aggregate_table"))
-         (key '(:col 1 :type :int4 :typmod -1))
-         (input (list :array '((:col 2 :type :text :typmod -1)
-                               (:const "," :type :text :typmod -1))
-                      :type (sql-array-type :text) :typmod -1))
-         (sort (list :keys '((2 :int4 t)) :order-inputs (list key)))
-         (descriptor (list :kind :string-agg :type :text :input input :aggregate-sort sort))
-         (scan (list :index-scan 0 91011 91013 nil nil nil :backward))
-         (plan (%make-query-plan :physical (list :sorted-aggregate nil (list descriptor) scan)))
-         (relations (list (list :table table :path (make-select-scan-path)
-                                :row-source (lambda () (list #(1 "a") #(8 "h") #(2 "b") #(5 "e"))))))
-         (rows nil))
-    (reconcile-query-plan-access-paths plan relations)
-    (rove:ok (eq :seq-scan (first scan)))
-    (map-query-plan-rows plan relations (lambda (row) (push (aref row 0) rows)))
-    (rove:ok (equal '("h,e,b,a") rows)
-             "The aggregate sorts rows from the replacement sequential scan.")))
+    (let* ((table (make-pg-class :oid 91011 :name "stale_aggregate_table"))
+           (key '(:col 1 :type :int4 :typmod -1))
+           (input (list :array '((:col 2 :type :text :typmod -1)
+                                 (:const "," :type :text :typmod -1))
+                        :type (sql-array-type :text) :typmod -1))
+           (sort (list :keys '((2 :int4 t)) :order-inputs (list key)))
+           (descriptor (list :kind :string-agg :type :text :input input :aggregate-sort sort))
+           (scan (list :index-scan 0 91011 91013 nil nil nil :backward))
+           (plan (%make-query-plan :physical (list :sorted-aggregate nil (list descriptor) scan)))
+           (relations (list (list :table table :path (make-select-scan-path)
+                                  :row-source (lambda () (list #(1 "a") #(8 "h") #(2 "b") #(5 "e"))))))
+           (rows nil))
+      (reconcile-query-plan-access-paths plan relations)
+      (rove:ok (eq :seq-scan (first scan)))
+      (map-query-plan-rows plan relations (lambda (row) (push (aref row 0) rows)))
+      (rove:ok (equal '("h,e,b,a") rows)
+               "The aggregate sorts rows from the replacement sequential scan.")))
 
 (rove:deftest test-with-ties-cutoff-owns-boundary-keys
-  (let* ((values (list 1 1 2 2 2 3 4))
-         (keys (vector +null+ 0))
-         (calls 0)
-         (closed-p nil)
-         (iterator
-           (make-with-ties-limit-iterator
-            2 1
-            (lambda ()
-              (make-sql-iterator
-               (lambda ()
-                 (incf calls)
-                 (when values
-                   (let ((value (pop values)))
-                     (setf (aref keys 1) value)
-                     (values value t))))
-               (lambda () (setf closed-p t))))
-            (lambda () keys))))
-    (unwind-protect
-         (progn
-           (dolist (expected '(1 2 2 2))
-             (rove:ok (equal (list expected t nil nil nil)
-                             (multiple-value-list (sql-iterator-next iterator)))))
-           (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
-           (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
-           (rove:ok (= calls 6) "Repeated pulls stop at the first nonpeer."))
-      (close-sql-iterator iterator))
-    (rove:ok closed-p))
+    (let* ((values (list 1 1 2 2 2 3 4))
+           (keys (vector +null+ 0))
+           (calls 0)
+           (closed-p nil)
+           (iterator
+             (make-with-ties-limit-iterator
+              2 1
+              (lambda ()
+                (make-sql-iterator
+                 (lambda ()
+                   (incf calls)
+                   (when values
+                     (let ((value (pop values)))
+                       (setf (aref keys 1) value)
+                       (values value t))))
+                 (lambda () (setf closed-p t))))
+              (lambda () keys))))
+      (unwind-protect
+           (progn
+             (dolist (expected '(1 2 2 2))
+               (rove:ok (equal (list expected t nil nil nil)
+                               (multiple-value-list (sql-iterator-next iterator)))))
+             (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+             (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+             (rove:ok (= calls 6) "Repeated pulls stop at the first nonpeer."))
+        (close-sql-iterator iterator))
+      (rove:ok closed-p))
   (let ((iterator (make-with-ties-limit-iterator
                    0 nil (lambda () (error "zero count opened input")) (constantly nil))))
     (unwind-protect
@@ -1523,71 +1526,71 @@
       (close-sql-iterator iterator))))
 
 (rove:deftest test-text-concat-keeps-ascii-compact
-  (let* ((left '(:parameter 1 :type :text :typmod -1))
-         (right (list :const (make-string 1 :element-type 'character :initial-element #\z)
-                      :type :text :typmod -1))
-         (expression (analyze-text-concatenation left right))
-         (*query-parameter-values* (vector (coerce "abc" 'base-string))))
-    (let ((result (eval-expr expression nil)))
-      (rove:ok (typep result 'base-string))
-      (rove:ok (string= result "abcz")))
-    (setf (aref *query-parameter-values* 0) "é猫")
-    (rove:ok (string= (eval-expr expression nil) "é猫z"))
-    (setf (aref *query-parameter-values* 0) +null+)
-    (rove:ok (eq (eval-expr expression nil) +null+))))
+    (let* ((left '(:parameter 1 :type :text :typmod -1))
+           (right (list :const (make-string 1 :element-type 'character :initial-element #\z)
+                        :type :text :typmod -1))
+           (expression (analyze-text-concatenation left right))
+           (*query-parameter-values* (vector (coerce "abc" 'base-string))))
+      (let ((result (eval-expr expression nil)))
+        (rove:ok (typep result 'base-string))
+        (rove:ok (string= result "abcz")))
+      (setf (aref *query-parameter-values* 0) "é猫")
+      (rove:ok (string= (eval-expr expression nil) "é猫z"))
+      (setf (aref *query-parameter-values* 0) +null+)
+      (rove:ok (eq (eval-expr expression nil) +null+))))
 
 (rove:deftest test-with-ties-uses-hidden-sort-keys
-  (let* ((plan (plan-select-query
-                (first (parse-statements
-                        "SELECT n FROM (VALUES (3, 2), (1, 1), (2, 1), (4, 3)) AS r(n, k)
+    (let* ((plan (plan-select-query
+                  (first (parse-statements
+                          "SELECT n FROM (VALUES (3, 2), (1, 1), (2, 1), (4, 3)) AS r(n, k)
                          ORDER BY k FETCH FIRST ROW WITH TIES"))))
-         (limit (query-plan-physical plan))
-         (rows nil))
-    (rove:ok (eq :limit (first limit)))
-    (rove:ok (eq :sort (first (third limit))))
-    (map-query-plan-rows plan (getf (query-plan-prepared plan) :relations)
-                         (lambda (row) (push (aref (car row) 0) rows)))
-    (rove:ok (equal '(1 2) (nreverse rows)))))
+           (limit (query-plan-physical plan))
+           (rows nil))
+      (rove:ok (eq :limit (first limit)))
+      (rove:ok (eq :sort (first (third limit))))
+      (map-query-plan-rows plan (getf (query-plan-prepared plan) :relations)
+                           (lambda (row) (push (aref (car row) 0) rows)))
+      (rove:ok (equal '(1 2) (nreverse rows)))))
 
 (rove:deftest test-ordered-aggregate-proves-null-placement-after-filter
-  (let* ((tenant '(:col 1 :type :int4 :typmod -1))
-         (key '(:col 2 :type :int4 :typmod -1))
-         (payload '(:col 3 :type :text :typmod -1))
-         (table (make-pg-class :oid 91011 :name "nullable_aggregate_table"
-                               :columns (vector (make-pg-column :type :int4 :notnull t)
-                                                (make-pg-column :type :int4)
-                                                (make-pg-column :type :text))))
-         (index (make-pg-index :oid 91013 :columns '(1 2)))
-         (range (make-select-index-range :equality-count 1 :ordered-p t :backward-p t))
-         (path (make-select-scan-path :index index :range range))
-         (scan (list :index-scan 0 91011 91013 nil nil nil :backward))
-         (filter (list :filter (list :binop ">=" key '(:const 0 :type :int4 :typmod -1)) scan))
-         (relations (list (list :table table :path path))))
-    (dolist (direction '(t :desc-nulls-last))
-      (let* ((sort (list :keys (list '(1 :int4 nil) (list 2 :int4 direction))
-                         :order-inputs (list tenant key)))
-             (descriptor (list :kind :array-agg :input payload :aggregate-sort sort))
-             (descriptors (list descriptor)))
-        (rove:ok (eql (eq direction t)
-                      (eq descriptors (aggregate-descriptors-for-admitted-input
-                                       descriptors nil scan relations)))
-                 "A nullable descending key needs its requested NULL placement.")
-        (rove:ok (null (getf (first (aggregate-descriptors-for-admitted-input
-                                     descriptors nil filter relations)) :aggregate-sort))
-                 "The residual predicate excludes NULLs before the transition.")
-        (rove:ok (eq sort (getf descriptor :aggregate-sort))
-                 "Admission preserves the reusable sort descriptor.")
-        (let* ((short-sort (list :keys '((1 :int4 nil)) :order-inputs (list tenant)))
-               (short (list :kind :array-agg :input payload :aggregate-sort short-sort))
-               (shared (list short descriptor))
-               (admitted (aggregate-descriptors-for-admitted-input shared nil filter relations)))
-          (rove:ok (and (= (length admitted) 2)
-                        (every (lambda (entry) (null (getf entry :aggregate-sort))) admitted))
-                   "A proven longer index order also supplies the shorter prefix.")
-          (rove:ok (eq short-sort (getf short :aggregate-sort)))
-          (setf (getf short-sort :keys) '((1 :int4 t)))
-          (rove:ok (eq shared (aggregate-descriptors-for-admitted-input shared nil filter relations))
-                   "Conflicting orders retain their input descriptors."))))))
+    (let* ((tenant '(:col 1 :type :int4 :typmod -1))
+           (key '(:col 2 :type :int4 :typmod -1))
+           (payload '(:col 3 :type :text :typmod -1))
+           (table (make-pg-class :oid 91011 :name "nullable_aggregate_table"
+                                 :columns (vector (make-pg-column :type :int4 :notnull t)
+                                                  (make-pg-column :type :int4)
+                                                  (make-pg-column :type :text))))
+           (index (make-pg-index :oid 91013 :columns '(1 2)))
+           (range (make-select-index-range :equality-count 1 :ordered-p t :backward-p t))
+           (path (make-select-scan-path :index index :range range))
+           (scan (list :index-scan 0 91011 91013 nil nil nil :backward))
+           (filter (list :filter (list :binop ">=" key '(:const 0 :type :int4 :typmod -1)) scan))
+           (relations (list (list :table table :path path))))
+      (dolist (direction '(t :desc-nulls-last))
+        (let* ((sort (list :keys (list '(1 :int4 nil) (list 2 :int4 direction))
+                           :order-inputs (list tenant key)))
+               (descriptor (list :kind :array-agg :input payload :aggregate-sort sort))
+               (descriptors (list descriptor)))
+          (rove:ok (eql (eq direction t)
+                        (eq descriptors (aggregate-descriptors-for-admitted-input
+                                         descriptors nil scan relations)))
+                   "A nullable descending key needs its requested NULL placement.")
+          (rove:ok (null (getf (first (aggregate-descriptors-for-admitted-input
+                                       descriptors nil filter relations)) :aggregate-sort))
+                   "The residual predicate excludes NULLs before the transition.")
+          (rove:ok (eq sort (getf descriptor :aggregate-sort))
+                   "Admission preserves the reusable sort descriptor.")
+          (let* ((short-sort (list :keys '((1 :int4 nil)) :order-inputs (list tenant)))
+                 (short (list :kind :array-agg :input payload :aggregate-sort short-sort))
+                 (shared (list short descriptor))
+                 (admitted (aggregate-descriptors-for-admitted-input shared nil filter relations)))
+            (rove:ok (and (= (length admitted) 2)
+                          (every (lambda (entry) (null (getf entry :aggregate-sort))) admitted))
+                     "A proven longer index order also supplies the shorter prefix.")
+            (rove:ok (eq short-sort (getf short :aggregate-sort)))
+            (setf (getf short-sort :keys) '((1 :int4 t)))
+            (rove:ok (eq shared (aggregate-descriptors-for-admitted-input shared nil filter relations))
+                     "Conflicting orders retain their input descriptors."))))))
 
 (rove:deftest test-explain-timing-off
     (let* ((ast (first (parse-statements "explain (analyze, timing off) select 1")))

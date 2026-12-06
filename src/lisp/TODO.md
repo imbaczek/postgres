@@ -3641,9 +3641,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   by 0.69–1.68 MiB and on both wide cases by 2.35–5.98 MiB. Setup
   CPU changed by −2.3% to +1.7%. At 50,000 rows, ASCII127 setup peak
   fell 4.24 MiB and bytea peak rose 2.02 MiB. All 80 result checks
-  passed. The workspace remains experimental pending a peak-RSS
-  recheck. Logs are under
-  `/var/tmp/pg-lisp-p12-insert-compaction-workspace-ab.IuxS9V/`.
+  passed. A second 40-pair run on the regular filesystem reproduced
+  the allocation reductions and the opposite 50,000-row peak RSS
+  effects. ASCII127 setup peak fell 4.37 MiB and bytea rose 5.97 MiB.
+  The 20,000-row bytea routine also reproduced a 14.5% CPU increase.
+  The production insert path keeps its existing compaction behavior.
+  Logs are under
+  `/var/tmp/pg-lisp-p12-insert-compaction-workspace-ab.IuxS9V/`
+  and `/var/tmp/pg-lisp-p12-insert-compaction-workspace-disk-ab.hXvgQw/`.
+  A separate precheck skipped heap batch compaction when the total
+  packed tuple sizes left too little room for the incoming item.
+  It matched all 330 REPL fit decisions, including fragmented pages.
+  Across 40 regular-filesystem pairs, setup allocation fell by
+  0.69–5.99 MiB and setup CPU changed from 5.3% lower to 2.7% higher.
+  The 50,000-row bytea setup peak still rose 2.07 MiB, and the
+  20,000-row bytea routine used 15.6% more CPU. All 80 results matched.
+  The precheck remains experimental. Logs are under
+  `/var/tmp/pg-lisp-p12-insert-compaction-fit-ab.opH24C/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.
@@ -13403,9 +13417,35 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    still assert that the live process stays poisoned. The targeted
    legacy run passed 155 checks across restart, relation-wait
    cleanup and chunked-catalog recovery.
-   The full legacy run still reports sort-arena diagnostic failures
-   and stops in the byte-vector ANALYZE sample fixture, whose reader
-   substitute rejects the fifth argument used by the current caller.
+   The full legacy suite now passes all 163 cases and 1,177 checks.
+   The repaired fixtures force a sort spill, accept the current
+   ANALYZE reader arguments, use catalog entries for planner and
+   transaction tests, and exercise duplicate-index LIMIT against a
+   real heap page. VACUUM checks index deletion at the dead-TID store
+   boundary and resets process-local state in simulated restarts.
+   A C probe with an explicit UTC baseline verified why the
+   session-setting fixture sends its initial SET separately.
+   Logs are under `/var/tmp/pg-lisp-legacy-c-transaction-probe.jYBWa5/`.
+   The combined-unit Rove worker exit reproduced in the two-waiter
+   referenced-key upgrade test. Its first waiter can detect the cycle
+   and get 40P01, as in C's first-detector rule. The fixture now
+   releases the victim's grant as transaction abort would and checks
+   that exactly one waiter gets 40P01 and the survivor acquires the
+   exclusive lock. Both focused key-lock tests passed.
+   The OID8 heap-width assertion now matches C's eight-byte width
+   and alignment, and the focused layout and deformation checks pass.
+   With the Rove reporter's output suppressed and its result tree
+   inspected separately, the broad Rove run reached its summary
+   and reported 17 failing tests. After repairing those fixtures, a
+   standalone Rove run passed all 2,170 tests. The repaired assertions
+   cover declared type OIDs and emitted bytes on the wire, written WAL
+   position, stored routine bindings, and maintenance admission with a
+   registered catalog. The combined ASDF gate also passed after giving
+   the heap-deformation and hash-partition assertions string descriptions
+   accepted by the default Rove reporter. Its legacy stage repeated
+   163 cases and 1,177 checks with zero failures.
+   The failure names are under
+   `/var/tmp/pg-lisp-p12-p14-rove-failure-inventory.dQOqlk/`.
    A read-only census checked the zero gap of every compacted proposal
    and recorded the first successful publication per page. In both
    deletion layouts, 3,000 random-bytea TOAST pages had only dead

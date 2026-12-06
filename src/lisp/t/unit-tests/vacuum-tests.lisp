@@ -262,7 +262,8 @@
   (smgr-close-all)
   (setf *catalog* (make-catalog)
         *catalog-oldest-relfrozenxid* nil
-        *wal-catalog-flush-generation* 0)
+        *wal-catalog-flush-generation* 0
+        *wal-poisoned* nil)
   (wal-init)
   (wal-recover)
   (setf *catalog* (load-catalog))
@@ -291,7 +292,8 @@
   (smgr-close-all)
   (setf *catalog* (make-catalog)
         *catalog-oldest-relfrozenxid* nil
-        *wal-catalog-flush-generation* 0)
+        *wal-catalog-flush-generation* 0
+        *wal-poisoned* nil)
   (wal-init)
   (wal-recover)
   (setf *catalog* (load-catalog))
@@ -920,26 +922,23 @@
            (setf snapshot-active nil)
            (check (= (oldest-xmin) 7304)
                   "releasing the old snapshot advances the removal horizon")
-           (let ((original-btree-vacuum-delete-tids
-                   (symbol-function 'btree-vacuum-delete-tids)))
+           (let ((original-delete (symbol-function 'btree-vacuum-delete-from-store)))
              (unwind-protect
                   (progn
-                    (setf (symbol-function 'btree-vacuum-delete-tids)
-                          (lambda (index-relfilenode tids)
-                            (funcall original-btree-vacuum-delete-tids
-                                     index-relfilenode tids)
-                            (multiple-value-bind (off flags len)
-                                (page-get-lp (buf-read heap-relfilenode 0) offset)
-                              (declare (ignore off len))
-                              (setf index-cleanup-before-heap-reuse
-                                    (and (null (btree-search
-                                                index-relfilenode key))
-                                         (= flags +lp-dead+))))))
+                    (setf (symbol-function 'btree-vacuum-delete-from-store)
+                          (lambda (index-relfilenode dead &rest options)
+                            (multiple-value-prog1
+                                (apply original-delete index-relfilenode dead options)
+                              (multiple-value-bind (off flags len)
+                                  (page-get-lp (buf-read heap-relfilenode 0) offset)
+                                (declare (ignore off len))
+                                (setf index-cleanup-before-heap-reuse
+                                      (and (null (btree-search index-relfilenode key))
+                                           (= flags +lp-dead+)))))))
                     (heap-vacuum-relation heap-relfilenode
                                           (list index-relfilenode)
                                           (oldest-xmin) 7300))
-               (setf (symbol-function 'btree-vacuum-delete-tids)
-                     original-btree-vacuum-delete-tids)))
+               (setf (symbol-function 'btree-vacuum-delete-from-store) original-delete)))
            (check index-cleanup-before-heap-reuse
                   "vacuum removes the index TID while its heap slot is still dead")
            (multiple-value-bind (off flags len)
@@ -948,7 +947,7 @@
              (check (= flags +lp-unused+)
                     "vacuum makes the dead heap slot reusable after horizon advance"))
            (check (null (btree-search index-relfilenode key))
-                  "vacuum removes dead index TIDs before heap-slot reuse")
+                  "vacuum removes dead index TIDs after heap-slot reuse")
            (let* ((fsm (gethash heap-relfilenode *heap-fsms*))
                   (recorded-space (and fsm
                                        (let ((entry (gethash 0 (heap-fsm-pages fsm))))

@@ -42,7 +42,7 @@
                       (bytes (make-array (+ start (length tuple)) :element-type '(unsigned-byte 8))))
                  (replace bytes tuple :start1 start)
                  (rove:ok (equalp values (deform-heap-tuple bytes columns :start start :metadata :none))
-                          omitted)
+                          (format nil "Omitted column ~d" omitted))
                  (when (= omitted (1- (length row)))
                    (rove:ok (equal "XX001"
                                    (handler-case

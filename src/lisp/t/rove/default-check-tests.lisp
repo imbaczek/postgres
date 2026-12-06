@@ -15,8 +15,12 @@
 (rove:deftest check-null-passes-and-false-fails
     (let* ((table (make-pg-class :name "d" :oid 42 :columns (vector (make-pg-column :name "a" :type :int4 :typmod -1 :attnum 1))))
            (raw (first (getf (first (parse-statements "CREATE TABLE d(a integer, CHECK(a>0))")) :constraints)))
-           (check (cook-check-constraint table raw)))
-      (setf (pg-class-checks table) (list check))
+           (*backend* (make-backend :database "postgres"))
+           (*catalog* (make-catalog))
+           (database (make-database :name "postgres" :oid 1)))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "d" (database-tables database)) table)
+      (setf (pg-class-checks table) (list (cook-check-constraint table raw)))
       (rove:ok (progn (check-table-constraints table (vector +null+)) t))
       (rove:ok (progn (check-table-constraints table #(1)) t))
       (rove:ok (equal "23514" (handler-case (progn (check-table-constraints table #(0)) nil)
@@ -27,7 +31,12 @@
 (rove:deftest decimal-default-catalog-literal-roundtrip
     (let* ((table (make-pg-class :name "decimal_default" :oid 51
                                  :columns (vector (make-pg-column :name "a" :type :int4 :typmod -1 :attnum 1))))
-           (ast (first (parse-statements "CREATE TABLE decimal_default(a int DEFAULT '1.5'::numeric CHECK(a<'4.25'::numeric))"))))
+           (ast (first (parse-statements "CREATE TABLE decimal_default(a int DEFAULT '1.5'::numeric CHECK(a<'4.25'::numeric))")))
+           (*backend* (make-backend :database "postgres"))
+           (*catalog* (make-catalog))
+           (database (make-database :name "postgres" :oid 1)))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "decimal_default" (database-tables database)) table)
       (install-table-expressions table (getf ast :columns) (getf ast :constraints))
       (let* ((restored (test-analyze-catalog-class-image-roundtrip table))
              (column (aref (pg-class-columns restored) 0)))

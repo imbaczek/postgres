@@ -168,6 +168,7 @@
 (defun test-sort-arena-errors-own-diagnostics ()
   (let* ((*query-sort-arena-limit-bytes* 65536)
          (*query-work-memory-bytes* 1)
+         (*backend* nil)
          (directory (make-query-spill-test-directory))
          (*query-temp-directory* directory)
          (original (symbol-function 'write-query-sort-run)))
@@ -175,8 +176,8 @@
          (dolist (state '("57014" "53400"))
            (let ((condition nil))
              (setf (symbol-function 'write-query-sort-run)
-                   (lambda (items order)
-                     (declare (ignore order))
+                   (lambda (items order &optional buffer)
+                     (declare (ignore order buffer))
                      ;; Deliberately borrow diagnostic text from arena data.
                      (error (make-condition 'pg-error :sqlstate state
                                                       :message (aref (car (query-sort-item-row (first items))) 1)))))

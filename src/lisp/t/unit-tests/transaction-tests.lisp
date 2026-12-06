@@ -129,10 +129,9 @@
                             :if-exists :supersede
                             :if-does-not-exist :create
                             :element-type '(unsigned-byte 8))
+      (exec-simple-query stream "SET TIME ZONE 'Europe/Warsaw'; SHOW timezone;")
       (exec-simple-query stream
                          (concatenate 'string
-                                      "SET TIME ZONE 'Europe/Warsaw'; "
-                                      "SHOW timezone; "
                                       "BEGIN; "
                                       "SET TIME ZONE 'America/New_York'; "
                                       "SHOW timezone; "
@@ -317,7 +316,9 @@
 
 (defun test-transaction-isolation-controls ()
   (let* ((*backend* (make-backend))
+         (*catalog* (make-catalog))
          (path (merge-pathnames "transaction-isolation.out" *pgdata*)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) (make-database :name "postgres"))
     (let* ((begin (first (parse-statements
                           "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")))
            (start (first (parse-statements

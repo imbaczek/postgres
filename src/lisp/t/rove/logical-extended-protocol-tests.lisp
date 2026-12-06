@@ -143,13 +143,14 @@
            (*backend* (make-backend))
            (path (merge-pathnames (format nil "pg-bind-~d-~d" (sb-posix:getpid) (random 1000000))
                                   (uiop:temporary-directory)))
-           (statement (make-extended-statement :types #(:text))))
+           (statement (make-extended-statement :types #(25)))
+           (payload (coerce #(65 0 66) '(vector (unsigned-byte 8)))))
       (setf (gethash "s" (extended-query-state-statements *extended-query-state*)) statement)
       (unwind-protect
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
              (rove:ok (handler-case
                           (progn (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ())
-                                                           #(65 0 66)) nil)
+                                                           payload) nil)
                         (pg-error (condition) (string= (pg-error-sqlstate condition) "22021"))))
              (rove:ok (null (gethash "p" (extended-query-state-portals *extended-query-state*))))
              (dolist (invalid '(#(255) #(195) #(192 128) #(237 160 128)))
@@ -161,8 +162,8 @@
                                    nil)
                           (pg-error (condition) (string= (pg-error-sqlstate condition) "22021"))))
                (rove:ok (null (gethash "p" (extended-query-state-portals *extended-query-state*)))))
-             (setf (extended-statement-types statement) #(:bytea))
-             (extended-apply-operation out '(:bind "p" "s" (1) ((0 . 3)) ()) #(65 0 66))
+             (setf (extended-statement-types statement) #(17))
+             (extended-apply-operation out '(:bind "p" "s" (1) ((0 . 3)) ()) payload)
              (rove:ok (equalp (aref (extended-portal-values
                                      (gethash "p" (extended-query-state-portals *extended-query-state*))) 0)
                               #(65 0 66))))
@@ -329,7 +330,7 @@
            (path (merge-pathnames (format nil "pg-bind-clock-~d-~d" (sb-posix:getpid) (random 1000000))
                                   (uiop:temporary-directory))))
       (setf (gethash "s" (extended-query-state-statements *extended-query-state*))
-            (make-extended-statement :types #(:timestamptz)))
+            (make-extended-statement :types #(1184)))
       (unwind-protect
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
              (extended-apply-operation out '(:bind "p" "s" (0) ((0 . 3)) ()) (string->bytes "now"))
@@ -342,38 +343,38 @@
         (when (probe-file path) (delete-file path)))))
 
 (rove:deftest sql-deallocate-all-preserves-bound-and-unnamed-state
-  (let* ((*backend* (make-backend))
-         (state (extended-query-state-for-backend *backend*))
-         (statement (make-extended-statement :types #()))
-         (unnamed (make-extended-statement :types #()))
-         (portal (make-extended-portal :statement statement :values #()))
-         (other (extended-query-state-for-backend (make-backend)))
-         (statements (extended-query-state-statements state))
-         (path (merge-pathnames (format nil "pg-deallocate-~d-~d" (sb-posix:getpid) (random 1000000))
-                                (uiop:temporary-directory))))
-    (setf (gethash "plan" statements) statement
-          (gethash "" statements) unnamed
-          (gethash "portal" (extended-query-state-portals state)) portal
-          (gethash "plan" (extended-query-state-statements other)) statement)
-    (unwind-protect
-         (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
-           (exec-deallocate out (first (parse-statements "DEALLOCATE PREPARE ALL")))
-           (rove:ok (not (gethash "plan" statements)))
-           (rove:ok (eq unnamed (gethash "" statements)))
-           (rove:ok (eq statement
-                        (extended-portal-statement (gethash "portal" (extended-query-state-portals state)))))
-           (rove:ok (eq statement (gethash "plan" (extended-query-state-statements other))))
-           (rove:ok (equal (getf (first (parse-statements "DEALLOCATE PREPARE")) :name)
-                           "prepare"))
-           (dolist (sql '("DEALLOCATE" "DEALLOCATE \"\"" "DEALLOCATE PREPARE \"\""))
-             (rove:ok (equal (handler-case (parse-statements sql)
+    (let* ((*backend* (make-backend))
+           (state (extended-query-state-for-backend *backend*))
+           (statement (make-extended-statement :types #()))
+           (unnamed (make-extended-statement :types #()))
+           (portal (make-extended-portal :statement statement :values #()))
+           (other (extended-query-state-for-backend (make-backend)))
+           (statements (extended-query-state-statements state))
+           (path (merge-pathnames (format nil "pg-deallocate-~d-~d" (sb-posix:getpid) (random 1000000))
+                                  (uiop:temporary-directory))))
+      (setf (gethash "plan" statements) statement
+            (gethash "" statements) unnamed
+            (gethash "portal" (extended-query-state-portals state)) portal
+            (gethash "plan" (extended-query-state-statements other)) statement)
+      (unwind-protect
+           (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+             (exec-deallocate out (first (parse-statements "DEALLOCATE PREPARE ALL")))
+             (rove:ok (not (gethash "plan" statements)))
+             (rove:ok (eq unnamed (gethash "" statements)))
+             (rove:ok (eq statement
+                          (extended-portal-statement (gethash "portal" (extended-query-state-portals state)))))
+             (rove:ok (eq statement (gethash "plan" (extended-query-state-statements other))))
+             (rove:ok (equal (getf (first (parse-statements "DEALLOCATE PREPARE")) :name)
+                             "prepare"))
+             (dolist (sql '("DEALLOCATE" "DEALLOCATE \"\"" "DEALLOCATE PREPARE \"\""))
+               (rove:ok (equal (handler-case (parse-statements sql)
+                                 (pg-error (condition) (pg-error-sqlstate condition)))
+                               "42601")))
+             (rove:ok (equal (handler-case
+                                 (exec-deallocate out (first (parse-statements "DEALLOCATE plan")))
                                (pg-error (condition) (pg-error-sqlstate condition)))
-                             "42601")))
-           (rove:ok (equal (handler-case
-                               (exec-deallocate out (first (parse-statements "DEALLOCATE plan")))
-                             (pg-error (condition) (pg-error-sqlstate condition)))
-                           "26000")))
-      (when (probe-file path) (delete-file path)))))
+                             "26000")))
+        (when (probe-file path) (delete-file path)))))
 
 (rove:deftest test-extended-failed-unnamed-parse-preserves-portal
     (let* ((*extended-query-state* (make-extended-query-state))
@@ -543,85 +544,85 @@
         (when (probe-file path-b) (delete-file path-b)))))
 
 (rove:deftest select-row-short-utf8-matches-streaming-encoding
-  (dolist (value (list "" "café😀" (make-string 1024 :initial-element #\😀)
-                       (make-string 1025 :initial-element #\😀)))
-    (let ((expected (string->bytes value))
-          (chunks nil))
-      (rove:ok (equal (multiple-value-list
-                       (select-row-text-write value (lambda (chunk) (push chunk chunks))))
-                      (multiple-value-list
-                       (select-row-utf8-write (lambda (out) (write-string value out)) nil))))
-      (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse chunks)))))))
+    (dolist (value (list "" "café😀" (make-string 1024 :initial-element #\😀)
+                         (make-string 1025 :initial-element #\😀)))
+      (let ((expected (string->bytes value))
+            (chunks nil))
+        (rove:ok (equal (multiple-value-list
+                         (select-row-text-write value (lambda (chunk) (push chunk chunks))))
+                        (multiple-value-list
+                         (select-row-utf8-write (lambda (out) (write-string value out)) nil))))
+        (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse chunks)))))))
 
 (rove:deftest select-row-empty-frame-bounds
-  (let ((*select-result-formats* nil)
-        (buffer (make-array 7 :element-type '(unsigned-byte 8))))
-    (rove:ok (= 7 (encode-small-select-data-row #() nil buffer)))
-    (rove:ok (equalp buffer #(68 0 0 0 6 0 0)))
-    (rove:ok (null (encode-small-select-data-row
-                   #() nil (make-array 6 :element-type '(unsigned-byte 8)))))))
+    (let ((*select-result-formats* nil)
+          (buffer (make-array 7 :element-type '(unsigned-byte 8))))
+      (rove:ok (= 7 (encode-small-select-data-row #() nil buffer)))
+      (rove:ok (equalp buffer #(68 0 0 0 6 0 0)))
+      (rove:ok (null (encode-small-select-data-row
+                      #() nil (make-array 6 :element-type '(unsigned-byte 8)))))))
 
 (rove:deftest select-row-small-binary-frame-encoding
-  (let* ((*select-result-formats* #(1 1 0))
-         (values (vector -42 "é" +null+))
-         (targets '((:type :int4) (:type :varchar) (:type :text)))
-         (buffer (make-array 25 :element-type '(unsigned-byte 8))))
-    (rove:ok (= 25 (encode-small-select-data-row values targets buffer)))
-    (rove:ok (equalp buffer #(68 0 0 0 24 0 3 0 0 0 4 255 255 255 214
-                              0 0 0 2 195 169 255 255 255 255)))
-    (rove:ok (null (encode-small-select-data-row
-                   values targets (make-array 24 :element-type '(unsigned-byte 8)))))))
+    (let* ((*select-result-formats* #(1 1 0))
+           (values (vector -42 "é" +null+))
+           (targets '((:type :int4) (:type :varchar) (:type :text)))
+           (buffer (make-array 25 :element-type '(unsigned-byte 8))))
+      (rove:ok (= 25 (encode-small-select-data-row values targets buffer)))
+      (rove:ok (equalp buffer #(68 0 0 0 24 0 3 0 0 0 4 255 255 255 214
+                                0 0 0 2 195 169 255 255 255 255)))
+      (rove:ok (null (encode-small-select-data-row
+                      values targets (make-array 24 :element-type '(unsigned-byte 8)))))))
 
 (rove:deftest select-row-small-frames-share-buffer
-  (let* ((*select-result-formats* #(1 1))
-         (values (vector -42 "é"))
-         (targets '((:type :int4) (:type :varchar)))
-         (single (make-array 21 :element-type '(unsigned-byte 8)))
-         (buffer (make-array 62 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (rove:ok (= 21 (encode-small-select-data-row values targets single)))
-    (rove:ok (= 21 (encode-small-select-data-row values targets buffer)))
-    (rove:ok (= 42 (encode-small-select-data-row values targets buffer 21)))
-    (rove:ok (null (encode-small-select-data-row values targets buffer 42)))
-    (rove:ok (equalp (subseq buffer 0 42) (concatenate 'vector single single)))))
+    (let* ((*select-result-formats* #(1 1))
+           (values (vector -42 "é"))
+           (targets '((:type :int4) (:type :varchar)))
+           (single (make-array 21 :element-type '(unsigned-byte 8)))
+           (buffer (make-array 62 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (rove:ok (= 21 (encode-small-select-data-row values targets single)))
+      (rove:ok (= 21 (encode-small-select-data-row values targets buffer)))
+      (rove:ok (= 42 (encode-small-select-data-row values targets buffer 21)))
+      (rove:ok (null (encode-small-select-data-row values targets buffer 42)))
+      (rove:ok (equalp (subseq buffer 0 42) (concatenate 'vector single single)))))
 
 (rove:deftest select-row-ascii-prefix-and-utf8-fallback
-  (let* ((*select-result-formats* #(0 1))
-         (values (vector (coerce "abc" 'simple-base-string) "abcé"))
-         (targets '((:type :text) (:type :varchar)))
-         (expected #(68 0 0 0 22 0 2 0 0 0 3 97 98 99 0 0 0 5 97 98 99 195 169))
-         (buffer (make-array (length expected) :element-type '(unsigned-byte 8))))
-    (rove:ok (= (length expected) (encode-small-select-data-row values targets buffer)))
-    (rove:ok (equalp expected buffer))
-    (rove:ok (null (encode-small-select-data-row
-                   values targets (make-array (1- (length expected))
-                                              :element-type '(unsigned-byte 8)))))))
+    (let* ((*select-result-formats* #(0 1))
+           (values (vector (coerce "abc" 'simple-base-string) "abcé"))
+           (targets '((:type :text) (:type :varchar)))
+           (expected #(68 0 0 0 22 0 2 0 0 0 3 97 98 99 0 0 0 5 97 98 99 195 169))
+           (buffer (make-array (length expected) :element-type '(unsigned-byte 8))))
+      (rove:ok (= (length expected) (encode-small-select-data-row values targets buffer)))
+      (rove:ok (equalp expected buffer))
+      (rove:ok (null (encode-small-select-data-row
+                      values targets (make-array (1- (length expected))
+                                                 :element-type '(unsigned-byte 8)))))))
 
 (rove:deftest select-row-small-binary-multichunk-field-bounds
-  (let* ((*select-result-formats* #(1 1))
-         (values (vector (make-sql-interval 3 -2 1) 7))
-         (targets '((:type :interval) (:type :int4)))
-         (buffer (make-array 35 :element-type '(unsigned-byte 8))))
-    (rove:ok (= 35 (encode-small-select-data-row values targets buffer)))
-    (rove:ok (equalp buffer #(68 0 0 0 34 0 2
-                              0 0 0 16 0 0 0 0 0 0 0 1 255 255 255 254 0 0 0 3
-                              0 0 0 4 0 0 0 7)))
-    (rove:ok (null (encode-small-select-data-row
-                   values targets (make-array 26 :element-type '(unsigned-byte 8))))
-             "Overflow in the final interval chunk falls back before the next field.")))
+    (let* ((*select-result-formats* #(1 1))
+           (values (vector (make-sql-interval 3 -2 1) 7))
+           (targets '((:type :interval) (:type :int4)))
+           (buffer (make-array 35 :element-type '(unsigned-byte 8))))
+      (rove:ok (= 35 (encode-small-select-data-row values targets buffer)))
+      (rove:ok (equalp buffer #(68 0 0 0 34 0 2
+                                0 0 0 16 0 0 0 0 0 0 0 1 255 255 255 254 0 0 0 3
+                                0 0 0 4 0 0 0 7)))
+      (rove:ok (null (encode-small-select-data-row
+                      values targets (make-array 26 :element-type '(unsigned-byte 8))))
+               "Overflow in the final interval chunk falls back before the next field.")))
 
 (rove:deftest select-row-small-binary-integers-and-bytea
-  (let* ((*select-result-formats* #(1 1 1))
-         (bytes (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(0 128 255)))
-         (values (vector -32768 (- (expt 2 63)) bytes))
-         (targets '((:type :int2) (:type :int8) (:type :bytea)))
-         (buffer (make-array 32 :element-type '(unsigned-byte 8))))
-    (rove:ok (= 32 (encode-small-select-data-row values targets buffer)))
-    (rove:ok (equalp buffer #(68 0 0 0 31 0 3
-                              0 0 0 2 128 0
-                              0 0 0 8 128 0 0 0 0 0 0 0
-                              0 0 0 3 0 128 255)))
-    (rove:ok (null (encode-small-select-data-row
-                   values targets (make-array 31 :element-type '(unsigned-byte 8)))))))
+    (let* ((*select-result-formats* #(1 1 1))
+           (bytes (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(0 128 255)))
+           (values (vector -32768 (- (expt 2 63)) bytes))
+           (targets '((:type :int2) (:type :int8) (:type :bytea)))
+           (buffer (make-array 32 :element-type '(unsigned-byte 8))))
+      (rove:ok (= 32 (encode-small-select-data-row values targets buffer)))
+      (rove:ok (equalp buffer #(68 0 0 0 31 0 3
+                                0 0 0 2 128 0
+                                0 0 0 8 128 0 0 0 0 0 0 0
+                                0 0 0 3 0 128 255)))
+      (rove:ok (null (encode-small-select-data-row
+                      values targets (make-array 31 :element-type '(unsigned-byte 8)))))))
 
 (rove:deftest test-select-mixed-binary-bytea-datarow
     (let* ((path (merge-pathnames (format nil "pg-select-binary-~d-~d" (sb-posix:getpid) (random 1000000)) (uiop:temporary-directory)))
@@ -757,7 +758,9 @@
         (when (probe-file path) (delete-file path)))))
 
 (rove:deftest test-extended-select-guard-and-schema-drift
-    (let* ((*backend* (make-backend))
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "test"))
+           (database (make-database :name "test" :oid 80))
            (*extended-query-state* (make-extended-query-state))
            (*active-snapshots* 0)
            (*active-snapshot-set* (make-hash-table :test #'eq))
@@ -773,6 +776,7 @@
                        :types #() :result-signature (extended-result-signature columns)))
            (checked-with-snapshot nil)
            (iterator-calls 0))
+      (setf (gethash "test" (catalog-databases *catalog*)) database)
       (set-backend-state *backend* :in-progress)
       (setf (gethash "s" (extended-query-state-statements *extended-query-state*)) statement)
       (unwind-protect

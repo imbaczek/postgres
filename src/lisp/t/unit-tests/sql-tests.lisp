@@ -136,9 +136,14 @@
          (index-a (make-pg-index :oid 93021 :name "a_id_idx"
                                  :relfilenode 93031 :table-oid 93001
                                  :columns '(1) :valid-p t))
+         (*catalog* (make-catalog))
+         (database (make-database :name "postgres"))
          (original-resolver (symbol-function 'select-table-or-error))
          (original-indexes (symbol-function 'table-indexes))
          (original-buf-nblocks (symbol-function 'buf-nblocks)))
+    (setf (gethash "postgres" (catalog-databases *catalog*)) database
+          (gethash "a" (database-tables database)) table-a
+          (gethash "b" (database-tables database)) table-b)
     (unwind-protect
          (progn
            (setf (symbol-function 'select-table-or-error)
@@ -261,8 +266,10 @@
             (symbol-function 'ensure-current-table) original-ensure))))
 
 (defun test-index-scan-limit-stops-duplicate-candidates ()
-  (let* ((table (make-pg-class :oid 91011 :name "limit_index_test"
-                               :relfilenode 91012 :columns #()))
+  (let* ((columns (vector (make-pg-column :name "k" :type :int4 :typmod -1 :attnum 1)
+                          (make-pg-column :name "payload" :type :int4 :typmod -1 :attnum 2)))
+         (table (make-pg-class :oid 91011 :name "limit_index_test"
+                               :relfilenode 91012 :columns columns))
          (index (make-pg-index :oid 91013 :relfilenode 91014
                                :table-oid 91011 :columns '(1)))
          (path (make-select-scan-path :kind :index-scan :index index
@@ -270,8 +277,8 @@
                                       :key #(10)))
          (scan-node (list :index-scan 0 91011 91013
                           '(:bool t :type :bool) #(10)))
-         (target (list :expr '(:col 1 :type :int4 :typmod -1)
-                       :name "k" :type :int4 :typmod -1
+         (target (list :expr '(:col 2 :type :int4 :typmod -1)
+                       :name "payload" :type :int4 :typmod -1
                        :table-oid 0 :attnum 0))
          (plan (%make-query-plan
                 :physical (list :limit 1
@@ -281,14 +288,19 @@
          (registered (list (list :table table :path path)))
          (original-btree-scan (symbol-function 'open-btree-equal-cursor-unlocked))
          (original-next-tid (symbol-function 'btree-cursor-next-tid))
-         (original-get-tuple (symbol-function 'heapam-get-tuple))
-         (original-visible (symbol-function 'htup-visible-p))
+         (*wal-ready* nil)
+         (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 4 :curcid 1))
          (scan-calls 0)
          (candidate-visits 0)
-         (heap-visits 0)
-         (seen 0))
+         (seen nil))
+    (smgr-create (pg-class-relfilenode table))
     (unwind-protect
          (progn
+           (let ((page (page-init)))
+             (loop for value from 1 to 3
+                   do (assert (page-add-item
+                               page (form-heap-tuple (vector 10 value) columns +frozen-xid+ 0 0 0 1))))
+             (smgr-write (pg-class-relfilenode table) 0 page))
            (setf (symbol-function 'open-btree-equal-cursor-unlocked)
                  (lambda (relfilenode key)
                    (incf scan-calls)
@@ -301,26 +313,15 @@
                  (symbol-function 'btree-cursor-next-tid)
                  (lambda (cursor)
                    (incf candidate-visits)
-                   (funcall original-next-tid cursor))
-                 (symbol-function 'heapam-get-tuple)
-                 (lambda (relfilenode block offnum columns)
-                   (declare (ignore relfilenode block columns))
-                   (incf heap-visits)
-                   (make-htup :values (vector offnum)))
-                 (symbol-function 'htup-visible-p)
-                 (lambda (tuple snapshot)
-                   (declare (ignore tuple snapshot))
-                   t))
+                   (funcall original-next-tid cursor)))
            (map-query-plan-rows
             plan registered
-            (lambda (row) (declare (ignore row)) (incf seen)))
-           (check (and (= seen 1) (= heap-visits 1)
-                       (= candidate-visits 1) (= scan-calls 1))
+            (lambda (row) (push (aref (car row) 0) seen)))
+           (check (and (equal seen '(1)) (= candidate-visits 1) (= scan-calls 1))
                   "LIMIT stops a duplicate-key cursor after its first candidate"))
       (setf (symbol-function 'open-btree-equal-cursor-unlocked) original-btree-scan
-            (symbol-function 'btree-cursor-next-tid) original-next-tid
-            (symbol-function 'heapam-get-tuple) original-get-tuple
-            (symbol-function 'htup-visible-p) original-visible))
+            (symbol-function 'btree-cursor-next-tid) original-next-tid)
+      (smgr-forget (pg-class-relfilenode table) :delete t))
     (let* ((logical-scan
              (select-scan-plan-form 0 (list :table table) path nil))
            (physical-scan

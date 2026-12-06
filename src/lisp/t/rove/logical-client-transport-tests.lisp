@@ -465,7 +465,7 @@
       (unwind-protect
            (progn
              (setf (gethash "" (extended-query-state-statements *extended-query-state*))
-                   (make-extended-statement :types #(:int4 :bytea)))
+                   (make-extended-statement :types #(23 17)))
              (with-open-file (out path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
                (pg-client-send-bound-query (make-pg-client :stream out) query))
              (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))

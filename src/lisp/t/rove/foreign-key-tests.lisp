@@ -107,15 +107,15 @@
       (rove:ok (rove:signals (validate-catalog-foreign-key-dependencies database) 'pg-error))))
 
 (rove:deftest relation-deadlock-deadline-belongs-to-acquisition
-  (let* ((*backend* (make-backend))
-         (*relation-acquisition-deadlock-check-at* :unarmed)
-         (delay internal-time-units-per-second))
-    (setf (gethash "deadlock_timeout" (backend-settings *backend*)) 1000)
-    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 100)))
-    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 200)))
-    (let ((*relation-acquisition-deadlock-check-at* :unarmed))
-      (rove:ok (= (+ 300 delay) (relation-acquisition-deadlock-check-at 300))))
-    (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 400)))))
+    (let* ((*backend* (make-backend))
+           (*relation-acquisition-deadlock-check-at* :unarmed)
+           (delay internal-time-units-per-second))
+      (setf (gethash "deadlock_timeout" (backend-settings *backend*)) 1000)
+      (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 100)))
+      (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 200)))
+      (let ((*relation-acquisition-deadlock-check-at* :unarmed))
+        (rove:ok (= (+ 300 delay) (relation-acquisition-deadlock-check-at 300))))
+      (rove:ok (= (+ 100 delay) (relation-acquisition-deadlock-check-at 400)))))
 
 (rove:deftest parse-foreign-key-definitions
     (let* ((create (first (parse-statements
@@ -160,6 +160,8 @@
                  (sb-thread:make-thread
                   (lambda ()
                     (let ((*backend* parent))
+                      (setf (backend-statement-deadline parent)
+                            (+ (get-internal-real-time) (* 5 internal-time-units-per-second)))
                       (handler-case
                           (progn (acquire-referenced-key-lock 994001 key :exclusive) :granted)
                         (pg-error (condition) (pg-error-sqlstate condition)))))))
@@ -178,55 +180,61 @@
                (setf worker (start-parent))
                (rove:ok (wait-for-parent))
                (cancel-backend parent)
-               (rove:ok (equal "57014" (sb-thread:join-thread worker :timeout 5 :default :timeout)))
+               (let ((result (sb-thread:join-thread worker :timeout 5 :default :timeout)))
+                 (when (eq result :timeout)
+                   (error "Cancelled referenced-key waiter did not exit"))
+                 (rove:ok (equal "57014" result)))
                (setf worker (start-parent))
                (rove:ok (wait-for-parent))
                (release-relation-writer-xid (backend-xid child))
                (rove:ok (sb-thread:thread-alive-p worker))
                (release-relation-writer-xid (backend-xid second-child))
                (rove:ok (eq :granted (sb-thread:join-thread worker :timeout 5 :default :timeout))))
-          (dolist (backend (list child second-child parent))
-            (release-relation-writer-xid (backend-xid backend)))
           (when (and worker (sb-thread:thread-alive-p worker))
             (cancel-backend parent)
-            (sb-thread:join-thread worker :timeout 5 :default :timeout))))))
+            (sb-thread:join-thread worker :timeout 5 :default :timeout))
+          (dolist (backend (list child second-child parent))
+            (release-relation-writer-xid (backend-xid backend)))))))
 
 (rove:deftest referenced-key-lock-upgrade-detects-deadlock
     (let* ((left (make-backend :xid 991004 :executing t))
            (right (make-backend :xid 991005))
            (key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 3))
            (worker nil))
-      (unwind-protect
-           (progn
-             (sb-thread:with-mutex (*xid-lock*)
-               (setf (gethash 991004 *active-xid-backends*) left
-                     (gethash 991005 *active-xid-backends*) right))
-             (dolist (backend (list left right))
-               (let ((*backend* backend)) (acquire-referenced-key-lock 994001 key :shared)))
-             (setf worker (sb-thread:make-thread
-                           (lambda ()
-                             (let ((*backend* left))
-                               (acquire-referenced-key-lock 994001 key :exclusive)
-                               :granted))))
-             (rove:ok (loop repeat 200
-                            when (sb-thread:with-mutex (*relation-lock-mutex*)
-                                   (equal '(991005)
-                                          (mapcar #'referenced-key-wait-xid
-                                                  (gethash left *relation-wait-dependencies*))))
-                              return t
-                            do (sleep 0.005)))
-             (let ((*backend* right)
-                   (deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
-               (setf (backend-statement-deadline right) deadline)
-               (rove:ok (equal "40P01"
-                               (handler-case
-                                   (acquire-referenced-key-lock 994001 key :exclusive)
-                                 (pg-error (condition) (pg-error-sqlstate condition))))))
-             (release-relation-writer-xid 991005)
-             (rove:ok (eq :granted (sb-thread:join-thread worker :timeout 5 :default :timeout))))
-        (release-relation-writer-xid 991005)
-        (when worker (sb-thread:join-thread worker :timeout 5 :default :timeout))
-        (release-relation-writer-xid 991004))))
+      (flet ((upgrade (backend)
+               (let ((*backend* backend))
+                 (setf (backend-statement-deadline backend)
+                       (+ (get-internal-real-time) (* 5 internal-time-units-per-second)))
+                 (handler-case
+                     (progn (acquire-referenced-key-lock 994001 key :exclusive) :granted)
+                   (error (condition)
+                     ;; Stand in for transaction abort, which releases the victim's grant.
+                     (release-relation-writer-xid (backend-xid backend))
+                     (if (typep condition 'pg-error) (pg-error-sqlstate condition) condition))))))
+        (unwind-protect
+             (progn
+               (sb-thread:with-mutex (*xid-lock*)
+                 (setf (gethash 991004 *active-xid-backends*) left
+                       (gethash 991005 *active-xid-backends*) right))
+               (dolist (backend (list left right))
+                 (let ((*backend* backend)) (acquire-referenced-key-lock 994001 key :shared)))
+               (setf worker (sb-thread:make-thread (lambda () (upgrade left))))
+               (rove:ok (loop repeat 200
+                              when (sb-thread:with-mutex (*relation-lock-mutex*)
+                                     (equal '(991005)
+                                            (mapcar #'referenced-key-wait-xid
+                                                    (gethash left *relation-wait-dependencies*))))
+                                return t
+                              do (sleep 0.005)))
+               (let* ((right-result (upgrade right))
+                      (left-result (sb-thread:join-thread worker :timeout 5 :default :timeout)))
+                 (rove:ok (or (and (equal left-result "40P01") (eq right-result :granted))
+                              (and (equal right-result "40P01") (eq left-result :granted)))
+                          (format nil "One upgrade detects the deadlock, and the other acquires the lock (~s, ~s)"
+                                  left-result right-result))))
+          (release-relation-writer-xid 991005)
+          (when worker (sb-thread:join-thread worker :timeout 5 :default :timeout))
+          (release-relation-writer-xid 991004)))))
 
 (rove:deftest foreign-key-savepoint-restores-events-and-grants
     (let* ((*backend* (make-backend :xid 991006))

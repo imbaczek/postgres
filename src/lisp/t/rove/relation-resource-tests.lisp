@@ -125,9 +125,11 @@
 (rove:deftest vacuum-target-admission-rejects-locked-or-replaced-storage
     (call-with-relation-resource-fixture
      (lambda ()
-       (let* ((database (make-database :name "test"))
+       (let* ((*catalog* (make-catalog))
+              (database (make-database :name "test" :oid 80))
               (table (make-pg-class :name "job" :oid 21 :relfilenode 71)))
-         (setf (gethash "job" (database-tables database)) table)
+         (setf (gethash "test" (catalog-databases *catalog*)) database
+               (gethash "job" (database-tables database)) table)
          (with-relation-maintenance-locks ('(71))
            (rove:ok (eq :busy (vacuum-database-table database table 71 :skip-busy-p t)))
            (rove:ok (= 1 (hash-table-count *relation-maintainers*)))
@@ -162,35 +164,35 @@
         (rove:ok (eq heap (second (mandatory-vacuum-candidate 101 retry-after 10 60))))
         (rove:ok (eq toast-owner (second (mandatory-vacuum-candidate 101 retry-after 20 60)))))
       (rove:testing "An expired retry cannot overtake another overdue heap in the round"
-        (let ((attempted (make-hash-table :test #'equal)))
-          (flet ((pick (now)
-                   (next-mandatory-vacuum-job 101 39 retry-after now attempted 60)))
-            (rove:ok (eq toast-owner (second (pick 20))))
-            (rove:ok (eq heap (second (pick 100))))
-            (rove:ok (null (pick 200)))
-            (rove:ok (eq toast-owner (second (pick 201)))))))
+                    (let ((attempted (make-hash-table :test #'equal)))
+                      (flet ((pick (now)
+                               (next-mandatory-vacuum-job 101 39 retry-after now attempted 60)))
+                        (rove:ok (eq toast-owner (second (pick 20))))
+                        (rove:ok (eq heap (second (pick 100))))
+                        (rove:ok (null (pick 200)))
+                        (rove:ok (eq toast-owner (second (pick 201)))))))
       (rove:testing "A local TOAST deadline opens the mandatory round independently"
-        (setf (pg-class-autovacuum-options toast-owner)
-              (list :autovacuum_freeze_max_age 150000 :toast.autovacuum_freeze_max_age 100000))
-        (let ((attempted (make-hash-table :test #'equal)))
-          (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
-            (rove:ok (= deadline 100039))
-            (rove:ok (null (next-mandatory-vacuum-job
-                            deadline oldest retry-after 201 attempted 200000 deadline)))
-            (rove:ok (eq toast-owner
-                         (second (next-mandatory-vacuum-job
-                                  (1+ deadline) oldest retry-after 201 attempted 200000 deadline)))))))
+                    (setf (pg-class-autovacuum-options toast-owner)
+                          (list :autovacuum_freeze_max_age 150000 :toast.autovacuum_freeze_max_age 100000))
+                    (let ((attempted (make-hash-table :test #'equal)))
+                      (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
+                        (rove:ok (= deadline 100039))
+                        (rove:ok (null (next-mandatory-vacuum-job
+                                        deadline oldest retry-after 201 attempted 200000 deadline)))
+                        (rove:ok (eq toast-owner
+                                     (second (next-mandatory-vacuum-job
+                                              (1+ deadline) oldest retry-after 201 attempted 200000 deadline)))))))
       (rove:testing "Missing TOAST metadata remains eligible through the scheduler prefilter"
-        (setf (pg-class-autovacuum-options toast-owner) nil
-              (pg-toast-relfrozenxid (pg-class-toast toast-owner)) nil)
-        (let ((attempted (make-hash-table :test #'equal)))
-          (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
-            (rove:ok (= oldest +first-normal-xid+))
-            (rove:ok (null deadline))
-            (rove:ok (eq toast-owner
-                         (second (next-mandatory-vacuum-job
-                                  (+ +first-normal-xid+ 200001) oldest retry-after 201 attempted
-                                  200000 deadline)))))))))
+                    (setf (pg-class-autovacuum-options toast-owner) nil
+                          (pg-toast-relfrozenxid (pg-class-toast toast-owner)) nil)
+                    (let ((attempted (make-hash-table :test #'equal)))
+                      (multiple-value-bind (oldest deadline) (catalog-compute-oldest-relfrozenxid)
+                        (rove:ok (= oldest +first-normal-xid+))
+                        (rove:ok (null deadline))
+                        (rove:ok (eq toast-owner
+                                     (second (next-mandatory-vacuum-job
+                                              (+ +first-normal-xid+ 200001) oldest retry-after 201 attempted
+                                              200000 deadline)))))))))
 
 (rove:deftest ordinary-vacuum-applies-base-and-scale-thresholds
     (let* ((table (make-pg-class :statistics (make-pg-table-statistics :row-count 100)))
