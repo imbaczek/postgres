@@ -2850,6 +2850,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    already used scratch in both arms. The admission policy stayed
    experimental. Logs are under
    `/var/tmp/pg-lisp-p12-sum-scratch-admission-ab.5Rfn8x/`.
+   A REPL trial limits new clean-page admissions per scan and uses one
+   scratch page for the remaining misses. Existing cache hits leave the
+   allowance intact. Across three passes over four pages, the first
+   admitted two and used scratch for two, the next admitted the remaining
+   two, and the third used only cached pages. Every returned byte marker
+   matched. A paired run will measure the cold scan and both repeats on
+   narrow and wide routine inputs.
+   The live trial passed 64 runs with three checked executions each.
+   At 20,000 rows, both wide cases saved 1.19 MiB on the cold scan
+   and allocated it during the next pass. First-repeat reads grew
+   from 2 to 155, with CPU up 4.7% for ASCII127 and 17.1% for bytea.
+   The third pass was fully warm. Combined three-query median CPU
+   rose 1.6% and 3.0%, respectively, and neither arm collected during
+   the cold wide scan in this setup. The policy stayed experimental.
+   Logs are under `/var/tmp/pg-lisp-p12-bounded-cache-admission-ab.j2UCMf/`.
    A separate tmpfs trial batched cold reads while still admitting
    the pages into the clean cache. Across 64 runs, the 20,000-row
    integer cases went from 92 to 15 read calls, and ASCII and bytea
@@ -3253,6 +3268,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   20,000-row bytea set exceeded 3× CPU, at 3.71×. Peak RSS remained
   3.95–5.39× C. Reports are under
   `/var/tmp/pg-lisp-p12-plpgsql-template-memo-qualified.rXyBu6/`.
+  The current-worktree recheck passed 90 fresh pairs across nine
+  routine workloads and both row counts. Seventeen of eighteen CPU
+  medians were within 3× C. The cold 20,000-row bytea case measured
+  3.43×, with 5.32 ms median Lisp CPU and 1.16 ms median collection.
+  Peak RSS ratios remained 3.98–5.43×. Logs are under
+  `/var/tmp/pg-lisp-p12-current-milestone-recheck.GF88qe/`.
   The cold 20,000-row bytea run used 5.66 ms median CPU, including
   1.30 ms of collection, and allocated 3.56 MiB. Subtracting per-sample
   collection leaves 2.86× C diagnostically. At 50,000 rows, the scan
@@ -8243,6 +8264,459 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   encounter order before accepting the unsupported row. It matched
   all sixteen text and bytea cases with temp_file_limit=0, including
   the four arena handoffs. Those handoffs wrote no runs.
+  The executor integration keeps the compact state on the existing
+  run buffer and uses its ordinary merge and cleanup. Growth reserves
+  key and frame replacement overlap, both radix index arrays, the
+  histogram, and codec scratch. Five focused Rove tests passed. A
+  production-path REPL check confirmed stable replay when the third
+  row had a NULL key, with zero temp-file allowance and zero I/O.
+  Two focused Rove regressions now cover the zero-quota handoff and
+  complete replay and cleanup after merging spilled compact runs.
+  Matched live results are under
+  `/var/tmp/pg-lisp-p13-production-compact-sort-arena-ab.5HJwJW/`.
+  The 64-run comparison passed its result, admission, and spill checks.
+  At 64 KiB, bytea and UTF-8 CPU fell 13.5% and 19.6% and allocation
+  fell 3.70 and 4.60 MiB. ASCII127 CPU was flat. At 4 MiB, CPU fell
+  24.1%, 28.4%, and 6.5%, respectively, with 4.10–5.10 MiB more
+  allocation. Peak RSS on 4 MiB ASCII127 rose 6.38 MiB. Short bytea
+  and UTF-8 staged all 50,000 rows without spills at 4 MiB. The
+  paired C qualification is under
+  `/var/tmp/pg-lisp-p13-compact-sort-arena-qualified.3FSVud/`.
+  The paired client timings put the 4 MiB interleaved bytea and UTF-8
+  cases at 2.63× and 2.66× C CPU and 3.83× and 3.84× peak RSS.
+  ASCII127 measured 1.99× CPU and 2.06× peak RSS. At 64 KiB the
+  same cases still measured 3.22–3.47× C CPU.
+  The fallback now spills a prefix directly when its ordinary row
+  charge already fills work_mem. A smaller prefix releases its key
+  arrays before decoding frames into the ordinary buffer. Its backing
+  frame array stays live until the transfer completes, temporarily
+  overlapping the ordinary rows. Three focused Rove tests passed.
+  A REPL test transferred 400 previously staged rows through the
+  direct-spill fallback on a NULL key and verified order and cleanup.
+  The first paired C campaign completed all 108 client cases and
+  passed binary Bind/DataRow, old heap layouts, external TOAST,
+  portal reload, snapshot, shared temp quota, and cleanup fixtures.
+  Injecting SQLSTATE 57014 after the first compact spill write left
+  both staged rows available for retry and released the incomplete
+  run's file and quota. Review also found excessive singleton-group
+  allocation. The initial 8 KiB of ordinary row charges now stays
+  with the ordinary list before it can be transferred to the arena.
+  Four focused Rove tests passed. Three 10,000-singleton REPL pairs
+  measured about 6.1 MB allocated on both paths and no arena created.
+  A focused regression checks that a NULL key at the activation
+  boundary preserves the full ordinary prefix charge.
+  The updated large-query comparison is under
+  `/var/tmp/pg-lisp-p13-delayed-compact-sort-arena-ab.dtfXu8/`.
+  All 64 delayed-activation results and path checks passed. At 4 MiB,
+  interleaved bytea, UTF-8 and ASCII127 CPU fell 23.5%, 25.7% and
+  7.7%, respectively. At 64 KiB the first two improved by 14.5%
+  and 18.6%, and ASCII127 rose 3.2%. The arena sizing comparison
+  adds a mixed-width UTF-8 holdout at 64 KiB and is under
+  `/var/tmp/pg-lisp-p13-rebalanced-sort-arena-ab.hk0ZVu/`.
+  The sizing comparison reduced CPU 2.3–10.1% and allocation
+  0.79–3.24 MiB across four interleaved aggregates. Mixed-width
+  peak RSS rose 7.36 MiB. The prototype remains experimental.
+  The ordinary and arena spill writers share frame writes and quota
+  accounting. Four focused Rove tests and an interrupt-and-retry
+  REPL check passed after this refactor. The larger sizing repeat is
+  under `/var/tmp/pg-lisp-p13-rebalanced-sort-arena-holdouts.9zkrwd/`.
+  The repeat passed all 84 result and path checks. At 128 KiB, the
+  sizing change reduced CPU 1.2–9.1% across the four aggregates.
+  Mixed-width peak RSS fell 2.27 MiB at 128 KiB. At 64 KiB, its
+  11.92 MiB peak increase included 4.02 MiB already present before
+  the query, and the query added a median 13.32 MiB with the sizing
+  change versus 5.35 MiB without it. A diagnostic repeat forces a
+  full collection before measurement in both arms. Logs are under
+  `/var/tmp/pg-lisp-p13-rebalanced-sort-arena-rss-attribution.3RCGmf/`.
+  All 36 diagnostic checks passed. Mixed-width pre-query RSS was
+  within 0.02 MiB across variants. Peak RSS fell 5.87 MiB at 64 KiB
+  and 3.91 MiB at 128 KiB. ASCII127 peak RSS was flat at 64 KiB and
+  rose 2.91 MiB at 128 KiB. The ordinary startup behavior remains
+  the performance gate.
+  The signed 64-bit radix prototype matched 39,184 boundary and tie
+  checks, including keys outside the fixnum range. Across six
+  alternating REPL trials per arm at 50,000 rows, narrow bigint keys
+  sorted in 1.57 ms versus 18.61 ms for vector comparison. Full-range
+  keys sorted in 1.84 ms versus 17.96 ms. The production arena still
+  admits int2 and int4 keys.
+  The live bigint trial uses signed keys near both bigint limits
+  and checks complete aggregate output plus arena admissions. The
+  first run stopped before timing on an unavailable delimiter helper.
+  The retry uses a bytea literal and is under
+  `/var/tmp/pg-lisp-p13-bigint-arena-checked-ab.hmYxve/`.
+  A mixed int4/bigint REPL spill check matched all 1,800 rows against
+  the ordinary comparator, including bigint limit keys and stable
+  ties. A shared-width radix kernel prototype also matched all
+  39,184 signed bigint boundary and tie checks.
+  All 36 checked bigint queries matched the expected result and
+  admitted all 50,000 rows per trial. CPU fell 5.5–25.0% at 64 KiB
+  and 17.8–33.1% at 4 MiB. Peak RSS changed by −3.05 to +0.30 MiB.
+  The shared typed radix kernel supports signed 32-bit and 64-bit
+  arrays, with each pass compiled for its key width. The executor now
+  selects 64-bit arrays when either projected key is bigint. Growth
+  charges the wider arrays and their replacement overlap. Five focused
+  Rove tests passed in a fresh Lisp worker, including mixed int4/bigint
+  ordered spill replay. The integrated bigint comparison is under
+  `/var/tmp/pg-lisp-p13-production-bigint-arena-ab.q8MlEQ/`.
+  A capacity probe checked the reserved backing after every append
+  for both key widths at 64 KiB, 128 KiB and 4 MiB. Both widths held
+  50,000 short UTF-8 frames at 4 MiB. ASCII127 reached the first run
+  boundary at 13,273 rows with 32-bit keys and 12,945 with 64-bit keys.
+  The integrated 36-run matrix passed every result and admission
+  check. CPU fell 2.9–22.5% at 64 KiB and 31.9–42.1% at 4 MiB.
+  At 4 MiB, allocation rose 4.31–5.81 MiB while peak RSS fell
+  0.23–1.83 MiB. Short bytea and UTF-8 ran without spilling. The
+  direct C comparison is under
+  `/var/tmp/pg-lisp-p13-bigint-arena-paired-c.KD3oPB/`.
+  A REPL spill holdout checked 500 single-key rows each for int2,
+  int4 and int8. All used the ordinary run, preserved ties, and
+  released temporary quota on exhaustion.
+  All 36 direct C comparisons matched full-range bigint output.
+  At 64 KiB, median CPU was 3.57–5.64× C. At 4 MiB, bytea, UTF-8
+  and ASCII127 measured 3.39×, 3.02× and 2.21× C CPU and 3.91×,
+  3.83× and 2.11× peak RSS, respectively. Independent review checked
+  65,536 positions across both widths, both directions, and mixed-width
+  pairs. Its two 3,000-row ordered spill checks also passed.
+  The saved-image CPU and allocation profiles use the same checked
+  full-range bigint queries at both budgets. Logs are under
+  `/var/tmp/pg-lisp-p13-bigint-arena-profile.4MAmyR/`.
+  All twelve profile cells completed. At 64 KiB, frame encoding and
+  decoding appeared on 6.7–13.5% of CPU stacks each, and binary
+  expression evaluation appeared on 11.9–13.5% for short bytea and
+  UTF-8. The arena now uses the configured memory budget up to the
+  bounds of its 32-bit offsets and Lisp arrays. An 8 MiB REPL case
+  retained and replayed all 80,000 mixed int4/bigint rows in order
+  with temp_file_limit=0.
+  A signed decode trial reused the existing signed heap readers on
+  bounded spill spans. At 240,000 REPL frame decodes per sample,
+  median signed-limit CPU fell from 25.13 to 20.75 ms and allocation
+  fell from 48.03 to 42.26 MB. Narrow-key CPU fell from 21.03 to
+  19.13 ms with similar allocation. The matched live comparison is
+  under `/var/tmp/pg-lisp-p13-signed-sort-decoder-ab.jTw8P6/`.
+  The signed reader matched all 78 integer and offset combinations
+  and rejected truncations at each frame boundary. A separate
+  x86-64 signed store matched the existing encoder in 8,192 writes
+  and cut isolated frame encoding CPU from 16.70 to 15.59 ms per
+  240,000 frames. It has not been included in the live comparison.
+  The decoder comparison passed all 72 result checks. Full-range
+  bigint CPU fell 0.2–3.5% and allocation fell 1.14–2.18 MiB across
+  both budgets. Int4 CPU changes were mixed. The compact decoder
+  now uses the existing signed 64-bit reader only for bigint frames.
+  Three focused Rove tests passed, including mixed-width spill replay.
+  The combined image passed strict compilation and all 108 paired
+  client measurements at 64 KiB and 4 MiB. Median Lisp-to-C CPU ratios
+  spanned 2.72–3.57× and 2.20–3.18×, respectively. Peak RSS ratios
+  spanned 2.10–4.15× and 2.17–4.08×. Live binary Bind and DataRow,
+  indexed old tuples and external TOAST, and portal reload, snapshot,
+  shared quota and cleanup checks passed. Logs are under
+  `/var/tmp/pg-lisp-p13-final-arena-qualified.Cn2nL1/`.
+  A REPL aggregate-key evaluator reused the checked integer callbacks
+  already used by SQL routines. It matched 48 ordinary evaluations
+  for modulo, comparisons, addition, subtraction and searched CASE,
+  including NULL inputs, bigint overflow and division by zero.
+  Median CPU for 240,000 evaluations fell from 12.65 to 3.29 ms for
+  int4 modulo and from 67.27 to 13.71 ms for the full-range bigint CASE.
+  The live per-row callback lookup passed all 72 result checks across
+  bytea, short UTF-8 and ASCII127. Each trial used two bound callbacks
+  for all 50,000 rows. Median bigint CPU fell 6.0–18.7% across both
+  budgets. Int4 CPU rose 3.7–9.4%. A follow-up binds the callbacks once
+  when the sorted aggregate iterator is built. First-trial logs are
+  under `/var/tmp/pg-lisp-p13-bound-sort-key-eval-ab.qJgwR0/`.
+  The iterator-bound trial passed all 72 result checks in the same
+  matrix. Bigint CPU fell 11.5–26.5%. Int4 CPU fell 3.6–6.5% in five
+  cells and rose 0.7% in 64 KiB ASCII127. Allocation differences stayed
+  within 0.03 MiB. Peak RSS changes ranged from 1.69 MiB lower to
+  7.29 MiB higher, with the largest increase in 64 KiB ASCII127 int4.
+  A REPL comparison covered mixed bound and ordinary keys on twelve
+  grouped and ungrouped rows, including NULL and a rejected FILTER whose
+  order key would raise division by zero. Logs are under
+  `/var/tmp/pg-lisp-p13-iterator-bound-sort-key-ab.F3gT69/`.
+  The executor now binds eligible integer key readers with the sorted
+  aggregate iterator. The focused Rove run passed ordered FILTER and
+  fallback key evaluation, ordinary MIN origins, and mixed-width spill
+  replay. The first integrated build passed strict compilation and all
+  108 paired client measurements. Median CPU spanned 2.40–3.45× C at
+  64 KiB and 1.64–3.19× at 4 MiB. Peak RSS spanned 2.08–4.14× and
+  2.16–4.08×. Live binary Bind and DataRow, indexed old tuples and
+  TOAST, and portal lifecycle checks also passed. Logs are under
+  `/var/tmp/pg-lisp-p13-bound-keys-qualified.MPfOfD/`.
+  The shared evaluator matched values and SQLSTATEs for 2,112 int2,
+  int4 and int8 arithmetic and comparison inputs, including NULLs and
+  signed limits. Reader storage now allocates only when a key binds.
+  Across three REPL samples of 300,000 reader preparations for two
+  unordered descriptors, allocation fell from 9.6 MB to zero per sample.
+  Independent review matched results and errors in nine prepared-query
+  comparisons, including joins, grouped parameters, FILTER and CASE.
+  The lazy-reader image passed 72 paired result checks covering
+  full-range bigint and smallint CASE with NULLs and an independent
+  third sort key. Across bytea, short UTF-8 and ASCII127, median CPU
+  ranged from 2.84–3.60× C at 64 KiB and 2.03–3.35× at 4 MiB. Peak
+  RSS ranged from 2.17–4.29× and 2.12–3.86×. Corrected holdout logs
+  are under `/var/tmp/pg-lisp-p13-bound-key-holdouts-checked.iKvI1w/`.
+  The first holdout run's expected order erroneously used the integer
+  value to distinguish rows whose CASE results were both NULL.
+  Radix histogram, scatter and index initialization now poll between
+  chunks of 65,536 positions in large runs. The small-run loop keeps
+  its original polling cadence. Both key widths matched the previous
+  permutation at sizes from 1,024 to 262,144, including either side
+  of the chunk boundary. Four Rove checks passed, including an injected
+  cancel after the first histogram chunk and both spill replay cases.
+  The updated radix image passed strict compilation, 108 paired
+  client results, binary protocol checks and portal lifecycle. The
+  4 MiB short-UTF-8 aggregate had Lisp CPU samples of 36.2, 72.0
+  and 87.5 ms, giving 4.91× the C median. A five-sample repeat with
+  bytea and ASCII127 holdouts checks that variation. Qualification
+  logs are under `/var/tmp/pg-lisp-p13-radix-polls-qualified.yOjY7t/`.
+  The five-sample repeat passed all 60 result checks. At 4 MiB,
+  short UTF-8 and bytea each measured 2.52× C CPU, and ASCII127
+  measured 2.09×. At 64 KiB the ratios were 3.15×, 3.41× and 2.92×.
+  Peak RSS ratios were 3.79×, 3.82× and 2.16× at 4 MiB, and 4.00×,
+  3.97× and 2.29× at 64 KiB. Logs are under
+  `/var/tmp/pg-lisp-p13-radix-outlier-repeat.tmcZW0/`.
+  A same-image rerun of intermediate spill-frame forwarding passed
+  all 72 result checks with the compact arena and bound key evaluation.
+  At 64 KiB, it forwarded 20,538–45,046 frames per query, cut CPU by
+  2.0–5.8%, saved 1.47–8.04 MiB of allocation, and changed peak RSS
+  by −0.07 to +0.52 MiB across both key widths and all three payloads.
+  The 4 MiB controls forwarded none. A REPL check matched 25 framed
+  key combinations, rejected their truncated prefixes, and checked a
+  shared decoder call at a nonzero offset. The overlay still carries
+  its own prefix parser. Logs are under
+  `/var/tmp/pg-lisp-p13-current-forward-frames-ab.D9MVDz/`.
+  A follow-up REPL variant uses the ordinary spill decoder's byte,
+  size, field and position checks for projected intermediate reads.
+  It matched 25 framed cases, the existing error messages for 730
+  truncations, and ordinary acceptance or errors on 256 byte mutations
+  in an unprojected UTF-8 field. C's `readtup_heap` and `writetup_heap`
+  retain the minimal tuple body across an intermediate tape merge and
+  extract its first sort key separately. The live shared-decoder trial
+  is running with the same Lisp input and output formats.
+  The shared-decoder trial passed all 72 checks. At 64 KiB, median
+  CPU changed from 5.4% lower to 0.4% higher, with 1.55–8.08 MiB less
+  allocation. Peak RSS changed by at most 0.18 MiB for short values
+  and rose 6.20–8.79 MiB for ASCII127. The 4 MiB controls still
+  forwarded no frames. Logs are under
+  `/var/tmp/pg-lisp-p13-shared-forward-decoder-ab.loqUls/`.
+  A REPL variant then read short frames directly into input-owned
+  buffers. Interleaving two input streams preserved the first frame's
+  bytes and both key vectors. An oversized frame used the ordinary
+  owning decoder. The live comparison is running on that variant.
+  The input-owned variant passed all 72 checks. At 64 KiB, median
+  CPU fell 3.3–8.6% and allocation fell 1.55–8.18 MiB. Peak RSS
+  changed by −0.03 to +0.57 MiB in five cells. In the ASCII127 int4
+  case it rose 8.33 MiB, of which 8.05 MiB was growth during the query.
+  The 4 MiB cases still forwarded no frames. An on-disk REPL merge
+  also preserved stable ties, used ordinary replay for an oversized
+  frame and released all temp quota. Logs are under
+  `/var/tmp/pg-lisp-p13-forward-owned-input-ab.CM7mn6/`.
+  A 72-check collection diagnostic separated the 64 KiB query from its
+  setup. In its ordinary-start ASCII127 int4 sample, the 7.73 MiB
+  peak difference included 5.86 MiB already present before the query.
+  Both arms collected during ASCII127. The full-GC-before-query arm
+  kept the process's existing RSS high-water mark, so it alone cannot
+  establish the query-phase peak. Logs are under
+  `/var/tmp/pg-lisp-p13-forward-owned-input-rss.JRF7v1/`.
+  The next variant reuses one key vector and one sort item for each
+  input stream. The file-backed merge still matched order and quota
+  cleanup. Its diagnostic saves the prior high-water mark and resets
+  the kernel counter before the measured query to capture that phase.
+  The reusable-item trial passed 72 result checks at 64 KiB. With
+  ordinary startup, median CPU fell 4.34–7.79% and allocation fell
+  3.12–11.50 MiB across the six cases. Query-phase peak RSS fell
+  2.21–4.51 MiB in three cases and changed by +0.01 MiB for UTF-8
+  bigint. ASCII127 peaks rose 4.95 MiB with int4 and 0.85 MiB with
+  bigint. With a full GC before the query, isolated peak RSS fell
+  3.16–6.03 MiB in all six cases. The full-GC arm is diagnostic and
+  the ordinary-start peaks remain the deployment comparison. Logs
+  are under `/var/tmp/pg-lisp-p13-forward-reusable-item-rss.644X8c/`.
+  Intermediate projected-integer merges now use one bounded encoded
+  frame and comparison item per input. The reader shares the normal
+  codec and charges reads and writes through the existing temp-file
+  helpers. Output beyond that intermediate merge still uses ordinary
+  owning reads. Ineligible frames leave their input on owning replay.
+  The merge budget reserves slot storage and one box per bigint key.
+  The first strict build found a call to a later inline accessor.
+  The frame now holds the reusable key vector directly, and the fresh
+  strict build passed. Independent review replayed mixed compact and
+  ordinary frames, full-range bigint, NULL, duplicated key slots and
+  oversized input. Injected quota and cancellation failures removed
+  every intermediate file and returned its quota.
+  The paired build after the bigint budget correction passed all 108
+  client results, live binary and TOAST checks, and portal lifecycle.
+  Median CPU at 64 KiB was 3.21× C for interleaved bytea, 3.01× for
+  short UTF-8, and 2.70× for ASCII127. At 4 MiB those ratios were
+  2.55×, 2.67× and 2.12×. Peak RSS ratios were 3.92×, 3.98× and
+  2.33× at 64 KiB. Logs are under
+  `/var/tmp/pg-lisp-p13-forwarded-spill-strict.xdzcu3/`.
+  The standalone crash fixture now requests 64 KiB for the initial
+  sort, forwards every argument through its merge fault wrapper, and
+  checks the temp device before creating its cluster. It reclaimed
+  the abandoned spill after killing the server, preserved all 30,000
+  committed rows, and checked sort, FULL JOIN and intermediate-merge
+  quota errors. Logs are under
+  `/var/tmp/pg-lisp-p13-spill-crash-explicit-work-mem.Q8scbc/`.
+  A focused Rove check placed a valid bigint encoding of sequence zero
+  in an intermediate input and verified that the raw frame survived
+  the merge. Ordinary re-encoding would have written an int4 field.
+  The integrated forwarding A/B passed 72 timed and 72 result replays.
+  At 64 KiB, int4 bytea, UTF-8 and ASCII127 and bigint bytea forwarded
+  20,538–44,919 frames and saved 4.6–7.1% CPU and 3.15–11.55 MiB
+  of allocation. Bigint UTF-8 and ASCII127 forwarded none. The
+  capacity probe found 38-byte and 162-byte frames against budgets
+  of 24 and 139 bytes. A smaller three-slot frame, aligned array
+  charges and the observed 16-byte boxes admit those frames within
+  the original charge. The REPL checked 192 frame sizes against
+  actual retained object sizes. Evidence is under
+  `/var/tmp/pg-lisp-p13-forwarded-spill-ab.iegKWY/` and
+  `/var/tmp/pg-lisp-p13-forwarded-spill-capacity.MQCnSx/`.
+  The intermediate reader now uses the smaller frame, derives the
+  retained length from its original header, and charges aligned arrays
+  and the Lisp object size for boxed keys. Four focused Rove tests
+  passed, including a 232-byte-budget bigint reader. Strict compilation
+  passed and the live admission comparison is running.
+  The new frame passed 72 timed and 72 result replays. All six 64 KiB
+  cases forwarded 20,538–45,046 frames, saved 4.3–6.3% CPU, and saved
+  3.16–11.62 MiB of allocation. Peak RSS changed by −0.97 to +1.96 MiB.
+  All 4 MiB controls forwarded zero frames. Logs are under
+  `/var/tmp/pg-lisp-p13-bounded-forwarding-qualified.FRVsZx/`.
+  Independent review matched the per-input sizing formula against
+  1,536 SBCL object layouts and confirmed that oversized and ineligible
+  frames still return owned rows. The new image is also being measured
+  with relation and spill files on a space-checked regular filesystem.
+  The regular-filesystem comparison passed all 108 result checks.
+  At 64 KiB, median CPU for interleaved bytea, short UTF-8 and ASCII127
+  was 3.24×, 3.10× and 2.70× C. At 4 MiB it was 2.54×, 2.48× and
+  2.01×. Mixed UTF-8 cursor CPU at both budgets and several peak RSS
+  ratios remain above 3×. Logs are under
+  `/var/tmp/pg-lisp-p13-forwarding-disk.fSUZI9/`.
+  A width-aware arena sizing trial uses the first completed run's
+  observed frame size and the existing per-row index and permutation
+  charges. It resizes only after successful spill when the projected
+  capacity is at least one eighth higher. In 5,000-row REPL checks at
+  64 KiB, int4 spills fell from 6 to 5 for short UTF-8, 25 to 16 for
+  ASCII127 and 12 to 9 for mixed widths. Bigint spills fell from 7 to 6,
+  25 to 17 and 13 to 10. Every case matched the same stable order and
+  returned all temp quota.
+  The one-time sizing trial passed all 96 live result checks. At
+  64 KiB, median CPU fell 1.7–8.5%. At 128 KiB it fell up to 8.2%,
+  with effectively flat short UTF-8 int4. Allocation fell 0.06–2.32 MiB
+  and peak RSS changed by −9.41 to +3.09 MiB. The REPL exposed a skew
+  where switching from wide to short values after the first run raised
+  spill counts from 11 to 16 for int4 and 14 to 17 for bigint.
+  An adaptive trial resizes only on the spill path that retries an
+  incoming row. It allows a later change after two similar observations
+  indicate sustained width drift. Under the same wide-to-short skew,
+  it had nine int4 admission spills versus ten in the control and ten
+  bigint admission spills versus thirteen. Alternating width blocks
+  exposed one extra bigint spill in the small REPL probe.
+  All 168 live runs matched the exact 50,000-row ordered aggregate.
+  At 64 KiB, median CPU fell 0.8–8.1% and allocation fell 0.22–2.31 MiB.
+  At 128 KiB, CPU changed by −7.0% to +0.3%. Alternating width blocks
+  allocated 0.86–0.99 MiB more at 128 KiB after 13 resizes, even though
+  their spill count fell. Every case used fewer spill runs. Median peak
+  RSS changed by −5.63 to +6.61 MiB across both budgets. Logs are under
+  `/var/tmp/pg-lisp-p13-adaptive-arena-width-ab.0VEX1v/` and
+  `/var/tmp/pg-lisp-p13-width-aware-arena-retune-ab.KosTUf/`.
+  All 96 larger-arena samples also matched the exact 120,000-row
+  results. Every case used fewer spill runs at 512 KiB and 4 MiB.
+  Median CPU changed by −17.2% to +10.8% at 512 KiB and by −20.9%
+  to +7.8% at 4 MiB. At 4 MiB, reallocation increased cumulative
+  allocation by 3.65–7.46 MiB, with up to 7.75 MiB more peak RSS.
+  Adaptive resizing stays experimental. Logs are under
+  `/var/tmp/pg-lisp-p13-adaptive-arena-larger-ab.GaTRl5/`.
+  A fresh profile prepared and analyzed the 50,000-row indexed binary
+  cursor at 64 KiB, then checked 16 CPU and six allocation repetitions
+  for each of int4, int8, ASCII127 and mixed UTF-8. On mixed UTF-8,
+  `copy-validated-utf8-span` accounted for 62 of 367 CPU samples in
+  the function itself and 39.7% of sampled allocation paths. No such
+  CPU hotspot appeared on the three controls. PostgreSQL's `textsend`
+  passes the detoasted bytes to `pq_sendtext`. The Lisp wire projection
+  validates the bounded heap span before it copies the octets into an
+  independent value for delivery. Profiles are under
+  `/var/tmp/pg-lisp-p13-current-cursor-profile.MEKoQf/`.
+  A trial validated eight-byte prefixes containing either ASCII or
+  four two-byte scalars, then resumed the scalar validator at the
+  first unmatched boundary. The prefix check matched all 262,144
+  substitutions in individual two-byte lanes. The complete copy
+  matched 131,768 slices at multiple offsets and all single-byte
+  mutations in five test strings. All 42 live cursor samples passed
+  with exact results, including dense three- and four-byte holdouts
+  and a payload that mixes all three multibyte widths. Median mixed
+  cursor CPU changed by +0.7%, and allocations were effectively flat.
+  The ASCII and two-byte prefix trial stays experimental. Logs are
+  under `/var/tmp/pg-lisp-p13-packed-utf8-cursor-ab.NQYT0z/`.
+  The terminal wire reader now also validates complete three- and
+  four-byte UTF-8 groups at a time on x86-64. It hands the first
+  unmatched boundary to the existing scalar validator and copies the
+  original bounded span only after validation. The two allocating
+  copy and decode wrappers now live in `pqcomm.lisp`. The hot source
+  and runtime allocation checks passed, including 18 new packed
+  validator argument cases with zero allocation and a wire-copy
+  fixture with malformed and truncated groups.
+  In a pinned comparison alternating validators in the same server,
+  all 132 samples returned exact 50,000-row cursor results. Median
+  paired CPU fell 7.5% for mixed UTF-8, 8.6–12.0% for dense two-,
+  three- and four-byte payloads, and 2.4–9.0% in the other multibyte
+  holdouts. Int4, int8 and ASCII127 changed by +0.5–1.1%, and measured
+  allocation was effectively flat. Logs are under
+  `/var/tmp/pg-lisp-p13-packed-utf8-paired-ab.TYld6t/`.
+  Strict compilation passed. The paired C run returned exact results
+  in 140 client measurements. Mixed UTF-8 CPU was 3.06× C at 64 KiB
+  and 2.90× at 4 MiB, with peak RSS of 2.09× and 2.08×. At 64 KiB
+  ASCII127 and dense three-byte text were 3.37× and 3.28× C CPU.
+  Int4 and int8 CPU medians were below 3× at both budgets, with peak
+  RSS of 3.82–4.09× C. Logs are under
+  `/var/tmp/pg-lisp-p13-production-packed-wire-qualified.x7UFH1/` and
+  `/var/tmp/pg-lisp-p13-production-packed-wire-strict.7lpgqY/`.
+  An unbounded binary FETCH now groups complete small DataRows after
+  a one-column spool crosses its ordinary spill threshold. It keeps
+  the initial row and oversized values on the typed path, writes each
+  packed run from reused scratch and seals the spool before sending
+  any row. Finite temp quotas retain ordinary spill accounting. The
+  final run drains within the source cursor's statement observation.
+  Low-memory integer FETCH remains in the ordinary in-memory store.
+  The gated same-server trial checked all 48 samples at 64 KiB. Median
+  paired CPU fell 14.6–19.2% on ASCII127 and the three UTF-8 workloads.
+  Allocation fell 17.0–19.8 MiB per 250,000 rows, with within 2% CPU
+  change on the int4 and int8 controls. Logs are under
+  `/var/tmp/pg-lisp-p13-gated-spill-only-fetch-ab.BjNAbP/`.
+  The integrated build returned exact results in 140 paired C
+  measurements. At 64 KiB, all seven CPU medians were 2.54–2.91× C.
+  Mixed UTF-8 was 2.54× and ASCII127 was 2.62×. At 4 MiB, dense
+  three- and four-byte workloads were 3.15× and 3.10×, and the other
+  five were below 3×. Peak RSS across both budgets was 1.45–4.10× C.
+  Logs are under `/var/tmp/pg-lisp-p13-production-fetch-spill-performance.piHzUI/`.
+  Strict compilation, five focused Rove checks and the paired wire
+  suite passed. The wire fixture covered mixed narrow and oversized
+  rows, exact NULLs and Unicode, unlimited and resumed completion
+  counts, and zero-quota failure before any DataRow. The Rove check
+  also verified physical record counts and borrowed replay for both
+  record widths. The paired rerun passed all 1,659 SQL comparisons
+  and restart checks. Logs are under
+  `/var/tmp/pg-lisp-p13-production-fetch-spill-qualified.SK1Qty/`.
+  An additional 80-sample same-server comparison checked variable-width
+  bytea and text spools containing mostly or entirely oversized rows.
+  At 64 KiB, CPU fell 16.7–19.7% on variable bytea, ASCII127 and mixed
+  UTF-8. Oversized cases changed by +0.4–0.7% CPU and +1.2 MiB allocated
+  per 150,000 rows. At 4 MiB, the in-memory controls changed by at most
+  1.1% CPU and 0.05 MiB allocation. All cursor contents matched. Logs
+  are under `/var/tmp/pg-lisp-p13-production-fetch-spill-holdouts.WRZeSW/`.
+  A follow-up trial lets already encoded binary text and bytea use
+  any available frame space. The old 1,024 limit counted characters
+  before spill and bytes after replay, forcing many wide UTF-8 rows
+  through the streaming sender and its per-row flush. In 112 exact
+  comparisons, the trial reduced wide text CPU 92.6–92.7% at 64 KiB
+  and 29.1–30.6% at 4 MiB. Variable bytea CPU fell 5.5–12.1% and the
+  integer controls were within 1.6%. The wide text cases allocated
+  28.7–32.8 MiB less per 40,000 rows. The wider admission remains
+  experimental pending production wire checks. Logs are under
+  `/var/tmp/pg-lisp-p13-raw-wide-wire-ab.vKt6Pv/`.
+  A 64 KiB REPL sizing probe rebalanced the arena once, after its first
+  flush, using the observed mean frame width. It reduced the run count
+  from 70 to 44 for bytea, 51 to 45 for short UTF-8, and 242 to 150 for
+  ASCII127 at 50,000 rows. The probe counted runs in memory. A live
+  trial needs to release the empty old arena before allocating its
+  replacement and measure mixed-width rows as a holdout.
   Live SELECT range scans now reuse a private buffer across B-tree
   leaves. Detaching a live scan borrows its current frame for the
   first leaf and retains a separate decode buffer for later leaves.
@@ -11147,6 +11621,48 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
 - [ ] Tune the shared lazy-vacuum path against C CPU, peak RSS and allocation.
+   A current-worktree recheck passed strict compilation, all 360 measured
+   phases, five VACUUM and recovery fixtures, and paired binary checks.
+   All 36 repeat freezes wrote zero Lisp WAL. First-FREEZE CPU ranged
+   from 2.99–7.35× C and peak RSS from 1.78–4.83×. Including CHECKPOINT,
+   cluster CPU ranged from 1.15–3.71×. Logs are under
+   `/var/tmp/pg-lisp-p14-current-milestone-recheck.QXgqR4/`.
+   A REPL prototype combines CRC32C states so page stamping and WAL
+   record encoding can share the scan of the same uncompressed page
+   tail. It matched every page byte and both checksums across 256
+   seeded page cases and emitted 15 byte-identical complete WAL
+   records across both forks and variable XID contributor lists.
+   In an isolated loop over 50,000 8 KiB pages, median CPU fell from
+   26.17 to 15.74 ms. This compares only the two checksum calculations.
+   Full-image append and recovery still require live qualification.
+   A reused-buffer REPL comparison produced byte-identical headers
+   and payloads and used 25.8–27.3% less CPU for 1, 8 and 64 images.
+   It used 1.4% less at 256 images, where the existing bulk checksum
+   is already effective. A disposable live trial limits the shared
+   CRC to uncompressed, gap-free VACUUM records using the split
+   writer. It consumes a private, record-bound header before the
+   event is published or recycled and leaves replay checks in place.
+   Across 36 paired runs, the live full-image trial passed all result
+   checks, matched first-pass WAL bytes, and left repeat WAL at zero.
+   It reached only middle-deletion external text and random bytea.
+   Text processed 1,083 pages and used 5.12% less CPU. Bytea processed
+   2,551 pages and used 1.60% more CPU. A mixed-record prototype then
+   kept the existing gap encoder while sharing the full-page tails.
+   Thirty REPL cases matched bytes and record headers with the gap
+   first, middle or last, reused event buffers, and checked a proof
+   rejection for the wrong record start. Logs from the full-image
+   live trial are under `/var/tmp/pg-lisp-p14-wal-shared-page-crc-ab.6Y21MJ/`.
+   The mixed-record trial verifies that every prepared header is
+   consumed exactly once, and only at its matching record address.
+   The address mismatch and repeated-consumption checks passed in all
+   30 byte-for-byte REPL cases. The live comparison is running.
+   The mixed-record comparison completed all 36 pairs and consumed
+   every prepared header exactly once. First-pass WAL volumes matched
+   and all 72 repeats wrote zero WAL. Random bytea CPU fell 4.0% and
+   1.5% for alternating and middle deletion. Alternating external
+   text rose 4.9%, and indexed network middle deletion rose 9.1%.
+   Allocation was almost unchanged. The shared CRC stays experimental.
+   Logs are under `/var/tmp/pg-lisp-p14-wal-mixed-page-crc-ab.8QlQ0z/`.
    After enabling caller scratch for spilled WAL reads, the paired
    six-case VACUUM matrix passed both deletion layouts and recorded
    360 phase measurements. All 36 first-pass Lisp WAL volumes matched
@@ -11189,6 +11705,18 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    accounting for durable publication boundaries and the write-run limit.
    All twelve fixtures passed with zero repeat WAL. Logs are under
    `/var/tmp/pg-lisp-p14-vacuum-io-sequence.VPBFOn/`.
+   A follow-up attributes first-FREEZE CPU to the final storage-page
+   check, initial image-record validation, and image span lookup.
+   The production path checks destination LSN, address checksum and
+   extent again after image reconstruction. The observation run is
+   under `/var/tmp/pg-lisp-p14-vacuum-checksum-attribution.Y9K1yn/`.
+   All twelve observation fixtures passed. The final destination-page
+   check consumed 0.65–1.24% of measured first-FREEZE CPU on inline
+   cases and 2.17–2.46% on external cases. Initial record validation
+   consumed 2.23–4.84% and location lookup with validation consumed
+   2.41–8.75%. These inclusive timings include the instrumentation
+   clocks. The destination check is too small to justify a separate
+   durability path on this evidence.
    A REPL prototype carries a bounded run of consecutive page images
    across records within a single publication. It owns the decoded
    bytes before a visitor returns, flushes before a repeated block or
@@ -16221,10 +16749,31 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
                   a newer home write or explicit materialization. A
                   checkpoint would have to materialize outstanding pages
                   before advancing its redo boundary or recycling WAL.
-                  The existing pressure-crash fixture reads home-file
-                  LP_DEAD state at the index barrier. An experiment would
-                  need to check logical page visibility at that barrier
-                  as well as home-file state after durable replay.
+                  The existing pressure-crash fixture checks LP_DEAD
+                  at the index barrier through the buffer manager. It
+                  opens the raw heap after stopping the server. An
+                  experiment would need a separate raw home-file probe
+                  at the barrier to establish that writes were deferred,
+                  and a recovery check for the durable page versions.
+                  The pending FIFO owns the original dirty buffers.
+                  Deferring the drain alone would not give readers the
+                  stamped image with its terminal LSN and checksum.
+                  Before considering a stamped overlay, measure the
+                  first eligible pages in each indexed reap batch and
+                  count the physical reads and whole writes they could
+                  replace within a fixed resident budget.
+                  A read-only trace captured twelve current first-FREEZE
+                  cases at 6,000 rows, with survivor checks. Keeping the
+                  first 256 eligible pages per indexed reap batch would
+                  cover 14–27 reads and preceding whole writes for the
+                  integer cases, 40–80 for network keys, and 276–301 for
+                  the external cases, at up to 2 MiB of page bytes before
+                  metadata. That covers at most 6.0% of observed main-fork
+                  writes on any external case. The unindexed ASCII control
+                  had no candidates. These counts assume the retained
+                  pages survive until reap and exclude net runtime costs.
+                  The trace changed no storage behavior. Logs are under
+                  `/var/tmp/pg-lisp-p14-selective-reap-trace-checked.tsjHM9/`.
                   An isolated CPU probe used the existing positional
                   transfer helper, one scratch page, and one descriptor
                   per WAL segment. It replayed 24 warm passes over the

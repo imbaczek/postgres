@@ -3,17 +3,18 @@
 set -eu
 
 BASE=$(cd "$(dirname "$0")/.." && pwd)
+. "$BASE/t/test-support.sh"
 PORT=${PORT:-5486}
 CONTROL_PORT=${CONTROL_PORT:-$((PORT + 1))}
 SBCL=${SBCL:-sbcl}
 ROWS=${ROWS:-30000}
 BATCH=${BATCH:-1000}
+test_require_disk_space "${TMPDIR:-/tmp}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-spill-crash.XXXXXX")
 PGDATA="$TMP/data"
 LOG="$TMP/server.log"
 SRV=
 QUERY=
-. "$BASE/t/test-support.sh"
 test_debug_setup spill-crash-recovery "$PORT" "$TMP" "$LOG"
 
 cleanup() {
@@ -88,6 +89,7 @@ wait_for_spill() {
             fail "server exited before writing a spill record"
         fi
         if [ -n "$QUERY" ] && ! kill -0 "$QUERY" 2>/dev/null; then
+            tail -n 8 "$TMP/sort.out" >&2
             fail "sort query exited before creating a spill file"
         fi
         i=$((i + 1))
@@ -108,7 +110,7 @@ awk -v rows="$ROWS" -v batch="$BATCH" 'BEGIN {
 run < "$TMP/populate.sql" > "$TMP/populate.out" 2>&1 \
     || fail "could not populate sort input"
 
-run -c "select id from spill_crash_rows order by id" \
+run -c "set work_mem = '64kB'" -c "select id from spill_crash_rows order by id" \
     > "$TMP/sort.out" 2>&1 &
 QUERY=$!
 wait_for_spill
@@ -136,7 +138,7 @@ kill -TERM "$SRV" 2>/dev/null || true
 wait "$SRV" 2>/dev/null || true
 SRV=
 start_server limited 1
-if run -c "select id from spill_crash_rows order by id" \
+if run -c "set work_mem = '64kB'" -c "select id from spill_crash_rows order by id" \
         > "$TMP/limited.out" 2>&1; then
     fail "configured temporary file limit did not reject the spilling sort"
 fi
@@ -189,12 +191,12 @@ control <<'LISP' >/dev/null
 (defparameter pg::*spill_test_merge_start_bytes* nil)
 (let ((original (symbol-function 'pg::merge-query-sort-runs)))
   (setf (symbol-function 'pg::merge-query-sort-runs)
-        (lambda (runs order)
+        (lambda (&rest arguments)
           (incf pg::*spill_test_merge_count*)
           (unless pg::*spill_test_merge_start_bytes*
             (setf pg::*spill_test_merge_start_bytes*
                   (pg::query-temp-quota-used-bytes pg::*query-temp-quota*)))
-          (funcall original runs order))))
+          (apply original arguments))))
 LISP
 run -c "select id, tie from spill_merge_rows order by id, tie desc" > "$TMP/merge-baseline.out" 2>&1 || fail "unlimited external merge query did not complete"
 merge_rows=$(wc -l < "$TMP/merge-baseline.out" | tr -d ' ')

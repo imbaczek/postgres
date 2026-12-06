@@ -1804,9 +1804,13 @@ Write within [START, LIMIT) and leave the frame length relative to START."
           (replace value buffer :start2 start :end2 end)
           value))))
 
-(defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0))
+(defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0)
+                                                       projected-key-slots projected-keys)
   "Decode a compact frame in BUFFER spanning [START, END).
-WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode."
+WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode.
+A mixed terminal spool can supply masks for multiple record widths.
+For an intermediate merge, fill PROJECTED-KEYS and return the sequence without
+materializing the other fields. Return NIL for an envelope that needs ordinary replay."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum start end))
   (unless (<= 0 start (+ start 3) end (length buffer))
@@ -1818,7 +1822,11 @@ WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the nex
                (prog1 (aref buffer position) (incf position)))
              (take-size ()
                (logior (ash (take-byte) 8) (take-byte)))
-             (take-value (&optional text-slots wire-text-p)
+             (take-vector-length ()
+               (let ((length (take-size)))
+                 (when (> length (- end position)) (error "Truncated spill vector"))
+                 length))
+             (take-value (&optional text-slots wire-text-p discard-p)
                (ecase (take-byte)
                  (0 nil)
                  (1 +null+)
@@ -1830,31 +1838,34 @@ WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the nex
                  (5 (let* ((size (take-size))
                             (last (+ position size)))
                       (when (> last end) (error "Truncated sort spill string"))
-                      (prog1 (or (and wire-text-p
-                                         (or (%octet-span-ascii-p buffer position last)
-                                             (%walk-short-utf8-octets buffer position last nil))
-                                         (query-spill-octet-field buffer position last t))
-                                  (bytes->string buffer :start position :end last :compact-ascii-p t))
+                      (prog1 (if (and (or discard-p wire-text-p)
+                                      (or (%octet-span-ascii-p buffer position last)
+                                          (%walk-short-utf8-octets buffer position last nil)))
+                                 (unless discard-p
+                                   (query-spill-octet-field buffer position last t))
+                                 (bytes->string buffer :start position :end last :compact-ascii-p t))
                          (setf position last))))
-                 (6 (let ((length (take-size)))
-                      (when (> length (- end position)) (error "Truncated spill vector"))
-                      (let ((value (make-array length)))
-                        (if (and text-slots (= length (length text-slots)))
-                             (dotimes (index length value)
-                               (setf (svref value index)
-                                     (take-value nil (= 1 (sbit text-slots index)))))
-                             (dotimes (index length value)
-                               (setf (svref value index) (take-value)))))))
+                 (6 (let* ((length (take-vector-length))
+                           (text-slots (if (consp text-slots)
+                                           (find length text-slots :key #'length)
+                                           text-slots))
+                           (value (make-array length)))
+                      (if (and text-slots (= length (length text-slots)))
+                          (dotimes (index length value)
+                            (setf (svref value index)
+                                  (take-value nil (= 1 (sbit text-slots index)))))
+                          (dotimes (index length value)
+                            (setf (svref value index) (take-value))))))
                  (7 (cons (take-value) (take-value)))
                  (8 (let* ((length (take-size))
                            (last (+ position length)))
                       (when (> last end) (error "Truncated sort spill bytes"))
-                      (prog1 (query-spill-octet-field buffer position last wire-text-p)
+                      (prog1 (unless discard-p
+                            (query-spill-octet-field buffer position last wire-text-p))
                         (setf position last))))
                  (9 (when (> (+ position 8) end) (error "Truncated sort spill bigint"))
-                  (let ((value (page-u64 buffer position)))
-                    (incf position 8)
-                    (if (logbitp 63 value) (- value #x10000000000000000) value)))
+                  (prog1 (heap-read-int8 buffer position)
+                    (incf position 8)))
                  (10 (let* ((element-type (sql-type-from-oid (take-value)))
                             (dimensions (take-value))
                             (bounds (take-value))
@@ -1870,26 +1881,82 @@ WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the nex
                        (error "Truncated sort spill uuid"))
                    (prog1 (sql-uuid-from-octets buffer position)
                      (incf position +sql-uuid-size+))))))
-      (declare (inline take-byte take-size))
-      (let ((value (take-value wire-text-slots)))
-        (unless (= position end) (error "Invalid sort spill item length"))
-        value))))
+      (declare (inline take-byte take-size take-vector-length))
+      (if projected-key-slots
+          (block projected
+            ;; Only the three-field #(sequence nil row) envelope is forwarded.
+            (unless (and (= (take-byte) 6) (= (take-vector-length) 3))
+              (return-from projected nil))
+            (let ((sequence (take-value)))
+              (unless (and (typep sequence '(integer 0 *))
+                           (= (take-byte) 0) (= (take-byte) 6))
+                (return-from projected nil))
+              (let ((length (take-vector-length))
+                    (remaining (length projected-keys)))
+                (dotimes (index length)
+                  (let* ((key-indices (and (< index (length projected-key-slots))
+                                           (svref projected-key-slots index)))
+                         (value (take-value nil nil (not key-indices))))
+                    (when key-indices
+                      (unless (or (integerp value) (eq value +null+))
+                        (return-from projected nil))
+                      (dolist (key key-indices)
+                        (setf (svref projected-keys key) value)
+                        (decf remaining)))))
+                (unless (= position end) (error "Invalid sort spill item length"))
+                (when (zerop remaining) sequence))))
+          (let ((value (take-value wire-text-slots)))
+            (unless (= position end) (error "Invalid sort spill item length"))
+            value)))))
+
+(declaim (inline write-compact-sort-spill-frame))
+
+(defun write-compact-sort-spill-frame (stream pathname buffer start end)
+  "Write a bounded encoded frame and apply ordinary temporary-file accounting."
+  (let ((size (- end start)))
+    (query-temp-check-space pathname size)
+    (write-sequence buffer stream :start start :end end)
+    (query-temp-account-space pathname size stream)))
 
 (defun write-query-sort-spill-item (stream pathname buffer item)
   "Write ITEM to the owned sort run and account for its temporary-file bytes."
   (let ((size (encode-query-sort-spill-item item buffer)))
-    (query-temp-check-space pathname (or size 1))
     (if size
+        (write-compact-sort-spill-frame stream pathname buffer 0 size)
         (progn
-          (write-sequence buffer stream :end size)
-          (query-temp-account-space pathname size stream))
-        (progn
+          (query-temp-check-space pathname 1)
           (write-byte #xff stream)
           (query-temp-account-space pathname 1 stream)
           (query-spill-write-record stream item)))))
 
-(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots)
-  "Read and account for one sort record, or return the spill EOF marker."
+(defstruct (sort-merge-frame (:constructor %make-sort-merge-frame (bytes slots)))
+  bytes slots item)
+
+(defun make-sort-merge-frame (capacity slots key-count)
+  "Own one encoded frame and comparison item for an intermediate merge input."
+  (let ((frame (%make-sort-merge-frame (make-array capacity :element-type '(unsigned-byte 8))
+                                        slots)))
+    (setf (sort-merge-frame-item frame)
+          (make-query-sort-item 0 (make-array key-count) frame))
+    frame))
+
+(defun decode-sort-merge-frame (frame size header)
+  "Decode only the comparison keys and preserve the original frame for writing."
+  ;; The query-sort-item vector stores the sequence and keys in its first two slots.
+  (let* ((bytes (sort-merge-frame-bytes frame))
+         (item (sort-merge-frame-item frame))
+         (sequence (decode-query-sort-spill-item bytes size nil 0
+                                                 (sort-merge-frame-slots frame)
+                                                 (svref item 1))))
+    (when sequence
+      (setf (aref bytes 0) header
+            (aref bytes 1) (logand size 255)
+            (svref item 0) sequence)
+      item)))
+
+(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame)
+  "Read and account for one sort record, or return the spill EOF marker.
+MERGE-FRAME is private to one intermediate input and reused only after its item is written."
   (let ((header (read-byte stream nil nil)))
     (cond
       ((null header) +query-spill-eof+)
@@ -1906,12 +1973,17 @@ WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the nex
               (query-spill-decode item))))
         1))
       (t
-       (let ((size (logior (ash header 8) (read-byte stream))))
+       (let* ((size (logior (ash header 8) (read-byte stream)))
+              (frame (and merge-frame (not wire-text-slots)
+                          (<= size (length (sort-merge-frame-bytes merge-frame)))
+                          merge-frame))
+              (buffer (if frame (sort-merge-frame-bytes frame) buffer)))
          (unless (and (<= 3 size (length buffer))
                       (= size (read-sequence buffer stream :start 2 :end size)))
            (error "Invalid sort spill frame length"))
          ;; The validated frame length already includes the header bytes.
-         (prog1 (decode-query-sort-spill-item buffer size wire-text-slots)
+         (prog1 (or (when frame (decode-sort-merge-frame frame size header))
+                    (decode-query-sort-spill-item buffer size wire-text-slots))
            (when (and *statement-resource-usage*
                       (typep stream '(or file-stream hash-spill-input)))
              (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size))))))))
@@ -1995,11 +2067,14 @@ WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the nex
                                     :stream stream :pathname (query-row-spool-pathname spool))))
         (format output "~16,'0x~%" start)))))
 
-(defun query-row-spool-spill (spool)
+(defun query-row-spool-spill (spool &optional write-retained)
   "Move buffered rows to a query temporary file.
+WRITE-RETAINED can encode the buffered rows in order once the spill is open.
+If it changes the number of records, it must update the spool count.
 
 Publish the pathname and stream with interrupts masked so spool cleanup owns
 both before writing can be interrupted."
+  (declare (dynamic-extent write-retained))
   (unless (query-row-spool-output-stream spool)
     (sb-sys:without-interrupts
       (multiple-value-bind (pathname stream) (open-query-temp-output (query-row-spool-compact-p spool)
@@ -2011,8 +2086,11 @@ both before writing can be interrupted."
           (setf (query-row-spool-index-pathname spool) pathname
                 (query-row-spool-index-stream spool) stream
                 (query-row-spool-index-buffer spool) (make-array 8 :element-type '(unsigned-byte 8))))))
-    (dolist (row (nreverse (query-row-spool-rows spool)))
-      (query-row-spool-write-row spool row))
+    (let ((rows (nreverse (query-row-spool-rows spool))))
+      (if write-retained
+          (funcall write-retained rows)
+          (dolist (row rows)
+            (query-row-spool-write-row spool row))))
     (setf (query-row-spool-rows spool) nil
           (query-row-spool-memory-bytes spool) 0))
   spool)

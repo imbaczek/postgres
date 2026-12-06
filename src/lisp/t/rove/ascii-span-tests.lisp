@@ -98,6 +98,33 @@
       (rove:ok (string= (string (code-char scalar))
                         (%decode-short-utf8-octets bytes 1 end))))))
 
+(rove:deftest wire-utf8-copy-validates-complete-packed-groups
+  (dolist (entry '((#x80 (#xc1 #x80)) (#x800 (#xe0 #x9f #xbf))
+                   (#xd7ff (#xed #xa0 #x80)) (#x10000 (#xf0 #x8f #xbf #xbf))
+                   (#x10ffff (#xf4 #x90 #x80 #x80))))
+    (destructuring-bind (scalar invalid) entry
+      (let* ((encoded (string->bytes (make-string 20 :initial-element (code-char scalar))))
+             (start 5)
+             (end (+ start (length encoded)))
+             (bytes (make-array (+ end 2) :element-type '(unsigned-byte 8)
+                                          :initial-element #xff))
+             (last (- end (length invalid))))
+        (replace bytes encoded :start1 start)
+        (let ((copy (copy-validated-utf8-span bytes start end)))
+          (rove:ok (equalp copy encoded))
+          #+x86-64
+          (rove:ok (= (if (= (length invalid) 3) (- end 6) end)
+                      (%utf8-packed-prefix-end bytes start end)))
+          (rove:ok (null (copy-validated-utf8-span bytes start (1- end))))
+          (replace bytes invalid :start1 (+ start (length invalid)))
+          #+x86-64
+          (rove:ok (= start (%utf8-packed-prefix-end bytes start end)))
+          (rove:ok (null (copy-validated-utf8-span bytes start end)))
+          (replace bytes encoded :start1 start)
+          (replace bytes invalid :start1 last)
+          (rove:ok (null (copy-validated-utf8-span bytes start end)))
+          (rove:ok (equalp copy encoded)))))))
+
 (rove:deftest utf8-scalar-count-word-and-tail-boundaries
   (let ((bytes (make-array 264 :element-type '(unsigned-byte 8))))
     (dotimes (index (length bytes))

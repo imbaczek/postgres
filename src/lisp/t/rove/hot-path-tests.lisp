@@ -40,6 +40,47 @@
               collect (list value (make-string (+ 2 (length value) (count #\' value))
                                                :element-type 'base-char)))))
 
+#+x86-64
+(setf (gethash '%utf8-packed-prefix-end *unit-hot-probes*)
+      (append
+       (loop for scalar in '(#x41 #x80 #x7ff #x800 #xd7ff #xe000 #x10000 #x10ffff)
+             for ascii-prefix = "aaaaa"
+             for body = (string->bytes
+                         (concatenate 'string ascii-prefix
+                                      (make-string 41 :initial-element (code-char scalar))))
+             append (list (list body 5 (length body))
+                          (list body 5 (+ 5 (if (< scalar #x80) 8 7)))))
+       (let ((mixed (string->bytes "λxλxλxλx"))
+             (invalid (make-array 8 :element-type '(unsigned-byte 8)
+                                    :initial-contents '(#xf4 #x90 #x80 #x80 #xf0 #x90 #x80 #x80))))
+         (list (list mixed 0 (length mixed)) (list invalid 0 8)))))
+
+(let* ((ascii (make-string 80 :element-type 'base-char :initial-element #\a))
+       (wide (map 'string #'code-char '(#x3bb #x6f22 #x1f642)))
+       (wide (concatenate 'string "prefix-" wide))
+       (general (make-array 3 :element-type 'character :displaced-to wide
+                              :displaced-index-offset 7))
+       (ascii-octets (string->bytes ascii))
+       (wide-octets (string->bytes wide))
+       (scratch (make-array 96 :element-type '(unsigned-byte 8)))
+       (decoded (make-string (length wide) :element-type 'character)))
+  #+(and x86-64 sb-unicode)
+  (setf (gethash '%copy-ascii-byte-span *unit-hot-probes*)
+        (list (list ascii 3 scratch 5 64) (list ascii-octets 1 ascii 2 7)))
+  (setf (gethash 'try-copy-ascii-string-to-octets *unit-hot-probes*)
+        (list (list ascii scratch 1 96) (list ascii scratch 1 2)
+              (list wide scratch 2 96) (list general scratch 3 96))
+        (gethash 'try-copy-utf8-string-to-octets *unit-hot-probes*)
+        (list (list ascii scratch 1 96) (list ascii scratch 1 2)
+              (list wide scratch 2 96) (list wide scratch 2 13)
+              (list wide scratch 2 12) (list general scratch 3 96))
+        (gethash '%utf8-span-scalar-count *unit-hot-probes*)
+        (list (list ascii-octets 3 70) (list wide-octets 2 (length wide-octets)))
+        (gethash '%walk-short-utf8-octets *unit-hot-probes*)
+        (list (list wide-octets 0 (length wide-octets) nil)
+              (list wide-octets 0 (length wide-octets) decoded)
+              (list wide-octets 0 (1- (length wide-octets)) nil))))
+
 (defun unit-timeline-lineage-fixture (depth stride finite-head-p)
   (loop for index downfrom (1- depth) to 0
         collect (make-timeline-history-entry

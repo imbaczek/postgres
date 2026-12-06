@@ -35,6 +35,29 @@
 (defun string->bytes (string)
   (sb-ext:string-to-octets string :external-format :utf-8))
 
+(defun %decode-short-utf8-octets (bytes start end)
+  "Decode a bounded UTF-8 span, returning NIL for malformed input."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 1)))
+  ;; Every output scalar starts at a byte outside the continuation range.
+  (let* ((size (%utf8-span-scalar-count bytes start end))
+         (output (make-string size :element-type 'character)))
+    (and (%walk-short-utf8-octets bytes start end output) output)))
+
+(defun copy-validated-utf8-span (bytes start end)
+  "Copy a structurally bounded UTF-8 span for terminal output."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (when (or (%octet-span-ascii-p bytes start end)
+            (%walk-short-utf8-octets bytes
+                                     #+x86-64 (if (>= (- end start) 32)
+                                                  (%utf8-packed-prefix-end bytes start end)
+                                                  start)
+                                     #-x86-64 start
+                                     end nil))
+    (subseq bytes start end)))
+
 (defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p)
   "Decode UTF-8 from the byte span [START, END) into a new string.
 BYTES must remain stable during decoding; the returned string owns its contents.

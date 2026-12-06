@@ -483,8 +483,13 @@ so arena-backed objects cannot outlive that call."
                           (eq (sql-array-element-type type) :record))))
                   (getf sort :keys)))
         (make-ordered-aggregate-transition :spool (make-compact-query-row-spool budget))
-        (make-ordered-aggregate-transition
-         :buffer (make-query-sort-run-buffer :order order :memory-limit budget)))))
+        (multiple-value-bind (slots key-bytes)
+            (when (and (>= budget (* 64 1024)) (not (getf sort :distinct-width)))
+              (compact-sort-key-slots order))
+          (make-ordered-aggregate-transition
+           :buffer (make-query-sort-run-buffer :order order :memory-limit budget
+                                               :compact-key-slots slots
+                                               :compact-key-bytes (or key-bytes 4)))))))
 
 (defun append-ordered-aggregate-row (state row &optional scalar-input-p)
   (let ((spool (ordered-aggregate-transition-spool state)))
@@ -984,9 +989,46 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
   "An absent FILTER admits the row. A predicate must return SQL TRUE."
   (or (null filter) (eq t (eval-expr filter environment))))
 
-(defun aggregate-input-row (environment group-keys descriptors &optional scratch)
+(defun bind-integer-aggregate-order-key (expression)
+  "Reuse checked integer callbacks for sort keys, including short-circuit CASE."
+  (when (member (expr-type expression) '(:int2 :int4 :int8 :bool))
+    (cond
+      ((simple-routine-expression-p expression t t)
+       (make-simple-routine-expression-evaluator expression :row))
+      ((eq (first expression) :case)
+       (let ((otherwise (bind-integer-aggregate-order-key (third expression)))
+             (branches
+               (loop for (condition then) in (second expression)
+                     collect (cons (bind-integer-aggregate-order-key condition)
+                                   (bind-integer-aggregate-order-key then)))))
+         (when (and otherwise (every (lambda (branch) (and (car branch) (cdr branch))) branches))
+           (lambda (row)
+             (loop for (condition . value) in branches
+                   when (eq (funcall condition row) t) return (funcall value row)
+                   finally (return (funcall otherwise row))))))))))
+(defun bind-aggregate-order-readers (descriptors)
+  "Align readers with descriptors and keys. NIL entries use ordinary evaluation."
+  (let ((readers nil))
+    (loop for descriptor in descriptors for descriptor-index from 0
+          for sort = (getf descriptor :aggregate-sort)
+          unless (getf sort :scalar-input-p)
+            do (loop with keys = (getf sort :order-inputs)
+                     with key-readers
+                     for key in keys for key-index from 0
+                     for reader = (bind-integer-aggregate-order-key key)
+                     when reader
+                       do (unless key-readers
+                            (unless readers
+                              (setf readers (make-array (length descriptors) :initial-element nil)))
+                            (setf key-readers (make-array (length keys) :initial-element nil)
+                                  (svref readers descriptor-index) key-readers))
+                          (setf (svref key-readers key-index) reader)))
+    readers))
+
+(defun aggregate-input-row (environment group-keys descriptors &optional scratch order-readers)
   "Evaluate inputs once before transition or spill.
 SCRATCH is an initialized value vector for immediate consumption without sorting.
+ORDER-READERS aligns optional key callbacks with DESCRIPTORS.
 A rejected FILTER uses an internal keyword that survives spill. SQL NULL
 remains a real input to non-strict aggregates such as ARRAY_AGG."
   (let* ((group-width (length group-keys))
@@ -1004,6 +1046,7 @@ remains a real input to non-strict aggregates such as ARRAY_AGG."
       ;; As in ExecBuildAggTrans, finish one transition's inputs before
       ;; evaluating the next transition's arguments.
       (loop for descriptor in descriptors for i from group-width
+            for readers = (when order-readers (svref order-readers (- i group-width)))
             for sort = (getf descriptor :aggregate-sort)
             for input = (getf descriptor :input)
             for filter = (getf descriptor :aggregate-filter)
@@ -1039,7 +1082,11 @@ remains a real input to non-strict aggregates such as ARRAY_AGG."
                                (arguments (replace row arguments))
                                (t (setf (aref row 0) value)))
                          (loop for key in keys for slot from argument-count
-                               do (setf (aref row slot) (eval-expr key environment)))
+                               for key-index from 0
+                               for reader = (and readers (svref readers key-index))
+                               do (setf (aref row slot)
+                                        (if reader (funcall reader environment)
+                                            (eval-expr key environment))))
                          (setf (aref values i) row))))
                     ((and scratch (not origins) (eq (getf descriptor :kind) :string-agg)
                           (eq (first input) :array))

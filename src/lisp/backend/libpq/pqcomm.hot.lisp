@@ -184,23 +184,56 @@ Only the supplied span is touched. x86-64 permits unaligned word access."
                  (when output (setf (schar output count) (code-char code))))))
     t))
 
-(defun %decode-short-utf8-octets (bytes start end)
-  "Decode a bounded UTF-8 span, returning NIL for malformed input."
+#+x86-64
+(defun %utf8-packed-prefix-end (bytes start end)
+  "Return the first boundary that cannot be validated a word at a time.
+BYTES must be stable and START and END must already be bounds-checked.
+The terminal wire reader only needs to validate these octets. Processing
+complete groups here lets the scalar walker skip reconstructing each code
+point, while that walker still handles mixed groups and short tails."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end)
            (optimize (speed 3) (safety 1)))
-  ;; Every output scalar starts at a byte outside the continuation range.
-  (let* ((size (%utf8-span-scalar-count bytes start end))
-         (output (make-string size :element-type 'character)))
-    (and (%walk-short-utf8-octets bytes start end output) output)))
-
-(defun copy-validated-utf8-span (bytes start end)
-  "Copy a structurally bounded UTF-8 span for terminal output."
-  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
-           (type fixnum start end))
-  (when (or (%octet-span-ascii-p bytes start end)
-            (%walk-short-utf8-octets bytes start end nil))
-    (subseq bytes start end)))
+  (sb-sys:with-pinned-objects (bytes)
+    (let ((sap (sb-sys:vector-sap bytes)))
+      (loop with limit = (the fixnum (- end 8))
+            while (<= start limit)
+            for word = (sb-sys:sap-ref-64 sap start)
+            for step =
+              (cond
+                ((zerop (logand word #x8080808080808080)) 8)
+                ;; Each two-byte leader must have a low five-bit value of at least two.
+                ;; Adding 30 to each isolated lane carries into bit five exactly then.
+                ((and (= (logand word #xc0e0c0e0c0e0c0e0) #x80c080c080c080c0)
+                      (= (logand (+ (logand word #x001f001f001f001f)
+                                    #x001e001e001e001e)
+                                 #x0020002000200020)
+                         #x0020002000200020)) 8)
+                ;; F0 and F4 impose opposite bounds on their second byte.
+                ((= (logand word #xc0c0c0f8c0c0c0f8) #x808080f0808080f0)
+                 (flet ((valid-lead-and-second-p (lead second)
+                          (case lead
+                            (0 (>= second #x10))
+                            (4 (< second #x10))
+                            (otherwise (<= 1 lead 3)))))
+                   (declare (inline valid-lead-and-second-p))
+                   (when (and (valid-lead-and-second-p (ldb (byte 3 0) word) (ldb (byte 6 8) word))
+                              (valid-lead-and-second-p (ldb (byte 3 32) word) (ldb (byte 6 40) word)))
+                     8)))
+                ;; Six low bytes hold two scalars. E0 and ED need a second-byte test.
+                ((= (logand word #xc0c0f0c0c0f0) #x8080e08080e0)
+                 (flet ((valid-lead-and-second-p (lead second)
+                          (case lead
+                            (0 (>= second #x20))
+                            (13 (< second #x20))
+                            (otherwise t))))
+                   (declare (inline valid-lead-and-second-p))
+                   (when (and (valid-lead-and-second-p (ldb (byte 4 0) word) (ldb (byte 6 8) word))
+                              (valid-lead-and-second-p (ldb (byte 4 24) word) (ldb (byte 6 32) word)))
+                     6))))
+            while step
+            do (incf start (the (member 6 8) step)))))
+  start)
 
 (defun %string-span-utf8-size (string start end)
   "Count UTF-8 bytes without allocation, or return NIL for an invalid scalar.

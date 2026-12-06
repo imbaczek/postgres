@@ -15,7 +15,8 @@ def frame(kind, body):
     return kind + struct.pack('!I', len(body) + 4) + body
 
 
-def cycle(conn, frames, with_message=False, *, parameter_description=False, error_fields=()):
+def cycle(conn, frames, with_message=False, *, parameter_description=False, error_fields=(),
+          portal_control=False):
     conn.socket.sendall(b''.join(frames) + frame(b'S', b''))
     messages = []
     while True:
@@ -28,7 +29,9 @@ def cycle(conn, frames, with_message=False, *, parameter_description=False, erro
             if with_message:
                 error += (fields.get('M'),)
             messages.append(error + tuple(fields.get(field) for field in error_fields))
-        elif kind in (b'D', b'T') or (parameter_description and kind == b't'):
+        elif (kind in (b'D', b'T')
+              or (parameter_description and kind == b't')
+              or (portal_control and kind in (b'C', b's'))):
             messages.append((kind, body))
 
 
@@ -1660,11 +1663,11 @@ def verify_qualified_operators(peers):
         ) == [['-1', '1', '0', 't', 't', 'f', 't']]
         assert peer.query(
             r"SELECT byteacmp('\x00'::bytea,'\x0001'::bytea), "
-            r"byteacmp('\xff'::bytea,'\x00'::bytea), "
+            r"byteacmp('\xff'::bytea,'\x00'::bytea) > 0, "
             r"byteacmp(NULL,'\x'::bytea) IS NULL, "
             r"byteaeq('\x00'::bytea,'\x00'::bytea), "
             r"bytealt('\x00'::bytea,'\xff'::bytea)"
-        ) == [['-1', '255', 't', 't', 't']]
+        ) == [['-1', 't', 't', 't', 't']]
         statement = b"wire_bytea_cmp"
         messages = cycle(peer, [
             parse("SELECT byteacmp($1,$2)", (0,), name=statement),
@@ -1675,11 +1678,17 @@ def verify_qualified_operators(peers):
         for values, formats, results, expected in (
             ((br"\x00", br"\x0001"), (), (), struct.pack("!Hi2s", 1, 2, b"-1")),
             ((b"\x00", b"\x00"), (1,), (1,), struct.pack("!Hii", 1, 4, 0)),
-            ((b"\x00\x01", b"\x00\xff"), (1,), (1,), struct.pack("!Hii", 1, 4, -254)),
+            ((b"\x00\x01", b"\x00\xff"), (1,), (1,), None),
             ((b"", None), (1,), (1,), struct.pack("!Hi", 1, -1)),
         ):
             messages = cycle(peer, [bind(values, formats, results, statement), execute])
-            assert messages == [(b'D', expected)], messages
+            if expected is None:
+                # PostgreSQL returns memcmp's result, whose sign is portable.
+                [(kind, data)] = messages
+                width, size, comparison = struct.unpack("!Hii", data)
+                assert (kind, width, size) == (b"D", 1, 4) and comparison < 0, messages
+            else:
+                assert messages == [(b'D', expected)], messages
         assert cycle(peer, [frame(b'C', b'S' + statement + b'\0')]) == []
         assert peer.query(
             "SELECT btoidcmp('4294967295'::oid,'0'::oid), "
@@ -5851,6 +5860,63 @@ def verify_terminal_cursor_text_projection(peers):
         finally:
             peer.query("ROLLBACK")
             peer.query("DROP TABLE wire_terminal_text")
+
+
+def verify_spilled_binary_fetch_runs(peers):
+    execute = frame(b"E", bytes(5))
+    execute_slice = frame(b"E", b"\0" + struct.pack("!I", 17))
+    wide = "猫🙂" * 180
+    narrow = "é" * 127
+    expected = []
+    for number in range(1, 1101):
+        if number % 29 == 0:
+            field = struct.pack("!i", -1)
+        else:
+            value = (wide if number % 11 == 0 else narrow + str(number)).encode()
+            field = struct.pack("!i", len(value)) + value
+        expected.append((b"D", b"\0\1" + field))
+
+    for peer in peers:
+        peer.query("CREATE TABLE wire_fetch_runs (id integer PRIMARY KEY, payload text)")
+        try:
+            peer.query(
+                "INSERT INTO wire_fetch_runs SELECT id, CASE "
+                f"WHEN id % 29 = 0 THEN NULL WHEN id % 11 = 0 THEN '{wide}' "
+                f"ELSE '{narrow}' || id::text END FROM generate_series(1,1100) AS s(id)"
+            )
+            peer.query("ANALYZE wire_fetch_runs")
+            peer.query("BEGIN")
+            peer.query("SET LOCAL work_mem = '64kB'")
+            for sliced in (False, True):
+                peer.query(
+                    "DECLARE run_cursor NO SCROLL CURSOR FOR "
+                    "SELECT payload FROM wire_fetch_runs WHERE id >= 1 ORDER BY id"
+                )
+                fetch = [parse("FETCH ALL FROM run_cursor"), bind(results=(1,))]
+                if sliced:
+                    assert cycle(peer, [*fetch, execute_slice], portal_control=True) == [
+                        *expected[:17], (b"s", b"")
+                    ]
+                    assert cycle(peer, [execute], portal_control=True) == [
+                        *expected[17:], (b"C", b"FETCH 1083\0")
+                    ]
+                else:
+                    assert cycle(peer, [*fetch, execute], portal_control=True) == [
+                        *expected, (b"C", b"FETCH 1100\0")
+                    ]
+                assert peer.query("FETCH NEXT FROM run_cursor") == []
+                peer.query("CLOSE run_cursor")
+
+            peer.query("SET LOCAL temp_file_limit = 0")
+            peer.query(
+                "DECLARE run_cursor NO SCROLL CURSOR FOR "
+                "SELECT payload FROM wire_fetch_runs WHERE id >= 1 ORDER BY id"
+            )
+            assert cycle(peer, [parse("FETCH ALL FROM run_cursor"), bind(results=(1,)),
+                                execute]) == [(b"E", "53400")]
+        finally:
+            peer.query("ROLLBACK")
+            peer.query("DROP TABLE wire_fetch_runs")
 
 
 def verify_regprocedure_signature_limit(peers):
@@ -13353,6 +13419,7 @@ def main(ports):
         verify_routine_savepoint(peers)
         verify_routine_savepoint_index_cascade(peers)
         verify_terminal_cursor_text_projection(peers)
+        verify_spilled_binary_fetch_runs(peers)
         verify_native_signature_index_volatility(peers)
         verify_time_btree_support(peers)
         verify_timetz_btree_support(peers)

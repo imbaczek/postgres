@@ -2160,13 +2160,15 @@ including when finalization or input evaluation fails."
          ;; Ungrouped transitions consume the row before pulling another.
          (scratch-row (unless keys (cons nil (make-array (length descriptors)
                                                          :initial-element +null+))))
+         (order-readers (bind-aggregate-order-readers descriptors))
          (evaluated (make-mapping-sql-iterator
                      input
                      (lambda (row)
                        (when missing-collation-p
                          (report-indeterminate-comparison-collation "<"))
                        (multiple-value-bind (values origins)
-                           (aggregate-input-row row group-keys descriptors (cdr scratch-row))
+                           (aggregate-input-row row group-keys descriptors
+                                                 (cdr scratch-row) order-readers)
                          (values (or scratch-row (cons nil values)) t origins)))))
          (ordered (if keys
                       (make-select-sort-iterator evaluated (mapcar (lambda (key) (cons key nil)) keys))
