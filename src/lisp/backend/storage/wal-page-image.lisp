@@ -18,6 +18,12 @@
     (1 :visibility)
     (otherwise (error "unknown WAL relation fork id ~a" fork-id))))
 
+(declaim (inline wal-compact-gap-fits-page-p))
+
+(defun wal-compact-gap-fits-page-p (lower count)
+  (and (plusp count)
+       (<= +size-of-page-header+ lower (+ lower count) +blcksz+)))
+
 (defun wal-restore-heap-image-gap (page payload start end lower count)
   "Restore an omitted gap into PAGE from a disjoint, bounded payload span."
   (declare (type (simple-array (unsigned-byte 8) (*)) page payload))
@@ -25,8 +31,7 @@
     (unless (and (= (length page) +blcksz+)
                  (not (eq page payload))
                  (<= 0 start end (length payload))
-                 (<= +size-of-page-header+ lower upper +blcksz+)
-                 (plusp count)
+                 (wal-compact-gap-fits-page-p lower count)
                  (= (- end start) (- +blcksz+ count)))
       (error "invalid WAL heap image gap"))
     (replace page payload :end1 lower :start2 start :end2 (+ start lower))
@@ -48,14 +53,94 @@
       (word block))
     crc))
 
+(defconstant +wal-encoded-gap-crc-minimum+ (- +blcksz+ 128))
+
+(declaim (inline wal-crc32-advance-zeros wal-crc32-checksum-field))
+
+(defun wal-crc32-advance-zeros (crc table count)
+  (declare (type (unsigned-byte 32) crc)
+           (type (simple-array (unsigned-byte 32) (256)) table)
+           (type fixnum count))
+  (dotimes (index count crc)
+    (setf crc (logxor (ash crc -8) (aref table (logand crc #xff))))))
+
+(defun wal-crc32-checksum-field (crc)
+  (let ((checksum (logand crc #xffff)))
+    (if (<= checksum 3) (+ checksum 4) checksum)))
+
+(defun make-wal-encoded-gap-crc-transforms (table)
+  "Expand zero-byte CRC transitions for large, word-aligned gaps.
+A transition is linear in its raw CRC state, so four byte lookups and XORs
+replace the recurrence over each omitted zero byte."
+  (let ((basis (make-array 32 :element-type '(unsigned-byte 32)))
+        (transforms (make-array (1+ (floor (- +blcksz+ +size-of-page-header+
+                                              +wal-encoded-gap-crc-minimum+) 4)))))
+    (dotimes (bit 32)
+      (setf (aref basis bit)
+            (wal-crc32-advance-zeros (ash 1 bit) table +wal-encoded-gap-crc-minimum+)))
+    (dotimes (index (length transforms) transforms)
+      (let ((transform (make-array 1024 :element-type '(unsigned-byte 32) :initial-element 0)))
+        (dotimes (byte 4)
+          (let ((base (* byte 256)))
+            (dotimes (bit 8)
+              (let ((state (aref basis (+ (* byte 8) bit)))
+                    (limit (ash 1 bit)))
+                (dotimes (value limit)
+                  (setf (aref transform (+ base limit value))
+                        (logxor state (aref transform (+ base value)))))))))
+        (setf (svref transforms index) transform))
+      (dotimes (bit 32)
+        (setf (aref basis bit) (wal-crc32-advance-zeros (aref basis bit) table 4))))))
+
+(defparameter *wal-encoded-gap-crc*
+  (let ((table (make-wal-crc32-table)))
+    (cons table (make-wal-encoded-gap-crc-transforms table)))
+  "The captured canonical CRC table and the zero-gap transforms derived from it.")
+
+(defun wal-encoded-gap-crc-table ()
+  "Return the active table if the precomputed zero transitions apply to it."
+  (let ((table *wal-crc32-table*))
+    (when (and (typep table '(simple-array (unsigned-byte 32) (256)))
+               (wal-crc32c-table-matches-p table (car *wal-encoded-gap-crc*)))
+      table)))
+
+(declaim (inline wal-large-encoded-gap-p))
+
+(defun wal-large-encoded-gap-p (gap)
+  (and (<= +wal-encoded-gap-crc-minimum+ gap (- +blcksz+ +size-of-page-header+))
+       (zerop (logand gap 3))))
+
+(defun wal-encoded-gap-checksum (payload start end lower gap relfilenode block table)
+  "Checksum a compact main-fork image without restoring its long zero gap."
+  (declare (type (simple-array (unsigned-byte 8) (*)) payload)
+           (type (simple-array (unsigned-byte 32) (256)) table)
+           (type fixnum start end lower gap))
+  (let* ((seed (wal-page-identity-crc-seed table relfilenode block :main nil))
+         (checksum-start (+ start +pd-checksum-off+))
+         (suffix (+ start lower))
+         (crc (logxor #xffffffff (%wal-crc32-octets payload start checksum-start table seed)))
+         (prefix-crc (logxor #xffffffff
+                             (%wal-crc32-octets payload (+ checksum-start 2) suffix table
+                                                (wal-crc32-advance-zeros crc table 2))))
+         (transform (svref (cdr *wal-encoded-gap-crc*)
+                           (ash (- gap +wal-encoded-gap-crc-minimum+) -2))))
+    (declare (type (unsigned-byte 32) prefix-crc)
+             (type (simple-array (unsigned-byte 32) (1024)) transform))
+    (wal-crc32-checksum-field
+     (wal-crc32-typed-range
+      payload suffix end table
+      (logxor (aref transform (ldb (byte 8 0) prefix-crc))
+              (aref transform (+ 256 (ldb (byte 8 8) prefix-crc)))
+              (aref transform (+ 512 (ldb (byte 8 16) prefix-crc)))
+              (aref transform (+ 768 (ldb (byte 8 24) prefix-crc))))))))
+
 (defun wal-page-crc32 (page relfilenode block fork table start end)
   "Checksum the page at [START, END), treating its stored checksum as zero."
   (let* ((seed (wal-page-identity-crc-seed table relfilenode block fork (not (eq fork :main))))
          (crc (logxor #xffffffff (%wal-crc32-octets page start (+ start +pd-checksum-off+) table seed))))
     (declare (type (unsigned-byte 32) crc))
-    (dotimes (index 2)
-      (setf crc (logxor (ash crc -8) (aref table (logand crc #xff)))))
-    (wal-crc32-typed-range page (+ start +pd-checksum-off+ 2) end table crc)))
+    (wal-crc32-typed-range page (+ start +pd-checksum-off+ 2) end table
+                           (wal-crc32-advance-zeros crc table 2))))
 
 (defun wal-page-checksum (page relfilenode block &optional (fork :main) (start 0) (end (length page)))
   "Return a location-bound nonzero CRC16 for PAGE, reserving legacy values."
@@ -74,9 +159,8 @@
                     (page-set-u32 copy (- identity-size 4) block)
                     (replace copy page :start1 identity-size :start2 start :end2 end)
                     (page-set-u16 copy (+ identity-size +pd-checksum-off+) 0)
-                    (wal-crc32 copy))))
-         (checksum (logand crc #xffff)))
-    (if (<= checksum 3) (+ checksum 4) checksum)))
+                    (wal-crc32 copy)))))
+    (wal-crc32-checksum-field crc)))
 
 (defun wal-stamp-page (page lsn relfilenode block &optional (fork :main) (start 0) (end (length page)))
   (page-set-u64 page (+ start +pd-lsn-off+) lsn)
@@ -181,8 +265,8 @@ PROVENANCE :INFER consumes the primary cache's private XID markers instead of wr
     (sb-thread:with-mutex (*wal-lz4-compressor-lock*)
       (unless *wal-lz4-compressor-loaded-p*
         (handler-case-noninterrupt (sb-alien:load-shared-object "liblz4.so.1")
-          (condition
-            (ereport "58030" "could not load experimental WAL LZ4 encoder: ~a" condition)))
+                                   (condition
+                                    (ereport "58030" "could not load experimental WAL LZ4 encoder: ~a" condition)))
         (unless (sb-sys:find-foreign-symbol-address "LZ4_compress_default")
           (ereport "58030" "experimental WAL LZ4 encoder is missing LZ4_compress_default"))
         (setf *wal-lz4-compressor-loaded-p* t)))))
@@ -257,11 +341,16 @@ PROVENANCE :INFER consumes the primary cache's private XID markers instead of wr
   "Validate a page record and optionally collect owned images or encoded spans.
 With PAGE-KEY, decode only matching images while still validating the full record.
 A compact main-fork image carries its zero gap before the remaining spans.
-An LZ4 image preserves the stamped prefix outside the compressed block."
+An LZ4 image preserves the stamped prefix outside the compressed block.
+The second return value is reusable scratch whose contents are unspecified."
   (when (< (- (length payload) start) 4)
     (error "WAL page-image record is too short"))
   (let ((offset (+ start 4))
         (images nil)
+        (encoded-crc-table
+          (when (and (not (eq mode :decode)) (plusp lsn)
+                     (typep payload '(simple-array (unsigned-byte 8) (*))))
+            (wal-encoded-gap-crc-table)))
         (limit (length payload))
         (page-count (wal-u32 payload start)))
     (loop repeat page-count
@@ -304,17 +393,27 @@ An LZ4 image preserves the stamped prefix outside the compressed block."
                         (xids-end (+ xids-start (* (logand tagged-count #x3fffffff) 8)))
                         (page payload)
                         (page-start page-offset)
-                        (verify-end page-end))
+                        (verify-end page-end)
+                        (encoded-crc-p
+                          (and encoded-crc-table compact-p (wal-large-encoded-gap-p gap)
+                               (or (null scratch)
+                                   (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
+                                        (= (length scratch) +blcksz+)
+                                        (not (eq scratch payload)))))))
                    (when (= flags 1)
                      (error "invalid page provenance flags"))
                    (unless (<= xids-end limit)
                      (error "WAL page-image record has truncated contributors"))
                    (when compact-p
-                     (setf scratch (or scratch (make-page))
-                           page (wal-restore-heap-image-gap scratch payload page-offset page-end lower gap)
-                           page-start 0
-                           verify-end +blcksz+)
-                     (unless (and (= lower (page-lower page)) (= (+ lower gap) (page-upper page)))
+                     (if encoded-crc-p
+                         (unless (wal-compact-gap-fits-page-p lower gap)
+                           (error "invalid WAL heap image gap"))
+                         (setf scratch (or scratch (make-page))
+                               page (wal-restore-heap-image-gap scratch payload page-offset page-end lower gap)
+                               page-start 0
+                               verify-end +blcksz+))
+                     (unless (and (= lower (page-u16 page (+ page-start +pd-lower-off+)))
+                                  (= (+ lower gap) (page-u16 page (+ page-start +pd-upper-off+))))
                        (error "compact WAL page image gap disagrees with page header")))
                    (when lz4-p
                      (setf scratch (or scratch (make-page))
@@ -322,7 +421,11 @@ An LZ4 image preserves the stamped prefix outside the compressed block."
                            page-start 0
                            verify-end +blcksz+))
                    (unless (and (= (page-u64 page (+ page-start +pd-lsn-off+)) lsn)
-                                (wal-verify-page page relfilenode block fork page-start verify-end))
+                                (if encoded-crc-p
+                                    (= (page-u16 payload (+ page-offset +pd-checksum-off+))
+                                       (wal-encoded-gap-checksum payload page-offset page-end lower gap
+                                                                 relfilenode block encoded-crc-table))
+                                    (wal-verify-page page relfilenode block fork page-start verify-end)))
                      (error "WAL page image has an invalid LSN or checksum"))
                    (ecase mode
                      (:validate nil)
@@ -389,10 +492,10 @@ COMPACTION-PAGE may supply separate private storage for a compacting edit."
                  (error "invalid vacuum WAL tuple bounds"))
                (case operation
                  (1 (unless (= flags +lp-normal+) (error "invalid vacuum WAL dead slot"))
-                    (page-mark-dead destination slot))
+                  (page-mark-dead destination slot))
                  (2 (unless (or (= flags +lp-normal+) (= flags +lp-dead+))
                       (error "invalid vacuum WAL unused slot"))
-                    (page-mark-unused destination slot))
+                  (page-mark-unused destination slot))
                  ((4 8 12)
                   (unless (= flags +lp-normal+)
                     (error "invalid vacuum WAL normal slot"))

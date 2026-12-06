@@ -252,9 +252,12 @@ to the TOAST pass independently of the main relation."
                                        (catalog-relation-freeze-age table t autovacuum-age)
                                        (installed-autovacuum-freeze-max-age)))))
             (multiple-value-bind (unfrozen frozen visible pages scanned live scanned-new)
-                (vacuum-heap-with-counter-feedback
-                 heap-node (list index-node) oldest-xmin cutoff
-                 after-page-function after-batch-function t)
+                (call-with-wal-deferred-toast-pages
+                 heap-node
+                 (lambda ()
+                   (vacuum-heap-with-counter-feedback
+                    heap-node (list index-node) oldest-xmin cutoff
+                    after-page-function after-batch-function t)))
               (with-write-catalog-locks
                 (verify-ownership)
                 (let* ((previous-xid (pg-toast-relfrozenxid toast))
@@ -519,7 +522,7 @@ Use one data removal horizon for the heap rewrite and index builds."
               (oldest-xmin (vacuum-data-oldest-xmin))
               (freeze-cutoff
                 (if freeze-p oldest-xmin
-                     (vacuum-full-freeze-cutoff table oldest-xmin (next-full-xid))))
+                    (vacuum-full-freeze-cutoff table oldest-xmin (next-full-xid))))
               (new-table (copy-pg-class table))
               (new-indexes (mapcar #'copy-pg-index indexes))
               (new-relfilenodes nil)
@@ -708,13 +711,13 @@ Return :BUSY if conditional admission fails for a selected relation."
                           fallback)
                       1.0f0)))
         (let* ((rows (float (max 0 (cond (toast-p
-                                      (let* ((toast (pg-class-toast table))
-                                             (estimate (pg-toast-vacuum-page-estimate toast)))
-                                        (or (and (eql (first estimate) (pg-toast-relfilenode toast))
-                                                 (sixth estimate))
-                                            (maintenance-counters-live-delta counters))))
-                                          (statistics (pg-table-statistics-row-count statistics))
-                                          (t 0))) 1.0f0))
+                                          (let* ((toast (pg-class-toast table))
+                                                 (estimate (pg-toast-vacuum-page-estimate toast)))
+                                            (or (and (eql (first estimate) (pg-toast-relfilenode toast))
+                                                     (sixth estimate))
+                                                (maintenance-counters-live-delta counters))))
+                                         (statistics (pg-table-statistics-row-count statistics))
+                                         (t 0))) 1.0f0))
                (cap (threshold :autovacuum_vacuum_max_threshold "autovacuum_vacuum_max_threshold" 100000000))
                (dead-base (threshold :autovacuum_vacuum_threshold "autovacuum_vacuum_threshold" 50))
                (dead-scale (threshold :autovacuum_vacuum_scale_factor "autovacuum_vacuum_scale_factor" 1/5))
@@ -892,12 +895,12 @@ Return :BUSY if conditional admission fails for a selected relation."
                                 when (eql oid (pg-class-oid relation)) return relation))))
           (and table
                (if (maintenance-survey-target-toast-oid target)
-                    (let ((toast (pg-class-toast table)))
-                      (and toast
-                           (eql (maintenance-survey-target-toast-oid target) (pg-toast-oid toast))
-                           (eql (maintenance-survey-target-node target) (pg-toast-relfilenode toast))
-                           (eql (pg-class-relfilenode captured-table) (pg-class-relfilenode table))))
-                    (eql (maintenance-survey-target-node target) (pg-class-relfilenode table)))
+                   (let ((toast (pg-class-toast table)))
+                     (and toast
+                          (eql (maintenance-survey-target-toast-oid target) (pg-toast-oid toast))
+                          (eql (maintenance-survey-target-node target) (pg-toast-relfilenode toast))
+                          (eql (pg-class-relfilenode captured-table) (pg-class-relfilenode table))))
+                   (eql (maintenance-survey-target-node target) (pg-class-relfilenode table)))
                (eql (maintenance-survey-target-generation target) (pg-class-heap-generation table))))))))
 
 (defun scan-maintenance-survey-target (target)
@@ -1003,9 +1006,9 @@ and must recheck the captured incarnation under its own operation-specific gates
 (defun invoke-maintenance-source (source function)
   "Contain callback failures without masking fatal server errors."
   (handler-case-nonfatal (funcall function)
-    (condition
-      (format *error-output* "~&maintenance job ~a: ~a~%" (car source) condition)
-      (values nil nil nil nil nil t))))
+                         (condition
+                          (format *error-output* "~&maintenance job ~a: ~a~%" (car source) condition)
+                          (values nil nil nil nil nil t))))
 
 (defun dispatch-registered-maintenance-job (source stop-p)
   (multiple-value-bind (database table node generation job failed-p)
@@ -1030,7 +1033,7 @@ and must recheck the captured incarnation under its own operation-specific gates
           t))))
 
 (defun next-mandatory-vacuum-job (next-xid oldest retry-after now attempted
-                                   &optional (max-age +autovacuum-freeze-max-age+) local-deadline)
+                                  &optional (max-age +autovacuum-freeze-max-age+) local-deadline)
   "Try each ready overdue heap once before reopening the round.
 At the round boundary let ordinary sources take one dispatch pass."
   (let ((job (when (or (and oldest (> (- next-xid oldest) max-age))
@@ -1051,8 +1054,8 @@ At the round boundary let ordinary sources take one dispatch pass."
                retry-after)
       (when (dispatch-autovacuum-job
              (next-mandatory-vacuum-job next-xid oldest retry-after now mandatory-attempted
-                                       (installed-autovacuum-freeze-max-age)
-                                       *catalog-earliest-table-freeze-deadline*)
+                                        (installed-autovacuum-freeze-max-age)
+                                        *catalog-earliest-table-freeze-deadline*)
              retry-after stop-p)
         (return-from maintenance-dispatch-pass last-source))
       (let* ((enabled-p (autovacuum-enabled-p))
@@ -1080,16 +1083,16 @@ At the round boundary let ordinary sources take one dispatch pass."
       (loop until (stop-p)
             do (unless (recovery-in-progress-p)
                  (handler-case-nonfatal
-                     (call-with-live-operation
-                      (lambda ()
-                        (setf last-source
-                              (maintenance-dispatch-pass retry-after #'stop-p survey last-source
-                                                         mandatory-attempted)))
-                      nil)
-                   (condition
-                     ;; A job's backend can already have unwound here.
-                     (when *wal-poisoned* (error condition))
-                     (format *error-output* "~&maintenance scheduler pass failed: ~a~%" condition))))
+                  (call-with-live-operation
+                   (lambda ()
+                     (setf last-source
+                           (maintenance-dispatch-pass retry-after #'stop-p survey last-source
+                                                      mandatory-attempted)))
+                   nil)
+                  (condition
+                   ;; A job's backend can already have unwound here.
+                   (when *wal-poisoned* (error condition))
+                   (format *error-output* "~&maintenance scheduler pass failed: ~a~%" condition))))
                (sb-thread:wait-on-semaphore (maintenance-scheduler-wake scheduler) :timeout 1)))))
 
 (defun start-maintenance-scheduler ()

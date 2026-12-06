@@ -231,6 +231,7 @@ After durability, hold WAL then state lock, consume PLAN and publish with
 interrupts masked. Revalidation can fail after file effects; the enclosing reset
 fail-stops rather than rolling those effects back."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
+  (smgr-settle-deferred-pages)
   (sb-thread:with-mutex (*primary-wal-writer-lock*)
     (validate-primary-wal-writer-clog-reset-plan-under-state-lock plan)
     (sb-thread:with-mutex (*xid-lock*)

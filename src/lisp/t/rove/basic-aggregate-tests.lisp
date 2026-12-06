@@ -1,186 +1,186 @@
 (in-package #:pg)
 
 (rove:deftest analyzed-casts-retain-input-collation
-  (dolist (case '(("SELECT 'x'::name" 950 nil)
-                  ("SELECT ('x'::name)::text" 950 nil)
-                  ("SELECT ('x'::text)::name" 100 nil)
-                  ("SELECT (('x'::name)::text COLLATE \"default\")::varchar" 100 t)
-                  ("SELECT 1::integer" 0 nil)))
-    (destructuring-bind (sql oid explicit-p) case
-      (let* ((statement (first (parse-statements sql)))
-             (raw (getf (first (getf statement :targets)) :expr)))
-        (rove:ok (equal (list oid explicit-p)
-                        (multiple-value-list (expr-collation (analyze-expr raw nil))))
-                 sql)))))
+    (dolist (case '(("SELECT 'x'::name" 950 nil)
+                    ("SELECT ('x'::name)::text" 950 nil)
+                    ("SELECT ('x'::text)::name" 100 nil)
+                    ("SELECT (('x'::name)::text COLLATE \"default\")::varchar" 100 t)
+                    ("SELECT 1::integer" 0 nil)))
+      (destructuring-bind (sql oid explicit-p) case
+        (let* ((statement (first (parse-statements sql)))
+               (raw (getf (first (getf statement :targets)) :expr)))
+          (rove:ok (equal (list oid explicit-p)
+                          (multiple-value-list (expr-collation (analyze-expr raw nil))))
+                   sql)))))
 
 (rove:deftest collation-for-reports-typed-and-unknown-inputs
-  (dolist (case '(("SELECT COLLATION FOR ('x')" :null)
-                  ("SELECT COLLATION FOR (NULL)" :null)
-                  ("SELECT COLLATION FOR ((ROW(NULL::text COLLATE \"C\")).f1)" "\"C\"")
-                  ("SELECT COLLATION FOR (btrim((ROW('x'::text COLLATE \"C\")).f1, 'y'::text COLLATE \"default\"))"
-                   "\"default\"")
-                  ("SELECT COLLATION FOR ('x'::name || 'y'::text)" "\"C\"")
-                  ("SELECT COLLATION FOR (NULL::text[] || ARRAY['x' COLLATE \"C\"])" "\"C\"")
-                  ("SELECT COLLATION FOR (nullif('x','x' COLLATE \"C\"))" "\"C\"")
-                  ("SELECT COLLATION FOR (ARRAY[['x' COLLATE \"C\"],['y']])" "\"C\"")
-                  ("SELECT COLLATION FOR ((ARRAY['x'::text] COLLATE \"C\")[8])" "\"C\"")
-                  ("SELECT COLLATION FOR ((ARRAY['x'::text] COLLATE \"C\")[1:2])" "\"C\"")
-                  ("SELECT COLLATION FOR (coalesce(NULL::text COLLATE \"C\", 'x'::text))" "\"C\"")
-                  ("SELECT COLLATION FOR (CASE WHEN true THEN 'x'::text ELSE 'y'::name END)" "\"C\"")
-                  ("SELECT COLLATION FOR (CASE 'a' COLLATE \"C\" WHEN 'a' THEN 'x'::text END)"
-                   "\"default\"")
-                  ("SELECT COLLATION FOR (greatest('x', 'y' COLLATE \"C\"))" "\"C\"")
-                  ("SELECT COLLATION FOR (lower('X'::name))" "\"C\"")
-                  ("SELECT COLLATION FOR (lower('X' COLLATE \"C\"))" "\"C\"")
-                  ("SELECT COLLATION FOR (btrim('X'::name, 'X'::text COLLATE \"default\"))"
-                   "\"default\"")
-                  ("SELECT COLLATION FOR ('x' COLLATE \"C\")" "\"C\"")
-                  ("SELECT COLLATION FOR (('x'::text COLLATE pg_catalog.\"C\")::varchar)" "\"C\"")
-                  ("SELECT COLLATION FOR ('x' COLLATE \"default\")" "\"default\"")
-                  ("SELECT COLLATION FOR (NULL::text)" "\"default\"")
-                  ("SELECT COLLATION FOR (('x'::name)::text)" "\"C\"")
-                  ("SELECT pg_catalog.pg_collation_for(('x'::text)::name)" "\"default\"")))
-    (destructuring-bind (sql expected) case
-      (let* ((statement (first (parse-statements sql)))
-             (raw (getf (first (getf statement :targets)) :expr))
-             (value (eval-expr (analyze-expr raw nil) nil)))
-        (rove:ok (equal value (if (eq expected :null) +null+ expected)) sql)))))
+    (dolist (case '(("SELECT COLLATION FOR ('x')" :null)
+                    ("SELECT COLLATION FOR (NULL)" :null)
+                    ("SELECT COLLATION FOR ((ROW(NULL::text COLLATE \"C\")).f1)" "\"C\"")
+                    ("SELECT COLLATION FOR (btrim((ROW('x'::text COLLATE \"C\")).f1, 'y'::text COLLATE \"default\"))"
+                     "\"default\"")
+                    ("SELECT COLLATION FOR ('x'::name || 'y'::text)" "\"C\"")
+                    ("SELECT COLLATION FOR (NULL::text[] || ARRAY['x' COLLATE \"C\"])" "\"C\"")
+                    ("SELECT COLLATION FOR (nullif('x','x' COLLATE \"C\"))" "\"C\"")
+                    ("SELECT COLLATION FOR (ARRAY[['x' COLLATE \"C\"],['y']])" "\"C\"")
+                    ("SELECT COLLATION FOR ((ARRAY['x'::text] COLLATE \"C\")[8])" "\"C\"")
+                    ("SELECT COLLATION FOR ((ARRAY['x'::text] COLLATE \"C\")[1:2])" "\"C\"")
+                    ("SELECT COLLATION FOR (coalesce(NULL::text COLLATE \"C\", 'x'::text))" "\"C\"")
+                    ("SELECT COLLATION FOR (CASE WHEN true THEN 'x'::text ELSE 'y'::name END)" "\"C\"")
+                    ("SELECT COLLATION FOR (CASE 'a' COLLATE \"C\" WHEN 'a' THEN 'x'::text END)"
+                     "\"default\"")
+                    ("SELECT COLLATION FOR (greatest('x', 'y' COLLATE \"C\"))" "\"C\"")
+                    ("SELECT COLLATION FOR (lower('X'::name))" "\"C\"")
+                    ("SELECT COLLATION FOR (lower('X' COLLATE \"C\"))" "\"C\"")
+                    ("SELECT COLLATION FOR (btrim('X'::name, 'X'::text COLLATE \"default\"))"
+                     "\"default\"")
+                    ("SELECT COLLATION FOR ('x' COLLATE \"C\")" "\"C\"")
+                    ("SELECT COLLATION FOR (('x'::text COLLATE pg_catalog.\"C\")::varchar)" "\"C\"")
+                    ("SELECT COLLATION FOR ('x' COLLATE \"default\")" "\"default\"")
+                    ("SELECT COLLATION FOR (NULL::text)" "\"default\"")
+                    ("SELECT COLLATION FOR (('x'::name)::text)" "\"C\"")
+                    ("SELECT pg_catalog.pg_collation_for(('x'::text)::name)" "\"default\"")))
+      (destructuring-bind (sql expected) case
+        (let* ((statement (first (parse-statements sql)))
+               (raw (getf (first (getf statement :targets)) :expr))
+               (value (eval-expr (analyze-expr raw nil) nil)))
+          (rove:ok (equal value (if (eq expected :null) +null+ expected)) sql)))))
 
 (rove:deftest catalog-column-collation-survives-resolution
-  (let* ((table (lookup-sql-system-relation "pg_proc"))
-         (scope (make-base-select-scope "pg_proc" "p" table))
-         (inner (make-select-scope :parent scope)))
-    (dolist (name '("proname" "prosrc" "proargnames"))
-      (let ((local (resolve-select-column scope "p" name))
-            (outer (resolve-select-column inner "p" name)))
-        (rove:ok (= (sql-type-collation-oid :name) (expr-collation local)))
-        (rove:ok (= (expr-collation local) (expr-collation outer)))))))
+    (let* ((table (lookup-sql-system-relation "pg_proc"))
+           (scope (make-base-select-scope "pg_proc" "p" table))
+           (inner (make-select-scope :parent scope)))
+      (dolist (name '("proname" "prosrc" "proargnames"))
+        (let ((local (resolve-select-column scope "p" name))
+              (outer (resolve-select-column inner "p" name)))
+          (rove:ok (= (sql-type-collation-oid :name) (expr-collation local)))
+          (rove:ok (= (expr-collation local) (expr-collation outer)))))))
 
 (rove:deftest projected-column-collation-has-implicit-strength
-  (dolist (sql '("SELECT v FROM (SELECT 'x'::text COLLATE \"C\" AS v) s"
-                 "WITH s AS (SELECT 'x'::text COLLATE \"C\" AS v) SELECT v FROM s"
-                 "SELECT v FROM unnest(ARRAY['x'::text] COLLATE \"C\") AS s(v)"
-                 "SELECT v FROM (VALUES ('a'), ('b'), ('c' COLLATE \"C\"), ('d')) AS s(v)"
-                 "SELECT v FROM (VALUES ('a' COLLATE \"C\")) AS s(v)"
-                 "SELECT v FROM (SELECT 'a' AS v UNION ALL SELECT 'b' COLLATE \"C\") s"
-                 "SELECT v FROM (SELECT min('a'::text COLLATE \"C\") AS v) s"
-                 "SELECT v FROM (VALUES ('a' COLLATE \"C\")) s(v) GROUP BY v"
-                 "SELECT v FROM (SELECT min('a'::text COLLATE \"C\") OVER () AS v) s"))
-    (let* ((prepared (prepare-select (first (parse-statements sql))))
-           (target (getf (first (getf prepared :targets)) :expr)))
-      (rove:ok (equal (list (sql-type-collation-oid :name) nil)
-                      (multiple-value-list (expr-collation target)))
-               sql))))
+    (dolist (sql '("SELECT v FROM (SELECT 'x'::text COLLATE \"C\" AS v) s"
+                   "WITH s AS (SELECT 'x'::text COLLATE \"C\" AS v) SELECT v FROM s"
+                   "SELECT v FROM unnest(ARRAY['x'::text] COLLATE \"C\") AS s(v)"
+                   "SELECT v FROM (VALUES ('a'), ('b'), ('c' COLLATE \"C\"), ('d')) AS s(v)"
+                   "SELECT v FROM (VALUES ('a' COLLATE \"C\")) AS s(v)"
+                   "SELECT v FROM (SELECT 'a' AS v UNION ALL SELECT 'b' COLLATE \"C\") s"
+                   "SELECT v FROM (SELECT min('a'::text COLLATE \"C\") AS v) s"
+                   "SELECT v FROM (VALUES ('a' COLLATE \"C\")) s(v) GROUP BY v"
+                   "SELECT v FROM (SELECT min('a'::text COLLATE \"C\") OVER () AS v) s"))
+      (let* ((prepared (prepare-select (first (parse-statements sql))))
+             (target (getf (first (getf prepared :targets)) :expr)))
+        (rove:ok (equal (list (sql-type-collation-oid :name) nil)
+                        (multiple-value-list (expr-collation target)))
+                 sql))))
 
 (rove:deftest project-set-slot-retains-call-collation
-  (let* ((oid (sql-type-collation-oid :name))
-         (call (list :set-func "collation_rows" nil :type :text :typmod -1
-                     :collation-oid oid :explicit-collation-p t))
-         (targets (prepare-select-project-set (list (list :expr call)) nil 0 nil))
-         (slot (getf (first targets) :expr)))
-    (rove:ok (eq :col (first slot)))
-    (rove:ok (equal (list oid t) (multiple-value-list (expr-collation slot))))))
+    (let* ((oid (sql-type-collation-oid :name))
+           (call (list :set-func "collation_rows" nil :type :text :typmod -1
+                                                      :collation-oid oid :explicit-collation-p t))
+           (targets (prepare-select-project-set (list (list :expr call)) nil 0 nil))
+           (slot (getf (first targets) :expr)))
+      (rove:ok (eq :col (first slot)))
+      (rove:ok (equal (list oid t) (multiple-value-list (expr-collation slot))))))
 
 (rove:deftest plpgsql-variable-collation-is-implicit
-  (let* ((variable (make-plpgsql-variable :name "local" :type :text :typmod -1 :value "x"))
-         (oid (sql-type-collation-oid :name)))
-    (let ((*sql-routine-input-collation* oid))
-      (rove:ok (equal (list oid nil)
-                      (multiple-value-list (expr-collation (plpgsql-variable-expression variable))))))
-    (let ((*sql-routine-input-collation* nil))
-      (rove:ok (= (sql-type-collation-oid :text)
-                  (expr-collation (plpgsql-variable-expression variable)))))
-    (let ((*sql-routine-input-collation* oid))
-      (setf (plpgsql-variable-collation-oid variable) (sql-type-collation-oid :text))
-      (rove:ok (equal (list (sql-type-collation-oid :text) nil)
-                      (multiple-value-list
-                       (expr-collation (plpgsql-variable-expression variable))))))))
+    (let* ((variable (make-plpgsql-variable :name "local" :type :text :typmod -1 :value "x"))
+           (oid (sql-type-collation-oid :name)))
+      (let ((*sql-routine-input-collation* oid))
+        (rove:ok (equal (list oid nil)
+                        (multiple-value-list (expr-collation (plpgsql-variable-expression variable))))))
+      (let ((*sql-routine-input-collation* nil))
+        (rove:ok (= (sql-type-collation-oid :text)
+                    (expr-collation (plpgsql-variable-expression variable)))))
+      (let ((*sql-routine-input-collation* oid))
+        (setf (plpgsql-variable-collation-oid variable) (sql-type-collation-oid :text))
+        (rove:ok (equal (list (sql-type-collation-oid :text) nil)
+                        (multiple-value-list
+                         (expr-collation (plpgsql-variable-expression variable))))))))
 
 (rove:deftest subquery-collation-has-implicit-strength
-  (dolist (sql '("SELECT (SELECT 'x'::text COLLATE \"C\")"
-                 "SELECT ARRAY(SELECT 'x'::text COLLATE \"C\")"))
-    (let* ((prepared (prepare-select (first (parse-statements sql))))
-           (target (getf (first (getf prepared :targets)) :expr)))
-      (rove:ok (equal (list (sql-type-collation-oid :name) nil)
-                      (multiple-value-list (expr-collation target)))
-               sql))))
+    (dolist (sql '("SELECT (SELECT 'x'::text COLLATE \"C\")"
+                   "SELECT ARRAY(SELECT 'x'::text COLLATE \"C\")"))
+      (let* ((prepared (prepare-select (first (parse-statements sql))))
+             (target (getf (first (getf prepared :targets)) :expr)))
+        (rove:ok (equal (list (sql-type-collation-oid :name) nil)
+                        (multiple-value-list (expr-collation target)))
+                 sql))))
 
 (rove:deftest direct-string-aggregate-consumes-reused-input-and-preserves-nulls
-  (let* ((comma '(:kind :string-agg :type :text
-                  :input (:array ((:col 1 :type :text) (:const "," :type :text)))))
-         (without-delimiter
-           (list :kind :string-agg :type :text
-                 :input (list :array (list '(:col 1 :type :text) (list :const +null+ :type :text)))))
-         (descriptors (list comma without-delimiter))
-         (*datum-origin-capture* nil))
-    (rove:ok (direct-string-aggregate-bindings descriptors))
-    (rove:ok (null (direct-string-aggregate-bindings
-                    (list (append comma '(:aggregate-filter (:bool nil)))))))
-    (flet ((run (values)
-             (let* ((row (make-array 1))
-                    (closed 0)
-                    (input (make-sql-iterator
-                            (lambda ()
-                              (when values
-                                (setf (svref row 0) (pop values))
-                                (values row t)))
-                            (lambda () (incf closed))))
-                    (aggregate (make-sorted-aggregate-iterator input nil descriptors)))
-               (unwind-protect
-                    (multiple-value-bind (result present) (sql-iterator-next aggregate)
-                      (rove:ok present)
-                      (rove:ok (not (nth-value 1 (sql-iterator-next aggregate))))
-                      result)
-                 (close-sql-iterator aggregate)
-                 (rove:ok (= 1 closed))))))
-      (rove:ok (equalp (run (list "" +null+ "é" "last")) #(",é,last" "élast")))
-      (rove:ok (equalp (run nil) (vector +null+ +null+))))))
+    (let* ((comma '(:kind :string-agg :type :text
+                    :input (:array ((:col 1 :type :text) (:const "," :type :text)))))
+           (without-delimiter
+               (list :kind :string-agg :type :text
+                     :input (list :array (list '(:col 1 :type :text) (list :const +null+ :type :text)))))
+           (descriptors (list comma without-delimiter))
+           (*datum-origin-capture* nil))
+      (rove:ok (direct-string-aggregate-bindings descriptors))
+      (rove:ok (null (direct-string-aggregate-bindings
+                      (list (append comma '(:aggregate-filter (:bool nil)))))))
+      (flet ((run (values)
+               (let* ((row (make-array 1))
+                      (closed 0)
+                      (input (make-sql-iterator
+                              (lambda ()
+                                (when values
+                                  (setf (svref row 0) (pop values))
+                                  (values row t)))
+                              (lambda () (incf closed))))
+                      (aggregate (make-sorted-aggregate-iterator input nil descriptors)))
+                 (unwind-protect
+                      (multiple-value-bind (result present) (sql-iterator-next aggregate)
+                        (rove:ok present)
+                        (rove:ok (not (nth-value 1 (sql-iterator-next aggregate))))
+                        result)
+                   (close-sql-iterator aggregate)
+                   (rove:ok (= 1 closed))))))
+        (rove:ok (equalp (run (list "" +null+ "é" "last")) #(",é,last" "élast")))
+        (rove:ok (equalp (run nil) (vector +null+ +null+))))))
 
 (rove:deftest sorted-aggregate-keeps-origins-for-ordinary-min
-  (let* ((origin (make-datum-origin :compressed (make-heap-compressed-varlena :payload #(1 2))))
-         (count-descriptor '(:kind :count :type :int8))
-         (min-descriptor '(:kind :min :input (:col 1 :type :text) :type :text)))
-    (dolist (*datum-origin-capture* '(nil t))
-      (dolist (include-min-p '(nil t))
-        (let* ((pending t)
-               (input (make-sql-iterator
-                       (lambda ()
-                         (when pending
-                           (setf pending nil)
-                           (values (vector "first") t (vector origin))))))
-               (descriptors (if include-min-p (list count-descriptor min-descriptor)
-                                 (list count-descriptor)))
-               (iterator (let ((*datum-origin-capture* (not *datum-origin-capture*)))
-                           (make-sorted-aggregate-iterator input nil descriptors))))
-          (unwind-protect
-               (multiple-value-bind (row present origins) (sql-iterator-next iterator)
-                 (rove:ok present)
-                 (rove:ok (equalp row (if include-min-p (vector 1 "first") (vector 1))))
-                 (rove:ok (equalp origins
-                                  (and *datum-origin-capture*
-                                       (if include-min-p (vector nil origin) (vector nil))))))
-            (close-sql-iterator iterator)))))))
+    (let* ((origin (make-datum-origin :compressed (make-heap-compressed-varlena :payload #(1 2))))
+           (count-descriptor '(:kind :count :type :int8))
+           (min-descriptor '(:kind :min :input (:col 1 :type :text) :type :text)))
+      (dolist (*datum-origin-capture* '(nil t))
+        (dolist (include-min-p '(nil t))
+          (let* ((pending t)
+                 (input (make-sql-iterator
+                         (lambda ()
+                           (when pending
+                             (setf pending nil)
+                             (values (vector "first") t (vector origin))))))
+                 (descriptors (if include-min-p (list count-descriptor min-descriptor)
+                                  (list count-descriptor)))
+                 (iterator (let ((*datum-origin-capture* (not *datum-origin-capture*)))
+                             (make-sorted-aggregate-iterator input nil descriptors))))
+            (unwind-protect
+                 (multiple-value-bind (row present origins) (sql-iterator-next iterator)
+                   (rove:ok present)
+                   (rove:ok (equalp row (if include-min-p (vector 1 "first") (vector 1))))
+                   (rove:ok (equalp origins
+                                    (and *datum-origin-capture*
+                                         (if include-min-p (vector nil origin) (vector nil))))))
+              (close-sql-iterator iterator)))))))
 
 (rove:deftest fused-ungrouped-sum-preserves-transition-and-exhaustion
-  (let ((*datum-origin-capture* t))
-    (dolist (example (list (list nil +null+)
-                           (list (list +null+) +null+)
-                           (list (list 2147483647 +null+ 2) 2147483649)))
-      (destructuring-bind (rows expected) example
-        (let* ((closed nil)
-               (input (make-sql-iterator
-                       (lambda () (when rows (values (vector (pop rows)) t)))
-                       (lambda () (setf closed t))))
-               (descriptor '(:kind :sum :type :int8 :input (:col 1 :type :int4)))
-               (iterator (make-sorted-aggregate-iterator input nil (list descriptor))))
-          (unwind-protect
-               (multiple-value-bind (row present origins) (sql-iterator-next iterator)
-                 (rove:ok present)
-                 (rove:ok (equalp row (vector expected)))
-                 (rove:ok (equalp origins (vector nil)))
-                 (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
-            (close-sql-iterator iterator))
-          (rove:ok closed))))))
+    (let ((*datum-origin-capture* t))
+      (dolist (example (list (list nil +null+)
+                             (list (list +null+) +null+)
+                             (list (list 2147483647 +null+ 2) 2147483649)))
+        (destructuring-bind (rows expected) example
+          (let* ((closed nil)
+                 (input (make-sql-iterator
+                         (lambda () (when rows (values (vector (pop rows)) t)))
+                         (lambda () (setf closed t))))
+                 (descriptor '(:kind :sum :type :int8 :input (:col 1 :type :int4)))
+                 (iterator (make-sorted-aggregate-iterator input nil (list descriptor))))
+            (unwind-protect
+                 (multiple-value-bind (row present origins) (sql-iterator-next iterator)
+                   (rove:ok present)
+                   (rove:ok (equalp row (vector expected)))
+                   (rove:ok (equalp origins (vector nil)))
+                   (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
+              (close-sql-iterator iterator))
+            (rove:ok closed))))))
 
 (rove:deftest stored-routine-sum-reader-resolves-the-descriptor-for-each-row
     (let* ((signature '("public" "sum_input" (:int8)))
@@ -213,208 +213,208 @@
         (rove:ok (null (prepare-sum-routine-column-reader (append call (list option t))))))))
 
 (rove:deftest fused-sum-cancels-before-reading-another-row
-  (dolist (scan-polls-p '(nil t))
-    (let* ((*backend* (make-backend))
-           (reads 0)
-           (closed nil)
-           (input (make-sql-iterator
-                   (lambda ()
-                     (when scan-polls-p (check-for-interrupts))
-                     (when (= (incf reads) 1)
-                       (setf (backend-cancel-pending *backend*) t)
-                       (values #(1) t)))
-                   (lambda () (setf closed t))))
-           (sum (make-ungrouped-sum-iterator input '(:col 1 :type :int4) :int8 scan-polls-p)))
-      (unwind-protect
-           (let ((failure (handler-case (progn (sql-iterator-next sum) nil)
-                            (pg-error (error) error))))
-             (rove:ok (and failure (string= (pg-error-sqlstate failure) "57014")))
-             (rove:ok (= reads 1)))
-        (close-sql-iterator sum))
-      (rove:ok closed))))
+    (dolist (scan-polls-p '(nil t))
+      (let* ((*backend* (make-backend))
+             (reads 0)
+             (closed nil)
+             (input (make-sql-iterator
+                     (lambda ()
+                       (when scan-polls-p (check-for-interrupts))
+                       (when (= (incf reads) 1)
+                         (setf (backend-cancel-pending *backend*) t)
+                         (values #(1) t)))
+                     (lambda () (setf closed t))))
+             (sum (make-ungrouped-sum-iterator input '(:col 1 :type :int4) :int8 scan-polls-p)))
+        (unwind-protect
+             (let ((failure (handler-case (progn (sql-iterator-next sum) nil)
+                              (pg-error (error) error))))
+               (rove:ok (and failure (string= (pg-error-sqlstate failure) "57014")))
+               (rove:ok (= reads 1)))
+          (close-sql-iterator sum))
+        (rove:ok closed))))
 
 (rove:deftest fused-sum-evaluates-prepared-routine-over-widened-column
-  (dolist (*datum-origin-capture* '(nil t))
-    (let* ((*statement-statistics-store* nil)
-           (seen nil)
-           (rows (list (vector 99 7) (vector 99 +null+) (vector 99 -3)))
-           (input (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
-           (argument '(:cast (:col 2 :type :int4) :int8 :type :int8))
-           (evaluate (lambda (value)
-                       (push value seen)
-                       (if (eq value +null+) +null+ (* value 2))))
-           (expression (list :func "f" (list argument)
-                             :portal-unary-routine-evaluator evaluate :type :int8))
-           (descriptor (list :kind :sum :type :int8 :input expression))
-           (iterator (make-sorted-aggregate-iterator input nil (list descriptor))))
-      (unwind-protect
-           (multiple-value-bind (row present origins) (sql-iterator-next iterator)
-             (rove:ok present)
-             (rove:ok (equalp row (vector 8)))
-             (rove:ok (equalp origins (and *datum-origin-capture* (vector nil))))
-             (rove:ok (equal (reverse seen) (list 7 +null+ -3))))
-        (close-sql-iterator iterator)))))
+    (dolist (*datum-origin-capture* '(nil t))
+      (let* ((*statement-statistics-store* nil)
+             (seen nil)
+             (rows (list (vector 99 7) (vector 99 +null+) (vector 99 -3)))
+             (input (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+             (argument '(:cast (:col 2 :type :int4) :int8 :type :int8))
+             (evaluate (lambda (value)
+                         (push value seen)
+                         (if (eq value +null+) +null+ (* value 2))))
+             (expression (list :func "f" (list argument)
+                               :portal-unary-routine-evaluator evaluate :type :int8))
+             (descriptor (list :kind :sum :type :int8 :input expression))
+             (iterator (make-sorted-aggregate-iterator input nil (list descriptor))))
+        (unwind-protect
+             (multiple-value-bind (row present origins) (sql-iterator-next iterator)
+               (rove:ok present)
+               (rove:ok (equalp row (vector 8)))
+               (rove:ok (equalp origins (and *datum-origin-capture* (vector nil))))
+               (rove:ok (equal (reverse seen) (list 7 +null+ -3))))
+          (close-sql-iterator iterator)))))
 
 (rove:deftest sorted-aggregate-replays-distinct-argument-pairs
-  (let* ((rows (list #("a" "/") #("a" ":") #("a" ":") #("b" "=")))
-         (source (make-sql-iterator (lambda () (when rows (values (pop rows) t))) nil))
-         (descriptor
-           (list :kind :string-agg :type :text
-                 :input '(:array ((:col 1 :type :text) (:col 2 :type :text))
-                          :type :text-array :typmod -1 :multidims nil)
-                 :aggregate-sort '(:keys ((0 :text t) (1 :text nil)) :distinct-width 2)))
-         (iterator (make-sorted-aggregate-iterator source nil (list descriptor))))
-    (unwind-protect
-         (multiple-value-bind (result present) (sql-iterator-next iterator)
-           (rove:ok present)
-           (rove:ok (equalp result #("b/a:a")))
-           (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
-      (close-sql-iterator iterator))))
-
-(rove:deftest sorted-aggregate-bound-keys-preserve-filter-and-order
-  (let* ((rows (list (vector "c" +null+ t) #("e" 1 t) #("skip" 0 nil)
-                     #("a" -1 t) #("b" 1 t)))
-         (source (make-sql-iterator (lambda () (when rows (values (pop rows) t))) nil))
-         (descriptor
-           '(:kind :string-agg :type :text
-             :input (:array ((:col 1 :type :text) (:const ":" :type :text))
-                     :type :text-array :typmod -1 :multidims nil)
-             :aggregate-filter (:col 3 :type :bool)
-             :aggregate-sort
-             (:keys ((2 :int4 nil) (3 :text nil))
-              :order-inputs
-              ((:case (((:binop "<" (:col 2 :type :int4) (:const 0 :type :int4) :type :bool)
-                       (:const 20 :type :int4)))
-                (:binop "/" (:const 10 :type :int4) (:col 2 :type :int4) :type :int4)
-                :type :int4)
-               (:col 1 :type :text)))))
-         (iterator (make-sorted-aggregate-iterator source nil (list descriptor))))
-    (unwind-protect
-         (progn
-           (let* ((readers (bind-aggregate-order-readers (list descriptor)))
-                  (keys (and readers (svref readers 0))))
-             (rove:ok (and keys (functionp (svref keys 0)) (null (svref keys 1)))))
+    (let* ((rows (list #("a" "/") #("a" ":") #("a" ":") #("b" "=")))
+           (source (make-sql-iterator (lambda () (when rows (values (pop rows) t))) nil))
+           (descriptor
+             (list :kind :string-agg :type :text
+                   :input '(:array ((:col 1 :type :text) (:col 2 :type :text))
+                            :type :text-array :typmod -1 :multidims nil)
+                   :aggregate-sort '(:keys ((0 :text t) (1 :text nil)) :distinct-width 2)))
+           (iterator (make-sorted-aggregate-iterator source nil (list descriptor))))
+      (unwind-protect
            (multiple-value-bind (result present) (sql-iterator-next iterator)
              (rove:ok present)
-             (rove:ok (equalp result #("b:e:a:c")))
-             (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))))
-      (close-sql-iterator iterator))))
+             (rove:ok (equalp result #("b/a:a")))
+             (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
+        (close-sql-iterator iterator))))
+
+(rove:deftest sorted-aggregate-bound-keys-preserve-filter-and-order
+    (let* ((rows (list (vector "c" +null+ t) #("e" 1 t) #("skip" 0 nil)
+                       #("a" -1 t) #("b" 1 t)))
+           (source (make-sql-iterator (lambda () (when rows (values (pop rows) t))) nil))
+           (descriptor
+             '(:kind :string-agg :type :text
+               :input (:array ((:col 1 :type :text) (:const ":" :type :text))
+                       :type :text-array :typmod -1 :multidims nil)
+               :aggregate-filter (:col 3 :type :bool)
+               :aggregate-sort
+               (:keys ((2 :int4 nil) (3 :text nil))
+                :order-inputs
+                ((:case (((:binop "<" (:col 2 :type :int4) (:const 0 :type :int4) :type :bool)
+                          (:const 20 :type :int4)))
+                   (:binop "/" (:const 10 :type :int4) (:col 2 :type :int4) :type :int4)
+                   :type :int4)
+                 (:col 1 :type :text)))))
+           (iterator (make-sorted-aggregate-iterator source nil (list descriptor))))
+      (unwind-protect
+           (progn
+             (let* ((readers (bind-aggregate-order-readers (list descriptor)))
+                    (keys (and readers (svref readers 0))))
+               (rove:ok (and keys (functionp (svref keys 0)) (null (svref keys 1)))))
+             (multiple-value-bind (result present) (sql-iterator-next iterator)
+               (rove:ok present)
+               (rove:ok (equalp result #("b:e:a:c")))
+               (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))))
+        (close-sql-iterator iterator))))
 
 (rove:deftest ordered-transition-errors-precede-aggregate-finalizers
-  (with-query-temp-files ()
-    (let* ((descriptors '((:kind :json-agg :type :json :input (:col 1 :type :text))
-                          (:kind :count-expr :type :int8
-                           :aggregate-sort (:keys ((1 :record nil))))))
-           (states (make-aggregate-transition-states descriptors))
-           (key (make-sql-record :fields '(("f1" :json)) :values #("null")))
-           (input (vector "x" (vector 1 key))))
-      (unwind-protect
-           (progn
-             (step-aggregate-transition-states states descriptors input 0)
-             (step-aggregate-transition-states states descriptors input 0)
-             ;; Lower the limit after accumulation so only the JSON finalizer can fail.
-             (let ((*json-aggregate-output-max-bytes* 1))
-               (rove:ok (handler-case
-                            (progn (aggregate-transition-results states descriptors) nil)
-                          (pg-error (condition)
-                            (equal "42883" (pg-error-sqlstate condition)))))))
-        (close-aggregate-transition-states states)))))
+    (with-query-temp-files ()
+                           (let* ((descriptors '((:kind :json-agg :type :json :input (:col 1 :type :text))
+                                                 (:kind :count-expr :type :int8
+                                                  :aggregate-sort (:keys ((1 :record nil))))))
+                                  (states (make-aggregate-transition-states descriptors))
+                                  (key (make-sql-record :fields '(("f1" :json)) :values #("null")))
+                                  (input (vector "x" (vector 1 key))))
+                             (unwind-protect
+                                  (progn
+                                    (step-aggregate-transition-states states descriptors input 0)
+                                    (step-aggregate-transition-states states descriptors input 0)
+                                    ;; Lower the limit after accumulation so only the JSON finalizer can fail.
+                                    (let ((*json-aggregate-output-max-bytes* 1))
+                                      (rove:ok (handler-case
+                                                   (progn (aggregate-transition-results states descriptors) nil)
+                                                 (pg-error (condition)
+                                                   (equal "42883" (pg-error-sqlstate condition)))))))
+                               (close-aggregate-transition-states states)))))
 
 (rove:deftest ordered-transition-retains-its-share-of-work-memory
-  (with-query-temp-files ()
-    (let* ((descriptor '(:kind :array-agg :type :text-array
-                         :aggregate-sort (:keys ((0 :text nil)))))
-           (descriptors (list descriptor descriptor))
-           (states (make-aggregate-transition-states descriptors))
-           (budget (query-sort-run-buffer-memory-limit
-                    (ordered-aggregate-transition-buffer (aref states 0)))))
-      (unwind-protect
-           (progn
-             (step-aggregate-transition-states states descriptors (vector #("a") #("b")) 0)
-             (finish-ordered-aggregate states 0 descriptor)
-             (finish-ordered-aggregate states 1 descriptor)
-             (rove:ok (every (lambda (state) (= budget (query-row-spool-memory-limit state)))
-                             states)))
-        (close-aggregate-transition-states states)))))
+    (with-query-temp-files ()
+                           (let* ((descriptor '(:kind :array-agg :type :text-array
+                                                :aggregate-sort (:keys ((0 :text nil)))))
+                                  (descriptors (list descriptor descriptor))
+                                  (states (make-aggregate-transition-states descriptors))
+                                  (budget (query-sort-run-buffer-memory-limit
+                                           (ordered-aggregate-transition-buffer (aref states 0)))))
+                             (unwind-protect
+                                  (progn
+                                    (step-aggregate-transition-states states descriptors (vector #("a") #("b")) 0)
+                                    (finish-ordered-aggregate states 0 descriptor)
+                                    (finish-ordered-aggregate states 1 descriptor)
+                                    (rove:ok (every (lambda (state) (= budget (query-row-spool-memory-limit state)))
+                                                    states)))
+                               (close-aggregate-transition-states states)))))
 
 (rove:deftest scalar-sort-item-charge-omits-singleton-marker
-  (let ((row (make-query-sort-item 0 nil #(17)))
-        (scalar (make-query-sort-item 0 t 17)))
-    (rove:ok (= (- (projected-sort-item-charge row) (projected-sort-value-charge #(17)))
-                (projected-sort-item-charge scalar)))))
+    (let ((row (make-query-sort-item 0 nil #(17)))
+          (scalar (make-query-sort-item 0 t 17)))
+      (rove:ok (= (- (projected-sort-item-charge row) (projected-sort-value-charge #(17)))
+                  (projected-sort-item-charge scalar)))))
 
 (rove:deftest text-order-matches-character-order-across-packed-layouts
-  (flet ((check-order (left right)
-           (let ((expected (cond ((string= left right) 0)
-                                 ((string< left right) -1)
-                                 (t 1))))
-             (rove:ok (= expected (sql-string-compare left right)))
-             (rove:ok (= (- expected) (sql-string-compare right left))))))
-    (dolist (element-type '(base-char character))
-      (dolist (size '(31 32 33 127 128))
-        (let* ((left (make-array size :element-type element-type :initial-element #\a))
-               (right (copy-seq left))
-               (longer (make-array (1+ size) :element-type element-type :initial-element #\a))
-               (displaced (make-array size :element-type element-type
-                                      :displaced-to longer :displaced-index-offset 1)))
-          (check-order left right)
-          (check-order left longer)
-          (check-order left displaced)
-          (dolist (position (remove-duplicates (list 0 7 8 30 (1- size))))
-            (setf (char right position) (if (eq element-type 'base-char) #\b #\猫))
+    (flet ((check-order (left right)
+             (let ((expected (cond ((string= left right) 0)
+                                   ((string< left right) -1)
+                                   (t 1))))
+               (rove:ok (= expected (sql-string-compare left right)))
+               (rove:ok (= (- expected) (sql-string-compare right left))))))
+      (dolist (element-type '(base-char character))
+        (dolist (size '(31 32 33 127 128))
+          (let* ((left (make-array size :element-type element-type :initial-element #\a))
+                 (right (copy-seq left))
+                 (longer (make-array (1+ size) :element-type element-type :initial-element #\a))
+                 (displaced (make-array size :element-type element-type
+                                             :displaced-to longer :displaced-index-offset 1)))
             (check-order left right)
-            (setf (char right position) #\a)))))
-    (check-order (make-array 64 :element-type 'base-char :initial-element #\a)
-                 (make-array 64 :element-type 'character :initial-element #\a))))
+            (check-order left longer)
+            (check-order left displaced)
+            (dolist (position (remove-duplicates (list 0 7 8 30 (1- size))))
+              (setf (char right position) (if (eq element-type 'base-char) #\b #\猫))
+              (check-order left right)
+              (setf (char right position) #\a)))))
+      (check-order (make-array 64 :element-type 'base-char :initial-element #\a)
+                   (make-array 64 :element-type 'character :initial-element #\a))))
 
 (rove:deftest scalar-ordered-transition-accepts-false-and-null-datums
-  (let* ((prepared
-           (prepare-select (first (parse-statements
-                                  "SELECT count(DISTINCT b ORDER BY b) FROM (VALUES (false),(true),(NULL)) v(b)"))))
-         (descriptors (getf prepared :aggregates)))
-    (dolist (arena-limit '(nil 65536))
-      (let ((*query-sort-arena-limit-bytes* arena-limit))
-        (with-query-temp-files ()
-          (let ((states (make-aggregate-transition-states descriptors)))
-            (unwind-protect
-                 (progn
-                   (dolist (datum (list nil nil t +null+))
-                     (let ((inputs (aggregate-input-row (vector datum) nil descriptors)))
-                       (rove:ok (eq datum (aref inputs 0)))
-                       (step-aggregate-transition-states states descriptors inputs 0)))
-                   (rove:ok (= 2 (aref (aggregate-transition-results states descriptors) 0))))
-              (close-aggregate-transition-states states))))))))
+    (let* ((prepared
+             (prepare-select (first (parse-statements
+                                     "SELECT count(DISTINCT b ORDER BY b) FROM (VALUES (false),(true),(NULL)) v(b)"))))
+           (descriptors (getf prepared :aggregates)))
+      (dolist (arena-limit '(nil 65536))
+        (let ((*query-sort-arena-limit-bytes* arena-limit))
+          (with-query-temp-files ()
+                                 (let ((states (make-aggregate-transition-states descriptors)))
+                                   (unwind-protect
+                                        (progn
+                                          (dolist (datum (list nil nil t +null+))
+                                            (let ((inputs (aggregate-input-row (vector datum) nil descriptors)))
+                                              (rove:ok (eq datum (aref inputs 0)))
+                                              (step-aggregate-transition-states states descriptors inputs 0)))
+                                          (rove:ok (= 2 (aref (aggregate-transition-results states descriptors) 0))))
+                                     (close-aggregate-transition-states states))))))))
 
 (rove:deftest ordered-mode-retains-first-most-frequent-nonnull-value
-  (let* ((directory (merge-pathnames (format nil "pg-ordered-mode-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (tied (list "b" +null+ "a" "a" "b" +null+ "c")))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (loop for (budget arena-limit) in '((65536 nil) (1 nil) (1 65536))
-               do (let ((*query-sort-arena-limit-bytes* arena-limit))
-                    (loop for (direction rows expected) in
-                          (list (list nil tied "a") (list t tied "b")
-                                (list nil (list +null+ +null+) +null+)
-                                (list nil nil +null+))
-                          do (with-query-temp-files ()
-                               (let* ((descriptor (list :kind :mode :type :text
-                                                        :aggregate-sort (list :keys (list (list 0 :text direction)))))
-                                      (descriptors (list descriptor))
-                                      (states (vector (make-aggregate-transition-state descriptor budget))))
-                                 (unwind-protect
-                                      (progn
-                                        (dolist (value rows)
-                                          (step-aggregate-transition-states states descriptors (vector (vector value)) 0))
-                                        (rove:ok (equal expected (aref (aggregate-transition-results states descriptors) 0))))
-                                   (close-aggregate-transition-states states)))))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-ordered-mode-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (tied (list "b" +null+ "a" "a" "b" +null+ "c")))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (loop for (budget arena-limit) in '((65536 nil) (1 nil) (1 65536))
+                 do (let ((*query-sort-arena-limit-bytes* arena-limit))
+                      (loop for (direction rows expected) in
+                                                          (list (list nil tied "a") (list t tied "b")
+                                                                (list nil (list +null+ +null+) +null+)
+                                                                (list nil nil +null+))
+                            do (with-query-temp-files ()
+                                                      (let* ((descriptor (list :kind :mode :type :text
+                                                                               :aggregate-sort (list :keys (list (list 0 :text direction)))))
+                                                             (descriptors (list descriptor))
+                                                             (states (vector (make-aggregate-transition-state descriptor budget))))
+                                                        (unwind-protect
+                                                             (progn
+                                                               (dolist (value rows)
+                                                                 (step-aggregate-transition-states states descriptors (vector (vector value)) 0))
+                                                               (rove:ok (equal expected (aref (aggregate-transition-results states descriptors) 0))))
+                                                          (close-aggregate-transition-states states)))))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest discrete-percentile-uses-group-fraction-and-nonnull-rank
-  (dolist (kind '(:mode :percentile-disc))
-    (rove:ok (null (aggregate-index-order (list :kind kind :input '(:col 1 :type :int4)
-                                                :aggregate-sort '(:keys ((0 :int4 nil))))))))
+    (dolist (kind '(:mode :percentile-disc))
+      (rove:ok (null (aggregate-index-order (list :kind kind :input '(:col 1 :type :int4)
+                                                  :aggregate-sort '(:keys ((0 :int4 nil))))))))
   (let* ((directory (merge-pathnames (format nil "pg-percentile-disc-~a/" (gensym))
                                      (uiop:temporary-directory)))
          (*query-temp-directory* directory)
@@ -426,485 +426,485 @@
          (dolist (arena-limit '(nil 65536))
            (let ((*query-sort-arena-limit-bytes* arena-limit))
              (loop for (fraction expected) in (list '(0d0 "a") '(0.5d0 "b") '(1d0 "d")
-                                                      (list +null+ +null+) '(1.5d0 "22003"))
+                                                    (list +null+ +null+) '(1.5d0 "22003"))
                    do (with-query-temp-files ()
-                        (let ((states (vector (make-aggregate-transition-state descriptor 1))))
-                          (unwind-protect
-                               (progn
-                                 (unless (eql fraction 1.5d0)
-                                   (dolist (value (list "d" +null+ "a" "b"))
-                                     (step-aggregate-transition-states states descriptors (vector (vector value)) 0)))
-                                 (rove:ok
-                                  (equal expected
-                                         (handler-case
-                                             (aref (aggregate-transition-results states descriptors t (vector fraction)) 0)
-                                           (pg-error (condition) (pg-error-sqlstate condition))))))
-                            (close-aggregate-transition-states states)))))))
+                                             (let ((states (vector (make-aggregate-transition-state descriptor 1))))
+                                               (unwind-protect
+                                                    (progn
+                                                      (unless (eql fraction 1.5d0)
+                                                        (dolist (value (list "d" +null+ "a" "b"))
+                                                          (step-aggregate-transition-states states descriptors (vector (vector value)) 0)))
+                                                      (rove:ok
+                                                       (equal expected
+                                                              (handler-case
+                                                                  (aref (aggregate-transition-results states descriptors t (vector fraction)) 0)
+                                                                (pg-error (condition) (pg-error-sqlstate condition))))))
+                                                 (close-aggregate-transition-states states)))))))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest sort-merge-pass-keeps-unneeded-runs
-  (let* ((directory (merge-pathnames (format nil "pg-partial-merge-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (order (ordered-aggregate-sort-order (list :keys (list (list 0 :int4 nil))))))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (with-query-temp-files ()
-           (let* ((runs (loop for index from 3 downto 0
-                              collect (write-query-sort-run
-                                       (list (make-query-sort-item index nil (vector 7 index)))
-                                       order)))
-                  (untouched (nthcdr 2 runs))
-                  (merged (merge-query-sort-run-pass runs order 3 #'identity)))
-             (rove:ok (= (length merged) 3))
-             (rove:ok (equal (cdr merged) untouched))
-             (rove:ok (every #'probe-file untouched))
-             (rove:ok (notany #'probe-file (subseq runs 0 2)))
-             (let ((iterator (make-query-sort-merge-iterator merged order :delete-runs-p t)))
-               (unwind-protect
-                    (progn
-                      (rove:ok
-                       (equal
-                        (loop for (item present) = (multiple-value-list (sql-iterator-next iterator))
-                              while present
-                              collect (list (aref (query-sort-item-row item) 1)
-                                            (hash-table-count
-                                             (query-temp-quota-stream-paths *query-temp-quota*))
-                                            (hash-table-count
-                                             (query-temp-quota-file-sizes *query-temp-quota*))))
-                        '((0 3 3) (1 2 2) (2 1 1) (3 1 1))))
-                      (rove:ok (zerop (hash-table-count
-                                       (query-temp-quota-stream-paths *query-temp-quota*))))
-                      (rove:ok (zerop (hash-table-count
-                                       (query-temp-quota-file-sizes *query-temp-quota*)))))
-                 (close-sql-iterator iterator)))
-             (rove:ok (null (uiop:directory-files directory)))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-partial-merge-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (order (ordered-aggregate-sort-order (list :keys (list (list 0 :int4 nil))))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (with-query-temp-files ()
+                                  (let* ((runs (loop for index from 3 downto 0
+                                                     collect (write-query-sort-run
+                                                              (list (make-query-sort-item index nil (vector 7 index)))
+                                                              order)))
+                                         (untouched (nthcdr 2 runs))
+                                         (merged (merge-query-sort-run-pass runs order 3 #'identity)))
+                                    (rove:ok (= (length merged) 3))
+                                    (rove:ok (equal (cdr merged) untouched))
+                                    (rove:ok (every #'probe-file untouched))
+                                    (rove:ok (notany #'probe-file (subseq runs 0 2)))
+                                    (let ((iterator (make-query-sort-merge-iterator merged order :delete-runs-p t)))
+                                      (unwind-protect
+                                           (progn
+                                             (rove:ok
+                                              (equal
+                                               (loop for (item present) = (multiple-value-list (sql-iterator-next iterator))
+                                                     while present
+                                                     collect (list (aref (query-sort-item-row item) 1)
+                                                                   (hash-table-count
+                                                                    (query-temp-quota-stream-paths *query-temp-quota*))
+                                                                   (hash-table-count
+                                                                    (query-temp-quota-file-sizes *query-temp-quota*))))
+                                               '((0 3 3) (1 2 2) (2 1 1) (3 1 1))))
+                                             (rove:ok (zerop (hash-table-count
+                                                              (query-temp-quota-stream-paths *query-temp-quota*))))
+                                             (rove:ok (zerop (hash-table-count
+                                                              (query-temp-quota-file-sizes *query-temp-quota*)))))
+                                        (close-sql-iterator iterator)))
+                                    (rove:ok (null (uiop:directory-files directory)))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest merging-sort-runs-owns-each-decoded-row
-  (let* ((directory (merge-pathnames (format nil "pg-sort-merge-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (*query-sort-arena-limit-bytes* nil)
-         (sort (list :keys (list (list 1 :int4 nil))))
-         (rows (loop for index below 18
-                     for size = (if (zerop (mod index 3)) 4500 (+ 128 index))
-                     collect (vector (if (oddp index)
-                                         (make-array size :element-type '(unsigned-byte 8)
-                                                          :initial-element index)
-                                         (make-string size :initial-element (code-char (+ #x400 index))))
-                                     (mod index 3))))
-         (expected (stable-sort (copy-list rows) #'< :key (lambda (row) (aref row 1)))))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (progn
-           (with-query-temp-files ()
-             (let ((state (make-ordered-aggregate-state sort 128)))
-               (unwind-protect
-                    (progn
-                      (dolist (row rows) (append-ordered-aggregate-row state row))
-                      (rove:ok (> (length (query-sort-run-buffer-runs
-                                           (ordered-aggregate-transition-buffer state)))
-                                  2))
-                      (call-with-ordered-aggregate-input
-                       state sort
-                       (lambda (iterator order budget buffer)
-                         (declare (ignore order budget))
-                         (let ((actual
-                                 (loop
-                                   for (row present) = (multiple-value-list
-                                                        (next-ordered-aggregate-row iterator buffer))
-                                   while present collect row)))
-                           (rove:ok (equalp actual expected))))))
-                 (close-aggregate-transition-state state))))
-           (rove:ok (null (uiop:directory-files directory))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-sort-merge-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (*query-sort-arena-limit-bytes* nil)
+           (sort (list :keys (list (list 1 :int4 nil))))
+           (rows (loop for index below 18
+                       for size = (if (zerop (mod index 3)) 4500 (+ 128 index))
+                       collect (vector (if (oddp index)
+                                           (make-array size :element-type '(unsigned-byte 8)
+                                                            :initial-element index)
+                                           (make-string size :initial-element (code-char (+ #x400 index))))
+                                       (mod index 3))))
+           (expected (stable-sort (copy-list rows) #'< :key (lambda (row) (aref row 1)))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (with-query-temp-files ()
+                                    (let ((state (make-ordered-aggregate-state sort 128)))
+                                      (unwind-protect
+                                           (progn
+                                             (dolist (row rows) (append-ordered-aggregate-row state row))
+                                             (rove:ok (> (length (query-sort-run-buffer-runs
+                                                                  (ordered-aggregate-transition-buffer state)))
+                                                         2))
+                                             (call-with-ordered-aggregate-input
+                                              state sort
+                                              (lambda (iterator order budget buffer)
+                                                (declare (ignore order budget))
+                                                (let ((actual
+                                                        (loop
+                                                          for (row present) = (multiple-value-list
+                                                                               (next-ordered-aggregate-row iterator buffer))
+                                                          while present collect row)))
+                                                  (rove:ok (equalp actual expected))))))
+                                        (close-aggregate-transition-state state))))
+             (rove:ok (null (uiop:directory-files directory))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest intermediate-sort-merge-preserves-frames-and-quota
-  (let ((*query-temp-directory* (uiop:temporary-directory))
-        (*query-temp-quota* (make-query-temp-quota 65536)))
-    (with-query-temp-files ()
-      (let* ((order '(((:sort-output 3 :type :int4)) ((:sort-output 4 :type :int4))))
-             (buffer (make-query-sort-spill-buffer))
-             (rows (vector (vector "first" "/" 1 -1)
-                           (vector "second" "/" 1 -1)
-                           (vector "third" "/" 1 -1)
-                           (vector (make-string 600 :initial-element #\x) "/" 2 -1)
-                           (vector "last" "/" 3 -1)))
-             (forwarded
-               (let* ((size (encode-query-sort-spill-item
-                             (make-query-sort-item 0 nil (aref rows 0)) buffer))
-                      (expanded (+ size 4)))
-                 ;; The sequence starts after the frame and vector headers.
-                 ;; Encode zero as bigint so ordinary re-encoding would change its bytes.
-                 (assert (= 4 (aref buffer 5)))
-                 (replace buffer buffer :start1 14 :start2 10 :end2 size)
-                 (setf (aref buffer 0) (ash expanded -8)
-                       (aref buffer 1) (logand expanded 255)
-                       (aref buffer 5) 9)
-                 (page-set-u64 buffer 6 0)
-                 (subseq buffer 0 expanded)))
-             (runs (loop for indices in '((0 2 4) (1 3))
-                         collect (with-query-temp-output (path stream t nil)
-                                   (dolist (index indices)
-                                     (if (zerop index)
-                                         (write-compact-sort-spill-frame
-                                          stream path forwarded 0 (length forwarded))
-                                         (write-query-sort-spill-item
-                                          stream path buffer
-                                          (make-query-sort-item index nil (aref rows index)))))
-                                   path))))
-        (rove:ok (make-projected-sort-merge-reader order 175))
-        (rove:ok (null (make-projected-sort-merge-reader
-                        '(((:sort-output 3 :type :int8)) ((:sort-output 4 :type :int8)))
-                        175)))
-        (let ((read-item (make-projected-sort-merge-reader
-                          '(((:sort-output 3 :type :int8)) ((:sort-output 4 :type :int8)))
-                          232))
-              (first (open-query-temp-input (first runs) t))
-              (second (open-query-temp-input (second runs) t)))
-          (unwind-protect
-               (let* ((item (funcall read-item first buffer))
-                      (frame (query-sort-item-row item))
-                      (other (funcall read-item second buffer)))
-                 (rove:ok (sort-merge-frame-p frame))
-                 (rove:ok (and (sort-merge-frame-p (query-sort-item-row other))
-                               (not (eq frame (query-sort-item-row other)))))
-                 (rove:ok (= 0 (query-sort-item-sequence item)))
-                 (rove:ok (eq item (funcall read-item first buffer)))
-                 (rove:ok (= 2 (query-sort-item-sequence item)))
-                 (rove:ok (equalp (aref rows 3)
-                                  (query-sort-item-row (funcall read-item second buffer)))))
-            (finish-query-temp-stream first t)
-            (finish-query-temp-stream second t)))
-        (let* ((merged (merge-query-sort-runs runs order #'identity 192))
-               (input (open-query-temp-input merged t)))
-          (unwind-protect
-               (progn
-                 (rove:ok (every (lambda (path) (not (probe-file path))) runs))
-                 (let ((bytes (make-array (length forwarded) :element-type '(unsigned-byte 8))))
-                   (rove:ok (= (length bytes) (read-sequence bytes input)))
-                   (rove:ok (equalp forwarded bytes))
-                   (file-position input 0))
-                 (loop for row across rows for index from 0
-                       for item = (read-query-sort-spill-item input buffer)
-                       do (rove:ok (= index (query-sort-item-sequence item)))
-                          (rove:ok (equalp row (query-sort-item-row item))))
-                 (rove:ok (eq +query-spill-eof+ (read-query-sort-spill-item input buffer))))
-            (finish-query-temp-stream input t)
-            (delete-query-temp-file merged)))
-        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (*query-temp-quota* (make-query-temp-quota 65536)))
+      (with-query-temp-files ()
+                             (let* ((order '(((:sort-output 3 :type :int4)) ((:sort-output 4 :type :int4))))
+                                    (buffer (make-query-sort-spill-buffer))
+                                    (rows (vector (vector "first" "/" 1 -1)
+                                                  (vector "second" "/" 1 -1)
+                                                  (vector "third" "/" 1 -1)
+                                                  (vector (make-string 600 :initial-element #\x) "/" 2 -1)
+                                                  (vector "last" "/" 3 -1)))
+                                    (forwarded
+                                      (let* ((size (encode-query-sort-spill-item
+                                                    (make-query-sort-item 0 nil (aref rows 0)) buffer))
+                                             (expanded (+ size 4)))
+                                        ;; The sequence starts after the frame and vector headers.
+                                        ;; Encode zero as bigint so ordinary re-encoding would change its bytes.
+                                        (assert (= 4 (aref buffer 5)))
+                                        (replace buffer buffer :start1 14 :start2 10 :end2 size)
+                                        (setf (aref buffer 0) (ash expanded -8)
+                                              (aref buffer 1) (logand expanded 255)
+                                              (aref buffer 5) 9)
+                                        (page-set-u64 buffer 6 0)
+                                        (subseq buffer 0 expanded)))
+                                    (runs (loop for indices in '((0 2 4) (1 3))
+                                                collect (with-query-temp-output (path stream t nil)
+                                                          (dolist (index indices)
+                                                            (if (zerop index)
+                                                                (write-compact-sort-spill-frame
+                                                                 stream path forwarded 0 (length forwarded))
+                                                                (write-query-sort-spill-item
+                                                                 stream path buffer
+                                                                 (make-query-sort-item index nil (aref rows index)))))
+                                                          path))))
+                               (rove:ok (make-projected-sort-merge-reader order 175))
+                               (rove:ok (null (make-projected-sort-merge-reader
+                                               '(((:sort-output 3 :type :int8)) ((:sort-output 4 :type :int8)))
+                                               175)))
+                               (let ((read-item (make-projected-sort-merge-reader
+                                                 '(((:sort-output 3 :type :int8)) ((:sort-output 4 :type :int8)))
+                                                 232))
+                                     (first (open-query-temp-input (first runs) t))
+                                     (second (open-query-temp-input (second runs) t)))
+                                 (unwind-protect
+                                      (let* ((item (funcall read-item first buffer))
+                                             (frame (query-sort-item-row item))
+                                             (other (funcall read-item second buffer)))
+                                        (rove:ok (sort-merge-frame-p frame))
+                                        (rove:ok (and (sort-merge-frame-p (query-sort-item-row other))
+                                                      (not (eq frame (query-sort-item-row other)))))
+                                        (rove:ok (= 0 (query-sort-item-sequence item)))
+                                        (rove:ok (eq item (funcall read-item first buffer)))
+                                        (rove:ok (= 2 (query-sort-item-sequence item)))
+                                        (rove:ok (equalp (aref rows 3)
+                                                         (query-sort-item-row (funcall read-item second buffer)))))
+                                   (finish-query-temp-stream first t)
+                                   (finish-query-temp-stream second t)))
+                               (let* ((merged (merge-query-sort-runs runs order #'identity 192))
+                                      (input (open-query-temp-input merged t)))
+                                 (unwind-protect
+                                      (progn
+                                        (rove:ok (every (lambda (path) (not (probe-file path))) runs))
+                                        (let ((bytes (make-array (length forwarded) :element-type '(unsigned-byte 8))))
+                                          (rove:ok (= (length bytes) (read-sequence bytes input)))
+                                          (rove:ok (equalp forwarded bytes))
+                                          (file-position input 0))
+                                        (loop for row across rows for index from 0
+                                              for item = (read-query-sort-spill-item input buffer)
+                                              do (rove:ok (= index (query-sort-item-sequence item)))
+                                                 (rove:ok (equalp row (query-sort-item-row item))))
+                                        (rove:ok (eq +query-spill-eof+ (read-query-sort-spill-item input buffer))))
+                                   (finish-query-temp-stream input t)
+                                   (delete-query-temp-file merged)))
+                               (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
 
 (rove:deftest continuous-percentile-interpolates-across-sorted-runs
-  (let* ((directory (merge-pathnames (format nil "pg-percentile-cont-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (dolist (arena-limit '(nil 65536))
-           (let ((*query-sort-arena-limit-bytes* arena-limit))
-             (loop for (type rows expected) in
-                   (list '(:float8 (7d0 2d0 3d0) 2.5d0)
-                         (list :interval (list (make-sql-interval 0 3 0) (make-sql-interval 0 1 0))
-                               (make-sql-interval 0 1 43200000000)))
-                   do (with-query-temp-files ()
-                        (let* ((sort (list :keys (list (list 0 type nil))))
-                               (state (make-ordered-aggregate-state sort 1)))
-                          (unwind-protect
-                               (progn
-                                 (dolist (row rows) (append-ordered-aggregate-row state (vector row)))
-                                 (rove:ok (equalp expected (ordered-aggregate-percentile state sort 0.25d0 t))))
-                            (close-aggregate-transition-state state)))))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-percentile-cont-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (dolist (arena-limit '(nil 65536))
+             (let ((*query-sort-arena-limit-bytes* arena-limit))
+               (loop for (type rows expected) in
+                                              (list '(:float8 (7d0 2d0 3d0) 2.5d0)
+                                                    (list :interval (list (make-sql-interval 0 3 0) (make-sql-interval 0 1 0))
+                                                          (make-sql-interval 0 1 43200000000)))
+                     do (with-query-temp-files ()
+                                               (let* ((sort (list :keys (list (list 0 type nil))))
+                                                      (state (make-ordered-aggregate-state sort 1)))
+                                                 (unwind-protect
+                                                      (progn
+                                                        (dolist (row rows) (append-ordered-aggregate-row state (vector row)))
+                                                        (rove:ok (equalp expected (ordered-aggregate-percentile state sort 0.25d0 t))))
+                                                   (close-aggregate-transition-state state)))))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest percentile-arrays-sample-spilled-rows-in-rank-order
-  (let* ((directory (merge-pathnames (format nil "pg-percentile-array-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (sort '(:keys ((0 :float8 nil))))
-         (fractions (make-sql-array :element-type-id :float8 :elements (vector 0.25d0 0d0 +null+ 0.125d0)
-                                    :dimensions '(2 2) :lower-bounds '(0 3))))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (dolist (arena-limit '(nil 65536))
-           (with-query-temp-files ()
-             (let* ((*query-sort-arena-limit-bytes* arena-limit)
-                    (state (make-ordered-aggregate-state sort 1)))
-               (unwind-protect
-                    (progn
-                      (dolist (row '(8d0 0d0)) (append-ordered-aggregate-row state (vector row)))
-                      (let ((result (ordered-aggregate-percentile-array state sort fractions t :float8)))
-                        (rove:ok (equalp (sql-array-elements result) (vector 2d0 0d0 +null+ 1d0)))
-                        (rove:ok (equal (sql-array-dimensions result) '(2 2)))
-                        (rove:ok (equal (sql-array-lower-bounds result) '(0 3)))))
-                 (close-aggregate-transition-state state)))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-percentile-array-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (sort '(:keys ((0 :float8 nil))))
+           (fractions (make-sql-array :element-type-id :float8 :elements (vector 0.25d0 0d0 +null+ 0.125d0)
+                                      :dimensions '(2 2) :lower-bounds '(0 3))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (dolist (arena-limit '(nil 65536))
+             (with-query-temp-files ()
+                                    (let* ((*query-sort-arena-limit-bytes* arena-limit)
+                                           (state (make-ordered-aggregate-state sort 1)))
+                                      (unwind-protect
+                                           (progn
+                                             (dolist (row '(8d0 0d0)) (append-ordered-aggregate-row state (vector row)))
+                                             (let ((result (ordered-aggregate-percentile-array state sort fractions t :float8)))
+                                               (rove:ok (equalp (sql-array-elements result) (vector 2d0 0d0 +null+ 1d0)))
+                                               (rove:ok (equal (sql-array-dimensions result) '(2 2)))
+                                               (rove:ok (equal (sql-array-lower-bounds result) '(0 3)))))
+                                        (close-aggregate-transition-state state)))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest sql-octet-comparison-matches-integer-vector-order
-  (loop for length in '(0 1 7 8 31 32 33 127 128)
-        for left = (make-array length :element-type '(unsigned-byte 8) :initial-element 128)
-        for right = (make-array (1+ length) :element-type '(unsigned-byte 8) :initial-element 128)
-        do (rove:ok (= -1 (compare-3way left right)))
-           (rove:ok (= 0 (compare-3way left (copy-seq left))))
-           (dotimes (index length)
-             (setf (aref right index) 127)
-             (rove:ok (= (compare-integer-vectors left right) (compare-3way left right)))
-             (setf (aref right index) 129)
-             (rove:ok (= (compare-integer-vectors left right) (compare-3way left right)))
-             (setf (aref right index) 128))))
+    (loop for length in '(0 1 7 8 31 32 33 127 128)
+          for left = (make-array length :element-type '(unsigned-byte 8) :initial-element 128)
+          for right = (make-array (1+ length) :element-type '(unsigned-byte 8) :initial-element 128)
+          do (rove:ok (= -1 (compare-3way left right)))
+             (rove:ok (= 0 (compare-3way left (copy-seq left))))
+             (dotimes (index length)
+               (setf (aref right index) 127)
+               (rove:ok (= (compare-integer-vectors left right) (compare-3way left right)))
+               (setf (aref right index) 129)
+               (rove:ok (= (compare-integer-vectors left right) (compare-3way left right)))
+               (setf (aref right index) 128))))
 
 (rove:deftest hypothetical-aggregates-rank-multiple-sort-keys
-  (let* ((directory (merge-pathnames (format nil "pg-hypothetical-rank-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (sort '(:keys ((0 :int4 nil) (1 :int4 :desc-nulls-last))))
-         (rows (list #(1 2) #(0 3) #(0 3) (vector 0 +null+) #(1 3) #(1 2) (vector +null+ 4))))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (dolist (arena-limit '(nil 65536))
-           (let ((*query-sort-arena-limit-bytes* arena-limit))
-             (loop for (kind expected empty) in
-                   (list '(:hypothetical-rank 5 1)
-                         '(:hypothetical-dense-rank 4 1)
-                         (list :hypothetical-percent-rank (/ 4d0 7d0) 0d0)
-                         '(:hypothetical-cume-dist 0.875d0 1d0))
-                   do (with-query-temp-files ()
-                        (let ((state (make-ordered-aggregate-state sort 1)))
-                          (unwind-protect
-                               (progn
-                                 (rove:ok (= empty (ordered-aggregate-hypothetical state sort #(1 2) kind)))
-                                 (dolist (row rows) (append-ordered-aggregate-row state row))
-                                 (rove:ok (= expected (ordered-aggregate-hypothetical state sort #(1 2) kind))))
-                            (close-aggregate-transition-state state)))))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-hypothetical-rank-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (sort '(:keys ((0 :int4 nil) (1 :int4 :desc-nulls-last))))
+           (rows (list #(1 2) #(0 3) #(0 3) (vector 0 +null+) #(1 3) #(1 2) (vector +null+ 4))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (dolist (arena-limit '(nil 65536))
+             (let ((*query-sort-arena-limit-bytes* arena-limit))
+               (loop for (kind expected empty) in
+                                               (list '(:hypothetical-rank 5 1)
+                                                     '(:hypothetical-dense-rank 4 1)
+                                                     (list :hypothetical-percent-rank (/ 4d0 7d0) 0d0)
+                                                     '(:hypothetical-cume-dist 0.875d0 1d0))
+                     do (with-query-temp-files ()
+                                               (let ((state (make-ordered-aggregate-state sort 1)))
+                                                 (unwind-protect
+                                                      (progn
+                                                        (rove:ok (= empty (ordered-aggregate-hypothetical state sort #(1 2) kind)))
+                                                        (dolist (row rows) (append-ordered-aggregate-row state row))
+                                                        (rove:ok (= expected (ordered-aggregate-hypothetical state sort #(1 2) kind))))
+                                                   (close-aggregate-transition-state state)))))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest failing-sort-input-releases-only-its-own-runs
-  (let* ((directory (merge-pathnames (format nil "pg-sort-input-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (with-query-temp-files ()
-           (let* ((sibling (with-query-temp-output (path stream t)
-                             (write-query-sort-spill-item stream path (make-query-sort-spill-buffer) #(7))
-                             path))
-                  (position 0)
-                  (charged nil)
-                  (quota *query-temp-quota*)
-                  (before (query-temp-quota-used-bytes quota))
-                  (input (make-sql-iterator
-                          (lambda ()
-                            (when (= position 10)
-                              (setf charged (query-temp-quota-used-bytes quota))
-                              (ereport "22012" "division by zero"))
-                            (values (vector (incf position)) t)))))
-             (rove:ok (handler-case
-                          (progn
-                            (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 128)
-                            nil)
-                        (pg-error (condition) (equal "22012" (pg-error-sqlstate condition)))))
-             (rove:ok (and charged (> charged before)))
-             (rove:ok (= before (query-temp-quota-used-bytes quota)))
-             (rove:ok (probe-file sibling))))
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-sort-input-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (with-query-temp-files ()
+                                  (let* ((sibling (with-query-temp-output (path stream t)
+                                                    (write-query-sort-spill-item stream path (make-query-sort-spill-buffer) #(7))
+                                                    path))
+                                         (position 0)
+                                         (charged nil)
+                                         (quota *query-temp-quota*)
+                                         (before (query-temp-quota-used-bytes quota))
+                                         (input (make-sql-iterator
+                                                 (lambda ()
+                                                   (when (= position 10)
+                                                     (setf charged (query-temp-quota-used-bytes quota))
+                                                     (ereport "22012" "division by zero"))
+                                                   (values (vector (incf position)) t)))))
+                                    (rove:ok (handler-case
+                                                 (progn
+                                                   (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 128)
+                                                   nil)
+                                               (pg-error (condition) (equal "22012" (pg-error-sqlstate condition)))))
+                                    (rove:ok (and charged (> charged before)))
+                                    (rove:ok (= before (query-temp-quota-used-bytes quota)))
+                                    (rove:ok (probe-file sibling))))
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest interrupted-sort-run-handoff-releases-quota
-  (let* ((directory (merge-pathnames (format nil "pg-sort-handoff-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (original (symbol-function 'write-query-sort-run)))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (with-query-temp-files ()
-           (setf (symbol-function 'write-query-sort-run)
-                 (lambda (items order buffer)
-                   (multiple-value-prog1 (funcall original items order buffer)
-                     (sb-thread:interrupt-thread sb-thread:*current-thread*
-                                                 (lambda () (ereport "57014" "handoff interrupted"))))))
-           (let* ((row #(1))
-                  (input (make-sql-iterator
-                          (lambda () (when row (values (shiftf row nil) t))))))
-             (rove:ok (handler-case
-                          (progn
-                            (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 1)
-                            nil)
-                        (pg-error (condition) (equal "57014" (pg-error-sqlstate condition)))))
-             (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
-             (rove:ok (null (uiop:directory-files directory)))))
-      (setf (symbol-function 'write-query-sort-run) original)
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-sort-handoff-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (original (symbol-function 'write-query-sort-run)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (with-query-temp-files ()
+                                  (setf (symbol-function 'write-query-sort-run)
+                                        (lambda (items order buffer)
+                                          (multiple-value-prog1 (funcall original items order buffer)
+                                            (sb-thread:interrupt-thread sb-thread:*current-thread*
+                                                                        (lambda () (ereport "57014" "handoff interrupted"))))))
+                                  (let* ((row #(1))
+                                         (input (make-sql-iterator
+                                                 (lambda () (when row (values (shiftf row nil) t))))))
+                                    (rove:ok (handler-case
+                                                 (progn
+                                                   (prepare-select-sort input '(((:sort-output 1 :type :int4))) nil nil t nil 1)
+                                                   nil)
+                                               (pg-error (condition) (equal "57014" (pg-error-sqlstate condition)))))
+                                    (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
+                                    (rove:ok (null (uiop:directory-files directory)))))
+        (setf (symbol-function 'write-query-sort-run) original)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest interrupted-sort-reader-handoff-releases-quota
-  (let* ((directory (merge-pathnames (format nil "pg-sort-reader-~a/" (gensym))
-                                     (uiop:temporary-directory)))
-         (*query-temp-directory* directory)
-         (original (symbol-function 'make-query-sort-merge-iterator)))
-    (ensure-directories-exist directory)
-    (unwind-protect
-         (with-query-temp-files ()
-           (setf (symbol-function 'make-query-sort-merge-iterator)
-                 (lambda (runs order &rest options &key delete-runs-p &allow-other-keys)
-                   (multiple-value-prog1
-                       (apply original runs order options)
-                     (when delete-runs-p
-                       (sb-thread:interrupt-thread
-                        sb-thread:*current-thread*
-                        (lambda () (ereport "57014" "reader handoff interrupted")))))))
-           (let* ((position 0)
-                  (reader nil)
-                  (input (make-sql-iterator
-                          (lambda ()
-                            (when (< position 20)
-                              (values (vector (mod (incf position) 2)) t))))))
-             (rove:ok (handler-case
-                          (unwind-protect
-                               (progn
-                                 (prepare-select-sort
-                                  input '(((:sort-output 1 :type :int4))) nil nil t nil 128
-                                  (lambda (iterator) (setf reader iterator)))
-                                 nil)
-                            (close-sql-iterator reader))
-                        (pg-error (condition) (equal "57014" (pg-error-sqlstate condition)))))
-             (rove:ok reader)
-             (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
-             (rove:ok (null (uiop:directory-files directory)))))
-      (setf (symbol-function 'make-query-sort-merge-iterator) original)
-      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+    (let* ((directory (merge-pathnames (format nil "pg-sort-reader-~a/" (gensym))
+                                       (uiop:temporary-directory)))
+           (*query-temp-directory* directory)
+           (original (symbol-function 'make-query-sort-merge-iterator)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (with-query-temp-files ()
+                                  (setf (symbol-function 'make-query-sort-merge-iterator)
+                                        (lambda (runs order &rest options &key delete-runs-p &allow-other-keys)
+                                          (multiple-value-prog1
+                                              (apply original runs order options)
+                                            (when delete-runs-p
+                                              (sb-thread:interrupt-thread
+                                               sb-thread:*current-thread*
+                                               (lambda () (ereport "57014" "reader handoff interrupted")))))))
+                                  (let* ((position 0)
+                                         (reader nil)
+                                         (input (make-sql-iterator
+                                                 (lambda ()
+                                                   (when (< position 20)
+                                                     (values (vector (mod (incf position) 2)) t))))))
+                                    (rove:ok (handler-case
+                                                 (unwind-protect
+                                                      (progn
+                                                        (prepare-select-sort
+                                                         input '(((:sort-output 1 :type :int4))) nil nil t nil 128
+                                                         (lambda (iterator) (setf reader iterator)))
+                                                        nil)
+                                                   (close-sql-iterator reader))
+                                               (pg-error (condition) (equal "57014" (pg-error-sqlstate condition)))))
+                                    (rove:ok reader)
+                                    (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))
+                                    (rove:ok (null (uiop:directory-files directory)))))
+        (setf (symbol-function 'make-query-sort-merge-iterator) original)
+        (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 (rove:deftest aggregate-fingerprint-retains-sort-direction-and-distinct
-  (flet ((shape (direction width value)
-           (let* ((input (list :const value :type :int4))
-                  (sort (list :keys (list (list 0 :int4 direction)) :distinct-width width))
-                  (key (make-sql-expression-key
-                        :value (list :aggregate :count-expr :int8 (list :ordered-input input sort)))))
-             (statement-expression-shape (list :col 1 :type :int8 :aggregate-key key)))))
-    (rove:ok (equal (shape nil 1 7) (shape nil 1 8)))
-    (rove:ok (not (equal (shape nil 1 7) (shape t 1 7))))
-    (rove:ok (not (equal (shape nil 1 7) (shape nil nil 7))))))
+    (flet ((shape (direction width value)
+             (let* ((input (list :const value :type :int4))
+                    (sort (list :keys (list (list 0 :int4 direction)) :distinct-width width))
+                    (key (make-sql-expression-key
+                          :value (list :aggregate :count-expr :int8 (list :ordered-input input sort)))))
+               (statement-expression-shape (list :col 1 :type :int8 :aggregate-key key)))))
+      (rove:ok (equal (shape nil 1 7) (shape nil 1 8)))
+      (rove:ok (not (equal (shape nil 1 7) (shape t 1 7))))
+      (rove:ok (not (equal (shape nil 1 7) (shape nil nil 7))))))
 
 (rove:deftest sort-comparison-preserves-ties-and-null-ordering
-  (dolist (cached-p '(nil t))
-    (flet ((item (sequence value)
-             (let ((row (vector value)))
-               (make-query-sort-item sequence (when cached-p row) row)))
-           (order (direction)
-             (list (cons '(:sort-output 1 :type :int8) direction))))
-      (let ((first (item 0 -7))
-            (second (item 1 -7))
-            (larger (item 2 17))
-            (wide (item 3 +int8-max+))
-            (missing (item 4 +null+)))
-        (rove:ok (select-sort-item-less-p first second (order nil)))
-        (rove:ok (not (select-sort-item-less-p second first (order t))))
-        (rove:ok (select-sort-item-less-p first larger (order nil)))
-        (rove:ok (select-sort-item-less-p larger first (order t)))
-        (rove:ok (select-sort-item-less-p larger wide (order nil)))
-        (rove:ok (select-sort-item-less-p missing first (order :asc-nulls-first)))
-        (rove:ok (select-sort-item-less-p first missing (order :desc-nulls-last)))))))
+    (dolist (cached-p '(nil t))
+      (flet ((item (sequence value)
+               (let ((row (vector value)))
+                 (make-query-sort-item sequence (when cached-p row) row)))
+             (order (direction)
+               (list (cons '(:sort-output 1 :type :int8) direction))))
+        (let ((first (item 0 -7))
+              (second (item 1 -7))
+              (larger (item 2 17))
+              (wide (item 3 +int8-max+))
+              (missing (item 4 +null+)))
+          (rove:ok (select-sort-item-less-p first second (order nil)))
+          (rove:ok (not (select-sort-item-less-p second first (order t))))
+          (rove:ok (select-sort-item-less-p first larger (order nil)))
+          (rove:ok (select-sort-item-less-p larger first (order t)))
+          (rove:ok (select-sort-item-less-p larger wide (order nil)))
+          (rove:ok (select-sort-item-less-p missing first (order :asc-nulls-first)))
+          (rove:ok (select-sort-item-less-p first missing (order :desc-nulls-last)))))))
 
 (rove:deftest radix-sort-integer-pair-indices-preserves-ties
-  (dolist (width '(32 64))
-    (let* ((minimum (- (ash 1 (1- width))))
-           (maximum (1- (- minimum)))
-           (leading (make-array 7 :element-type (list 'signed-byte width)
-                               :initial-contents (list minimum 0 0 minimum maximum 0 0)))
-         (trailing (make-array 7 :element-type (list 'signed-byte width)
-                                :initial-contents (list 7 1 1 9 -9 minimum maximum)))
-         (scratch (make-array 7 :element-type '(unsigned-byte 32)))
-         (buckets (make-array 256 :element-type '(unsigned-byte 32))))
-    (dolist (desc-leading '(nil t))
-      (dolist (desc-trailing '(nil t))
-        (let* ((input (make-array 7 :element-type '(unsigned-byte 32)
-                                    :initial-contents '(0 1 2 3 4 5 6)))
-               (order (ordered-aggregate-sort-order
-                       (list :keys (list (list 0 (if (= width 32) :int4 :int8) desc-leading)
-                                         (list 1 (if (= width 32) :int4 :int8) desc-trailing)))))
-               (items (loop for index below 7
-                            collect (make-query-sort-item
-                                     index (vector (aref leading index)
-                                                   (aref trailing index)) nil)))
-               (expected (mapcar #'query-sort-item-sequence
-                                 (stable-sort items
-                                              (lambda (a b)
-                                                (select-sort-item-less-p a b order))))))
-          (rove:ok (equal expected
-                          (coerce (radix-sort-integer-pair-indices
-                                   input scratch buckets leading trailing
-                                   desc-leading desc-trailing)
-                                  'list)))))))))
+    (dolist (width '(32 64))
+      (let* ((minimum (- (ash 1 (1- width))))
+             (maximum (1- (- minimum)))
+             (leading (make-array 7 :element-type (list 'signed-byte width)
+                                    :initial-contents (list minimum 0 0 minimum maximum 0 0)))
+             (trailing (make-array 7 :element-type (list 'signed-byte width)
+                                     :initial-contents (list 7 1 1 9 -9 minimum maximum)))
+             (scratch (make-array 7 :element-type '(unsigned-byte 32)))
+             (buckets (make-array 256 :element-type '(unsigned-byte 32))))
+        (dolist (desc-leading '(nil t))
+          (dolist (desc-trailing '(nil t))
+            (let* ((input (make-array 7 :element-type '(unsigned-byte 32)
+                                        :initial-contents '(0 1 2 3 4 5 6)))
+                   (order (ordered-aggregate-sort-order
+                           (list :keys (list (list 0 (if (= width 32) :int4 :int8) desc-leading)
+                                             (list 1 (if (= width 32) :int4 :int8) desc-trailing)))))
+                   (items (loop for index below 7
+                                collect (make-query-sort-item
+                                         index (vector (aref leading index)
+                                                       (aref trailing index)) nil)))
+                   (expected (mapcar #'query-sort-item-sequence
+                                     (stable-sort items
+                                                  (lambda (a b)
+                                                    (select-sort-item-less-p a b order))))))
+              (rove:ok (equal expected
+                              (coerce (radix-sort-integer-pair-indices
+                                       input scratch buckets leading trailing
+                                       desc-leading desc-trailing)
+                                      'list)))))))))
 
 (rove:deftest radix-sort-polls-between-histogram-chunks
-  (let* ((size 65537)
-         (indices (make-array size :element-type '(unsigned-byte 32) :initial-element 0))
-         (scratch (make-array size :element-type '(unsigned-byte 32) :initial-element 0))
-         (buckets (make-array 256 :element-type '(unsigned-byte 32)))
-         (keys (make-array size :element-type '(signed-byte 64) :initial-element 7))
-         (original (symbol-function 'check-for-interrupts))
-         (polls 0))
-    (unwind-protect
-         (progn
-           (setf (symbol-function 'check-for-interrupts)
-                 (lambda ()
-                   (when (= (incf polls) 2)
-                     (ereport "57014" "radix sort interrupted"))))
-           (rove:ok (handler-case
-                        (progn
-                          (radix-sort-integer-pair-indices indices scratch buckets keys keys nil nil)
-                          nil)
-                      (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
-           (rove:ok (= (aref buckets 7) 65536)))
-      (setf (symbol-function 'check-for-interrupts) original))))
+    (let* ((size 65537)
+           (indices (make-array size :element-type '(unsigned-byte 32) :initial-element 0))
+           (scratch (make-array size :element-type '(unsigned-byte 32) :initial-element 0))
+           (buckets (make-array 256 :element-type '(unsigned-byte 32)))
+           (keys (make-array size :element-type '(signed-byte 64) :initial-element 7))
+           (original (symbol-function 'check-for-interrupts))
+           (polls 0))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'check-for-interrupts)
+                   (lambda ()
+                     (when (= (incf polls) 2)
+                       (ereport "57014" "radix sort interrupted"))))
+             (rove:ok (handler-case
+                          (progn
+                            (radix-sort-integer-pair-indices indices scratch buckets keys keys nil nil)
+                            nil)
+                        (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+             (rove:ok (= (aref buckets 7) 65536)))
+        (setf (symbol-function 'check-for-interrupts) original))))
 
 (rove:deftest compact-ordered-run-hands-off-without-a-temp-file
-  (dolist (fallback-p '(nil t))
-    (let ((*query-temp-directory* (uiop:temporary-directory))
-          (*query-temp-quota* (make-query-temp-quota 0)))
-      (with-query-temp-files ()
-        (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 t) (3 :int4 nil))) 65536))
-               (buffer (ordered-aggregate-transition-buffer state))
-               (reader nil))
-          (unwind-protect
-               (progn
-                 (append-ordered-aggregate-row state #("x" "/" 2 -1))
-                 (append-ordered-aggregate-row state #("y" ":" 2 -1))
-                 (rove:ok (null (query-sort-run-buffer-compact-run buffer)))
-                 (dotimes (index 80)
-                   (append-ordered-aggregate-row state #("y" ":" 2 -1)))
-                 (rove:ok (= 82 (compact-sort-run-count (query-sort-run-buffer-compact-run buffer))))
-                 (append-ordered-aggregate-row state (vector "z" ":" (if fallback-p +null+ 3) -2))
-                 (rove:ok (eq fallback-p (null (query-sort-run-buffer-compact-run buffer))))
-                 (rove:ok (null (query-sort-run-buffer-runs buffer)))
-                 (multiple-value-bind (sorted method) (finish-query-sort-run-buffer buffer)
-                   (setf reader sorted)
-                   (rove:ok (eq method :in-memory)))
-                 (rove:ok (null (query-sort-run-buffer-compact-run buffer)))
-                 (close-query-sort-run-buffer buffer)
-                 (rove:ok (equal (cons 82 (loop for index below 82 collect index))
-                                 (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
-                                       while present collect (query-sort-item-sequence item))))
-                 (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*))))
-            (close-sql-iterator reader)
-            (close-query-sort-run-buffer buffer)))))))
+    (dolist (fallback-p '(nil t))
+      (let ((*query-temp-directory* (uiop:temporary-directory))
+            (*query-temp-quota* (make-query-temp-quota 0)))
+        (with-query-temp-files ()
+                               (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 t) (3 :int4 nil))) 65536))
+                                      (buffer (ordered-aggregate-transition-buffer state))
+                                      (reader nil))
+                                 (unwind-protect
+                                      (progn
+                                        (append-ordered-aggregate-row state #("x" "/" 2 -1))
+                                        (append-ordered-aggregate-row state #("y" ":" 2 -1))
+                                        (rove:ok (null (query-sort-run-buffer-compact-run buffer)))
+                                        (dotimes (index 80)
+                                          (append-ordered-aggregate-row state #("y" ":" 2 -1)))
+                                        (rove:ok (= 82 (compact-sort-run-count (query-sort-run-buffer-compact-run buffer))))
+                                        (append-ordered-aggregate-row state (vector "z" ":" (if fallback-p +null+ 3) -2))
+                                        (rove:ok (eq fallback-p (null (query-sort-run-buffer-compact-run buffer))))
+                                        (rove:ok (null (query-sort-run-buffer-runs buffer)))
+                                        (multiple-value-bind (sorted method) (finish-query-sort-run-buffer buffer)
+                                          (setf reader sorted)
+                                          (rove:ok (eq method :in-memory)))
+                                        (rove:ok (null (query-sort-run-buffer-compact-run buffer)))
+                                        (close-query-sort-run-buffer buffer)
+                                        (rove:ok (equal (cons 82 (loop for index below 82 collect index))
+                                                        (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
+                                                              while present collect (query-sort-item-sequence item))))
+                                        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*))))
+                                   (close-sql-iterator reader)
+                                   (close-query-sort-run-buffer buffer)))))))
 
 (rove:deftest compact-run-rejection-keeps-the-ordinary-prefix-charge
-  (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 nil) (3 :int4 t))) 65536))
-         (buffer (ordered-aggregate-transition-buffer state))
-         (valid #("x" "/" 2 -1))
-         (rejected (vector "x" "/" +null+ -1))
-         (charge (projected-sort-item-charge (make-query-sort-item 0 nil valid)))
-         (rejected-charge (projected-sort-item-charge (make-query-sort-item 0 nil rejected))))
-    (unwind-protect
-         (progn
-           (loop while (< (+ (query-sort-run-buffer-bytes buffer) rejected-charge) 8192)
-                 do (append-ordered-aggregate-row state valid)
-                 when (>= (+ (query-sort-run-buffer-bytes buffer) charge) 8192) do (return))
-           (let ((before (query-sort-run-buffer-bytes buffer)))
-             (rove:ok (and (plusp before) (null (query-sort-run-buffer-compact-run buffer))))
-             (rove:ok (>= (+ before rejected-charge) 8192))
-             (append-ordered-aggregate-row state rejected)
-             (rove:ok (= (+ before rejected-charge) (query-sort-run-buffer-bytes buffer)))
-             (rove:ok (null (query-sort-run-buffer-compact-key-slots buffer)))))
-      (close-query-sort-run-buffer buffer))))
+    (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 nil) (3 :int4 t))) 65536))
+           (buffer (ordered-aggregate-transition-buffer state))
+           (valid #("x" "/" 2 -1))
+           (rejected (vector "x" "/" +null+ -1))
+           (charge (projected-sort-item-charge (make-query-sort-item 0 nil valid)))
+           (rejected-charge (projected-sort-item-charge (make-query-sort-item 0 nil rejected))))
+      (unwind-protect
+           (progn
+             (loop while (< (+ (query-sort-run-buffer-bytes buffer) rejected-charge) 8192)
+                   do (append-ordered-aggregate-row state valid)
+                   when (>= (+ (query-sort-run-buffer-bytes buffer) charge) 8192) do (return))
+             (let ((before (query-sort-run-buffer-bytes buffer)))
+               (rove:ok (and (plusp before) (null (query-sort-run-buffer-compact-run buffer))))
+               (rove:ok (>= (+ before rejected-charge) 8192))
+               (append-ordered-aggregate-row state rejected)
+               (rove:ok (= (+ before rejected-charge) (query-sort-run-buffer-bytes buffer)))
+               (rove:ok (null (query-sort-run-buffer-compact-key-slots buffer)))))
+        (close-query-sort-run-buffer buffer))))
 
 (rove:deftest binary-wide-octet-fields-use-available-datarow-space
     (let* ((octets (make-array 1260 :element-type '(unsigned-byte 8) :initial-element 65))
@@ -921,186 +921,186 @@
           (rove:ok (null (encode-small-select-data-row (vector octets) targets buffer 1)))))))
 
 (rove:deftest spilled-fetch-replays-packed-runs-and-ordinary-rows
-  (let ((original (fdefinition 'exec-fetch-cursor))
-        (portal (make-extended-portal :result-formats #(1)))
-        (cursor (make-extended-portal :scroll-spool t))
-        (narrow (make-array 256 :element-type '(unsigned-byte 8) :initial-element 65))
+    (let ((original (fdefinition 'exec-fetch-cursor))
+          (portal (make-extended-portal :result-formats #(1)))
+          (cursor (make-extended-portal :scroll-spool t))
+          (narrow (make-array 256 :element-type '(unsigned-byte 8) :initial-element 65))
           (wide (make-string 630 :element-type 'character :initial-element #\λ))
           (oversized (make-array 4200 :element-type '(unsigned-byte 8) :initial-element 66))
-        (*backend* nil)
-        (*query-temp-directory* (uiop:temporary-directory)))
-    (unwind-protect
-         (dolist (mode '(:packed :finite-quota :oversized))
-           (setf (fdefinition 'exec-fetch-cursor)
-                 (lambda (stream ast &optional receive finish)
-                   (declare (ignore stream ast))
-                   (dotimes (index 150)
+          (*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory)))
+      (unwind-protect
+           (dolist (mode '(:packed :finite-quota :oversized))
+             (setf (fdefinition 'exec-fetch-cursor)
+                   (lambda (stream ast &optional receive finish)
+                     (declare (ignore stream ast))
+                     (dotimes (index 150)
                        (funcall receive (vector (cond ((eq mode :oversized) oversized)
                                                       ((= index 75) wide)
                                                       (t narrow)))))
-                   (funcall finish)
-                   150))
-           (let ((*query-temp-file-limit-bytes* (when (eq mode :finite-quota) (* 1024 1024)))
-                 (spool (make-compact-query-row-spool 4096))
-                 (store nil))
-             (with-query-temp-files ()
-               (unwind-protect
-                    (let ((packed (spool-extended-fetch-rows
-                                   portal nil cursor spool '((:type :text)) t)))
-                      (rove:ok (query-row-spool-pathname spool))
-                      (query-row-spool-seal spool)
-                      (if (eq mode :packed)
-                          (progn
-                            (rove:ok (eql 150 packed))
-                            (rove:ok (< (query-row-spool-count spool) 30))
-                            (setf store (adopt-sealed-query-row-spool spool))
-                            (let ((reader (make-query-replay-reader
-                                           store :borrow-memory-p t :wire-text-slots '(#*10 #*1))))
-                              (unwind-protect
-                                   (progn
-                                     (rove:ok (equalp (sql-iterator-next reader) (vector narrow)))
-                                     (let ((packet (sql-iterator-next reader)))
-                                       (rove:ok (eq t (svref packet 1)))
-                                       (rove:ok (array-displacement (svref packet 0))))
-                                     (rove:ok
-                                      (loop for (row present-p) = (multiple-value-list (sql-iterator-next reader))
-                                            while present-p
-                                            thereis
+                     (funcall finish)
+                     150))
+             (let ((*query-temp-file-limit-bytes* (when (eq mode :finite-quota) (* 1024 1024)))
+                   (spool (make-compact-query-row-spool 4096))
+                   (store nil))
+               (with-query-temp-files ()
+                                      (unwind-protect
+                                           (let ((packed (spool-extended-fetch-rows
+                                                          portal nil cursor spool '((:type :text)) t)))
+                                             (rove:ok (query-row-spool-pathname spool))
+                                             (query-row-spool-seal spool)
+                                             (if (eq mode :packed)
+                                                 (progn
+                                                   (rove:ok (eql 150 packed))
+                                                   (rove:ok (< (query-row-spool-count spool) 30))
+                                                   (setf store (adopt-sealed-query-row-spool spool))
+                                                   (let ((reader (make-query-replay-reader
+                                                                  store :borrow-memory-p t :wire-text-slots '(#*10 #*1))))
+                                                     (unwind-protect
+                                                          (progn
+                                                            (rove:ok (equalp (sql-iterator-next reader) (vector narrow)))
+                                                            (let ((packet (sql-iterator-next reader)))
+                                                              (rove:ok (eq t (svref packet 1)))
+                                                              (rove:ok (array-displacement (svref packet 0))))
+                                                            (rove:ok
+                                                             (loop for (row present-p) = (multiple-value-list (sql-iterator-next reader))
+                                                                   while present-p
+                                                                     thereis
                                                                      (and (= (length row) 1) (equalp (svref row 0) (string->bytes wide))
-                                                 (array-displacement (svref row 0))))))
-                                (close-sql-iterator reader))))
-                          (progn
-                            (rove:ok (null packed))
-                            (rove:ok (= (query-row-spool-count spool) 150)))))
-                 (if store (close-query-replay-store store)
-                     (close-query-row-spool spool))))))
-      (setf (fdefinition 'exec-fetch-cursor) original))))
+                                                                          (array-displacement (svref row 0))))))
+                                                       (close-sql-iterator reader))))
+                                                 (progn
+                                                   (rove:ok (null packed))
+                                                   (rove:ok (= (query-row-spool-count spool) 150)))))
+                                        (if store (close-query-replay-store store)
+                                            (close-query-row-spool spool))))))
+        (setf (fdefinition 'exec-fetch-cursor) original))))
 
 (rove:deftest compact-ordered-runs-preserve-sequence-when-spilled
-  (let ((*query-temp-directory* (uiop:temporary-directory)))
-    (with-query-temp-files ()
-      (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 nil) (3 :int4 t))) 65536))
-             (buffer (ordered-aggregate-transition-buffer state))
-             (text (make-string 127 :element-type 'base-char :initial-element #\a))
-             (row (vector text ":" 0 0))
-             (reader nil))
-        (unwind-protect
-             (progn
-               (dotimes (index 1000)
-                 (setf (svref row 2) (mod index 3)
-                       (svref row 3) (mod index 7))
-                 (append-ordered-aggregate-row state (copy-seq row)))
-               (rove:ok (query-sort-run-buffer-runs buffer))
-               (setf reader (finish-query-sort-run-buffer buffer))
-               (rove:ok
-                (equalp (loop for key below 3 append
-                             (loop for trailing downfrom 6 to 0 append
-                                   (loop for seq below 1000
-                                         when (and (= key (mod seq 3)) (= trailing (mod seq 7)))
-                                           collect (make-query-sort-item seq nil (vector text ":" key trailing)))))
-                       (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
-                             while present collect item))
-                "The full output and stable order match after merging compact runs"))
-          (close-sql-iterator reader)
-          (close-query-sort-run-buffer buffer))
-        (rove:ok (zerop (hash-table-count (query-temp-quota-stream-paths *query-temp-quota*))))
-        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
+    (let ((*query-temp-directory* (uiop:temporary-directory)))
+      (with-query-temp-files ()
+                             (let* ((state (make-ordered-aggregate-state '(:keys ((2 :int4 nil) (3 :int4 t))) 65536))
+                                    (buffer (ordered-aggregate-transition-buffer state))
+                                    (text (make-string 127 :element-type 'base-char :initial-element #\a))
+                                    (row (vector text ":" 0 0))
+                                    (reader nil))
+                               (unwind-protect
+                                    (progn
+                                      (dotimes (index 1000)
+                                        (setf (svref row 2) (mod index 3)
+                                              (svref row 3) (mod index 7))
+                                        (append-ordered-aggregate-row state (copy-seq row)))
+                                      (rove:ok (query-sort-run-buffer-runs buffer))
+                                      (setf reader (finish-query-sort-run-buffer buffer))
+                                      (rove:ok
+                                       (equalp (loop for key below 3 append
+                                                                     (loop for trailing downfrom 6 to 0 append
+                                                                                                        (loop for seq below 1000
+                                                                                                              when (and (= key (mod seq 3)) (= trailing (mod seq 7)))
+                                                                                                                collect (make-query-sort-item seq nil (vector text ":" key trailing)))))
+                                               (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
+                                                     while present collect item))
+                                       "The full output and stable order match after merging compact runs"))
+                                 (close-sql-iterator reader)
+                                 (close-query-sort-run-buffer buffer))
+                               (rove:ok (zerop (hash-table-count (query-temp-quota-stream-paths *query-temp-quota*))))
+                               (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
 
 (rove:deftest compact-ordered-runs-preserve-mixed-int4-and-bigint-keys
-  (let ((*query-temp-directory* (uiop:temporary-directory))
-        (sort '(:keys ((2 :int4 nil) (3 :int8 t))))
-        (keys #(-9223372036854775808 9223372036854775807 1 -1 0)))
-    (with-query-temp-files ()
-      (let* ((state (make-ordered-aggregate-state sort 65536))
-             (buffer (ordered-aggregate-transition-buffer state))
-             (order (query-sort-run-buffer-order buffer))
-             (rows (loop for index below 1800
-                         collect (vector "é" ":" (mod index 3) (aref keys (mod index 5)))))
-             (reader nil))
-        (unwind-protect
-             (progn
-               (dolist (row rows) (append-ordered-aggregate-row state row))
-               (rove:ok (query-sort-run-buffer-runs buffer))
-               (rove:ok (typep (compact-sort-run-leading (query-sort-run-buffer-compact-run buffer))
-                               '(simple-array (signed-byte 64) (*))))
-               (setf reader (finish-query-sort-run-buffer buffer))
-               (rove:ok (equalp
-                         (stable-sort (loop for row in rows for index from 0
-                                            collect (make-query-sort-item index nil row))
-                                      (lambda (a b) (select-sort-item-less-p a b order)))
-                         (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
-                               while present collect item)))
-               (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*))))
-          (close-sql-iterator reader)
-          (close-query-sort-run-buffer buffer))))))
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (sort '(:keys ((2 :int4 nil) (3 :int8 t))))
+          (keys #(-9223372036854775808 9223372036854775807 1 -1 0)))
+      (with-query-temp-files ()
+                             (let* ((state (make-ordered-aggregate-state sort 65536))
+                                    (buffer (ordered-aggregate-transition-buffer state))
+                                    (order (query-sort-run-buffer-order buffer))
+                                    (rows (loop for index below 1800
+                                                collect (vector "é" ":" (mod index 3) (aref keys (mod index 5)))))
+                                    (reader nil))
+                               (unwind-protect
+                                    (progn
+                                      (dolist (row rows) (append-ordered-aggregate-row state row))
+                                      (rove:ok (query-sort-run-buffer-runs buffer))
+                                      (rove:ok (typep (compact-sort-run-leading (query-sort-run-buffer-compact-run buffer))
+                                                      '(simple-array (signed-byte 64) (*))))
+                                      (setf reader (finish-query-sort-run-buffer buffer))
+                                      (rove:ok (equalp
+                                                (stable-sort (loop for row in rows for index from 0
+                                                                   collect (make-query-sort-item index nil row))
+                                                             (lambda (a b) (select-sort-item-less-p a b order)))
+                                                (loop for (item present) = (multiple-value-list (sql-iterator-next reader))
+                                                      while present collect item)))
+                                      (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*))))
+                                 (close-sql-iterator reader)
+                                 (close-query-sort-run-buffer buffer))))))
 
 (rove:deftest string-aggregate-widens-without-copying-partial-input
-  (flet ((state ()
-           (make-aggregate-transition-state '(:kind :string-agg :type :text) 4096)))
-    (let ((value-state (state))
-          (delimiter-state (state)))
-      (append-string-aggregate-value value-state (vector "first" "🙂"))
-      (append-string-aggregate-value value-state (vector +null+ "🙂"))
-      (append-string-aggregate-value value-state (vector "second" "/"))
-      (rove:ok (typep (string-aggregate-transition-buffer value-state) 'base-string))
-      (append-string-aggregate-value value-state (vector "third🙂value" ","))
-      (append-string-aggregate-value value-state (vector "!" +null+))
-      (rove:ok (string= "first/second,third🙂value!" (string-aggregate-transition-buffer value-state)))
-      (rove:ok (not (typep (string-aggregate-transition-buffer value-state) 'base-string)))
-      (append-string-aggregate-value delimiter-state (vector "first" ","))
-      (append-string-aggregate-value delimiter-state (vector "last" "-🙂-"))
-      (rove:ok (string= "first-🙂-last" (string-aggregate-transition-buffer delimiter-state))))))
+    (flet ((state ()
+             (make-aggregate-transition-state '(:kind :string-agg :type :text) 4096)))
+      (let ((value-state (state))
+            (delimiter-state (state)))
+        (append-string-aggregate-value value-state (vector "first" "🙂"))
+        (append-string-aggregate-value value-state (vector +null+ "🙂"))
+        (append-string-aggregate-value value-state (vector "second" "/"))
+        (rove:ok (typep (string-aggregate-transition-buffer value-state) 'base-string))
+        (append-string-aggregate-value value-state (vector "third🙂value" ","))
+        (append-string-aggregate-value value-state (vector "!" +null+))
+        (rove:ok (string= "first/second,third🙂value!" (string-aggregate-transition-buffer value-state)))
+        (rove:ok (not (typep (string-aggregate-transition-buffer value-state) 'base-string)))
+        (append-string-aggregate-value delimiter-state (vector "first" ","))
+        (append-string-aggregate-value delimiter-state (vector "last" "-🙂-"))
+        (rove:ok (string= "first-🙂-last" (string-aggregate-transition-buffer delimiter-state))))))
 
 (rove:deftest short-string-aggregate-spans-preserve-growth-and-delimiters
-  (loop for type in '(:bytea :text)
-        for text-p = (eq type :text)
-        for element-type = (if text-p 'character '(unsigned-byte 8))
-        for value = (make-array 15 :element-type element-type
-                                :initial-element (if text-p #\猫 97))
-        for delimiter = (make-array 1 :element-type element-type
-                                    :initial-element (if text-p #\: 0))
-        for empty = (subseq value 0 0)
-        for large = (make-array 127 :element-type element-type
-                                :initial-element (if text-p #\月 98))
-        for state = (make-aggregate-transition-state (list :kind :string-agg :type type) 4096)
-        do (append-string-aggregate-value state (vector +null+ delimiter))
-           (append-string-aggregate-value state (vector value delimiter))
-           (dotimes (index 40)
-             (append-string-aggregate-value state (vector value delimiter)))
-           (append-string-aggregate-value state (vector empty delimiter))
-           (append-string-aggregate-value state (vector value +null+))
-           (append-string-aggregate-value state (vector large +null+))
-           (let* ((result (string-aggregate-transition-buffer state))
-                  (parts (append (list value)
-                                 (loop repeat 40 append (list delimiter value))
-                                 (list delimiter value large))))
-             (rove:ok (equalp result (apply #'concatenate 'vector parts))))))
+    (loop for type in '(:bytea :text)
+          for text-p = (eq type :text)
+          for element-type = (if text-p 'character '(unsigned-byte 8))
+          for value = (make-array 15 :element-type element-type
+                                     :initial-element (if text-p #\猫 97))
+          for delimiter = (make-array 1 :element-type element-type
+                                        :initial-element (if text-p #\: 0))
+          for empty = (subseq value 0 0)
+          for large = (make-array 127 :element-type element-type
+                                      :initial-element (if text-p #\月 98))
+          for state = (make-aggregate-transition-state (list :kind :string-agg :type type) 4096)
+          do (append-string-aggregate-value state (vector +null+ delimiter))
+             (append-string-aggregate-value state (vector value delimiter))
+             (dotimes (index 40)
+               (append-string-aggregate-value state (vector value delimiter)))
+             (append-string-aggregate-value state (vector empty delimiter))
+             (append-string-aggregate-value state (vector value +null+))
+             (append-string-aggregate-value state (vector large +null+))
+             (let* ((result (string-aggregate-transition-buffer state))
+                    (parts (append (list value)
+                                   (loop repeat 40 append (list delimiter value))
+                                   (list delimiter value large))))
+               (rove:ok (equalp result (apply #'concatenate 'vector parts))))))
 
 (rove:deftest aggregate-sort-uses-positional-argument-slots
-  (flet ((sort-spec (sql)
-           (let* ((query (first (parse-statements sql)))
-                  (call (getf (first (getf query :targets)) :expr)))
-             (multiple-value-bind (input type originals) (analyze-string-aggregate-input call nil)
-               (declare (ignore type))
-               (analyze-aggregate-sort call nil :string-agg input originals)))))
-    (let ((distinct (sort-spec
-                     "SELECT string_agg(DISTINCT 'a'::name, '/' ORDER BY 'a'::name USING > NULLS LAST)"))
-          (ordinary (sort-spec
-                     "SELECT string_agg('a', '/' ORDER BY 7 DESC, 7 ASC)")))
-      (rove:ok (equal (getf distinct :keys) '((0 :text :desc-nulls-last 950) (1 :text nil))))
-      (rove:ok (= (getf distinct :distinct-width) 2))
-      (rove:ok (null (getf distinct :order-inputs)))
-      (rove:ok (equal (getf ordinary :keys) '((2 :int4 t))))
-      (rove:ok (equal (mapcar #'second (getf ordinary :order-inputs)) '(7))))))
+    (flet ((sort-spec (sql)
+             (let* ((query (first (parse-statements sql)))
+                    (call (getf (first (getf query :targets)) :expr)))
+               (multiple-value-bind (input type originals) (analyze-string-aggregate-input call nil)
+                 (declare (ignore type))
+                 (analyze-aggregate-sort call nil :string-agg input originals)))))
+      (let ((distinct (sort-spec
+                       "SELECT string_agg(DISTINCT 'a'::name, '/' ORDER BY 'a'::name USING > NULLS LAST)"))
+            (ordinary (sort-spec
+                       "SELECT string_agg('a', '/' ORDER BY 7 DESC, 7 ASC)")))
+        (rove:ok (equal (getf distinct :keys) '((0 :text :desc-nulls-last 950) (1 :text nil))))
+        (rove:ok (= (getf distinct :distinct-width) 2))
+        (rove:ok (null (getf distinct :order-inputs)))
+        (rove:ok (equal (getf ordinary :keys) '((2 :int4 t))))
+        (rove:ok (equal (mapcar #'second (getf ordinary :order-inputs)) '(7))))))
 
 (rove:deftest aggregate-order-preserves-explicit-sort-operators
-  (let* ((query (first (parse-statements
-                       "SELECT string_agg(a, ',' ORDER BY a USING OPERATOR(pg_catalog.>) NULLS LAST, b USING <)")))
-         (call (getf (first (getf query :targets)) :expr))
-         (order (getf (cdddr call) :call-order)))
-    (rove:ok (equal (mapcar (lambda (key) (getf key :using)) order)
-                    '(("pg_catalog" ">") ("<"))))
-    (rove:ok (eq (getf (first order) :nulls) :last))))
+    (let* ((query (first (parse-statements
+                          "SELECT string_agg(a, ',' ORDER BY a USING OPERATOR(pg_catalog.>) NULLS LAST, b USING <)")))
+           (call (getf (first (getf query :targets)) :expr))
+           (order (getf (cdddr call) :call-order)))
+      (rove:ok (equal (mapcar (lambda (key) (getf key :using)) order)
+                      '(("pg_catalog" ">") ("<"))))
+      (rove:ok (eq (getf (first order) :nulls) :last))))
 
 (rove:deftest array-access-operand-mapping-preserves-fold-order
     (dolist (case '(((:array-subscript base (i j) :type :int4)
@@ -1231,11 +1231,11 @@
         (rove:ok (and condition (equal (pg-error-sqlstate condition) "0A000"))))))
 
 (rove:deftest oid-alias-assignment-context
-  (dolist (source '(:regclass :regtype :regnamespace))
-    (dolist (target '(:int4 :int8))
-      (rove:ok (sql-assignment-coercion-p source target))
-      (rove:ok (not (sql-implicit-coercion-p source target))))
-    (rove:ok (not (sql-assignment-coercion-p source :int2))))
+    (dolist (source '(:regclass :regtype :regnamespace))
+      (dolist (target '(:int4 :int8))
+        (rove:ok (sql-assignment-coercion-p source target))
+        (rove:ok (not (sql-implicit-coercion-p source target))))
+      (rove:ok (not (sql-assignment-coercion-p source :int2))))
   (dolist (edge '((:oid :oid8) (:oid8 :int8)))
     (rove:ok (apply #'sql-assignment-coercion-p edge))
     (rove:ok (not (apply #'sql-implicit-coercion-p edge))))
@@ -1250,22 +1250,34 @@
       (rove:ok (equalp (subquery-test-expected (second case)) (subquery-test-rows (first case))) (first case))))
 
 (rove:deftest ungrouped-aggregate-retains-ordered-input-values
-  (rove:ok
-   (equalp (subquery-test-expected '((3 6 "a" "a,c")))
-           (subquery-test-rows
-            "SELECT count(*),sum(d.n),min(d.v),string_agg(d.v, ',' ORDER BY d.n)
+    (rove:ok
+     (equalp (subquery-test-expected '((3 6 "a" "a,c")))
+             (subquery-test-rows
+              "SELECT count(*),sum(d.n),min(d.v),string_agg(d.v, ',' ORDER BY d.n)
              FROM (VALUES (3,'c'::text),(1,'a'::text),(2,NULL::text)) d(n,v)"))))
 
 (rove:deftest ungrouped-string-aggregates-use-current-row-arguments
-  (rove:ok
-   (equalp (subquery-test-expected '(("ab:c" "a/b!c" "a,b,c")))
-           (subquery-test-rows
-            "SELECT string_agg(v, sep), string_agg(v, alt),
+    (rove:ok
+     (equalp (subquery-test-expected '(("ab:c" "a/b!c" "a,b,c")))
+             (subquery-test-rows
+              "SELECT string_agg(v, sep), string_agg(v, alt),
                     string_agg(v, ',' ORDER BY n)
              FROM (VALUES (1,'a'::text,'?'::text,'?'::text),
                           (2,NULL::text,'-'::text,'-'::text),
                           (3,'b'::text,NULL::text,'/'::text),
                           (4,'c'::text,':'::text,'!'::text)) d(n,v,sep,alt)"))))
+
+(rove:deftest ungrouped-ordered-string-aggregate-preserves-filter-and-row-arguments
+    (rove:ok
+     (equalp (subquery-test-expected '(("b:a!c")))
+             (subquery-test-rows
+              "SELECT string_agg(v, sep ORDER BY n) FILTER (WHERE keep)
+             FROM (VALUES (3000000000::bigint,'a'::text,':'::text,true),
+                          (1000000000,'reject','?',false),
+                          (2000000000,'b','/',true),
+                          (5000000000,'reject','?',NULL::boolean),
+                          (2500000000,NULL::text,'-',true),
+                          (4000000000,'c','!',true)) d(n,v,sep,keep)"))))
 
 (rove:deftest basic-aggregate-exact-average
     (dolist (case '(("SELECT avg(d.x)::text FROM (SELECT 1 AS x UNION ALL SELECT 0 UNION ALL SELECT 0) d" "0.33333333333333333333")
@@ -2768,7 +2780,7 @@
                              zone (* 86400 (sql-tz-days-from-civil year month 15)))))))))
 
 (rove:deftest standalone-posix-timezone-rules
-  (rove:ok (equal (sql-parse-tzif-footer "+05:30" t) '(-19800)))
+    (rove:ok (equal (sql-parse-tzif-footer "+05:30" t) '(-19800)))
   (rove:ok (equal (sql-parse-tzif-footer "EAST-5:45" t) '(20700)))
   (rove:ok (equal (sql-parse-tzif-footer "STD5DST" t)
                   (sql-parse-tzif-footer "STD5DST,M3.2.0,M11.1.0" t)))
@@ -2780,14 +2792,14 @@
   (rove:ok (null (ignore-errors (sql-parse-tzif-footer "-0530" t)))))
 
 (rove:deftest timezone-directory-selection
-  (let* ((installed (uiop:temporary-directory))
-         (override (asdf:system-source-directory "pg"))
-         (missing (merge-pathnames "pg/nonexistent-tzdir/" override)))
-    (rove:ok (equal (sql-select-timezone-directory nil installed) (truename installed)))
-    (rove:ok (equal (sql-select-timezone-directory (namestring override) installed)
-                    (truename override)))
-    (rove:ok (equal (sql-select-timezone-directory "" missing) #p"/usr/share/zoneinfo/"))
-    (rove:ok (null (ignore-errors (sql-select-timezone-directory (namestring missing) installed))))))
+    (let* ((installed (uiop:temporary-directory))
+           (override (asdf:system-source-directory "pg"))
+           (missing (merge-pathnames "pg/nonexistent-tzdir/" override)))
+      (rove:ok (equal (sql-select-timezone-directory nil installed) (truename installed)))
+      (rove:ok (equal (sql-select-timezone-directory (namestring override) installed)
+                      (truename override)))
+      (rove:ok (equal (sql-select-timezone-directory "" missing) #p"/usr/share/zoneinfo/"))
+      (rove:ok (null (ignore-errors (sql-select-timezone-directory (namestring missing) installed))))))
 
 (cl-spec:defproperty iso-interval-hours-retain-value
     ((hours (range integer -100000 100000)))
@@ -2943,26 +2955,26 @@
       (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
 (rove:deftest grouped-aggregate-filter-transition-input
-  (let* ((filter '(:col 1 :type :bool))
-         (descriptors (list (list :kind :count :aggregate-filter filter)
-                            (list :kind :array-agg :type :int4-array
-                                  :input '(:col 2 :type :int4)
-                                  :aggregate-filter filter)))
-         (scratch (make-array 2 :initial-element +null+))
-         (states (make-aggregate-transition-states descriptors)))
-    (unwind-protect
-         (progn
-           ;; These rejected rows have no argument column to evaluate.
-           (dolist (row (list (vector nil) (vector +null+)
-                              (vector t +null+) (vector t 42)))
-             (let* ((inputs (aggregate-input-row row nil descriptors scratch))
-                    (encoded (with-output-to-string (stream)
-                               (query-spill-write-value stream inputs)))
-                    (decoded (with-input-from-string (stream encoded)
-                               (query-spill-decode (read stream)))))
-               (step-aggregate-transition-states states descriptors decoded 0)))
-           (let ((result (aggregate-transition-results states descriptors)))
-             (rove:ok (= (aref result 0) 2))
-             (rove:ok (equalp (sql-array-elements (aref result 1))
-                              (vector +null+ 42)))))
-      (close-aggregate-transition-states states))))
+    (let* ((filter '(:col 1 :type :bool))
+           (descriptors (list (list :kind :count :aggregate-filter filter)
+                              (list :kind :array-agg :type :int4-array
+                                    :input '(:col 2 :type :int4)
+                                    :aggregate-filter filter)))
+           (scratch (make-array 2 :initial-element +null+))
+           (states (make-aggregate-transition-states descriptors)))
+      (unwind-protect
+           (progn
+             ;; These rejected rows have no argument column to evaluate.
+             (dolist (row (list (vector nil) (vector +null+)
+                                (vector t +null+) (vector t 42)))
+               (let* ((inputs (aggregate-input-row row nil descriptors scratch))
+                      (encoded (with-output-to-string (stream)
+                                 (query-spill-write-value stream inputs)))
+                      (decoded (with-input-from-string (stream encoded)
+                                 (query-spill-decode (read stream)))))
+                 (step-aggregate-transition-states states descriptors decoded 0)))
+             (let ((result (aggregate-transition-results states descriptors)))
+               (rove:ok (= (aref result 0) 2))
+               (rove:ok (equalp (sql-array-elements (aref result 1))
+                                (vector +null+ 42)))))
+        (close-aggregate-transition-states states))))

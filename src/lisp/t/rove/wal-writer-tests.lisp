@@ -287,6 +287,43 @@
               (wal-input-validation-error () t))))
          (rove:ok (eq :continue (primary-wal-writer-step writer)))))))
 
+#+linux
+(rove:deftest primary-writer-clog-reset-materializes-deferred-toast-pages
+    (call-with-writer-clog-reset-test
+     (lambda (writer)
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*smgr-deferred-page-owner* nil)
+              (node 7313)
+              (incarnation *wal-storage-incarnation*)
+              (original (page-init (make-page))))
+         (ensure-directories-exist (merge-pathnames "base/" *pgdata*))
+         (unwind-protect
+              (progn
+                (page-add-item original (make-array 20 :element-type '(unsigned-byte 8)
+                                                       :initial-element 17))
+                (wal-stamp-page original 301 node 0)
+                (smgr-create node)
+                (smgr-write node 0 original)
+                (let* ((owner (smgr-begin-deferred-pages node incarnation))
+                       (*smgr-deferred-write-owner* owner)
+                       (pruned (copy-seq original)))
+                  (page-mark-dead pruned 1)
+                  (page-compact pruned)
+                  (wal-stamp-page pruned 302 node 0)
+                  (smgr-write node 0 pruned)
+                  (rove:ok (equalp (smgr-read node 0) original))
+                  (clog-reset)
+                  (rove:ok (not (eq incarnation *wal-storage-incarnation*)))
+                  (rove:ok (eq *wal-storage-incarnation*
+                               (wal-writer-epoch-incarnation (primary-wal-writer-epoch writer))))
+                  (rove:ok (null *smgr-deferred-page-owner*))
+                  (rove:ok (equalp (smgr-read node 0) pruned))
+                  (let ((new-owner (smgr-begin-deferred-pages node *wal-storage-incarnation*)))
+                    (smgr-finish-deferred-pages owner)
+                    (rove:ok (eq new-owner *smgr-deferred-page-owner*))
+                    (smgr-finish-deferred-pages new-owner))))
+           (smgr-close-all))))))
+
 (rove:deftest primary-writer-clog-reset-preserves-a-later-stop-request
     (call-with-writer-clog-reset-test
      (lambda (writer)

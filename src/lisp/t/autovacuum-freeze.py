@@ -2184,6 +2184,66 @@ def verify_multi_batch_vacuum_recovery(fixture):
         shutil.rmtree(server.root)
 
 
+def verify_deferred_toast_vacuum_recovery(fixture, point):
+    """Crash with a durable TOAST prune still absent from its home file."""
+    server = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
+    expected_page = server.data / "pg_wal/test-deferred-toast-page"
+    try:
+        server.start()
+        with contextlib.closing(fixture["Connection"](server.port)) as writer:
+            writer.query("CREATE TABLE deferred_toast (id integer PRIMARY KEY, payload text)")
+            writer.query("ALTER TABLE deferred_toast ALTER COLUMN payload SET STORAGE EXTERNAL")
+            payload = "x" * 7168
+            writer.query(f"INSERT INTO deferred_toast SELECT i, '{payload}'::text FROM generate_series(1, 1000) i")
+            writer.query("DELETE FROM deferred_toast WHERE id <= 500")
+            writer.query("CHECKPOINT")
+            node = int(writer.query(
+                "SELECT t.relfilenode FROM pg_catalog.pg_class p JOIN pg_catalog.pg_class t "
+                "ON t.oid = p.reltoastrelid WHERE p.oid = 'deferred_toast'::regclass"
+            )[0][0])
+        server.control(f"""(let ((pause (symbol-function 'pg::wal-test-pause)))
+          (setf (symbol-function 'pg::wal-test-pause)
+                (lambda (current &rest options)
+                  (if (eq current :{point})
+                      (let ((entry
+                              (sb-thread:with-mutex (pg::*smgr-lock*)
+                                (let ((owner (pg::smgr-deferred-relation-owner {node} :main)))
+                                  (when owner
+                                    (loop for block being the hash-keys of (pg::smgr-deferred-page-owner-prefixes owner)
+                                          using (hash-value prefix)
+                                          return (cons block (copy-seq prefix))))))))
+                        (when entry
+                          (let* ((block (car entry)) (prefix (cdr entry))
+                                 (expected (pg::smgr-restore-deferred-page prefix (pg::make-page))))
+                            (assert (not (equalp expected (pg::smgr-read {node} block))))
+                            (assert (equalp expected (pg::wal-buffer-read {node} block)))
+                            (pg::with-buf-read-page (page {node} block)
+                              (assert (equalp expected page)))
+                            (with-open-file (stream (merge-pathnames "test-deferred-toast-page"
+                                                                     (pg::wal-directory))
+                                                   :direction :output :if-exists :supersede)
+                              (format stream "~d ~{{~d~^ ~}}~%" block (coerce prefix 'list)))
+                            (apply pause current options))))
+                      (apply pause current options)))))""")
+        crash_vacuum(fixture, server, "deferred_toast", point, freeze=True)
+        block, *prefix = map(int, expected_page.read_text().split())
+        assert 24 <= len(prefix) <= 128
+        prefix_literal = " ".join(map(str, prefix))
+        recovered = server.control(f"""(let ((page (pg::smgr-read {node} {block})))
+          (assert (equal (coerce (subseq page 0 {len(prefix)}) 'list) '({prefix_literal})))
+          (assert (every #'zerop (subseq page {len(prefix)})))
+          :deferred-page-replayed)""")
+        assert ":DEFERRED-PAGE-REPLAYED" in recovered.splitlines(), recovered
+        with contextlib.closing(fixture["Connection"](server.port)) as reader:
+            survivors = [[str(i)] for i in range(501, 1001)]
+            assert reader.query("SELECT id FROM deferred_toast ORDER BY id") == survivors
+            reader.query("VACUUM FREEZE deferred_toast")
+            assert reader.query("SELECT id FROM deferred_toast WHERE length(payload) = 7168 ORDER BY id") == survivors
+    finally:
+        server.stop()
+        shutil.rmtree(server.root)
+
+
 def verify_vacuum_pressure_publication(fixture):
     server = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
     table = table_form("pressure_reap")
@@ -3119,6 +3179,9 @@ def main():
     verify_indexed_visibility_reap(fixture, compact=True)
     verify_indexed_visibility_reap(fixture, compact=True, before_terminal=True)
     verify_multi_batch_vacuum_recovery(fixture)
+    if os.uname().sysname == "Linux":
+        for point in ("after-vacuum-dead-tids", "after-vacuum-indexes-before-reuse"):
+            verify_deferred_toast_vacuum_recovery(fixture, point)
     verify_vacuum_pressure_publication(fixture)
     verify_vacuum_clean_page_retry(fixture)
     verify_network_index_vacuum_replay(fixture)

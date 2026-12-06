@@ -284,10 +284,12 @@ The enclosing scan can share terminal transaction statuses across pages."
          (= (aref page (+ start +heap-tuple-hoff-off+)) header)
          (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
 
-(defun make-canonical-heap-row-reader (columns wire-text-slots &key destination varlena-only-p)
+(defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p)
   "Prepare a reader for canonical fixed rows or a final plain varlena.
-Return NIL on other layouts. Payloads own their bytes after the scan
-releases the source page. DESTINATION, if supplied, is reused for each row."
+Return NIL on other layouts. The varlena path expects a simple octet vector.
+Payloads own their bytes after the scan releases the source page.
+The caller supplies the current destination on each read to allow row ownership
+to transfer to a consumer between reads. A NIL destination allocates the row."
   (let* ((count (length columns))
          (slot (1- count))
          (type (when (>= slot 0) (pg-column-type (aref columns slot))))
@@ -297,12 +299,15 @@ releases the source page. DESTINATION, if supplied, is reused for each row."
                       (make-fixed-heap-row-layout (if varlena-type (subseq columns 0 slot) columns)))))
     (when layout
       (if (not varlena-type)
-          (lambda (page start limit infomask)
+          (lambda (page start limit infomask destination)
             (decode-fixed-heap-row page start limit infomask layout destination))
           (let ((alignment (heap-varlena-alignment varlena-type))
                 (wire-text-p (member slot wire-text-slots)))
-            (lambda (page start limit infomask)
-              (when (canonical-inline-heap-row-p page start limit infomask count)
+            (lambda (page start limit infomask destination)
+              (declare (optimize (speed 3)))
+              (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+                         (typep start 'fixnum) (typep limit 'fixnum)
+                         (canonical-inline-heap-row-p page start limit infomask count))
                 (let ((cursor (+ start (car layout))))
                   (unless (and (< cursor limit) (not (zerop (aref page cursor))))
                     (setf cursor (+ start (align-up (car layout) alignment))))
@@ -586,7 +591,8 @@ Return the row, presence, compression provenance, and possible external values."
                                            t)))))
                          (progn
                            (when (and canonical-reader (not wire-text-slots) (not only-slot))
-                             (let ((row (funcall canonical-reader page offset (+ offset length) infomask)))
+                             (let ((row (funcall canonical-reader page offset (+ offset length)
+                                                 infomask (car scratch))))
                                (when row (return (values row t)))))
                            (case values-mode
                              (:int4
@@ -727,17 +733,17 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots)
   "Read TIDs against SNAPSHOT, retaining at most one immutable heap page."
   (let* ((tids (make-select-index-tid-iterator table path environment))
-        (presence (vector (ensure-select-source-identity relation)))
-        (placement (make-select-scan-row-placement relations relation))
-        (node (pg-class-relfilenode table))
-        (columns (pg-class-columns table))
-        (canonical-reader (unless capture-p
+         (presence (vector (ensure-select-source-identity relation)))
+         (placement (make-select-scan-row-placement relations relation))
+         (node (pg-class-relfilenode table))
+         (columns (pg-class-columns table))
+         (canonical-reader (unless capture-p
                              (make-canonical-heap-row-reader columns wire-text-slots)))
-        (handle (make-buf-page-handle))
-        (cached-block nil)
-        (visible-row nil)
-        (page-acquisitions 0)
-        (terminal-status-cache nil))
+         (handle (make-buf-page-handle))
+         (cached-block nil)
+         (visible-row nil)
+         (page-acquisitions 0)
+         (terminal-status-cache nil))
     (make-sql-iterator
      (lambda ()
        (loop
@@ -771,7 +777,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                      (when visible-p
                        (let* ((limit (+ offset length))
                               (canonical-row (and canonical-reader
-                                                  (funcall canonical-reader page offset limit infomask))))
+                                                  (funcall canonical-reader page offset limit infomask nil))))
                          (multiple-value-bind (row origins)
                              (if canonical-row
                                  (values canonical-row nil)
@@ -803,7 +809,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
          (make-fixed-uuid-page-predicate fixed-layout filter-slot span-compare))))))
 
 (defun select-scan-values-mode (table columns demand filter-slot
-                                  count-only-p toast-count-p key-slot)
+                                count-only-p toast-count-p key-slot)
   "Choose a decoder for scans that need neither origins nor TOAST slice context."
   (cond ((single-int4-scan-layout-p columns) :int4)
         ((and count-only-p toast-count-p (pg-class-toast table)
@@ -889,7 +895,7 @@ so scanning a larger relation does not evict an otherwise useful cache."
          (canonical-reader
            (when (and (eq (first node) :seq-scan) (not accept-value)
                       (not capture-p) (not source) (not demand) (not slice-plan))
-             (make-canonical-heap-row-reader columns nil :destination (car scratch) :varlena-only-p t)))
+             (make-canonical-heap-row-reader columns nil :varlena-only-p t)))
          (page-predicate (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                           pattern-slot span-compare (cdr scratch)))
          (key-projection
@@ -919,9 +925,9 @@ so scanning a larger relation does not evict an otherwise useful cache."
          (setf initialized t)
          (if source (setf rows (funcall source))
              (setf nblocks (buf-nblocks (pg-class-relfilenode table))
-                    scan-page (make-sequential-scan-page nblocks)
-                    terminal-status-cache (when (> nblocks 1)
-                                            (make-clog-terminal-status-cache)))))
+                   scan-page (make-sequential-scan-page nblocks)
+                   terminal-status-cache (when (> nblocks 1)
+                                           (make-clog-terminal-status-cache)))))
        (loop
          (when rows
            (check-for-interrupts)
@@ -936,7 +942,7 @@ so scanning a larger relation does not evict an otherwise useful cache."
                                  t nil nil presence)))
                (let* ((*datum-origin-capture* capture-p)
                       (toast-context (and slice-plan
-                                           (select-row-toast-slice-context slice-plan table values snapshot))))
+                                          (select-row-toast-slice-context slice-plan table values snapshot))))
                  (multiple-value-bind (row origins)
                      (materialize-select-row table values snapshot physical-compressed :demand demand)
                    (multiple-value-bind (projected-row projected-origins)
@@ -973,7 +979,7 @@ so scanning a larger relation does not evict an otherwise useful cache."
            (unless remaining (return (values nil nil)))
            (let ((arm (pop remaining)))
              (setf coercions (first arm)
-                    arm-index (when tagged-p (if remaining 0 1))
+                   arm-index (when tagged-p (if remaining 0 1))
                    input (make-physical-plan-iterator (second arm) relations))))
          (multiple-value-bind (row present origins toast presence) (sql-iterator-next input)
            (declare (ignore toast))
@@ -1180,8 +1186,8 @@ separate projection. Closing the result closes the sort and its source."
              (source (make-mapping-sql-iterator
                       (make-physical-plan-iterator (third set-node) relations) transform))
              (sorted (make-select-sort-iterator source order :metadata metadata
-                                               :sorted-item-consumer sorted-item-consumer
-                                                :distinct-node distinct-node :sort-node node))
+                                                             :sorted-item-consumer sorted-item-consumer
+                                                             :distinct-node distinct-node :sort-node node))
              (input
                (make-mapping-sql-iterator
                 sorted
@@ -1816,7 +1822,7 @@ separate projection. Closing the result closes the sort and its source."
      (lambda () (close-sql-iterator winners)))))
 
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch raw-projection-p
-                                             memory-limit sorted-item-consumer distinct-node sort-node)
+                                                memory-limit sorted-item-consumer distinct-node sort-node)
   "Prepare the sort on the first pull and return one sorted row per call.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
@@ -1845,28 +1851,28 @@ owner, the iterator creates one and closes it after the reader and input."
          (prepare
            (lambda ()
              (when hash-p
-                (setf hash-input (make-distinct-on-hash-input input input-order distinct-node)))
-              (if (and hash-p (null order))
-                  (setf reader
-                        (make-sql-iterator
-                         (lambda ()
-                           (multiple-value-bind (row present origins context presence)
-                               (sql-iterator-next hash-input)
-                             (declare (ignore context))
-                             (when present
-                               (values (make-query-sort-item-with-metadata
-                                        0 #() row (datum-origins-for-spill origins) presence)
-                                       t))))))
-                  (multiple-value-bind (sorted method)
-                      (call-with-query-sort-arena
-                       (lambda (arena)
-                         (prepare-select-sort (or hash-input input) order arena limit
-                                              projected-only-p scratch memory-limit
-                                              (lambda (iterator) (setf reader iterator)))))
-                    (setf reader sorted)
-                    (when metadata
-                      (pushnew method (plan-node-metadata-sort-methods metadata)))
-                    (close-sql-iterator (or hash-input input))))))
+               (setf hash-input (make-distinct-on-hash-input input input-order distinct-node)))
+             (if (and hash-p (null order))
+                 (setf reader
+                       (make-sql-iterator
+                        (lambda ()
+                          (multiple-value-bind (row present origins context presence)
+                              (sql-iterator-next hash-input)
+                            (declare (ignore context))
+                            (when present
+                              (values (make-query-sort-item-with-metadata
+                                       0 #() row (datum-origins-for-spill origins) presence)
+                                      t))))))
+                 (multiple-value-bind (sorted method)
+                     (call-with-query-sort-arena
+                      (lambda (arena)
+                        (prepare-select-sort (or hash-input input) order arena limit
+                                             projected-only-p scratch memory-limit
+                                             (lambda (iterator) (setf reader iterator)))))
+                   (setf reader sorted)
+                   (when metadata
+                     (pushnew method (plan-node-metadata-sort-methods metadata)))
+                   (close-sql-iterator (or hash-input input))))))
          (counted-reader
            (when (and distinct-node (or (not hash-p) order) *query-plan-instrumentation-p*)
              (instrument-physical-plan-iterator
@@ -1882,46 +1888,46 @@ owner, the iterator creates one and closes it after the reader and input."
              (let ((*datum-origin-capture* capture-p))
                (unless (or counted-reader reader) (funcall prepare))
                (loop
-                (multiple-value-bind (item present) (sql-iterator-next (or counted-reader reader))
-                  (unless present (return))
-                  (when (or (null accept-item-p) (funcall accept-item-p item))
-                    (when sorted-item-consumer (funcall sorted-item-consumer item order))
-                    (when remaining (decf remaining))
-                    (return
-                      (values (cond (hash-p (cdr (query-sort-item-row item)))
+                 (multiple-value-bind (item present) (sql-iterator-next (or counted-reader reader))
+                   (unless present (return))
+                   (when (or (null accept-item-p) (funcall accept-item-p item))
+                     (when sorted-item-consumer (funcall sorted-item-consumer item order))
+                     (when remaining (decf remaining))
+                     (return
+                       (values (cond (hash-p (cdr (query-sort-item-row item)))
                                      ((and projected-only-p (not raw-projection-p))
                                       (cons (query-sort-item-row item) nil))
                                      (t (query-sort-item-row item)))
-                              t (and capture-p (not projected-only-p)
-                                     (datum-origins-from-spill (query-sort-item-with-metadata-origins item)))
-                              nil (unless projected-only-p
-                                    (query-sort-item-with-metadata-presence item)))))))))))
+                               t (and capture-p (not projected-only-p)
+                                      (datum-origins-from-spill (query-sort-item-with-metadata-origins item)))
+                               nil (unless projected-only-p
+                                     (query-sort-item-with-metadata-presence item)))))))))))
     (let ((output
             (make-sql-iterator
-              (lambda ()
-                (unless limit-checked
-                  (when limit (check-select-limit limit))
-                  (setf limit-checked t))
-                (unless (eql remaining 0)
-                  (unless owner
-                    (setf owner *query-temp-cleanup-owner*)
-                    (unless owner
-                      (setf owner (make-query-temp-scope-owner
-                                   (or *query-temp-quota* (backend-query-temp-quota *backend*)))
-                            private-owner-p t
-                            (query-temp-cleanup-owner-temporary-directory owner) *query-temp-directory*)))
-                  (call-with-query-temp-owner owner pull)))
-              (lambda ()
-                (unwind-protect
-                     (if owner
-                         (unwind-protect
-                              (call-with-query-temp-owner
-                               owner (lambda ()
-                                       (unwind-protect (close-sql-iterator (or counted-reader reader))
-                                         (close-sql-iterator hash-input))) nil)
-                           (when private-owner-p (close-query-temp-owner owner)))
-                         (close-sql-iterator counted-reader))
-                  (close-sql-iterator input))))))
+             (lambda ()
+               (unless limit-checked
+                 (when limit (check-select-limit limit))
+                 (setf limit-checked t))
+               (unless (eql remaining 0)
+                 (unless owner
+                   (setf owner *query-temp-cleanup-owner*)
+                   (unless owner
+                     (setf owner (make-query-temp-scope-owner
+                                  (or *query-temp-quota* (backend-query-temp-quota *backend*)))
+                           private-owner-p t
+                           (query-temp-cleanup-owner-temporary-directory owner) *query-temp-directory*)))
+                 (call-with-query-temp-owner owner pull)))
+             (lambda ()
+               (unwind-protect
+                    (if owner
+                        (unwind-protect
+                             (call-with-query-temp-owner
+                              owner (lambda ()
+                                      (unwind-protect (close-sql-iterator (or counted-reader reader))
+                                        (close-sql-iterator hash-input))) nil)
+                          (when private-owner-p (close-query-temp-owner owner)))
+                        (close-sql-iterator counted-reader))
+                 (close-sql-iterator input))))))
       (cond (hash-p output)
             (distinct-node (instrument-physical-plan-iterator distinct-node output))
             (sort-node (instrument-physical-plan-iterator sort-node output))
@@ -1995,8 +2001,8 @@ Stored routines still resolve their descriptor for every invocation."
 SCAN-POLLS-P means INPUT checks for interrupts during each pull."
   (let ((done nil)
         (evaluate-input (or (prepare-sum-routine-column-reader expression)
-                             (prepare-sum-length-column-reader expression)
-                              (prepare-sum-integer-expression-reader expression))))
+                            (prepare-sum-length-column-reader expression)
+                            (prepare-sum-integer-expression-reader expression))))
     (labels ((read-value (input-polls-p)
                (multiple-value-bind (row present origins toast-context presence)
                    (if input-polls-p
@@ -2016,14 +2022,14 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
            ;; Check before the input initializes.
            (multiple-value-bind (value present) (read-value nil)
              (with-query-temp-files ()
-               (let ((state (make-sum-transition :type type)))
-                 (loop while present
-                       do (setf (sum-transition-value state)
-                                (sum-aggregate-transition (sum-transition-value state) value type))
-                          (multiple-value-setq (value present) (read-value scan-polls-p)))
-                 (setf done t)
-                 (values (vector (scalar-aggregate-transition-result state))
-                         t (and *datum-origin-capture* (vector nil))))))))
+                                    (let ((state (make-sum-transition :type type)))
+                                      (loop while present
+                                            do (setf (sum-transition-value state)
+                                                     (sum-aggregate-transition (sum-transition-value state) value type))
+                                               (multiple-value-setq (value present) (read-value scan-polls-p)))
+                                      (setf done t)
+                                      (values (vector (scalar-aggregate-transition-result state))
+                                              t (and *datum-origin-capture* (vector nil))))))))
        (lambda () (close-sql-iterator input))))))
 
 (defun ungrouped-sum-descriptor (groups descriptors)
@@ -2136,19 +2142,19 @@ The private argument pairs are reused because stepping copies their contents."
        (unless done
          (setf done t)
          (with-query-temp-files ()
-           (let ((states nil))
-             (unwind-protect
-                  (progn
-                    (setf states (make-aggregate-transition-states descriptors))
-                    (loop
-                      (multiple-value-bind (row present) (sql-iterator-next input)
-                        (unless present (return))
-                        (dotimes (index (length pairs))
-                          (let ((pair (svref pairs index)))
-                            (setf (svref pair 0) (aref row (svref slots index)))
-                            (append-string-aggregate-value (svref states index) pair)))))
-                    (values (aggregate-transition-results states descriptors t #()) t nil))
-               (close-aggregate-transition-states states))))))
+                                (let ((states nil))
+                                  (unwind-protect
+                                       (progn
+                                         (setf states (make-aggregate-transition-states descriptors))
+                                         (loop
+                                           (multiple-value-bind (row present) (sql-iterator-next input)
+                                             (unless present (return))
+                                             (dotimes (index (length pairs))
+                                               (let ((pair (svref pairs index)))
+                                                 (setf (svref pair 0) (aref row (svref slots index)))
+                                                 (append-string-aggregate-value (svref states index) pair)))))
+                                         (values (aggregate-transition-results states descriptors t #()) t nil))
+                                    (close-aggregate-transition-states states))))))
      (lambda () (close-sql-iterator input)))))
 
 (defun make-sorted-aggregate-iterator (input group-keys descriptors &optional scan-polls-p)
@@ -2174,27 +2180,33 @@ including when finalization or input evaluation fails."
   (let* ((width (length group-keys))
          (keys (loop for key in group-keys for position from 1
                      collect (annotate-expression-collation
-                                (list :col position :type (expr-type key) :typmod (expr-typmod key))
-                                (expr-collation key) nil)))
+                              (list :col position :type (expr-type key) :typmod (expr-typmod key))
+                              (expr-collation key) nil)))
          (missing-collation-p
            (some (lambda (descriptor)
                    (loop for (nil type nil collation) in (getf (getf descriptor :aggregate-sort) :keys)
-                         thereis (missing-scalar-sort-collation-p type collation)))
+                           thereis (missing-scalar-sort-collation-p type collation)))
                  descriptors))
          (tracks-transition-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
          ;; Ungrouped transitions consume the row before pulling another.
          (scratch-row (unless keys (cons nil (make-array (length descriptors)
                                                          :initial-element +null+))))
          (order-readers (bind-aggregate-order-readers descriptors))
+         (read-string-input (when scratch-row
+                              (bind-ungrouped-ordered-string-input descriptors order-readers)))
          (evaluated (make-mapping-sql-iterator
                      input
                      (lambda (row)
                        (when missing-collation-p
                          (report-indeterminate-comparison-collation "<"))
-                       (multiple-value-bind (values origins)
-                           (aggregate-input-row row group-keys descriptors
-                                                 (cdr scratch-row) order-readers)
-                         (values (or scratch-row (cons nil values)) t origins)))))
+                       (if (and read-string-input (not *datum-origin-capture*))
+                           (progn
+                             (setf (svref (cdr scratch-row) 0) (funcall read-string-input row))
+                             (values scratch-row t nil))
+                           (multiple-value-bind (values origins)
+                               (aggregate-input-row row group-keys descriptors
+                                                    (cdr scratch-row) order-readers)
+                             (values (or scratch-row (cons nil values)) t origins))))))
          (ordered (if keys
                       (make-select-sort-iterator evaluated (mapcar (lambda (key) (cons key nil)) keys))
                       evaluated))
@@ -2224,7 +2236,12 @@ including when finalization or input evaluation fails."
                                                    do (when (and tracks-transition-origins-p *datum-origin-capture*)
                                                         (step-aggregate-transition-origins
                                                          states descriptors pending pending-origins transition-origins width))
-                                                      (step-aggregate-transition-states states descriptors pending width)
+                                                      ;; STRING_AGG sorts accepted rows even when the argument is NULL.
+                                                      (if (and read-string-input (not *datum-origin-capture*))
+                                                          (let ((value (svref pending 0)))
+                                                            (unless (eq value :aggregate-filter-rejected)
+                                                              (append-ordered-aggregate-row (svref states 0) value)))
+                                                          (step-aggregate-transition-states states descriptors pending width))
                                                       (multiple-value-bind (row present origins) (sql-iterator-next ordered)
                                                         (setf pending (and present (cdr row)) pending-origins origins))
                                                    until (and pending keys (not (grouping-rows-equal-p keys group pending))))
@@ -2414,7 +2431,7 @@ also closes the active child and input, then removes its remaining files."
                  do (multiple-value-bind (row present row-origins) (sql-iterator-next groups)
                       (unless present (return-from next-row nil))
                       (setf remaining (set-operation-output-count kind (aref row width)
-                                                                 (aref row (1+ width))))
+                                                                  (aref row (1+ width))))
                       (when (plusp remaining)
                         (let ((values (subseq row 0 width)))
                           (setf result (cons values values)
@@ -2766,7 +2783,7 @@ Check the first byte before loading words, which skip shared UUID prefixes."
              (arguments (third expression)))
         (when (and (eq (first expression) :func) (string= (second expression) "substring")
                    (null (getf (cdddr expression) :routine-signature))
-                    (null (getf (cdddr expression) :indeterminate-collation-p))
+                   (null (getf (cdddr expression) :indeterminate-collation-p))
                    (null (getf (cdddr expression) :variadic))
                    (= (length arguments) 2)
                    (eq (expr-type (first arguments)) :text)
@@ -2920,7 +2937,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                 (if (and (satisfy-index-order
                           table proof order nil
                           (index-range-comparisons
-                            (append (where-conjuncts (select-scan-path-qual path)) filter-conjuncts) 0))
+                           (append (where-conjuncts (select-scan-path-qual path)) filter-conjuncts) 0))
                          (eql (select-index-range-backward-p (select-scan-path-range proof))
                               (select-index-range-backward-p range)))
                     (mapcar (lambda (descriptor)
@@ -3038,9 +3055,9 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
          (when set-node
            (return-from %make-physical-plan-iterator
              (make-sorted-project-set-iterator node child set-node width calls relations metadata
-                                                sorted-item-consumer distinct-node))))
+                                               sorted-item-consumer distinct-node))))
        (let* ((deferred (unless (and distinct-node (eql (fourth distinct-node) 0))
-                           (sort-projection-deferred-slots node child)))
+                          (sort-projection-deferred-slots node child)))
               (*query-sort-project* (and deferred (cons child deferred)))
               (bounded-p (eq (first node) :top-n)))
          (multiple-value-bind (input scratch)
@@ -3053,7 +3070,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                           :metadata metadata :sorted-item-consumer sorted-item-consumer
                           :distinct-node distinct-node :sort-node node
                           :projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
-                                              (eq (or distinct-node node) *select-terminal-sort-node*)
+                                                 (eq (or distinct-node node) *select-terminal-sort-node*)
                                                  (eq (first node) :sort)
                                                  (null deferred)
                                                  (not *datum-origin-capture*)))))

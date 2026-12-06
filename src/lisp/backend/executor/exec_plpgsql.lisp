@@ -190,10 +190,10 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
               (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*))
          (let* ((entry (assoc syntax (cdr *plpgsql-loop-expressions*) :test #'eq))
                 (evaluator (if entry
-                          (cdr entry)
-                          (let ((evaluator (prepare-plpgsql-integer-expression syntax boolean-p)))
-                            (push (cons syntax evaluator) (cdr *plpgsql-loop-expressions*))
-                            evaluator))))
+                               (cdr entry)
+                               (let ((evaluator (prepare-plpgsql-integer-expression syntax boolean-p)))
+                                 (push (cons syntax evaluator) (cdr *plpgsql-loop-expressions*))
+                                 evaluator))))
            (when evaluator
              (return-from eval-plpgsql-expression (funcall evaluator)))))
         (*plpgsql-routine*
@@ -554,9 +554,9 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
           ((zerop count)
            (when strict-p (ereport "P0002" "query returned no rows")))
           (t (map-query-row-spool spool (lambda (values index)
-                                        (declare (ignore index))
-                                        (setf row values)
-                                        :stop))))
+                                          (declare (ignore index))
+                                          (setf row values)
+                                          :stop))))
     (assign-plpgsql-select-row variables row targets)))
 
 (defun execute-plpgsql-dml (ast)
@@ -573,11 +573,11 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                          (declare (ignore tag))
                          (assign-plpgsql-dml-returning spool targets count variables (getf ast :strict)))))
            (count (nth-value 1
-                    (call-with-plpgsql-statement-snapshot
-                     (lambda ()
-                       (call-with-routine-dml-returning
-                        (scalar-routine-dml-executor statement) statement
-                        :receiver receiver :retained-rows (if variables 1 0)))))))
+                             (call-with-plpgsql-statement-snapshot
+                              (lambda ()
+                                (call-with-routine-dml-returning
+                                 (scalar-routine-dml-executor statement) statement
+                                 :receiver receiver :retained-rows (if variables 1 0)))))))
       (unless variables
         (setf (plpgsql-variable-value *plpgsql-found-variable*) (plusp count))))))
 
@@ -873,24 +873,24 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
          (found nil))
     (unless (plusp step)
       (ereport "22023" "BY value of FOR loop must be greater than zero"))
-    (macrolet ((for-values (&body actions)
+    (macrolet ((for-values (increment &body actions)
                  `(with-plpgsql-loop-context (label)
                     ;; Both bounds fit int4. A step past its limits passes the ending bound.
-                    (loop for value = start then (+ value delta)
+                    (loop for value = start then (+ value ,increment)
                           while (if reverse-p (>= value end) (<= value end))
                           do (setf found t (plpgsql-variable-value variable) value)
                           ,@actions))))
       (flet ((run-loop (assignments)
-               (for-values when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
-                            do (return))))
+               (for-values delta when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
+                           do (return))))
         (let ((source (and (if reverse-p (>= start end) (<= start end))
                            (plpgsql-direct-for-assignment-source statements))))
           (cond (source
                  (check-for-interrupts)
                  (let ((target (plpgsql-target-variable (getf (first statements) :name)))
                        (source-type (plpgsql-variable-type source)))
-                   (for-values do (check-for-interrupts)
-                                  (assign-plpgsql-variable target (plpgsql-variable-value source) source-type))))
+                   (for-values delta do (check-for-interrupts)
+                               (assign-plpgsql-variable target (plpgsql-variable-value source) source-type))))
                 ((null *plpgsql-routine*) (run-loop nil))
                 (t
                  (let ((count (length statements)))
@@ -914,13 +914,13 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                                          :then :else)))
           (execute-do-statement stream statement)))
     (:do-loop
-     (let* ((condition (getf ast :condition))
-            (statements (getf ast :statements))
-            (assignments (when *plpgsql-routine* (make-array (length statements) :initial-element nil))))
-       (with-plpgsql-loop-context ((getf ast :label))
-         (loop while (or (null condition) (true-p (eval-plpgsql-expression condition t)))
-               when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
-                 do (return)))))
+        (let* ((condition (getf ast :condition))
+               (statements (getf ast :statements))
+               (assignments (when *plpgsql-routine* (make-array (length statements) :initial-element nil))))
+          (with-plpgsql-loop-context ((getf ast :label))
+            (loop while (or (null condition) (true-p (eval-plpgsql-expression condition t)))
+                  when (eq :do-exit (execute-plpgsql-loop-body stream statements assignments))
+                    do (return)))))
     (:do-integer-for (execute-plpgsql-integer-for stream ast))
     ((:do-exit :do-continue)
      (let* ((label (getf ast :label))
@@ -945,9 +945,9 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (:do-stacked-diagnostics (execute-plpgsql-stacked-diagnostics (getf ast :assignments)))
     ((:do-commit :do-rollback) (execute-plpgsql-transaction-end ast))
     (:do-set-transaction
-     ;; Acquiring a snapshot here would forbid changing isolation in a new segment.
-     (check-procedural-utility-volatility *plpgsql-routine* "SET")
-     (exec-set-transaction (getf ast :transaction-options)))
+        ;; Acquiring a snapshot here would forbid changing isolation in a new segment.
+        (check-procedural-utility-volatility *plpgsql-routine* "SET")
+      (exec-set-transaction (getf ast :transaction-options)))
     (otherwise
      (call-with-plpgsql-statement-snapshot
       (lambda ()
@@ -958,10 +958,10 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (setf (plpgsql-variable-value *plpgsql-found-variable*)
                  (exec-perform (own-plpgsql-syntax (getf ast :query)))))
           (:do-return-query (execute-plpgsql-return-query ast))
-           (:do-select-into (execute-plpgsql-select-into ast))
+          (:do-select-into (execute-plpgsql-select-into ast))
           (:do-execute (execute-plpgsql-dynamic-sql ast))
-           (:call (invoke-call-statement (own-plpgsql-syntax ast) *plpgsql-routine* :static))
-           (:do (execute-inline-plpgsql stream ast))
+          (:call (invoke-call-statement (own-plpgsql-syntax ast) *plpgsql-routine* :static))
+          (:do (execute-inline-plpgsql stream ast))
           (otherwise
            (when (or *plpgsql-routine* (plusp *plpgsql-subtransaction-depth*))
              (ereport "0A000" "utility commands are not supported in this PL/pgSQL context"))
@@ -982,7 +982,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (ereport "42601" "block label ~s cannot be used in CONTINUE" label)))
         (unless (rassoc :loop controls)
           (ereport "42601" (if exit-p "EXIT cannot be used outside a loop, unless it has a label"
-                             "CONTINUE cannot be used outside a loop"))))))
+                               "CONTINUE cannot be used outside a loop"))))))
 
 (defun plpgsql-invocation-label (routine)
   (if routine (pg-routine-name routine) "inline_code_block"))
@@ -1042,24 +1042,24 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                    (dolist (assignment (getf ast :assignments))
                      (require-target (first assignment) scope)))
                (:do-return-next
-                 (unless (and routine (pg-routine-returns-set-p routine))
-                   (ereport "42804" "cannot use RETURN NEXT in a non-SETOF function"))
+                   (unless (and routine (pg-routine-returns-set-p routine))
+                     (ereport "42804" "cannot use RETURN NEXT in a non-SETOF function"))
                  (if (pg-routine-result-fields routine)
                      (when (getf ast :expression)
                        (ereport "42804" "RETURN NEXT cannot have a parameter in function with OUT parameters"))
                      (unless (getf ast :expression)
                        (ereport "42601" "missing expression at or near \";\""))))
-                (:do-return-query
-                 (unless (and routine (pg-routine-returns-set-p routine))
-                   (ereport "42804" "cannot use RETURN QUERY in a non-SETOF function")))
-                (:do-return
-                    (cond ((and routine (pg-routine-procedure-p routine))
-                            (when (getf ast :expression)
-                              (ereport "42804" "RETURN cannot have a parameter in a procedure")))
-                           ((and routine (pg-routine-returns-set-p routine))
-                           (when (getf ast :expression)
-                             (ereport "42804" "RETURN cannot have a parameter in function returning set")))
-                          ((and routine (pg-routine-declared-outputs-p routine))
+               (:do-return-query
+                   (unless (and routine (pg-routine-returns-set-p routine))
+                     (ereport "42804" "cannot use RETURN QUERY in a non-SETOF function")))
+               (:do-return
+                   (cond ((and routine (pg-routine-procedure-p routine))
+                          (when (getf ast :expression)
+                            (ereport "42804" "RETURN cannot have a parameter in a procedure")))
+                         ((and routine (pg-routine-returns-set-p routine))
+                          (when (getf ast :expression)
+                            (ereport "42804" "RETURN cannot have a parameter in function returning set")))
+                         ((and routine (pg-routine-declared-outputs-p routine))
                           (when (getf ast :expression)
                             (ereport "42804" "RETURN cannot have a parameter in function with OUT parameters")))
                          ((and routine (null (getf ast :expression)))
@@ -1078,7 +1078,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
               (loop for (name) in (pg-routine-result-fields routine)
                     for position from (1+ (length (pg-routine-argument-types routine)))
                     do (setf scope (bind-parameter name position qualifier scope))))))
-       (visit block (bind-target "found" qualifier nil scope)
+      (visit block (bind-target "found" qualifier nil scope)
              (list (cons qualifier :block)))))
   block)
 
@@ -1095,6 +1095,13 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
           do (push variable locals)
              (when (member mode '(:out :inout)) (push variable outputs)))
     (cons (nreverse outputs) (nreverse locals))))
+
+(declaim (inline plpgsql-invocation-vector))
+(defun plpgsql-invocation-vector (items)
+  "Convert invocation arguments or types to a vector, with a fast path for singleton lists."
+  (if (and (consp items) (null (cdr items)))
+      (vector (car items))
+      (coerce items 'vector)))
 
 (defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields)
   "Execute a validated block with a fresh procedural frame."
@@ -1117,8 +1124,9 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (*plpgsql-return-tag* (cons nil nil))
            (*sql-routine-parse-context* routine)
            (*sql-routine-input-collation* input-collation)
-           (*query-parameter-types* (when routine (coerce (pg-routine-argument-types routine) 'vector)))
-           (*plpgsql-argument-values* (when routine (coerce arguments 'vector)))
+           (*query-parameter-types*
+             (when routine (plpgsql-invocation-vector (pg-routine-argument-types routine))))
+           (*plpgsql-argument-values* (when routine (plpgsql-invocation-vector arguments)))
            (*query-parameter-values* *plpgsql-argument-values*)
            (procedure-variables
              (when (and routine (pg-routine-declared-outputs-p routine))

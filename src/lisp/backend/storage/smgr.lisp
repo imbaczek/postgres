@@ -25,6 +25,43 @@
 (defvar *smgr-clean-pgdata* nil)
 (defvar *smgr-clean-streams* nil)
 
+(defconstant +smgr-deferred-page-bytes+ (* 256 1024))
+(defconstant +smgr-deferred-page-count+ 4096)
+
+(defstruct smgr-deferred-page-owner
+  node streams pgdata incarnation stream blocks
+  (prefixes (make-hash-table :test 'eql))
+  (bytes 0))
+
+(defvar *smgr-deferred-page-owner* nil
+  "The single TOAST vacuum's durable, unapplied page images, under SMGR-LOCK.")
+(defvar *smgr-deferred-write-owner* nil
+  "Owner permitted to defer eligible home writes from the current durable spool.")
+
+(defun smgr-current-deferred-owner ()
+  (let ((owner *smgr-deferred-page-owner*))
+    (when (and owner
+               (eq *relation-streams* (smgr-deferred-page-owner-streams owner))
+               (equal *pgdata* (smgr-deferred-page-owner-pgdata owner)))
+      owner)))
+
+(defun smgr-deferred-relation-owner (relfilenode fork)
+  (when (eq fork :main)
+    (let ((owner (smgr-current-deferred-owner)))
+      (when (and owner (eql relfilenode (smgr-deferred-page-owner-node owner)))
+        owner))))
+
+(defun smgr-restore-deferred-page (prefix page)
+  (replace page prefix)
+  (fill page 0 :start (length prefix)))
+
+(defun smgr-deferred-read-page-locked (owner block incarnation scratch)
+  "Return a private copy of the deferred image after matching storage identity."
+  (when (and owner (eq incarnation (smgr-deferred-page-owner-incarnation owner)))
+    (let ((prefix (gethash block (smgr-deferred-page-owner-prefixes owner))))
+      (when prefix
+        (smgr-restore-deferred-page prefix (or scratch (make-page)))))))
+
 (defun relation-file-relative-path (relfilenode fork)
   "Return the physical fork path relative to the data directory."
   (format nil "base/~a~a" relfilenode
@@ -122,7 +159,7 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
         (when (or (= remaining 1)
                   (and (smgr-read-window-sequential-only-p window) (not sequential)))
           (let ((page (call-with-backend-io-wait :data-file-read
-                        (lambda () (read-page stream block scratch)))))
+                                                 (lambda () (read-page stream block scratch)))))
             (when page (setf (smgr-read-window-previous-block window) block))
             (return-from smgr-read-window-page page)))
         (let* ((bytes (or (smgr-read-window-bytes window)
@@ -130,7 +167,7 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
                                 (make-array (* 8 +blcksz+) :element-type '(unsigned-byte 8)))))
                (size (min (length bytes) (* remaining +blcksz+)))
                (bytes-read (call-with-backend-io-wait :data-file-read
-                             (lambda () (port-read-relation-span stream block bytes size)))))
+                                                      (lambda () (port-read-relation-span stream block bytes size)))))
           (setf (smgr-read-window-start window) block
                 (smgr-read-window-end window) (+ block (floor bytes-read +blcksz+))))))
     (when (< block (smgr-read-window-end window))
@@ -149,7 +186,7 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
 
 #+linux
 (defstruct (smgr-visibility-probe
-             (:constructor %make-smgr-visibility-probe (relfilenode pgdata path)))
+            (:constructor %make-smgr-visibility-probe (relfilenode pgdata path)))
   relfilenode pgdata path)
 
 (defvar *smgr-visibility-probe* nil
@@ -192,8 +229,19 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
         (incf (statement-resource-usage-relation-reads *statement-resource-usage*))))))
 
 (defun smgr-read (relfilenode block &optional (fork :main))
+  "Read the physical home page. WAL readers resolve deferred images separately."
   (sb-thread:with-mutex (*smgr-lock*)
     (smgr-read-locked (smgr-read-stream-locked relfilenode fork) relfilenode block)))
+
+(defun smgr-read-wal-visible (relfilenode block fork incarnation)
+  "Read home storage after the WAL lookup, resolving any durable deferred overwrite first."
+  (declare (ftype function wal-check-read-page))
+  (sb-thread:with-mutex (*smgr-lock*)
+    (let ((deferred (smgr-deferred-read-page-locked
+                     (smgr-deferred-relation-owner relfilenode fork) block incarnation nil)))
+      (if deferred
+          (wal-check-read-page deferred relfilenode block)
+          (smgr-read-locked (smgr-read-stream-locked relfilenode fork) relfilenode block)))))
 
 (defun smgr-clear-clean-pages-locked (capacity)
   (let ((slots (make-array capacity :initial-element nil)))
@@ -241,7 +289,13 @@ The third value is the page key only when the validated read used SCRATCH."
             *smgr-clean-pgdata* *pgdata*
             *smgr-clean-streams* *relation-streams*)))
   (let* ((key (list relfilenode fork block))
+         (deferred (smgr-deferred-read-page-locked
+                    (smgr-deferred-relation-owner relfilenode fork) block incarnation scratch))
          (slot (gethash key *smgr-clean-pages*)))
+    (when deferred
+      (return-from smgr-read-clean-page-locked
+        (let ((page (funcall verify deferred relfilenode block fork)))
+          (values page nil (and (eq page scratch) page key)))))
     (when slot
       (return-from smgr-read-clean-page-locked
         (let ((page (wal-check-read-page (cdr (aref *smgr-clean-slots* slot))
@@ -285,18 +339,87 @@ The third value is the page key only when the validated read used SCRATCH."
 
 (declaim (ftype function wal-check-persisted-page))
 
+(declaim (ftype function wal-page-gap-zero-p))
+
+(defun smgr-begin-deferred-pages (relfilenode incarnation)
+  "Reserve one bounded owner for existing TOAST blocks while its relation lock is held."
+  #+linux
+  (sb-thread:with-mutex (*smgr-lock*)
+    (unless *smgr-deferred-page-owner*
+      (let ((stream (smgr-open-locked relfilenode :main)))
+        (when stream
+          (setf *smgr-deferred-page-owner*
+                (make-smgr-deferred-page-owner
+                 :node relfilenode :streams *relation-streams* :pgdata *pgdata*
+                 :incarnation incarnation :stream stream :blocks (relation-nblocks stream)))))))
+  #-linux
+  (declare (ignore relfilenode incarnation))
+  #-linux nil)
+
+(defun smgr-deferred-prefix-size (page)
+  "Recognize a heap page with reserved dead slots and an exact zero tail."
+  (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+             (= (length page) +blcksz+))
+    (let ((lower (page-lower page)))
+      (when (and (<= +size-of-page-header+ lower 128)
+                 (= (page-upper page) +blcksz+)
+                 (= (page-u16 page +pd-special-off+) +blcksz+))
+        (let ((dead-p nil))
+          (do-page-items (page offnum offset flags length)
+            (case flags
+              (#.+lp-dead+ (setf dead-p t))
+              (#.+lp-unused+)
+              (otherwise (return-from smgr-deferred-prefix-size nil))))
+          (when (and dead-p (wal-page-gap-zero-p page lower +blcksz+))
+            lower))))))
+
+(defun smgr-retire-deferred-page (owner block)
+  (when owner
+    (let* ((prefixes (smgr-deferred-page-owner-prefixes owner))
+           (prefix (gethash block prefixes)))
+      (when prefix
+        (sb-sys:without-interrupts
+          (remhash block prefixes)
+          (decf (smgr-deferred-page-owner-bytes owner) (length prefix)))))))
+
+(defun smgr-try-defer-page-write-locked (owner stream block page)
+  "Replace the clean image with a bounded prefix from an already-durable maintenance record."
+  (when (and owner (eq owner *smgr-deferred-write-owner*)
+             (eq stream (smgr-deferred-page-owner-stream owner))
+             (< block (smgr-deferred-page-owner-blocks owner)))
+    (let* ((prefixes (smgr-deferred-page-owner-prefixes owner))
+           (previous (gethash block prefixes))
+           (size (smgr-deferred-prefix-size page)))
+      (when (and size (or previous (< (hash-table-count prefixes) +smgr-deferred-page-count+)))
+        (let ((bytes (+ (- (smgr-deferred-page-owner-bytes owner) (length previous)) size))
+              (node (smgr-deferred-page-owner-node owner)))
+          (when (<= bytes +smgr-deferred-page-bytes+)
+            (wal-check-persisted-page stream node block page :main 0 +blcksz+
+                                      (smgr-deferred-page-owner-blocks owner))
+            (let ((prefix (subseq page 0 size)))
+              (sb-sys:without-interrupts
+                (smgr-remove-clean-page-locked (list node :main block))
+                (incf *smgr-page-generation*)
+                (setf (gethash block prefixes) prefix
+                      (smgr-deferred-page-owner-bytes owner) bytes)))
+            t))))))
+
 (defun smgr-write-page-locked (stream relfilenode block page fork)
   (declare (ftype function call-with-backend-io-wait))
-  (wal-check-persisted-page stream relfilenode block page fork)
-  ;; Invalidate before writing: even a failed partial write must not leave a
-  ;; stale page available for a subsequent cache lookup.
-  (when (plusp (hash-table-count *smgr-clean-pages*))
-    (smgr-remove-clean-page-locked (list relfilenode fork block)))
-  (incf *smgr-page-generation*)
-  (multiple-value-prog1
-      (call-with-backend-io-wait :data-file-write (lambda () (write-page stream block page)))
-    (when *statement-resource-usage*
-      (incf (statement-resource-usage-relation-writes *statement-resource-usage*)))))
+  (let ((owner (smgr-deferred-relation-owner relfilenode fork)))
+    (when (smgr-try-defer-page-write-locked owner stream block page)
+      (return-from smgr-write-page-locked (values)))
+    (wal-check-persisted-page stream relfilenode block page fork)
+    ;; Invalidate before writing: even a failed partial write must not leave a
+    ;; stale page available for a subsequent cache lookup.
+    (when (plusp (hash-table-count *smgr-clean-pages*))
+      (smgr-remove-clean-page-locked (list relfilenode fork block)))
+    (incf *smgr-page-generation*)
+    (multiple-value-prog1
+        (call-with-backend-io-wait :data-file-write (lambda () (write-page stream block page)))
+      (smgr-retire-deferred-page owner block)
+      (when *statement-resource-usage*
+        (incf (statement-resource-usage-relation-writes *statement-resource-usage*))))))
 
 (defun smgr-write (relfilenode block page &optional (fork :main))
   (sb-thread:with-mutex (*smgr-lock*)
@@ -336,8 +459,12 @@ OFFSETS selects page images from a shared source vector for positional writes."
          :data-file-write
          (lambda ()
            (if offsets
-                (port-write-relation-vector stream first-block bytes offsets)
-                (port-write-relation-span stream first-block bytes end))))
+               (port-write-relation-vector stream first-block bytes offsets)
+               (port-write-relation-span stream first-block bytes end))))
+        (let ((owner (smgr-deferred-relation-owner relfilenode fork)))
+          (when owner
+            (dotimes (index count)
+              (smgr-retire-deferred-page owner (+ first-block index)))))
         (when *statement-resource-usage*
           (incf (statement-resource-usage-relation-writes *statement-resource-usage*) count)))))
   (values))
@@ -350,12 +477,43 @@ OFFSETS selects page images from a shared source vector for positional writes."
       (smgr-write-page-locked stream relfilenode block page fork)
       block)))
 
+(defun smgr-materialize-deferred-pages-locked (owner)
+  "Write pending home images, retaining each prefix until its write succeeds."
+  (when (and owner (plusp (hash-table-count (smgr-deferred-page-owner-prefixes owner))))
+    (let ((page (make-page))
+          (node (smgr-deferred-page-owner-node owner))
+          (stream (smgr-deferred-page-owner-stream owner))
+          (*smgr-deferred-write-owner* nil))
+      ;; A successful write retires only the current MAPHASH entry.
+      (maphash (lambda (block prefix)
+                 (smgr-restore-deferred-page prefix page)
+                 (smgr-write-page-locked stream node block page :main))
+               (smgr-deferred-page-owner-prefixes owner)))))
+
+(defun smgr-detach-deferred-pages-locked (owner)
+  (when owner
+    (smgr-materialize-deferred-pages-locked owner)
+    (setf *smgr-deferred-page-owner* nil)))
+
+(defun smgr-finish-deferred-pages (owner)
+  "Materialize and detach the current reservation, or leave a replacement owner alone."
+  (sb-thread:with-mutex (*smgr-lock*)
+    (when (eq owner *smgr-deferred-page-owner*)
+      (assert (eq owner (smgr-current-deferred-owner)))
+      (smgr-detach-deferred-pages-locked owner))))
+
+(defun smgr-settle-deferred-pages ()
+  "Detach the reservation before changing the current storage incarnation."
+  (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-detach-deferred-pages-locked (smgr-current-deferred-owner))))
+
 (defun smgr-reset-fork (relfilenode fork)
   "Reset one fork without reading or rewriting its old pages.
 The caller must make the reset WAL durable before calling this for WAL-backed
 storage, and is responsible for the eventual fsync. Reopen the cached stream
 under the smgr lock so buffered state cannot survive the truncation."
   (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-detach-deferred-pages-locked (smgr-deferred-relation-owner relfilenode fork))
     (let* ((key (list relfilenode fork))
            (stream (smgr-write-open-locked relfilenode fork)))
       (incf *smgr-page-generation*)
@@ -372,12 +530,14 @@ under the smgr lock so buffered state cannot survive the truncation."
 
 (defun smgr-fsync (relfilenode &optional (fork :main))
   (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-materialize-deferred-pages-locked (smgr-deferred-relation-owner relfilenode fork))
     (let ((stream (gethash (list relfilenode fork) *relation-streams*)))
       (when stream
         (fsync-stream stream)))))
 
 (defun smgr-fsync-all ()
   (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-materialize-deferred-pages-locked (smgr-current-deferred-owner))
     (maphash (lambda (key stream)
                (declare (ignore key))
                (fsync-stream stream))
@@ -387,6 +547,7 @@ under the smgr lock so buffered state cannot survive the truncation."
 (defun smgr-forget (relfilenode &key delete)
   "Close every cached fork for RELFILENODE, optionally deleting each file."
   (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-detach-deferred-pages-locked (smgr-deferred-relation-owner relfilenode :main))
     (incf *smgr-page-generation*)
     (smgr-invalidate-clean-relation-locked relfilenode)
     (let ((keys '()))
@@ -413,11 +574,20 @@ under the smgr lock so buffered state cannot survive the truncation."
     (funcall (symbol-function 'btree-forget) relfilenode))
   (values))
 
+(defvar *wal-poisoned*)
+
 (defun smgr-close-all ()
   ;; Finish the close traversal and clear the cache before delivering queued
   ;; interrupts.  Individual close errors remain ignored during the traversal.
   (sb-thread:with-mutex (*smgr-lock*)
     (sb-sys:without-interrupts
+      (let ((owner (smgr-current-deferred-owner)))
+        (when owner
+          (if (and (boundp '*wal-poisoned*) *wal-poisoned*)
+              ;; The durable successor may have written partially. Startup
+              ;; will replay it after fail-stop, so do not restore the older page.
+              (setf *smgr-deferred-page-owner* nil)
+              (smgr-detach-deferred-pages-locked owner))))
       (incf *smgr-page-generation*)
       (smgr-clear-clean-pages-locked 0)
       (setf *smgr-clean-incarnation* nil

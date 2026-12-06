@@ -575,8 +575,8 @@
 (defun test-restart-wraparound-fixture (relfilenode)
   ;; Model a new process, including its WAL health and local store identity.
   ;; A failed live image cannot resume by merely reopening CLOG.
-  (wal-replace-storage-incarnation)
   (setf *wal-poisoned* nil)
+  (wal-replace-storage-incarnation)
   (smgr-forget relfilenode)
   (when *clog-stream*
     (close *clog-stream*)

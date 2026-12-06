@@ -153,7 +153,7 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
                      (t
                       (let ((entry-size
                               (+ (hash-aggregate-entry-size key values origins)
-                                  (if retain-row-p (query-spill-value-size environment) 0))))
+                                 (if retain-row-p (query-spill-value-size environment) 0))))
                         (when (and group-keys group-order
                                    (> (+ memory-used entry-size) memory-limit))
                           (start-spill))
@@ -163,7 +163,7 @@ COUNT-SLOT selects the counter to increment from a tagged set-operation row."
                               (incf spill-count))
                             (let ((new-state (make-state values origins environment)))
                               (setf (gethash (if retain-row-p (copy-query-sort-value key) key) groups)
-                                     new-state)
+                                    new-state)
                               (incf memory-used entry-size)
                               (increment-hash-aggregate-counts (cdr new-state) count environment count-slot))))))))))
       ;; COUNT(*) without GROUP BY has one state even when the child is empty.
@@ -360,7 +360,7 @@ Resolve backing arrays once so displacement and fill pointers stay out of the co
   (declare (type base-string target) (type string source) (type fixnum start))
   (let ((size (length source)))
     (sb-kernel:with-array-data ((output target) (output-start start)
-                                (output-end (the fixnum (+ start size))))
+                                                (output-end (the fixnum (+ start size))))
       (declare (type simple-base-string output))
       (sb-kernel:with-array-data ((input source) (input-start 0) (input-end size))
         (if (typep input 'simple-base-string)
@@ -373,7 +373,7 @@ Resolve backing arrays once so displacement and fill pointers stay out of the co
                     for write-index fixnum from output-start
                     for character = (schar input read-index)
                     unless (typep character 'base-char) do (return nil)
-                    do (setf (schar output write-index) character)
+                      do (setf (schar output write-index) character)
                     finally (return t))))))))
 
 #+sbcl
@@ -386,19 +386,20 @@ The transition owns BUFFER as a non-displaced adjustable vector."
          (end (+ start added))
          (data (sb-ext:array-storage-vector buffer)))
     (declare (type fixnum start middle end))
-    (macrolet ((copy-inputs (target source)
+    (macrolet ((copy-inputs (target source delimiter-value input-value value-start)
                  `(progn
                     (loop for index of-type fixnum below delimiter-length
                           do (setf (aref (the ,target data) (+ start index))
-                                   (aref (the ,source delimiter) index)))
+                                   (aref (the ,source ,delimiter-value) index)))
                     (loop for index of-type fixnum below (- added delimiter-length)
-                          do (setf (aref (the ,target data) (+ middle index))
-                                   (aref (the ,source value) index))))))
+                          do (setf (aref (the ,target data) (+ ,value-start index))
+                                   (aref (the ,source ,input-value) index))))))
       (etypecase data
         ((simple-array (unsigned-byte 8) (*))
-         (copy-inputs (simple-array (unsigned-byte 8) (*)) (simple-array (unsigned-byte 8) (*))))
+         (copy-inputs (simple-array (unsigned-byte 8) (*)) (simple-array (unsigned-byte 8) (*))
+                      delimiter value middle))
         ((simple-array character (*))
-         (copy-inputs (simple-array character (*)) simple-string))))
+         (copy-inputs (simple-array character (*)) simple-string delimiter value middle))))
     (setf (fill-pointer buffer) end)))
 
 (defun append-string-aggregate-value (state pair)
@@ -445,7 +446,7 @@ The transition owns BUFFER as a non-displaced adjustable vector."
                 (when compact-p
                   ;; Discard the partial span while preserving the previous result.
                   (let ((wide (make-array (array-total-size buffer) :element-type 'character
-                                          :adjustable t :fill-pointer end)))
+                                                                    :adjustable t :fill-pointer end)))
                     (replace wide buffer :end2 start)
                     (setf (string-aggregate-transition-buffer state) wide
                           buffer wide)))
@@ -462,10 +463,10 @@ The transition owns BUFFER as a non-displaced adjustable vector."
   (loop for (position type direction collation) in (getf sort :keys)
         collect (cons (annotate-expression-collation
                        (let ((key (list :sort-output (1+ position) :type type :typmod -1)))
-                          ;; Explicit USING can select array_lt without element ordering support.
-                          (if (member type '(:xid-array :cstring-array))
-                              (nconc key (list :check-array-ordering-p t))
-                              key))
+                         ;; Explicit USING can select array_lt without element ordering support.
+                         (if (member type '(:xid-array :cstring-array))
+                             (nconc key (list :check-array-ordering-p t))
+                             key))
                        collation nil)
                       direction)))
 
@@ -581,9 +582,9 @@ so arena-backed objects cannot outlive that call."
     (:string-agg
      (make-string-aggregate-transition
       :buffer (make-array 0 :adjustable t :fill-pointer 0
-                          :element-type (if (eq (getf descriptor :type) :bytea)
-                                            '(unsigned-byte 8)
-                                            'base-char))))
+                            :element-type (if (eq (getf descriptor :type) :bytea)
+                                              '(unsigned-byte 8)
+                                              'base-char))))
     (:json-agg
      ;; Share the budget between pending fragments and spool.
      (let ((capacity (min 4096 (floor budget 2))))
@@ -672,37 +673,37 @@ For supported strict ordered transitions the aggregate has one input."
         for value = (aref inputs (+ offset index))
         unless (eq value :aggregate-filter-rejected)
           do (ecase (if (ordered-aggregate-transition-p state) :ordered (getf descriptor :kind))
-             (:ordered
-              (let ((scalar-input-p (getf (getf descriptor :aggregate-sort) :scalar-input-p)))
-                (unless (and (eq (if scalar-input-p value (aref value 0)) +null+)
-                             (aggregate-transition-strict-input-p descriptor))
-                  (append-ordered-aggregate-row state value scalar-input-p))))
-             (:count (incf (aref states index)))
-             (:count-expr (unless (eq value +null+) (incf (aref states index))))
-             (:sum (if (interval-aggregate-transition-p state)
-                       (unless (eq value +null+) (interval-aggregate-accumulate state value))
-                       (setf (sum-transition-value state)
-                             (sum-aggregate-transition (sum-transition-value state) value (getf descriptor :type)))))
-             ((:min :max)
-              (unless (eq value +null+)
-                (when (or (eq state +null+)
-                          (if (eq (getf descriptor :kind) :min)
-                              (not (plusp (compare-3way value state)))
-                              (not (minusp (compare-3way value state)))))
-                  (setf (aref states index) value))))
-             (:avg
-              (unless (eq value +null+)
-                (cond ((interval-aggregate-transition-p state) (interval-aggregate-accumulate state value))
-                      ((float-average-transition-p state) (float-average-accumulate state value))
-                      (t (setf (average-transition-sum state)
-                               (sql-numeric-accumulate (average-transition-sum state) value))
-                         (incf (average-transition-count state))))))
-             (:array-agg
-              (if (array-input-aggregate-p state)
-                  (append-array-aggregate-input state value)
-                  (query-row-spool-append state value)))
-             (:string-agg (append-string-aggregate-value state value))
-             (:json-agg (append-json-aggregate-value state value)))))
+               (:ordered
+                (let ((scalar-input-p (getf (getf descriptor :aggregate-sort) :scalar-input-p)))
+                  (unless (and (eq (if scalar-input-p value (aref value 0)) +null+)
+                               (aggregate-transition-strict-input-p descriptor))
+                    (append-ordered-aggregate-row state value scalar-input-p))))
+               (:count (incf (aref states index)))
+               (:count-expr (unless (eq value +null+) (incf (aref states index))))
+               (:sum (if (interval-aggregate-transition-p state)
+                         (unless (eq value +null+) (interval-aggregate-accumulate state value))
+                         (setf (sum-transition-value state)
+                               (sum-aggregate-transition (sum-transition-value state) value (getf descriptor :type)))))
+               ((:min :max)
+                (unless (eq value +null+)
+                  (when (or (eq state +null+)
+                            (if (eq (getf descriptor :kind) :min)
+                                (not (plusp (compare-3way value state)))
+                                (not (minusp (compare-3way value state)))))
+                    (setf (aref states index) value))))
+               (:avg
+                (unless (eq value +null+)
+                  (cond ((interval-aggregate-transition-p state) (interval-aggregate-accumulate state value))
+                        ((float-average-transition-p state) (float-average-accumulate state value))
+                        (t (setf (average-transition-sum state)
+                                 (sql-numeric-accumulate (average-transition-sum state) value))
+                           (incf (average-transition-count state))))))
+               (:array-agg
+                (if (array-input-aggregate-p state)
+                    (append-array-aggregate-input state value)
+                    (query-row-spool-append state value)))
+               (:string-agg (append-string-aggregate-value state value))
+               (:json-agg (append-json-aggregate-value state value)))))
 
 (declaim (ftype function make-select-sort-iterator aggregate-transition-results))
 
@@ -726,7 +727,7 @@ For supported strict ordered transitions the aggregate has one input."
                              (ordered-aggregate-transition-spool state) nil
                              reader (make-query-replay-reader store))
                        (make-select-sort-iterator reader order :raw-projection-p t
-                                                  :memory-limit budget))))
+                                                               :memory-limit budget))))
            (funcall function ordered order budget buffer))
       (unwind-protect
            (close-sql-iterator ordered)
@@ -805,7 +806,7 @@ For supported strict ordered transitions the aggregate has one input."
            (lambda (ordered order budget buffer)
              (declare (ignore order budget))
              (loop repeat (1- rank) do (check-for-interrupts)
-                                      (read-ordered-percentile-value ordered buffer))
+                                       (read-ordered-percentile-value ordered buffer))
              (let ((lower (read-ordered-percentile-value ordered buffer)))
                (if (zerop proportion)
                    (copy-query-sort-value lower)
@@ -865,7 +866,7 @@ For supported strict ordered transitions the aggregate has one input."
         for slot = (1- (second key))
         for comparison = (order-key-compare (if scalar-p row (aref row slot)) (aref hypothetical slot) direction key)
         unless (zerop comparison) return comparison
-        finally (return 0)))
+          finally (return 0)))
 
 (defun ordered-aggregate-hypothetical (state sort hypothetical kind)
   "Rank the hypothetical row without inserting it into the sort."
@@ -889,7 +890,7 @@ For supported strict ordered transitions the aggregate has one input."
                           (when (if include-peers-p (plusp comparison) (not (minusp comparison)))
                             (return before)))
                         (unless (and peer-slots (not (eq previous +query-spill-eof+))
-                                    (ordered-aggregate-peer-rows-equal-p peer-slots previous row scalar-p))
+                                     (ordered-aggregate-peer-rows-equal-p peer-slots previous row scalar-p))
                           (incf before)
                           (when dense-p (setf previous row)))))))))))
     (ecase kind
@@ -1005,7 +1006,7 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
            (lambda (row)
              (loop for (condition . value) in branches
                    when (eq (funcall condition row) t) return (funcall value row)
-                   finally (return (funcall otherwise row))))))))))
+                     finally (return (funcall otherwise row))))))))))
 (defun bind-aggregate-order-readers (descriptors)
   "Align readers with descriptors and keys. NIL entries use ordinary evaluation."
   (let ((readers nil))
@@ -1024,6 +1025,55 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
                                   (svref readers descriptor-index) key-readers))
                           (setf (svref key-readers key-index) reader)))
     readers))
+
+(declaim (inline fill-ordered-aggregate-slots))
+
+(defun fill-ordered-aggregate-slots (row start expressions readers environment)
+  (loop for expression in expressions for slot from start
+        for index from 0
+        for reader = (and readers (svref readers index))
+        do (setf (svref row slot)
+                 (if reader (funcall reader environment)
+                     (eval-expr expression environment)))))
+
+(declaim (inline direct-string-aggregate-arguments))
+
+(defun direct-string-aggregate-arguments (input)
+  "Return the transition arguments packaged in a synthetic array."
+  (when (and (eq (first input) :array)
+             (not (getf (cddr input) :multidims)))
+    (second input)))
+
+(defun bind-ungrouped-ordered-string-input (descriptors order-readers)
+  "Bind the sole ordered STRING_AGG without walking its descriptor per row.
+Return a reader that checks FILTER before projecting a fresh row for the sort."
+  (when (and (consp descriptors) (null (rest descriptors)))
+    (let* ((descriptor (first descriptors))
+           (sort (getf descriptor :aggregate-sort))
+           (filter (getf descriptor :aggregate-filter))
+           (arguments (when (eq (getf descriptor :kind) :string-agg)
+                        (direct-string-aggregate-arguments (getf descriptor :input)))))
+      (when (and arguments sort (not (getf sort :scalar-input-p)))
+        (let* ((argument-readers
+                 (mapcar (lambda (expression)
+                           (case (first expression)
+                             ((:col :const)
+                              (make-simple-routine-expression-evaluator expression :row))
+                             (otherwise
+                              (lambda (row) (eval-expr expression row)))))
+                         arguments))
+               (keys (getf sort :order-inputs))
+               (key-readers (when order-readers (svref order-readers 0)))
+               (argument-count (length arguments))
+               (row-width (+ argument-count (length keys))))
+          (lambda (environment)
+            (if (aggregate-filter-passes-p filter environment)
+                (let ((row (make-array row-width)))
+                  (loop for reader in argument-readers for slot from 0
+                        do (setf (svref row slot) (funcall reader environment)))
+                  (fill-ordered-aggregate-slots row argument-count keys key-readers environment)
+                  row)
+                :aggregate-filter-rejected)))))))
 
 (defun aggregate-input-row (environment group-keys descriptors &optional scratch order-readers)
   "Evaluate inputs once before transition or spill.
@@ -1050,54 +1100,46 @@ remains a real input to non-strict aggregates such as ARRAY_AGG."
             for sort = (getf descriptor :aggregate-sort)
             for input = (getf descriptor :input)
             for filter = (getf descriptor :aggregate-filter)
-             if (not (aggregate-filter-passes-p filter environment))
-               do (setf (aref values i) :aggregate-filter-rejected)
-             else
-               do (when (eq (aref values i) :aggregate-filter-rejected)
-                    (setf (aref values i) +null+))
-                  (cond
-                    ((getf sort :scalar-input-p)
-                     (evaluate-input input i))
-                    (sort
-                     (let* ((string-agg-p (eq (getf descriptor :kind) :string-agg))
-                            (direct-arguments
-                              (when (and (not origins)
-                                         string-agg-p (eq (first input) :array)
-                                         (not (getf (cddr input) :multidims)))
-                                (second input))))
-                       (unless direct-arguments (evaluate-input input i))
-                       (let* ((value (aref values i))
-                              (arguments (when (and string-agg-p (not direct-arguments))
-                                           (sql-array-elements value)))
-                              (argument-count (if string-agg-p
-                                                  (length (or direct-arguments arguments))
-                                                  1))
-                              (keys (getf sort :order-inputs))
-                              (row (make-array (+ argument-count (length keys)))))
-                         ;; The synthetic array only packages transition arguments.
-                         ;; Evaluate them directly into the sort row before its extra keys.
-                         (cond (direct-arguments
-                                (loop for expression in direct-arguments for slot from 0
-                                      do (setf (aref row slot) (eval-expr expression environment))))
-                               (arguments (replace row arguments))
-                               (t (setf (aref row 0) value)))
-                         (loop for key in keys for slot from argument-count
-                               for key-index from 0
-                               for reader = (and readers (svref readers key-index))
-                               do (setf (aref row slot)
-                                        (if reader (funcall reader environment)
-                                            (eval-expr key environment))))
-                         (setf (aref values i) row))))
-                    ((and scratch (not origins) (eq (getf descriptor :kind) :string-agg)
-                          (eq (first input) :array))
-                     ;; Reuse the argument pair until the next pull.
-                     (let* ((arguments (second input))
-                            (pair (if (simple-vector-p (aref values i))
-                                      (aref values i)
-                                      (setf (aref values i) (make-array 2)))))
-                       (setf (svref pair 0) (eval-expr (first arguments) environment)
-                             (svref pair 1) (eval-expr (second arguments) environment))))
-                    (t (evaluate-input input i)))))
+            if (not (aggregate-filter-passes-p filter environment))
+              do (setf (aref values i) :aggregate-filter-rejected)
+            else
+              do (when (eq (aref values i) :aggregate-filter-rejected)
+                   (setf (aref values i) +null+))
+                 (cond
+                   ((getf sort :scalar-input-p)
+                    (evaluate-input input i))
+                   (sort
+                    (let* ((string-agg-p (eq (getf descriptor :kind) :string-agg))
+                           (direct-arguments
+                             (when (and (not origins) string-agg-p)
+                               (direct-string-aggregate-arguments input))))
+                      (unless direct-arguments (evaluate-input input i))
+                      (let* ((value (aref values i))
+                             (arguments (when (and string-agg-p (not direct-arguments))
+                                          (sql-array-elements value)))
+                             (argument-count (if string-agg-p
+                                                 (length (or direct-arguments arguments))
+                                                 1))
+                             (keys (getf sort :order-inputs))
+                             (row (make-array (+ argument-count (length keys)))))
+                        ;; The synthetic array only packages transition arguments.
+                        ;; Evaluate them directly into the sort row before its extra keys.
+                        (cond (direct-arguments
+                               (fill-ordered-aggregate-slots row 0 direct-arguments nil environment))
+                              (arguments (replace row arguments))
+                              (t (setf (aref row 0) value)))
+                        (fill-ordered-aggregate-slots row argument-count keys readers environment)
+                        (setf (aref values i) row))))
+                   ((and scratch (not origins) (eq (getf descriptor :kind) :string-agg)
+                         (eq (first input) :array))
+                    ;; Reuse the argument pair until the next pull.
+                    (let* ((arguments (second input))
+                           (pair (if (simple-vector-p (aref values i))
+                                     (aref values i)
+                                     (setf (aref values i) (make-array 2)))))
+                      (setf (svref pair 0) (eval-expr (first arguments) environment)
+                            (svref pair 1) (eval-expr (second arguments) environment))))
+                   (t (evaluate-input input i)))))
     (values values origins)))
 
 (declaim (ftype function make-stored-routine-set-iterator))

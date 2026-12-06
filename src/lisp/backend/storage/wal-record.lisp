@@ -105,6 +105,21 @@
                                (ash crc -1))))
         (setf (aref table i) (logand crc #xFFFFFFFF))))))
 
+(defun wal-crc32c-table-matches-p (table reference)
+  "Compare packed CRC tables in bulk on Linux, preserving EQUALP for other arrays."
+  (declare (type (simple-array (unsigned-byte 32) (256)) table))
+  #+linux
+  (when (typep reference '(simple-array (unsigned-byte 32) (256)))
+    (return-from wal-crc32c-table-matches-p
+      (sb-sys:with-pinned-objects (table reference)
+        (zerop (sb-alien:alien-funcall
+                (sb-alien:extern-alien "memcmp"
+                                       (function sb-alien:int sb-alien:system-area-pointer
+                                                 sb-alien:system-area-pointer sb-alien:size-t))
+                (sb-sys:vector-sap table) (sb-sys:vector-sap reference)
+                (* 4 (length table)))))))
+  (equalp table reference))
+
 (defparameter *wal-crc32-table* (make-wal-crc32-table)
   "Native storage CRC32C table; reinitialized on reload when the format changes.")
 
@@ -113,22 +128,8 @@
 
 #+x86-64
 (defun wal-crc32c-canonical-table-p (table)
-  "Recognize the canonical Castagnoli recurrence, including after table mutation.
-Linux uses a byte comparison for the two packed, equally typed tables to avoid
-walking each entry in EQUALP on the native checksum path."
-  (declare (type (simple-array (unsigned-byte 32) (256)) table))
-  (let ((reference *wal-crc32c-reference-table*))
-    #+linux
-    (when (typep reference '(simple-array (unsigned-byte 32) (256)))
-      (return-from wal-crc32c-canonical-table-p
-        (sb-sys:with-pinned-objects (table reference)
-          (zerop (sb-alien:alien-funcall
-                  (sb-alien:extern-alien "memcmp"
-                    (function sb-alien:int sb-alien:system-area-pointer
-                              sb-alien:system-area-pointer sb-alien:size-t))
-                  (sb-sys:vector-sap table) (sb-sys:vector-sap reference)
-                  (* 4 (length table)))))))
-    (equalp table reference)))
+  "Recognize the canonical Castagnoli recurrence, including after table mutation."
+  (wal-crc32c-table-matches-p table *wal-crc32c-reference-table*))
 
 (defun wal-crc32-typed-range (bytes start end table &optional (seed #xffffffff))
   "Return final CRC32C for a validated slice and raw SEED.

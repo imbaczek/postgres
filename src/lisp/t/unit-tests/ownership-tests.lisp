@@ -100,7 +100,7 @@
       (unwind-protect
            (progn
              (setf (symbol-function 'condition-wait-with-timeout)
-                   (lambda (waitqueue mutex)
+                   (lambda (waitqueue mutex &optional deadline)
                      (if (eq waitqueue *relation-lock-cv*)
                          (progn
                            (setf waited t)
@@ -110,7 +110,7 @@
                             sb-thread:*current-thread*
                             (lambda () (ereport "57014" "gate wait canceled")))
                            (error "gate wait deferred its interrupt"))
-                         (funcall original-wait waitqueue mutex))))
+                         (funcall original-wait waitqueue mutex deadline))))
              (handler-case
                  (call-test-relation-scope kind relations (lambda () :unexpected))
                (pg-error (caught) (setf condition caught)))

@@ -220,7 +220,7 @@ The resident spool owns its images. A successful disk append releases its source
                 (lambda (begin end)
                   (wal-set-u32 (third (pop pending)) 20 (wal-crc32 event begin end)))))
              (unless (= lsn (wal-append-record +wal-record-vacuum-pages+ 0
-                                              (wal-encode-vacuum-page-record chunk)))
+                                               (wal-encode-vacuum-page-record chunk)))
                (error "compact vacuum WAL address changed while appending"))
              (wal-set-u32 event 0 +wal-version+)
              (wal-set-u64 event 4 lsn)
@@ -245,7 +245,7 @@ WAL lock before publishing. Return true only if a batch was published."
           (split-p *wal-pending-btree-split*)
           (receipts nil)
           (reuse-pool nil)
-           (*wal-resident-page-preflights* nil))
+          (*wal-resident-page-preflights* nil))
       (wal-primary-preflight-page-keys keys)
       (with-wal-primary-page-spool (spool publication)
         (multiple-value-bind (full compact)
@@ -257,9 +257,9 @@ WAL lock before publishing. Return true only if a batch was published."
                                (:all t)
                                (:spill (not (null source))))))
             (setf (wal-page-publication-receipt-source publication) source)
-             (when (and full (not (or split-p source compress-p compact)))
-               (setf *wal-resident-page-preflights*
-                     (cons spool (make-hash-table :test #'eq))))
+            (when (and full (not (or split-p source compress-p compact)))
+              (setf *wal-resident-page-preflights*
+                    (cons spool (make-hash-table :test #'eq))))
             (begin-publication)
             (let* ((batch-start (wal-append-batch-start))
                    (observer (when (and *wal-maintenance-page-receipt-observer* (null compact))
@@ -268,7 +268,7 @@ WAL lock before publishing. Return true only if a batch was published."
               (wal-primary-record-page-xids keys batch-start)
               (setf reuse-pool (unless (or source compress-p) *wal-maintenance-page-event-pool*))
               (wal-primary-append-pages full spool source compress-p observer reuse-pool
-                                         (not (or compact split-p)))
+                                        (not (or compact split-p)))
               (when compact (wal-append-compact-maintenance-pages compact spool reuse-pool)))
             (wal-test-pause :after-maintenance-page-images :sync-output t)
             (if source
@@ -281,9 +281,10 @@ WAL lock before publishing. Return true only if a batch was published."
         (wal-test-pause :after-page-publication-transfer)
         (wal-flush)
         (wal-test-pause :after-wal-flush)
-        (let ((events (when reuse-pool (logical-spool-events spool))))
-           (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t)
-           (when events (wal-recycle-page-events reuse-pool events)))
+        (let ((events (when reuse-pool (logical-spool-events spool)))
+              (*wal-deferred-page-spool* (when *wal-deferred-toast-owner* spool)))
+          (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t)
+          (when events (wal-recycle-page-events reuse-pool events)))
         (when receipts
           (dolist (receipt (nreverse receipts))
             (apply *wal-maintenance-page-receipt-observer* receipt))))))
