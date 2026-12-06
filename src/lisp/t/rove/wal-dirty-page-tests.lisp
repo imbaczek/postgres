@@ -909,6 +909,146 @@
          (smgr-close-all)
          (btree-forget node))))))
 
+(rove:deftest btree-insertion-biases-only-global-rightmost-appends
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 7312)
+             (split (symbol-function 'btree-split-entries))
+             (leaf-splits nil))
+         (unwind-protect
+              (flet ((insert-key (key tid)
+                       (btree-insert node (encode-index-key (list key) '(:int4)) tid 1)))
+                (setf (symbol-function 'btree-split-entries)
+                      (lambda (entries internal-p &optional rightmost-append-p)
+                        (unless internal-p
+                          (push rightmost-append-p leaf-splits))
+                        (funcall split entries internal-p rightmost-append-p)))
+                (btree-init node)
+                (dotimes (i 1500)
+                  (insert-key (* i 1000) i))
+                (rove:ok (and leaf-splits (every #'identity leaf-splits)))
+                (multiple-value-bind (level root) (btree-read-meta node)
+                  (rove:ok (= level 1))
+                  (let* ((leftmost (cdar (btree-insert-branch-entries node root)))
+                         (last-base (with-buf-read-page (page node leftmost)
+                                      (second (car (last (btree-page-entries page nil)))))))
+                    ;; Fill the gap before the next leaf's separator in ascending order.
+                    (setf leaf-splits nil)
+                    (loop for i from 1 to 500
+                          do (insert-key (+ (* last-base 1000) i) (+ 1499 i)))
+                    (rove:ok (and leaf-splits (notany #'identity leaf-splits)))
+                    ;; Insert below the maximum key of the rightmost leaf.
+                    (setf leaf-splits nil)
+                    (loop for i from 500 downto 1
+                          do (insert-key (+ 1498000 i) (+ 1999 i)))
+                    (rove:ok (and leaf-splits (notany #'identity leaf-splits)))
+                    (call-with-btree-relation-read-lock
+                     node
+                     (lambda ()
+                       (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                         (rove:ok
+                          (equal (append (loop for i from 0 to last-base collect i)
+                                         (loop for i from 1500 below 2000 collect i)
+                                         (loop for i from (1+ last-base) to 1498 collect i)
+                                         (loop for i from 2000 below 2500 collect i)
+                                         (list 1499))
+                                 (loop for tid = (btree-scan-next-tid cursor)
+                                       while tid collect (car tid))))))))))
+           (setf (symbol-function 'btree-split-entries) split)
+           (smgr-close-all)
+           (btree-forget node))))))
+
+(rove:deftest btree-append-to-interior-subtree-keeps-split-balanced
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 7313))
+         (unwind-protect
+              (flet ((key (n) (encode-index-key (list n) '(:int4))))
+                (btree-init node)
+                (loop for block from 1 to 4
+                      do (buf-write node block
+                                    (btree-page-build
+                                     (loop for offset from 1 to 408
+                                           collect (list (key (+ (* (1- block) 1000) offset))
+                                                         block offset))
+                                     nil)))
+                (loop for block from 5
+                      for keys in '((1 1001) (2001 3001) (1 2001))
+                      for children in '((1 2) (3 4) (5 6))
+                      do (buf-write node block
+                                    (btree-page-build (mapcar (lambda (n child)
+                                                                (cons (key n) child))
+                                                              keys children)
+                                                      t)))
+                (btree-write-meta node 2 7)
+                ;; The last child of the root's first subtree is an interior leaf.
+                (btree-insert node (key 1409) 2 409)
+                (rove:ok (= 204 (page-lp-count (buf-read node 2))))
+                (rove:ok (= 205 (page-lp-count (buf-read node 8))))
+                (rove:ok (equal '((2 . 409)) (btree-search node (key 1409)))))
+           (smgr-close-all)
+           (btree-forget node))))))
+
+(rove:deftest btree-insertion-compacts-duplicate-keys-before-splitting
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 7314)
+             (key (encode-index-key '(42) '(:int4))))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (loop for i from 1 to 600 do (btree-insert node key (* 2 i) 1))
+                (multiple-value-bind (level root) (btree-read-meta node)
+                  (rove:ok (zerop level))
+                  (with-buf-read-page (page node root)
+                    (rove:ok (< (page-lp-count page) 220))))
+                (btree-insert node key 199 1)
+                (rove:ok (equal '((198 . 1) (199 . 1) (200 . 1))
+                                (subseq (btree-search node key) 98 101)))
+                (loop for i from 601 to 1800 do (btree-insert node key (* 2 i) 1))
+                (rove:ok (= 1 (btree-read-meta node)))
+                (let ((expected (loop for i from 2 to 3600
+                                      when (or (evenp i) (= i 199))
+                                        collect (cons i 1))))
+                  (rove:ok (equal expected (btree-search node key)))
+                  (call-with-btree-relation-read-lock
+                   node
+                   (lambda ()
+                     (let* ((cursor (open-btree-scan-cursor-unlocked node nil nil :backward-p t))
+                            (scratch (list nil))
+                            (prefix (loop for tid = (btree-scan-next-tid cursor scratch)
+                                          while tid collect tid
+                                          until (plusp (btree-scan-frame-posting-remaining
+                                                        (first (btree-scan-cursor-stack cursor)))))))
+                       (rove:ok (btree-scan-cursor-stack cursor))
+                       (when (btree-scan-cursor-stack cursor)
+                         (let* ((page (car scratch))
+                                (saved (copy-seq page))
+                                (clone (clone-select-index-cursor cursor))
+                                (clone-scratch (list nil))
+                                (tail (loop for tid = (btree-scan-next-tid clone clone-scratch)
+                                            while tid collect tid)))
+                           (rove:ok (car clone-scratch) "the clone crossed a leaf boundary")
+                           (rove:ok (equalp saved page))
+                           (rove:ok (equal (reverse expected) (append prefix tail)))
+                           (rove:ok (equal tail
+                                           (loop for tid = (btree-scan-next-tid cursor scratch)
+                                                 while tid collect tid))))))))))
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest qualified-page-run-validates-before-writing
   (call-with-wal-scan-test-files
    nil 0

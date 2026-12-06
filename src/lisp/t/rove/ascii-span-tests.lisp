@@ -125,6 +125,50 @@
           (rove:ok (null (copy-validated-utf8-span bytes start end)))
           (rove:ok (equalp copy encoded)))))))
 
+#+pg-utf8-avx2
+(rove:deftest avx2-utf8-prefix-rechecks-straddling-continuations
+    (unless *terminal-utf8-avx2-p*
+      (rove:skip "AVX2 is unavailable on this processor"))
+  (when *terminal-utf8-avx2-p*
+    (dolist (entry '((#x800 #x9f) (#xd7ff #xa0) (#x10000 #x8f) (#x10ffff #x90)))
+      (destructuring-bind (scalar bad-second) entry
+        (loop for lead from 29 to 33
+              do (let* ((encoded (string->bytes (string (code-char scalar))))
+                        (start 5)
+                        (end (+ start 96))
+                        (offset (+ start lead))
+                        (bytes (make-array (+ end 1) :element-type '(unsigned-byte 8)
+                                                     :initial-element 65)))
+                   (setf (aref bytes end) #xff)
+                   (replace bytes encoded :start1 offset)
+                   (rove:ok (> (%utf8-avx2-prefix-end bytes start end) offset))
+                   (rove:ok (%utf8-span-valid-p bytes start end))
+                   (setf (aref bytes (1+ offset)) bad-second)
+                   (let ((tail (%utf8-avx2-prefix-end bytes start end)))
+                     (rove:ok (<= start tail offset))
+                     (rove:ok (not (%walk-short-utf8-octets bytes tail end nil))))
+                   (rove:ok (not (%utf8-span-valid-p bytes start end)))
+                   (let ((*terminal-utf8-avx2-p* nil))
+                     (rove:ok (not (%utf8-span-valid-p bytes start end))))))))))
+
+(rove:deftest compact-mixed-spill-validates-borrowed-text
+    (let* ((prefix (concatenate 'string "λx" (make-string 28 :initial-element #\a)))
+           (text (concatenate 'string prefix "ࠀ猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂"))
+           (expected (string->bytes text))
+           (frame (make-query-sort-spill-buffer))
+           (end (encode-query-sort-spill-item (vector text) frame)))
+      (rove:ok (integerp end))
+      #+x86-64
+      (let ((*terminal-utf8-avx2-p* nil))
+        (rove:ok (equalp expected (aref (decode-query-sort-spill-item frame end #*1) 0))))
+      (let ((octets (aref (decode-query-sort-spill-item frame end #*1) 0)))
+        (rove:ok (equalp expected octets))
+        (rove:ok (array-displacement octets)))
+      ;; Two envelope bytes and two three-byte headers precede the string.
+      (setf (aref frame (+ 8 (length (string->bytes prefix)) 1)) #x9f)
+      (rove:ok (rove:signals (decode-query-sort-spill-item frame end #*1)
+                             'sb-int:character-decoding-error))))
+
 (rove:deftest utf8-scalar-count-word-and-tail-boundaries
   (let ((bytes (make-array 264 :element-type '(unsigned-byte 8))))
     (dotimes (index (length bytes))

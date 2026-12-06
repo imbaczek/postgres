@@ -6,11 +6,12 @@ set -eu
 BASE=$(cd "$(dirname "$0")/.." && pwd)
 PORT=${PORT:-5462}
 SBCL=${SBCL:-sbcl}
+. "$BASE/t/test-support.sh"
+test_require_disk_space "${TMPDIR:-/tmp}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-wal-crash.XXXXXX")
 PGDATA="$TMP/data"
 LOG="$TMP/server.log"
 SRV=
-. "$BASE/t/test-support.sh"
 test_debug_setup wal-crash-recovery "$PORT" "$TMP" "$LOG"
 
 cleanup() {
@@ -1195,6 +1196,52 @@ psql_db -c 'VACUUM wal_toast_crash'
 [ "$(toast_chunk_count)" = "$old_chunks" ]
 psql_db -c "INSERT INTO wal_toast_crash VALUES (2, '$insert_value')"
 [ "$(psql_db -A -t -c "SELECT count(*) FROM wal_toast_crash WHERE (id=1 AND v='$old_value') OR (id=2 AND v='$insert_value')")" = 2 ]
+stop_server
+
+# Force an index leaf with posting lists to be restored from WAL.
+start_server '' "$PGDATA" '' 150 "$TMP/posting-control.sock"
+psql_db -c 'CREATE TABLE wal_postings (id integer, k integer)'
+psql_db -c 'CREATE INDEX wal_postings_k ON wal_postings (k)'
+psql_db -c 'CHECKPOINT'
+psql_db -c 'INSERT INTO wal_postings SELECT i, 42 FROM generate_series(1, 1800) s(i)'
+POSTING_REL=$(psql_db -A -t -c "SELECT relfilenode FROM pg_class WHERE relname = 'wal_postings_k'")
+case "$POSTING_REL" in
+    ''|*[!0-9]*) echo "invalid posting index relfilenode" >&2; exit 1 ;;
+esac
+posting_count() {
+    "$SBCL" --script "$BASE/t/control-client.lisp" unix "$TMP/posting-control.sock" >"$TMP/posting-count.out" <<EOF
+(let ((node $POSTING_REL) (posting-p nil))
+  (call-with-btree-relation-read-lock
+   node
+   (lambda ()
+     (with-buf-read-page (page node 1)
+       (do-live-page-items (page slot start size)
+         (when (logtest +btree-posting-flag+ (page-u16 page start))
+           (setf posting-p t))))))
+  (assert posting-p)
+  (format t "POSTINGS=~d~%" (length (btree-search node (encode-index-key '(42) '(:int4))))))
+(quit)
+EOF
+    awk -F= '/POSTINGS=/{print $2}' "$TMP/posting-count.out"
+}
+[ "$(posting_count)" = 1800 ]
+crash_server
+python3 - "$PGDATA/base/$POSTING_REL" <<'PY'
+import sys
+
+with open(sys.argv[1], "r+b") as stream:
+    stream.seek(8192 + 100)
+    original = stream.read(1)
+    assert len(original) == 1
+    stream.seek(-1, 1)
+    stream.write(bytes([original[0] ^ 1]))
+PY
+start_server '' "$PGDATA" '' 150 "$TMP/posting-control.sock"
+[ "$(posting_count)" = 1800 ]
+psql_db -c 'DELETE FROM wal_postings WHERE id % 2 = 0'
+psql_db -c 'VACUUM (FREEZE) wal_postings'
+[ "$(posting_count)" = 900 ]
+[ "$(psql_db -A -t -c 'SELECT sum(id) FROM wal_postings WHERE k = 42')" = 810000 ]
 stop_server
 
 echo "wal-crash-recovery: PASS"

@@ -1839,8 +1839,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                             (last (+ position size)))
                       (when (> last end) (error "Truncated sort spill string"))
                       (prog1 (if (and (or discard-p wire-text-p)
-                                      (or (%octet-span-ascii-p buffer position last)
-                                          (%walk-short-utf8-octets buffer position last nil)))
+                                      (%utf8-span-valid-p buffer position last))
                                  (unless discard-p
                                    (query-spill-octet-field buffer position last t))
                                  (bytes->string buffer :start position :end last :compact-ascii-p t))

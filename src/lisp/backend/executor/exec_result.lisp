@@ -282,10 +282,15 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (when (> end limit) (return-from encode-small-select-data-row nil))
                       (sql-integer-to-bytea value type buffer position)
                       (setf position end)))
+                   ;; Raw binary text already has a byte count. Only the frame
+                   ;; capacity matters after a spill turns characters into octets.
+                   ((and (member type '(:text :varchar))
+                         (typep value '(vector (unsigned-byte 8))))
+                    (emit value))
                    ((and (member type '(:text :varchar :name)) (<= (length value) 1024))
                     (let ((writer (select-row-field-writer value type)))
                       (if (stringp writer) (emit-string writer) (emit writer))))
-                   ((and (eq type :bytea) (<= (length value) 1024))
+                   ((eq type :bytea)
                     (check-type value (vector (unsigned-byte 8)))
                     (emit value))
                    ((member type '(:bool :char :float4 :float8 :date

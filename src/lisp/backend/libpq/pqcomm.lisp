@@ -45,17 +45,47 @@
          (output (make-string size :element-type 'character)))
     (and (%walk-short-utf8-octets bytes start end output) output)))
 
+#+x86-64
+(defvar *terminal-utf8-avx2-p* nil)
+
+#+x86-64
+(defun refresh-terminal-utf8-avx2 ()
+  "Recheck the SIMD capability when a saved backend image starts."
+  (setf *terminal-utf8-avx2-p*
+        #+pg-utf8-avx2
+        (and (fboundp 'pg-are::are-avx2-supported-p)
+             (funcall (symbol-function 'pg-are::are-avx2-supported-p)))
+        #-pg-utf8-avx2 nil))
+
+#+x86-64
+(progn
+  (refresh-terminal-utf8-avx2)
+  (pushnew 'refresh-terminal-utf8-avx2 sb-ext:*init-hooks*))
+
+(defun %utf8-span-valid-p (bytes start end)
+  "Validate a checked octet span without constructing its characters."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end))
+  (or (%octet-span-ascii-p bytes start end)
+      (%walk-short-utf8-octets
+       bytes
+       #+x86-64
+       (let ((position (if (>= (- end start) 32)
+                           (%utf8-packed-prefix-end bytes start end)
+                           start)))
+         #+pg-utf8-avx2
+         (if (and *terminal-utf8-avx2-p* (>= (- end position) 32))
+             (%utf8-avx2-prefix-end bytes position end)
+             position)
+         #-pg-utf8-avx2 position)
+       #-x86-64 start
+       end nil)))
+
 (defun copy-validated-utf8-span (bytes start end)
   "Copy a structurally bounded UTF-8 span for terminal output."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end))
-  (when (or (%octet-span-ascii-p bytes start end)
-            (%walk-short-utf8-octets bytes
-                                     #+x86-64 (if (>= (- end start) 32)
-                                                  (%utf8-packed-prefix-end bytes start end)
-                                                  start)
-                                     #-x86-64 start
-                                     end nil))
+  (when (%utf8-span-valid-p bytes start end)
     (subseq bytes start end)))
 
 (defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p)

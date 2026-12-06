@@ -6,6 +6,9 @@ from dml_resources import check as check_resources
 from dml_concurrency import check as check_concurrency
 from subqueries_concurrency import control
 
+# One-digit IDs keep the tuple inline. Longer IDs cross the TOAST target.
+TOAST_BOUNDARY_PAYLOAD = "a" * 2002
+
 SETUP = (
     "CREATE SEQUENCE dml_seq",
     "CREATE TABLE dml_source(id int,label varchar(5),v int)",
@@ -18,6 +21,8 @@ SETUP = (
     "INSERT INTO dml_self VALUES(1,10),(2,20)",
     "CREATE TABLE dml_successor(id int PRIMARY KEY,v int)",
     "INSERT INTO dml_successor VALUES(1,10)",
+    "CREATE TABLE dml_generated(id smallint)",
+    "CREATE TABLE dml_generated_toast(payload text,id text)",
 )
 
 CASES = [
@@ -55,6 +60,19 @@ CASES = [
     "INSERT INTO dml_target(id) SELECT 2147483648::bigint",
     "INSERT INTO dml_self SELECT id+10,v FROM dml_self ORDER BY id RETURNING *",
     "SELECT id,v FROM dml_self ORDER BY id",
+    "INSERT INTO dml_generated SELECT id FROM generate_series(1,150) AS input(id)",
+    "SELECT count(*),sum(id) FROM dml_generated",
+    "BEGIN",
+    "SAVEPOINT generated_batch",
+    "INSERT INTO dml_generated SELECT generate_series(151,350)::smallint",
+    "SELECT count(*),sum(id) FROM dml_generated",
+    "ROLLBACK TO SAVEPOINT generated_batch",
+    "INSERT INTO dml_generated SELECT generate_series(32700,32800)::smallint",
+    "ROLLBACK TO SAVEPOINT generated_batch",
+    "COMMIT",
+    "SELECT count(*),sum(id) FROM dml_generated",
+    f"INSERT INTO dml_generated_toast SELECT '{TOAST_BOUNDARY_PAYLOAD}'::text, generate_series(1,100)",
+    f"SELECT id,payload = '{TOAST_BOUNDARY_PAYLOAD}' FROM dml_generated_toast ORDER BY id::integer",
     "INSERT INTO dml_target(id) VALUES(20),(21) RETURNING 1/(21-id)",
     "SELECT id FROM dml_target WHERE id>=20 ORDER BY id",
     "UPDATE dml_target AS d SET v=v+1 WHERE id=1 RETURNING d.*,old.v,new.v",
@@ -191,6 +209,7 @@ def check_restart(reference, native, base, socket):
     try:
         for sql in ("SELECT id,label,v FROM dml_target ORDER BY id",
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
+                    "SELECT count(*),sum(id) FROM dml_generated",
                     "SELECT count(*) FROM dml_sink", "SELECT count(*) FROM dml_cancel",
                     "INSERT INTO dml_target(id) VALUES(70) ON CONFLICT(id) DO UPDATE SET v=excluded.id RETURNING id,old.v,new.v",
                     "DELETE FROM dml_target WHERE id=70 RETURNING id,v"):

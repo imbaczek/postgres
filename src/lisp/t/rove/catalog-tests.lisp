@@ -2025,6 +2025,28 @@
                  (pg-error (e) (string= (pg-error-sqlstate e) "54000")))
                "an unsplittable entry reports 54000")))
 
+(rove:deftest btree-rightmost-append-split-leaves-room-on-the-right
+    (dolist (fixture '((:int4 409) (:int8 293)))
+      (destructuring-bind (type count) fixture
+        (let ((entries
+                (loop for index from 1 to count
+                      collect (list (encode-index-key (list (floor index 17)) (list type))
+                                    (floor index 200) (1+ (mod index 200))))))
+          (multiple-value-bind (balanced-left balanced-right) (btree-split-entries entries nil)
+            (declare (ignore balanced-right))
+            (multiple-value-bind (left right) (btree-split-entries entries nil t)
+              (rove:ok (> (length left) (length balanced-left)))
+              (let ((left-page (btree-page-build left nil))
+                    (right-page (btree-page-build right nil))
+                    (capacity (- +blcksz+ +size-of-page-header+)))
+                (rove:ok (and left-page right-page))
+                (when left-page
+                  (let* ((occupied (- capacity (page-free-space left-page)))
+                         (entry-size (/ occupied (length left)))
+                         (target (floor (* capacity 9) 10)))
+                    (rove:ok (<= (* 2 (abs (- occupied target))) entry-size)))))
+              (rove:ok (equalp entries (append left right)))))))))
+
 (rove:deftest btree-equality-children-preserve-the-duplicate-boundary
     (flet ((key (text) (encode-index-key (list text) '(:varchar))))
       (let* ((entries (loop for word in '("c" "b" "b" "b" "d" "d" "z")
@@ -2065,6 +2087,91 @@
                               (loop for slot from 1 to (page-lp-count input)
                                     for tid = (btree-scan-leaf-tid input slot nil nil key)
                                     when tid collect tid)))))))))
+
+(rove:deftest btree-readers-expand-posting-tids-in-order
+    (let* ((key (encode-index-key '(42) '(:int4)))
+           (page (btree-page-build (list (list key 1 1)) nil))
+           (key-end (+ 2 (length key)))
+           (posting (make-array (+ key-end 18) :element-type '(unsigned-byte 8)))
+           (expected '((1 . 1) (2 . 1) (2 . 2) (4 . 1) (5 . 1))))
+      (page-set-u16 posting 0 (logior #x4000 (length key)))
+      (replace posting key :start1 2)
+      (loop for (block . offset) in (subseq expected 1 4)
+            for position from key-end by 6
+            do (page-set-u32 posting position block)
+               (page-set-u16 posting (+ position 4) offset))
+      (rove:ok (page-add-item page posting :allow-reuse nil))
+      (rove:ok (page-add-item page (encode-leaf-entry key 5 1) :allow-reuse nil))
+      (rove:ok (equal expected (btree-equal-page-leaf-tids page key)))
+      (rove:ok (equal expected
+                      (mapcar (lambda (entry) (cons (second entry) (third entry)))
+                              (btree-page-entries page nil))))
+      (let ((visited nil))
+        (rove:ok (btree-equal-page-some-tid
+                  page key
+                  (lambda (block offset)
+                    (push (cons block offset) visited)
+                    (and (= block 2) (= offset 2)))))
+        (rove:ok (equal (subseq expected 0 3) (nreverse visited))))
+      (rove:testing "Vacuum preserves surviving TIDs and leaves the source page unchanged"
+                    (let ((original (copy-seq page)))
+                      (flet ((prune (&rest dead-tids)
+                               (btree-vacuum-rebuild-leaf page (make-btree-vacuum-dead-tids dead-tids))))
+                        (rove:ok (null (prune '(99 . 1))))
+                        (rove:ok (equal '((1 . 1) (2 . 2) (4 . 1) (5 . 1))
+                                        (btree-equal-page-leaf-tids (prune '(2 . 1)) key)))
+                        (rove:ok (equalp (btree-page-build (list (list key 1 1) (list key 4 1) (list key 5 1)) nil)
+                                         (prune '(2 . 1) '(2 . 2))))
+                        (rove:ok (equalp (btree-page-build (list (list key 1 1) (list key 5 1)) nil)
+                                         (prune '(2 . 1) '(2 . 2) '(4 . 1)))))
+                      (rove:ok (equalp original page))))
+      (dolist (step '(1 -1))
+        (let* ((order (if (plusp step) expected (reverse expected)))
+               (frame (make-btree-scan-frame :level 0 :page page
+                                             :next (if (plusp step) 1 3)
+                                             :end (if (plusp step) 3 1)))
+               (cursor (make-btree-scan-cursor :step step :stack (list frame))))
+          (rove:ok (equal (subseq order 0 2)
+                          (loop repeat 2 collect (btree-scan-next-tid cursor))))
+          (let ((clone (clone-select-index-cursor cursor)))
+            (dolist (scan (list cursor clone))
+              (rove:ok (equal (subseq order 2)
+                              (loop for tid = (btree-scan-next-tid scan)
+                                    while tid collect tid)))))))))
+
+(rove:deftest btree-split-preserves-full-leaf-posting-partitions
+    (flet ((octets (length value)
+             (make-array length :element-type '(unsigned-byte 8) :initial-element value)))
+      (let* ((key (octets 127 20))
+             (payload (octets (+ (length key) 9) 0))
+             (capacity (- +blcksz+ +size-of-page-header+)))
+        (page-set-u32 payload 1 (length key))
+        (page-set-u32 payload 5 (length key))
+        (replace payload key :start1 9)
+        (let* ((segmented (make-btree-storage-key :logical key :payload payload))
+               (first (make-btree-leaf-posting :key segmented :count 3
+                                               :entries (loop for i from 1 to 3 collect (list segmented i 1))))
+               (second (make-btree-leaf-posting :key key :count 5
+                                                :entries (loop for i from 4 to 8 collect (list key i 1))))
+               (last (list (octets 4 60) 10 1))
+               (fixed (btree-page-build (list first second last) nil))
+               (filler-size (- (page-free-space fixed) +size-of-item-id+ 8))
+               (filler (list (octets filler-size 40) 9 1))
+               (old (btree-page-build (list first second filler last) nil))
+               (new (list (octets (- capacity 16) 10) 11 1)))
+          (rove:ok (zerop (page-free-space old)))
+          (multiple-value-bind (physical postings-p) (btree-page-entries old nil t)
+            (rove:ok postings-p)
+            (let* ((inserted (btree-insert-packed-leaf-entry physical (list key 2 2)))
+                   (members (btree-leaf-posting-entries (first inserted))))
+              (rove:ok (eq (rest inserted) (rest physical)))
+              (rove:ok (equal '((1 1) (2 1) (2 2) (3 1)) (mapcar #'rest members))))
+            (let ((proposed (btree-insert-packed-leaf-entry physical new)))
+              (rove:ok (eq (rest proposed) physical))
+              (rove:ok (null (btree-pack-leaf-entries proposed)))
+              (multiple-value-bind (left right) (btree-split-entries proposed nil)
+                (rove:ok (equal left (list new)))
+                (rove:ok (equalp old (btree-page-build right nil))))))))))
 
 (rove:deftest page-item-walk-matches-point-reads
   (let* ((page (make-page))

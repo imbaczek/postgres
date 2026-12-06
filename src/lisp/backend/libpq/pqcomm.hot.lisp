@@ -235,6 +235,65 @@ point, while that walker still handles mixed groups and short tails."
             do (incf start (the (member 6 8) step)))))
   start)
 
+#+pg-utf8-avx2
+(defun %utf8-avx2-prefix-end (bytes start end)
+  "Validate complete mixed-width groups in a stable, checked UTF-8 span.
+The caller confirms AVX2 and OS support. Each continuation must be justified
+by a lead inside the block. Retry an unfinished final scalar at its lead."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 1)))
+  ;; In particular, short probes do not execute any AVX instruction.
+  (when (< (- end start) 32)
+    (return-from %utf8-avx2-prefix-end start))
+  (sb-sys:with-pinned-objects (bytes)
+    (let ((data (sb-sys:vector-sap bytes))
+          (limit (the fixnum (- end 32))))
+      (prog1
+          (loop while (<= start limit)
+                for vector = (sb-simd-avx2:s8.32-sap-ref data start)
+                for high = (sb-simd-avx2:s8.32-movemask vector)
+                do (if (zerop high)
+                       (incf start 32)
+                       ;; Compare signed lanes. Bytes 80–FF therefore use
+                       ;; their negative signed representations as thresholds.
+                       (flet ((above (threshold)
+                                (sb-simd-avx2:u8.32-movemask
+                                 (sb-simd-avx2:s8.32> vector (sb-simd-avx2:s8.32-broadcast threshold))))
+                              (at (byte)
+                                (sb-simd-avx2:u8.32-movemask
+                                 (sb-simd-avx2:s8.32= vector (sb-simd-avx2:s8.32-broadcast byte)))))
+                         (declare (inline above at))
+                         (let* ((lead2 (logand high (above -65)))
+                                (lead3 (logand high (above -33)))
+                                (lead4 (logand high (above -17)))
+                                ;; Lead masks overlap by construction. Shifting each
+                                ;; one demands the next lane at that scalar width.
+                                (continuations (logxor high lead2))
+                                (required (logior (ash lead2 1) (ash lead3 2) (ash lead4 3))))
+                           (unless (and (= continuations (ldb (byte 32 0) required))
+                                        (zerop (logandc2 lead2 (above -63)))
+                                        (zerop (logand high (above -12))))
+                             (return start))
+                           ;; Exceptional leads constrain the next continuation.
+                           ;; Mask the second-byte checks to the loaded lanes.
+                           (let* ((at-least-a0 (above -97))
+                                  (at-least-90 (above -113))
+                                  (invalid-second
+                                    (logior (logandc2 (ash (at -32) 1) at-least-a0)
+                                            (logand (ash (at -19) 1) at-least-a0)
+                                            (logandc2 (ash (at -16) 1) at-least-90)
+                                            (logand (ash (at -12) 1) at-least-90))))
+                             (unless (zerop (ldb (byte 32 0) invalid-second))
+                               (return start)))
+                           ;; If continuation bits extend past the block, the
+                           ;; highest lead is the unfinished scalar.
+                           (incf start (if (> required #xffffffff)
+                                           (the fixnum (1- (integer-length lead2)))
+                                           32)))))
+                finally (return start))
+        (sb-simd-avx:vzeroupper)))))
+
 (defun %string-span-utf8-size (string start end)
   "Count UTF-8 bytes without allocation, or return NIL for an invalid scalar.
 The caller supplies a stable string and valid fixnum span of at most 4096 characters.

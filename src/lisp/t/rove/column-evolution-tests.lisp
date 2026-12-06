@@ -77,7 +77,7 @@
 (rove:deftest canonical-index-rows-own-payload-and-defer-noncanonical-tuples
   (let* ((id (make-pg-column :type :int8))
          (columns (vector id (make-pg-column :type :bytea)))
-         (reader (make-canonical-index-row-reader columns nil))
+           (reader (make-canonical-heap-row-reader columns nil))
          (bytes (make-array 127 :element-type '(unsigned-byte 8) :initial-element 65))
          (wide (make-array 5000 :element-type '(unsigned-byte 8) :initial-element 66))
          (compressed (make-heap-compressed-varlena :payload (toast-compressed-payload wide)))
@@ -96,8 +96,30 @@
       (dolist (physical (list +null+ compressed external))
         (rove:ok (null (read-row (form-heap-tuple (vector 42 physical) columns 1 0 0 0 1)))))
       (rove:ok (null (read-row (form-heap-tuple #(42) (vector id) 1 0 0 0 1)))))
-    (rove:ok (null (make-canonical-index-row-reader
+      (rove:ok (null (make-canonical-heap-row-reader
                     (vector id (make-pg-column :type :bytea :dropped-p t)) nil)))))
+
+(rove:deftest canonical-varlena-rows-can-reuse-a-scan-destination
+    (let ((fixed (map 'vector (lambda (type) (make-pg-column :type type)) '(:int4 :int8)))
+          (destination (make-array 3)))
+      (rove:ok (null (make-canonical-heap-row-reader fixed nil :varlena-only-p t)))
+      (dolist (type '(:bytea :text :varchar))
+        (let* ((columns (concatenate 'vector fixed (vector (make-pg-column :type type))))
+               (reader (make-canonical-heap-row-reader columns nil :destination destination :varlena-only-p t))
+               (payload (if (eq type :bytea)
+                            (make-array 127 :element-type '(unsigned-byte 8) :initial-element 65)
+                            (make-string 127 :initial-element #\λ)))
+               (tuple (form-heap-tuple (vector -42 9000000000 payload) columns 1 0 0 0 1))
+               (start 5)
+               (end (+ start (length tuple)))
+               (page (make-array end :element-type '(unsigned-byte 8))))
+          (replace page tuple :start1 start)
+          (let ((row (funcall reader page start end
+                              (page-u16 page (+ start +heap-tuple-infomask-off+)))))
+            (rove:ok (eq destination row))
+            (rove:ok (equalp row (deform-heap-tuple page columns :start start :limit end :metadata :none)))
+            (fill page 0)
+            (rove:ok (equalp row (vector -42 9000000000 payload))))))))
 
 (rove:deftest fixed-heap-row-layout-respects-tuple-boundaries
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))

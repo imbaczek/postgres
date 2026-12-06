@@ -182,6 +182,36 @@
             (close-sql-iterator iterator))
           (rove:ok closed))))))
 
+(rove:deftest stored-routine-sum-reader-resolves-the-descriptor-for-each-row
+    (let* ((signature '("public" "sum_input" (:int8)))
+           (call (list :func "sum_input" '((:cast (:col 1 :type :int4) :type :int8))
+                       :type :int8 :routine-signature signature))
+           (reader (prepare-sum-routine-column-reader call))
+           (old-lookup (symbol-function 'lookup-stored-routine-for-call))
+           (old-evaluate (symbol-function 'evaluate-stored-scalar-routine))
+           (descriptor :first))
+      (rove:ok (functionp reader))
+      (when reader
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'lookup-stored-routine-for-call)
+                     (lambda (expression &optional admitted-signature)
+                       (assert (and (eq expression call) (eq admitted-signature signature)))
+                       descriptor))
+               (setf (symbol-function 'evaluate-stored-scalar-routine)
+                     (lambda (routine arguments &rest options)
+                       (declare (ignore options))
+                       (cons routine arguments)))
+               (rove:ok (equal '(:first -2147483648) (funcall reader #(-2147483648))))
+               (setf descriptor :replacement)
+               (rove:ok (equal (list :replacement +null+) (funcall reader (vector +null+)))))
+          (setf (symbol-function 'lookup-stored-routine-for-call) old-lookup
+                (symbol-function 'evaluate-stored-scalar-routine) old-evaluate)))
+      (dolist (option '(:deferred-routine-defaults :index-inline-omitted
+                        :portal-inline-unused-arguments :portal-inline-routine
+                        :bootstrap-inline-evaluator :bootstrap-fixed-p))
+        (rove:ok (null (prepare-sum-routine-column-reader (append call (list option t))))))))
+
 (rove:deftest fused-sum-cancels-before-reading-another-row
   (dolist (scan-polls-p '(nil t))
     (let* ((*backend* (make-backend))
@@ -876,12 +906,27 @@
              (rove:ok (null (query-sort-run-buffer-compact-key-slots buffer)))))
       (close-query-sort-run-buffer buffer))))
 
+(rove:deftest binary-wide-octet-fields-use-available-datarow-space
+    (let* ((octets (make-array 1260 :element-type '(unsigned-byte 8) :initial-element 65))
+           (expected (concatenate '(vector (unsigned-byte 8)) #(68)
+                                  (u32-to-bytes (+ (length octets) 10))
+                                  (u16-to-bytes 1)
+                                  (u32-to-bytes (length octets)) octets))
+           (buffer (make-array (length expected) :element-type '(unsigned-byte 8)))
+           (*select-result-formats* #(1)))
+      (dolist (type '(:text :varchar :bytea))
+        (let ((targets (list (list :type type))))
+          (rove:ok (eql (length buffer) (encode-small-select-data-row (vector octets) targets buffer)))
+          (rove:ok (equalp expected buffer))
+          (rove:ok (null (encode-small-select-data-row (vector octets) targets buffer 1)))))))
+
 (rove:deftest spilled-fetch-replays-packed-runs-and-ordinary-rows
   (let ((original (fdefinition 'exec-fetch-cursor))
         (portal (make-extended-portal :result-formats #(1)))
         (cursor (make-extended-portal :scroll-spool t))
         (narrow (make-array 256 :element-type '(unsigned-byte 8) :initial-element 65))
-        (wide (make-array 1260 :element-type '(unsigned-byte 8) :initial-element 66))
+          (wide (make-string 630 :element-type 'character :initial-element #\λ))
+          (oversized (make-array 4200 :element-type '(unsigned-byte 8) :initial-element 66))
         (*backend* nil)
         (*query-temp-directory* (uiop:temporary-directory)))
     (unwind-protect
@@ -890,7 +935,9 @@
                  (lambda (stream ast &optional receive finish)
                    (declare (ignore stream ast))
                    (dotimes (index 150)
-                     (funcall receive (vector (if (or (= index 75) (eq mode :oversized)) wide narrow))))
+                       (funcall receive (vector (cond ((eq mode :oversized) oversized)
+                                                      ((= index 75) wide)
+                                                      (t narrow)))))
                    (funcall finish)
                    150))
            (let ((*query-temp-file-limit-bytes* (when (eq mode :finite-quota) (* 1024 1024)))
@@ -919,7 +966,7 @@
                                       (loop for (row present-p) = (multiple-value-list (sql-iterator-next reader))
                                             while present-p
                                             thereis
-                                            (and (= (length row) 1) (equalp (svref row 0) wide)
+                                                                     (and (= (length row) 1) (equalp (svref row 0) (string->bytes wide))
                                                  (array-displacement (svref row 0))))))
                                 (close-sql-iterator reader))))
                           (progn

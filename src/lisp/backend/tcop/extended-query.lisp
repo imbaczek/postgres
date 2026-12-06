@@ -1882,6 +1882,9 @@ so it cannot identify the invalid span in a Bind field."
                                  (or (null parameter)
                                      (eq (first parameter) :parameter))))))))))))
 
+(defconstant +packed-fetch-run-byte-capacity+ (- +query-sort-spill-buffer-size+ 9)
+  "Available wire bytes after the compact envelope, vector header, octet header and marker.")
+
 (defun packable-binary-fetch-row-p (row field-type)
   "Recognize rows whose bounded binary encoder cannot need a renderer."
   (and (typep row 'simple-vector) (= (length row) 1)
@@ -1893,7 +1896,8 @@ so it cannot identify the invalid span in a Bind field."
                (:int8 (typep value '(signed-byte 64)))
                ((:text :varchar :bytea)
                 (and (typep value '(simple-array (unsigned-byte 8) (*)))
-                     (<= (length value) 1024))))))))
+                     ;; A one-column DataRow adds eleven header bytes.
+                     (<= (length value) (- +packed-fetch-run-byte-capacity+ 11)))))))))
 
 (defun spool-extended-fetch-rows (portal ast cursor spool targets pack-p)
   "Materialize FETCH under the cursor owner and return the SQL row count for a packed spill."
@@ -1925,9 +1929,7 @@ so it cannot identify the invalid span in a Bind field."
                            (append-row row)))
                      (progn (flush-frames) (append-row row)))))
              (pack-prefix (retained)
-               ;; Leave room for the compact envelope, vector header, octet
-               ;; header and marker. A larger run would use the generic codec.
-               (setf frames (make-array (- +query-sort-spill-buffer-size+ 9)
+               (setf frames (make-array +packed-fetch-run-byte-capacity+
                                         :element-type '(unsigned-byte 8))
                      view (make-array (length frames)
                                       :element-type '(unsigned-byte 8)

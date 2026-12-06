@@ -30,6 +30,62 @@
             (pg-error (error) (setf state (pg-error-sqlstate error))))
           (rove:ok (equal state "42601") sql)))))
 
+(rove:deftest inline-insert-select-plan-recognizes-safe-generated-rows
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (table (make-pg-class
+                   :oid 9001 :name "dst" :relfilenode 9001
+                   :columns (vector (make-pg-column :name "id" :type :int4 :typmod -1 :attnum 1)))))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "dst" (database-tables database)) table)
+      (dolist (case '(("INSERT INTO dst SELECT generate_series(1, 100)" t)
+                      ("INSERT INTO dst SELECT id FROM generate_series(1, 100) AS input(id)" t)
+                      ("INSERT INTO dst SELECT random()::integer FROM generate_series(1, 100)" nil)
+                      ("INSERT INTO dst SELECT id FROM dst" nil)))
+        (destructuring-bind (sql expected) case
+          (let* ((prepared (prepare-dml-subqueries (first (parse-statements sql))))
+                 (source (getf prepared :insert-source-plan)))
+            (rove:ok (eq expected (not (null (inline-insert-select-plan-p (query-plan-physical source)))))
+                     sql))))))
+
+(rove:deftest inline-insert-select-flushes-bounded-batches-before-scalar-fallback
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (columns (vector (make-pg-column :name "id" :type :int4 :typmod -1 :attnum 1)))
+           (table (make-pg-class :oid 9001 :name "dst" :relfilenode 9001 :columns columns))
+           (original-publish (symbol-function 'publish-inline-heap-insert-batch))
+           (original-insert (symbol-function 'insert-tuple-with-unique))
+           (batch-sizes nil)
+           (writes nil))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "dst" (database-tables database)) table)
+      (let* ((ast (first (parse-statements "INSERT INTO dst SELECT generate_series(1,150)")))
+             (prepared (prepare-dml-subqueries ast))
+             (source (getf prepared :insert-source-plan)))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'publish-inline-heap-insert-batch)
+                     (lambda (target relation xid tuples)
+                       (declare (ignore target relation xid))
+                       (let ((first-batch-p (null batch-sizes)))
+                         (push (length tuples) batch-sizes)
+                         ;; Reject the second batch before publishing any of it.
+                         (when first-batch-p
+                           (dolist (tuple tuples)
+                             (push (aref (deform-heap-tuple tuple columns :metadata :none) 0) writes))
+                           t))))
+               (setf (symbol-function 'insert-tuple-with-unique)
+                     (lambda (target values &rest keys)
+                       (declare (ignore target keys))
+                       (push (aref values 0) writes)))
+               (rove:ok (= 150 (insert-inline-select-batches source prepared table 9001 1)))
+               (rove:ok (equal batch-sizes '(64 64)))
+               (rove:ok (equal (nreverse writes) (loop for i from 1 to 150 collect i))))
+          (setf (symbol-function 'publish-inline-heap-insert-batch) original-publish
+                (symbol-function 'insert-tuple-with-unique) original-insert)))))
+
 (rove:deftest combo-command-id-snapshot-boundaries
     (let* ((xid 987654321) (combo (make-combo-command-id xid 1 3))
                            (at-delete (make-snapshot-struct :xmin xid :xmax (1+ xid) :xip (list xid) :curcid 3))

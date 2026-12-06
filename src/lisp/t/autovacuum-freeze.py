@@ -2426,8 +2426,9 @@ def verify_segmented_index_vacuum_replay(fixture):
           (pg::with-buf-read-page (page node block)
             (when (and page (= (pg::btree-page-type page) pg::+btree-page-leaf+))
               (pg::do-live-page-items (page slot offset size)
-                (when (logbitp 15 (pg::validate-btree-leaf-item page offset size))
-                  (incf segments))))))
+                 (multiple-value-bind (field count) (pg::btree-leaf-item-shape page offset size)
+                   (when (logbitp 15 field)
+                     (incf segments count)))))))
         (cons segments
               (loop for id in '(1 2)
                     for count = 0

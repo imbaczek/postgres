@@ -1010,28 +1010,32 @@ Assignment evaluation already coerces to the destination typmod and checks origi
                     (and compatible origin)))))
       (values (eval-expr expression environment) nil nil)))
 
+(defun inline-heap-insert-target-p (prepared table xid)
+  "Check target invariants shared by inline VALUES and generated SELECT inserts."
+  (let ((attnums (getf prepared :attnums)))
+    (and (not (or (getf prepared :conflict) (getf prepared :returning)
+                  (getf prepared :ctes) (pg-class-checks table)
+                  (logical-capture-xid-needed-p xid)))
+         (= (length attnums) (length (pg-class-columns table)))
+         (loop for attnum in attnums for expected from 1 always (= attnum expected))
+         (with-write-lock
+           (ensure-current-table table)
+           (null (table-indexes table nil #'pg-index-ready-p))))))
+
 (defun literal-heap-insert-p (prepared table xid)
   "Batch only literal assignments whose row preparation has no SQL side effects."
   (let ((rows (getf prepared :rows))
-        (columns (pg-class-columns table))
-        (attnums (getf prepared :attnums)))
+        (width (length (pg-class-columns table))))
     (and (rest rows)
-         (not (or (getf prepared :insert-source-plan) (getf prepared :conflict)
-                  (getf prepared :returning) (getf prepared :ctes)
-                  (pg-class-checks table) (pg-class-toast table)
-                  (logical-capture-xid-needed-p xid)))
-         (= (length attnums) (length columns))
-         (loop for attnum in attnums for expected from 1 always (= attnum expected))
+         (not (or (getf prepared :insert-source-plan) (pg-class-toast table)))
          (every (lambda (row)
-                  (and (= (length row) (length columns))
+                  (and (= (length row) width)
                        (every (lambda (expression)
                                 (and (consp expression) (eq (first expression) :assignment)
                                      (immutable-literal-expression-p (second expression))))
                               row)))
                 rows)
-         (with-write-lock
-           (ensure-current-table table)
-           (null (table-indexes table nil #'pg-index-ready-p))))))
+         (inline-heap-insert-target-p prepared table xid))))
 
 (defun prepare-literal-heap-insert (expressions columns xid cid &optional values-buffer layout-scratch)
   "Prepare one inline row without publishing it.
@@ -1056,6 +1060,13 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
         (error condition))
       nil)))
 
+(defun publish-inline-heap-insert-batch (table relfilenode xid tuples)
+  "Publish TUPLES while the target remains current and has no ready indexes."
+  (with-write-lock
+    (ensure-current-table table)
+    (unless (table-indexes table nil #'pg-index-ready-p)
+      (heapam-insert-formed-tuples relfilenode tuples xid))))
+
 (defun insert-literal-heap-batches (table relfilenode xid columns rows scalar inserted retain-values-p)
   "Write bounded literal batches, using SCALAR for any chunk that cannot batch.
 When INSERTED only counts rows, reuse the evaluation and layout vectors."
@@ -1072,12 +1083,9 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                                for row = (prepare-literal-heap-insert expressions columns xid cid values-buffer layout-scratch)
                                while row collect row)
           for tids = (when (= (length prepared) (length chunk))
-                       (with-write-lock
-                         (ensure-current-table table)
-                         (unless (table-indexes table nil #'pg-index-ready-p)
-                           (heapam-insert-formed-tuples relfilenode
-                                                        (if retain-values-p (mapcar #'second prepared) prepared)
-                                                        xid))))
+                       (publish-inline-heap-insert-batch
+                        table relfilenode xid
+                        (if retain-values-p (mapcar #'second prepared) prepared)))
           do (if tids
                  (loop for row in prepared for (block . offnum) in tids
                        do (if retain-values-p
@@ -1113,6 +1121,103 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
          (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
     (map-query-plan-rows source relations
                          (lambda (row) (funcall insert-row expressions (car row))))))
+
+(defun inline-insert-select-plan-p (node)
+  "Recognize generated input whose evaluation cannot observe delayed heap writes."
+  (labels ((value-p (expression)
+             (case (first expression)
+               ((:col :const :parameter) t)
+               (:cast
+                (and (member (expr-type expression) '(:int2 :int4 :int8))
+                     (member (expr-type (second expression)) '(:int2 :int4 :int8))
+                     (value-p (second expression))))))
+           (series-p (call)
+             (and (eq (first call) :set-func)
+                  (equal (second call) "generate_series")
+                  (let ((types (getf (cdddr call) :builtin-argument-types)))
+                    (and types (every (lambda (type) (member type '(:int4 :int8))) types)))
+                  (every #'value-p (third call)))))
+    (case (first node)
+      (:result (null (rest node)))
+      (:project (and (every (lambda (target) (value-p (getf target :expr))) (second node))
+                     (inline-insert-select-plan-p (third node))))
+      (:project-set (and (every #'series-p (second node))
+                         (inline-insert-select-plan-p (third node))))
+      (:subquery-scan (and (eql (third node) 0)
+                           (inline-insert-select-plan-p (fourth node)))))))
+
+(defun inline-insert-select-p (source prepared table xid)
+  "Check that every target value is supplied by an independent generated source."
+  (let ((columns (pg-class-columns table))
+        (assignments (getf prepared :source-assignments)))
+    (and (= (length columns) (length assignments))
+         ;; Bound pre-TOAST encoding cost. Compound varlena datums can hide
+         ;; large payloads even when their outer representation is small.
+         (every (lambda (column)
+                  (let ((type (pg-column-type column)))
+                    (or (not (heap-varlena-type-p type))
+                        (member type '(:bytea :text :varchar :bpchar)))))
+                columns)
+         (every (lambda (target)
+                  (let ((assignment (getf target :expr)))
+                    (and (consp assignment) (eq (first assignment) :assignment)
+                         (consp (second assignment)) (eq (first (second assignment)) :col))))
+                assignments)
+         (inline-insert-select-plan-p (query-plan-physical source))
+         (inline-heap-insert-target-p prepared table xid))))
+
+(defun insert-inline-select-batches (source prepared table relfilenode xid)
+  "Publish owned inline tuples in bounded batches. Use scalar insertion for
+oversized rows and batches rejected before publication because an index is ready."
+  (let* ((columns (pg-class-columns table))
+         (cid (backend-command-id *backend*))
+         (width (length columns))
+         (layout (cons (make-array width) (make-array width)))
+         (tuples nil)
+         (rows nil)
+         (pending 0)
+         (batching-p t)
+         (count 0))
+    (labels ((insert-scalar (values)
+               ;; The admitted writer is already excluded from logical capture.
+               (insert-tuple-with-unique table values)
+               (incf count))
+             (flush ()
+               (when tuples
+                 (check-for-interrupts)
+                 (detach-select-index-scans)
+                 (if (publish-inline-heap-insert-batch table relfilenode xid (nreverse tuples))
+                     (incf count pending)
+                     (progn
+                       (setf batching-p nil)
+                       (dolist (values (nreverse rows)) (insert-scalar values))))
+                 (setf tuples nil rows nil pending 0)))
+             (append-row (expressions environment)
+               (check-for-interrupts)
+               (let ((values (map 'vector (lambda (expr) (eval-subquery-assignment expr environment))
+                                  expressions)))
+                 (check-not-null values columns)
+                 (let ((tuple
+                         (when (and batching-p
+                                    (notany (lambda (value)
+                                              (or (heap-external-varlena-p value)
+                                                  (heap-compressed-varlena-p value)
+                                                  (and (vectorp value)
+                                                       (> (length value) +toast-tuple-target+))))
+                                            values))
+                           (form-heap-tuple values columns xid 0 cid 0 0 nil layout))))
+                   (if (and tuple (<= (length tuple) +toast-tuple-target+))
+                       (progn
+                         (push values rows)
+                         (push tuple tuples)
+                         (when (= (incf pending) 64) (flush)))
+                       (progn
+                         (when tuple (fill (cdr layout) nil))
+                         (flush)
+                         (insert-scalar values)))))))
+      (map-insert-select-rows source prepared relfilenode #'append-row)
+      (flush))
+    count))
 
 (defun exec-insert-subqueries-body (stream ast)
   ;; Successive rows can reuse retired copies without changing any page
@@ -1209,7 +1314,9 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
            ;; including when source and target are the same relation.
            (let ((source (getf prepared :insert-source-plan)))
              (if source
-                 (map-insert-select-rows source prepared rel #'insert-row)
+                 (if (and (null child-probes) (inline-insert-select-p source prepared table xid))
+                     (incf count (insert-inline-select-batches source prepared table rel xid))
+                     (map-insert-select-rows source prepared rel #'insert-row))
                  (let ((*datum-origin-capture* t))
                    (if (literal-heap-insert-p prepared table xid)
                        (insert-literal-heap-batches

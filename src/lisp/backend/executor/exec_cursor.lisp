@@ -284,20 +284,21 @@ The enclosing scan can share terminal transaction statuses across pages."
          (= (aref page (+ start +heap-tuple-hoff-off+)) header)
          (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
 
-(defun make-canonical-index-row-reader (columns wire-text-slots)
+(defun make-canonical-heap-row-reader (columns wire-text-slots &key destination varlena-only-p)
   "Prepare a reader for canonical fixed rows or a final plain varlena.
-Return NIL on other tuple layouts. Values returned to the index iterator own
-their payload, so parking the scan can release the source page."
+Return NIL on other layouts. Payloads own their bytes after the scan
+releases the source page. DESTINATION, if supplied, is reused for each row."
   (let* ((count (length columns))
          (slot (1- count))
          (type (when (>= slot 0) (pg-column-type (aref columns slot))))
          (varlena-type (and (member type '(:bytea :text :varchar)) type))
-         (layout (and (notany #'pg-column-dropped-p columns)
+         (layout (and (or varlena-type (not varlena-only-p))
+                      (notany #'pg-column-dropped-p columns)
                       (make-fixed-heap-row-layout (if varlena-type (subseq columns 0 slot) columns)))))
     (when layout
       (if (not varlena-type)
           (lambda (page start limit infomask)
-            (decode-fixed-heap-row page start limit infomask layout))
+            (decode-fixed-heap-row page start limit infomask layout destination))
           (let ((alignment (heap-varlena-alignment varlena-type))
                 (wire-text-p (member slot wire-text-slots)))
             (lambda (page start limit infomask)
@@ -309,7 +310,7 @@ their payload, so parking the scan can release the source page."
                              (/= 1 (aref page cursor))
                              (/= 2 (logand 3 (aref page cursor))))
                     (multiple-value-bind (begin end) (heap-inline-varlena-range page cursor limit)
-                      (let ((row (make-array count)))
+                      (let ((row (or destination (make-array count))))
                         (fill-fixed-heap-row row page start (cdr layout) 0 slot)
                         (setf (aref row slot)
                               (if (eq varlena-type :bytea)
@@ -507,7 +508,7 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
                                       &optional values-mode fixed-layout filter-slot accept-value
                                         count-only-p page-predicate key-slot scratch materialize-filter-row
                                         pattern-slot octet-slots wire-text-slots only-slot octet-reader
-                                        terminal-status-cache)
+                                        terminal-status-cache canonical-reader)
   "Visit visible heap tuples from PAGE one at a time.
 
 Check tuple visibility before deforming it, and leave later tuples untouched
@@ -584,6 +585,9 @@ Return the row, presence, compression provenance, and possible external values."
                                                     page offset fixed-layout filter-slot value)))
                                            t)))))
                          (progn
+                           (when (and canonical-reader (not wire-text-slots) (not only-slot))
+                             (let ((row (funcall canonical-reader page offset (+ offset length) infomask)))
+                               (when row (return (values row t)))))
                            (case values-mode
                              (:int4
                               (let ((value (single-int4-heap-tuple-value
@@ -729,7 +733,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
         (node (pg-class-relfilenode table))
         (columns (pg-class-columns table))
         (canonical-reader (unless capture-p
-                            (make-canonical-index-row-reader columns wire-text-slots)))
+                             (make-canonical-heap-row-reader columns wire-text-slots)))
         (handle (make-buf-page-handle))
         (cached-block nil)
         (visible-row nil)
@@ -833,6 +837,14 @@ so scanning a larger relation does not evict an otherwise useful cache."
         (when reject-row-p
           (make-adaptive-top-n-page-predicate reject-row-p)))))
 
+(defun make-select-count-filter-materializer (table snapshot filter-slot pattern-slot)
+  "Materialize only the operand columns of an external-value count filter."
+  (let ((demand (if pattern-slot
+                    (list table (1+ filter-slot) (1+ pattern-slot))
+                    (list table (1+ filter-slot)))))
+    (lambda (row)
+      (materialize-select-row table row snapshot nil :demand demand))))
+
 (defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch toast-count-p pattern-slot ephemeral-slot)
   ;; Capture the parameter environment and statement snapshot for this scan's
   ;; lifetime; later outer rows must not change its index key or visibility.
@@ -865,15 +877,9 @@ so scanning a larger relation does not evict an otherwise useful cache."
                                                  (and accept-value (or span-compare toast-count-p pattern-slot))
                                                  key-slot)))
          (always-materialize-p (and (not values-mode) (or capture-p (some #'pg-column-dropped-p columns))))
-         ;; An accepted count row never escapes the scan. Reading the filter
-         ;; attribute is enough when an inline comparison could not handle it.
          (materialize-filter-row
            (when (eq values-mode :toast-count)
-             (let ((filter-demand (if pattern-slot
-                                      (list table (1+ filter-slot) (1+ pattern-slot))
-                                      (list table (1+ filter-slot)))))
-               (lambda (row)
-                 (materialize-select-row table row snapshot nil :demand filter-demand)))))
+             (make-select-count-filter-materializer table snapshot filter-slot pattern-slot)))
          (fixed-layout (when (eq values-mode :fixed)
                          (make-fixed-heap-row-layout columns)))
          (scratch (and (not placement) (not source)
@@ -881,6 +887,10 @@ so scanning a larger relation does not evict an otherwise useful cache."
                        (eql (length (car scratch)) (length columns)) scratch))
          (octet-reader (when (and scratch ephemeral-slot (member ephemeral-slot octet-slots))
                          (make-inline-octet-column-reader columns ephemeral-slot (car scratch))))
+         (canonical-reader
+           (when (and (eq (first node) :seq-scan) (not accept-value)
+                      (not capture-p) (not source) (not demand) (not slice-plan))
+             (make-canonical-heap-row-reader columns nil :destination (car scratch) :varlena-only-p t)))
          (page-predicate (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                           pattern-slot span-compare (cdr scratch)))
          (key-projection
@@ -948,7 +958,7 @@ so scanning a larger relation does not evict an otherwise useful cache."
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
                                 count-only-p page-predicate key-projection scratch
                                 materialize-filter-row pattern-slot octet-slots (wire-text-slots-for-scan node)
-                                (and scratch ephemeral-slot) octet-reader terminal-status-cache))))))
+                                (and scratch ephemeral-slot) octet-reader terminal-status-cache canonical-reader))))))
      nil
      (lambda ()
        (setf rows nil page-reader nil scan-page nil terminal-status-cache nil)
@@ -1931,22 +1941,38 @@ Copy the previous projected values before the input advances again."
            (values (cons values values) t *query-row-origins*)))))))
 
 (defun prepare-sum-routine-column-reader (expression)
-  "Bind the column of a prepared scalar routine used as an unordered SUM input."
+  "Bind the column of a prepared scalar routine used as an unordered SUM input.
+Stored routines still resolve their descriptor for every invocation."
   (when (eq (first expression) :func)
     (let* ((options (cdddr expression))
-           (evaluate (getf options :portal-unary-routine-evaluator))
-           (argument (first (third expression))))
-      (when (and evaluate
-                 (not (getf options :index-inline-omitted))
-                 (not (getf options :deferred-routine-defaults)))
+           (arguments (third expression))
+           (argument (first arguments)))
+      (unless (or (not (consp argument))
+                  (getf options :index-inline-omitted)
+                  (getf options :deferred-routine-defaults))
         ;; Widening a signed small integer leaves the Lisp value unchanged.
         (when (and (eq (first argument) :cast)
                    (eq (expr-type argument) :int8)
                    (member (expr-type (second argument)) '(:int2 :int4)))
           (setf argument (second argument)))
         (when (eq (first argument) :col)
-          (let ((slot (1- (second argument))))
-            (lambda (row) (funcall evaluate (aref row slot)))))))))
+          (let ((slot (1- (second argument)))
+                (evaluate (getf options :portal-unary-routine-evaluator))
+                (signature (getf options :routine-signature)))
+            (cond (evaluate
+                   (lambda (row) (funcall evaluate (aref row slot))))
+                  ((and signature (null (rest arguments))
+                        (not (or (getf options :portal-inline-unused-arguments)
+                                 (getf options :portal-inline-routine)
+                                 (getf options :bootstrap-inline-evaluator)
+                                 (getf options :bootstrap-fixed-p))))
+                   (let ((collation (getf options :routine-input-collation))
+                         (expected-fields (getf options :expected-record-fields)))
+                     (lambda (row)
+                       (let ((value (aref row slot)))
+                         (evaluate-stored-scalar-routine
+                          (lookup-stored-routine-for-call expression signature)
+                          (list value) collation nil expected-fields))))))))))))
 
 (defun prepare-sum-length-column-reader (expression)
   "Bind the inline column and length mode before the aggregate consumes its rows."

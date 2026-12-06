@@ -5866,13 +5866,19 @@ def verify_spilled_binary_fetch_runs(peers):
     execute = frame(b"E", bytes(5))
     execute_slice = frame(b"E", b"\0" + struct.pack("!I", 17))
     wide = "猫🙂" * 180
+    oversized = "猫🙂" * 600
     narrow = "é" * 127
     expected = []
     for number in range(1, 1101):
         if number % 29 == 0:
             field = struct.pack("!i", -1)
         else:
-            value = (wide if number % 11 == 0 else narrow + str(number)).encode()
+            if number % 41 == 0:
+                value = oversized.encode()
+            elif number % 11 == 0:
+                value = wide.encode()
+            else:
+                value = (narrow + str(number)).encode()
             field = struct.pack("!i", len(value)) + value
         expected.append((b"D", b"\0\1" + field))
 
@@ -5881,7 +5887,8 @@ def verify_spilled_binary_fetch_runs(peers):
         try:
             peer.query(
                 "INSERT INTO wire_fetch_runs SELECT id, CASE "
-                f"WHEN id % 29 = 0 THEN NULL WHEN id % 11 = 0 THEN '{wide}' "
+                f"WHEN id % 29 = 0 THEN NULL WHEN id % 41 = 0 THEN '{oversized}' "
+                f"WHEN id % 11 = 0 THEN '{wide}' "
                 f"ELSE '{narrow}' || id::text END FROM generate_series(1,1100) AS s(id)"
             )
             peer.query("ANALYZE wire_fetch_runs")

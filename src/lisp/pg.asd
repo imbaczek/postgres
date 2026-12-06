@@ -1,6 +1,17 @@
 ;; Register the bundled standalone system even when only PG's ASD is discovered.
 (asdf:load-asd (merge-pathnames "pg-are/pg-are.asd" *load-pathname*))
 
+(eval-when (:load-toplevel :execute)
+  ;; pg-are's system definition attempts to load SB-SIMD and can fall back to SWAR.
+  (let ((avx2 (find-package "SB-SIMD-AVX2"))
+        (avx (find-package "SB-SIMD-AVX")))
+    (when (and (member :x86-64 *features*) avx2 avx
+               (eq :external (nth-value 1 (find-symbol "VZEROUPPER" avx)))
+               (every (lambda (name) (eq :external (nth-value 1 (find-symbol name avx2))))
+                      '("S8.32-SAP-REF" "S8.32-MOVEMASK" "U8.32-MOVEMASK"
+                        "S8.32>" "S8.32=" "S8.32-BROADCAST")))
+      (pushnew :pg-utf8-avx2 *features*))))
+
 (asdf:defsystem "pg/sql-types"
   :description "Shared SQL type identities, assignment rules, and SQLSTATE errors"
   :serial t

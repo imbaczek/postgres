@@ -81,6 +81,16 @@
               (list wide-octets 0 (length wide-octets) decoded)
               (list wide-octets 0 (1- (length wide-octets)) nil))))
 
+#+pg-utf8-avx2
+(setf (gethash '%utf8-avx2-prefix-end *unit-hot-probes*)
+      (let ((bytes (string->bytes "λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂λx猫🙂")))
+        (if *terminal-utf8-avx2-p*
+            (list (list bytes 0 (length bytes))
+                  (list bytes 1 (length bytes))
+                  (list bytes 0 31))
+            ;; The short-span return precedes all SIMD instructions.
+            (list (list bytes 0 31)))))
+
 (defun unit-timeline-lineage-fixture (depth stride finite-head-p)
   (loop for index downfrom (1- depth) to 0
         collect (make-timeline-history-entry
