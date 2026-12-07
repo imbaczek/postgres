@@ -12594,6 +12594,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            Seven focused Rove tests and the paired DML, concurrency,
            RETURNING and immediate restart checks passed. Logs are
            under `/var/tmp/pg-lisp-p13-insert-leaf-dml.BVQ0cM/`.
+           An indexed INSERT SELECT trial reused the tuple layout,
+           UTF-8 scratch and exact-size destination after heap
+           insertion copied the tuple. All 25 first comparison
+           pairs matched result checks. Population allocated
+           5.28–18.20 MiB less, with peak RSS down 2.87–7.11 MiB
+           for the integer and ASCII127 loads and up 4.37 MiB for
+           mixed UTF-8. Logs are under
+           `/var/tmp/pg-lisp-p13-indexed-heap-tuple-reuse.469XUY/`.
+           An eight-slot cache for varying tuple sizes saved
+           another 9.82 MiB on the mixed UTF-8 load. All 75 runs
+           across three modes matched the reference results.
+           The cache reduced population peak by 3.28–7.13 MiB on
+           integer and ASCII127 loads, and raised it by 0.42 MiB on
+           mixed UTF-8. Population CPU changed −2.0% to +0.4%,
+           but the following indexed integer cursor CPU rose
+           23.9–27.6%. GC-attributed cold and warm runs are needed
+           to check that regression. Reports are under
+           `/var/tmp/pg-lisp-p13-indexed-heap-tuple-cache.LiWrva/`.
+           The follow-up ran five cold and warm pairs each for
+           int4, int8 and ASCII127. The cache shifted about 4 ms
+           of GC CPU into the first integer fetch, which took
+           25.8% and 22.8% more CPU. Warm integer fetches still
+           took 9.9% and 8.2% more CPU with no recorded GC.
+           The mixed-width live check reused 359 main tuples
+           and made 600 separate TOAST inserts. Exact results
+           held through savepoint rollback and immediate restart.
+           Both tuple-reuse variants stayed out of production.
+           Logs are under `/var/tmp/pg-lisp-p13-indexed-heap-tuple-gc.CIW603/`
+           and `/var/tmp/pg-lisp-p13-indexed-heap-tuple-coverage.CNogpw/`.
 
 ## P14 — Autovacuum
 
