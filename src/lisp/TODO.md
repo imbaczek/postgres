@@ -13728,6 +13728,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## P14 — Autovacuum
 
+The retired-buffer heap extension build passed all 14 paired VACUUM
+layouts with survivor and index checks. Every Lisp repeat FREEZE wrote
+zero WAL. This single-sample check measured 2.01–4.43× C cluster CPU
+and 0.85–3.89× C peak RSS for FREEZE plus CHECKPOINT. Three layouts
+met both 3× targets. See
+`/var/tmp/pg-lisp-p14-recycled-heap-extension-qualification.j5cchZ/`.
+
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
