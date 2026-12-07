@@ -2573,6 +2573,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     See `/var/tmp/pg-lisp-p12-direct-record-from-client.6Nvsss/`,
     `/var/tmp/pg-lisp-p12-direct-record-from-cold.ZSXkwf/` and
     `/var/tmp/pg-lisp-p12-return-query-record-projection-ordered-check.VHyJyA/`.
+    A follow-up REPL trial handed owned value vectors directly from
+    PL/pgSQL to the fixed-descriptor spool. It matched all 12 paired
+    binary outcomes and saved 0.58–0.63 MiB of allocation. Median CPU
+    varied from 3% lower to 23% higher, so the trial stayed
+    experimental. Longer profiles of the shipped path sampled heap
+    deformation, spool encoding, decoding and accounting, and binary
+    row delivery. Compact spool writes accounted for 9 of 37 int4
+    CPU stacks, 5 of 37 int8 and 6 of 63 ASCII127. Reads accounted
+    for 4, 5 and 9 stacks respectively. See
+    `/var/tmp/pg-lisp-p12-return-query-direct-spool-values.FzTxCs/`
+    and `/var/tmp/pg-lisp-p12-return-query-table-direct-from-profile.1dcH9I/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
