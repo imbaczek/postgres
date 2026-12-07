@@ -182,7 +182,7 @@ def verify_busy_retry(server, connection):
 
 
 def verify_multiple_vacuum_batches(server, connection):
-    deleted = 15000
+    deleted = 35000
     survivor = deleted + 1
     connection.query("CREATE TABLE batch_probe (id integer PRIMARY KEY) WITH "
                      "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)")
@@ -2123,6 +2123,10 @@ def verify_multi_batch_vacuum_recovery(fixture):
     name = "batch_recovery"
     table = table_form(name)
     point = "after-vacuum-index-cleanup"
+    # Leave room for the first batch's final page to exceed the TID limit.
+    late_key = 34000
+    deleted = 35000
+    survivor = deleted + 1
 
     def index_entries_form(key):
         return f"""(loop for index in (pg::table-indexes {table} (pg::get-database "postgres"))
@@ -2141,15 +2145,14 @@ def verify_multi_batch_vacuum_recovery(fixture):
         with contextlib.closing(fixture["Connection"](server.port)) as writer:
             writer.query(f"CREATE TABLE {name} (id integer PRIMARY KEY)")
             writer.query(f"CREATE INDEX batch_recovery_secondary ON {name} (id)")
-            writer.query(f"INSERT INTO {name} SELECT generate_series(1, 15001)")
+            writer.query(f"INSERT INTO {name} SELECT generate_series(1, {survivor})")
             tids = []
-            # Key 13000 falls past the 12288-TID threshold and its page overshoot.
-            for key in (1, 13000):
+            for key in (1, late_key):
                 result = server.control(f"(caar {index_entries_form(key)})")
                 match = re.search(r"^\((\d+) \. (\d+)\)$", result, re.MULTILINE)
                 assert match, result
                 tids.append(tuple(map(int, match.groups())))
-            writer.query(f"DELETE FROM {name} WHERE id <= 15000")
+            writer.query(f"DELETE FROM {name} WHERE id <= {deleted}")
             writer.query("CHECKPOINT")
         server.control(f"""(let ((pause (symbol-function 'pg::wal-test-pause))
                                   (index-boundaries 0))
@@ -2163,22 +2166,22 @@ def verify_multi_batch_vacuum_recovery(fixture):
         early = server.control(index_entries_form(1))
         assert "(NIL NIL)" in early.splitlines(), early
         late_block, late_offset = tids[1]
-        remaining = server.control(f"""(let ((entries {index_entries_form(13000)}))
+        remaining = server.control(f"""(let ((entries {index_entries_form(late_key)}))
           (list (sort (mapcar #'length entries) #'<)
                 (equal (apply #'append entries) '(({late_block} . {late_offset})))))""")
         assert "((0 1) T)" in remaining.splitlines(), remaining
         with contextlib.closing(fixture["Connection"](server.port)) as writer:
-            assert writer.query(f"SELECT id FROM {name}") == [["15001"]]
+            assert writer.query(f"SELECT id FROM {name}") == [[str(survivor)]]
             writer.query(f"VACUUM FREEZE {name}")
             flags = slot_status(tids)
             assert "(0 0)" in flags, flags
-            reaped = server.control(index_entries_form(13000))
+            reaped = server.control(index_entries_form(late_key))
             assert "(NIL NIL)" in reaped.splitlines(), reaped
-            writer.query(f"INSERT INTO {name} VALUES (13000)")
-            entries = server.control(f"""(destructuring-bind (first second) {index_entries_form(13000)}
+            writer.query(f"INSERT INTO {name} VALUES ({late_key})")
+            entries = server.control(f"""(destructuring-bind (first second) {index_entries_form(late_key)}
               (list (length first) (length second) (equal first second)))""")
             assert "(1 1 T)" in entries.splitlines(), entries
-            assert writer.query(f"SELECT id FROM {name} ORDER BY id") == [["13000"], ["15001"]]
+            assert writer.query(f"SELECT id FROM {name} ORDER BY id") == [[str(late_key)], [str(survivor)]]
     finally:
         server.stop()
         shutil.rmtree(server.root)

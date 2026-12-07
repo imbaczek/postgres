@@ -5,7 +5,7 @@
 (defconstant +vacuum-freeze-min-age+ 50000000)
 (defconstant +vacuum-aggressive-freeze-age+ 150000000)
 (defconstant +vacuum-max-dead-tids+ 8192)
-(defconstant +vacuum-max-indexed-dead-tids+ 12288
+(defconstant +vacuum-max-indexed-dead-tids+ 32768
   "Trigger indexed heap cleanup at this pending TID count, after the current page.")
 (defconstant +vacuum-max-pages-per-batch+ 8192)
 
@@ -50,10 +50,10 @@
           (loop for key in keys
                 for fingerprint in fingerprints
                 do (destructuring-bind (node fork block) key
-              (when (and (= node relfilenode) (eq fork :main))
-                (when (>= (hash-table-count anchors) +vacuum-max-pages-per-batch+)
-                  (clrhash anchors))
-                (setf (gethash block anchors) (cons fingerprint address))))))
+                     (when (and (= node relfilenode) (eq fork :main))
+                       (when (>= (hash-table-count anchors) +vacuum-max-pages-per-batch+)
+                         (clrhash anchors))
+                       (setf (gethash block anchors) (cons fingerprint address))))))
         (when outer (funcall outer batch-start start end keys fingerprints))))))
 
 (defvar *vacuum-redo-candidates* nil
@@ -156,10 +156,10 @@ page cleanup with buffer cleanup locks."
                  (unless ,source-page
                    (ereport "XX001" "heap page ~a disappeared during VACUUM" ,block-value))
                  (let ((,page ,(if copy-source-p
-                                    `(if *vacuum-proposal-page*
-                                         (replace *vacuum-proposal-page* ,source-page)
-                                         (copy-seq ,source-page))
-                                    '(or *vacuum-proposal-page* (make-page))))
+                                   `(if *vacuum-proposal-page*
+                                        (replace *vacuum-proposal-page* ,source-page)
+                                        (copy-seq ,source-page))
+                                   '(or *vacuum-proposal-page* (make-page))))
                        (,relfilenode ,relfilenode-value)
                        (,block ,block-value))
                    ,@body))
@@ -178,7 +178,7 @@ COMPACTED-P certifies that rebuilding this proposal cleared its free space."
       (with-write-lock
         (with-wal-page-batch
           (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
-                                               source-page relfilenode block :main)
+                                                source-page relfilenode block :main)
                     (with-buf-read-page
                         (current-page relfilenode block :main
                                       *vacuum-compare-page* *vacuum-compare-page-handle*)
@@ -210,7 +210,7 @@ COMPACTED-P certifies that rebuilding this proposal cleared its free space."
             (if (zerop visibility-status)
                 (visibilitymap-clear relfilenode block)
                 (visibilitymap-set-status relfilenode block visibility-status
-                                           *vacuum-visibility-page*))
+                                          *vacuum-visibility-page*))
             t)))
     (return-from try-vacuum-page-publication nil))
   (when (and write-page-p *vacuum-publication-countdown*
@@ -308,7 +308,7 @@ All arguments are lexical variables; CHANGED-P is set on an update."
       (t +vm-all-visible-bit+))))
 
 (defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
-                                   old-status &optional count-live-p survey-range-function)
+                              old-status &optional count-live-p survey-range-function)
   "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
 The first value is the block's packed offsets and the eighth is their count.
 
@@ -430,7 +430,7 @@ Publication must still confirm that the predecessor and the proposal are current
               (values status normalized nil))
             (progn
               (wal-apply-vacuum-page-actions source page *vacuum-redo-actions* 0 action-bytes t
-                                            *vacuum-compaction-page*)
+                                             *vacuum-compaction-page*)
               (values status nil
                       (and (/= (page-upper source) (page-upper page)) action-bytes)))))
       (progn
@@ -554,7 +554,8 @@ Sparse revisits use single-page reads to avoid fetching gaps between affected bl
           for index-number from 0
           do (when (eq :stopped
                        (btree-vacuum-delete-from-store index-relfilenode dead
-                                                      :stop-requested-p *vacuum-stop-requested-p*))
+                                                       :stop-requested-p *vacuum-stop-requested-p*
+                                                       :maintenance-write-interval *vacuum-dirty-page-watermark*))
                (throw 'stop-autovacuum :stopped))
              (when (zerop index-number)
                (wal-test-pause :after-vacuum-index-cleanup)))
@@ -565,7 +566,7 @@ Sparse revisits use single-page reads to avoid fetching gaps between affected bl
     (return-from heap-vacuum-finish-batch
       (multiple-value-prog1
           (heap-vacuum-remove-dead-tids relfilenode (nreverse blocks) dead
-                                       fsm oldest-xmin freeze-cutoff)
+                                        fsm oldest-xmin freeze-cutoff)
         (vacuum-commit-maintenance))))
   (values 0 0))
 
@@ -616,7 +617,7 @@ Sparse revisits use single-page reads to avoid fetching gaps between affected bl
                                    *wal-dirty-page-recycle-pool* nil))))))
 
 (defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
-    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p)
+                                    &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p)
   "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
 sampled visibility bits, and a read-only source valid during the call, or NIL for a frozen range."
   (call-with-heap-vacuum-workspace
@@ -642,11 +643,11 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                 (when batch-dirty
                   (multiple-value-bind (frozen visible)
                       (heap-vacuum-finish-batch relfilenode index-relfilenodes pending-blocks
-                                               pending-store fsm oldest-xmin freeze-cutoff
-                                               (when *vacuum-progress-function*
-                                                 (lambda (phase)
-                                                   (report-vacuum-progress phase relfilenode scanned nblocks
-                                                                           oldest-xmin freeze-cutoff 0))))
+                                                pending-store fsm oldest-xmin freeze-cutoff
+                                                (when *vacuum-progress-function*
+                                                  (lambda (phase)
+                                                    (report-vacuum-progress phase relfilenode scanned nblocks
+                                                                            oldest-xmin freeze-cutoff 0))))
                     (incf all-frozen-pages frozen)
                     (incf all-visible-pages visible)
                     (incf reclaimed pending-count)))

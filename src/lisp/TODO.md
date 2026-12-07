@@ -13017,6 +13017,73 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    Dropped the trial because the I/O savings did not yield a
    general CPU or RSS improvement. Reports are under
    `/var/tmp/pg-lisp-p14-deferred-main-heap.QMBK7B/`.
+   A CPU profile of the restored image on tmpfs captured 65
+   samples across the six 80,000-row indexed case/layout pairs.
+   Index cleanup appeared in 36 samples across all three key
+   families. The 6,000-row external cases still showed a large
+   maintenance WAL share, including 9 of 21 and 11 of 23 random
+   bytea samples. Each of the twelve fixture runs passed survivor
+   and freeze checks, and all repeat freezes wrote zero WAL.
+   The profiles had only 5–23 samples per run and the inclusive
+   counts overlap. Logs are under
+   `/var/tmp/pg-lisp-p14-scale-sprof.d9QdSA/`.
+   A trial collected up to 32,768 dead TIDs before index cleanup
+   and optionally published accepted index edits every 384 writes.
+   At 80,000 rows, int4 and network used six index scans per
+   deletion layout with the higher limit, down from twelve.
+   The write limit triggered only on alternating network in that
+   census. A forced four-write restart probe recovered 7,264 of
+   8,000 leaf entries in the partially cleaned index and all
+   8,000 in the second. The heap slot was still reserved and the
+   survivor set was exact. A subsequent FREEZE left exactly
+   4,000 entries in each index, and its repeat wrote zero WAL.
+   Census and recovery logs are under
+   `/var/tmp/pg-lisp-p14-index-watermark-counts.gbXtGP/` and
+   `/var/tmp/pg-lisp-p14-index-watermark-recovery.B0tY6N/`.
+   The initial regular-filesystem comparison completed 72 first
+   freezes and 72 zero-WAL repeats. In the middle-delete layout,
+   raising the limit alone reduced median CPU by 26.2% for int4,
+   31.6% for int8, and 25.6% for network; their peak RSS medians
+   rose 0.14–0.54 MiB. The two-sample alternating medians swung
+   in different directions even on cases where the index write
+   limit was never reached. The unchanged-code external text
+   control varied by as much as 29.3%, so the initial timings
+   need the independent repeat. Logs are under
+   `/var/tmp/pg-lisp-p14-index-wal-bound.fBKhow/`.
+   In five independently pinned alternating samples per index
+   case, the higher cutoff alone reduced paired median CPU by
+   18.4% for int4, 17.8% for int8, and 11.5% for network.
+   The version with intermediate commits reduced it by 19.6%,
+   20.6%, and 17.6%, respectively. Its paired peak RSS changed by
+   −0.65, +0.80, and +0.23 MiB. Across all eight indexed groups,
+   including shuffled bigint and both delete layouts, the version
+   with intermediate commits reduced paired median CPU by
+   17.6–41.9% and changed peak RSS by −0.65 to +1.27 MiB.
+   Indexed medians remained at 4.42–8.03× C CPU and 2.76–4.71× C
+   peak RSS. The ASCII and bytea CPU controls varied −1.9 to +3.9%.
+   All 240 runs passed and all 180 Lisp repeat freezes wrote zero WAL.
+   Reports are under
+   `/var/tmp/pg-lisp-p14-index-watermark-recheck.otJxei/`.
+   At 240,000 rows, intermediate commits with the larger batch
+   reduced median network CPU by 40.5% for alternating deletes
+   and 53.0% for middle deletes in two samples each. Peak RSS
+   fell 7.87 and 7.28 MiB, and allocation fell 101.29 and 52.76
+   MiB respectively. Raising the cutoff alone increased peak RSS
+   9.47 MiB for alternating network. The alternating multi-index
+   int4 holdout used 28.2% less CPU with a 2.50 MiB peak increase;
+   its middle-delete layout used 38.5% less CPU with a 2.16 MiB
+   peak increase. All 24 runs passed and all repeat freezes wrote
+   zero WAL.
+   Logs are under `/var/tmp/pg-lisp-p14-index-watermark-pressure.fDf1pq/`.
+   The production defaults use 32,768 dead TIDs and publish
+   accepted index writes at the heap's dirty-page watermark
+   during the retryable scan. Publication runs after the per-page
+   index writer gate is released. The exclusive retry keeps its final
+   commit. The 35,000-delete fixture crosses the higher batch
+   threshold. The combined unit suite and the live scheduler,
+   crash, relation-option and LZ4 promotion fixtures passed.
+   Logs are under
+   `/var/tmp/pg-lisp-p14-index-watermark-qualification.H9RRGQ/`.
    The production image with fused tuple flags and bounded refill cursors
    passed 36 pairs at 6,000 rows on the regular filesystem. First-FREEZE
    process CPU was 3.419–7.585× C. Including the following CHECKPOINT,

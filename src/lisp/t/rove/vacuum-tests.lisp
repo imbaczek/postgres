@@ -224,8 +224,9 @@
                      (push dirty-page-watermark watermarks)
                      t)
                    (symbol-function 'btree-vacuum-delete-from-store)
-                   (lambda (index dead &key stop-requested-p)
+                   (lambda (index dead &key stop-requested-p maintenance-write-interval)
                      (declare (ignore index dead stop-requested-p))
+                     (rove:ok (= maintenance-write-interval 6))
                      (setf pool *wal-dirty-page-recycle-pool*)
                      (rove:ok (eq pool *vacuum-dirty-page-recycle-owner*))
                      (rove:ok (= (array-total-size pool) 6))
@@ -244,6 +245,49 @@
                 (rove:ok (eq *wal-dirty-page-recycle-pool* pool))))
              (rove:ok (equal watermarks '(6 nil nil)))
              (rove:ok (null *vacuum-dirty-page-recycle-owner*)))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names originals))))
+
+(rove:deftest index-vacuum-publishes-accepted-edits-between-page-locks
+    (let* ((names '(buf-nblocks call-with-btree-relation-write-lock
+                    btree-vacuum-delete-page-tids
+                    wal-commit-maintenance))
+           (originals (mapcar #'symbol-function names))
+           (lock-held nil)
+           (visited nil)
+           (commits nil)
+           (stop nil))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-nblocks) (constantly 7)
+                   (symbol-function 'call-with-btree-relation-write-lock)
+                   (lambda (node thunk &key stop-requested-p)
+                     (declare (ignore node stop-requested-p))
+                     (unwind-protect (progn (setf lock-held t) (funcall thunk))
+                       (setf lock-held nil)))
+                   (symbol-function 'btree-vacuum-delete-page-tids)
+                   (lambda (node block dead handle scratch)
+                     (declare (ignore node dead handle scratch))
+                     (rove:ok lock-held)
+                     (push block visited)
+                     (evenp block))
+                   (symbol-function 'wal-commit-maintenance)
+                   (lambda (&key dirty-page-watermark)
+                     (declare (ignore dirty-page-watermark))
+                     (rove:ok (not lock-held))
+                     (push (car visited) commits)))
+             (rove:ok (= (btree-vacuum-scan-tids 123 t 7 :maintenance-write-interval 2) 4))
+             (rove:ok (equal commits '(6 2)))
+             (setf visited nil commits nil)
+             (rove:ok (eq :stopped
+                          (btree-vacuum-delete-from-store
+                           123 t :maintenance-write-interval 2
+                           :stop-requested-p (lambda () stop)
+                           :after-page-function (lambda (node block)
+                                                  (declare (ignore node))
+                                                  (when (= block 4) (setf stop t))))))
+             (rove:ok (equal commits '(4 2)))
+             (rove:ok (equal visited '(4 3 2 1 0))))
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names originals))))
 
@@ -279,7 +323,7 @@
            (saved (mapcar #'symbol-function names)))
       (unwind-protect
            (progn
-             (setf (symbol-function 'buf-nblocks) (constantly 16)
+             (setf (symbol-function 'buf-nblocks) (constantly 40)
                    (symbol-function 'visibilitymap-status) (constantly 0)
                    (symbol-function 'visibilitymap-range-all-frozen-p) (constantly nil)
                    (symbol-function 'heap-fsm-for-relation) (constantly t)
@@ -295,7 +339,8 @@
                    (lambda (&rest ignored)
                      (declare (ignore ignored))
                      (values 0 0)))
-             (loop for (indexes expected) in '((nil (8192 8192)) ((6204) (12288 4096)))
+             (loop for (indexes expected) in '((nil (8192 8192 8192 8192 8192))
+                                               ((6204) (32768 8192)))
                    do (let* ((batches nil)
                              (*vacuum-progress-function*
                                (lambda (phase node scanned total horizon cutoff reclaimed)
@@ -305,7 +350,7 @@
                         (multiple-value-bind (retained reclaimed)
                             (heap-vacuum-relation-locked 6203 indexes 200 150)
                           (rove:ok (zerop retained))
-                          (rove:ok (= reclaimed 16384))
+                          (rove:ok (= reclaimed 40960))
                           (rove:ok (equal (reverse batches) expected))))))
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))

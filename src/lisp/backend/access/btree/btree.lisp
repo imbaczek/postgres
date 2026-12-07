@@ -1695,11 +1695,12 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
       t)))
 
 (defun btree-vacuum-scan-tids (relfilenode dead nblocks
-                               &key exclusive after-page-function stop-requested-p)
+                               &key exclusive after-page-function stop-requested-p maintenance-write-interval)
   (let* ((handle (make-buf-page-handle))
          (scratch (make-page))
          (*smgr-read-window* (when (>= nblocks 4) (make-smgr-read-window scratch nblocks)))
-         (writes 0))
+         (writes 0)
+         (writes-until-maintenance maintenance-write-interval))
     (dotimes (block nblocks writes)
       (when (and stop-requested-p (funcall stop-requested-p))
         (return-from btree-vacuum-scan-tids :stopped))
@@ -1709,23 +1710,32 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
                         (with-btree-relation-lock (relfilenode :stop-requested-p stop-requested-p)
                           (btree-vacuum-delete-page-tids relfilenode block dead handle scratch)))))
         (cond ((eq result :stopped) (return-from btree-vacuum-scan-tids :stopped))
-              (result (incf writes))))
+              (result
+               (incf writes)
+               (when (and writes-until-maintenance
+                          (zerop (decf writes-until-maintenance)))
+                 (wal-commit-maintenance)
+                 (setf writes-until-maintenance maintenance-write-interval)))))
       ;; Tests use this hook to force splits between page visits. The final pass
       ;; deliberately omits it while holding the split barrier.
       (when (and after-page-function (not exclusive))
         (funcall after-page-function relfilenode block)))))
 
-(defun btree-vacuum-delete-from-store (relfilenode dead &key after-page-function stop-requested-p)
+(defun btree-vacuum-delete-from-store (relfilenode dead &key after-page-function stop-requested-p maintenance-write-interval)
   "Remove index entries in DEAD, retrying before a write-locked final scan.
 Commit accepted index edits before returning, including on cooperative stop.
-A heap batch can reuse the same store for sequential index scans."
+A heap batch can reuse the same store for sequential index scans.
+MAINTENANCE-WRITE-INTERVAL allows incremental publication between page locks
+during the retryable scan. The final pass keeps its relation lock until commit."
   (when dead
     (let ((retries 0))
       (flet ((scan-and-commit (exclusive)
                (let ((outcome (btree-vacuum-scan-tids
                                relfilenode dead (buf-nblocks relfilenode)
                                :exclusive exclusive :after-page-function after-page-function
-                               :stop-requested-p stop-requested-p)))
+                               :stop-requested-p stop-requested-p
+                               :maintenance-write-interval
+                               (unless exclusive maintenance-write-interval))))
                  (wal-commit-maintenance)
                  (when (eq outcome :stopped)
                    (return-from btree-vacuum-delete-from-store :stopped))
