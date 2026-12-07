@@ -12973,6 +12973,37 @@ matched first FREEZE WAL volume and wrote zero WAL on repeat FREEZE.
 See `/var/tmp/pg-lisp-p14-delete-reuse-balanced-ab.UgUcRs/` and
 `/var/tmp/pg-lisp-p14-delete-reuse-saved-ab.omXVIS/`.
 
+Batched DELETE now prepares admitted integer predicates as scan
+qualifications, including on TOAST-capable tables. The ordinary
+comparison preparation still takes precedence, with the existing
+integer expression evaluator supplying other admitted comparisons.
+Rows that qualify still use normal TOAST handling, and scalar
+rechecks evaluate the original WHERE against the current row.
+A first prototype matched the normal evaluator on 10,336 cases and
+matched C in nine live cases, including signed limits, NULLs and
+zero-divisor fallback. It also passed the concurrent TOAST successor
+fixture. Across 28 pairs, alternating DELETE median CPU fell 38% for
+int4, 45% for int8, and 23% for both ASCII127 variants. Network CPU
+fell 42–57%, allocation fell 14.6–14.7 MiB, and alternating integer
+and ASCII127 allocation fell 9.7–9.8 MiB. External cases saved
+4.4 MiB each with CPU changes between −3% and +1%. Peak RSS changed
+in both directions. See
+`/var/tmp/pg-lisp-p14-delete-compiled-qual-ab.UY2FD3/`,
+`/var/tmp/pg-lisp-p14-delete-compiled-qual-coverage.9Ub8Rj/`, and
+`/var/tmp/pg-lisp-p14-delete-compiled-qual-recheck.Rlt54N/`.
+The final preparation shares the existing Boolean walker. In 14
+paired runs it cut alternating DELETE CPU by 41% for int4, 45% for
+int8, and 25% for indexed ASCII127. Network CPU fell 43–56%.
+External CPU changed −2.1% to +0.9%, with 4.4 MiB less allocation
+in both cases. Peak RSS through DELETE changed −3.4 to +3.9 MiB.
+All pairs matched first FREEZE WAL and wrote zero WAL on repeat
+FREEZE. All 2,184 Rove tests passed. The saved image repeated the
+nine C comparisons and passed forced scalar recheck under row lock
+with the surviving external value intact after immediate restart.
+See `/var/tmp/pg-lisp-p14-delete-prepared-qual-ab.ZRhOxE/`,
+`/var/tmp/pg-lisp-p14-delete-prepared-qual-saved-c.Q8qJAO/`, and
+`/var/tmp/pg-lisp-p14-delete-prepared-qual-recheck.X5PBKc/`.
+
 A same-image VACUUM trial used pinned x86-64 reads for validated
 singleton leaf items. Rebuilt leaf bytes or SQLSTATE matched in 3,248
 plain, posting, adjustable-vector and malformed-page comparisons.

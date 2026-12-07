@@ -88,18 +88,26 @@
 (rove:deftest delete-batches-with-nonthrowing-integer-qualifications
     (with-joined-dml-test-catalog
         (flet ((batchable-p (sql)
-                 (let ((prepared (prepare-dml-subqueries (first (parse-statements sql)))))
-                   (batch-integer-qualification-p (or (getf prepared :dml-row-where)
-                                                      (getf prepared :where))))))
+                 (let* ((prepared (prepare-dml-subqueries (first (parse-statements sql))))
+                        (where (or (getf prepared :dml-row-where) (getf prepared :where))))
+                   (multiple-value-bind (admitted last-slot) (batch-integer-qualification-p where)
+                     (values admitted last-slot where)))))
           (loop for (sql expected-slot) in
                 '(("DELETE FROM dst" -1)
                   ("DELETE FROM dst WHERE true" -1)
                   ("DELETE FROM dst WHERE id % 2 = 0 AND v > 0" 1)
                   ("DELETE FROM dst WHERE v > 0 AND id % 2 = 0" 1)
-                  ("DELETE FROM dst WHERE NOT(id % 2::bigint = 0)" 0))
-                do (multiple-value-bind (batchable-p last-slot) (batchable-p sql)
+                  ("DELETE FROM dst WHERE NOT(id % 2::bigint = 0)" 0)
+                  ("DELETE FROM dst WHERE id % 3 = -2 OR v < 0" 1))
+                do (multiple-value-bind (batchable-p last-slot where) (batchable-p sql)
                      (rove:ok batchable-p)
-                     (rove:ok (= last-slot expected-slot))))
+                     (rove:ok (= last-slot expected-slot))
+                     (when where
+                       (let ((evaluate (prepared-row-qualification where t)))
+                         (dolist (row (list (vector -2 1) (vector -1 -1) (vector 2 0)
+                                            (vector +null+ -1) (vector 1 +null+)
+                                            (vector +null+ +null+)))
+                           (rove:ok (eql (eval-expr where row) (funcall evaluate row))))))))
           (dolist (sql '("DELETE FROM dst WHERE id % 0 = 0"
                          "DELETE FROM dst WHERE id = 1 OR 10 / (id - 2) > 0"
                          "DELETE FROM dst WHERE id::smallint = 1"))

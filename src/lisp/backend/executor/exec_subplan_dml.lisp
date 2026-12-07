@@ -1565,7 +1565,8 @@ On success also return its last required zero-based column, or -1 for none."
          nil)
        toast-demand
        (when (< (1+ last-slot) (length (pg-class-columns table)))
-         last-slot))
+         last-slot)
+       t)
       (flush))
     deleted))
 

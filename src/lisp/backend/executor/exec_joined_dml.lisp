@@ -278,15 +278,25 @@ Deferring evaluation preserves errors and their short-circuit behavior."
                                (null-p +null+))))
             (if negated-p (sql-3val-not result) result)))))))
 
-(defun prepared-row-qualification (expression)
-  "Prepare pure comparisons once while keeping SQL's three-valued evaluation."
+(defun prepared-row-qualification (expression &optional integer-only-p)
+  "Prepare pure comparisons once while keeping SQL's three-valued evaluation.
+INTEGER-ONLY-P requires the batch integer qualification proof for EXPRESSION."
   (case (first expression)
     (:binop (or (prepared-row-comparison expression)
-                (prepared-temporal-row-comparison expression)))
+                (prepared-temporal-row-comparison expression)
+                (when integer-only-p (make-simple-routine-expression-evaluator expression :row))))
+    ((:bool :const)
+     (when integer-only-p
+       (let ((value (second expression)))
+         (lambda (values) (declare (ignore values)) value))))
+    (:not
+     (when integer-only-p
+       (let ((evaluate (prepared-row-qualification (second expression) t)))
+         (lambda (values) (sql-3val-not (funcall evaluate values))))))
     (:in (prepared-row-membership expression))
     ((:and :or)
-     (let ((left (prepared-row-qualification (second expression)))
-           (right (prepared-row-qualification (third expression))))
+     (let ((left (prepared-row-qualification (second expression) integer-only-p))
+           (right (prepared-row-qualification (third expression) integer-only-p)))
        (when (and left right)
          (if (eq (first expression) :and)
              (lambda (values)
@@ -297,7 +307,7 @@ Deferring evaluation preserves errors and their short-circuit behavior."
                  (if (eq value t) t
                      (sql-3val-or value (funcall right values)))))))))))
 
-(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through)
+(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
   ;; bit belongs to one target tuple and is set only after an actual mutation, so
@@ -329,8 +339,10 @@ Deferring evaluation preserves errors and their short-circuit behavior."
                             (member (pg-column-type (aref columns (1- attnum)))
                                     '(:int2 :int4 :int8)))
                    (1- attnum))))
-         (qualification (when (and (null plan) (null (pg-class-toast table)))
-                          (prepared-row-qualification where)))
+         ;; Proven integer predicates can run before TOAST materialization.
+         (qualification (when (or integer-qualification-p
+                                  (and (null plan) (null (pg-class-toast table))))
+                          (prepared-row-qualification where integer-qualification-p)))
          (raw-filter (when qualification (prepared-single-column-heap-filter table where)))
          (values-filter (when qualification
                           (lambda (values)
