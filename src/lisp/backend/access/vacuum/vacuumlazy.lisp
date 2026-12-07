@@ -172,12 +172,13 @@ page cleanup with buffer cleanup locks."
 
 (defun try-vacuum-page-publication
     (relfilenode block source-page &key page write-page-p
-                                     (visibility-status 0) derived-action-bytes compacted-p)
+                                     (visibility-status 0) derived-action-bytes compacted-p vm-known-clear-p)
   "Publish a heap/VM edit only if SOURCE-PAGE is still the current page.
 
 Heap and VM publication share one WAL batch.  The global write lock protects
 the compare and publication from concurrent heap writers.
-COMPACTED-P certifies that rebuilding this proposal cleared its free space."
+COMPACTED-P certifies that rebuilding this proposal cleared its free space.
+VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
   (unless
       (with-write-lock
         (with-wal-page-batch
@@ -212,7 +213,8 @@ COMPACTED-P certifies that rebuilding this proposal cleared its free space."
                                     anchor redo))
                         (remhash block *vacuum-redo-candidates*))))))
             (if (zerop visibility-status)
-                (visibilitymap-clear relfilenode block)
+                (unless vm-known-clear-p
+                  (visibilitymap-clear relfilenode block))
                 (visibilitymap-set-status relfilenode block visibility-status
                                           *vacuum-visibility-page*))
             t)))
@@ -312,7 +314,7 @@ All arguments are lexical variables; CHANGED-P is set on an update."
       (t +vm-all-visible-bit+))))
 
 (defun heap-vacuum-scan-page (relfilenode block oldest-xmin freeze-cutoff accounting-xmin unindexed-fsm
-                              old-status &optional count-live-p survey-range-function)
+                              old-status &optional count-live-p survey-range-function vm-known-clear-p)
   "Freeze surviving tuples and collect dead offsets, or reclaim them without indexes.
 The first value is the block's packed offsets and the eighth is their count.
 
@@ -382,6 +384,7 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                           (try-vacuum-page-publication
                            relfilenode block source-page :page page :write-page-p write-page-p
                            :visibility-status status
+                           :vm-known-clear-p vm-known-clear-p
                            :compacted-p compacted-p))
                   (when (plusp reclaimed)
                     (setf free-space (heap-page-insert-capacity page)))
@@ -622,6 +625,13 @@ Sparse revisits use single-page reads to avoid fetching gaps between affected bl
           (sb-ext:compare-and-swap (symbol-value '*vacuum-dirty-page-recycle-owner*)
                                    *wal-dirty-page-recycle-pool* nil))))))
 
+(defun vacuum-first-unmapped-heap-block (relfilenode nblocks)
+  "Return the first heap block beyond the current visibility map extent.
+Return NIL for fully covered relations or short scans that skip the shortcut."
+  (when (>= nblocks 4)
+    (let ((covered (* (buf-nblocks relfilenode :visibility) +vm-heap-blocks-per-page+)))
+      (when (< covered nblocks) covered))))
+
 (defun heap-vacuum-relation-locked (relfilenode index-relfilenodes oldest-xmin freeze-cutoff
                                     &key survey-range-function after-page-function after-batch-function accounting-xmin count-live-p)
   "Lazy-vacuum a locked heap and its indexes. SURVEY-RANGE-FUNCTION receives [START, END),
@@ -632,6 +642,12 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
      (let* ((fsm (heap-fsm-for-relation relfilenode))
             (unindexed-fsm (unless index-relfilenodes fsm))
             (nblocks (buf-nblocks relfilenode))
+            ;; The scan visits each block once under the relation maintenance
+            ;; lock. Row writers only clear bits, and any map page created
+            ;; during this scan has clear bits for heap blocks still ahead.
+            ;; A per-page hook may change the map for a future block.
+            (first-known-clear-block (unless after-page-function
+                                       (vacuum-first-unmapped-heap-block relfilenode nblocks)))
             (*smgr-read-window* (when (>= nblocks 4) (make-smgr-read-window *vacuum-source-page* nblocks t)))
             (pending-blocks nil)
             (pending-store nil)
@@ -660,17 +676,24 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                 (when (plusp pages-in-batch)
                   (report-vacuum-progress :scan-heap relfilenode scanned nblocks
                                           oldest-xmin freeze-cutoff pending-count)
-                  (when after-batch-function (funcall after-batch-function)))))
+                  (when after-batch-function
+                    (funcall after-batch-function)
+                    (when (and first-known-clear-block (< scanned nblocks))
+                      (setf first-known-clear-block
+                            (vacuum-first-unmapped-heap-block relfilenode nblocks)))))))
          (report-vacuum-progress :scan-heap relfilenode 0 nblocks oldest-xmin freeze-cutoff 0)
          (loop for block from 0 below nblocks
                for visited-pages from 0
                do (check-for-interrupts)
                   (check-vacuum-stop visited-pages)
-                  (let ((end (when (and (zerop pages-in-batch)
-                                        (null after-page-function))
-                               (min nblocks (+ block +vacuum-max-pages-per-batch+)))))
+                  (let* ((vm-known-clear-p (and first-known-clear-block
+                                                (>= block first-known-clear-block)))
+                         (end (when (and (zerop pages-in-batch)
+                                         (null after-page-function))
+                                (min nblocks (+ block +vacuum-max-pages-per-batch+)))))
                     (cond
-                      ((and end (visibilitymap-range-all-frozen-p relfilenode block end))
+                      ((and end (not vm-known-clear-p)
+                            (visibilitymap-range-all-frozen-p relfilenode block end))
                        (when survey-range-function
                          (funcall survey-range-function block end
                                   (logior +vm-all-visible-bit+ +vm-all-frozen-bit+) nil))
@@ -680,7 +703,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                          (setf pages-in-batch pages
                                block (1- end))))
                       (t
-                       (let ((status (visibilitymap-status relfilenode block)))
+                       (let ((status (if vm-known-clear-p 0 (visibilitymap-status relfilenode block))))
                          (if (logtest +vm-all-frozen-bit+ status)
                              (when survey-range-function
                                (funcall survey-range-function block (1+ block) status nil))
@@ -688,7 +711,7 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                                    (offsets changed retained reclaimed-now new-status live new-page-p dead-count)
                                  (heap-vacuum-scan-page relfilenode block oldest-xmin freeze-cutoff
                                                         accounting-xmin unindexed-fsm status count-live-p
-                                                        survey-range-function)
+                                                        survey-range-function vm-known-clear-p)
                                (when count-live-p
                                  (incf scanned-pages)
                                  (when new-page-p (incf scanned-new-pages))

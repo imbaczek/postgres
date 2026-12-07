@@ -317,6 +317,43 @@
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))
 
+(rove:deftest vacuum-refreshes-known-clear-boundary-after-batch-callback
+    (let* ((names '(buf-nblocks visibilitymap-status visibilitymap-range-all-frozen-p
+                    heap-fsm-for-relation heap-vacuum-scan-page heap-vacuum-finish-batch))
+           (saved (mapcar #'symbol-function names))
+           (vm-pages 0)
+           (status-queries nil)
+           (scanned nil))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-nblocks)
+                   (lambda (node &optional fork)
+                     (declare (ignore node))
+                     (if (eq fork :visibility) vm-pages 5))
+                   (symbol-function 'visibilitymap-status)
+                   (lambda (node block)
+                     (declare (ignore node))
+                     (push block status-queries)
+                     (if (= block 1) #b11 0))
+                   (symbol-function 'visibilitymap-range-all-frozen-p) (constantly nil)
+                   (symbol-function 'heap-fsm-for-relation) (constantly t)
+                   (symbol-function 'heap-vacuum-scan-page)
+                   (lambda (node block oldest cutoff accounting fsm status
+                            &optional count-live-p survey vm-known-clear-p)
+                     (declare (ignore node oldest cutoff accounting fsm count-live-p survey))
+                     (push (list block status vm-known-clear-p) scanned)
+                     (values nil (zerop block) 0 (if (zerop block) +vacuum-max-dead-tids+ 0) 0))
+                   (symbol-function 'heap-vacuum-finish-batch)
+                   (lambda (&rest ignored)
+                     (declare (ignore ignored))
+                     (values 0 0)))
+             (heap-vacuum-relation-locked
+              6203 nil 200 150 :after-batch-function (lambda () (setf vm-pages 1)))
+             (rove:ok (equal (reverse status-queries) '(1 2 3 4)))
+             (rove:ok (equal (reverse scanned) '((0 0 t) (2 0 nil) (3 0 nil) (4 0 nil)))))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names saved))))
+
 (rove:deftest vacuum-batches-dead-tuples-at-indexed-and-unindexed-limits
     (let* ((names '(buf-nblocks visibilitymap-status visibilitymap-range-all-frozen-p heap-fsm-for-relation
                     heap-vacuum-scan-page heap-vacuum-finish-batch))
@@ -436,8 +473,9 @@
                      (push page estimated)
                      1)
                    (symbol-function 'heap-vacuum-scan-page)
-                   (lambda (node block oldest cutoff accounting fsm status &optional live-p survey)
-                     (declare (ignore node oldest cutoff accounting fsm live-p))
+                   (lambda (node block oldest cutoff accounting fsm status
+                            &optional live-p survey vm-known-clear-p)
+                     (declare (ignore node oldest cutoff accounting fsm live-p vm-known-clear-p))
                      (when survey (funcall survey block (1+ block) status source-page))
                      (values nil nil 1 0 0 0 nil)))
              (rove:ok (eq :paused

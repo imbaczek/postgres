@@ -8314,6 +8314,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   expected diagnostics with psql 16. The tracked workflow is absent
   from the remote tracking branch, and GitHub did not list a run for it.
   Logs are under `/var/tmp/pg-lisp-p12-p14-current-client-parity.c2KinP/`.
+  The saved image with the P14 DELETE and visibility-map changes passed
+  required local parity again. Each engine passed 189 psql 20devel matrix
+  scenarios, and 182 psql 16.15 matrix scenarios plus seven matching
+  diagnostics, with pinned psycopg and psycopg2. The startup-timeout
+  scenario was deferred. See `/var/tmp/pg-lisp-p13-post-vm-client-parity.k4zLXG/`.
   The transactional catalog suite then exposed a nested bounded view
   that returned 64 copies of one row at both 64 KiB and 4 MiB. The
   canonical tuple decoder held on to the scan's initial row vector
@@ -12988,6 +12993,32 @@ controls kept the same allocation, with DELETE CPU changes from −1.1% to
 and wrote zero WAL on repeat FREEZE. See
 `/var/tmp/pg-lisp-p14-accepted-parent-toast-cold.KPSuS7/` and
 `/var/tmp/pg-lisp-p14-accepted-parent-toast-budget.98Upua/`.
+
+The current alternating external-text VACUUM profile attributed seven of
+76 CPU samples to visibility-fork existence checks. A 48-run trial elided
+the second visibility clear on pages already observed clear, with mixed
+CPU results. A 72-run trial also used the visibility-map extent measured
+at scan start to omit lookups for heap blocks beyond that extent. Its
+first-FREEZE CPU fell 12.9% on alternating external text, 8.1% on
+alternating random bytea, and 5.2% on middle random bytea. Alternating
+int4, int8 and network fell 6.1–8.0%. The pairs matched survivors and
+WAL and wrote zero WAL on repeat FREEZE. Logs are in
+`/var/tmp/pg-lisp-p14-vacuum-current-profile.WFlJsE/`,
+`/var/tmp/pg-lisp-p14-vacuum-vm-zero-ab.yylba9/`, and
+`/var/tmp/pg-lisp-p14-vacuum-vm-boundary-ab.jaFdXo/`.
+
+The production scan uses the extent only for future heap blocks within
+the current maintenance lease. Per-page hooks use full VM lookups, and
+the scan refreshes the extent after a batch hook. The saved image passed
+absent and existing map cases, repeat FREEZE, immediate restart, scheduler
+and mandatory freeze, compressed-WAL standby restart and promotion, and
+paired C relation options and threshold reload. The 108-run cold comparison
+reduced combined FREEZE and CHECKPOINT CPU across the six alternating
+workloads by 2.4–7.0%. The external cases allocated 2.3–4.7 MiB less during
+FREEZE. External-text middle deletes used 1.5% more combined CPU and
+5.1 MiB more peak RSS. The compared Lisp runs matched WAL and wrote zero
+WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-vacuum-vm-extent-cold.WZHvI2/`.
 
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
