@@ -512,6 +512,35 @@
             (if store (close-query-replay-store store) (close-query-row-spool spool)))
           (rove:ok (not (probe-file (query-row-spool-pathname spool))))))))
 
+(rove:deftest compact-replay-rejects-truncation-between-frames
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory)))
+      (with-query-temp-files
+        (let ((spool (make-compact-query-row-spool 1))
+              (first #(17))
+              (store nil))
+          (unwind-protect
+               (progn
+                 (query-row-spool-append spool first)
+                 (query-row-spool-append spool #(18))
+                 (query-row-spool-seal spool)
+                 (setf store (adopt-sealed-query-row-spool spool))
+                 (sb-posix:truncate
+                  (namestring (query-row-spool-pathname spool))
+                  (encode-query-sort-spill-item first (make-query-sort-spill-buffer)))
+                 (dolist (bookmark-p '(nil t))
+                   (let ((reader (make-query-replay-reader store :bookmark-p bookmark-p)))
+                     (unwind-protect
+                          (progn
+                            (rove:ok (equalp (sql-iterator-next reader) first))
+                            (handler-case
+                                (progn (sql-iterator-next reader) (rove:ok nil))
+                              (pg-error (error)
+                                (rove:ok (string= "XX001" (pg-error-sqlstate error))))))
+                       (close-sql-iterator reader)))))
+            (if store (close-query-replay-store store) (close-query-row-spool spool)))
+          (rove:ok (not (probe-file (query-row-spool-pathname spool))))))))
+
 (rove:deftest sealed-replay-borrow-keeps-default-ownership
     (let* ((spool (make-compact-query-row-spool 4096))
            (row (vector (copy-seq "mutable")))

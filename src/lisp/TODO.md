@@ -2689,6 +2689,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     3.68–4.26× C. See
     `/var/tmp/pg-lisp-p12-compact-block-replay-warm.fn8Spa/` and
     `/var/tmp/pg-lisp-p12-compact-block-replay-cold.x9obUz/`.
+    Buffering writes to sealed routine spools preserved exact binary
+    results and per-row quota checks. Cold CPU nevertheless rose
+    10.6–16.9% in the 64 KiB int4, ASCII127 and bytea127 cases and
+    fell 11.1% for int8. Allocation was flat. The write trial was
+    removed. See `/var/tmp/pg-lisp-p12-compact-spool-write-cold.ujjmGD/`
+    and `/var/tmp/pg-lisp-p12-compact-spool-write-warm.Unn3i5/`.
+    Replay now reports data corruption if the spool reaches EOF
+    before its recorded row count. The truncation fixture cuts a
+    sealed compact spool between frames and checks both block
+    replay and the bookmarked stream reader.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

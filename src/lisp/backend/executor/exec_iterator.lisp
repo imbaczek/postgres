@@ -295,6 +295,8 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                      (prog1 (read-row)
                                        (setf offset (file-position input))))))
                              (aref (query-replay-store-memory-rows store) index))))
+                   (when (eq value +query-spill-eof+)
+                     (ereport "XX001" "unexpected end of spilled query rows"))
                    (incf index)
                    (let ((row (if metadata-p (first value) value))
                          (disk-p (query-row-spool-pathname spool)))
