@@ -543,7 +543,7 @@ Empty slices return without checking chunk contents, for either storage form."
                                                       :end2 (- to chunk-start))))))))
       result)))
 
-(defun toast-delete-value-unlocked (toast pointer xid cid)
+(defun toast-delete-value-unlocked (toast pointer xid cid &optional prefix-workspace)
   "Mark the chunks referenced by POINTER deleted by XID and CID.
 The caller must own the parent tuple and hold the TOAST index writer lock,
 then the global write lock, throughout this call.  Readers must keep the
@@ -564,7 +564,7 @@ partial deletion cannot commit."
     (unless (buf-has-at-least-nblocks-p index-node 2)
       (ereport "XX001" "TOAST index is missing"))
     (dolist (entry (btree-prefix-entries-unlocked
-                    index-node (encode-index-key (list id) '(:oid))))
+                    index-node (encode-index-key (list id) '(:oid)) prefix-workspace))
       (let ((tuple (heapam-get-tuple heap-node (second entry) (third entry)
                                      *toast-chunk-columns* t)))
         (when tuple

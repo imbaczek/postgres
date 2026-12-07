@@ -10073,6 +10073,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   pg-are ASDF suite also passed. See the matrix and workflow logs in
   `/var/tmp/pg-lisp-p13-current-client-parity.Yr9js3/` and
   `/var/tmp/pg-lisp-p13-current-workflow.9D8ebV/`.
+  The saved image with the subsequent DELETE and TOAST prefix changes
+  passed both matrices again, with the startup-timeout scenario deferred.
+  See `/var/tmp/pg-lisp-p13-post-prefix-client-parity.RFFBsG/`.
   A separate REPL trial reused up to 64 assignment vectors within
   generated INSERT SELECT batches. The 150-row rejection fixture
   preserved order and values, including all 86 retained scalar
@@ -13003,6 +13006,45 @@ with the surviving external value intact after immediate restart.
 See `/var/tmp/pg-lisp-p14-delete-prepared-qual-ab.ZRhOxE/`,
 `/var/tmp/pg-lisp-p14-delete-prepared-qual-saved-c.Q8qJAO/`, and
 `/var/tmp/pg-lisp-p14-delete-prepared-qual-recheck.X5PBKc/`.
+The subsequent 42 cold pairs against C passed all survivor and
+index checks and wrote zero WAL on Lisp repeat FREEZE. Combined
+FREEZE and CHECKPOINT medians ranged from 1.93–3.73× C CPU and
+0.89–3.99× C peak RSS. Four of fourteen workload and layout groups
+met both 3× targets. Measured separately, external-value DELETE
+still used 22.6–27.9× C CPU for text and 8.8–9.7× for random bytea.
+See `/var/tmp/pg-lisp-p14-current-after-compiled-delete-c.5crhZn/`.
+
+A TOAST DELETE trial exploited the index writer lock to avoid
+scanning every leaf and separator on repeated searches in one
+chunk group. Short lexical keys are lower bounds for the prefix.
+The ordered version fully visits a new page before certifying plain
+key order and caching that result. Unordered or segmented pages
+stay on the linear path, as does a binary probe that encounters a
+hole. A 20,000-case page sweep matched bounded and linear results.
+In a 16-pair REPL screen, external DELETE CPU fell 17–25% with
+roughly flat allocation. CPU rose in two inline controls in the
+REPL screen. See
+`/var/tmp/pg-lisp-p14-toast-prefix-bound-ab.SeEtEj/` and
+`/var/tmp/pg-lisp-p14-toast-prefix-ordered-ab.sIOthW/`.
+The 24 pairs from separate saved images, with no REPL overrides,
+reduced external DELETE CPU by 24–27% and peak RSS through DELETE
+by 2.1–9.5 MiB. Allocation rose by at most 0.19 MiB. Inline
+int4, int8, network, and indexed ASCII127 controls changed by
+−3.0% to +1.6% CPU. All pairs matched first FREEZE WAL volume and
+wrote zero WAL on repeat FREEZE. After this change, external DELETE
+profiles point to page and WAL read/write calls as the largest
+remaining CPU samples. See
+`/var/tmp/pg-lisp-p14-toast-prefix-saved-ab.htIH01/` and
+`/var/tmp/pg-lisp-p14-delete-post-prefix-profile.nxZcTe/`.
+The saved image recorded 2,943 certified page hits in a mixed
+inline and external DELETE before savepoint rollback. The fixture
+confirmed WAL spill, visibility to an older snapshot, index and
+payload contents after immediate restart, and FREEZE. Scheduler,
+standby restart and promotion, reloptions reload, and the paired
+external C checks also passed. All 2,184 Rove tests passed before
+the final walker polish, and the expanded focused test passed
+after it. See `/var/tmp/pg-lisp-p14-toast-prefix-cache-live.bPVmLr/`
+and `/var/tmp/pg-lisp-p14-toast-prefix-production-qualification.0lQnCb/`.
 
 A same-image VACUUM trial used pinned x86-64 reads for validated
 singleton leaf items. Rebuilt leaf bytes or SQLSTATE matched in 3,248

@@ -153,8 +153,11 @@ Detach scan leases before acquiring the TOAST index lock and the write lock."
       (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
         (with-write-lock
           (ensure-current-table table)
-          (dolist (pointer pointers)
-            (toast-delete-value-unlocked toast pointer xid cid)))))))
+          ;; The locked group changes heap chunks only.
+          (let ((workspace (when (cdr pointers)
+                             (make-btree-prefix-scan-workspace (pg-toast-index-relfilenode toast)))))
+            (dolist (pointer pointers)
+              (toast-delete-value-unlocked toast pointer xid cid workspace))))))))
 
 (defconstant +toast-delete-batch-chunks+ 64
   "Estimated chunk budget per TOAST lock acquisition during batched DELETE.")
