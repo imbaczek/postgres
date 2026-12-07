@@ -641,6 +641,65 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                   (make-sql-record :fields fields :values (copy-subquery-value row))))
         (t (funcall *plpgsql-result-receiver* (copy-subquery-value (aref row 0))))))
 
+(defun plain-plpgsql-return-query-targets (query)
+  "Return the raw targets of a SELECT with no sources or result modifiers."
+  (when (and (eq (getf query :type) :select)
+             (loop for (key value) on query by #'cddr
+                   always (or (null value) (member key '(:type :targets)))))
+    (getf query :targets)))
+
+(defun native-plpgsql-setting-call-p (expression)
+  "Recognize the analyzed native setting call after routine resolution."
+  (and (eq (first expression) :func)
+       (string= (second expression) "current_setting")
+       (getf (cdddr expression) :builtin-argument-types)
+       (not (getf (cdddr expression) :bootstrap-routine-oid))))
+
+(defun plpgsql-setting-literal-call-p (expression)
+  "Recognize the setting calls that can be analyzed outside a query frame."
+  (and (eq (first expression) :func)
+       (string= (second expression) "current_setting")
+       (or (null (cdddr expression))
+           (equal (cdddr expression) '(:schema "pg_catalog")))
+       (destructuring-bind (&optional setting missing-ok &rest others) (third expression)
+         (and (null others)
+              (eq (first setting) :const)
+              (stringp (second setting))
+              (null (cddr setting))
+              (or (null missing-ok)
+                  (and (eq (first missing-ok) :bool)
+                       (null (cddr missing-ok))))))))
+
+(defun prepare-plpgsql-return-query-setting-targets (query)
+  "Analyze literal setting calls without building full SELECT state.
+Resolve each native call under the catalog lock. The row evaluator reads the
+current setting after the lock is released. Other routine selections and
+queries needing recorded bindings use normal SELECT analysis."
+  (when (and (not *query-plan-instrumentation-p*)
+             (not *datum-origin-capture*)
+             (not *prepared-routine-bindings*)
+             (not *select-outer-scope*)
+             (not *cte-definition-analysis-p*))
+    (let ((raw-targets (plain-plpgsql-return-query-targets query)))
+      (when (and raw-targets
+                 (every (lambda (target) (plpgsql-setting-literal-call-p (getf target :expr)))
+                        raw-targets))
+        (with-write-lock
+          (let ((*select-aggregate-analysis* nil)
+                (*select-analysis-frame* nil)
+                (scope (make-select-scope)))
+            (handler-case
+                (loop for raw-target in raw-targets
+                      for target = (analyze-target raw-target scope)
+                      unless (native-plpgsql-setting-call-p (getf target :expr)) do (return nil)
+                        collect target)
+              (pg-error (condition)
+                ;; The normal SELECT analyzer supplies query-context diagnostics.
+                (when (or (fatal-error-p condition)
+                          (string= (pg-error-sqlstate condition) "57014"))
+                  (error condition))
+                nil))))))))
+
 (defun direct-plpgsql-return-query-targets (prepared &optional allow-bytea-literal-p)
   "Recognize a freshly analyzed SELECT that evaluates one scalar row directly.
 The physical tree must be a projection of Result. The ordinary planner handles
@@ -657,10 +716,7 @@ A native setting lookup reads live session state without opening a query."
                             (or (simple-routine-expression-p expr t)
                                 (and allow-bytea-literal-p (eq (first expr) :const)
                                      (eq (expr-type expr) :bytea))
-                                (and (eq (first expr) :func)
-                                     (string= (second expr) "current_setting")
-                                     (getf (cdddr expr) :builtin-argument-types)
-                                     (not (getf (cdddr expr) :bootstrap-routine-oid))
+                                (and (native-plpgsql-setting-call-p expr)
                                      (every (lambda (argument)
                                               (simple-routine-expression-p argument t))
                                             (third expr))))))
@@ -676,10 +732,9 @@ A native setting lookup reads live session state without opening a query."
 Local integers, literals, and these built-in casts need no catalog or session
 invalidation. Ordinary analysis still verifies that the resolved SELECT is a
 direct projection."
-  (when (and (getf query :targets)
-             (loop for (key value) on query by #'cddr
-                   always (or (null value) (member key '(:type :targets)))))
-    (let ((variables nil))
+  (let ((source-targets (plain-plpgsql-return-query-targets query))
+        (variables nil))
+    (when source-targets
       (labels ((parameterize (expression)
                  (case (first expression)
                    (:column
@@ -700,7 +755,7 @@ direct projection."
                                (or (integerp (second expression)) (stringp (second expression))))
                       (own-plpgsql-syntax expression))))))
         (let* ((raw-targets
-                 (loop for target in (getf query :targets)
+                 (loop for target in source-targets
                        for expression = (parameterize (getf target :expr))
                        unless expression do (return-from prepare-plpgsql-loop-return-query nil)
                          collect (list :expr expression :alias (getf target :alias))))
@@ -739,6 +794,10 @@ direct projection."
 (defun map-plpgsql-return-query-select (query fields receive-row)
   "Check the SELECT descriptor before delivering any of its rows."
   (declare (dynamic-extent receive-row))
+  (let ((settings (prepare-plpgsql-return-query-setting-targets query)))
+    (when settings
+      (return-from map-plpgsql-return-query-select
+        (deliver-direct-plpgsql-return-query-row settings fields receive-row))))
   (let* ((prepared (prepare-select query))
          (direct-targets (direct-plpgsql-return-query-targets prepared)))
     (if direct-targets

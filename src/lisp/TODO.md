@@ -2628,6 +2628,25 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     Rove suite passed 2,216 tests. Dynamic SELECT, nested SELECT, and
     current_setting still used 3.35×, 14.37×, and 11.53× C CPU. See
     `/var/tmp/pg-lisp-p12-loop-projection-reviewed.5TcA9i/`.
+    A fresh target-only analysis prototype took the regular catalog lock
+    and resolved current_setting on every invocation. It did not retain
+    a routine selection or a setting value. In 32 matched pairs with
+    identical loaded code, the 2,000-row setting case used 35.0% less
+    CPU, 13.82 MiB less peak RSS, and 5.96 MiB less allocation. The other
+    seven cases had zero hits and changed by at most 4.5% CPU. See
+    `/var/tmp/pg-lisp-p12-target-only-setting-ab.JyME3E/`.
+    The next 48 matched pairs covered both overloads, a qualified call,
+    and dynamic SQL. CPU fell 33.0–39.7% across four static cases and
+    14.5% for dynamic SQL, with 5.95–10.39 MiB less allocation and
+    8.03–13.91 MiB less peak RSS. The other seven cases varied by at most
+    2.7% CPU. See `/var/tmp/pg-lisp-p12-target-only-overloads-ab.1MMpvw/`.
+    The implementation passed 36 fresh C/Lisp pairs with 2,000 exact
+    binary rows per query. Static setting cases used 6.51–8.40× C CPU and
+    dynamic SELECT current_setting used 3.00×. All five setting cases used
+    4.70–4.93× C peak RSS. Paired probes matched for transaction-local
+    settings and a stored function shadow under an altered search path.
+    Result-shape validation still precedes evaluation. See
+    `/var/tmp/pg-lisp-p12-setting-targets-reviewed.sPOWdD/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.

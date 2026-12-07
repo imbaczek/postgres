@@ -610,6 +610,35 @@
         (rove:ok (eq (aref (first rows) 0) +null+))
         (rove:ok (equalp (aref (first rows) 1) #(97 98))))))
 
+(rove:deftest return-query-setting-targets-read-live-values
+    (let* ((*catalog* (make-catalog :next-oid 20000))
+           (*backend* (make-backend))
+           (query (first (parse-statements
+                          "SELECT pg_catalog.current_setting('TimeZone'), current_setting('zz_pg_lisp_missing_parameter', true)")))
+           (fields '(("timezone" :text) ("missing" :text)))
+           (rows nil))
+      (rove:ok (prepare-plpgsql-return-query-setting-targets query))
+      (let ((*query-plan-instrumentation-p* t))
+        (rove:ok (null (prepare-plpgsql-return-query-setting-targets query))))
+      (flet ((receive-row (row) (push row rows)))
+        (map-plpgsql-return-query-select query fields #'receive-row)
+        (setf (gethash "timezone" (backend-settings *backend*)) "America/New_York")
+        (map-plpgsql-return-query-select query fields #'receive-row))
+      (rove:ok (equalp rows (list (vector "America/New_York" +null+) (vector "UTC" +null+))))
+      (let* ((shadow (make-pg-routine :oid 20001 :schema "public" :name "current_setting"
+                                      :argument-types '(:text) :language :sql :result-type :text))
+             (signature (pg-routine-signature shadow))
+             (unqualified (first (parse-statements "SELECT current_setting('TimeZone')")))
+             (qualified (first (parse-statements "SELECT pg_catalog.current_setting('TimeZone')")))
+             (settings (backend-settings *backend*)))
+        (setf (gethash signature (database-routines (current-database))) shadow)
+        (rove:ok (prepare-plpgsql-return-query-setting-targets unqualified))
+        (setf (gethash "search_path" settings) "public, pg_catalog")
+        (rove:ok (null (prepare-plpgsql-return-query-setting-targets unqualified)))
+        (rove:ok (prepare-plpgsql-return-query-setting-targets qualified))
+        (setf (gethash "search_path" settings) "pg_catalog, public")
+        (rove:ok (prepare-plpgsql-return-query-setting-targets unqualified)))))
+
 (rove:deftest test-sql-current-wal-lsn
     (let* ((*wal-end-lsn* #x123456799)
            (*wal-durable-lsn* #x123456789)
