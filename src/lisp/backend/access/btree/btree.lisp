@@ -1455,10 +1455,10 @@ Return private left and right pages and their separator, or NIL for the decoded 
                 (values left right separator)))))))))
 
 (defun btree-stage-split-pages (relfilenode block old-page new-page separator)
-  "Stage both prebuilt siblings in the caller's WAL batch."
-  (buf-write relfilenode block old-page)
+  "Transfer both private sibling pages to the caller's WAL batch."
+  (buf-write relfilenode block old-page :main :take-ownership)
   (let ((new-block (buf-nblocks relfilenode)))
-    (buf-write relfilenode new-block new-page)
+    (buf-write relfilenode new-block new-page :main :take-ownership)
     (btree-record-split relfilenode)
     (wal-mark-btree-split)
     (mark-dirty relfilenode)
@@ -1592,7 +1592,7 @@ RIGHTMOST-P means descent used the last child of every ancestor."
               (btree-stage-split-pages relfilenode block left right separator))))
         (let ((built (btree-rebuild-packed-leaf page key tid-block tid-off)))
           (when built
-            (buf-write relfilenode block built)
+            (buf-write relfilenode block built :main :take-ownership)
             (mark-dirty relfilenode)
             (return-from btree-insert-rec (values nil nil nil))))
         (multiple-value-bind (entries postings-p) (btree-page-entries page nil t)
@@ -1609,7 +1609,7 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                         built (btree-page-build all nil)))))
             (if built
                 (progn
-                  (buf-write relfilenode block built)
+                  (buf-write relfilenode block built :main :take-ownership)
                   (mark-dirty relfilenode)
                   (values nil nil nil))
                 (multiple-value-bind (old-entries new-entries)
@@ -1632,7 +1632,7 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                      (built (btree-page-build all t)))
                 (if built
                     (progn
-                      (buf-write relfilenode block built)
+                      (buf-write relfilenode block built :main :take-ownership)
                       (mark-dirty relfilenode)
                       (values nil nil nil))
                     (multiple-value-bind (old-entries new-entries)
@@ -1666,7 +1666,7 @@ A strictly larger key repeats the preceding last-child decisions."
                                    t)))
                   (unless root-page
                     (ereport "54000" "index root is too large"))
-                  (buf-write relfilenode new-root root-page)
+                  (buf-write relfilenode new-root root-page :main :take-ownership)
                   (btree-write-meta relfilenode (1+ level) new-root))))))
       ;; Count every insertion for scan invalidation, including plain appends.
       (btree-record-mutation relfilenode))

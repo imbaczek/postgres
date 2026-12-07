@@ -9244,6 +9244,38 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     The TOAST probe and key encoding image passed 36 fresh paired
+     client checks at 50,000 rows, with 64 KiB and 4 MiB work memory.
+     All twelve CPU medians met the target at 1.63–2.82× C. Both
+     ASCII127 workloads met both targets at each budget. Int4, int8,
+     short text and bytea used 3.58–3.85× C peak RSS. Their setup
+     medians were 101.35–102.26 MiB and the client added no more than
+     1.48 MiB, so population remains the largest source of the peak.
+     See `/var/tmp/pg-lisp-p13-current-cold-client.m5amoR/`.
+     Setup-only profiles on the same image attributed 10.3–10.8% of
+     allocation samples to copying pages before WAL ownership on
+     int4, int8, short text and bytea, and 6.2% on both ASCII127
+     workloads. The profiles excluded ANALYZE and client delivery.
+     See `/var/tmp/pg-lisp-p13-current-setup-only-profile.2VBGfm/`.
+     Giving WAL ownership of private B-tree split, rebuild and new
+     root pages saved 3.11–3.23 MiB of setup allocation in each of
+     the twelve workload groups across 36 baseline, trial and C
+     trios. Setup peak RSS changed by −4.60 to +1.04 MiB. Setup CPU
+     medians ranged from 4.6% lower to 22.4% higher, with the largest
+     rise in the 64 KiB ordered ASCII127 case. All client queries
+     stayed within the CPU target at 1.73–2.90× C. All 2,204 Rove
+     tests and the WAL crash suite passed, including the split-page
+     write fault boundary. See
+     `/var/tmp/pg-lisp-p13-index-built-page-transfer.OrsiGg/` and
+     `/var/tmp/pg-lisp-p13-index-built-page-transfer-crash.0S6pkT/`.
+     Thirty same-image pairs at 64 KiB confirmed 3.16–3.18 MiB less
+     setup allocation in all six workloads. The ordered ASCII127
+     setup CPU change was +0.8%. Across the matrix setup CPU changed
+     by −4.3% to +4.8% and client CPU by −12.9% to +8.5%. Ordered
+     ASCII127 setup peak fell 4.25 MiB, while the other workload
+     peaks rose 0.09–1.60 MiB. The ownership transfer addresses
+     allocation, with mixed peak RSS results. See
+     `/var/tmp/pg-lisp-p13-index-built-page-same-image.4wBPD1/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same
@@ -14910,7 +14942,10 @@ segment. The trial stayed out of production. See
     sharing component encoding with singleton B-tree keys. DELETE
     allocation fell by 3.25 MiB on text and 6.54–6.56 MiB on bytea.
     DELETE CPU fell 1.2–6.5% and peak RSS changed by −3.37 to +3.18
-    MiB. Rove checks cache reuse and relation mismatch, and compares
+    MiB. Int4, int8 and indexed ASCII127 holdouts had unchanged DELETE
+    allocation to within 0.03 MiB. Both experiments matched first-pass
+    WAL volume across all pairs, and all 200 repeat freezes wrote zero
+    WAL. Rove checks cache reuse and relation mismatch, and compares
     packed keys with generic encoding at OID and int4 boundaries.
     See `/var/tmp/pg-lisp-p14-toast-prefix-workspace-same-image.dMPz79/`
     and `/var/tmp/pg-lisp-p14-toast-packed-chunk-keys.lYYSS0/`.
@@ -14918,6 +14953,19 @@ segment. The trial stayed out of production. See
     script, scheduler and mandatory freeze, paired reloptions and
     threshold reload, and spill/LZ4 standby restart and promotion.
     See `/var/tmp/pg-lisp-p14-toast-prefix-key-final-functional.dc2MUX/`.
+    The joint build passed 30 baseline, trial and C trios. DELETE
+    allocation fell 5.18–5.21 MiB on external text and 8.40–8.43 MiB
+    on random bytea. First FREEZE and CHECKPOINT WAL volume matched
+    between both Lisp builds and all 60 Lisp repeats wrote zero WAL.
+    Combined FREEZE and CHECKPOINT ranged from 1.89–5.52× C cluster
+    CPU and 0.90–4.07× C peak RSS. The alternating indexed ASCII127
+    case was a CPU outlier in this run, with unusually variable
+    population CPU on both engines. Five fresh exact-commit pairs
+    on each ASCII127 layout gave alternating DELETE CPU +4.2% and
+    FREEZE CPU −11.0%, with the middle layout at +1.6% and +3.3%.
+    The alternating CPU spike did not recur. See
+    `/var/tmp/pg-lisp-p14-toast-prefix-key-combined.MJ05Ne/` and
+    `/var/tmp/pg-lisp-p14-toast-final-ascii-recheck.qUjCVY/`.
    A REPL comparison of WAL page-cache lookups matched the current
    key results with zero allocation for packed integer keys on
    typical relation numbers. Preserving the existing key shape and
