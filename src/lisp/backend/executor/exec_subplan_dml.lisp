@@ -1140,6 +1140,12 @@ Generated input with no heap scan has no compressed datum origin to reuse."
   (labels ((value-p (expression)
              (case (first expression)
                ((:col :const :parameter) t)
+               (:case
+                   (and (every (lambda (clause)
+                                 (and (batch-integer-qualification-p (first clause))
+                                      (value-p (second clause))))
+                               (second expression))
+                        (or (null (third expression)) (value-p (third expression)))))
                (:cast
                 (and (member (expr-type expression) '(:int2 :int4 :int8))
                      (member (expr-type (second expression)) '(:int2 :int4 :int8))
@@ -1178,7 +1184,7 @@ Generated input with no heap scan has no compressed datum origin to reuse."
                          (member (first (second assignment)) '(:col :const :parameter)))))
                 assignments)
          (inline-insert-select-plan-p (query-plan-physical source))
-         (inline-heap-insert-target-p prepared table xid (not (pg-class-toast table))))))
+         (inline-heap-insert-target-p prepared table xid t))))
 
 (defun insert-select-replayable-row-error-p (condition)
   "Recognize the data and NOT NULL errors a generated source can raise late.
@@ -1226,7 +1232,8 @@ bytes before releasing the batch, so tuple buffers can be reused."
                    (if (if indexes
                            (publish-indexed-insert-batch
                             table relfilenode xid indexes
-                            (mapcar #'list publish-rows publish-tuples) branch-scratch)
+                            (mapcar #'list publish-rows publish-tuples)
+                            :branch-scratch branch-scratch :inline-toast-p t)
                            (progn
                              (detach-select-index-scans)
                              (publish-inline-heap-insert-batch table relfilenode xid publish-tuples)))
@@ -1463,8 +1470,8 @@ bytes before releasing the batch, so tuple buffers can be reused."
                  :update))
         (when (< (length slots) width) (cons table slots))))))
 
-(defun delete-batch-qual-p (where)
-  "Recognize qualifications that can be evaluated before an earlier row is locked.
+(defun batch-integer-qualification-p (where)
+  "Recognize qualifications that can be evaluated ahead of earlier row writes.
 A later qualification must never raise an error ahead of an earlier row conflict.
 On success also return its last required zero-based column, or -1 for none."
   (let ((last-slot -1))
@@ -1633,7 +1640,7 @@ On success also return its last required zero-based column, or -1 for none."
                         (or (null (pg-class-toast table))
                             (and (not cascade-p) toast-demand))
                         (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
-                        (delete-batch-qual-p where))
+                        (batch-integer-qualification-p where))
                  (if (and batchable-p (not (logical-capture-xid-needed-p xid)))
                      (incf count
                            (delete-dml-page-batches prepared table rel xid #'delete-candidate

@@ -12722,6 +12722,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            `/var/tmp/pg-lisp-p13-indexed-select-production-order.UYXHEO/`,
            `/var/tmp/pg-lisp-p13-indexed-select-branch-restart.vs7U3x/`
            and `/var/tmp/pg-lisp-p13-indexed-select-analyzed.uYxt1a/`.
+           Generated CASE now uses the same nonthrowing integer
+           predicate check as DELETE. Indexed generated inputs
+           can also batch fully inline rows on tables with TOAST.
+           Row preparation still sends oversized or already
+           external values through the normal scalar path. The
+           mixed-row test batched 129 rows and stored one 2,400-byte
+           multibyte value in TOAST, matching C and returning each
+           exact value after an immediate restart.
+           The 72-run warm and 108-run cold matrices passed.
+           Cold ordered ASCII127, text and bytea setup used 53–57%
+           less CPU and 78–84 MiB less allocation. Setup peak RSS
+           fell 2.6–2.7 MiB on ASCII127 and rose 3.7–4.2 MiB on
+           text and bytea. Analyzed client CPU was 1.69–2.79× C
+           and peak RSS was 1.96–4.03× C over the full matrix.
+           See `/var/tmp/pg-lisp-p13-indexed-select-case-ab.DeMYGE/`,
+           `/var/tmp/pg-lisp-p13-indexed-select-case-production.p77oQY/`
+           and `/var/tmp/pg-lisp-p13-indexed-select-case-cold.1SOVVo/`.
            At 64 KiB the Lisp servers peaked at 102.0–114.1 MiB
            during population. The client phase added 0.2–2.8 MiB.
            A subsequent 50,000-row population profile found the

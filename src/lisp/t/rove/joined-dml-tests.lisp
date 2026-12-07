@@ -89,8 +89,8 @@
     (with-joined-dml-test-catalog
         (flet ((batchable-p (sql)
                  (let ((prepared (prepare-dml-subqueries (first (parse-statements sql)))))
-                   (delete-batch-qual-p (or (getf prepared :dml-row-where)
-                                            (getf prepared :where))))))
+                   (batch-integer-qualification-p (or (getf prepared :dml-row-where)
+                                                      (getf prepared :where))))))
           (loop for (sql expected-slot) in
                 '(("DELETE FROM dst" -1)
                   ("DELETE FROM dst WHERE true" -1)
