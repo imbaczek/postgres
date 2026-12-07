@@ -484,11 +484,13 @@
         (let* ((spool (make-compact-query-row-spool 1))
                (bytes (make-array 3 :element-type '(unsigned-byte 8)
                                     :initial-contents '(0 128 255)))
-               (rows (list (vector (make-string 127 :initial-element #\x))
-                           (vector bytes #x7fffffffffffffff)
-                           (vector (make-string +query-sort-spill-buffer-size+
-                                                :initial-element #\x))
-                           (vector "東京" +null+)))
+               (rows (append (list (vector (make-string 127 :initial-element #\x))
+                                   (vector bytes #x7fffffffffffffff))
+                             ;; Split a header and a payload before the textual fallback.
+                             (loop for index below 850 collect (vector index))
+                             (list (vector (make-string +query-sort-spill-buffer-size+
+                                                        :initial-element #\東))
+                                   (vector "東京" +null+))))
                (store nil))
           (unwind-protect
                (progn

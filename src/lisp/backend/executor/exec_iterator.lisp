@@ -219,7 +219,7 @@ ownership is claimed, close the newly created store."
                      (query-row-spool-seal spool)))))))
 
 (defun make-query-replay-reader (store &key candidate-p rewind-memory-p borrow-memory-p bookmark-p values-only-p
-                                            wire-text-slots)
+                                         wire-text-slots)
   "Read owned rows unless BORROW-MEMORY-P is set for a sealed spool.
 VALUES-ONLY-P omits origin and presence output and permits borrowing the row payload of a metadata spool.
 WIRE-TEXT-SLOTS is for terminal FETCH output only. Marked fields read from
@@ -236,9 +236,10 @@ Unsealed stores require an index so bookmarks remain valid after spill."
   ;; releases that stream; closing the store also closes every live reader.
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
-                   (capture-origins-p (query-replay-store-capture-origins-p store))
-                   (capture-presence-p (query-replay-store-capture-presence-p store))
-                   (metadata-p (or capture-origins-p capture-presence-p)))
+         (block-reader nil)
+         (capture-origins-p (query-replay-store-capture-origins-p store))
+         (capture-presence-p (query-replay-store-capture-presence-p store))
+         (metadata-p (or capture-origins-p capture-presence-p)))
     (when (and bookmark-p (not indexed-p)
                (not (query-row-spool-sealed-p (query-replay-store-spool store))))
       (error "Replay bookmarks require a sealed or indexed spool"))
@@ -253,36 +254,42 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                (error "Cannot read a closed query replay store"))
              (let ((spool (query-replay-store-spool store)))
                (when (and (>= index (query-row-spool-count spool))
-                           (not (query-replay-store-eof-p store)))
-                  (ensure-query-replay-row store index))
+                          (not (query-replay-store-eof-p store)))
+                 (ensure-query-replay-row store index))
                (when (< index (query-row-spool-count spool))
                  (let ((value
                          (if (query-row-spool-pathname spool)
                              (flet ((read-row ()
-                                      (if compact-buffer
-                                          (read-query-sort-spill-item input compact-buffer wire-text-slots)
-                                          (query-spill-read-record input))))
+                                      (cond (block-reader (funcall block-reader))
+                                            (compact-buffer
+                                             (read-query-sort-spill-item input compact-buffer wire-text-slots))
+                                            (t (query-spill-read-record input)))))
                                (when (query-row-spool-output-stream spool)
                                  (finish-output (query-row-spool-output-stream spool)))
                                (unless input
-                                 (let ((compact-p (query-row-spool-compact-p spool)))
+                                 (let ((compact-p (query-row-spool-compact-p spool))
+                                       (hash-spill-p (query-row-spool-hash-spill-p spool)))
                                    (when compact-p (setf compact-buffer (make-query-sort-spill-buffer)))
                                    (setf input (open-query-temp-input (query-row-spool-pathname spool)
-                                                                      compact-p (query-row-spool-hash-spill-p spool))))
+                                                                      compact-p hash-spill-p))
+                                   (when (and compact-p (not hash-spill-p) (not indexed-p)
+                                              (not bookmark-p) (query-row-spool-sealed-p spool))
+                                     (setf block-reader
+                                           (make-compact-spill-block-reader input compact-buffer wire-text-slots))))
                                  (setf first-offset (file-position input))
                                  (unless indexed-p
-                                    (if (and bookmark-p offset)
-                                        (file-position input offset)
-                                        (dotimes (skip index) (read-row)))
-                                    (setf offset (file-position input))))
-                                (when (and indexed-p (null offset))
-                                  (setf offset (query-row-spool-offset spool index))
-                                  (when (query-row-spool-sealed-p spool)
-                                    (file-position input offset)))
+                                   (if (and bookmark-p offset)
+                                       (file-position input offset)
+                                       (dotimes (skip index) (read-row)))
+                                   (setf offset (file-position input))))
+                               (when (and indexed-p (null offset))
+                                 (setf offset (query-row-spool-offset spool index))
+                                 (when (query-row-spool-sealed-p spool)
+                                   (file-position input offset)))
                                (if (query-row-spool-sealed-p spool)
                                    (prog1 (read-row)
                                      (when (and bookmark-p (not indexed-p))
-                                        (setf offset (file-position input))))
+                                       (setf offset (file-position input))))
                                    (progn
                                      (file-position input offset)
                                      (prog1 (read-row)
@@ -302,7 +309,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                 (when (and capture-presence-p (not values-only-p))
                                   (if disk-p (third value) (copy-query-sort-value (third value))))))))))))
            (lambda ()
-             (setf compact-buffer nil)
+             (setf compact-buffer nil block-reader nil)
              (when input (finish-query-temp-stream input nil))
              (setf (query-replay-store-readers store)
                    (delete reader (query-replay-store-readers store) :test #'eq)))))
@@ -313,9 +320,9 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                      (if restore-p
                          (progn
                            (setf index (car bookmark)
-                                  offset (unless indexed-p (or (cdr bookmark) first-offset)))
-                            (when (and input offset) (file-position input offset)))
-                          (cons index (unless indexed-p offset))))))
+                                 offset (unless indexed-p (or (cdr bookmark) first-offset)))
+                           (when (and input offset) (file-position input offset)))
+                         (cons index (unless indexed-p offset))))))
           (rewind-memory-p
            (values reader
                    (lambda ()

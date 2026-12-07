@@ -1966,6 +1966,13 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
             (svref item 0) sequence)
       item)))
 
+(declaim (inline account-compact-spill-read))
+
+(defun account-compact-spill-read (stream size)
+  (when (and *statement-resource-usage*
+             (typep stream '(or file-stream hash-spill-input)))
+    (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size)))
+
 (defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame reusable-vector)
   "Read and account for one sort record, or return the spill EOF marker.
 MERGE-FRAME is private to one intermediate input and reused only after its item is written."
@@ -1996,9 +2003,51 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
          ;; The validated frame length already includes the header bytes.
          (prog1 (or (when frame (decode-sort-merge-frame frame size header))
                     (decode-query-sort-spill-item buffer size wire-text-slots 0 nil nil reusable-vector))
-           (when (and *statement-resource-usage*
-                      (typep stream '(or file-stream hash-spill-input)))
-             (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size))))))))
+           (account-compact-spill-read stream size)))))))
+
+(defun make-compact-spill-block-reader (stream buffer wire-text-slots)
+  "Replay a sealed sequential spill until a text record requires the stream reader."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer))
+  (let ((position 0)
+        (end 0)
+        (block-offset (file-position stream))
+        (stream-reader-p nil))
+    (declare (type fixnum position end))
+    (labels ((refill ()
+               (let ((remaining (- end position)))
+                 (when (plusp remaining)
+                   (replace buffer buffer :start2 position :end2 end))
+                 (incf block-offset position)
+                 (setf position 0
+                       end (read-sequence buffer stream :start remaining))))
+             (next ()
+               (when (= position end)
+                 (refill)
+                 (when (zerop end) (return-from next +query-spill-eof+)))
+               (when (= (aref buffer position) #xff)
+                 ;; The fallback reads a textual record from the bivalent stream.
+                 ;; Use the ordinary reader thereafter to avoid seeking per record.
+                 (file-position stream (+ block-offset position))
+                 (setf stream-reader-p t)
+                 (return-from next (read-query-sort-spill-item stream buffer wire-text-slots)))
+               (when (< (- end position) 2)
+                 (refill)
+                 (when (< end 2) (error 'end-of-file :stream stream)))
+               (let ((size (logior (ash (aref buffer position) 8)
+                                   (aref buffer (1+ position)))))
+                 (unless (<= 3 size (length buffer))
+                   (error "Invalid sort spill frame length"))
+                 (when (< (- end position) size)
+                   (refill)
+                   (when (< end size) (error "Invalid sort spill frame length")))
+                 (let ((start position))
+                   (incf position size)
+                   (prog1 (decode-query-sort-spill-item buffer position wire-text-slots start)
+                     (account-compact-spill-read stream size))))))
+      (lambda ()
+        (if stream-reader-p
+            (read-query-sort-spill-item stream buffer wire-text-slots)
+            (next))))))
 
 (defstruct (query-row-spool (:constructor %make-query-row-spool))
   (rows nil)

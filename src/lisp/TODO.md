@@ -2674,6 +2674,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     peak RSS. See
     `/var/tmp/pg-lisp-p12-return-query-borrow-scan-warm.ndYVVr/` and
     `/var/tmp/pg-lisp-p12-return-query-borrow-scan-cold.KMbey8/`.
+    Sealed sequential compact spools now read into the existing
+    replay buffer a block at a time. The reader accounts bytes as
+    complete frames are delivered and returns to stream replay at
+    the first textual fallback. A fixture crosses a block boundary
+    before the fallback and checks exact rows and byte totals.
+    In 24 pinned cold trios, all six spilling cases at 20,000 rows
+    used 1.0–9.6% less CPU for int4, int8, ASCII127 and bytea127.
+    Allocations were flat and peak RSS changed by at most 0.21 MiB.
+    The nonspilling 4 MiB integer controls used 3.1% and 12.4%
+    more CPU in cold images. The same-image control medians differed
+    by −1.4% and +1.8%, with neither control entering block replay.
+    In the cold trial, CPU was 2.76–4.64× C and peak RSS was
+    3.68–4.26× C. See
+    `/var/tmp/pg-lisp-p12-compact-block-replay-warm.fn8Spa/` and
+    `/var/tmp/pg-lisp-p12-compact-block-replay-cold.x9obUz/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
