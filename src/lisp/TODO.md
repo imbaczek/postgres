@@ -2478,6 +2478,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     Reusing a static plan requires live bindings for those values and
     validation of the routine and relation dependencies. See
     `/var/tmp/pg-lisp-p12-return-query-profile.1HouVY/`.
+    An invocation-local lexer trial reused tokens for the last
+    identical dynamic SQL string up to 4,096 characters. The parser
+    still built fresh syntax and USING values were evaluated on every
+    execution. Two thousand direct reparses matched across comments,
+    quoting, Unicode, casts, parameters and a CREATE VIEW. Eighteen
+    paired workload runs matched exact binary rows. Median CPU fell
+    3–7% across dynamic SHOW, int4, int8, ASCII127 and multi-statement
+    SQL, with 0.6–2.1 MiB less allocation. Peak RSS fell up to 2.1 MiB.
+    The static SHOW holdout allocated the same amount. The trial is
+    still REPL-only. See
+    `/var/tmp/pg-lisp-p12-return-query-token-cache-ab.f810mV/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
