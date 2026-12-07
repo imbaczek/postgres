@@ -2584,6 +2584,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     SELECT current_setting control used 12.83× C CPU and allocated
     14.47 MiB during the timed query. Peak RSS was 4.44–5.79× C.
     See `/var/tmp/pg-lisp-p12-current-return-query-matrix.HBzQ8B/`.
+    Clearing only the analysis scope chain for queries without children
+    saved 1.15–1.18 MiB across four source-free SELECT cases. All 44
+    same-image pairs passed, including nested SELECT, CALL and SHOW.
+    Source-free int4 and current_setting CPU rose 10.6% and 6.9%,
+    while int8 and ASCII127 changed by less than 1.1%. The cleanup
+    shortcut stayed experimental. A separate instrumented census on
+    current_setting measured 10.0 ms in analysis, 6.7 ms in physical
+    planning and 5.5 ms mapping rows per 2,000 results. The inclusive
+    analysis cleanup took 1.3 ms and allocated 1.12 MiB. See
+    `/var/tmp/pg-lisp-p12-leaf-analysis-cleanup-ab.PMvGIn/` and
+    `/var/tmp/pg-lisp-p12-return-query-phase-census.5BtXrR/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
