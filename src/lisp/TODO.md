@@ -2468,6 +2468,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     RETURN QUERY SELECT current_setting control used 17.05× C CPU.
     Lisp peaked at 71–73 MiB for SHOW and 87 MiB for the SELECT
     control. See `/var/tmp/pg-lisp-p12-return-query-show-benchmark.hZastS/`.
+    Allocation profiles at 20,000 result rows attributed 65.9% of
+    RETURN QUERY SELECT current_setting samples to SELECT planning,
+    and 33.1% of dynamic SHOW samples to parsing the command.
+    SELECT preparation included 21 of 54 CPU samples and dynamic
+    parsing included 7 of 21. PostgreSQL SPI saves the static plan
+    but prepares dynamic strings on execution. Lisp currently binds
+    procedural variables as typed constants during SELECT analysis.
+    Reusing a static plan requires live bindings for those values and
+    validation of the routine and relation dependencies. See
+    `/var/tmp/pg-lisp-p12-return-query-profile.1HouVY/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
