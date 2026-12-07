@@ -13111,6 +13111,17 @@ The validation caches stayed out of production. See
 `/var/tmp/pg-lisp-p14-index-leaf-validation-cache-ab.UiOirp/`,
 `/var/tmp/pg-lisp-p14-index-leaf-validation-set-ab.ivN0Lh/`, and
 `/var/tmp/pg-lisp-p14-index-leaf-validation-set-live.2aTKml/`.
+
+Literal VALUES batches now use the same physical inline tuple
+check as generated INSERT on relations with TOAST. Fixed-width
+and INET arrays have a conservative bound before speculative
+encoding. Rejected indexed chunks replay in source order. The
+12-pair prototype screen cut indexed network INSERT CPU by 32%
+and allocation by about 210 MiB with flat peak RSS. Integer,
+ASCII127, external text and random bytea controls were within
+roughly 1% in CPU. See
+`/var/tmp/pg-lisp-p14-literal-inline-toast-insert-ab.rjnS4n/`.
+
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture
 confirmed WAL spill, visibility to an older snapshot, index and

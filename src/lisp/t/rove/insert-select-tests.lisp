@@ -173,6 +173,24 @@
         (rove:ok (equal "57P01" (prepared-sqlstate)))
         (rove:ok (null (backend-termination-pending *backend*))))))
 
+(rove:deftest literal-heap-preparation-bounds-array-encoding
+    (let ((columns (vector (make-pg-column :name "routes" :attnum 1 :type (sql-array-type :inet))))
+          (address (sql-array-input "{2001:db8::1/64,NULL,10.0.0.4/24}" :inet)))
+      (flet ((prepare (array)
+               (let ((type (sql-array-type :inet)))
+                 (prepare-literal-heap-insert
+                  (list (list :assignment (list :const array :type type)
+                              :type type :typmod -1))
+                  columns 3 0))))
+        (let ((prepared (prepare address)))
+          (rove:ok prepared)
+          (rove:ok (equalp (aref (deform-heap-tuple (second prepared) columns) 0) address)))
+        (let ((wide (sql-array-input
+                     (format nil "{~{~a~^,~}}" (make-list 200 :initial-element "2001:db8::1/64"))
+                     :inet)))
+          (rove:ok (not (inline-insert-values-p (vector wide))))
+          (rove:ok (null (prepare wide)))))))
+
 (rove:deftest literal-heap-text-foreign-key-keeps-index-encoding
     (dolist (text (list (make-string 127 :initial-element #\a)
                         "café" (concatenate 'string "a" (string (code-char 0)) "b")))

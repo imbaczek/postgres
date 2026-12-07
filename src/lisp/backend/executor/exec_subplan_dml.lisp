@@ -1030,7 +1030,7 @@ Assignment evaluation already coerces to the destination typmod and checks origi
   (let ((rows (getf prepared :rows))
         (width (length (pg-class-columns table))))
     (and (rest rows)
-         (not (or (getf prepared :insert-source-plan) (pg-class-toast table)))
+         (null (getf prepared :insert-source-plan))
          (every (lambda (row)
                   (and (= (length row) width)
                        (every (lambda (expression)
@@ -1039,6 +1039,23 @@ Assignment evaluation already coerces to the destination typmod and checks origi
                               row)))
                 rows)
          (inline-heap-insert-target-p prepared table xid allow-indexes-p))))
+
+(defun inline-insert-values-p (values)
+  "Check datum sizes and representations before forming an inline batch tuple."
+  (every (lambda (value)
+           (typecase value
+             (sql-array
+              ;; Bound speculative encoding by the largest physical element.
+              ;; INET fits in 24 bytes including the varlena header and alignment.
+              (let* ((type (sql-array-element-type-id value))
+                     (width (if (eq type :inet) 24 (sql-array-fixed-element-width type))))
+                (and width (<= (* width (length (sql-array-elements value)))
+                               +toast-tuple-target+))))
+             (sql-jsonb nil)
+             (vector (<= (length value) +toast-tuple-target+))
+             (t (not (or (heap-external-varlena-p value)
+                         (heap-compressed-varlena-p value))))))
+         values))
 
 (defun prepare-literal-heap-insert (expressions columns xid cid &optional values-buffer layout-scratch
                                                                   (return-varlena-p (not values-buffer)))
@@ -1052,10 +1069,11 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
                          (map-into values-buffer evaluate expressions)
                          (map 'vector evaluate expressions))))
         (check-not-null values columns)
-        (multiple-value-bind (tuple varlena)
-            (form-heap-tuple values columns xid 0 cid 0 0 return-varlena-p layout-scratch)
-          (when (<= (length tuple) +toast-tuple-target+)
-            (if values-buffer tuple (list values tuple varlena)))))
+        (when (inline-insert-values-p values)
+          (multiple-value-bind (tuple varlena)
+              (form-heap-tuple values columns xid 0 cid 0 0 return-varlena-p layout-scratch)
+            (when (<= (length tuple) +toast-tuple-target+)
+              (if values-buffer tuple (list values tuple varlena))))))
     (pg-error (condition)
       ;; Interrupt delivery may already have consumed the pending request.
       (unless (literal-insert-replayable-error-p condition)
@@ -1089,7 +1107,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
                                while row collect row)
           for tids = (when (= (length prepared) (length chunk))
                        (if indexes
-                           (publish-indexed-insert-batch table relfilenode xid indexes prepared)
+                           (publish-indexed-insert-batch table relfilenode xid indexes prepared :inline-toast-p t)
                            (publish-inline-heap-insert-batch
                             table relfilenode xid
                             (if retain-values-p (mapcar #'second prepared) prepared))))
@@ -1099,6 +1117,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
                               (funcall inserted (first row) (third row) block offnum cid)
                               (funcall inserted nil nil block offnum cid)))
                  (progn
+                   (when layout-scratch (fill (cdr layout-scratch) nil))
                    (dolist (expressions chunk) (funcall scalar expressions nil))
                    (when indexes
                      (dolist (expressions rows) (funcall scalar expressions nil))
@@ -1248,12 +1267,7 @@ bytes before releasing the batch, so tuple buffers can be reused."
                  (check-not-null values columns)
                  (let ((tuple
                          (when (and batching-p
-                                    (notany (lambda (value)
-                                              (or (heap-external-varlena-p value)
-                                                  (heap-compressed-varlena-p value)
-                                                  (and (vectorp value)
-                                                       (> (length value) +toast-tuple-target+))))
-                                            values))
+                                    (inline-insert-values-p values))
                            (flet ((form-tuple ()
                                     (form-heap-tuple values columns xid 0 cid 0 0 nil layout
                                                      (svref tuple-buffers pending) text-scratch)))
