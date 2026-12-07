@@ -120,6 +120,51 @@
       (rove:ok (equalp first-values (deform-heap-tuple first columns)))
       (rove:ok (equalp second-values (deform-heap-tuple second columns)))))
 
+(rove:deftest rightmost-insert-route-preserves-btree-pages
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (original 8811)
+             (routed 8812)
+             (route (cons nil nil))
+             (payload (make-string 220 :initial-element #\x))
+             (read-meta (symbol-function 'btree-read-meta))
+             (original-reads 0)
+             (routed-reads 0))
+         (unwind-protect
+              (progn
+                (btree-init original)
+                (btree-init routed)
+                (setf (symbol-function 'btree-read-meta)
+                      (lambda (node)
+                        (cond ((= node original) (incf original-reads))
+                              ((= node routed) (incf routed-reads)))
+                        (funcall read-meta node)))
+                (with-btree-relation-locks ((list original routed))
+                  (loop for tid from 0 below 1800
+                        for number = (cond ((< tid 1500) (* 2 tid))
+                                           ((< tid 1600) 2998)
+                                           (t (- 3600 tid)))
+                        for key = (encode-index-key (list number payload) '(:int4 :text))
+                        do (btree-insert-unlocked original key tid 1)
+                           (btree-insert-unlocked routed key tid 1 nil nil route))
+                  (rove:ok (< routed-reads original-reads)
+                           "rightmost appends bypass metadata reads")
+                  (rove:ok (>= (btree-read-meta routed) 2))
+                  (rove:ok (= (btree-split-generation original) (btree-split-generation routed)))
+                  (rove:ok (= (buf-nblocks original) (buf-nblocks routed)))
+                  ;; WAL position and checksum are specific to the relation.
+                  (let ((start (+ +pd-checksum-off+ 2)))
+                    (rove:ok (loop for block below (buf-nblocks original)
+                                   always (null (mismatch (buf-read original block)
+                                                          (buf-read routed block)
+                                                          :start1 start :start2 start)))))))
+           (setf (symbol-function 'btree-read-meta) read-meta)
+           (smgr-close-all))))))
+
 (rove:deftest test-btree-scan-boundaries
     (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
            (upper (make-btree-scan-bound :prefix #(4)))

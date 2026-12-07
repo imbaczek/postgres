@@ -1312,7 +1312,7 @@ Return NIL without changing PAGE when the general rebuild or split is needed."
     (btree-page-entries page t)))
 
 (defun btree-insert-branch-child (relfilenode block key &optional scratch)
-  "Return the matching downlink and whether it is the last child on the page."
+  "Return the downlink, whether it is last, and whether the encoded search found it."
   (with-buf-read-page (page relfilenode block :main scratch)
     (unless page
       (ereport "XX000" "index page ~a is missing" block))
@@ -1324,7 +1324,7 @@ Return NIL without changing PAGE when the general rebuild or split is needed."
            (position (and bound
                           (nth-value 1 (btree-compare-page-key page (1- bound) logical 4)))))
       (if position
-          (values (page-u32 page position) (= bound (1+ count)))
+          (values (page-u32 page position) (= bound (1+ count)) t)
           (let ((entries (btree-page-entries page t)))
             (unless entries (ereport "XX001" "empty B-tree internal page"))
             (let ((remaining (nthcdr (nth-value 1 (btree-equal-child-range entries key)) entries)))
@@ -1530,14 +1530,14 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
       (- +blcksz+ +size-of-page-header+)))
 
 (defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p &optional branch-scratch)
-  "Return (values split-p separator new-block).
+  "Return split details and a rightmost leaf after a non-splitting plain insert.
 RIGHTMOST-P means descent used the last child of every ancestor."
   (if (zerop level)
       (let ((page (buf-read relfilenode block)))
         (unless page
           (ereport "XX000" "index page ~a is missing" block))
         (when (btree-try-plain-insert relfilenode block page key tid-block tid-off)
-          (return-from btree-insert-rec (values nil nil nil)))
+          (return-from btree-insert-rec (values nil nil nil (and rightmost-p block))))
         ;; A posting may reuse an older key's compressed representation.
         ;; Check that the incoming key can stand alone before deduplication.
         (unless (btree-singleton-entry-fits-p key)
@@ -1572,12 +1572,14 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                 (multiple-value-bind (old-entries new-entries)
                     (btree-split-entries all nil rightmost-append-p)
                   (btree-stage-split relfilenode block old-entries new-entries nil))))))
-      (multiple-value-bind (child last-child-p) (btree-insert-branch-child relfilenode block key branch-scratch)
-        (multiple-value-bind (split-p sep new-block)
+      (multiple-value-bind (child last-child-p encoded-route-p)
+          (btree-insert-branch-child relfilenode block key branch-scratch)
+        (multiple-value-bind (split-p sep new-block rightmost-leaf)
             (btree-insert-rec relfilenode (1- level) child
                               key tid-block tid-off (and rightmost-p last-child-p) branch-scratch)
           (if (not split-p)
-              (values nil nil nil)
+              ;; Only encoded searches certify the same probes for a larger key.
+              (values nil nil nil (and encoded-route-p rightmost-leaf))
               ;; The relation lock protects this parent through the split.
               (let* ((entries (btree-insert-branch-entries relfilenode block))
                      (chosen-index (nth-value 1 (btree-equal-child-range entries key)))
@@ -1594,33 +1596,40 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                         (btree-split-entries all t)
                       (btree-stage-split relfilenode block old-entries new-entries t)))))))))
 
-(defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf branch-scratch)
+(defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf branch-scratch route)
   "Insert under the caller's writer lock.
-CHECKED-LEAF must come from an equality probe for KEY under the same uninterrupted writer lock.
-BRANCH-SCRATCH belongs to the writer and is reused only after a branch read has released its handle."
-  (with-wal-page-batch
-    (unless (and checked-leaf
-                 (let ((page (buf-read relfilenode checked-leaf)))
-                   (and page (btree-try-plain-insert relfilenode checked-leaf page
-                                                     key tid-block tid-off))))
-      (multiple-value-bind (level root) (btree-read-meta relfilenode)
-        (multiple-value-bind (split-p sep new-block)
-            (btree-insert-rec relfilenode level root key tid-block tid-off t branch-scratch)
-          (when split-p
-            (wal-mark-btree-split)
-            (let ((old-root root))
-              (setf root (buf-nblocks relfilenode))
-              (let ((root-page (btree-page-build
-                                (list (cons (empty-key) old-root)
-                                      (cons sep new-block))
-                                t)))
-                (unless root-page
-                  (ereport "54000" "index root is too large"))
-                (buf-write relfilenode root root-page)
-                (btree-write-meta relfilenode (1+ level) root)))))))
-    ;; Track non-splitting inserts too, like PostgreSQL's scan-position checks
-    ;; around concurrent leaf changes in nbtsearch.c.
-    (btree-record-mutation relfilenode))
+CHECKED-LEAF comes from an equality probe for KEY under the same writer lock.
+BRANCH-SCRATCH belongs to the writer and is reused after each branch read.
+ROUTE is a mutable (LEAF . KEY) pair valid only under that same writer lock.
+A strictly larger key repeats the preceding last-child decisions."
+  (let* ((rightmost (and (car route) (key< (cdr route) key) (car route)))
+         (target (or rightmost checked-leaf))
+         (next-rightmost nil))
+    (with-wal-page-batch
+      (if (and target
+               (let ((page (buf-read relfilenode target)))
+                 (and page (btree-try-plain-insert relfilenode target page key tid-block tid-off))))
+          (setf next-rightmost rightmost)
+          (multiple-value-bind (level root) (btree-read-meta relfilenode)
+            (multiple-value-bind (split-p sep new-block leaf)
+                (btree-insert-rec relfilenode level root key tid-block tid-off t branch-scratch)
+              (setf next-rightmost leaf)
+              (when split-p
+                (wal-mark-btree-split)
+                (let* ((new-root (buf-nblocks relfilenode))
+                       (root-page (btree-page-build
+                                   (list (cons (empty-key) root)
+                                         (cons sep new-block))
+                                   t)))
+                  (unless root-page
+                    (ereport "54000" "index root is too large"))
+                  (buf-write relfilenode new-root root-page)
+                  (btree-write-meta relfilenode (1+ level) new-root))))))
+      ;; Count every insertion for scan invalidation, including plain appends.
+      (btree-record-mutation relfilenode))
+    (when route
+      (setf (car route) next-rightmost
+            (cdr route) (when next-rightmost key))))
   (values))
 
 (defun btree-insert (relfilenode key tid-block tid-off)

@@ -13175,6 +13175,35 @@ A live 6,000-row run used 23 physical branch spill reads and verified
 both indexes before and after immediate restart. See
 `/var/tmp/pg-lisp-p14-index-literal-spill-saved-ab.KawHj1/` and
 `/var/tmp/pg-lisp-p14-index-literal-spill-production-live.nXkEDC/`.
+The same build passed 42 cold pairs against C with exact survivors
+and indexes and zero WAL on repeat FREEZE. Combined FREEZE and
+CHECKPOINT used 1.97–3.85× C CPU and 0.91–3.95× C peak RSS.
+Five of fourteen workload and layout combinations met both 3×
+targets. See
+`/var/tmp/pg-lisp-p14-current-after-index-spill-c.0hlYwM/`.
+
+Indexed batches now reuse a rightmost-leaf route for strictly
+increasing keys while holding the same index writer lock. Only
+encoded last-child descents followed by a plain insert certify a
+route. A rejected plain insert resumes regular descent, and splits
+invalidate the hint. A two-index test with root growth, equal and
+descending keys matched page bytes and mutation generations while
+using fewer metadata reads. The saved 6,000-row fixture reduced
+spilled branch visits from 10,502 to 3,894 and verified both indexes
+after immediate restart. See
+`/var/tmp/pg-lisp-p14-index-rightmost-production-live.wazuEX/`.
+
+Across 30 saved-image pairs, INSERT CPU fell 9–18% for int4, int8
+and network workloads under the default and forced-spill budgets.
+The indexed and unindexed ASCII127 controls changed by about 1%
+in CPU. Allocation fell 6.8–57.8 MiB in the three improved cases.
+Peak RSS through INSERT rose by up to 4.1 MiB. All survivor,
+index and repeat FREEZE checks passed. The P13 generated setup
+used 17–27% less CPU on the five indexed workloads and
+about 9.3 MiB less allocation. Peak RSS through client execution
+rose by up to 11.4 MiB on the ordered ASCII127 workload at 4 MiB
+work_mem. See `/var/tmp/pg-lisp-p14-index-rightmost-saved-ab.FiDymf/`
+and `/var/tmp/pg-lisp-p13-indexed-rightmost-cold.eSMoZV/`.
 
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture

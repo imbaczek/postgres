@@ -244,12 +244,14 @@ the locks held here have been released."
                        (loop for index in indexes for position from 0
                              always (or (not (pg-index-unique-p index))
                                         (literal-insert-unique-range-empty-p index position keys))))
-              (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
+              (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid))
+                    ;; These hints expire when the writer locks are released.
+                    (routes (loop repeat (length indexes) collect (cons nil nil))))
                 (loop for (block . offset) in tids for row-keys in keys
-                      do (loop for index in indexes for (key) in row-keys
+                      do (loop for index in indexes for (key) in row-keys for route in routes
                                for scratches = branch-scratches then (cdr scratches)
                                do (btree-insert-unlocked (pg-index-relfilenode index) key block offset nil
-                                                         (or (car scratches) branch-scratch))))
+                                                         (or (car scratches) branch-scratch) route)))
                 tids))))))))
 
 (defun exec-insert (stream ast)
