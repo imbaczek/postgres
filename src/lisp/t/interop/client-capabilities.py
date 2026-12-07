@@ -2698,10 +2698,29 @@ def plpgsql_return_query(cursor, _setup):
     verify_plpgsql_return_query_dml(cursor)
     verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_query_show(cursor)
+    verify_plpgsql_dynamic_token_bindings(cursor)
     verify_plpgsql_return_next(cursor)
     verify_plpgsql_record_shape(cursor)
     verify_sql_record_shape(cursor)
     verify_scalar_record_shape(cursor)
+
+
+def verify_plpgsql_dynamic_token_bindings(cursor):
+    cursor.execute("""
+        CREATE FUNCTION p12_dynamic_token_bindings(n integer, label text)
+        RETURNS SETOF text LANGUAGE plpgsql AS $$
+        DECLARE captured text;
+        BEGIN
+          EXECUTE 'SELECT $1::text' INTO captured USING n;
+          RETURN NEXT captured;
+          RETURN QUERY EXECUTE 'SELECT $1::text' USING label;
+          RETURN QUERY EXECUTE 'SELECT $1::text' USING n + 1;
+        END$$
+    """)
+    sql = "SELECT * FROM p12_dynamic_token_bindings(%s, %s)"
+    assert cursor.execute(sql, (41, "bound"), prepare=True, binary=True).fetchall() == [
+        ("41",), ("bound",), ("42",),
+    ]
 
 
 def verify_plpgsql_return_query_show(cursor):

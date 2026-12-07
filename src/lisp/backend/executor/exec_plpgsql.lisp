@@ -410,6 +410,28 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                      (svref types slot) type)))
     (values types values)))
 
+(defvar *plpgsql-execute-token-cache* nil
+  "Two recent short SQL strings and their read-only tokens, scoped to a procedural invocation.")
+
+(defun plpgsql-execute-query-tokens (query)
+  "Reuse the scanner output for QUERY while leaving parsing to the caller."
+  (when (and *plpgsql-execute-token-cache* (<= (length query) 4096))
+    (let* ((cache (if (eq *plpgsql-execute-token-cache* :pending)
+                      (setf *plpgsql-execute-token-cache* (cons nil nil))
+                      *plpgsql-execute-token-cache*))
+           (recent (car cache))
+           (older (cdr cache)))
+      (cond
+        ((equal query (car recent)) (cdr recent))
+        ((equal query (car older))
+         (setf (car cache) older (cdr cache) recent)
+         (cdr older))
+        (t
+         (let ((tokens (tokenize query)))
+           (setf (cdr cache) recent
+                 (car cache) (cons (copy-seq query) tokens))
+           tokens))))))
+
 (defun call-with-plpgsql-execute-statements (ast function)
   "Evaluate the SQL string and USING values once before entering dynamic SQL scope."
   (declare (dynamic-extent function))
@@ -417,7 +439,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (when (eq value +null+) (ereport "22004" "query string argument of EXECUTE is null"))
     (let ((query (value->text value type)))
       (multiple-value-bind (types values) (evaluate-plpgsql-execute-parameters (getf ast :using))
-        (let ((statements (parse-statements query))
+        (let ((statements (parse-statements query :tokens (plpgsql-execute-query-tokens query)))
               (*query-parameter-types* types)
               (*query-parameter-values* values)
               (*sql-routine-parse-context* nil)
@@ -1135,6 +1157,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (*plpgsql-loop-tag* nil)
            (*plpgsql-control-labels* (list (cons qualifier exit-tag)))
            (*plpgsql-loop-expressions* nil)
+           (*plpgsql-execute-token-cache* :pending)
            ;; CATCH needs distinct object identity for each invocation.
            (*plpgsql-return-tag* (cons nil nil))
            (*sql-routine-parse-context* routine)

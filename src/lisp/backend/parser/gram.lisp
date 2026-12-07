@@ -183,8 +183,9 @@
                        ((member kind '(:ident :op :punct)) (write-string value stream))
                        (t (return-from normalized-statement-text nil))))))))
 
-(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p)
-  (let* ((tokens (tokenize sql))
+(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p tokens)
+  "Parse SQL from scratch. Optional TOKENS are read-only scanner output for SQL."
+  (let* ((tokens (or tokens (tokenize sql)))
          (p (make-sql-parser :tokens tokens :source sql))
          (stmts '()))
     (loop

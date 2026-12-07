@@ -2486,9 +2486,27 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     paired workload runs matched exact binary rows. Median CPU fell
     3–7% across dynamic SHOW, int4, int8, ASCII127 and multi-statement
     SQL, with 0.6–2.1 MiB less allocation. Peak RSS fell up to 2.1 MiB.
-    The static SHOW holdout allocated the same amount. The trial is
-    still REPL-only. See
+    The static SHOW holdout allocated the same amount. See
     `/var/tmp/pg-lisp-p12-return-query-token-cache-ab.f810mV/`.
+    Two recent entries share that scanner output across dynamic
+    executions in one procedural invocation. The lexer cache owns
+    its SQL text and still builds a fresh parser for every execution.
+    In ten REPL trios, two entries saved 0.56 MiB of allocation on
+    alternating SQL. Every distinct short query added 0.11 MiB over
+    2,000 executions, and long queries bypassed the cache. All
+    twenty-one cold trios matched C on exact binary results. Relative
+    to the prior Lisp build, CPU fell 23% for repeated SHOW, 18% for
+    alternating SHOW and 2–6% for repeated int4, int8 and ASCII127.
+    Long queries used 5% more CPU with essentially flat allocation.
+    Candidate RSS fell 3.9–12.8 MiB including the uncached controls.
+    See `/var/tmp/pg-lisp-p12-return-query-varying-token-cache.b4qqYO/`
+    and `/var/tmp/pg-lisp-p12-return-query-token-cache-cold.fM6VQi/`.
+    The paired binary fixture reused identical SQL with different USING
+    types and values through EXECUTE INTO and RETURN QUERY. Repeated
+    dynamic calls also selected the current routine under an alternating
+    search_path. A Rove check covered source mutation, eviction, the
+    length limit and retry after a lexer error. See
+    `/var/tmp/pg-lisp-p12-dynamic-token-cache-client.myCMgn/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

@@ -773,6 +773,22 @@
                            (pg-error (condition) (pg-error-sqlstate condition)))))
          (rove:ok (eq :idle (backend-state *backend*)))))))
 
+(rove:deftest procedural-token-cache-borrows-exact-source-tokens
+    (let* ((*plpgsql-execute-token-cache* :pending)
+           (sql (copy-seq "SELECT 12"))
+           (first (plpgsql-execute-query-tokens sql))
+           (second (plpgsql-execute-query-tokens "SELECT $1::bigint")))
+      (rove:ok (eq first (plpgsql-execute-query-tokens (copy-seq sql))))
+      (rove:ok (eq second (plpgsql-execute-query-tokens "SELECT $1::bigint")))
+      (setf (char sql 8) #\9)
+      (let ((changed (plpgsql-execute-query-tokens sql)))
+        (rove:ok (not (eq first changed)))
+        (rove:ok (equalp (parse-statements sql) (parse-statements sql :tokens changed)))
+        (rove:ok (null (plpgsql-execute-query-tokens (make-string 4097 :initial-element #\x))))
+        (rove:ok (rove:signals (plpgsql-execute-query-tokens "SELECT '") 'pg-error))
+        (rove:ok (eq changed (plpgsql-execute-query-tokens sql)))
+        (rove:ok (not (eq first (plpgsql-execute-query-tokens "SELECT 12")))))))
+
 (rove:deftest view-ddl-parsing-preserves-query-source
     (destructuring-bind (create replace drop)
         (parse-statements
