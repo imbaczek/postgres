@@ -12490,6 +12490,40 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
           The whole-row DML Rove check passed after its fixture
           marked the empty unique index valid so ON CONFLICT could
           use it as an arbiter.
+           A fresh CPU and allocation profile on the current image
+           repeated each 20,000-row client operation 20 and five
+           times, respectively. FETCH materialization appeared in
+           25 of 55 int4, 27 of 48 int8, 52 of 97 ASCII127, and
+           83 of 126 mixed UTF-8 CPU samples. The index iterator's
+           inclusive allocation shares were 112/452, 133/440,
+           628/1229, and 1081/2374. Interleaved bytea spill decoding
+           appeared in 482 of 1,187 allocation samples at 64 KiB
+           and 490 of 1,161 at 4 MiB. All results matched the
+           fixture's expected rows or aggregate. Reports are under
+           `/var/tmp/pg-lisp-p13-current-client-profile.8gi6WT/`.
+           Reusing the range scan's TID cons saved 0.28–0.31 MiB
+           in every affected 20,000-row workload at both work_mem
+           settings. All 36 pairs matched the expected results.
+           Median CPU varied from −8.4% to +5.9% across the affected
+           groups, with int4 and int8 moving in opposite directions
+           at 64 KiB. Median peak RSS fell 0.36–0.69 MiB except in the
+           64 KiB mixed UTF-8 sample, where it fell 6.56 MiB. Reports
+           are under `/var/tmp/pg-lisp-p13-index-tid-scratch.WWI4W0/`.
+           Returning the block and slot as separate values saved
+           0.75–0.78 MiB per affected 50,000-row workload. All 36
+           pairs matched, but both indexed integer cursor medians
+           used more CPU at both budgets. Peak RSS rose 1.27–1.73 MiB
+           across the affected medians. Neither TID trial went into
+           production. Reports are under
+           `/var/tmp/pg-lisp-p13-index-tid-coordinates.0hz500/`.
+           Posting lists had made the live parking fixture's 96
+           matches fit on one leaf. The fixture now analyzes the
+           selective indexed query first, then inserts enough
+           duplicates to span multiple leaves. A fresh production
+           build passed the spilled-tail, standby replay, promotion,
+           concurrent splits, exactly-once effects and reload checks.
+           Logs are under
+           `/var/tmp/pg-lisp-p13-index-parking-qualified.AVTY6d/`.
 
 ## P14 — Autovacuum
 
@@ -13084,6 +13118,17 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    crash, relation-option and LZ4 promotion fixtures passed.
    Logs are under
    `/var/tmp/pg-lisp-p14-index-watermark-qualification.H9RRGQ/`.
+   A separate comparison of production builds against C covered
+   20 case/layout/sample groups. First-FREEZE CPU fell 10.1–31.1%
+   on all six indexed medians, with changes from −3.0% to +0.7%
+   in the ASCII and random bytea controls. Indexed peak RSS
+   changed by −2.21 to +1.23 MiB. The indexed workload medians
+   remained at 5.07–7.79× C CPU and 2.74–3.98× peak RSS. First
+   FREEZE generated less WAL in five indexed groups and 424,964
+   more bytes in the alternating network group. All 60 fixture
+   runs passed and all 40 Lisp repeat freezes wrote zero WAL.
+   Logs are under
+   `/var/tmp/pg-lisp-p14-index-watermark-exact.flLiNi/`.
    The production image with fused tuple flags and bounded refill cursors
    passed 36 pairs at 6,000 rows on the regular filesystem. First-FREEZE
    process CPU was 3.419–7.585× C. Including the following CHECKPOINT,

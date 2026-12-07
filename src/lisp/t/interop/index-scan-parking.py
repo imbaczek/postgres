@@ -10,7 +10,11 @@ from pathlib import Path
 
 import psycopg2
 
-MATCHING = 96
+# Posting lists store six bytes per TID. Exceed one 8 KiB leaf even
+# when the duplicate key is stored only once.
+MATCHING = 1500
+ANALYZED_MATCHING = 96
+NONMATCHING = 4096
 MATCH_LABEL = "before" + "x" * 80
 PAD_COLUMNS = 24
 LATER_INSERTS = 1024
@@ -62,15 +66,19 @@ def setup(port):
         query(connection, "SET statement_timeout = '30s'")
         pads = ",".join(f"pad{i} varchar(120)" for i in range(PAD_COLUMNS))
         query(connection, "CREATE TABLE promotion_index_items "
-              f"(id integer PRIMARY KEY,label varchar(120),{pads})")
+              f"(id integer PRIMARY KEY,label varchar(120),{pads}) "
+              "WITH (autovacuum_enabled = false)")
         query(connection, "INSERT INTO promotion_index_items (id,label) VALUES " +
-              ",".join(f"({i},'{MATCH_LABEL}')" for i in range(1, MATCHING + 1)))
+              ",".join(f"({i},'{MATCH_LABEL}')" for i in range(1, ANALYZED_MATCHING + 1)))
         padding = ",".join("'" + "x" * 120 + "'" for _ in range(PAD_COLUMNS))
-        for start in range(1000, 5096, 64):
+        for start in range(10000, 10000 + NONMATCHING, 64):
             query(connection, "INSERT INTO promotion_index_items VALUES " +
                   ",".join(f"({i},'other',{padding})" for i in range(start, start + 64)))
         query(connection, "CREATE INDEX promotion_index_label_idx ON promotion_index_items (label)")
         query(connection, "ANALYZE promotion_index_items")
+        # Keep the analyzed selectivity low enough to choose the index scan.
+        query(connection, "INSERT INTO promotion_index_items (id,label) VALUES " +
+              ",".join(f"({i},'{MATCH_LABEL}')" for i in range(ANALYZED_MATCHING + 1, MATCHING + 1)))
         plan = query(connection, "EXPLAIN SELECT id,label FROM promotion_index_items "
                      f"WHERE label='{MATCH_LABEL}'")
         assert any("Index Scan" in row[0] for row in plan), plan
@@ -92,7 +100,8 @@ matching, later_inserts = MATCHING, LATER_INSERTS
 try:
     query(source, "INSERT INTO promotion_index_items (id,label) VALUES (60000,'warm')")
     query(source, "INSERT INTO promotion_index_items (id,label) VALUES (60001,'warm')")
-    wait_until(lambda: scalar(target, "SELECT count(*) FROM promotion_index_items") == matching + 4098)
+    wait_until(lambda: scalar(target, "SELECT count(*) FROM promotion_index_items") ==
+               matching + NONMATCHING + 2)
     explain = f"EXPLAIN SELECT id,label FROM promotion_index_items WHERE label='{MATCH_LABEL}'"
     plan = query(source, explain)
     assert any("Index Scan" in row[0] for row in plan), plan
