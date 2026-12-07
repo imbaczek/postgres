@@ -12650,6 +12650,19 @@ The current-tree RAM-disk rerun passed strict compilation, the scheduler
 and mandatory-freeze suite, paired relation options and threshold reload
 against C PostgreSQL, and spill/LZ4 standby restart and promotion.
 
+After index WAL batching, twelve single-pair ordinary VACUUM profiles
+passed survivor checks on tmpfs. The indexed and ASCII127 cases used
+240,000 rows and captured 13–87 Lisp CPU samples per run. External text
+and random bytea used 80,000 rows and captured 111–259 samples per run.
+Indexed int4 and int8 used 6.16–11.82× C backend CPU, and network used
+9.54–23.57×. The alternating-delete network and external text runs
+generated 44.78× and 53.08× C WAL respectively. Random bytea used
+2.13–2.45× C backend CPU and generated 2–6% as much WAL. Reads, writes
+and WAL checksumming ranked among the largest sampled costs for external
+text and network. These runs used the profiler on Lisp only and did
+not include CHECKPOINT. See
+`/var/tmp/pg-lisp-p14-post-watermark-sprof.SXsajC/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
