@@ -297,7 +297,7 @@ Deferring evaluation preserves errors and their short-circuit behavior."
                  (if (eq value t) t
                      (sql-3val-or value (funcall right values)))))))))))
 
-(defun stream-joined-dml-candidates (prepared table function &optional toast-demand)
+(defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
   ;; bit belongs to one target tuple and is set only after an actual mutation, so
@@ -343,7 +343,8 @@ Deferring evaluation preserves errors and their short-circuit behavior."
                           (eql (aref values slot) literal))))))
     (unwind-protect
          (do-table-tuples (tuple table :prefilter prefilter :demand slot
-                                       :values-filter values-filter :raw-filter raw-filter)
+                                       :values-filter values-filter :raw-filter raw-filter
+                                       :decode-through decode-through)
            (materialize-select-tuple table tuple *current-snapshot*
                                      :demand toast-demand :retain-external-p (not (null toast-demand)))
            (let ((modified-p nil))

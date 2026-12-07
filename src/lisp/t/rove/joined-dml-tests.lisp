@@ -91,11 +91,15 @@
                  (let ((prepared (prepare-dml-subqueries (first (parse-statements sql)))))
                    (delete-batch-qual-p (or (getf prepared :dml-row-where)
                                             (getf prepared :where))))))
-          (dolist (sql '("DELETE FROM dst"
-                         "DELETE FROM dst WHERE true"
-                         "DELETE FROM dst WHERE id % 2 = 0 AND v > 0"
-                         "DELETE FROM dst WHERE id % 2::bigint = 0"))
-            (rove:ok (batchable-p sql)))
+          (loop for (sql expected-slot) in
+                '(("DELETE FROM dst" -1)
+                  ("DELETE FROM dst WHERE true" -1)
+                  ("DELETE FROM dst WHERE id % 2 = 0 AND v > 0" 1)
+                  ("DELETE FROM dst WHERE v > 0 AND id % 2 = 0" 1)
+                  ("DELETE FROM dst WHERE NOT(id % 2::bigint = 0)" 0))
+                do (multiple-value-bind (batchable-p last-slot) (batchable-p sql)
+                     (rove:ok batchable-p)
+                     (rove:ok (= last-slot expected-slot))))
           (dolist (sql '("DELETE FROM dst WHERE id % 0 = 0"
                          "DELETE FROM dst WHERE id = 1 OR 10 / (id - 2) > 0"
                          "DELETE FROM dst WHERE id::smallint = 1"))

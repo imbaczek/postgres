@@ -1410,47 +1410,49 @@ Copy each batch into heap pages before reusing its tuple buffers."
 
 (defun delete-batch-qual-p (where)
   "Recognize qualifications that can be evaluated before an earlier row is locked.
-A later qualification must never raise an error ahead of an earlier row conflict."
-  (labels ((integer-width (form)
-             (case (expr-type form) (:int2 16) (:int4 32) (:int8 64)))
-           (literal-integer (form)
-             (let ((width (integer-width form)))
-               (when width
-                 (case (first form)
-                   (:const (and (integerp (second form)) (second form)))
-                   (:cast
-                    (let ((value (literal-integer (second form))))
-                      (when (and value (< (integer-length value) width))
-                        value)))))))
-           (integer-operand-p (form)
-             (let ((width (integer-width form)))
-               (when width
-                 (case (first form)
-                   (:col t)
-                   (:const (literal-integer form))
-                   (:cast
-                    (let ((operand (second form)))
-                      (or (literal-integer form)
-                          (and (integer-operand-p operand)
-                               (<= (integer-width operand) width)))))
-                   (:binop
-                    (and (equal (second form) "%")
-                         (integer-operand-p (third form))
-                         (let ((divisor (literal-integer (fourth form))))
-                           (and divisor (plusp divisor)))))))))
-           (predicate-p (form)
-             (case (first form)
-               ((:bool :const)
-                (and (eq (expr-type form) :bool)
-                     (member (second form) (list t nil +null+))))
-               ((:and :or)
-                (and (predicate-p (second form)) (predicate-p (third form))))
-               (:not (predicate-p (second form)))
-               (:binop
-                (and (member (second form) '("=" "<>" "<" "<=" ">" ">=") :test #'equal)
-                     (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
-    (or (null where) (predicate-p where))))
-(defun delete-dml-page-batches (prepared table relfilenode xid scalar)
+A later qualification must never raise an error ahead of an earlier row conflict.
+On success also return its last required zero-based column, or -1 for none."
+  (let ((last-slot -1))
+    (labels ((integer-width (form)
+               (case (expr-type form) (:int2 16) (:int4 32) (:int8 64)))
+             (literal-integer (form)
+               (let ((width (integer-width form)))
+                 (when width
+                   (case (first form)
+                     (:const (and (integerp (second form)) (second form)))
+                     (:cast
+                      (let ((value (literal-integer (second form))))
+                        (when (and value (< (integer-length value) width))
+                          value)))))))
+             (integer-operand-p (form)
+               (let ((width (integer-width form)))
+                 (when width
+                   (case (first form)
+                     (:col (setf last-slot (max last-slot (1- (second form)))))
+                     (:const (literal-integer form))
+                     (:cast
+                      (let ((operand (second form)))
+                        (or (literal-integer form)
+                            (and (integer-operand-p operand)
+                                 (<= (integer-width operand) width)))))
+                     (:binop
+                      (and (equal (second form) "%")
+                           (integer-operand-p (third form))
+                           (let ((divisor (literal-integer (fourth form))))
+                             (and divisor (plusp divisor)))))))))
+             (predicate-p (form)
+               (case (first form)
+                 ((:bool :const)
+                  (and (eq (expr-type form) :bool)
+                       (member (second form) (list t nil +null+))))
+                 ((:and :or)
+                  (and (predicate-p (second form)) (predicate-p (third form))))
+                 (:not (predicate-p (second form)))
+                 (:binop
+                  (and (member (second form) '("=" "<>" "<" "<=" ">" ">=") :test #'equal)
+                       (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
+      (values (or (null where) (predicate-p where)) last-slot))))
+(defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot)
   "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
   (let ((block nil)
         (candidates nil)
@@ -1485,7 +1487,10 @@ A later qualification must never raise an error ahead of an earlier row conflict
            (incf size)
            (push candidate candidates)
            (push *query-row-origins* candidate-origins))
-         nil))
+         nil)
+       nil
+       (when (< (1+ last-slot) (length (pg-class-columns table)))
+         last-slot))
       (flush))
     deleted))
 
@@ -1562,13 +1567,14 @@ A later qualification must never raise an error ahead of an earlier row conflict
                     (not (logical-capture-xid-needed-p xid)))
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
-               (if (and (null crosscheck) (null references) (null (pg-class-toast table))
+               (multiple-value-bind (batchable-p last-slot)
+                   (and (null crosscheck) (null references) (null (pg-class-toast table))
                         (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
-                        (delete-batch-qual-p where)
-                        (not (logical-capture-xid-needed-p xid)))
-                   (incf count
-                         (delete-dml-page-batches prepared table rel xid #'delete-candidate))
-                   (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand))))
+                        (delete-batch-qual-p where))
+                 (if (and batchable-p (not (logical-capture-xid-needed-p xid)))
+                     (incf count
+                           (delete-dml-page-batches prepared table rel xid #'delete-candidate last-slot))
+                     (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
          (note-maintenance-changes rel 0 0 count)
          (finish-dml-command stream (getf prepared :returning) (format nil "DELETE ~a" count) count))))))

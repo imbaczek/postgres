@@ -2,7 +2,7 @@
 
 (in-package #:pg)
 
-(defmacro do-table-tuples ((tuple table &key relfilenode prefilter demand values-filter raw-filter) &body body)
+(defmacro do-table-tuples ((tuple table &key relfilenode prefilter demand values-filter raw-filter decode-through) &body body)
   "Run BODY for visible tuples in TABLE, checking interrupts per tuple.
 
 An already-bound RELFILENODE may be supplied when relation registration must
@@ -21,7 +21,8 @@ precede scanning. Registration and locking remain the caller's responsibility."
                       ,@body)
                     ,@(when prefilter `(:prefilter ,prefilter :demand ,demand))
                     ,@(when values-filter `(:values-filter ,values-filter))
-                    ,@(when raw-filter `(:raw-filter ,raw-filter))))))
+                    ,@(when raw-filter `(:raw-filter ,raw-filter))
+                    ,@(when decode-through `(:decode-through ,decode-through))))))
 
 (defun scan-select-index (table path snapshot callback &optional environment)
   "Scan matching index TIDs and pass visible heap tuples to CALLBACK.
@@ -58,7 +59,7 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
                     (let* ((*toast-slice-current*
                              (and *select-toast-slice-plan*
                                   (select-row-toast-slice-context *select-toast-slice-plan* table
-                                                                 (htup-values tuple) snapshot)))
+                                                                  (htup-values tuple) snapshot)))
                            (row (materialize-select-tuple table tuple snapshot :demand *select-toast-demand*)))
                       (let ((*select-toast-demand* nil)
                             (*select-toast-slice-plan* nil))
@@ -145,7 +146,7 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
                     (let ((*query-row-origins*
                             (and origins (concatenate 'vector (make-array prefix :initial-element nil) origins))))
                       (true-p (eval-expr qual (concatenate 'vector (make-array prefix :initial-element +null+)
-                                                         joined))))
+                                                           joined))))
                     (true-p (eval-expr qual joined)))))
       (values joined origins presence))))
 

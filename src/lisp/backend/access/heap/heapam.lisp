@@ -1440,7 +1440,7 @@ Return true for external or compressed values so ordinary deformation qualifies 
               (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit)
                 (funcall matches page begin end))))))))
 
-(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter)
+(defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through)
   ;; Check visibility from the tuple header before copying or deforming attributes.
   ;; Like page_collect_tuples in src/backend/access/heap/heapam.c, only visible
   ;; tuples proceed through the scan; invisible tuple payloads are never decoded.
@@ -1465,7 +1465,10 @@ Return true for external or compressed values so ordinary deformation qualifies 
           ;; The resulting values can outlive the page and its buffer.
           (multiple-value-bind (values raw-xmin raw-xmax raw-cid raw-infomask
                                 ctid-block ctid-offnum physical-compressed)
-              (deform-heap-tuple page columns :start off :limit (+ off len))
+              (if decode-through
+                  (deform-heap-tuple page columns :start off :limit (+ off len)
+                    :decode-through decode-through)
+                  (deform-heap-tuple page columns :start off :limit (+ off len)))
             (declare (ignore raw-xmin raw-xmax raw-cid raw-infomask))
             (when (or (null values-filter) (funcall values-filter values))
               (let ((tuple (make-htup :block block :offnum offnum
@@ -1475,18 +1478,21 @@ Return true for external or compressed values so ordinary deformation qualifies 
                 (when (eq (funcall callback tuple) :stop)
                   (return-from heapam-scan-page :stop))))))))))
 
-(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter)
+(defun heapam-scan (relfilenode columns snapshot callback &key prefilter demand values-filter raw-filter decode-through)
   "Call CALLBACK with each visible HTUP. CALLBACK may return :stop.
 PREFILTER receives values from a narrow deformation using zero-based DEMAND.
-Only tuples passing PREFILTER are fully deformed. VALUES-FILTER tests the full
-value vector before constructing an HTUP. RAW-FILTER can reject a tuple before
-any deformation using its page, bounds, and infomask."
+Only tuples passing PREFILTER reach the main deformation. DECODE-THROUGH is the
+last required zero-based slot, -1 for header only, or NIL for all slots.
+Later slots remain SQL NULL. VALUES-FILTER tests the resulting vector before
+constructing an HTUP. RAW-FILTER can reject a tuple before deformation using
+its page, bounds, and infomask."
   (let ((nblocks (buf-nblocks relfilenode))
         (handle (make-buf-page-handle)))
     (dotimes (block nblocks)
       (unwind-protect
            (let ((page (buf-acquire-read-page handle relfilenode block)))
-             (when (and page (eq (heapam-scan-page page block columns snapshot callback prefilter demand values-filter raw-filter)
+             (when (and page (eq (heapam-scan-page page block columns snapshot callback prefilter demand
+                                                   values-filter raw-filter decode-through)
                                  :stop))
                (return)))
         (sb-sys:without-interrupts (buf-release-page handle)))))

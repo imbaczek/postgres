@@ -12866,6 +12866,27 @@ effectively flat allocation. All 60 Lisp repeat freezes wrote
 zero WAL. See
 `/var/tmp/pg-lisp-p14-ordinary-delete-cold.dtT7DI/`.
 
+The ordinary DELETE batch scan can stop deformation after the last column its
+predicate uses. Batch validation still uses the full tuple version key, and a
+rejected batch reads the full current row before requalification. The 48-run
+trial saved 11 MiB of allocation and 7.1–14.9% of DELETE CPU on 80,000
+ASCII127 rows. Peak RSS changed by −0.29 to +0.47 MiB. In 36 additional runs
+with ASCII16, UUID and int8 suffixes, omitting the suffix saved 4.0–6.8% CPU
+and 1.2–3.7 MiB allocation. Moving the predicate after the payload produced
+flat allocation. The 48-run cold production comparison saved about 11 MiB of
+allocation on ASCII127 and reduced median DELETE CPU by 1.8% with alternating
+deletes and 16.6% with middle deletes. Peak RSS changed by +2.22 MiB and
+−3.84 MiB, respectively. Single-column integer controls allocated the same
+amount, with CPU medians ranging from −2.0% to +4.8%. External text likewise
+allocated the same amount, with CPU medians ranging from −3.2% to +0.5%.
+All 48 runs checked surviving rows and indexes where applicable, paired WAL
+positions matched, and repeated FREEZE wrote zero WAL. The saved production
+image passed a forced concurrent batch rejection under READ COMMITTED and
+REPEATABLE READ, savepoint rollback, and immediate restart. Reports are in
+`/var/tmp/pg-lisp-p14-delete-projection-ab.T67QhE/`,
+`/var/tmp/pg-lisp-p14-delete-projection-holdouts.ytgicu/`, and
+`/var/tmp/pg-lisp-p14-delete-projection-final.DceLI8/`.
+
 The packed B-tree leaf rebuild reduces INSERT setup cost when adjacent
 singletons can be compacted onto one page. It copies existing posting spans
 and uses the same physical size limit as decoded compaction. The decoded
