@@ -13889,6 +13889,28 @@ int8, respectively. Allocation was effectively flat. The trial
 stayed out of production. See
 `/var/tmp/pg-lisp-p14-btree-direct-tid-probe-ab.ocFpiC/`.
 
+The existing positional relation I/O option passed 24 tmpfs and 12 disk
+trios with survivor and index checks, matching first-pass Lisp WAL and
+zero WAL on repeat FREEZE. External-text CPU changed by less than 0.3%
+on tmpfs and fell 3.2–3.5% in the single-sample disk layouts.
+The alternating text layout still took 3.51× C CPU on tmpfs and 3.24×
+on disk. Indexed int4 and int8 showed mixed results across layouts and
+devices. Peak RSS still exceeded 3× C on several indexed layouts.
+The scheduler, restart, relation options, crash recovery and spill LZ4
+promotion checks passed with the option enabled. The default stays off.
+See `/var/tmp/pg-lisp-p14-current-positional-io-ab.RRHJho/`,
+`/var/tmp/pg-lisp-p14-current-positional-io-disk-ab.1gQ824/` and
+`/var/tmp/pg-lisp-p14-current-positional-io-functional.K4cHf6/`.
+
+An isolated C write probe compared contiguous 16-page assembly with
+gathering prefix, zero-fill and suffix spans via pwritev. Exact readback
+passed. Median disk CPU fell by 8–19% across the four gap sizes, with
+single-digit millisecond savings per 256 MiB in most cases. The live
+Lisp prototype timed out on its first control request and yielded no
+application comparison. See
+`/var/tmp/pg-lisp-p14-compact-write-syscall-screen.Zt8kd6/` and
+`/var/tmp/pg-lisp-p14-compact-gather-live-ab.FWOZRC/`.
+
 The retired-buffer heap extension build passed all 14 paired VACUUM
 layouts with survivor and index checks. Every Lisp repeat FREEZE wrote
 zero WAL. This single-sample check measured 2.01–4.43× C cluster CPU
