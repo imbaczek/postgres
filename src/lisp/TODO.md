@@ -12804,6 +12804,19 @@ checks passed. Alternating int4 and int8 vacuum allocated 1.70 and
 rose 5.46 MiB. The scratch-only trial was dropped. See
 `/var/tmp/pg-lisp-p14-posting-scratch-ab.s9VfUk/`.
 
+Specializing the posting scanner for simple byte vectors and its
+existing unsigned-16 scratch roughly halved isolated rebuild CPU
+for 4-, 8-, 16-, and 127-byte keys. In 30 same-image VACUUM pairs,
+alternating-delete CPU fell 3.6–6.4% on int4, int8, indexed inet,
+and indexed ASCII127. Middle-delete results were mixed. WAL volume
+matched and the indexed holdouts retained the expected entries.
+The source change guards the simple-vector specialization and
+shares the packer with the general path. It matched 600 rebuilds
+across six vector representations and passed eight live FREEZE
+checks with zero repeat WAL. See
+`/var/tmp/pg-lisp-p14-posting-types-ab.VGKLtx/` and
+`/var/tmp/pg-lisp-p14-guarded-posting-qualification.AANZ2L/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST

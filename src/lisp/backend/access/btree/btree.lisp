@@ -1636,25 +1636,33 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
 
 (defun btree-vacuum-posting-survivor-item (page start size dead positions)
   "Return the surviving item's source span, or NIL if all its TIDs died."
-  (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size)
-    (let ((kept 0))
-      (loop repeat count for position from key-end by 6
-            unless (btree-vacuum-dead-tid-p dead (btree-vacuum-encoded-tid page position 6))
-              do (setf (aref positions kept) position)
-                 (incf kept))
-      (cond ((zerop kept) nil)
-            ((= kept count) (values page start (+ start size)))
-            (t
-             (let* ((key-size (- key-end start))
-                    (item (make-array (+ key-size (* 6 kept)) :element-type '(unsigned-byte 8))))
-               (replace item page :start2 start :end2 key-end)
-               (when (= kept 1)
-                 (page-set-u16 item 0 field))
-               (dotimes (i kept)
-                 (let ((position (aref positions i)))
-                   (replace item page :start1 (+ key-size (* 6 i))
-                                      :start2 position :end2 (+ position 6))))
-               (values item 0 (length item))))))))
+  (declare (type (simple-array (unsigned-byte 16) (*)) positions))
+  (flet ((pack-survivors (page)
+           (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size)
+             (let ((kept 0))
+               (loop repeat count for position from key-end by 6
+                     unless (btree-vacuum-dead-tid-p dead (btree-vacuum-encoded-tid page position 6))
+                       do (setf (aref positions kept) position)
+                          (incf kept))
+               (cond ((zerop kept) nil)
+                     ((= kept count) (values page start (+ start size)))
+                     (t
+                      (let* ((key-size (- key-end start))
+                             (item (make-array (+ key-size (* 6 kept)) :element-type '(unsigned-byte 8))))
+                        (replace item page :start2 start :end2 key-end)
+                        (when (= kept 1)
+                          (page-set-u16 item 0 field))
+                        (dotimes (i kept)
+                          (let ((position (aref positions i)))
+                            (replace item page :start1 (+ key-size (* 6 i))
+                                               :start2 position :end2 (+ position 6))))
+                        (values item 0 (length item)))))))))
+    (declare (inline pack-survivors))
+    ;; Let the compiler specialize reads and copies from simple byte vectors.
+    (if (typep page '(simple-array (unsigned-byte 8) (*)))
+        (locally (declare (type (simple-array (unsigned-byte 8) (*)) page))
+          (pack-survivors page))
+        (pack-survivors page))))
 
 (defun btree-vacuum-copy-leaf-with-postings (page dead)
   "Repack a validated leaf, shortening or removing postings with dead TIDs."

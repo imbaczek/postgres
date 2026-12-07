@@ -806,6 +806,25 @@
   (rove:ok (not (= (btree-vacuum-tid-key #xffffffff #xffff)
                    (btree-vacuum-tid-key #xffff #xffff)))))
 
+(rove:deftest vacuum-rebuilds-postings-on-displaced-pages
+    (let* ((key (encode-index-key '(42) '(:int4)))
+           (entries (list (list key 1 1) (list key 2 1) (list key 4 1)))
+           (posting (make-btree-leaf-posting :key key :entries entries :count 3))
+           (page (btree-page-build (list posting) nil))
+           (original (copy-seq page))
+           (size (length page))
+           (backing (make-array (+ size 5) :element-type '(unsigned-byte 8)))
+           (displaced (make-array size :element-type '(unsigned-byte 8)
+                                       :displaced-to backing :displaced-index-offset 5))
+           (dead (make-btree-vacuum-dead-tids '((2 . 1)))))
+      (replace displaced page)
+      (let ((expected (btree-vacuum-rebuild-leaf page dead))
+            (actual (btree-vacuum-rebuild-leaf displaced dead)))
+        (rove:ok (equal '((1 . 1) (4 . 1)) (btree-equal-page-leaf-tids expected key)))
+        (rove:ok (equalp expected actual)))
+      (rove:ok (equalp page original))
+      (rove:ok (equalp displaced original))))
+
 (rove:deftest toast-live-tuple-estimates-retain-density-across-frozen-pages
     (let ((previous '(10 1/2 5 5 10 30)))
       (dolist (sample `((10 10 0 5 nil 5)
