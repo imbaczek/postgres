@@ -3005,6 +3005,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   `/var/tmp/pg-lisp-p12-population-projectset-scratch-cold.b2ocsY/`,
   `/var/tmp/pg-lisp-p12-population-projectset-scratch-warm.0pLPk5/`
   and `/var/tmp/pg-lisp-p12-projectset-scratch-parity.zRGFQc/`.
+  A packed-page trial checked line pointers before compacting after
+  an insert failed to fit. Its focused test verified that sparse
+  pages still compact and reuse the freed slot. The trial matched
+  all population results, but allocation changed by at most
+  0.03 MiB and two-byte Unicode used 4.4% more CPU in cold runs
+  and 5.3% more in warm paired medians. The trial was removed.
+  See `/var/tmp/pg-lisp-p12-population-packed-page-cold.eVNz26/`
+  and `/var/tmp/pg-lisp-p12-population-packed-page-warm.b49wOo/`.
+  The full P12 harness at `3cb26ef6e70` passed 110 fresh paired
+  routine executions across 22 cases, with separate setup measurements.
+  Twenty routine CPU medians met the 3× target at 1.74–2.88× C.
+  The exceptions were SQL text at 3.44× and the bytea127 SQL set at
+  4.78×. Median Lisp peak RSS was 77.0–98.8 MiB and 3.81–5.04× C,
+  so none of the cases met the peak RSS target. Narrow input setup
+  peaked around 75 MiB. The SQL text routine peaked at 97.7 MiB
+  after 81.5 MiB setup, and the many-expression loop peaked at
+  98.8 MiB after 75.0 MiB setup and allocated 46.04 MiB in the
+  routine itself. See `/var/tmp/pg-lisp-p12-routine-matrix-current.jMZTR0/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians
