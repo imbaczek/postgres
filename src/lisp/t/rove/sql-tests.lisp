@@ -562,6 +562,28 @@
                         (evaluate "SELECT current_setting('application_name')"))
                  "ordinary calls use the existing function evaluator"))))
 
+(rove:deftest direct-return-query-select-preserves-shape-and-fallback
+    (flet ((statement (sql)
+             (first (parse-statements sql))))
+      (let ((setting (statement "SELECT current_setting('zz_pg_lisp_missing_parameter')"))
+            (nested (statement "SELECT (SELECT 2)"))
+            (empty (statement "SELECT 2 WHERE false"))
+            (rows nil))
+        (rove:ok (direct-plpgsql-return-query-targets (prepare-select setting)))
+        (rove:ok (null (direct-plpgsql-return-query-targets (prepare-select nested))))
+        (rove:ok (null (direct-plpgsql-return-query-targets (prepare-select empty))))
+        (flet ((receive-row (row)
+                 (push (copy-seq row) rows)
+                 nil))
+          (rove:ok (string= "42804"
+                            (handler-case
+                                (map-plpgsql-return-query-select setting '(("value" :int4)) #'receive-row)
+                              (pg-error (condition) (pg-error-sqlstate condition)))))
+          (map-plpgsql-return-query-select empty '(("value" :int4)) #'receive-row)
+          (map-plpgsql-return-query-select nested '(("value" :int4)) #'receive-row)
+          (map-plpgsql-return-query-select (statement "SELECT 3") '(("value" :int4)) #'receive-row)
+          (rove:ok (equalp rows '(#(3) #(2))))))))
+
 (rove:deftest test-sql-current-wal-lsn
     (let* ((*wal-end-lsn* #x123456799)
            (*wal-durable-lsn* #x123456789)

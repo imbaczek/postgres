@@ -641,6 +641,58 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                   (make-sql-record :fields fields :values (copy-subquery-value row))))
         (t (funcall *plpgsql-result-receiver* (copy-subquery-value (aref row 0))))))
 
+(defun direct-plpgsql-return-query-targets (prepared)
+  "Recognize a freshly analyzed SELECT that evaluates one scalar row directly.
+The physical tree must be a projection of Result. The ordinary planner handles
+source dependencies, instrumentation, and expressions that may execute a plan.
+A native setting lookup reads live session state without opening a query."
+  (when (and (not *query-plan-instrumentation-p*)
+             (not *datum-origin-capture*)
+             (notany (lambda (key) (getf prepared key))
+                     '(:relations :ctes :sublinks :set-operation :where :has-having :deferred-window-folding)))
+    (let ((targets (getf prepared :targets)))
+      (when (and targets
+                 (every (lambda (target)
+                          (let ((expr (getf target :expr)))
+                            (or (simple-routine-expression-p expr t)
+                                (and (eq (first expr) :func)
+                                     (string= (second expr) "current_setting")
+                                     (getf (cdddr expr) :builtin-argument-types)
+                                     (not (getf (cdddr expr) :bootstrap-routine-oid))
+                                     (every (lambda (argument)
+                                              (simple-routine-expression-p argument t))
+                                            (third expr))))))
+                        targets))
+        (let ((node (build-select-plan-tree prepared t nil)))
+          (when (and (eq (first node) :project)
+                     (equal (third node) '(:result))
+                     (not (cdddr node)))
+            targets))))))
+
+(defun map-plpgsql-return-query-select (query fields receive-row)
+  "Check the SELECT descriptor before delivering any of its rows."
+  (declare (dynamic-extent receive-row))
+  (let* ((prepared (prepare-select query))
+         (direct-targets (direct-plpgsql-return-query-targets prepared)))
+    (if direct-targets
+        (progn
+          (check-plpgsql-return-query-shape direct-targets fields)
+          (check-for-interrupts)
+          (unless (eq :stop (funcall receive-row (car (make-select-result-row #() nil direct-targets))))
+            (check-for-interrupts)))
+        (let* ((plan (plan-prepared-select prepared))
+               (targets (getf (query-plan-prepared plan) :targets)))
+          (check-plpgsql-return-query-shape targets fields)
+          (call-with-admitted-select-plan
+           plan
+           (lambda (relations)
+             (let* ((root (query-plan-physical plan))
+                    (*select-wire-text-demand*
+                      ;; A sort may write its own spill before the routine receiver.
+                      (when (and *plpgsql-result-wire-text-slots* (eq (first root) :project))
+                        (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
+               (map-query-plan-rows plan relations receive-row :borrow-row-values-p t))))))))
+
 (defun append-plpgsql-return-query-rows (query)
   "Append a query's rows and return true if any were added."
   (let* ((type (getf query :type))
@@ -685,18 +737,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (map-explain-output query output 0 0
                                (lambda (value) (receive-row (vector value))))))
         ((eq type :select)
-         (let* ((plan (plan-select-query query))
-                (targets (getf (query-plan-prepared plan) :targets)))
-           (check-plpgsql-return-query-shape targets fields)
-           (call-with-admitted-select-plan
-            plan
-            (lambda (relations)
-              (let* ((root (query-plan-physical plan))
-                     (*select-wire-text-demand*
-                       ;; A sort may write its own spill before the routine receiver.
-                       (when (and *plpgsql-result-wire-text-slots* (eq (first root) :project))
-                         (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
-                (map-query-plan-rows plan relations #'receive-row :borrow-row-values-p t))))))
+         (map-plpgsql-return-query-select query fields #'receive-row))
         (executor
          (unless (getf query :returning)
            (ereport "42601" "~a query does not return tuples" (symbol-name type)))

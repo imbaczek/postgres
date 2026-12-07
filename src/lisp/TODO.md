@@ -2595,6 +2595,22 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     analysis cleanup took 1.3 ms and allocated 1.12 MiB. See
     `/var/tmp/pg-lisp-p12-leaf-analysis-cleanup-ab.PMvGIn/` and
     `/var/tmp/pg-lisp-p12-return-query-phase-census.5BtXrR/`.
+    A source-free RETURN QUERY SELECT now uses the normal row projector
+    directly when fresh analysis yields a projection of Result and all
+    targets can be evaluated without a query plan. Result shape is checked
+    before the row is evaluated. Native current_setting reads the live
+    setting, and SELECTs with a WHERE clause or child query use the ordinary
+    planner. Across 44 same-image pairs, the prototype saved 4.10–4.26 MiB
+    of allocation and 22.7–35.3% CPU in the four eligible cases. Nested
+    SELECT, CALL, and SHOW exercised the existing paths. See
+    `/var/tmp/pg-lisp-p12-direct-source-free-return-query-ab.KnshgC/`.
+    The reviewed implementation passed all 2,215 Rove tests and 33 fresh
+    C/Lisp pairs with 2,000 exact binary rows each. Both engines read two
+    transaction-local TimeZone values and reported 42804 before evaluating
+    a missing setting with a mismatched result type. Source-free int4,
+    int8, and ASCII127 used 7.98–9.97× C CPU and 5.38–5.42× C peak RSS.
+    The setting case used 12.07× C CPU and 5.57× C peak RSS, with 10.36 MiB
+    of Lisp allocation. See `/var/tmp/pg-lisp-p12-direct-review-final.pOyrrX/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
