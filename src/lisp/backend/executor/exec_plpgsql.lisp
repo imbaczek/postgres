@@ -641,7 +641,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                   (make-sql-record :fields fields :values (copy-subquery-value row))))
         (t (funcall *plpgsql-result-receiver* (copy-subquery-value (aref row 0))))))
 
-(defun direct-plpgsql-return-query-targets (prepared)
+(defun direct-plpgsql-return-query-targets (prepared &optional allow-bytea-literal-p)
   "Recognize a freshly analyzed SELECT that evaluates one scalar row directly.
 The physical tree must be a projection of Result. The ordinary planner handles
 source dependencies, instrumentation, and expressions that may execute a plan.
@@ -655,6 +655,8 @@ A native setting lookup reads live session state without opening a query."
                  (every (lambda (target)
                           (let ((expr (getf target :expr)))
                             (or (simple-routine-expression-p expr t)
+                                (and allow-bytea-literal-p (eq (first expr) :const)
+                                     (eq (expr-type expr) :bytea))
                                 (and (eq (first expr) :func)
                                      (string= (second expr) "current_setting")
                                      (getf (cdddr expr) :builtin-argument-types)
@@ -669,17 +671,78 @@ A native setting lookup reads live session state without opening a query."
                      (not (cdddr node)))
             targets))))))
 
+(defun prepare-plpgsql-loop-return-query (query)
+  "Prepare a source-free projection whose local variables can be rebound each iteration.
+Local integers, literals, and these built-in casts need no catalog or session
+invalidation. Ordinary analysis still verifies that the resolved SELECT is a
+direct projection."
+  (when (and (getf query :targets)
+             (loop for (key value) on query by #'cddr
+                   always (or (null value) (member key '(:type :targets)))))
+    (let ((variables nil))
+      (labels ((parameterize (expression)
+                 (case (first expression)
+                   (:column
+                    (let ((variable (plpgsql-direct-variable-source expression)))
+                      (when (and variable
+                                 (member (plpgsql-variable-type variable) '(:int2 :int4 :int8))
+                                 (= (plpgsql-variable-typmod variable) -1))
+                        (push variable variables)
+                        (list :parameter (length variables)))))
+                   (:cast
+                    (when (and (member (third expression) '(:int2 :int4 :int8 :text :varchar :bytea))
+                               (null (cddddr expression)))
+                      (let ((operand (parameterize (second expression))))
+                        (when operand
+                          (list :cast operand (third expression) (fourth expression))))))
+                   (:const
+                    (when (and (null (cddr expression))
+                               (or (integerp (second expression)) (stringp (second expression))))
+                      (own-plpgsql-syntax expression))))))
+        (let* ((raw-targets
+                 (loop for target in (getf query :targets)
+                       for expression = (parameterize (getf target :expr))
+                       unless expression do (return-from prepare-plpgsql-loop-return-query nil)
+                         collect (list :expr expression :alias (getf target :alias))))
+               (variables (coerce (nreverse variables) 'vector))
+               (*query-parameter-types* (map 'vector #'plpgsql-variable-type variables))
+               (targets (direct-plpgsql-return-query-targets
+                         (prepare-select (list :type :select :targets raw-targets)) t)))
+          (when targets
+            (list targets variables (make-array (length variables)))))))))
+
+(defun plpgsql-loop-return-query-projection (query)
+  "Reuse the projection within its lexical frame, including a failed admission."
+  (when (and (eq (getf query :type) :select)
+             *plpgsql-loop-expressions*
+             (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*)
+             (not *query-plan-instrumentation-p*)
+             (not *datum-origin-capture*))
+    (let ((entry (assoc query (cdr *plpgsql-loop-expressions*) :test #'eq)))
+      (if entry
+          (cdr entry)
+          (let ((projection (prepare-plpgsql-loop-return-query query)))
+            (push (cons query projection) (cdr *plpgsql-loop-expressions*))
+            projection)))))
+
+(defun deliver-direct-plpgsql-return-query-row (targets fields receive-row &optional (parameter-values *query-parameter-values*))
+  "Check the descriptor before evaluating a source-free projection."
+  (declare (dynamic-extent receive-row))
+  (check-plpgsql-return-query-shape targets fields)
+  (check-for-interrupts)
+  (let ((row (let ((*query-parameter-values* parameter-values))
+               (car (make-select-result-row #() nil targets)))))
+    (if (eq (funcall receive-row row) :stop)
+        :stop
+        (check-for-interrupts))))
+
 (defun map-plpgsql-return-query-select (query fields receive-row)
   "Check the SELECT descriptor before delivering any of its rows."
   (declare (dynamic-extent receive-row))
   (let* ((prepared (prepare-select query))
          (direct-targets (direct-plpgsql-return-query-targets prepared)))
     (if direct-targets
-        (progn
-          (check-plpgsql-return-query-shape direct-targets fields)
-          (check-for-interrupts)
-          (unless (eq :stop (funcall receive-row (car (make-select-result-row #() nil direct-targets))))
-            (check-for-interrupts)))
+        (deliver-direct-plpgsql-return-query-row direct-targets fields receive-row)
         (let* ((plan (plan-prepared-select prepared))
                (targets (getf (query-plan-prepared plan) :targets)))
           (check-plpgsql-return-query-shape targets fields)
@@ -693,9 +756,14 @@ A native setting lookup reads live session state without opening a query."
                         (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
                (map-query-plan-rows plan relations receive-row :borrow-row-values-p t))))))))
 
-(defun append-plpgsql-return-query-rows (query)
-  "Append a query's rows and return true if any were added."
-  (let* ((type (getf query :type))
+(defun append-plpgsql-return-query-rows (query &optional static-p)
+  "Append a checked query's rows and return true if any were added.
+Static syntax is shared with the routine body. Own it when ordinary planning
+may specialize the syntax instead of using a loop-local projection."
+  (recovery-check-statement query)
+  (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
+         (query (if (and static-p (not projection)) (own-plpgsql-syntax query) query))
+         (type (getf query :type))
          (routine *plpgsql-routine*)
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
@@ -737,7 +805,12 @@ A native setting lookup reads live session state without opening a query."
            (map-explain-output query output 0 0
                                (lambda (value) (receive-row (vector value))))))
         ((eq type :select)
-         (map-plpgsql-return-query-select query fields #'receive-row))
+         (if projection
+             (destructuring-bind (targets variables values) projection
+               (map-into values #'plpgsql-variable-value variables)
+               ;; The receiver borrows projection values only for this call.
+               (deliver-direct-plpgsql-return-query-row targets fields #'receive-row values))
+             (map-plpgsql-return-query-select query fields #'receive-row)))
         (executor
          (unless (getf query :returning)
            (ereport "42601" "~a query does not return tuples" (symbol-name type)))
@@ -755,22 +828,18 @@ A native setting lookup reads live session state without opening a query."
     found))
 
 (defun execute-plpgsql-return-query (ast)
-  (flet ((append-checked (statement)
-           (recovery-check-statement statement)
-           (append-plpgsql-return-query-rows statement)))
-    (declare (dynamic-extent #'append-checked))
-    (setf (plpgsql-variable-value *plpgsql-found-variable*)
-          (if (getf ast :expression)
-              (call-with-plpgsql-execute-statements
-               ast
-               (lambda (statements)
-                 (unless statements (ereport "42601" "empty query does not return tuples"))
-                 (let ((found nil))
-                   (dolist (statement statements found)
-                     (when (call-with-plpgsql-statement-snapshot
-                            (lambda () (append-checked statement)))
-                       (setf found t))))))
-              (append-checked (own-plpgsql-syntax (getf ast :query)))))))
+  (setf (plpgsql-variable-value *plpgsql-found-variable*)
+        (if (getf ast :expression)
+            (call-with-plpgsql-execute-statements
+             ast
+             (lambda (statements)
+               (unless statements (ereport "42601" "empty query does not return tuples"))
+               (let ((found nil))
+                 (dolist (statement statements found)
+                   (when (call-with-plpgsql-statement-snapshot
+                          (lambda () (append-plpgsql-return-query-rows statement)))
+                     (setf found t))))))
+            (append-plpgsql-return-query-rows (getf ast :query) t))))
 
 (defun normalize-plpgsql-record-result (value fields)
   "Validate a procedural record against the caller's descriptor and detach it."

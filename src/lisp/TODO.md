@@ -2611,6 +2611,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     int8, and ASCII127 used 7.98–9.97× C CPU and 5.38–5.42× C peak RSS.
     The setting case used 12.07× C CPU and 5.57× C peak RSS, with 10.36 MiB
     of Lisp allocation. See `/var/tmp/pg-lisp-p12-direct-review-final.pOyrrX/`.
+    A loop-local projection prototype reused its types while reading live
+    PL/pgSQL variables on every iteration. Across 56 pairs with identical
+    loaded code on both arms, the eligible int4, int8, ASCII127, and UTF-8
+    cases used 66.4–73.7% less CPU, 17.8–19.5 MiB less peak RSS, and
+    7.4–8.3 MiB less allocation. Dynamic SELECT, nested SELECT, CALL, SHOW,
+    current_setting, and the original bytea holdout had zero cache hits and
+    CPU varied by at most 1.4%. See
+    `/var/tmp/pg-lisp-p12-loop-projection-matched-ab.SYsRKb/`.
+    The implementation also admits analyzed bytea literals and borrows
+    projected payloads through the existing receiver contract. All 42
+    fresh C/Lisp pairs returned 2,000 exact binary rows per query. In the
+    five eligible cases CPU was 2.04–2.55× C, peak RSS was 4.34–4.38× C,
+    and Lisp allocation was 1.00–1.53 MiB. Paired client checks matched
+    across changing locals, NULL, lexical shadowing, and overflow. The
+    Rove suite passed 2,216 tests. Dynamic SELECT, nested SELECT, and
+    current_setting still used 3.35×, 14.37×, and 11.53× C CPU. See
+    `/var/tmp/pg-lisp-p12-loop-projection-reviewed.5TcA9i/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.

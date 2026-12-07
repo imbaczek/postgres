@@ -584,6 +584,32 @@
           (map-plpgsql-return-query-select (statement "SELECT 3") '(("value" :int4)) #'receive-row)
           (rove:ok (equalp rows '(#(3) #(2))))))))
 
+(rove:deftest loop-return-query-projects-live-values-and-owns-literals
+    (let* ((variable (make-plpgsql-variable :name "i" :type :int4 :typmod -1 :value 4))
+           (*plpgsql-execution-p* t)
+           (*plpgsql-found-variable* (make-plpgsql-variable :name "found" :type :bool))
+           (*plpgsql-variables* (list variable *plpgsql-found-variable*))
+           (*plpgsql-loop-expressions* (list *plpgsql-variables*))
+           (*plpgsql-routine* (make-pg-routine :name "loop_projection" :language :plpgsql
+                                               :result-type :record
+                                               :result-fields '(("n" :int8) ("payload" :bytea))))
+           (*plpgsql-result-receiver-borrows-rows-p* nil)
+           (rows nil)
+           (*plpgsql-result-receiver* (lambda (record) (push (sql-record-values record) rows)))
+           (query (first (parse-statements "SELECT i::bigint, '\\x6162'::bytea")))
+           (statement (list :query query)))
+      (execute-plpgsql-return-query statement)
+      (let ((projection (cdr (assoc query (cdr *plpgsql-loop-expressions*) :test #'eq))))
+        (rove:ok projection)
+        (rove:ok (plpgsql-variable-value *plpgsql-found-variable*))
+        (rove:ok (= (aref (first rows) 0) 4))
+        (setf (aref (aref (first rows) 1) 0) 0
+              (plpgsql-variable-value variable) +null+)
+        (execute-plpgsql-return-query statement)
+        (rove:ok (eq projection (cdr (assoc query (cdr *plpgsql-loop-expressions*) :test #'eq))))
+        (rove:ok (eq (aref (first rows) 0) +null+))
+        (rove:ok (equalp (aref (first rows) 1) #(97 98))))))
+
 (rove:deftest test-sql-current-wal-lsn
     (let* ((*wal-end-lsn* #x123456799)
            (*wal-durable-lsn* #x123456789)
