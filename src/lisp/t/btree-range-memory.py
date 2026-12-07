@@ -45,15 +45,17 @@ def install_tid_counter(server):
 
 
 def install_index_choice(server):
-    # Measure the index path even when the normal planner chooses Seq Scan.
+    # Penalize Seq Scan in both filtered and ordered path selection.
     server.control(
-        "(let ((choose (symbol-function 'pg::choose-cheapest-select-path))) "
+        "(let ((cost (symbol-function 'pg::select-scan-filter-cost))) "
         "  (defparameter pg::*range-benchmark-force-index* nil) "
-        "  (setf (symbol-function 'pg::choose-cheapest-select-path) "
-        "        (lambda (table paths &optional outer-rows) "
-        "          (or (and pg::*range-benchmark-force-index* "
-        "                   (find :index-scan paths :key #'pg::select-scan-path-kind)) "
-        "              (funcall choose table paths outer-rows)))))"
+        "  (setf (symbol-function 'pg::select-scan-filter-cost) "
+        "        (lambda (table path conjuncts) "
+        "          (multiple-value-bind (total rows startup) (funcall cost table path conjuncts) "
+        "            (when (and pg::*range-benchmark-force-index* "
+        "                       (eq :seq-scan (pg::select-scan-path-kind path))) "
+        "              (incf total 1.0d20)) "
+        "            (values total rows startup)))))"
     )
 
 
@@ -129,7 +131,7 @@ def run_matrix(server, connection, args, variant, table_pages):
 
 
 def install_writer_probe(server, variant, reader_ready, writer_ready, release):
-    reader = ("pg::materialize-select-tuple" if variant == "sequential"
+    reader = ("pg::make-visible-heap-page-reader" if variant == "sequential"
               else "pg::select-index-cursor-next-tid")
     server.control(
         "(let* ((pg::*backend* (pg::make-backend :database \"postgres\")) "

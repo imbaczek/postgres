@@ -9481,6 +9481,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      See `/var/tmp/pg-lisp-p13-index-tid-scratch-qualified.C2pLU4/`
      and `/var/tmp/pg-lisp-p13-index-tid-scratch-functional.iKgJva/`.
 
+     The range-memory harness now biases sequential-scan cost at the
+     planner hook used by filtered and ordered scans. The writer
+     probe pauses the current sequential heap reader. All 45 range
+     cases and all three writer overlaps passed at both 10,000 and
+     100,000 rows. At 100,000 rows and 10% selectivity, the bounded
+     index returned 10 rows after visiting 10 TIDs on one heap
+     page. The equality index visited 50,000 TIDs and 443 heap
+     pages to return the same rows. See
+     `/var/tmp/pg-lisp-p13-range-memory-qualified.FZrxVZ/`.
+
      The TOAST probe and key encoding image passed 36 fresh paired
      client checks at 50,000 rows, with 64 KiB and 4 MiB work memory.
      All twelve CPU medians met the target at 1.63–2.82× C. Both
