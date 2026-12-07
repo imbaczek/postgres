@@ -2732,6 +2732,28 @@ def verify_plpgsql_return_query_explain(cursor):
     ).fetchall()
     assert cursor.description[0].type_code == 114
     assert len(rows) == 1 and rows == ordinary
+    cursor.execute("""
+        CREATE FUNCTION p12_explain_ignore_arg(integer) RETURNS integer
+        LANGUAGE sql IMMUTABLE AS 'SELECT 1'
+    """)
+    for suffix, statement, state in (
+        ("static", "EXPLAIN SELECT p12_explain_ignore_arg(1/0)", "0A000"),
+        ("dynamic", "EXECUTE 'EXPLAIN SELECT p12_explain_ignore_arg(1/0)'", "0A000"),
+        ("missing", "EXPLAIN SELECT * FROM p12_explain_missing", "42P01"),
+    ):
+        cursor.execute(f"""
+            CREATE FUNCTION p12_explain_stable_{suffix}() RETURNS SETOF text
+            LANGUAGE plpgsql STABLE AS $$BEGIN RETURN QUERY {statement}; END$$
+        """)
+        try:
+            with cursor.connection.transaction():
+                cursor.execute(f"SELECT * FROM p12_explain_stable_{suffix}()")
+        except psycopg.Error as error:
+            assert error.sqlstate == state
+            if state == "0A000":
+                assert error.diag.message_primary == "EXPLAIN is not allowed in a non-volatile function"
+        else:
+            raise AssertionError(f"stable EXPLAIN {suffix} should report {state}")
 
 
 def verify_plpgsql_return_query_table(cursor):

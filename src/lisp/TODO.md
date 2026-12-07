@@ -2473,6 +2473,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     81 MiB. Dynamic JSON used 5.93× C CPU and peaked at 89 MiB.
     See `/var/tmp/pg-lisp-p12-return-query-explain-final.reqVsU/`
     and `/var/tmp/pg-lisp-p12-return-query-explain-benchmark.5rbE8E/`.
+    EXPLAIN checks the caller's volatility after resolving the SELECT
+    and before inlining SQL routines. C and Lisp now reject static
+    and dynamic EXPLAIN inside a STABLE function before folding an
+    unused `1/0` argument, while a missing relation still reports
+    42P01. Option validation still follows the ordinary parser's
+    timing, so TIMING without ANALYZE can report 22023 before the
+    volatility check. See
+    `/var/tmp/pg-lisp-p12-return-query-explain-precedence.SYubIh/`.
     Twelve cold pairs returned 2,000 exact binary rows per query.
     Static TimeZone and work_mem used 3.85× and 3.40× C CPU.
     Dynamic TimeZone used 6.38× C CPU. The existing

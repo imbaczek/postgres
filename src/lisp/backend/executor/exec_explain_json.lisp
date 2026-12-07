@@ -165,10 +165,10 @@
          (query-id nil)
          (plan (let ((*statement-resource-usage* (if analyze-p *statement-resource-usage* resources))
                      (*explain-estimates-p* (getf ast :costs-p json-p)))
-                 (let ((prepared
-                         (multiple-value-call #'bind-select-portal-inline-routines
-                           (prepare-select (getf ast :statement) :explain))))
+                 (multiple-value-bind (prepared routine-map)
+                     (prepare-select (getf ast :statement) :explain)
                    (when before-plan (funcall before-plan))
+                   (setf prepared (bind-select-portal-inline-routines prepared routine-map))
                    (when (and json-p *statement-statistics-store*)
                      (setf query-id (statement-select-fingerprint prepared)))
                    (plan-prepared-select prepared))))
