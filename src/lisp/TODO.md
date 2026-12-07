@@ -9472,6 +9472,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      The ASCII127 cursor crossed from 2.93–2.94× to 3.05–3.06× C peak
      RSS. The workspace extension was reverted. See
      `/var/tmp/pg-lisp-p13-indexed-heap-compaction-ab.5E2ilD/`.
+     A second candidate skipped compaction on a failed page insertion
+     when every line pointer already matched the compacted layout.
+     The focused fixture verified that packed pages avoided scratch
+     allocation and fragmented pages still reclaimed space. All 2,208
+     Rove tests, the paired DML checks, psql smoke, and WAL crash recovery
+     passed. Across 96 benchmark trios against C at both
+     work memory settings, the client returned exact results and setup
+     allocation fell 1.64–5.99 MiB. In the five-sample repeat, setup peak
+     RSS fell by 2.10–7.61 MiB across all twelve groups. The 4 MiB int4
+     cursor rose from 2.95× to 3.06× C CPU and narrow peak RSS remained
+     above 3× C. More GC ran during client delivery in the trial. The
+     candidate was reverted. See
+     `/var/tmp/pg-lisp-p13-packed-page-functional.GTOBmj/`,
+     `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-ab.qe7qpI/`, and
+     `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-repeat.mCQhqP/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same
