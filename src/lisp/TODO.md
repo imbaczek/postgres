@@ -12955,6 +12955,44 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    72 Lisp repeats wrote zero WAL. The current reader keeps its
    existing keys. Logs are under
    `/var/tmp/pg-lisp-p14-stack-wal-lookup.59SKDr/`.
+   A current-image phase profile matched 24 controlled tmpfs pairs
+   at 6,000 rows. First-pass WAL was identical, every survivor check
+   passed, and all 48 repeat freezes wrote zero WAL. For int4,
+   int8 and network indexes, index cleanup accounted for 31–45%
+   of first-FREEZE CPU, with 0.71–1.06 ms in the leaf scan itself.
+   On external text and random bytea, maintenance WAL publication
+   accounted for 46–51% of first-FREEZE CPU and its append and
+   physical apply phases together accounted for 35–41%. The
+   inclusive phase measurements overlap their callers. Logs are
+   under `/var/tmp/pg-lisp-p14-current-freeze-phases.NQ5anJ/`.
+   A plain leaf-entry shortcut matched the original classifier in
+   768 mixed-page and 594 malformed-span checks across six vector
+   representations. It also matched 128 complete rebuilt pages.
+   At 6,000 rows, 48 pairs on the regular filesystem passed survivor
+   checks and emitted identical first-pass WAL volumes. All 96 Lisp
+   repeat freezes wrote zero WAL. First-FREEZE CPU ranged from
+   10.6% lower to 6.2% higher, with opposing results for int4 and int8
+   across deletion layouts. Peak RSS changed by −0.62 to +0.39 MiB.
+   Logs are under `/var/tmp/pg-lisp-p14-leaf-validation.l8ThTu/`.
+   At 80,000 rows, 36 more pairs covered repeated index cleanup
+   on multi-index integers and network keys, shuffled integer
+   indexes, and an unindexed ASCII127 control. Seven of the ten
+   indexed medians improved by 2.5–8.8%, with the other three
+   within 0.8%. Indexed peak RSS fell 0.45–5.44 MiB. The
+   unindexed control's CPU moved in both directions. All survivor
+   checks passed, first-pass WAL byte counts matched, and all 72
+   Lisp repeat freezes wrote zero WAL. Logs are under
+   `/var/tmp/pg-lisp-p14-leaf-validation-scale.S0I13I/`.
+   A census of main-heap write proposals found no eligible
+   dead-slot-only pages in any alternating-delete case. In the
+   80,000-row middle-delete cases it found 176 proposals on each
+   integer width and 533 on network keys. Their page prefixes
+   reached 928 and 324 bytes, respectively, above the current
+   128-byte TOAST limit. Retaining those prefixes would use
+   160–169 KiB in each workload before map overhead. The 6,000-row
+   external cases had 18 and 21 eligible main-heap proposals.
+   The census changes no publication behavior. Logs are under
+   `/var/tmp/pg-lisp-p14-main-defer-census.VnIwZr/`.
    The production image with fused tuple flags and bounded refill cursors
    passed 36 pairs at 6,000 rows on the regular filesystem. First-FREEZE
    process CPU was 3.419–7.585× C. Including the following CHECKPOINT,

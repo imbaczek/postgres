@@ -851,10 +851,10 @@ result places it below, including when the key is shorter than PREFIX."
         (let* ((key (btree-unpack-key (subseq page start key-end) field))
                (logical (btree-logical-key key)))
           (values (compare-octet-vector-to-span prefix logical 0
-                                               (min prefix-length (length logical)))
+                                                (min prefix-length (length logical)))
                   key))
         (compare-octet-vector-to-span prefix page key-start
-                                     (min prefix-length (- key-end key-start))))))
+                                      (min prefix-length (- key-end key-start))))))
 
 (defun btree-prefix-page-children (page prefix)
   "Collect downlinks whose separator ranges intersect the prefix range."
@@ -1069,7 +1069,7 @@ A probe also returns the insertion leaf block when no separator is ambiguous."
                                     (if (integerp children)
                                         (visit-child child-level children)
                                         (loop for block across children
-                                              thereis (nth-value 0 (visit-child child-level block))))))))
+                                                thereis (nth-value 0 (visit-child child-level block))))))))
                      (visit root-level root-block root)))))
           (call-with-buf-read-page-cache
            relfilenode
@@ -1272,7 +1272,7 @@ Walk the validated spans directly to avoid generic sequence dispatch."
         for a = (aref left (the fixnum (+ left-start index)))
         for b = (aref right (the fixnum (+ right-start index)))
         unless (= a b) return (- a b)
-        finally (return (- left-size right-size))))
+          finally (return (- left-size right-size))))
 
 (defun btree-packed-leaf-split (page key tid-block tid-off rightmost-p)
   "Split packed plain keys when no posting merge or singleton compaction is needed.
@@ -1318,7 +1318,7 @@ Return private left and right pages and their separator, or NIL for the decoded 
         ;; whose compacted form still fits all items.
         (when (> total capacity)
           (let ((split (btree-split-index (nreverse sizes) capacity total
-                                         (and rightmost-p (= slot (1+ count))))))
+                                          (and rightmost-p (= slot (1+ count))))))
             (when split
               (let ((left (page-init)) (right (page-init)) (separator nil))
                 (set-btree-page-type left +btree-page-leaf+)
@@ -1331,7 +1331,7 @@ Return private left and right pages and their separator, or NIL for the decoded 
                            (when (= index (1+ split))
                              (let* ((key-start (+ start 2))
                                     (key-size (logandc2 (page-u16 source start)
-                                                       +btree-posting-flag+)))
+                                                        +btree-posting-flag+)))
                                (setf separator (subseq source key-start (+ key-start key-size)))))))
                 (values left right separator)))))))))
 
@@ -1566,24 +1566,43 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
 
 (defun btree-vacuum-leaf-action (page dead)
   "Validate every leaf item and return :COPY for a deletion, plus posting presence."
-  (let ((delete-p nil)
-        (postings-p nil))
-    (do-live-page-items (page slot start size t)
-      (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size)
-        (when (> count 1)
-          (setf postings-p t))
-        (when (logbitp 15 field)
-          (map-btree-key-segments
-           page (+ start 2) key-end
-           (lambda (flag payload next raw)
-             (when (= flag 1)
-               (pglz-validate page raw :start payload :end next)))))
-        (unless delete-p
-          (setf delete-p
-                (loop repeat count for position from key-end by 6
-                        thereis (btree-vacuum-dead-tid-p
-                                 dead (btree-vacuum-encoded-tid page position 6)))))))
-    (values (when delete-p :copy) postings-p)))
+  (flet ((scan (page standard-page-p)
+           (declare (optimize (speed 3)))
+           (let ((upper (when standard-page-p (page-upper page)))
+                 (limit (length page))
+                 (delete-p nil)
+                 (postings-p nil))
+             (do-live-page-items (page slot start size t)
+               (locally (declare (type (unsigned-byte 15) start size))
+                 (cond
+                   ;; Within an 8 KiB page, this exact length proves both flags
+                   ;; clear and leaves six bytes for a single TID.
+                   ((and standard-page-p (>= size 8) (<= upper start)
+                         (<= (+ start size) limit)
+                         (= (page-u16 page start) (- size 8)))
+                    (unless delete-p
+                      (setf delete-p (btree-vacuum-dead-tid-p
+                                      dead (btree-vacuum-encoded-tid page start size)))))
+                   (t
+                    (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size)
+                      (when (> count 1)
+                        (setf postings-p t))
+                      (when (logbitp 15 field)
+                        (map-btree-key-segments
+                         page (+ start 2) key-end
+                         (lambda (flag payload next raw)
+                           (when (= flag 1)
+                             (pglz-validate page raw :start payload :end next)))))
+                      (unless delete-p
+                        (setf delete-p
+                              (loop repeat count for position from key-end by 6
+                                      thereis (btree-vacuum-dead-tid-p
+                                               dead (btree-vacuum-encoded-tid page position 6))))))))))
+             (values (when delete-p :copy) postings-p))))
+    (declare (inline scan))
+    (if (and (typep page '(simple-array (unsigned-byte 8) (*))) (= (length page) +blcksz+))
+        (scan page t)
+        (scan page nil))))
 
 (defun btree-vacuum-copy-leaf-survivors (page dead)
   "Pack validated encoded leaf entries into a new WAL-owned page."
@@ -1669,9 +1688,9 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
       ;; Rebuilding writes into a zeroed page, so the gap has no older data.
       (with-wal-page-batch
         (buf-write relfilenode block replacement :main :recycle nil
-                    (if *wal-certified-page-gaps-p*
-                        (- (page-upper replacement) (page-lower replacement))
-                        0))
+                   (if *wal-certified-page-gaps-p*
+                       (- (page-upper replacement) (page-lower replacement))
+                       0))
         (btree-record-mutation relfilenode))
       t)))
 
@@ -1722,8 +1741,8 @@ A heap batch can reuse the same store for sequential index scans."
                      (progn
                        ;; Stabilize the page set without blocking unrelated indexes.
                        (when (eq :stopped
-                                (with-btree-relation-lock (relfilenode :stop-requested-p stop-requested-p)
-                                  (scan-and-commit t)))
+                                 (with-btree-relation-lock (relfilenode :stop-requested-p stop-requested-p)
+                                   (scan-and-commit t)))
                          (return-from btree-vacuum-delete-from-store :stopped))
                        (return)))))))
   (values))
@@ -1990,16 +2009,16 @@ order, including prefixes, in composite keys."
                       (setf (fill-pointer out) end)
                       (write-unsigned-array-index-key v out start)))
                    ((member ty '(:bytea-array :jsonb-array :inet-array))
-                     (push-byte (ecase ty (:bytea-array 17) (:jsonb-array 18) (:inet-array 23)))
-                     (loop for item across (sql-array-elements v)
-                           do (if (eq item +null+)
-                                  (push-byte 2)
-                                  (progn
-                                    (push-byte 1)
-                                    (ecase ty
-                                      (:bytea-array (push-terminated-octets item))
-                                      (:jsonb-array (push-terminated-octets (encode-jsonb-index-value item)))
-                                      (:inet-array (append-inet-index-key item out))))))
+                    (push-byte (ecase ty (:bytea-array 17) (:jsonb-array 18) (:inet-array 23)))
+                    (loop for item across (sql-array-elements v)
+                          do (if (eq item +null+)
+                                 (push-byte 2)
+                                 (progn
+                                   (push-byte 1)
+                                   (ecase ty
+                                     (:bytea-array (push-terminated-octets item))
+                                     (:jsonb-array (push-terminated-octets (encode-jsonb-index-value item)))
+                                     (:inet-array (append-inet-index-key item out))))))
                     (push-byte 0)
                     (push-int-be (length (sql-array-dimensions v)) 4)
                     (dolist (dimension (sql-array-dimensions v))
@@ -2007,8 +2026,8 @@ order, including prefixes, in composite keys."
                     (dolist (lower (sql-array-lower-bounds v))
                       (push-int-be (logxor (logand lower #xffffffff) #x80000000) 4)))
                    ((eq ty :inet)
-                     (append-inet-index-key v out))
-                    ((eq ty :jsonb)
+                    (append-inet-index-key v out))
+                   ((eq ty :jsonb)
                     (push-byte 16)
                     (loop for byte across (encode-jsonb-index-value v) do (push-byte byte)))
                    ((eq ty :bytea)
