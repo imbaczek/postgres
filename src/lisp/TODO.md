@@ -2518,6 +2518,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     20,000 int4, int8 and ASCII127 rows at 64 KiB work_mem. Median CPU
     was 27.24–37.52× C and peak RSS was 4.46–5.01×. See
     `/var/tmp/pg-lisp-p12-return-query-table-benchmark.Bfbogz/`.
+    Removing ORDER BY preserved all 20,000 rows and reduced Lisp
+    allocation to 35.9–74.5 MiB. Lisp still used 169–256 ms of CPU
+    against 3.2–5.2 ms in C. The unordered control leaves result
+    materialization and delivery as substantial costs. See
+    `/var/tmp/pg-lisp-p12-return-query-table-unordered-control.4FGnl2/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
