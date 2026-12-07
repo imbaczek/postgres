@@ -2523,6 +2523,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     against 3.2–5.2 ms in C. The unordered control leaves result
     materialization and delivery as substantial costs. See
     `/var/tmp/pg-lisp-p12-return-query-table-unordered-control.4FGnl2/`.
+    Allocation profiles of the unordered query attributed 46–63% of
+    sampled allocation to routine spool writes and 35–42% to reading
+    compact rows. Spool writes accounted for 20 of 42 int4 CPU
+    samples, 22 of 41 int8 and 32 of 64 ASCII127. Keeping the fixed
+    PL/pgSQL result descriptor once and spooling only value vectors
+    matched all 12 same-image pairs at 64 KiB and 4 MiB. CPU fell
+    88–92% across the three formats. Allocation fell 28 MiB for
+    both integer widths and 56 MiB for ASCII127. Peak RSS fell
+    17–18 MiB for integer cases and was essentially flat for
+    ASCII127. The prototype is still REPL-only. See
+    `/var/tmp/pg-lisp-p12-return-query-table-materialization-profile.4nRNRm/`
+    and `/var/tmp/pg-lisp-p12-return-query-fixed-record-spool-ab.xmRB2p/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
