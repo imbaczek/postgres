@@ -2939,6 +2939,25 @@ Check the first byte before loading words, which skip shared UUID prefixes."
                (if negated (not matched) matched)))))
        t (make-ascii-regex-pair-test fold negated) nil nil nil pattern-slot))))
 
+(defun index-range-enforces-integer-filter-p (qual child relations)
+  "Recognize a filter fully enforced by the currently admitted index range.
+Check after admission because a prepared index scan can fall back to a
+sequential scan. Signed integer bounds preserve SQL ordering and exclude NULL.
+Expression and partial indexes keep their heap filters."
+  (when (eq (first child) :index-scan)
+    (let ((path (getf (physical-scan-relation child relations) :path)))
+      (when (and (select-scan-path-range path)
+                 (not (index-has-expressions-p (select-scan-path-index path)))
+                 (null (physical-index-scan-parameter child))
+                 (equal (fifth child) (select-scan-path-qual path)))
+        (let ((bounds (where-conjuncts (select-scan-path-qual path))))
+          (every (lambda (term)
+                   (and (member term bounds :test #'equal)
+                        (eq (first term) :binop)
+                        (member (expr-type (third term)) '(:int2 :int4 :int8))
+                        (member (expr-type (fourth term)) '(:int2 :int4 :int8))))
+                 (where-conjuncts qual)))))))
+
 (defun make-physical-filter-iterator (node relations &optional count-only-p key-slot (make-input #'make-physical-plan-iterator))
   (let* ((qual (second node))
          (child (third node))
@@ -2947,6 +2966,8 @@ Check the first byte before loading words, which skip shared UUID prefixes."
     (when count-only-p
       (let ((scan (make-count-regex-column-scan qual child relations)))
         (when scan (return-from make-physical-filter-iterator scan))))
+    (when (index-range-enforces-integer-filter-p qual child relations)
+      (return-from make-physical-filter-iterator (funcall make-input child relations)))
     (multiple-value-bind (fast-filter slot accept-value span-compare)
         (if (and (eq (first qual) :binop) (regex-operator-p (second qual)))
             (make-regex-column-filter

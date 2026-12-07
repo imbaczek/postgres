@@ -9504,6 +9504,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      CPU changed by −1.72 to +1.60 ms across all eight executions,
      and peak RSS changed by −0.01 to +1.24 MiB. See
      `/var/tmp/pg-lisp-p13-filtered-index-row-scratch-sustained.PiZnwj/`.
+     After executor admission, a filter can pass through an ordinary
+     index scan when its signed integer comparisons are all enforced
+     by the admitted B-tree range. The physical plan retains the
+     predicate for sequential fallback. A Rove regression verifies
+     that fallback, and C comparisons cover 510 queries with NULLs,
+     integer boundaries and multicolumn ranges, plus a protocol-prepared
+     query across index drop and recreation. All 2,208 Rove tests
+     passed, along with paired DML, portal continuation, restart and
+     psql smoke. In 60 controlled trios,
+     median paired client CPU changed by −1.38 to +0.09 ms across the
+     six cursor groups. All 12 client CPU medians met the 3× target
+     at 1.52–2.97× C. The eight narrow or short-value groups still used
+     3.65–3.92× C peak RSS. With the expression and partial index
+     guard, another 36 trios measured 1.59–2.92× C client CPU and
+     3.63–3.94× C peak RSS for the same eight groups. See
+     `/var/tmp/pg-lisp-p13-runtime-index-filter-control.EqpKOd/`,
+     `/var/tmp/pg-lisp-p13-runtime-index-filter-guarded.YB5rYB/` and
+     `/var/tmp/pg-lisp-p13-runtime-index-filter-guarded-functional.gTsr4c/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same

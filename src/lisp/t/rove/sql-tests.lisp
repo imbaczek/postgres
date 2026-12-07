@@ -1472,6 +1472,35 @@
       (rove:ok (equal '(8 5) (nreverse rows))
                "stale index admission still sorts the fallback before applying LIMIT")))
 
+(rove:deftest integer-index-filter-survives-sequential-fallback
+    (let* ((table (make-pg-class :oid 91011 :name "stale_integer_range"))
+           (index (make-pg-index :oid 91013 :table-oid 91011))
+           (column '(:col 1 :type :int4 :typmod -1))
+           (qual (list :binop ">" column '(:const 2 :type :int4 :typmod -1)
+                       :type :bool :typmod -1))
+           (range (build-select-index-range nil '((1 ">" 2)) '(:int4)))
+           (relation (list :table table
+                           :path (make-select-scan-path :kind :index-scan :index index
+                                                        :qual qual :range range)
+                           :row-source (lambda () (list #(1) #(8) #(2) #(5)))))
+           (scan (select-scan-plan-form 0 relation (getf relation :path) t))
+           (filter (list :filter qual scan))
+           (target (list :expr column :name "k" :type :int4 :typmod -1))
+           (plan (%make-query-plan :physical (list :project (list target) filter)))
+           (relations (list relation))
+           (rows nil))
+      (rove:ok (index-range-enforces-integer-filter-p qual scan relations))
+      (setf (pg-index-expression-keys index) (list column))
+      (rove:ok (not (index-range-enforces-integer-filter-p qual scan relations))
+               "expression indexes retain heap rechecks")
+      (setf (pg-index-expression-keys index) nil
+            (getf relation :path) (make-select-scan-path))
+      (reconcile-query-plan-access-paths plan relations)
+      (rove:ok (eq :seq-scan (first scan)))
+      (map-query-plan-rows plan relations (lambda (row) (push (aref (car row) 0) rows)))
+      (rove:ok (equal '(8 5) (nreverse rows))
+               "sequential fallback still applies the integer predicate")))
+
 (rove:deftest test-ordered-aggregate-restores-sort-after-index-replacement
     (let* ((table (make-pg-class :oid 91011 :name "stale_aggregate_table"))
            (key '(:col 1 :type :int4 :typmod -1))
