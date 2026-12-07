@@ -93,6 +93,52 @@
           (setf (symbol-function 'publish-inline-heap-insert-batch) original-publish
                 (symbol-function 'insert-tuple-with-unique) original-insert)))))
 
+(rove:deftest indexed-insert-select-preserves-prefix-error-order
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (columns (vector (make-pg-column :name "id" :type :int4 :typmod -1 :attnum 1)))
+           (table (make-pg-class :oid 9001 :name "dst" :relfilenode 9001 :columns columns))
+           (publish (symbol-function 'publish-indexed-insert-batch))
+           (insert (symbol-function 'insert-tuple-with-unique))
+           (writes nil))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "dst" (database-tables database)) table)
+      (flet ((insert-state (sql)
+               (let* ((prepared (prepare-dml-subqueries (first (parse-statements sql))))
+                      (source (getf prepared :insert-source-plan)))
+                 (handler-case
+                     (insert-inline-select-batches source prepared table 9001 1 '(:index))
+                   (pg-error (condition) (pg-error-sqlstate condition))))))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'insert-tuple-with-unique)
+                     (lambda (target values &rest keys)
+                       (declare (ignore target keys))
+                       (push (aref values 0) writes)
+                       (ereport "23505" "fixture duplicate")))
+               (rove:ok (equal "23505"
+                               (insert-state "INSERT INTO dst SELECT generate_series(32767,32768)::smallint")))
+               (rove:ok (equal writes '(32767)))
+               (setf writes nil
+                     (symbol-function 'publish-indexed-insert-batch)
+                     (lambda (target relation xid indexes prepared scratch)
+                       (declare (ignore target relation xid indexes scratch))
+                       (push (length prepared) writes)
+                       (ereport "22003" "fixture failure after publisher entry")))
+               (rove:ok (equal "22003" (insert-state "INSERT INTO dst SELECT generate_series(1,150)")))
+               (rove:ok (equal writes '(64)))
+               (setf writes nil
+                     (symbol-function 'publish-indexed-insert-batch)
+                     (lambda (target relation xid indexes prepared scratch)
+                       (declare (ignore target relation xid indexes scratch))
+                       (push (length prepared) writes)
+                       nil))
+               (rove:ok (equal "23505" (insert-state "INSERT INTO dst SELECT generate_series(1,150)")))
+               (rove:ok (equal writes '(1 64))))
+          (setf (symbol-function 'publish-indexed-insert-batch) publish
+                (symbol-function 'insert-tuple-with-unique) insert)))))
+
 (rove:deftest combo-command-id-snapshot-boundaries
     (let* ((xid 987654321) (combo (make-combo-command-id xid 1 3))
                            (at-delete (make-snapshot-struct :xmin xid :xmax (1+ xid) :xip (list xid) :curcid 3))

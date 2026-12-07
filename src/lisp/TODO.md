@@ -3764,6 +3764,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   a nonmonotonic setup baseline without attributing the prior
   candidate's RSS increase to a specific cause. See
   `/var/tmp/pg-lisp-p12-setup-gc-peak-census.YT1Bgt/`.
+  A 96-run sweep compared 128, 256, 512 and 1,024 resident dirty
+  pages on fresh servers running the same saved image. At 1,024 pages,
+  50,000-row wide setup saved roughly 2% CPU but added 7.3–7.4 MiB
+  peak RSS. At 128 pages, 20,000-row wide setup saved 2.6 MiB peak
+  RSS but used 2.2–4.0% more CPU. At 50,000 rows and the same limit,
+  ASCII127 peak RSS fell 3.1 MiB and bytea127 rose 1.0 MiB.
+  The 256-page results were also mixed. All binary result checks
+  passed. The resident limit stays at 512 pages. See
+  `/var/tmp/pg-lisp-p12-dirty-resident-sweep.pnWxhN/`.
   The fixed 64-, 128-, and 256-row inline insert batch trial passed
   all 54 result checks. At 50,000 rows, 256 reduced integer setup
   CPU by 6.4–10.2%. ASCII127 and bytea127 setup allocated 4.65 and
@@ -12658,6 +12667,61 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            cursor and ASCII127 aggregate met both targets at each
            work_mem setting. Logs are under
            `/var/tmp/pg-lisp-p13-sort-vector-c-paired.9GYx6P/`.
+           A 48-run same-image test compared the default 512-page
+           clean cache with a 128-page limit. Both arms had zero
+           cached pages after population. After the measured client
+           phase, the default cached 222–271 pages for integer
+           cursors and the bytea aggregate, versus zero at the
+           smaller limit because those scans used private scratch.
+           Their client allocation fell 1.7–2.2 MiB with the lower
+           limit. Integer peak RSS stayed within 0.12 MiB across
+           limits, and the wide workloads had mixed results. The
+           default stays at 512 pages. All 24 pairs passed result
+           checks. See `/var/tmp/pg-lisp-p13-clean-page-cache-ab.dqgue5/`.
+           A generated INSERT SELECT prototype reused the indexed
+           VALUES publisher for independently generated rows. It
+           batched all 50,000 rows for both integer cases. Setup CPU
+           fell about 53% and allocation fell about 63 MiB. Paired
+           C checks preserved duplicate-key precedence over later
+           narrowing and zero-step errors, and savepoint rollback
+           restored the original rows after a 64-row publication.
+           Admitting folded constant assignments also batched all
+           ASCII127 rows and cut setup CPU 41–43%, but added about
+           139 MiB of allocation. In the ASCII allocation profile,
+           9,480 of 12,520 candidate samples were inside B-tree
+           branch descent, versus 21 of 5,977 in the scalar run.
+           The branch repeatedly read a spilled dirty page. These
+           experiments are under
+           `/var/tmp/pg-lisp-p13-indexed-select-batch-ab.kGUN29/`,
+           `/var/tmp/pg-lisp-p13-indexed-select-order.EvxeCf/`,
+           `/var/tmp/pg-lisp-p13-indexed-select-constant-ab.cbAI69/`
+           and `/var/tmp/pg-lisp-p13-indexed-select-alloc-profile.79lfkl/`.
+           Reusing the existing spilled-page read buffer for B-tree
+           branches fixed the allocation increase. In 72 warm runs,
+           the combined prototype cut setup CPU 52–55% and allocation
+           63–84 MiB across int4, int8 and ASCII127. Cold images
+           completed 108 result-checked runs against the prior Lisp
+           image and C, without ANALYZE. Setup CPU fell 49–54% and
+           allocation fell 63–84 MiB. Peak setup RSS fell about
+           1.4 MiB on int8, rose 2.2–2.5 MiB on int4, and rose
+           2.7–2.9 MiB on ASCII127. The latter increase did not
+           appear in the warm comparison. See
+           `/var/tmp/pg-lisp-p13-indexed-select-branch-scratch-ab.ZCechI/`
+           and `/var/tmp/pg-lisp-p13-indexed-select-cold.sRcl0c/`.
+           The production path accepts independent generated
+           sources, shares the existing uniqueness range proof
+           and uses scalar replay for rejected batches. The 2,183
+           Rove checks passed. C parity covered error order and
+           savepoint rollback. A separate low-dirty-limit fixture
+           published 6,000 rows, observed 10,502 spilled branch
+           reads, and verified the same TIDs through the primary
+           and expression indexes before and after immediate
+           restart. The 36 analyzed C pairs passed both work
+           memory settings, with client CPU at 1.61–2.88× C and
+           peak RSS at 1.95–4.02× C. See
+           `/var/tmp/pg-lisp-p13-indexed-select-production-order.UYXHEO/`,
+           `/var/tmp/pg-lisp-p13-indexed-select-branch-restart.vs7U3x/`
+           and `/var/tmp/pg-lisp-p13-indexed-select-analyzed.uYxt1a/`.
            At 64 KiB the Lisp servers peaked at 102.0–114.1 MiB
            during population. The client phase added 0.2–2.8 MiB.
            A subsequent 50,000-row population profile found the

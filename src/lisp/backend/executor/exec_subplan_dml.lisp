@@ -1089,7 +1089,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
                                while row collect row)
           for tids = (when (= (length prepared) (length chunk))
                        (if indexes
-                           (publish-indexed-literal-insert-batch table relfilenode xid indexes prepared)
+                           (publish-indexed-insert-batch table relfilenode xid indexes prepared)
                            (publish-inline-heap-insert-batch
                             table relfilenode xid
                             (if retain-values-p (mapcar #'second prepared) prepared))))
@@ -1174,16 +1174,29 @@ Generated input with no heap scan has no compressed datum origin to reuse."
          (every (lambda (target)
                   (let ((assignment (getf target :expr)))
                     (and (consp assignment) (eq (first assignment) :assignment)
-                         (consp (second assignment)) (eq (first (second assignment)) :col))))
+                         (consp (second assignment))
+                         (member (first (second assignment)) '(:col :const :parameter)))))
                 assignments)
          (inline-insert-select-plan-p (query-plan-physical source))
-         (inline-heap-insert-target-p prepared table xid))))
+         (inline-heap-insert-target-p prepared table xid (not (pg-class-toast table))))))
 
-(defun insert-inline-select-batches (source prepared table relfilenode xid)
-  "Publish owned inline tuples in bounded batches. Use scalar insertion for
-oversized rows and batches rejected before publication because an index is ready.
-Copy each batch into heap pages before reusing its tuple buffers."
+(defun insert-select-replayable-row-error-p (condition)
+  "Recognize the data and NOT NULL errors a generated source can raise late.
+The admitted producer has no storage reads or user-function calls. Cancellation
+and internal failures propagate immediately."
+  (and (literal-insert-replayable-error-p condition)
+       (let ((state (pg-error-sqlstate condition)))
+         (or (string= state "23502")
+             (and (>= (length state) 2)
+                  (string= state "22" :end1 2))))))
+
+(defun insert-inline-select-batches (source prepared table relfilenode xid &optional indexes)
+  "Publish bounded batches from an independent generated SELECT.
+Replay rejected batches in input order. A later source error must allow the
+pending prefix to report an earlier scalar error. The publisher copies tuple
+bytes before releasing the batch, so tuple buffers can be reused."
   (let* ((columns (pg-class-columns table))
+         (branch-scratch (and indexes (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
@@ -1205,13 +1218,22 @@ Copy each batch into heap pages before reusing its tuple buffers."
              (flush ()
                (when tuples
                  (check-for-interrupts)
-                 (detach-select-index-scans)
-                 (if (publish-inline-heap-insert-batch table relfilenode xid (nreverse tuples))
-                     (incf count pending)
-                     (progn
-                       (setf batching-p nil)
-                       (dolist (values (nreverse rows)) (insert-scalar values))))
-                 (setf tuples nil rows nil pending 0)))
+                 (let ((publish-tuples (nreverse tuples))
+                       (publish-rows (nreverse rows))
+                       (size pending))
+                   ;; A publisher error may follow writes. Only unpublished input can replay.
+                   (setf tuples nil rows nil pending 0)
+                   (if (if indexes
+                           (publish-indexed-insert-batch
+                            table relfilenode xid indexes
+                            (mapcar #'list publish-rows publish-tuples) branch-scratch)
+                           (progn
+                             (detach-select-index-scans)
+                             (publish-inline-heap-insert-batch table relfilenode xid publish-tuples)))
+                       (incf count size)
+                       (progn
+                         (setf batching-p nil)
+                         (dolist (values publish-rows) (insert-scalar values)))))))
              (append-row (expressions environment)
                (check-for-interrupts)
                (let ((values (map 'vector (lambda (expr) (eval-subquery-assignment expr environment))
@@ -1225,8 +1247,17 @@ Copy each batch into heap pages before reusing its tuple buffers."
                                                   (and (vectorp value)
                                                        (> (length value) +toast-tuple-target+))))
                                             values))
-                           (form-heap-tuple values columns xid 0 cid 0 0 nil layout
-                                            (svref tuple-buffers pending) text-scratch))))
+                           (flet ((form-tuple ()
+                                    (form-heap-tuple values columns xid 0 cid 0 0 nil layout
+                                                     (svref tuple-buffers pending) text-scratch)))
+                             (if indexes
+                                 (handler-case (form-tuple)
+                                   (pg-error (condition)
+                                     (unless (insert-select-replayable-row-error-p condition)
+                                       (error condition))
+                                     (fill (cdr layout) nil)
+                                     nil))
+                                 (form-tuple))))))
                    (if (and tuple (<= (length tuple) +toast-tuple-target+))
                        (progn
                          (setf (svref tuple-buffers pending) tuple)
@@ -1237,7 +1268,16 @@ Copy each batch into heap pages before reusing its tuple buffers."
                          (when tuple (fill (cdr layout) nil))
                          (flush)
                          (insert-scalar values)))))))
-      (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p nil)
+      (flet ((produce ()
+               (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p nil)))
+        (if indexes
+            (handler-case (produce)
+              (pg-error (condition)
+                (when (and tuples (insert-select-replayable-row-error-p condition))
+                  (dolist (values (nreverse rows))
+                    (insert-scalar values)))
+                (error condition)))
+            (produce)))
       (flush))
     count))
 
@@ -1336,9 +1376,11 @@ Copy each batch into heap pages before reusing its tuple buffers."
            ;; including when source and target are the same relation.
            (let ((source (getf prepared :insert-source-plan)))
              (if source
-                 (if (and (null child-probes) (inline-insert-select-p source prepared table xid))
-                     (incf count (insert-inline-select-batches source prepared table rel xid))
-                     (map-insert-select-rows source prepared rel #'insert-row))
+                 (multiple-value-bind (batchable-p indexes)
+                     (and (null child-probes) (inline-insert-select-p source prepared table xid))
+                   (if batchable-p
+                       (incf count (insert-inline-select-batches source prepared table rel xid indexes))
+                       (map-insert-select-rows source prepared rel #'insert-row)))
                  (let ((*datum-origin-capture* t))
                    (multiple-value-bind (batchable-p indexes)
                        (literal-heap-insert-p prepared table xid (null child-probes))

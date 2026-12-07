@@ -1236,9 +1236,9 @@ Return NIL without changing PAGE when the general rebuild or split is needed."
       (ereport "XX000" "index page ~a is missing" block))
     (btree-page-entries page t)))
 
-(defun btree-insert-branch-child (relfilenode block key)
+(defun btree-insert-branch-child (relfilenode block key &optional scratch)
   "Return the matching downlink and whether it is the last child on the page."
-  (with-buf-read-page (page relfilenode block)
+  (with-buf-read-page (page relfilenode block :main scratch)
     (unless page
       (ereport "XX000" "index page ~a is missing" block))
     (let* ((count (page-lp-count page))
@@ -1454,7 +1454,7 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
   (<= (+ +size-of-item-id+ (maxalign (+ 8 (length (btree-pack-key key)))))
       (- +blcksz+ +size-of-page-header+)))
 
-(defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p)
+(defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p &optional branch-scratch)
   "Return (values split-p separator new-block).
 RIGHTMOST-P means descent used the last child of every ancestor."
   (if (zerop level)
@@ -1497,10 +1497,10 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                 (multiple-value-bind (old-entries new-entries)
                     (btree-split-entries all nil rightmost-append-p)
                   (btree-stage-split relfilenode block old-entries new-entries nil))))))
-      (multiple-value-bind (child last-child-p) (btree-insert-branch-child relfilenode block key)
+      (multiple-value-bind (child last-child-p) (btree-insert-branch-child relfilenode block key branch-scratch)
         (multiple-value-bind (split-p sep new-block)
             (btree-insert-rec relfilenode (1- level) child
-                              key tid-block tid-off (and rightmost-p last-child-p))
+                              key tid-block tid-off (and rightmost-p last-child-p) branch-scratch)
           (if (not split-p)
               (values nil nil nil)
               ;; The relation lock protects this parent through the split.
@@ -1519,9 +1519,10 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                         (btree-split-entries all t)
                       (btree-stage-split relfilenode block old-entries new-entries t)))))))))
 
-(defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf)
+(defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf branch-scratch)
   "Insert under the caller's writer lock.
-CHECKED-LEAF must come from an equality probe for KEY under the same uninterrupted writer lock."
+CHECKED-LEAF must come from an equality probe for KEY under the same uninterrupted writer lock.
+BRANCH-SCRATCH belongs to the writer and is reused only after a branch read has released its handle."
   (with-wal-page-batch
     (unless (and checked-leaf
                  (let ((page (buf-read relfilenode checked-leaf)))
@@ -1529,7 +1530,7 @@ CHECKED-LEAF must come from an equality probe for KEY under the same uninterrupt
                                                      key tid-block tid-off))))
       (multiple-value-bind (level root) (btree-read-meta relfilenode)
         (multiple-value-bind (split-p sep new-block)
-            (btree-insert-rec relfilenode level root key tid-block tid-off t)
+            (btree-insert-rec relfilenode level root key tid-block tid-off t branch-scratch)
           (when split-p
             (wal-mark-btree-split)
             (let ((old-root root))

@@ -187,7 +187,7 @@ A stored predicate could call SQL or observe the order of row publication."
        (not (string= (pg-error-sqlstate condition) "57014"))))
 
 
-(defun prepare-literal-insert-index-keys (table indexes prepared)
+(defun prepare-insert-batch-index-keys (table indexes prepared)
   "Prepare all keys before heap writes. Return NIL to replay a rejected chunk."
   (handler-case
       (loop for (row) in prepared
@@ -196,7 +196,7 @@ A stored predicate could call SQL or observe the order of row publication."
                           for key = (index-storage-key index table values)
                           do (when (or (btree-storage-key-p key)
                                        (not (btree-singleton-entry-fits-p key)))
-                               (return-from prepare-literal-insert-index-keys nil))
+                               (return-from prepare-insert-batch-index-keys nil))
                           collect (cons key (index-key-requires-uniqueness-check-p index values))))
     (pg-error (condition)
       (unless (literal-insert-replayable-error-p condition)
@@ -224,11 +224,11 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
                (make-btree-scan-bound :prefix last)))))))
 
 
-(defun publish-indexed-literal-insert-batch (table relfilenode xid indexes prepared)
+(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &optional branch-scratch)
   "Publish a heap batch and its index entries in input order under the writer locks.
 The range check runs before any write. The scalar replay may wait only after
 the locks held here have been released."
-  (let ((keys (prepare-literal-insert-index-keys table indexes prepared))
+  (let ((keys (prepare-insert-batch-index-keys table indexes prepared))
         (*relation-acquisition-deadlock-check-at* :unarmed))
     (when keys
       (detach-select-index-scans)
@@ -244,7 +244,7 @@ the locks held here have been released."
               (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
                 (loop for (block . offset) in tids for row-keys in keys
                       do (loop for index in indexes for (key) in row-keys
-                               do (btree-insert-unlocked (pg-index-relfilenode index) key block offset)))
+                               do (btree-insert-unlocked (pg-index-relfilenode index) key block offset nil branch-scratch)))
                 tids))))))))
 
 (defun exec-insert (stream ast)
