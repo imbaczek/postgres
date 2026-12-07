@@ -9476,6 +9476,32 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      The trial stayed out of production. See
      `/var/tmp/pg-lisp-p13-inline-page-visibility-word.SEjdJc/`.
 
+     Unbounded x86-64 range cursors now decode up to 32 plain
+     singleton TIDs under one pin. Posting lists, segmented entries,
+     dead slots and malformed entries use the scalar path at the next
+     pull. The refill stores only packed TIDs and advances the frame
+     as each is consumed, so a detached clone starts at the unread
+     slot without retaining the original leaf. In same-image
+     prototype comparisons, indexed single and shared bytea used
+     23.6% and 19.0% less client CPU. Indexed int4, int8 and UTF-8
+     text used 11.0–18.4% less across both budgets. Indexed ASCII127
+     changed by −6.1% and +0.2%, and bytea127 used 1.7–4.9% less.
+     Allocation was effectively flat and paired peak RSS usually
+     increased. All completed pairs passed exact-result checks.
+     See `/var/tmp/pg-lisp-p13-live-leaf-refill-ab.hTbVJ9/`,
+     `/var/tmp/pg-lisp-p13-live-leaf-refill-indexed-holdouts.t0fvJA/`,
+     `/var/tmp/pg-lisp-p13-live-leaf-refill-wide-holdouts.CMNQ3I/`
+     and `/var/tmp/pg-lisp-p13-live-leaf-refill-bytea127-holdout.HhE1xq/`.
+     The page-free puller passed all 2,214 Rove tests, the
+     100,000-row range and writer probes, portal lifecycle and
+     DML restart. All 60 paired C comparisons passed exact results
+     at 50,000 rows. Indexed ordered bytea measured 2.58–2.59× C
+     CPU and shared ordered bytea measured 2.29–2.42×. Eleven of
+     twelve groups met the CPU target. The int4 cursor at 4 MiB
+     used 3.06× C. Only the two interleaved ASCII127 groups met the
+     peak RSS target. See
+     `/var/tmp/pg-lisp-p13-leaf-batch-final.XrvAwW/`.
+
      At `078a314dae7`, the five default client workloads passed 50
      cold pairs against C at 64 KiB and 4 MiB. Indexed ordered bytea
      used 3.10× and 3.12× C CPU. The other eight medians met the

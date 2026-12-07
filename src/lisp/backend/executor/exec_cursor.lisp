@@ -665,6 +665,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
         (chunk-reader nil)
         (tid-row (make-array 2))
         (tid-scratch (cons nil nil))
+        (pull-tid #'select-index-cursor-next-tid)
         (started-p nil))
     (make-sql-iterator
      (lambda ()
@@ -685,6 +686,12 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                         (setf scan (make-select-index-scan
                                     :cursor (open-select-index-cursor-unlocked node key)
                                     :lease lease :borrowed-lease-p t))
+                        #+x86-64
+                        (let ((cursor (select-index-scan-cursor scan)))
+                          (when (and (btree-scan-cursor-p cursor)
+                                     (null (btree-scan-cursor-lower cursor))
+                                     (null (btree-scan-cursor-upper cursor)))
+                            (setf pull-tid (make-btree-plain-leaf-tid-puller))))
                         (push scan *select-index-scans*))))
                    ;; A prior park may have released the surrounding group.
                    ;; A temporary repair group cannot lend a cursor across pulls.
@@ -710,9 +717,8 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                  (progn
                    (unless (btree-read-lease-active-p (select-index-scan-lease scan))
                      (error "iterator index scan outlived its group lease"))
-                   (let ((tid (select-index-cursor-next-tid (select-index-scan-cursor scan)
-                                                            (select-index-scan-leaf-scratch scan)
-                                                            tid-scratch)))
+                   (let ((tid (funcall pull-tid (select-index-scan-cursor scan)
+                                       (select-index-scan-leaf-scratch scan) tid-scratch)))
                      (if tid
                          (progn
                            (setf (svref tid-row 0) (car tid) (svref tid-row 1) (cdr tid))

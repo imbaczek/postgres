@@ -701,11 +701,17 @@ duplicates on either side of an equal separator."
 
 (declaim (inline btree-leaf-item-shape))
 
+(declaim (inline btree-leaf-item-fits-p))
+
+(defun btree-leaf-item-fits-p (upper start size page-size)
+  "Check that the leaf item can contain a key header and one complete TID."
+  (and (>= size 8) (<= upper start (+ start size) page-size)))
+
 (defun btree-leaf-item-shape (page start size)
   "Return the key field, TID count and key end of a legacy singleton or posting.
 The posting flag occupies bit 14, which cannot occur in a valid legacy
 key length on an 8 KiB page. Bit 15 still marks a segmented key."
-  (unless (and (>= size 8) (<= (page-upper page) start (+ start size) (length page)))
+  (unless (btree-leaf-item-fits-p (page-upper page) start size (length page))
     (ereport "XX001" "invalid index leaf entry"))
   (let* ((field (page-u16 page start))
          (key-field (logandc2 field +btree-posting-flag+))
@@ -812,6 +818,78 @@ before reusing the cell."
                               (setf (btree-scan-frame-posting-position frame) next
                                     (btree-scan-frame-posting-remaining frame) remaining))
                             (return tid)))))))))
+
+#+x86-64
+(defun btree-refill-plain-leaf-tids (page output position end step)
+  "Decode a bounded run of singleton TIDs from an immutable leaf image.
+Stop before a hole, invalid extent, segmented key, or posting so the scalar
+reader handles that position at the next pull. Pin once to read the adjacent
+line pointers and TIDs without pinning each field separately."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (simple-array (unsigned-byte 64) (*)) output)
+           (type fixnum position end)
+           (type (member -1 1) step)
+           (optimize (speed 3)))
+  (let ((upper (the (unsigned-byte 16) (page-upper page)))
+        (page-size (length page))
+        (slots (the fixnum (page-lp-count page)))
+        (used 0))
+    (unless (and (<= 1 position slots) (<= 1 end slots)
+                 (<= (+ +size-of-page-header+ (* slots +size-of-item-id+)) page-size))
+      (return-from btree-refill-plain-leaf-tids 0))
+    (sb-sys:with-pinned-objects (page)
+      (let ((sap (sb-sys:vector-sap page)))
+        (loop while (and (< used (length output))
+                         (if (plusp step) (<= position end) (>= position end)))
+              for lp-offset of-type fixnum =
+                                           (+ +size-of-page-header+ (* (1- position) +size-of-item-id+))
+              do (multiple-value-bind (start flags size)
+                     (decode-page-line-pointer (sb-sys:sap-ref-32 sap lp-offset))
+                   (let ((item-end (+ start size)))
+                     ;; A plain singleton stores a two-byte key length, key, and six-byte TID.
+                     (unless (and (= flags +lp-normal+)
+                                  (btree-leaf-item-fits-p upper start size page-size)
+                                  (= (sb-sys:sap-ref-16 sap start) (- size 8)))
+                       (return))
+                     (let ((tid (- item-end 6)))
+                       (setf (aref output used)
+                             (logior (sb-sys:sap-ref-32 sap tid)
+                                     (ash (sb-sys:sap-ref-16 sap (+ tid 4)) 32))))
+                     (incf used)))
+                 (incf position step))))
+    used))
+
+#+x86-64
+(defun make-btree-plain-leaf-tid-puller ()
+  "Cache decoded TIDs for one unbounded cursor, advancing only when consumed.
+A detached clone reads from the ordinary frame position and never shares the
+refill buffer. The buffer only contains packed TIDs and does not retain pages."
+  (let ((buffer nil)
+        (next 0)
+        (end 0))
+    (lambda (cursor leaf-scratch tid-scratch)
+      (block next-tid
+        (let ((frame (car (btree-scan-cursor-stack cursor))))
+          (when (and frame (zerop (btree-scan-frame-level frame))
+                     (zerop (btree-scan-frame-posting-remaining frame)))
+            (let ((position (btree-scan-frame-next frame))
+                  (step (btree-scan-cursor-step cursor)))
+              (when (= next end)
+                (let ((last (btree-scan-frame-end frame))
+                      (page (btree-scan-frame-page frame)))
+                  (when (and (if (plusp step) (<= position last) (>= position last))
+                             (typep page '(simple-array (unsigned-byte 8) (*))))
+                    (unless buffer (setf buffer (make-array 32 :element-type '(unsigned-byte 64))))
+                    (setf next 0
+                          end (btree-refill-plain-leaf-tids page buffer position last step)))))
+              (when (< next end)
+                (let ((value (aref buffer next)))
+                  (incf next)
+                  (incf (btree-scan-frame-next frame) step)
+                  (setf (car tid-scratch) (ldb (byte 32 0) value)
+                        (cdr tid-scratch) (ldb (byte 16 32) value))
+                  (return-from next-tid tid-scratch))))))
+        (btree-scan-next-tid cursor leaf-scratch tid-scratch)))))
 
 (defun btree-scan-empty-p (lower upper)
   "Detect crossing endpoints, taking inclusive suffixes into account."
@@ -1253,8 +1331,8 @@ Include alignment and line pointers in either case. Signal 54000 if no split fit
 The pinned path shares the portable bounds checks across direct word loads."
   (let ((upper (page-upper page)))
     (macrolet ((valid-item-p (upper start flags len read-field)
-                 `(and (= ,flags +lp-normal+) (>= ,len 8)
-                       (<= ,upper ,start (+ ,start ,len) +blcksz+)
+                 `(and (= ,flags +lp-normal+)
+                       (btree-leaf-item-fits-p ,upper ,start ,len +blcksz+)
                        (let ((field ,read-field))
                          (cond ((logbitp 15 field) nil)
                                ((logbitp 14 field)

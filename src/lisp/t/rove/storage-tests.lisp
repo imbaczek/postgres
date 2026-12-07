@@ -187,6 +187,63 @@
            (setf (symbol-function 'btree-read-meta) read-meta)
            (smgr-close-all))))))
 
+#+x86-64
+(rove:deftest plain-leaf-refill-preserves-cursor-position
+    (let ((page (page-init))
+          (item (make-array 12 :element-type '(unsigned-byte 8) :initial-element 0))
+          (posting (make-array 18 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (page-set-u16 item 0 4)
+      (dotimes (index 40)
+        (page-set-u32 item 6 (+ 70000 index))
+        (page-set-u16 item 10 (1+ index))
+        (assert (page-add-item page item)))
+      (page-set-u16 posting 0 (logior +btree-posting-flag+ 4))
+      (page-set-u32 posting 6 81000)
+      (page-set-u16 posting 10 101)
+      (page-set-u32 posting 12 81001)
+      (page-set-u16 posting 16 102)
+      (assert (page-add-item page posting :offset-number 7))
+      (page-mark-dead page 8)
+      (labels ((open-cursor (step)
+                 (let ((slots (page-lp-count page)))
+                   (make-btree-scan-cursor
+                    :step step
+                    :stack (list (make-btree-scan-frame :level 0 :page page
+                                                        :next (if (plusp step) 1 slots)
+                                                        :end (if (plusp step) slots 1))))))
+               (read-scalar (cursor)
+                 (loop for tid = (btree-scan-next-tid cursor) while tid collect tid)))
+        (dolist (step '(1 -1))
+          (let ((scalar (open-cursor step))
+                (trial (open-cursor step))
+                (pull (make-btree-plain-leaf-tid-puller))
+                (scratch (cons nil nil))
+                (packed (make-array 32 :element-type '(unsigned-byte 64))))
+            (let* ((frame (car (btree-scan-cursor-stack trial)))
+                   (first (btree-scan-frame-next frame))
+                   (last (btree-scan-frame-end frame)))
+              (rove:ok (= (btree-refill-plain-leaf-tids page packed first last step)
+                          (if (plusp step) 6 32)))
+              (rove:ok (= (ldb (byte 32 0) (aref packed 0))
+                          (if (plusp step) 70000 70039))))
+            (dotimes (index 4)
+              (rove:ok (equal (btree-scan-next-tid scalar) (funcall pull trial nil scratch))))
+            (let ((expected (read-scalar scalar)))
+              (rove:ok (= (length expected) 37))
+              (rove:ok (equal expected (read-scalar (clone-select-index-cursor trial))))
+              (rove:ok (equal expected
+                              (loop for tid = (funcall pull trial nil scratch)
+                                    while tid collect (cons (car tid) (cdr tid))))))))
+        (page-set-lp page 3 (1- (length page)) +lp-normal+ 12)
+        (let ((cursor (open-cursor 1))
+              (pull (make-btree-plain-leaf-tid-puller))
+              (scratch (cons nil nil)))
+          (rove:ok (equal (funcall pull cursor nil scratch) '(70000 . 1)))
+          (rove:ok (equal (funcall pull cursor nil scratch) '(70001 . 2)))
+          (rove:ok (equal (handler-case (funcall pull cursor nil scratch)
+                            (pg-error (condition) (pg-error-sqlstate condition)))
+                          "XX001"))))))
+
 (rove:deftest right-edge-proof-respects-inclusive-prefix-bounds
     (call-with-wal-scan-test-files
      nil 0
