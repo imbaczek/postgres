@@ -2551,6 +2551,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     2% in CPU and 0.12 MiB in peak RSS with flat allocation.
     Composite cases still used 5.47–7.48× C CPU and 3.70–4.92× peak
     RSS. See `/var/tmp/pg-lisp-p12-fixed-record-spool-qualified-cold.BgFSKS/`.
+    After descriptor deduplication, allocation profiles attributed 72%
+    of int4 and 92% of ASCII127 samples inclusively to the generic
+    FROM set-returning projection. A REPL trial reused the existing
+    scalar FROM shortcut for fixed records when the projection
+    selected every field in order. All 12 pairs returned the same
+    binary rows and the candidate took the shortcut in every run.
+    CPU fell 5–21%, allocation fell 2.1–2.2 MiB, and integer peak RSS
+    fell about 2 MiB. ASCII127 peaks varied by at most 0.2 MiB.
+    See `/var/tmp/pg-lisp-p12-return-query-table-fixed-record-profile.6tUuPz/`
+    and `/var/tmp/pg-lisp-p12-return-query-record-projection-retry.1G5pbn/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
