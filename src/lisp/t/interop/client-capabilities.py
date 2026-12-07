@@ -2744,6 +2744,10 @@ def verify_plpgsql_return_query_explain(cursor):
         ("timing_dynamic", "EXECUTE 'EXPLAIN (TIMING ON) SELECT 1'", "STABLE", "0A000"),
         ("timing_volatile", "EXPLAIN (TIMING ON) SELECT 1", "VOLATILE", "22023"),
         ("timing_missing", "EXPLAIN (TIMING ON) SELECT * FROM p12_explain_missing", "STABLE", "42P01"),
+        ("window_static", "EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)", "STABLE", "0A000"),
+        ("window_dynamic", "EXECUTE 'EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)'", "STABLE", "0A000"),
+        ("window_volatile", "EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)", "VOLATILE", "22012"),
+        ("window_missing", "EXPLAIN SELECT row_number() OVER (ORDER BY p12_missing_key)", "STABLE", "42703"),
     ):
         cursor.execute(f"""
             CREATE FUNCTION p12_explain_precedence_{suffix}() RETURNS SETOF text
@@ -2782,6 +2786,8 @@ def verify_plpgsql_return_query_explain(cursor):
                     cursor.execute(f"SELECT * FROM p12_explain_bootstrap_{suffix}()")
             except psycopg.Error as error:
                 assert error.sqlstate == state
+                if state == "0A000":
+                    assert error.diag.message_primary == "EXPLAIN is not allowed in a non-volatile function"
             else:
                 raise AssertionError(f"EXPLAIN bootstrap {suffix} should report {state}")
 

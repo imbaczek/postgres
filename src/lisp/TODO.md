@@ -2484,7 +2484,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     Ordinary EXPLAIN retains its parser-time validation. In read-only
     routines, SELECT analysis resolves bootstrap replacements.
     The volatility check rejects EXPLAIN before their bodies are
-    planned. Constant window sort keys can still fold during analysis.
+    planned. Constant window sort keys are also left unevaluated in
+    this path after their names and types are checked. Paired client
+    traces cover static and dynamic 0A000, volatile 22012, and an
+    undefined window key reporting 42703 before the volatility check.
+    See `/var/tmp/pg-lisp-p12-window-explain.F1zu3B/`.
     Paired client traces for the bootstrap replacement cover static
     and dynamic 0A000, volatile 22012, and nested 42P01. See
     `/var/tmp/pg-lisp-p12-bootstrap-explain.mq1mdu/`,

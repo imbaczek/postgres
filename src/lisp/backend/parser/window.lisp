@@ -128,7 +128,7 @@
          ((:const :bool) t)
          (:binop
           (let ((left (third expression)) (right (fourth expression))
-                (numeric-types '(:int2 :int4 :int8 :float4 :float8 :numeric)))
+                                          (numeric-types '(:int2 :int4 :int8 :float4 :float8 :numeric)))
             (and (or (not immutable-p)
                      (and (member (expr-type left) numeric-types)
                           (member (expr-type right) numeric-types)))
@@ -142,8 +142,13 @@
                  (window-constant-expression-p source immutable-p))))
          (otherwise nil))))
 
+(defvar *select-analysis-only-p* nil
+  "Suppress planning work done during SELECT analysis when the caller will reject execution.")
+
 (defun fold-window-key-constant (expression &optional immutable-p)
-  (if (and (not *cte-definition-analysis-p*) (window-constant-expression-p expression immutable-p))
+  (if (and (not *select-analysis-only-p*)
+           (not *cte-definition-analysis-p*)
+           (window-constant-expression-p expression immutable-p))
       (inherit-expression-collation
        (list :const (eval-expr expression #()) :type (expr-type expression)
              :typmod (expr-typmod expression))
@@ -316,7 +321,7 @@
            (if selected analyzed-arguments
                (analyze-catalog-call-inputs
                 inputs scope :defer-untyped-p t
-                :before-named-validation (lambda () (analyze-aggregate-filter call scope))))))
+                             :before-named-validation (lambda () (analyze-aggregate-filter call scope))))))
     (prog1
         (cond
           (selected
@@ -325,7 +330,7 @@
                                                  :require-over require-over :unresolved unresolved))
           ((string= name "ntile")
            (diagnose-window-positional-signature qualified-name inputs arguments '(:int4) scope
-                                                :require-over require-over))
+                                                 :require-over require-over))
           ((member name '("lead" "lag") :test #'string=)
            (diagnose-window-positional-signature
             qualified-name inputs arguments
@@ -356,7 +361,7 @@
   "Prepare function inputs and FILTER for the window executor."
   (flet ((window-inputs ()
            (validate-native-window-signature call scope :selected selected
-                                             :analyzed-arguments arguments :unresolved unresolved)))
+                                                        :analyzed-arguments arguments :unresolved unresolved)))
     (let ((input nil) (type :int8))
       (case kind
         ((:percent-rank :cume-dist)
@@ -445,7 +450,7 @@
     (let* ((filter (or analyzed-filter (unless selected (analyze-aggregate-filter call scope))))
            (null-treatment (getf (cdddr call) :null-treatment))
            (native-oid (record-aggregate-window-call call kind input nil
-                                                    (when selected (native-implementation-oid selected))))
+                                                     (when selected (native-implementation-oid selected))))
            (arguments (aggregate-window-call-arguments kind input))
            (raw-spec (progn
                        (when (some #'local-window-reference-p arguments)
@@ -459,7 +464,7 @@
                               (when argument-order (list :argument-order argument-order))))
            (key (subquery-semantic-key descriptor))
            (existing (unless (or (some #'analyzed-expression-volatile-p arguments)
-                               (analyzed-expression-volatile-p filter))
+                                 (analyzed-expression-volatile-p filter))
                        (position-if (lambda (other)
                                       (analyzed-expression-identical-p descriptor other))
                                     *select-window-functions*)))
@@ -475,7 +480,7 @@
   (let (named-windows
         (*window-analysis-targets*
           (append targets (mapcar (lambda (item) (list :expr (car item))) order)
-                          (mapcar (lambda (key) (list :expr key)) group-keys))))
+                  (mapcar (lambda (key) (list :expr key)) group-keys))))
     ;; Named definitions are first in C's p_windowdefs, even when unused.
     (multiple-value-bind (definitions declarations) (analyze-named-windows *select-named-windows* scope)
       (setf named-windows declarations)
@@ -488,7 +493,7 @@
                          (getf descriptor :order) (getf spec :order)
                          (getf descriptor :frame) (getf spec :frame)
                          (getf descriptor :window-parent) (when (and (listp raw) (getf raw :reference))
-                           (position (getf raw :reference) *select-named-windows* :key #'car :test #'string=))
+                                                            (position (getf raw :reference) *select-named-windows* :key #'car :test #'string=))
                          (getf descriptor :window-local-order-p) (and (listp raw) (not (null (getf raw :order))))
                          (getf descriptor :named-clause-index)
                          (when (stringp raw)
@@ -514,8 +519,8 @@
 (defun map-window-row-expressions (function descriptor)
   "Rewrite expressions evaluated against partition rows. RANGE offsets are evaluated separately."
   (setf (getf descriptor :input) (if (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value))
-                                  (mapcar function (getf descriptor :input))
-                                  (funcall function (getf descriptor :input)))
+                                     (mapcar function (getf descriptor :input))
+                                     (funcall function (getf descriptor :input)))
         (getf descriptor :partition) (mapcar function (getf descriptor :partition))
         (getf descriptor :order) (mapcar (lambda (item) (cons (funcall function (car item)) (cdr item)))
                                          (getf descriptor :order)))
@@ -602,7 +607,7 @@
             (stable-sort keys #'< :key
                          (lambda (key)
                            (or (position key targets :key (lambda (item) (getf item :expr))
-                                                      :test #'analyzed-expression-identical-p)
+                                                     :test #'analyzed-expression-identical-p)
                                unselected)))))
     (labels ((key-reference (expression)
                (let ((position (position expression keys :test #'analyzed-expression-identical-p)))
