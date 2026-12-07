@@ -62,6 +62,7 @@
            (original-insert (symbol-function 'insert-tuple-with-unique))
            (batch-sizes nil)
            (first-tuple nil)
+           (first-scratch nil)
            (writes nil))
       (setf (gethash "postgres" (catalog-databases *catalog*)) database
             (gethash "dst" (database-tables database)) table)
@@ -71,20 +72,24 @@
         (unwind-protect
              (progn
                (setf (symbol-function 'publish-inline-heap-insert-batch)
-                     (lambda (target relation xid tuples)
+                     (lambda (target relation xid tuples &key (return-tids-p t) compaction-scratch-cell)
                        (declare (ignore target relation xid))
                        (rove:ok (null *datum-origin-capture*))
+                       (rove:ok (not return-tids-p))
                        (let ((first-batch-p (null batch-sizes)))
                          (push (length tuples) batch-sizes)
                          ;; Reject the second batch before publishing any of it.
                          (if first-batch-p
                              (progn
-                               (setf first-tuple (first tuples))
+                               (rove:ok (equal compaction-scratch-cell '(nil)))
+                               (setf first-tuple (first tuples)
+                                     first-scratch compaction-scratch-cell)
                                (dolist (tuple tuples)
                                  (push (aref (deform-heap-tuple tuple columns :metadata :none) 0) writes))
                                t)
                              (progn
                                (rove:ok (eq first-tuple (first tuples)))
+                               (rove:ok (eq first-scratch compaction-scratch-cell))
                                nil)))))
                (setf (symbol-function 'insert-tuple-with-unique)
                      (lambda (target values &rest keys)

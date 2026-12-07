@@ -277,10 +277,13 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
           (locally (declare (optimize (speed 3))) (compact page new))
           (compact page new)))))
 
-(defun page-ensure-space (page extra aligned)
+(defun page-ensure-space (page extra aligned &optional compaction-scratch-cell)
   (when (>= (page-free-space page) (+ extra aligned))
     (return-from page-ensure-space t))
-  (page-compact page)
+  (page-compact page
+                (when compaction-scratch-cell
+                  (or (car compaction-scratch-cell)
+                      (setf (car compaction-scratch-cell) (make-page)))))
   (>= (page-free-space page) (+ extra aligned)))
 
 (defun page-first-unused-slot (page &optional (start-slot 1))
@@ -307,8 +310,8 @@ Return NIL when no slot remains, including when START-SLOT is past the end."
           (scan page)))))
 
 (defun page-add-item (page data &key allow-reuse offset-number
-                                     (start 0 start-p) (end (length data) end-p)
-                                     (reuse-start-slot 1))
+                                  (start 0 start-p) (end (length data) end-p)
+                                  (reuse-start-slot 1) compaction-scratch-cell)
   "Copy the span of DATA from START to END into PAGE and return its 1-based line pointer.
 Return NIL if there is no room or OFFSET-NUMBER is outside the insertion range.
 An explicit OFFSET-NUMBER inserts a pointer and shifts subsequent pointers,
@@ -317,7 +320,9 @@ When the offset is omitted and ALLOW-REUSE is true, LP_UNUSED slots may be
 recycled. LP_DEAD slots remain unavailable until VACUUM has removed every
 index entry that can reference them and changed them to LP_UNUSED.
 A caller can advance REUSE-START-SLOT after consuming the earliest free slot
-on a private page. The second value indicates whether the slot was recycled."
+on a private page. The car of COMPACTION-SCRATCH-CELL holds a separate private
+page allocated on demand.
+The second value indicates whether the slot was recycled."
   (when (or start-p end-p)
     (unless (and (integerp start) (integerp end) (<= 0 start end (length data)))
       (error "invalid page item span [~s, ~s)" start end)))
@@ -332,7 +337,7 @@ on a private page. The second value indicates whether the slot was recycled."
       (allow-reuse
        (setf slot (page-first-unused-slot page reuse-start-slot)
              reused-p (not (null slot)))))
-    (unless (page-ensure-space page (if slot 0 +size-of-item-id+) aligned)
+    (unless (page-ensure-space page (if slot 0 +size-of-item-id+) aligned compaction-scratch-cell)
       (return-from page-add-item nil))
     (unless slot
       (setf slot (or offset-number (1+ (page-lp-count page))))

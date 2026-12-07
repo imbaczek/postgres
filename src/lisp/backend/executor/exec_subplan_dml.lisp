@@ -1080,12 +1080,13 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
         (error condition))
       nil)))
 
-(defun publish-inline-heap-insert-batch (table relfilenode xid tuples)
+(defun publish-inline-heap-insert-batch (table relfilenode xid tuples &key (return-tids-p t) compaction-scratch-cell)
   "Publish TUPLES while the target remains current and has no ready indexes."
   (with-write-lock
     (ensure-current-table table)
     (unless (table-indexes table nil #'pg-index-ready-p)
-      (heapam-insert-formed-tuples relfilenode tuples xid))))
+      (heapam-insert-formed-tuples relfilenode tuples xid :return-tids-p return-tids-p
+                                                          :compaction-scratch-cell compaction-scratch-cell))))
 
 (defun insert-literal-heap-batches (table relfilenode xid columns rows scalar inserted retain-values-p &optional indexes)
   "Write bounded literal batches, using SCALAR for any chunk that cannot batch.
@@ -1232,6 +1233,7 @@ bytes before releasing the batch, so tuple buffers can be reused."
                                    columns)
                          (make-array width :initial-element nil)))
          (batch-size 64)
+         (compaction-scratch-cell (unless indexes (list nil)))
          (tuple-buffers (make-array batch-size :initial-element nil))
          (tuples nil)
          (rows nil)
@@ -1257,7 +1259,9 @@ bytes before releasing the batch, so tuple buffers can be reused."
                             :branch-scratch branch-scratch :inline-toast-p t)
                            (progn
                              (detach-select-index-scans)
-                             (publish-inline-heap-insert-batch table relfilenode xid publish-tuples)))
+                             (publish-inline-heap-insert-batch
+                              table relfilenode xid publish-tuples :return-tids-p nil
+                              :compaction-scratch-cell compaction-scratch-cell)))
                        (incf count size)
                        (progn
                          (setf batching-p nil)

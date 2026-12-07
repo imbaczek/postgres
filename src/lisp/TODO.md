@@ -2967,6 +2967,32 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT. The saved image explains most of the idle floor, and
   anonymous mappings explain most of the population growth.
   See `/var/tmp/pg-lisp-p12-routine-spool-rss-maps.Mn15ew/`.
+  An isolated INSERT SELECT profile kept row verification outside
+  the sampled interval. Heap batch insertion appeared in
+  32.8–73.7% of allocation samples across five inputs. Generated
+  unindexed batches now reuse one private page for compaction and
+  skip constructing tuple IDs that have no consumer. In 60 warm
+  trios, scratch alone saved 0.65–2.40 MiB per 20,000 rows. The
+  combined trial saved 1.25–3.01 MiB and paired CPU medians ranged
+  from 9.7% lower to 2.1% higher. In 21 cold trios the combined
+  trial saved 1.27–2.95 MiB in every case and used 2.62–3.84× C
+  CPU and 3.46–4.53× C peak RSS. Peak RSS fell by about 10 MiB
+  on ASCII127 and bytea127, and rose by 0.62–2.90 MiB on the
+  two- and three-byte Unicode cases. All row checks matched.
+  See `/var/tmp/pg-lisp-p12-routine-population-isolated.0AaqVO/`,
+  `/var/tmp/pg-lisp-p12-population-compaction-scratch-warm.u4vIdE/`
+  and `/var/tmp/pg-lisp-p12-population-compaction-scratch-cold.7OqFhH/`.
+  The final workspace allocates on first compaction, so short
+  batches leave it empty. Its fresh cold run saved 1.26–2.95 MiB
+  in every case. CPU fell 1.7–16.2% in six cases and rose 8.6%
+  for two-byte Unicode. Peak RSS fell up to 11.42 MiB and rose
+  by 0.96–3.05 MiB for two- and three-byte Unicode. See
+  `/var/tmp/pg-lisp-p12-population-lazy-compaction-cold.jAIQEt/`.
+  Paired generated refill, savepoint rollback and literal foreign-key
+  checks passed, including a Lisp immediate restart. The lazy
+  workspace also passed direct tests with fragmented pages,
+  unchanged line pointers and an oversized-row error after a
+  published prefix.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians

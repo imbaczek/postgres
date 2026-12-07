@@ -992,10 +992,11 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
         (publish)))
   (mark-dirty relfilenode))
 
-(defun heap-page-add-tuple (page tuple block allow-reuse &optional (reuse-start-slot 1))
+(defun heap-page-add-tuple (page tuple block allow-reuse &optional (reuse-start-slot 1) compaction-scratch-cell)
   "Add TUPLE and associate its header with the stable line pointer."
   (multiple-value-bind (offnum reused-p)
-      (page-add-item page tuple :allow-reuse allow-reuse :reuse-start-slot reuse-start-slot)
+      (page-add-item page tuple :allow-reuse allow-reuse :reuse-start-slot reuse-start-slot
+                                :compaction-scratch-cell compaction-scratch-cell)
     (when offnum
       (let ((offset (page-get-lp page offnum)))
         (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
@@ -1036,13 +1037,15 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
           (ereport "54000" "row is too large for a heap page"))
         (values block offnum)))))
 
-(defun heapam-insert-formed-tuples (relfilenode tuples xmin)
+(defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell)
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
+When RETURN-TIDS-P is false, report whether any tuples were supplied.
 The caller holds the write lock. Each page remains private until its heap and
 visibility-map changes publish together. As in C heap_multi_insert, the page
 copy and publication are shared across rows, while each row gets a stable TID.
 Tuple bytes are copied into the private page, so callers may reuse the tuple
-buffers after this function returns."
+buffers after this function returns. COMPACTION-SCRATCH-CELL lets the statement
+reuse a private workspace across batches, allocated only when compaction runs."
   (when tuples
     (let ((fsm (heap-fsm-for-relation relfilenode))
           (tids nil))
@@ -1054,13 +1057,13 @@ buffers after this function returns."
                        while (or allow-reuse
                                  (<= (+ +size-of-item-id+ (maxalign (length tuple)))
                                      (page-free-space page)))
-                       for offnum = (heap-page-add-tuple page tuple block allow-reuse reuse-start-slot)
+                       for offnum = (heap-page-add-tuple page tuple block allow-reuse reuse-start-slot compaction-scratch-cell)
                        while offnum
                        ;; No earlier slot becomes unused while filling this private page.
                        do (setf reuse-start-slot (1+ offnum))
                           (pop tuples)
                           (push offnum offsets)
-                          (push (cons block offnum) tids))
+                          (when return-tids-p (push (cons block offnum) tids)))
                  (let ((capacity (if allow-reuse
                                      (heap-page-insert-capacity page reuse-start-slot)
                                      (page-free-space page))))
@@ -1078,7 +1081,7 @@ buffers after this function returns."
                            (page (page-init)))
                        (unless (fill-page page new-block nil)
                          (ereport "54000" "row is too large for a heap page"))))))
-      (nreverse tids))))
+      (if return-tids-p (nreverse tids) t))))
 
 (defun heap-savepoint-header-entry (relfilenode block offnum page offset)
   (list :header relfilenode block offnum
