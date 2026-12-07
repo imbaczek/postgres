@@ -609,7 +609,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                (copy-subquery-value (aref row 0)))))
 
 (defun append-plpgsql-return-query-rows (query)
-  "Append SELECT or RETURNING rows and return true if any were added."
+  "Append a query's rows and return true if any were added."
   (let* ((routine *plpgsql-routine*)
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
@@ -621,6 +621,14 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
              nil))
       (declare (dynamic-extent #'receive-row))
       (cond
+        ((eq (getf query :type) :call)
+         (multiple-value-bind (row targets)
+             (invoke-call-statement query routine :return-query)
+           (check-plpgsql-return-query-shape
+            targets (if (eq (pg-routine-result-type routine) :record)
+                        fields
+                        (list (cons "" (cdar fields)))))
+           (receive-row row)))
         ((eq (getf query :type) :select)
          (let* ((plan (plan-select-query query))
                 (targets (getf (query-plan-prepared plan) :targets)))
@@ -642,7 +650,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (if row
                 (receive-row row)
                 (check-plpgsql-return-query-shape targets fields)))))
-        (t (ereport "0A000" "RETURN QUERY requires SELECT or DML with RETURNING"))))
+        (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, or DML with RETURNING"))))
     found))
 
 (defun execute-plpgsql-return-query (ast)

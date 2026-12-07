@@ -48,7 +48,7 @@
                                             (not (eq source type))
                                             (sql-assignment-coercion-p source type))
                                        (list :cast expression :type type :typmod -1
-                                              :routine-assignment-p t)
+                                             :routine-assignment-p t)
                                        (coerce-common-expression expression type))))))
                         (has-defaults-p
                          (ereport "42P13" "input parameters after one with a default value must also have defaults"))))))
@@ -59,7 +59,7 @@
         when (and old (not (equal old new)))
           do (ereport "42P13" "cannot change name of input parameter \"~a\"" old))
   (when (loop for old in defaults for parameter in parameters
-              thereis (and old (null (third parameter))))
+                thereis (and old (null (third parameter))))
     (ereport "42P13" "cannot remove parameter defaults from existing function")))
 
 (defun check-scalar-routine-replacement (prior ast parameters)
@@ -265,8 +265,8 @@ Observed bodies retain nested statement text."
     (unless (and (eq result (getf ast :result-type))
                  (eq (not (null (ninth metadata))) (getf ast :returns-set-p)))
       (ereport "42P13" (if procedure-p
-                          "cannot change whether a procedure has output parameters"
-                          "cannot change return type of existing function")
+                           "cannot change whether a procedure has output parameters"
+                           "cannot change return type of existing function")
                :hint (format nil "Use DROP ~a ~a first."
                              (if procedure-p "PROCEDURE" "FUNCTION")
                              (sql-regproc-output oid t))))
@@ -338,32 +338,32 @@ Observed bodies retain nested statement text."
                           (:sql (parse-scalar-sql-routine-statements source (getf ast :procedure-p)))
                           (:plpgsql (compile-do-source source))))))
       (let ((routine (make-pg-routine :oid (or (and prior (pg-routine-oid prior)) native-oid (allocate-oid))
-                               :schema schema :name name :argument-types types
-                               :argument-names (mapcar #'first parameters)
-                               :argument-defaults defaults
-                               :result-type (getf ast :result-type)
-                               :procedure-p (getf ast :procedure-p)
-                               :parameter-modes modes
-                               :result-fields (getf ast :result-fields)
-                               :returns-set-p (getf ast :returns-set-p)
-                               :cost (routine-planner-estimate :cost (cdr (assoc :cost options))
-                                                                (getf ast :returns-set-p))
-                               :rows (routine-planner-estimate :rows (cdr (assoc :rows options))
-                                                                (getf ast :returns-set-p))
-                               :language language :source (or source "")
-                               :owner (cond (prior (pg-routine-owner prior))
-                                            (native-oid (pg-role-name
-                                                         (find +bootstrap-role-oid+ (sql-visible-roles)
-                                                               :key #'pg-role-oid)))
-                                            (t (current-user-name)))
-                               :description (and prior (pg-routine-description prior))
-                               :generation (if prior (1+ (pg-routine-generation prior)) 0)
-                               :volatility (or (cdr (assoc :volatility options)) :volatile)
-                               :parallel parallel
-                               :leakproof-p leakproof-p
-                               :strict-p (cdr (assoc :strict options)))))
+                                      :schema schema :name name :argument-types types
+                                      :argument-names (mapcar #'first parameters)
+                                      :argument-defaults defaults
+                                      :result-type (getf ast :result-type)
+                                      :procedure-p (getf ast :procedure-p)
+                                      :parameter-modes modes
+                                      :result-fields (getf ast :result-fields)
+                                      :returns-set-p (getf ast :returns-set-p)
+                                      :cost (routine-planner-estimate :cost (cdr (assoc :cost options))
+                                                                      (getf ast :returns-set-p))
+                                      :rows (routine-planner-estimate :rows (cdr (assoc :rows options))
+                                                                      (getf ast :returns-set-p))
+                                      :language language :source (or source "")
+                                      :owner (cond (prior (pg-routine-owner prior))
+                                                   (native-oid (pg-role-name
+                                                                (find +bootstrap-role-oid+ (sql-visible-roles)
+                                                                      :key #'pg-role-oid)))
+                                                   (t (current-user-name)))
+                                      :description (and prior (pg-routine-description prior))
+                                      :generation (if prior (1+ (pg-routine-generation prior)) 0)
+                                      :volatility (or (cdr (assoc :volatility options)) :volatile)
+                                      :parallel parallel
+                                      :leakproof-p leakproof-p
+                                      :strict-p (cdr (assoc :strict options)))))
         (when (and (pg-routine-declared-outputs-p routine)
-                    check-body-p (eq :sql language) (null body) (null statements))
+                   check-body-p (eq :sql language) (null body) (null statements))
           (validate-sql-routine-result routine nil))
         (values routine statements prior body)))))
 
@@ -546,7 +546,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
             (cond (routine
                    (check-routine-drop-permission routine oid reference routine-p procedure-p)
                    (if (or (scalar-builtin-p routine) (sql-native-procedure-by-oid oid))
-                        (unless pinned (setf pinned oid))
+                       (unless pinned (setf pinned oid))
                        (pushnew routine routines)))
                   ((getf ast :if-exists)
                    (funcall on-missing (car notice-signature) (cdr notice-signature) missing-object))
@@ -560,7 +560,7 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
     (when pinned
       ;; C checks dependencies only after resolving all targets and checking ownership.
       (ereport "2BP01" "cannot drop function ~a because it is required by the database system"
-                (sql-regproc-output pinned t)))
+               (sql-regproc-output pinned t)))
     routines))
 
 (defvar *sql-routine-call-depth* 0)
@@ -789,11 +789,11 @@ inlining rules for cost and volatility."
                          ((and (> count 1) (not (cheap-repeated-routine-argument-p argument)))
                           (return-from portal-inline-sql-routine-p nil)))
                 finally (return (values t unused
-                                          (and (null (rest arguments))
-                                               (eq (first expression) :parameter)
-                                               (eql (second expression) 1)
-                                               (eq (pg-routine-volatility routine) :immutable))
-                                          expression))))))))
+                                        (and (null (rest arguments))
+                                             (eq (first expression) :parameter)
+                                             (eql (second expression) 1)
+                                             (eq (pg-routine-volatility routine) :immutable))
+                                        expression))))))))
 
 (defvar *planning-bootstrap-routines* nil
   "Bootstrap routine OIDs whose bodies are being considered for inlining.")
@@ -886,16 +886,16 @@ inlining rules for cost and volatility."
                        (funcall predicate a b)))))
              (let ((arithmetic (sql-integer-arithmetic-operator operator)))
                ;; A literal width lets SBCL inline only the relevant bounds check.
-               (macrolet ((checked-evaluator (width)
+               (macrolet ((checked-evaluator (width arithmetic-function)
                             `(lambda (arguments)
                                (sql-strict-let
                                    ((value (sql-arith operator (funcall left arguments)
-                                                      (funcall right arguments) arithmetic)))
+                                                      (funcall right arguments) ,arithmetic-function)))
                                  (pg.sql-runtime:check-sql-integer-width value ,width)))))
                  (ecase type
-                   (:int2 (checked-evaluator :int2))
-                   (:int4 (checked-evaluator :int4))
-                   (:int8 (checked-evaluator :int8))))))))
+                   (:int2 (checked-evaluator :int2 arithmetic))
+                   (:int4 (checked-evaluator :int4 arithmetic))
+                   (:int8 (checked-evaluator :int8 arithmetic))))))))
       (:concat
        (let ((left (compile-child (second expression)))
              (right (compile-child (third expression))))
@@ -905,7 +905,7 @@ inlining rules for cost and volatility."
 
 (defun make-simple-sql-routine-evaluator
     (routine &optional (expression (prepare-simple-sql-routine-expression routine))
-                       (argument-layout :list))
+               (argument-layout :list))
   (when expression
     (let ((evaluate (make-simple-routine-expression-evaluator expression argument-layout))
           (source (expr-type expression))
@@ -984,7 +984,7 @@ inlining rules for cost and volatility."
     (return-from evaluate-scalar-sql-routine +null+))
   (check-sql-routine-call-depth)
   (let ((evaluator (when (and (not (pg-routine-procedure-p routine))
-                             (simple-sql-routine-collation-p input-collation))
+                              (simple-sql-routine-collation-p input-collation))
                      (simple-sql-routine-evaluator routine))))
     (when evaluator
       (return-from evaluate-scalar-sql-routine
@@ -1133,7 +1133,7 @@ Weak keys allow replaced descriptors to be collected."
                                   (append native native-defaults) arity variadic)))
                  (multiple-value-bind (visible-stored visible-native)
                      (visible-positional-routine-overloads candidates (mapcar #'car signatures)
-                                                            arity schema variadic)
+                                                           arity schema variadic)
                    (rank-mixed-positional-routines name arguments nil visible-stored visible-native options))))
               (t (analyze-stored-routine-call name arguments nil candidates options)))))
       (if outputs-p
@@ -1165,7 +1165,8 @@ Weak keys allow replaced descriptors to be collected."
 
 (defun invoke-call-statement (ast &optional caller plpgsql-context)
   "Invoke a procedure within the caller's transaction and return its optional result row."
-  (check-procedural-utility-volatility caller "CALL")
+  (unless (eq plpgsql-context :return-query)
+    (check-procedural-utility-volatility caller "CALL"))
   (multiple-value-bind (call output-variables bound-p)
       (let ((bound-call (getf ast :bound-call)))
         (if bound-call
@@ -1178,6 +1179,11 @@ Weak keys allow replaced descriptors to be collected."
                         (lookup-stored-routine-for-call call)))
            (fields (pg-routine-result-fields routine))
            (targets (procedure-result-targets fields)))
+      (when (eq plpgsql-context :return-query)
+        ;; SPI requires a result descriptor before checking read-only mode.
+        (unless fields
+          (ereport "42601" "CALL query does not return tuples"))
+        (check-procedural-utility-volatility caller "CALL"))
       (when (and fields caller (null plpgsql-context))
         (ereport "0A000" "calling procedures with output arguments is not supported in SQL functions"))
       (when *call-result-column-check*
@@ -1274,8 +1280,8 @@ Weak keys allow replaced descriptors to be collected."
              for position from 1
              unless (or (eq source type)
                         (loop for (nil from to nil context method) in +sql-builtin-casts+
-                              thereis (and (eq source from) (eq type to)
-                                           (char= context #\i) (char= method #\b))))
+                                thereis (and (eq source from) (eq type to)
+                                             (char= context #\i) (char= method #\b))))
                do (ereport "42804" "~a" message
                            :detail (format nil "Returned type ~a at ordinal position ~d, but query expects ~a."
                                            (sql-type-display-name source)
@@ -1559,7 +1565,7 @@ Weak keys allow replaced descriptors to be collected."
                    for query = (case kind
                                  (:return (return-query (getf statement :expr)))
                                  ((:select :insert :update :delete) statement)
-                                  (:call (ereport "0A000" "CALL is not yet supported in unquoted SQL function body"))
+                                 (:call (ereport "0A000" "CALL is not yet supported in unquoted SQL function body"))
                                  (t (ereport "0A000" "cannot bind statement ~a in SQL routine body" kind)))
                    collect
                    (multiple-value-bind (prepared bound relation-oids attribute-ids sequence-ids routine-oids)
@@ -1786,10 +1792,10 @@ Weak keys allow replaced descriptors to be collected."
               (ereport "42809" "routine is not an aggregate")))
           (cond ((scalar-builtin-p routine)
                  (cond (new-schema
-                          (stage-native-routine-identity-change transaction oid :schema new-schema))
-                         (new-name
-                          (stage-native-routine-identity-change transaction oid :name new-name))
-                         (t (ereport "0A000" "altering native functions is not supported"))))
+                        (stage-native-routine-identity-change transaction oid :schema new-schema))
+                       (new-name
+                        (stage-native-routine-identity-change transaction oid :name new-name))
+                       (t (ereport "0A000" "altering native functions is not supported"))))
                 (t
                  (unless owner (check-routine-owner routine))
                  (cond (owner (stage-routine-owner transaction routine owner))
@@ -1799,9 +1805,9 @@ Weak keys allow replaced descriptors to be collected."
                        (new-schema (stage-routine-schema-change transaction routine new-schema))
                        (t (stage-routine-option-changes transaction routine (getf ast :options))))))))))
   (send-command-complete stream (cond ((getf ast :aggregate-p) "ALTER AGGREGATE")
-                               ((getf ast :routine-p) "ALTER ROUTINE")
-                               ((getf ast :procedure-p) "ALTER PROCEDURE")
-                               (t "ALTER FUNCTION"))))
+                                      ((getf ast :routine-p) "ALTER ROUTINE")
+                                      ((getf ast :procedure-p) "ALTER PROCEDURE")
+                                      (t "ALTER FUNCTION"))))
 
 (defun exec-stage-comment-function (stream ast)
   "Stage routine metadata without changing the callable's signature or generation."
@@ -1872,10 +1878,10 @@ Weak keys allow replaced descriptors to be collected."
   "Reject a relation drop while persistent scalar expressions retain its identity."
   (unless roots (return-from check-stored-regclass-drop-dependencies))
   (let ((oids (mapcar (lambda (root)
-                         (etypecase root
-                           (pg-class (pg-class-oid root))
-                           (pg-index (pg-index-oid root))))
-                       roots)))
+                        (etypecase root
+                          (pg-class (pg-class-oid root))
+                          (pg-index (pg-index-oid root))))
+                      roots)))
     (flet ((matches-oid (oid) (member oid oids :test #'eql)))
       (catalog-map-visible-relations
        (lambda (key routine)
@@ -2003,10 +2009,10 @@ Weak keys allow replaced descriptors to be collected."
   (let* ((database (catalog-transaction-database transaction))
          (relations (catalog-transaction-merged-name-map transaction :table))
          (oids (append (mapcar (lambda (root)
-                                  (etypecase root
-                                    (pg-class (pg-class-oid root))
-                                    (pg-index (pg-index-oid root))))
-                                roots)
+                                 (etypecase root
+                                   (pg-class (pg-class-oid root))
+                                   (pg-index (pg-index-oid root))))
+                               roots)
                        (mapcar #'pg-class-oid view-roots)))
          (routines (copy-list routine-roots))
          (views (copy-list view-roots))
@@ -2022,7 +2028,7 @@ Weak keys allow replaced descriptors to be collected."
          (lambda (key routine)
            (declare (ignore key))
            (when (or (catalog-sql-routine-body-relation-matches-p routine (lambda (oid) (member oid oids)))
-                      (catalog-routine-relation-matches-p routine (lambda (oid) (member oid oids))))
+                     (catalog-routine-relation-matches-p routine (lambda (oid) (member oid oids))))
              (pushnew routine routines)))
          database :routine)
         (dolist (routine (routine-dependents transaction routines))
@@ -2108,7 +2114,7 @@ Weak keys allow replaced descriptors to be collected."
       (let* ((remote (remove oid expressions :key (lambda (entry) (pg-class-oid (first entry)))))
              (routine-oids (mapcar #'pg-routine-oid routines))
              (relation-oids (append (mapcar #'pg-class-oid views) (mapcar #'pg-index-oid indexes)
-                                      (mapcar #'pg-index-oid dependent-indexes)))
+                                    (mapcar #'pg-index-oid dependent-indexes)))
              (local (table-expression-dependency
                      table (lambda (expression)
                              (cascade-expression-matches-p expression routine-oids relation-oids))
@@ -2182,8 +2188,8 @@ Weak keys allow replaced descriptors to be collected."
           (dolist (routine routines)
             (catalog-transaction-stage transaction :routine (pg-routine-signature routine) nil))))))
   (send-command-complete stream (cond ((getf ast :routine-p) "DROP ROUTINE")
-                                     ((getf ast :procedure-p) "DROP PROCEDURE")
-                                     (t "DROP FUNCTION"))))
+                                      ((getf ast :procedure-p) "DROP PROCEDURE")
+                                      (t "DROP FUNCTION"))))
 
 (defun sequence-drop-query-roots (transaction sequences)
   "Resolve the direct view and routine roots for a staged sequence drop."
@@ -2196,7 +2202,7 @@ Weak keys allow replaced descriptors to be collected."
      (lambda (key routine)
        (declare (ignore key))
        (when (or (some (lambda (oid) (catalog-sql-routine-body-uses-sequence-p routine oid)) oids)
-                  (intersection names (catalog-routine-default-sequence-names routine) :test #'string=))
+                 (intersection names (catalog-routine-default-sequence-names routine) :test #'string=))
          (push routine routines)))
      database :routine)
     (catalog-map-visible-relations
@@ -2232,11 +2238,11 @@ Weak keys allow replaced descriptors to be collected."
         (multiple-value-bind (routine-roots view-roots) (sequence-drop-query-roots transaction sequences)
           (multiple-value-setq (routines views expressions indexes)
             (plan-stored-regclass-cascade transaction nil :routine-roots routine-roots :view-roots view-roots
-                                          :sequence-names (mapcar #'pg-sequence-name sequences))))))
+                                                          :sequence-names (mapcar #'pg-sequence-name sequences))))))
     (when sequences
       (acquire-transaction-relation-locks
        (append (mapcar (lambda (dependency) (pg-class-relfilenode (first dependency))) expressions)
-                 (with-write-lock (cascade-index-relation-locks indexes))))
+               (with-write-lock (cascade-index-relation-locks indexes))))
       (with-write-catalog-locks
         (dolist (sequence sequences)
           (unless (eq sequence (lookup-sequence (pg-sequence-name sequence)))

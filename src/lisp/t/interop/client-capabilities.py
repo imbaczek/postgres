@@ -2696,10 +2696,55 @@ def plpgsql_return_query(cursor, _setup):
         (0, "empty"), (-1, "22004"),
     ]
     verify_plpgsql_return_query_dml(cursor)
+    verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_next(cursor)
     verify_plpgsql_record_shape(cursor)
     verify_sql_record_shape(cursor)
     verify_scalar_record_shape(cursor)
+
+
+def verify_plpgsql_return_query_call(cursor):
+    cursor.execute("CREATE TABLE p12_return_call_effects(n integer)")
+    cursor.execute("""
+        CREATE PROCEDURE p12_return_call_output(IN n integer, OUT result integer, OUT note text)
+        LANGUAGE plpgsql AS $$BEGIN result := n; END$$
+    """)
+    cursor.execute("""
+        CREATE PROCEDURE p12_return_call_no_output(IN ignored integer) LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'rowless procedure executed'; END$$
+    """)
+    cursor.execute("""
+        CREATE PROCEDURE p12_return_call_commit(OUT result integer, OUT note text)
+        LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO p12_return_call_effects VALUES (1); COMMIT; result := 99; END$$
+    """)
+    cursor.execute("""
+        CREATE FUNCTION p12_return_call(input integer)
+        RETURNS TABLE(n integer, label text) LANGUAGE plpgsql AS $$
+        BEGIN
+          RETURN QUERY CALL p12_return_call_output(input, 1/0, NULL);
+          IF FOUND THEN RETURN QUERY SELECT -1, 'found'::text; END IF;
+          RETURN QUERY EXECUTE 'CALL p12_return_call_output($1, NULL, NULL); SELECT -2, NULL::text'
+            USING input + 1;
+          BEGIN
+            RETURN QUERY CALL p12_return_call_no_output(1/0);
+          EXCEPTION WHEN SQLSTATE '42601' THEN
+            RETURN QUERY SELECT -3, SQLERRM;
+          END;
+          BEGIN
+            RETURN QUERY CALL p12_return_call_commit(NULL, NULL);
+          EXCEPTION WHEN SQLSTATE '2D000' THEN
+            RETURN QUERY SELECT -4, SQLERRM;
+          END;
+        END$$
+    """)
+    sql = "SELECT * FROM p12_return_call(%s)"
+    for argument in (41, 52):
+        assert cursor.execute(sql, (argument,), prepare=True, binary=True).fetchall() == [
+            (argument, None), (-1, "found"), (argument + 1, None), (-2, None),
+            (-3, "CALL query does not return tuples"), (-4, "invalid transaction termination"),
+        ]
+    assert cursor.execute("SELECT count(*) FROM p12_return_call_effects").fetchone() == (0,)
 
 
 def verify_plpgsql_return_query_dml(cursor):

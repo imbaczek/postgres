@@ -2433,13 +2433,29 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    `/var/tmp/pg-lisp-p12-multi-return-query.0Ro6gL/`.
     A paired oracle checked additional static and dynamic RETURN QUERY
     inputs. VALUES matched. C also accepted TABLE, SHOW, EXPLAIN,
-    output-bearing CALL, and MERGE RETURNING, all still open in Lisp.
+    output-bearing CALL, and MERGE RETURNING.
     For CALL, C reports a rowless procedure as 42601 and keeps a call
     inside RETURN QUERY atomic (2D000 for a procedure COMMIT).
     Bad argument evaluation takes precedence over a wrong result shape,
     and a stable function rejects CALL with 0A000. See
     `/var/tmp/pg-lisp-p12-return-query-utility-oracle.IZJ6K0/` and
     `/var/tmp/pg-lisp-p12-return-query-call-oracle.iftZlU/`.
+    Static and dynamic RETURN QUERY now append output-bearing CALL
+    results through the procedure executor. Rowless procedures are
+    rejected before argument evaluation, and CALL stays atomic.
+    Paired checks cover prepared binary rows, FOUND, dynamic USING
+    followed by another query, and rollback of procedure writes.
+    Thirty-four creation and execution outcomes matched byte for byte.
+    Two missing-procedure cases matched SQLSTATE and primary message,
+    with an extra DETAIL on C. TABLE, SHOW, EXPLAIN and MERGE RETURNING
+    remain open. See
+    `/var/tmp/pg-lisp-p12-return-query-call-qualified.JB1Ch2/`.
+    Twelve cold pairs checked 2,000 output-bearing calls per query
+    with int4, int8, ASCII127 and UTF-8 data at 64 KiB work_mem.
+    All binary results matched C. Median CPU ratios were 3.10×,
+    2.65×, 4.00× and 4.66×. Lisp peak RSS was 78–80 MiB
+    (4.64–4.76× C), with 9.0–10.8 MiB allocated during the query.
+    See `/var/tmp/pg-lisp-p12-return-query-call-benchmark.TEHJc5/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
