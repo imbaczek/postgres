@@ -13888,6 +13888,18 @@ heap reap took 5.1 versus 1.8 ms, and the reapability check took
 less than 0.2 ms in both. The initial scan stayed near 6.7 ms.
 See `/var/tmp/pg-lisp-p14-current-vacuum-int8-phase-census.WwlIjm/`.
 
+A WAL subphase census at `8b42acdf281` covered both delete layouts
+for external text, random bytea, indexed ASCII127, int4 and int8.
+Alternating external-text append took 47.29 ms, including 23.53 ms
+of image encoding and 21.61 ms appending records. Home-page apply
+took 58.64 ms, including 35.74 ms in contiguous writes. Alternating
+int8 spent 11.26 ms in B-tree cleanup and 6.64 ms in WAL append and
+apply combined. Indexed ASCII127 spent 16.19 ms in append and apply
+combined, versus 3.44 ms in B-tree cleanup. These inclusive timings
+are from one instrumented run per layout. All ten survivor checks
+passed and the repeat freezes wrote zero WAL. See
+`/var/tmp/pg-lisp-p14-wal-subphase-census.aJtSSb/`.
+
 A B-tree cleanup trial probed the block-keyed dead-TID store using
 the decoded block and offset directly. The flat-store path retained
 its packed key. Four focused leaf tests passed. Rebuilt leaf bytes
