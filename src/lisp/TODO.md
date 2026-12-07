@@ -2950,6 +2950,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+  At `e1709fe51d9`, a pinned 64 KiB phase probe used fresh servers
+  for seven 20,000-row inputs and two load methods. Lisp started at
+  65.6–66.3 MiB on connect. INSERT SELECT raised the peak
+  10.2–37.8 MiB from the empty table, and the final routine query
+  raised it another 2.8–8.8 MiB after function creation. The
+  INSERT SELECT runs peaked at 82.5–110.1 MiB in Lisp and
+  19.2–32.9 MiB in C. For the same data, COPY raised the Lisp
+  peak at the population boundary by 9.1–21.4 MiB compared with
+  INSERT SELECT. Exact results matched in all 28 executions.
+  See `/var/tmp/pg-lisp-p12-routine-spool-rss-phases.NR0KLQ/`.
+  A separate Linux smaps probe found 51.2 MiB resident in the saved
+  image at connection and 55.2–57.7 MiB after the SELECT. Across int4,
+  ASCII127 and three-byte Unicode, anonymous mappings grew by
+  9.3–27.5 MiB during setup and reached 24.4–41.4 MiB after the
+  SELECT. The saved image explains most of the idle floor, and
+  anonymous mappings explain most of the population growth.
+  See `/var/tmp/pg-lisp-p12-routine-spool-rss-maps.Mn15ew/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians
