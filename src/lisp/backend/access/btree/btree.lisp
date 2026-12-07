@@ -745,7 +745,19 @@ key length on an 8 KiB page. Bit 15 still marks a segmented key."
                                     entries))))))))
     (values (nreverse entries) postings-p)))
 
-(defun btree-scan-leaf-tid (page slot lower upper &optional equality-key (step 1))
+(declaim (inline btree-read-scan-tid))
+
+(defun btree-read-scan-tid (page position scratch)
+  "Read a heap TID into caller-owned SCRATCH, or return a fresh cons."
+  (let ((block (page-u32 page position))
+        (offset (page-u16 page (+ position 4))))
+    (if scratch
+        (progn
+          (setf (car scratch) block (cdr scratch) offset)
+          scratch)
+        (cons block offset))))
+
+(defun btree-scan-leaf-tid (page slot lower upper &optional equality-key (step 1) tid-scratch)
   "Return the first in-range TID and the byte position and count of any remaining TIDs."
   (with-live-page-item (page slot start length)
     (multiple-value-bind (field count tid-start) (btree-leaf-item-shape page start length)
@@ -763,13 +775,15 @@ key length on an 8 KiB page. Bit 15 still marks a segmented key."
                       (and (btree-key-slice-in-scan-p page key-start key-length lower 1)
                            (btree-key-slice-in-scan-p page key-start key-length upper -1))))
           (let ((position (if (plusp step) tid-start (- (+ start length) 6))))
-            (values (cons (page-u32 page position) (page-u16 page (+ position 4)))
+            (values (btree-read-scan-tid page position tid-scratch)
                     (+ position (* 6 step))
                     (1- count))))))))
 
-(defun btree-scan-next-tid (cursor &optional leaf-scratch)
+(defun btree-scan-next-tid (cursor &optional leaf-scratch tid-scratch)
   "Yield one in-range heap TID while the caller holds the relation lease.
-A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell."
+A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell.
+When supplied, return TID-SCRATCH itself. The caller must consume the TID
+before reusing the cell."
   (let ((step (btree-scan-cursor-step cursor)))
     (loop for frame = (first (btree-scan-cursor-stack cursor))
           while frame
@@ -780,7 +794,7 @@ A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell."
                           (offset (btree-scan-frame-posting-position frame)))
                       (decf (btree-scan-frame-posting-remaining frame))
                       (incf (btree-scan-frame-posting-position frame) (* 6 step))
-                      (return (cons (page-u32 page offset) (page-u16 page (+ offset 4))))))
+                      (return (btree-read-scan-tid page offset tid-scratch))))
                    ((plusp (* step (- position (btree-scan-frame-end frame))))
                     (pop (btree-scan-cursor-stack cursor)))
                    (t
@@ -792,7 +806,7 @@ A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell."
                         (multiple-value-bind (tid next remaining)
                             (btree-scan-leaf-tid (btree-scan-frame-page frame) position
                                                  (btree-scan-cursor-lower cursor)
-                                                 (btree-scan-cursor-upper cursor) nil step)
+                                                 (btree-scan-cursor-upper cursor) nil step tid-scratch)
                           (when tid
                             (when (plusp remaining)
                               (setf (btree-scan-frame-posting-position frame) next

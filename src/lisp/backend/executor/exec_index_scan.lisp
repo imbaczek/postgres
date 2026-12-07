@@ -15,19 +15,19 @@
                                       (when (eq value +null+)
                                         (return-from resolve-select-index-range nil))
                                       (let* ((attnum (first term))
-                                              (operator (second term))
-                                              (input-type (fourth term))
-                                              (column-type (when (member input-type '(:date :timestamp))
-                                                             (pg-column-type
-                                                              (aref (pg-class-columns table) (1- attnum))))))
-                                         (when (mixed-datetime-index-pair-p column-type input-type)
-                                           (setf (values operator value)
-                                                 (mixed-datetime-index-bound column-type input-type
-                                                                             operator value))
-                                           ;; No key equals a timestamp between two date midnights.
-                                           (unless operator
-                                             (return-from resolve-select-index-range nil)))
-                                         (list attnum operator value)))
+                                             (operator (second term))
+                                             (input-type (fourth term))
+                                             (column-type (when (member input-type '(:date :timestamp))
+                                                            (pg-column-type
+                                                             (aref (pg-class-columns table) (1- attnum))))))
+                                        (when (mixed-datetime-index-pair-p column-type input-type)
+                                          (setf (values operator value)
+                                                (mixed-datetime-index-bound column-type input-type
+                                                                            operator value))
+                                          ;; No key equals a timestamp between two date midnights.
+                                          (unless operator
+                                            (return-from resolve-select-index-range nil)))
+                                        (list attnum operator value)))
                                     term)))
            (equality-count (select-index-range-equality-count range))
            (resolved (build-select-index-range (subseq terms 0 equality-count)
@@ -74,10 +74,11 @@
      (call-with-btree-relation-read-lease
       node (lambda (lease) (funcall function (open-select-index-cursor-unlocked node key) lease))))))
 
-(defun select-index-cursor-next-tid (cursor &optional leaf-scratch)
+(defun select-index-cursor-next-tid (cursor &optional leaf-scratch tid-scratch)
+  "Return the next TID. A range cursor can return the caller's TID-SCRATCH."
   (etypecase cursor
     (btree-equal-cursor (btree-cursor-next-tid cursor))
-    (btree-scan-cursor (btree-scan-next-tid cursor leaf-scratch))))
+    (btree-scan-cursor (btree-scan-next-tid cursor leaf-scratch tid-scratch))))
 
 (defun clone-select-index-cursor (cursor)
   (etypecase cursor
@@ -319,8 +320,8 @@ Use a fresh list and finish the releases after a timeout before reporting it."
         ;; newly visited leaves can use the private copy.
         (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))
     (loop for tid = (if leaf-scratch
-                       (btree-scan-next-tid cursor leaf-scratch)
-                       (select-index-cursor-next-tid cursor))
+                        (btree-scan-next-tid cursor leaf-scratch)
+                        (select-index-cursor-next-tid cursor))
           while tid
           do (check-for-interrupts)
              (when (= position +select-index-tid-chunk-bytes+)
@@ -363,8 +364,8 @@ be encoded in fewer bytes."
                  (setf position 1 rows 0)
                  smaller-p)))
       (loop for tid = (if leaf-scratch
-                         (btree-scan-next-tid cursor leaf-scratch)
-                         (select-index-cursor-next-tid cursor))
+                          (btree-scan-next-tid cursor leaf-scratch)
+                          (select-index-cursor-next-tid cursor))
             while tid
             for next-block = (car tid)
             for next-offset = (cdr tid)

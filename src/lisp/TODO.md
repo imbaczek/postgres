@@ -9457,6 +9457,30 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      production. See
      `/var/tmp/pg-lisp-p13-interrupt-fastpath-ab.mrNgHz/`.
 
+     Direct range iterators now reuse a private TID pair before
+     copying its fields into the existing row vector. Across nine
+     same-image pairs per case, indexed STRING_AGG saved
+     3.03–3.06 MiB per four 50,000-row operations for one-byte
+     bytea, 127-byte bytea, short UTF-8 and ASCII127. Exact binary
+     result checks passed for all four. Median CPU changed by
+     −4.7% to +3.2% across the indexed cases. The standard
+     interleaved aggregates and integer cursor controls stayed
+     within 0.07 MiB of baseline allocation. See
+     `/var/tmp/pg-lisp-p13-index-tid-scratch-ab.qXZDkn/`,
+     `/var/tmp/pg-lisp-p13-index-tid-scratch-indexed-holdouts.nDw63x/`,
+     and `/var/tmp/pg-lisp-p13-index-tid-scratch-wide-repeat.RIqJnh/`.
+
+     All 2,213 Rove tests passed, including caller-owned scratch
+     over forward and backward plain and posting entries. A direct
+     range counter saw all 10,000 TIDs and returned the expected
+     aggregate. The older range-memory matrix stopped at its
+     forced-index plan assertion for the equality case. Portal
+     lifecycle and DML restart passed. The 25 cold C/Lisp pairs
+     passed exact results, with ordered bytea at 3.06× C CPU and
+     3.78× C peak RSS. The other four CPU medians met the target.
+     See `/var/tmp/pg-lisp-p13-index-tid-scratch-qualified.C2pLU4/`
+     and `/var/tmp/pg-lisp-p13-index-tid-scratch-functional.iKgJva/`.
+
      The TOAST probe and key encoding image passed 36 fresh paired
      client checks at 50,000 rows, with 64 KiB and 4 MiB work memory.
      All twelve CPU medians met the target at 1.63–2.82× C. Both

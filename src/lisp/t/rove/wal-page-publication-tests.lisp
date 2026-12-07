@@ -233,6 +233,24 @@
                  (symbol-function 'visibilitymap-status) vm-status)
            (smgr-close-all))))))
 
+(rove:deftest btree-range-scan-reuses-caller-owned-tid-pair
+    (let* ((key (encode-index-key '(42) '(:int4)))
+           (posting (make-btree-leaf-posting
+                     :key key :count 2 :entries (list (list key 2 1) (list key 2 2))))
+           (page (btree-page-build (list (list key 1 1) posting (list key 3 1)) nil))
+           (forward '((1 . 1) (2 . 1) (2 . 2) (3 . 1))))
+      (dolist (step '(1 -1))
+        (let* ((frame (make-btree-scan-frame :level 0 :page page
+                                             :next (if (plusp step) 1 3)
+                                             :end (if (plusp step) 3 1)))
+               (cursor (make-btree-scan-cursor :step step :stack (list frame)))
+               (scratch (cons nil nil)))
+          (rove:ok (equal (if (plusp step) forward (reverse forward))
+                          (loop for tid = (btree-scan-next-tid cursor nil scratch)
+                                while tid
+                                do (rove:ok (eq tid scratch))
+                                collect (cons (car tid) (cdr tid)))))))))
+
 (rove:deftest transaction-admits-only-unborrowed-resident-pages
     (call-with-queued-clog-test
      (lambda ()
