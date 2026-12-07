@@ -13320,6 +13320,18 @@ indexed ASCII127 and external random bytea, with effectively flat
 allocation across the matrix. The trial stayed experimental.
 See `/var/tmp/pg-lisp-p14-vacuum-gap-overlap-ab.x6l5MQ/`.
 
+The existing opt-in contiguous WAL apply writer was retested on
+the current image with 80,000 inline or 24,000 external rows and
+alternating deletes. All twelve pairs matched survivor and index
+checks and first-run WAL, and all repeat FREEZE runs wrote zero WAL.
+External text used 7% less median FREEZE CPU and reduced cluster
+write syscalls from 24,879 to 1,861. Indexed ASCII127 used 13% more
+CPU despite reducing write syscalls from 3,456 to 272. Random bytea
+used 6% more CPU, and both external cases allocated about 7 MiB more.
+Both integer widths used 3% less CPU with 0.9–2.5 MiB higher peaks.
+The writer remains opt-in. See
+`/var/tmp/pg-lisp-p14-vacuum-contiguous-writes-ab.uQa6ex/`.
+
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
 and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
