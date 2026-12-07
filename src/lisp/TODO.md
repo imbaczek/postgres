@@ -9459,6 +9459,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p13-compact-keys-with-wal-c.cSXzZN/`,
      `/var/tmp/pg-lisp-p13-compact-keys-gc-recheck.QEmiBi/`, and
      `/var/tmp/pg-lisp-p13-compact-index-keys-dml.cahgQF/`.
+     A follow-up profile of the compact-key build attributed 17.0–30.8%
+     of setup allocation samples to page creation. Heap compaction alone
+     accounted for 3.0–10.1%, through the indexed INSERT SELECT heap
+     batch publisher. See
+     `/var/tmp/pg-lisp-p13-post-compact-setup-profile.Zl1pNb/`.
+     Passing the existing statement-owned compaction workspace through
+     that publisher saved 1.66–6.01 MiB of setup allocation across 36
+     same-image trios with C, with exact client results at both work
+     memory settings. Setup peak RSS fell by at most 0.15 MiB in the
+     narrow groups and rose 4.65–4.83 MiB in the four ASCII127 groups.
+     The ASCII127 cursor crossed from 2.93–2.94× to 3.05–3.06× C peak
+     RSS. The workspace extension was reverted. See
+     `/var/tmp/pg-lisp-p13-indexed-heap-compaction-ab.5E2ilD/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same
