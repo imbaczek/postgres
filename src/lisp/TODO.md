@@ -12623,6 +12623,26 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            Both tuple-reuse variants stayed out of production.
            Logs are under `/var/tmp/pg-lisp-p13-indexed-heap-tuple-gc.CIW603/`
            and `/var/tmp/pg-lisp-p13-indexed-heap-tuple-coverage.CNogpw/`.
+           The unchanged build's population trace showed collections
+           spaced by about 32 MiB of allocation. In representative
+           int4, ASCII127 and mixed UTF-8 runs, SBCL reported roughly
+           38 MiB of dynamic space after the first observed collection
+           and 41–43 MiB after the last population collection. See
+           `/var/tmp/pg-lisp-p13-population-gc-events.qZxqna/`.
+           A benchmark-only stock SBCL interval sweep completed all
+           54 result-checked runs across six workloads, using
+           50,000 rows and 64 KiB work memory. Relative to 32 MiB,
+           a steady 16 MiB interval reduced peak RSS by 8.55–16.36 MiB.
+           Setup CPU changed by −0.68% to +2.16% and measured client
+           CPU by −10.38% to +10.34%. An 8 MiB setup interval followed
+           by 16 MiB reduced peak RSS by 10.48–21.58 MiB, but client CPU
+           rose by 9.94–14.75% across the two integer cursors, mixed
+           UTF-8 cursor and ordered ASCII127 aggregate. The smallest
+           peaks for int4, int8 and ordered bytea were 83.69, 85.69
+           and 83.61 MiB, respectively, and remained above three
+           times their previously measured C peaks. The sweep did
+           not rerun C. Production settings were left unchanged.
+           See `/var/tmp/pg-lisp-p13-population-gc-intervals.Y18dMJ/`.
 
 ## P14 — Autovacuum
 
