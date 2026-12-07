@@ -1109,12 +1109,14 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                                   inputs)))))
         (dolist (row rows) (funcall insert-row row nil)))))
 
-(defun map-insert-select-rows (source prepared relfilenode insert-row)
-  "Stream the SELECT projection under its snapshot into the target relation."
+(defun map-insert-select-rows (source prepared relfilenode insert-row &key (capture-origins-p t))
+  "Stream the SELECT projection under its snapshot into the target relation.
+Generated input with no heap scan has no compressed datum origin to reuse."
   (let* ((relations (subquery-registered-relations source))
          (expressions (mapcar (lambda (target) (getf target :expr))
                               (getf prepared :source-assignments)))
-         (*datum-origin-capture* (simple-datum-origin-plan-p (query-plan-physical source) relations))
+         (*datum-origin-capture*
+           (and capture-origins-p (simple-datum-origin-plan-p (query-plan-physical source) relations)))
          (*query-row-origins* nil)
          (*btree-equality-probe-pages* (cons nil nil))
          (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
@@ -1224,7 +1226,7 @@ Copy each batch into heap pages before reusing its tuple buffers."
                          (when tuple (fill (cdr layout) nil))
                          (flush)
                          (insert-scalar values)))))))
-      (map-insert-select-rows source prepared relfilenode #'append-row)
+      (map-insert-select-rows source prepared relfilenode #'append-row :capture-origins-p nil)
       (flush))
     count))
 

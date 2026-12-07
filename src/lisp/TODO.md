@@ -3704,6 +3704,46 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   bytea controls. The implementation uses the separately backed
   view from the two earlier matrices. Logs are under
   `/var/tmp/pg-lisp-p12-utf8-single-buffer.AtAaAc/`.
+  The current 50,000-row run completed three C/Lisp pairs per
+  routine. All six timed CPU medians met the target at 1.85–2.74× C.
+  Peak RSS was 3.66–4.66× C. Setup peak reached about 94 MiB for
+  integers and 108 MiB for ASCII127 and bytea127. The corrected
+  allocation profiles attributed 56% of sampled allocation to
+  ProjectSet for narrow input and 32% for wide input. Physical
+  projection accounted for another 20% on wide input. See
+  `/var/tmp/pg-lisp-p12-current-setup-allocation.bvFZbS/c-paired.jsonl`
+  and `/var/tmp/pg-lisp-p12-current-setup-allocation-checked.gWUyvB/`.
+  A same-image origin-capture trial for the generated-input insert
+  path passed all 60 result checks. Median setup allocation fell
+  3.10–4.62 MiB and CPU fell 0.9–4.7%. Only the candidate was
+  recompiled in the live server and its pre-setup peak was
+  7.5–7.6 MiB higher, so this run cannot establish peak RSS effects.
+  See `/var/tmp/pg-lisp-p12-inline-no-origins.wvmzJi/`.
+  The two cold-built Lisp images and C completed 108 checked runs
+  at 20,000 and 50,000 rows. Paired setup medians allocated
+  1.21–4.62 MiB less, reduced setup peak RSS by 1.04–4.98 MiB,
+  and changed CPU by −9.55% to +0.20%. Routine peak RSS fell
+  0.60–4.86 MiB. All routine medians remained at 1.91–2.98× C CPU
+  and 3.55–4.71× C peak RSS. The 50,000-row integer set medians
+  used about 9% more routine CPU than baseline despite zero GC
+  inside those timed calls. See
+  `/var/tmp/pg-lisp-p12-no-origins-cold-paired.0lgVkg/`.
+  The 2,176 unit checks and the paired DML, RETURNING, restart
+  and TOAST runs passed. See
+  `/var/tmp/pg-lisp-p12-no-origins-dml-qualification.2MxsiK/`.
+  Seven additional pairs per case at 50,000 rows lowered total setup
+  and first-call CPU by 1.2–2.9% across int4, int8, ASCII127 and
+  bytea127. Initial routine peak RSS fell 0.9–3.5 MiB. The warm
+  integer calls used 2.6–4.3% more CPU, while warm ASCII127 and
+  bytea127 changed by −0.4% and +1.3%. See
+  `/var/tmp/pg-lisp-p12-no-origins-repeated.GdOUEm/`.
+  Separately reusing temporary ProjectSet values and visit flags
+  preserved retained rows, padding, and the final empty attempt in
+  REPL checks. All 30 end-to-end pairs passed. Setup allocated
+  3.0–3.1 MiB less, but median setup-plus-routine CPU rose
+  0.5–2.4% and wide-row peak RSS rose 1.1 MiB. The ProjectSet
+  scratch trial stayed out of production. See
+  `/var/tmp/pg-lisp-p12-project-set-scratch.foSTXz/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.

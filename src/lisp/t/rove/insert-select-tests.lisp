@@ -70,6 +70,7 @@
                (setf (symbol-function 'publish-inline-heap-insert-batch)
                      (lambda (target relation xid tuples)
                        (declare (ignore target relation xid))
+                       (rove:ok (null *datum-origin-capture*))
                        (let ((first-batch-p (null batch-sizes)))
                          (push (length tuples) batch-sizes)
                          ;; Reject the second batch before publishing any of it.
