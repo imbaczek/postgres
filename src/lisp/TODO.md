@@ -8913,6 +8913,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   expected diagnostics with psql 16. The tracked workflow is absent
   from the remote tracking branch, and GitHub did not list a run for it.
   Logs are under `/var/tmp/pg-lisp-p12-p14-current-client-parity.c2KinP/`.
+  The local workflow also passed at `c9a7363d733` from a clean
+  pinned-SBCL cache. Both engines passed the same 189 psql 20 cases
+  and 182 psql 16 cases with seven matching expected diagnostics.
+  Extended wire, DML restart, portal reload and cleanup, window
+  spill and cancellation, transactional catalog, autovacuum,
+  reloptions reload, and standby restart and promotion passed.
+  The segmented and unsigned-index VACUUM comparisons passed.
+  See `/var/tmp/pg-lisp-p13-composite-commit-local-ci.dzCwsm/`.
   The saved image with the P14 DELETE and visibility-map changes passed
   required local parity again. Each engine passed 189 psql 20devel matrix
   scenarios, and 182 psql 16.15 matrix scenarios plus seven matching
@@ -9347,6 +9355,28 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      peaks rose 0.09–1.60 MiB. The ownership transfer addresses
      allocation, with mixed peak RSS results. See
      `/var/tmp/pg-lisp-p13-index-built-page-same-image.4wBPD1/`.
+     After the ownership change, six cold setup probes added
+     29.4–36.5 MiB of proportional anonymous memory and 7.3–7.4 MiB
+     of proportional shared memory per workload. Proportional
+     file-backed memory changed by at most 36 KiB. WAL page-key creation
+     accounted for 6.6–11.5% of setup allocation samples. In 30
+     same-image pairs at 50,000 rows and 64 KiB, stack allocation of
+     read-side keys saved 2.31–2.34 MiB of setup allocation and
+     reduced median paired setup peak RSS by 2.96–8.09 MiB in all
+     six groups. Setup CPU changed by −4.0% to +4.2%. See
+     `/var/tmp/pg-lisp-p13-post-ownership-residency.wdGpIS/` and
+     `/var/tmp/pg-lisp-p13-wal-read-key-ab.wN9z36/`.
+     All 2,207 Rove tests and the crash-and-restart suite passed
+     on the read-key change, including the WAL batch, B-tree split,
+     and checkpoint boundaries. See
+     `/var/tmp/pg-lisp-p13-wal-read-key-crash.sLPOSR/`.
+     In 36 fresh comparisons against C at 64 KiB and 4 MiB, all
+     twelve workload groups passed exact result checks and met the
+     client CPU target at 1.57–2.92× C using ratios of engine medians.
+     Both ASCII127 shapes met the
+     peak RSS target at both budgets. The other eight groups
+     measured 3.57–3.85× C peak RSS. See
+     `/var/tmp/pg-lisp-p13-wal-read-key-c-qualification.1WAPOF/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same
@@ -15066,6 +15096,15 @@ segment. The trial stayed out of production. See
     0.17–7.27 MiB, while external text rose 0.24 MiB. All 40
     repeat FREEZE passes wrote zero WAL. See
     `/var/tmp/pg-lisp-p14-delete-row-lock-middle-ab.bbO82F/`.
+    At `c9a7363d733`, the full 42-pair tmpfs comparison against C
+    passed survivor, payload and index checks, and all 42 Lisp repeat
+    FREEZE operations emitted zero WAL. Five of fourteen workload
+    groups met both targets. Median cluster CPU for first FREEZE plus
+    CHECKPOINT ranged from 1.61× to 3.83× C. Median peak RSS through
+    CHECKPOINT, including INSERT and DELETE, ranged from 0.87× to
+    4.04× C. Alternating external text had the highest CPU ratio.
+    Alternating int8 had the highest RSS ratio. See
+    `/var/tmp/pg-lisp-p14-row-lock-commit-qualification.C4hgeU/`.
    A REPL comparison of WAL page-cache lookups matched the current
    key results with zero allocation for packed integer keys on
    typical relation numbers. Preserving the existing key shape and
@@ -15077,9 +15116,29 @@ segment. The trial stayed out of production. See
    with opposing results for int4 and int8 across delete layouts.
    The largest relative CPU increase was 0.81 ms on middle-layout int4.
    Paired first-pass WAL matched, survivor checks passed, and all
-   72 Lisp repeats wrote zero WAL. The current reader keeps its
-   existing keys. Logs are under
+   72 Lisp repeats wrote zero WAL. That trial left the reader
+   unchanged. Logs are under
    `/var/tmp/pg-lisp-p14-stack-wal-lookup.59SKDr/`.
+   The full-scale same-image rerun completed 42 pairs with identical
+   measured WAL and zero WAL on all 84 repeat freezes. The read-key
+   change saved 3.81–11.07 MiB of INSERT allocation in each indexed
+   workload and changed unindexed ASCII127 by less than 0.05 MiB.
+   DELETE and first FREEZE allocation changed by at most 0.10 MiB.
+   Peak RSS fell in eleven groups and rose in three, with median
+   paired changes from −11.66 to +9.76 MiB. First FREEZE plus
+   CHECKPOINT CPU ranged from −23.4% to +10.0%. The largest CPU
+   increases were 2.7 ms on alternating int8 and 5.3 ms on
+   alternating network keys. See
+   `/var/tmp/pg-lisp-p14-wal-read-key-ab.2gueMQ/`.
+   In 40 follow-up pairs, both variants used the same INSERT and
+   DELETE implementation before switching the reader just before
+   FREEZE. Combined FREEZE and CHECKPOINT CPU changed by −3.5%
+   to +6.1%, or −1.1 to +2.3 ms. Alternating int8 and network
+   increased by 0.7 and 2.3 ms respectively. Measured WAL matched
+   within every pair, and all 80 repeat freezes emitted zero WAL.
+   The production change retains the stack key for its consistent
+   savings in indexed population and its P13 peak RSS reduction.
+   See `/var/tmp/pg-lisp-p14-wal-read-key-freeze-isolation.UA1h5C/`.
    A current-image phase profile matched 24 controlled tmpfs pairs
    at 6,000 rows. First-pass WAL was identical, every survivor check
    passed, and all 48 repeat freezes wrote zero WAL. For int4,

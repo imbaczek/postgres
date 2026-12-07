@@ -732,6 +732,8 @@ Permit overwrite or append without leaving a storage gap."
                  (wal-verify-page page relfilenode block fork start end))
       (error "qualified relation write requires a complete, stamped page without a storage gap"))))
 
+(declaim (inline wal-page-key))
+
 (defun wal-page-key (relfilenode block &optional (fork :main))
   (list relfilenode fork block))
 
@@ -986,6 +988,8 @@ REUSE-RETIRED-PAGE-P allows an owned read of a spilled page to reuse a retired v
   (let* ((key (wal-page-key relfilenode block fork))
          (reference (wal-visible-page-reference-under-lock key))
          (buffer *wal-insert-spill-buffer*))
+    ;; Lookup and spill validation borrow the key without retaining it.
+    (declare (dynamic-extent key))
     (cond
       ((and reference reuse-retired-page-p buffer
             (eq reference (wal-insert-spill-buffer-reference buffer))
