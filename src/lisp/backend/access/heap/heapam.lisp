@@ -1157,10 +1157,13 @@ sees page edits that reached the buffer manager."
       (mark-dirty relfilenode)))
   t)
 
-(defun heapam-set-page-xmax (relfilenode block offnums xmax cid)
+(defun heapam-set-page-xmax (relfilenode block offnums xmax cid &optional private-page)
   "Mark prevalidated tuples under the heap writer lock in one page publication.
-The caller must abort on a missing tuple, including across page boundaries."
-  (let ((page (buf-read relfilenode block))
+The caller must abort on a missing tuple, including across page boundaries.
+PRIVATE-PAGE is an owned copy of the current block under the caller's
+uninterrupted writer lock. Publication takes ownership of that copy.
+A NIL result leaves ownership with the caller."
+  (let ((page (or private-page (buf-read relfilenode block)))
         (items nil))
     (unless page (return-from heapam-set-page-xmax nil))
     (dolist (offnum offnums)

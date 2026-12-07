@@ -13036,6 +13036,36 @@ profiles point to page and WAL read/write calls as the largest
 remaining CPU samples. See
 `/var/tmp/pg-lisp-p14-toast-prefix-saved-ab.htIH01/` and
 `/var/tmp/pg-lisp-p14-delete-post-prefix-profile.nxZcTe/`.
+
+TOAST DELETE now holds one read-only chunk page while validating a
+value. After validating the complete chunk sequence, it can reuse a
+private copy of the last page for the first publication. Later page
+runs read the current image so an older snapshot of a page cannot
+overwrite an earlier change. The forced-spill fixture reused the
+validated page in all 1,536 publications for 3,500-byte values. A
+separate 70,000-byte fixture reused the first page in 134 of 1,389
+publications and exercised the reread path. Both passed rollback,
+older-snapshot visibility and immediate restart. The 16-pair REPL
+trial reduced external DELETE CPU by 9–13% and allocation by
+86.8–94.9 MiB. Peak RSS changed in both directions. See
+`/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-ab.oaWDJc/`,
+`/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-hits.SCUrhu/`, and
+`/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-jumbo.se3rto/`.
+An injected rejection before publication returned the private page
+to the recycle pool. Rolling back the failed DELETE preserved the
+parent rows and their external values, and retry and restart passed.
+See `/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-fault.fkIO3G/`.
+In 24 pairs from separate saved images, external DELETE CPU fell
+1.6–9.6% and allocation fell 86.8–94.9 MiB. Peak RSS through DELETE
+changed by −5.2 to +3.3 MiB. Inline int4, int8, network and indexed
+ASCII127 CPU changed by +0.7% to +1.7% with flat allocation.
+All pairs matched first FREEZE WAL and wrote zero WAL on repeat
+FREEZE. All 2,184 Rove tests passed before the final cleanup polish,
+and the focused Rove checks and injected failure test passed after it.
+Scheduler, mandatory freeze, reloptions reload, spill restart and
+promotion, and paired external FREEZE also passed. See
+`/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-saved-ab.5EeHYF/` and
+`/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-qualification.014Bh4/`.
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture
 confirmed WAL spill, visibility to an older snapshot, index and
