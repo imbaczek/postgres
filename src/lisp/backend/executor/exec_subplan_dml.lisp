@@ -1174,6 +1174,10 @@ Copy each batch into heap pages before reusing its tuple buffers."
          (cid (backend-command-id *backend*))
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
+         (text-scratch (when (some (lambda (column)
+                                     (member (pg-column-type column) '(:text :varchar)))
+                                   columns)
+                         (make-array width :initial-element nil)))
          (batch-size 64)
          (tuple-buffers (make-array batch-size :initial-element nil))
          (tuples nil)
@@ -1209,7 +1213,7 @@ Copy each batch into heap pages before reusing its tuple buffers."
                                                        (> (length value) +toast-tuple-target+))))
                                             values))
                            (form-heap-tuple values columns xid 0 cid 0 0 nil layout
-                                            (svref tuple-buffers pending)))))
+                                            (svref tuple-buffers pending) text-scratch))))
                    (if (and tuple (<= (length tuple) +toast-tuple-target+))
                        (progn
                          (setf (svref tuple-buffers pending) tuple)

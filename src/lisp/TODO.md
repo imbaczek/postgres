@@ -3675,6 +3675,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   fell 2.98 MiB. The existing tuple reuse remains in place and the
   evaluated row vectors are still allocated per row. Logs are under
   `/var/tmp/pg-lisp-p12-value-slot-reuse.TshVV0/`.
+  A REPL test reused a UTF-8 byte buffer and a bounded view while
+  constructing the tuple payload. It matched the existing encoder
+  for 4-, 16-, and 127-character ASCII and for 127-character inputs
+  ending in a two- or three-byte character. Across seven alternating
+  batches of 500,000 encodes per case, median CPU fell 25–60% and
+  allocation fell from 15.3–76.3 MiB to zero. This measures encoding
+  and copying in isolation.
+  The inline INSERT SELECT trial matched C in all 30 baseline and
+  30 candidate runs on the regular filesystem. At 50,000 rows,
+  ASCII127 and mixed UTF-8 setup allocated 6.90 and 7.64 MiB less,
+  respectively, with peak RSS changes of +0.71 and +0.05 MiB.
+  The integer and bytea controls allocated essentially the same
+  amounts. Int4 setup CPU rose 23.1% at 50,000 rows, prompting a
+  separate pinned repeat with that control and both text cases.
+  Logs are under `/var/tmp/pg-lisp-p12-utf8-scratch.RZf7xK/`.
+  The 50,000-row repeat matched C in all 25 baseline and 25
+  candidate runs. Int4 setup CPU was 2.8% lower and int8 was 2.5%
+  higher. ASCII127 and mixed UTF-8 again allocated 6.90 and
+  7.64 MiB less, with setup CPU changes of +1.1% and −2.3%.
+  Their peak RSS changed by +0.67 and +0.04 MiB. All five
+  routine CPU medians met 3× C, and none of their peak RSS medians
+  met 3×. Logs are under
+  `/var/tmp/pg-lisp-p12-utf8-scratch-repeat.2xqOte/`.
+  A single fill-pointer buffer per column reproduced the allocation
+  savings in another 50,000-row run, but setup peak RSS rose
+  1.62–3.13 MiB across all five groups, including the integer and
+  bytea controls. The implementation uses the separately backed
+  view from the two earlier matrices. Logs are under
+  `/var/tmp/pg-lisp-p12-utf8-single-buffer.AtAaAc/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.

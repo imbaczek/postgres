@@ -285,7 +285,25 @@ a max tree over approximate categories instead of these exact-space buckets."
          1)
         (t 4)))
 
-(defun heap-tuple-layout (values columns &optional cached-varlena scratch)
+(defun heap-encode-text-with-scratch (value scratch index)
+  "Encode one bounded text value into caller-owned storage for this tuple.
+Keep the encoder's simple octet vector and reuse the displaced view to
+expose exactly the bytes written for the current value."
+  (let* ((needed (* 4 (length value)))
+         (span (aref scratch index)))
+    (unless (and span (>= (length (car span)) needed))
+      (let ((bytes (make-array needed :element-type '(unsigned-byte 8))))
+        (setf span (cons bytes (make-array needed :element-type '(unsigned-byte 8)
+                                                  :displaced-to bytes :fill-pointer 0))
+              (aref scratch index) span)))
+    (let ((end (try-copy-utf8-string-to-octets value (car span) 0 (length (car span)))))
+      (if end
+          (progn
+            (setf (fill-pointer (cdr span)) end)
+            (cdr span))
+          (string->bytes value)))))
+
+(defun heap-tuple-layout (values columns &optional cached-varlena scratch text-scratch)
   "Compute the exact physical layout used to form a heap tuple.
 Return size, attribute offsets, encoded varlena data, infomask and header size.
 CACHED-VARLENA, when supplied, must correspond to the same columns and unchanged
@@ -293,7 +311,9 @@ inline values at each cached index. Clear an entry when its inline value or type
 changes; external descriptors are always encoded afresh. The cache vector is
 copied, but its payloads are not: inline bytea payloads may alias VALUES and
 must remain stable while the layout is used. SCRATCH, when supplied, holds
-caller-owned offset and varlena vectors that can be overwritten next time."
+caller-owned offset and varlena vectors that can be overwritten next time.
+TEXT-SCRATCH provides reusable octet storage for bounded inline strings.
+Its encoded payloads are valid until the caller reuses that scratch."
   (let* ((natts (length columns))
          (hoff (heap-tuple-header-size values))
          (offsets (if scratch (fill (car scratch) nil)
@@ -334,8 +354,9 @@ caller-owned offset and varlena vectors that can be overwritten next time."
                                   ((:bit :varbit) (heap-encode-bit-payload v))
                                   (otherwise
                                    (let ((element (heap-varlena-array-element-type type)))
-                                     (if element (sql-varlena-array-encode v element)
-                                         (string->bytes v)))))))))
+                                     (cond (element (sql-varlena-array-encode v element))
+                                           (text-scratch (heap-encode-text-with-scratch v text-scratch i))
+                                           (t (string->bytes v))))))))))
                 (let* ((data (aref varlena-data i))
                        (header-size (and varlena-p (heap-varlena-header-size v data col))))
                   (when (or (null header-size) (= header-size 4))
@@ -366,7 +387,7 @@ caller-owned offset and varlena vectors that can be overwritten next time."
     (unless end (ereport "XX001" "unterminated name datum"))
     (bytes->string bytes :start start :end end)))
 
-(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination)
+(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
 Inline :bytea values are octet vectors copied into the returned tuple; callers
 must keep them stable during this call. :varchar, :text, :json, :jsonb, :bytea and :numeric may instead be
@@ -375,9 +396,11 @@ This codec does not create or fetch TOAST data. RETURN-VARLENA-P also returns
 the encoded varlena payloads for reuse within this row. A caller supplying
 LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads.
 An octet DESTINATION must be private and disjoint from the input payloads.
-Reuse it when its size matches exactly, or allocate without changing it."
+Reuse it when its size matches exactly, or allocate without changing it.
+TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are returned."
   (multiple-value-bind (cursor offsets varlena-data infomask hoff)
-      (heap-tuple-layout values columns nil layout-scratch)
+      (heap-tuple-layout values columns nil layout-scratch
+                         (unless return-varlena-p text-scratch))
     (let ((natts (length columns))
           (bytes (if (and destination (= (length destination) cursor))
                      (fill destination 0)

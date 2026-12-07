@@ -43,6 +43,25 @@
         (rove:ok (not (eq different destination)))
         (rove:ok (equalp expected destination)))))
 
+(rove:deftest heap-tuple-text-scratch-keeps-exact-varlena-contents
+    (let* ((columns (vector (make-pg-column :type :text) (make-pg-column :type :varchar)))
+           (layout (cons (make-array 2) (make-array 2)))
+           (scratch (make-array 2 :initial-element nil))
+           (long (make-string 127 :initial-element #\x))
+           (short (subseq long 1))
+           (mixed (concatenate 'string short "é猫"))
+           (rows (list (vector long mixed) (vector short "猫🙂") (vector "" +null+)))
+           (first-tuple (form-heap-tuple (first rows) columns 9 0 0 0 0 nil layout nil scratch)))
+      (dolist (row rows)
+        (let ((expected (form-heap-tuple row columns 9 0 0 0 0))
+              (actual (form-heap-tuple row columns 9 0 0 0 0 nil layout nil scratch)))
+          (rove:ok (equalp expected actual))
+          (rove:ok (equalp row (deform-heap-tuple actual columns)))))
+      (rove:ok (equalp first-tuple (form-heap-tuple (first rows) columns 9 0 0 0 0)))
+      (let ((first-span (aref scratch 0)))
+        (form-heap-tuple (vector "reused" "短") columns 9 0 0 0 0 nil layout nil scratch)
+        (rove:ok (and first-span (eq first-span (aref scratch 0)))))))
+
 (rove:deftest heap-deformation-aligns-mixed-fields-relative-to-tuple-start
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                          '(:bool :int2 :text :int4 :varchar :int8 :bytea)))
