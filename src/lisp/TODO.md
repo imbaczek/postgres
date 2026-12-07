@@ -13309,6 +13309,17 @@ FREEZE CPU stacks on alternating external text. See
 `/var/tmp/pg-lisp-p14-current-vacuum-checkpoint-profile.9EWqd2/`
 and `/var/tmp/pg-lisp-p14-vacuum-posting-item-buffer-ab.4KDBit/`.
 
+A primary WAL application trial cleared only the portion of a compact
+heap image gap outside the preceding zero gap in its private restore
+buffer. Full and compressed images reset the remembered bounds.
+The prototype matched 10,000 randomized restores byte for byte.
+Twelve alternating workload pairs matched results and first-run WAL
+and wrote zero WAL on repeat FREEZE. External text FREEZE used 4%
+less median CPU with a 1.1 MiB higher peak. Median CPU rose 2% in
+indexed ASCII127 and external random bytea, with effectively flat
+allocation across the matrix. The trial stayed experimental.
+See `/var/tmp/pg-lisp-p14-vacuum-gap-overlap-ab.x6l5MQ/`.
+
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
 and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
