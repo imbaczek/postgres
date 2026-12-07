@@ -13769,6 +13769,24 @@ scheduler, reloptions, standby and WAL crash checks passed. See
 `/var/tmp/pg-lisp-p14-bounded-reap-reads-disk-final.TWDVuq/` and
 `/var/tmp/pg-lisp-p14-bounded-reap-reads-functional.Gsr5OV/`.
 
+A follow-up shared the reap read buffer across batches of one relation.
+The alternating text census counted three 64 KiB buffers before and
+two after. The indexed int4 control used one in both variants. All 20
+tmpfs trios passed survivor and index checks, with matching Lisp
+first-pass WAL and zero WAL on repeat FREEZE. Median allocation changes
+across the ten workload and layout groups stayed within 0.04 MiB.
+Paired CPU changes varied, so the trial stayed out of production.
+See `/var/tmp/pg-lisp-p14-reap-buffer-reuse-ab.rlwRkR/` and
+`/var/tmp/pg-lisp-p14-reap-buffer-reuse-census.qulBrf/`.
+
+The post-read-ahead phase census still counted 24,589 scalar relation
+writes on alternating text. The timed wrappers measured 85 ms in
+applying the WAL page spool, including 40 ms in its writes, and
+50 ms in appending WAL page records. These measurements include
+instrumentation and nested timings. The alternating random bytea,
+indexed int4 and indexed ASCII127 controls also passed. See
+`/var/tmp/pg-lisp-p14-reap-current-phase-cpu-census.YPU1A6/`.
+
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
