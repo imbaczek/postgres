@@ -3021,6 +3021,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+   At `7bcdca655ed`, 66 fresh tmpfs pairs across all 22 routine cases
+   passed exact binary checks. Median routine CPU was 1.75–2.80× C.
+   Peak RSS was 76.2–97.9 MiB, or 3.46–4.98× C. The 3× RSS
+   budgets were 53.6–71.6 MiB. Nineteen were below the Lisp server's
+   initial peak before setup, and all 22 were below the Lisp setup peak.
+   See `/var/tmp/pg-lisp-p12-p13-current-performance.D20s39/routine.jsonl`.
+
   At `ade56644dee`, all 22 tmpfs workloads passed exact binary
   checks in five paired samples per workload. Median routine CPU
   was 1.69–2.76× C and met the target throughout. Median peak
@@ -8954,6 +8961,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   both engines (94 psql, 62 psycopg, and five psycopg2).
 - [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
+  A clean detached tmpfs checkout at `7bcdca655ed` passed strict
+  compilation and the local workflow after WAL apply batching and
+  compact preflight reuse. Both engines passed 189 psql 20 cases
+  and 182 psql 16 cases with seven matching diagnostics. Extended
+  protocol, DML restart, portal lifecycle, window spill and cancel,
+  transactional catalog, autovacuum, paired reloptions reload and
+  spill LZ4 promotion passed. Segmented text, segmented bytea and
+  unsigned int8 VACUUM all wrote zero WAL on repeat FREEZE.
+  The remote branch at `619f32d5155` still lacked the workflow,
+  so hosted continuous qualification remains unverified. See
+  `/var/tmp/pg-lisp-p13-wal-current-local-workflow.O1PoUa/`.
+
   At commit `6d92928e3f3`, the local tmpfs workflow matched both
   engines for 189 psql 20 scenarios and 182 psql 16 scenarios plus
   seven expected diagnostics. Extended wire, DML restart, portal
@@ -9399,6 +9418,45 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     At `7bcdca655ed`, 48 paired client checks at 50,000 rows
+     passed with 64 KiB and 4 MiB work memory. Autovacuum was disabled
+     for the test tables. CPU medians were 1.82–3.16× C. Ordered
+     bytea at 64 KiB reached 3.16× and measured 3.01× in a five-sample
+     repeat. The integer cursors and ordered short text all met
+     the CPU target in the repeat. Six of sixteen workload and
+     budget groups met the 3× peak RSS target. In every missed group,
+     populating the table had already exceeded that group's complete
+     client-workload memory budget. See
+     `/var/tmp/pg-lisp-p12-p13-current-performance.D20s39/`,
+     `/var/tmp/pg-lisp-p13-current-client-holdouts.6moQwv/`, and
+     `/var/tmp/pg-lisp-p13-current-close-cpu-repeat.y89BWY/`.
+
+     A 24-run RSS census checked int4, int8, ordered bytea and
+     ASCII127 at 2,000, 20,000 and 50,000 rows. At 50,000 rows,
+     populating the three narrow tables increased Lisp anonymous
+     PSS by 25.1–25.4 MiB and shared PSS by 6.2 MiB. ASCII127 added
+     36.8 MiB anonymous and 6.5 MiB shared PSS. File-backed PSS was
+     stable. The C backend added about 0.5 MiB anonymous PSS for
+     each input. Lisp RSS after the narrow client operations was
+     102.1–102.7 MiB, up from 97.9–98.1 MiB after population.
+     See `/var/tmp/pg-lisp-p13-current-client-rss-census.srdrdg/`.
+
+     Six current CPU profiles checked 36 operations each at 50,000
+     rows and 64 KiB. The indexed ordered-bytea query spent 60 of 79
+     samples inside index scanning, including 14 in canonical heap
+     row decoding. Interrupt polling had 6 self samples there, 10
+     of 225 on the int4 cursor, 13 of 241 on int8, and 1.6–2.9%
+     in the three interleaved aggregates. See
+     `/var/tmp/pg-lisp-p13-current-client-cpu-profile.iGaTTj/`.
+
+     A same-image fast path routed idle interrupt polls around the
+     existing handler. All 54 pairs returned exact results, with
+     four operations per measurement and nine pairs per workload.
+     Median paired CPU changes ranged from −1.3% to +1.2% and
+     allocation stayed within 0.05 MiB. The fast path stayed out of
+     production. See
+     `/var/tmp/pg-lisp-p13-interrupt-fastpath-ab.mrNgHz/`.
+
      The TOAST probe and key encoding image passed 36 fresh paired
      client checks at 50,000 rows, with 64 KiB and 4 MiB work memory.
      All twelve CPU medians met the target at 1.63–2.82× C. Both
