@@ -13204,6 +13204,50 @@ about 9.3 MiB less allocation. Peak RSS through client execution
 rose by up to 11.4 MiB on the ordered ASCII127 workload at 4 MiB
 work_mem. See `/var/tmp/pg-lisp-p14-index-rightmost-saved-ab.FiDymf/`
 and `/var/tmp/pg-lisp-p13-indexed-rightmost-cold.eSMoZV/`.
+The analyzed P13 rerun passed 36 fresh pairs against C. Client
+CPU ranged from 1.70–3.10× C and peak RSS from 2.07–3.97× C.
+Three of twelve workload and budget groups met both 3× targets.
+The integer cursor groups reached roughly 101 MiB during setup
+and 105–106 MiB through client execution. Ordered ASCII127 at
+4 MiB work_mem added about 9.9 MiB after setup, for a 122.3 MiB
+peak. See `/var/tmp/pg-lisp-p13-indexed-rightmost-analyzed.uveme8/`.
+Allocation profiles for the 4 MiB ordered ASCII127 and bytea
+cases attributed about 22% and 44% of sampled client allocation
+to compact spill decoding. At that budget, the ASCII127 peak
+grew during client execution, after ANALYZE. See
+`/var/tmp/pg-lisp-p13-rightmost-client-profile.LOvWxg/`.
+
+Ordered non-DISTINCT STRING_AGG now reuses owned text and bytea
+payloads from consumed compact spill items. The transition copies
+each value and delimiter before the reader advances. Ordinary
+replay retains its own payloads, and malformed UTF-8 still raises
+an error. A saved-image test with changing and NULL delimiters
+matched C exactly for ASCII127, UTF-8, bytea, and DISTINCT at
+64 KiB and 4 MiB. All 2,189 Rove checks passed.
+
+Across 36 cold pairs, ordered ASCII127 allocated about 8.4 MiB
+less and used 1–8% less client CPU. Peak RSS fell 4.3 MiB at
+64 KiB and rose 1.8 MiB at 4 MiB. Ordered UTF-8 and bytea each
+allocated 3.1 MiB less at 64 KiB, with about 1.1 MiB lower peak
+RSS. The cursor controls kept allocation flat and peaked about
+0.9–1.1 MiB lower. See
+`/var/tmp/pg-lisp-p13-ordered-spill-payload-final-ab.1jeBQQ/`
+and `/var/tmp/pg-lisp-p13-ordered-spill-payload-live.o2TGUi/`.
+
+The rightmost build passed 42 cold P14 pairs against C with exact
+survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
+and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
+Four of fourteen groups met both 3× targets. Indexed network INSERT
+used 3.93–4.02× C CPU, down from 4.85–5.01× in the preceding rerun.
+See `/var/tmp/pg-lisp-p14-current-after-rightmost-c.gzhfbU/`.
+
+A REPL trial reused a private vector for plain B-tree leaf items in
+indexed INSERT batches. Variable-width items preserved exact page
+bytes, and ten workload pairs passed the data and WAL checks.
+Indexed cases allocated 7.2–13.2 MiB less, but median INSERT CPU
+varied from 3% lower to 2% higher and peak RSS rose about 2 MiB in
+the int8 and indexed ASCII127 holdouts. The buffer stayed
+experimental. See `/var/tmp/pg-lisp-p14-index-plain-entry-item-ab.83NmNN/`.
 
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture

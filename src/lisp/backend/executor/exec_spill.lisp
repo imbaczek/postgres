@@ -1794,22 +1794,26 @@ Write within [START, LIMIT) and leave the frame length relative to START."
               (aref buffer (1+ start)) (logand size #xff))
         size))))
 
-(defun query-spill-octet-field (buffer start end borrow-p)
+(defun query-spill-octet-field (buffer start end borrow-p &optional reuse)
   "Read octets, borrowing wide fields only for a terminal replay consumer."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum start end))
   (let ((size (- end start)))
-    (if (and borrow-p (>= size 64))
-        (make-array size :element-type '(unsigned-byte 8)
-                         :displaced-to buffer :displaced-index-offset start)
-        (subseq buffer start end))))
+    (cond ((and borrow-p (>= size 64))
+           (make-array size :element-type '(unsigned-byte 8)
+                            :displaced-to buffer :displaced-index-offset start))
+          ((and (not borrow-p)
+                (typep reuse '(simple-array (unsigned-byte 8) (*)))
+                (= size (length reuse)))
+           (replace reuse buffer :start2 start :end2 end))
+          (t (subseq buffer start end)))))
 
 (defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0)
                                                   projected-key-slots projected-keys reusable-vector)
   "Decode a compact frame in BUFFER spanning [START, END).
 WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode.
 A mixed terminal spool can supply masks for multiple record widths.
-REUSABLE-VECTOR and its immediate vector children belong to a consumed sort row.
+REUSABLE-VECTOR and its payloads belong to a consumed sort row.
 For an intermediate merge, fill PROJECTED-KEYS and return the sequence without
 materializing the other fields. Return NIL for an envelope that needs ordinary replay."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
@@ -1827,7 +1831,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                (let ((length (take-size)))
                  (when (> length (- end position)) (error "Truncated spill vector"))
                  length))
-             (take-value (&optional text-slots wire-text-p discard-p reuse reuse-children-p)
+             (take-value (&optional text-slots wire-text-p discard-p reuse (reuse-depth 0))
                (ecase (take-byte)
                  (0 nil)
                  (1 +null+)
@@ -1843,30 +1847,32 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                                       (%utf8-span-valid-p buffer position last))
                                  (unless discard-p
                                    (query-spill-octet-field buffer position last t))
-                                 (bytes->string buffer :start position :end last :compact-ascii-p t))
+                                 (bytes->string buffer :start position :end last
+                                                       :compact-ascii-p t :reuse reuse))
                         (setf position last))))
                  (6 (let* ((length (take-vector-length))
                            (text-slots (if (consp text-slots)
                                            (find length text-slots :key #'length)
                                            text-slots))
                            (reusing-p (and (simple-vector-p reuse) (= length (length reuse))))
-                           (reuse-elements-p (and reusing-p reuse-children-p))
+                           (reuse-elements-p (and reusing-p (plusp reuse-depth)))
+                           (child-depth (if reuse-elements-p (1- reuse-depth) 0))
                            (value (if reusing-p reuse (make-array length))))
                       (if (and text-slots (= length (length text-slots)))
                           (dotimes (index length value)
                             (setf (svref value index)
                                   (take-value nil (= 1 (sbit text-slots index)) nil
-                                              (when reuse-elements-p (svref value index)))))
+                                              (when reuse-elements-p (svref value index)) child-depth)))
                           (dotimes (index length value)
                             (setf (svref value index)
                                   (take-value nil nil nil
-                                              (when reuse-elements-p (svref value index))))))))
+                                              (when reuse-elements-p (svref value index)) child-depth))))))
                  (7 (cons (take-value) (take-value)))
                  (8 (let* ((length (take-size))
                            (last (+ position length)))
                       (when (> last end) (error "Truncated sort spill bytes"))
                       (prog1 (unless discard-p
-                               (query-spill-octet-field buffer position last wire-text-p))
+                               (query-spill-octet-field buffer position last wire-text-p reuse))
                         (setf position last))))
                  (9 (when (> (+ position 8) end) (error "Truncated sort spill bigint"))
                   (prog1 (heap-read-int8 buffer position)
@@ -1910,7 +1916,8 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                         (decf remaining)))))
                 (unless (= position end) (error "Invalid sort spill item length"))
                 (when (zerop remaining) sequence))))
-          (let ((value (take-value wire-text-slots nil nil reusable-vector t)))
+          ;; The sort envelope and its row and key vectors own their decoded fields.
+          (let ((value (take-value wire-text-slots nil nil reusable-vector (if reusable-vector 2 0))))
             (unless (= position end) (error "Invalid sort spill item length"))
             value)))))
 

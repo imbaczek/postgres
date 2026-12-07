@@ -35,14 +35,18 @@
 (defun string->bytes (string)
   (sb-ext:string-to-octets string :external-format :utf-8))
 
-(defun %decode-short-utf8-octets (bytes start end)
-  "Decode a bounded UTF-8 span, returning NIL for malformed input."
+(defun %decode-short-utf8-octets (bytes start end &optional reuse)
+  "Decode a bounded UTF-8 span into an owned string.
+REUSE may supply private storage of the exact size. Return NIL on malformed input."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end)
+           (type (or null (simple-array character (*))) reuse)
            (optimize (speed 3) (safety 1)))
   ;; Every output scalar starts at a byte outside the continuation range.
   (let* ((size (%utf8-span-scalar-count bytes start end))
-         (output (make-string size :element-type 'character)))
+         (output (if (and reuse (= (length reuse) size))
+                     reuse
+                     (make-string size :element-type 'character))))
     (and (%walk-short-utf8-octets bytes start end output) output)))
 
 #+x86-64
@@ -88,12 +92,13 @@
   (when (%utf8-span-valid-p bytes start end)
     (subseq bytes start end)))
 
-(defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p)
-  "Decode UTF-8 from the byte span [START, END) into a new string.
-BYTES must remain stable during decoding; the returned string owns its contents.
+(defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p reuse)
+  "Decode UTF-8 from the byte span [START, END) to an owned string.
+BYTES must remain stable during decoding.
 Simple ASCII spans use the direct copy. Bounded compact spans can decode valid
 UTF-8 into a single allocation. SBCL handles invalid spans and other inputs.
-COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept it."
+COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept it.
+REUSE may supply private storage of the chosen element type and exact length."
   (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
              (typep start 'fixnum)
              (or (null end) (typep end 'fixnum)))
@@ -101,12 +106,18 @@ COMPACT-ASCII-P stores verified ASCII in a base string for callers that accept i
       (when (and (<= 0 start limit (length bytes))
                  (%octet-span-ascii-p bytes start limit))
         (return-from bytes->string
-          (%octet-span-copy-ascii bytes start limit
-                                  (make-string (- limit start) :element-type
-                                               (if compact-ascii-p 'base-char 'character)))))
+          (%octet-span-copy-ascii
+           bytes start limit
+           (if (and compact-ascii-p (typep reuse 'simple-base-string)
+                    (= (length reuse) (- limit start)))
+               reuse
+               (make-string (- limit start) :element-type
+                            (if compact-ascii-p 'base-char 'character))))))
       (when (and compact-ascii-p (<= 0 start limit (length bytes))
                  (<= (- limit start) 4096))
-        (let ((decoded (%decode-short-utf8-octets bytes start limit)))
+        (let ((decoded (%decode-short-utf8-octets
+                        bytes start limit
+                        (and (typep reuse '(simple-array character (*))) reuse))))
           (when decoded (return-from bytes->string decoded))))))
   (sb-ext:octets-to-string bytes :start start :end end :external-format :utf-8))
 
