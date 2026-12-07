@@ -12663,6 +12663,26 @@ text and network. These runs used the profiler on Lisp only and did
 not include CHECKPOINT. See
 `/var/tmp/pg-lisp-p14-post-watermark-sprof.SXsajC/`.
 
+A follow-up instrumented all twelve workload and deletion-layout
+combinations at 80,000 rows. Every batch with page images already
+allowed the certified zero-gap encoding. Of 299,611 appended page
+images, 299,064 qualified, for a cumulative 1,994 MiB reduction
+in page-image payload across the twelve runs. Batches that disabled
+the encoding carried no full page images. All survivor checks passed.
+Relaxing the gap eligibility gates would leave the measured WAL
+volume unchanged. See `/var/tmp/pg-lisp-p14-certified-gap-census.dhgf3S/`.
+
+An unprofiled 80,000-row tmpfs comparison passed all 36 paired
+ordinary VACUUM and subsequent CHECKPOINT result checks. With alternating
+deletes, combined cluster CPU was 3.41–4.39× C for int4, int8, network,
+ASCII127 and external text, and 1.44× for random bytea. With contiguous
+deletes it was 3.21× for int4 and 1.81–2.87× for the other five cases.
+Across both phases, peak RSS was 3.90–3.98× for the integer indexes,
+3.21–3.61× for ASCII127, 2.72–2.75× for network, and 0.92–0.96×
+for the external workloads. RSS compares the Lisp server process with
+the C VACUUM backend. The CPU measurement also includes the C checkpointer.
+See `/var/tmp/pg-lisp-p14-vacuum-checkpoint-pair.PxcH9M/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
