@@ -12791,6 +12791,35 @@ external-data controls generated identical WAL, with VACUUM CPU
 changing by −0.1% to +6.5% and peak RSS by −0.53 to +4.70 MiB.
 See `/var/tmp/pg-lisp-p14-cutoff-production-paired.eMHeqw/`.
 
+The current image passed 24 profiled ordinary VACUUM and CHECKPOINT
+runs. Primary WAL apply accounted for 96 of 448 inclusive CPU samples
+on alternating external text and 17 of 82 on alternating network keys.
+Posting rebuilds accounted for 13 of 84 alternating int4 and int8
+samples. See `/var/tmp/pg-lisp-p14-current-ordinary-profile.wb5an1/`.
+
+Reusing one temporary posting buffer matched 100 rebuilt leaf pages.
+Across 36 live VACUUM pairs, first-pass WAL matched and all survivor
+checks passed. Alternating int4 and int8 vacuum allocated 1.70 and
+1.74 MiB less, with CPU changes of −4.14% and +1.50%. The int8 peak
+rose 5.46 MiB. The scratch-only trial was dropped. See
+`/var/tmp/pg-lisp-p14-posting-scratch-ab.s9VfUk/`.
+
+A read-only census at 6,000 rows with alternating deletions counted 262
+network gap images and 254 adjacent writes within a record.
+Alternating external text produced 6,046 gap images under the TOAST
+owner. None could be retained as a header prefix because their
+upper boundary left live bytes after the gap. A direct positional
+write trial used the validated prefix, zero span and suffix for
+6,000 of those TOAST pages. WAL volume and survivor checks matched,
+and process write calls fell from 6,240 to 616 in the paired smoke
+test. Killing the server after a 16-page direct write recovered all
+3,000 survivors and the checked TOAST payload using the original
+saved image. A subsequent FREEZE passed. See
+`/var/tmp/pg-lisp-p14-vectored-census.PBTHlf/`,
+`/var/tmp/pg-lisp-p14-deferred-prefix-census.kr8Vzg/`,
+`/var/tmp/pg-lisp-p14-direct-toast-smoke.dLev3T/`, and
+`/var/tmp/pg-lisp-p14-direct-toast-crash.bIQvaK/`.
+
 The cooperative-stop fixture requested cancellation after the fifth
 heap page on a 12,000-row indexed table. Both the scan and reap stopped
 before processing page 65. After immediate restart, the scan cut retained
