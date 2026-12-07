@@ -2699,10 +2699,34 @@ def plpgsql_return_query(cursor, _setup):
     verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_query_show(cursor)
     verify_plpgsql_dynamic_token_bindings(cursor)
+    verify_plpgsql_return_query_table(cursor)
     verify_plpgsql_return_next(cursor)
     verify_plpgsql_record_shape(cursor)
     verify_sql_record_shape(cursor)
     verify_scalar_record_shape(cursor)
+
+
+def verify_plpgsql_return_query_table(cursor):
+    cursor.execute("CREATE TABLE p12_return_table_input(n integer, label text)")
+    cursor.execute("INSERT INTO p12_return_table_input VALUES (2, NULL), (1, 'one')")
+    assert cursor.execute("""
+        WITH source AS (TABLE public.p12_return_table_input)
+        TABLE source ORDER BY n
+    """, prepare=True, binary=True).fetchall() == [(1, "one"), (2, None)]
+    cursor.execute("""
+        CREATE FUNCTION p12_return_table(max_rows integer)
+        RETURNS TABLE(n integer, label text) LANGUAGE plpgsql AS $$
+        BEGIN
+          RETURN QUERY TABLE ONLY (public.p12_return_table_input) ORDER BY n LIMIT 1;
+          RETURN QUERY EXECUTE 'TABLE p12_return_table_input ORDER BY n DESC LIMIT $1'
+            USING max_rows;
+        END$$
+    """)
+    sql = "SELECT * FROM p12_return_table(%s)"
+    assert cursor.execute(sql, (0,), prepare=True, binary=True).fetchall() == [(1, "one")]
+    assert cursor.execute(sql, (2,), prepare=True, binary=True).fetchall() == [
+        (1, "one"), (2, None), (1, "one"),
+    ]
 
 
 def verify_plpgsql_dynamic_token_bindings(cursor):

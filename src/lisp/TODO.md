@@ -2459,7 +2459,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     rows through the ordinary setting lookup. Paired checks cover
     prepared binary results, FOUND, a dynamic SHOW followed by a
     parameterized SELECT, and diagnostic precedence for unknown settings,
-    result type mismatch, and non-volatile functions. TABLE, SHOW ALL,
+    result type mismatch, and non-volatile functions. SHOW ALL,
     EXPLAIN and MERGE RETURNING remain open. See
     `/var/tmp/pg-lisp-p12-return-query-show-final.A7OLkp/`.
     Twelve cold pairs returned 2,000 exact binary rows per query.
@@ -2507,6 +2507,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     search_path. A Rove check covered source mutation, eviction, the
     length limit and retry after a lexer error. See
     `/var/tmp/pg-lisp-p12-dynamic-token-cache-client.myCMgn/`.
+    TABLE now uses the wildcard SELECT path, including in static and
+    dynamic RETURN QUERY. Prepared binary checks covered qualified
+    names, ONLY, explicit *, CTEs, set operations, scalar and derived
+    subqueries, views, and matched SQLSTATEs for malformed statements.
+    It shares the existing SELECT limits on inheritance, three-part
+    relation names and locking clauses. See
+    `/var/tmp/pg-lisp-p12-table-select-final.mfQTa0/`.
+    Six cold pairs returned exact binary rows for ordered TABLE with
+    20,000 int4, int8 and ASCII127 rows at 64 KiB work_mem. Median CPU
+    was 27.24–37.52× C and peak RSS was 4.46–5.01×. See
+    `/var/tmp/pg-lisp-p12-return-query-table-benchmark.Bfbogz/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

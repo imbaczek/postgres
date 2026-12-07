@@ -757,6 +757,9 @@
       (when order (syntax-error p))
       (list :type :call :name reference :arguments arguments :variadic variadic))))
 
+(defun select-keyword-start-p (p)
+  (or (kw-p p "select") (kw-p p "with") (kw-p p "values") (kw-p p "table")))
+
 (defun parse-statement (p)
   (cond
     ((match-kw p "grant")
@@ -772,7 +775,7 @@
     ((match-kw p "call") (parse-call-statement p))
     ((kw-p p "with") (parse-with-select p))
     ((match-kw p "select") (parse-select p))
-    ((kw-p p "values") (parse-select-expression p))
+    ((or (kw-p p "values") (kw-p p "table")) (parse-select-expression p))
     ((punct-p p #\() (parse-select-expression p))
     ((match-kw p "declare") (parse-declare-cursor p))
     ((match-kw p "fetch") (parse-fetch-cursor p :fetch-cursor))
@@ -914,7 +917,7 @@
       (expect-punct p #\)))
     (when (and (eq timing-p t) (not analyze-p))
       (ereport "22023" "EXPLAIN option TIMING requires ANALYZE"))
-    (if (or (kw-p p "select") (kw-p p "with") (kw-p p "values") (punct-p p #\())
+    (if (or (select-keyword-start-p p) (punct-p p #\())
         (list :type :explain :analyze-p analyze-p
               :timing-p (and analyze-p (not (null timing-p)))
               :format output-format :buffers-p buffers-p
@@ -974,10 +977,27 @@
                             collect row))))
         (list :type :select :values-query-p t :targets (values-row-targets first)))))
 
+(defun parse-relation-reference (p)
+  (let ((name (pident p)))
+    (if (match-punct p #\.)
+        (make-sql-relation-name :schema name :name (pident p))
+        name)))
+
+(defun parse-table-query (p)
+  "Normalize TABLE to the SELECT representation used for a wildcard relation scan."
+  ;; The executor only supports scans of relations without inheritance.
+  (let ((source (if (match-kw p "only")
+                    (if (punct-p p #\()
+                        (with-parens (p) (parse-relation-reference p))
+                        (parse-relation-reference p))
+                    (prog1 (parse-relation-reference p) (match-op p "*")))))
+    (list :type :select :targets (list (list :star t)) :from source)))
+
 (defun parse-select-operand (p)
   (cond ((match-punct p #\()
          (with-parens (p :opening-consumed t) (parse-select-expression p)))
         ((kw-p p "values") (parse-values-query p))
+        ((match-kw p "table") (parse-table-query p))
         (t (expect-kw p "select") (parse-select-core p))))
 
 (defun parse-select-expression (p)
@@ -1329,11 +1349,7 @@
 (defun parse-copy (p)
   (let* ((query (when (match-punct p #\()
                   (with-parens (p :opening-consumed t) (parse-select-expression p))))
-         (table (unless query
-                  (let ((name (pident p)))
-                    (if (match-punct p #\.)
-                        (make-sql-relation-name :schema name :name (pident p))
-                        name))))
+         (table (unless query (parse-relation-reference p)))
          (columns (when (and table (match-punct p #\())
                     (with-parens (p :opening-consumed t) (parse-ident-list p)))))
     (when (/= (length columns) (length (remove-duplicates columns :test #'string=)))
@@ -3063,12 +3079,11 @@ Qualified names use catalog cast syntax, with admission checked against the heap
 (defun select-start-p (p)
   ;; Look through parentheses only when they form a complete query operand.
   "Recognize a complete subquery operand, preserving scalar expression continuations."
-  (when (or (kw-p p "select") (kw-p p "with") (kw-p p "values"))
+  (when (select-keyword-start-p p)
     (return-from select-start-p t))
   (let ((lookahead (copy-sql-parser p)))
     (loop while (match-punct lookahead #\())
-    (unless (or (kw-p lookahead "select") (kw-p lookahead "with")
-                (kw-p lookahead "values"))
+    (unless (select-keyword-start-p lookahead)
       (return-from select-start-p nil)))
   (let ((lookahead (copy-sql-parser p)))
     (handler-case
@@ -4028,7 +4043,7 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
     ((match-punct p #\()
      (let ((start (1- (sql-parser-pos p))))
        (with-parens (p :opening-consumed t)
-         (if (or (kw-p p "select") (kw-p p "with") (kw-p p "values"))
+         (if (select-keyword-start-p p)
              (list :sublink :scalar (parse-select-expression p) nil nil)
              (let ((expression (parse-expr p)))
                (cond
