@@ -1249,10 +1249,9 @@ Without an installed root, return session rows."
            (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track"))
            (session-setting-descriptor-row (find-session-setting "pg_stat_statements.track_planning"))))))
 
-(defun startup-setting-show-value (name)
+(defun startup-setting-show-value (name &optional (configuration (startup-capture-configuration)))
   "Read NAME from one installed root and render the descriptor's display units."
-  (let* ((configuration (startup-capture-configuration))
-         (settings (when configuration (startup-configuration-settings configuration)))
+  (let* ((settings (when configuration (startup-configuration-settings configuration)))
          (entry (when settings (gethash name settings))))
     (when entry
       (let* ((value (getf entry :value))

@@ -2947,6 +2947,36 @@ def verify_plpgsql_return_query_show(cursor):
     else:
         raise AssertionError("SHOW must validate the text result descriptor")
 
+    show = cursor.execute("SHOW ALL", prepare=True, binary=True)
+    assert [(column.name, column.type_code) for column in show.description] == [
+        ("name", 25), ("setting", 25), ("description", 25),
+    ]
+    settings = show.fetchall()
+    assert ("work_mem", "64kB", "Sets the maximum memory to be used for query workspaces.") in settings
+    for kind, statement in (("static", "SHOW ALL"), ("dynamic", "EXECUTE 'SHOW ALL'")):
+        cursor.execute(f"""
+            CREATE FUNCTION p12_show_all_{kind}()
+            RETURNS TABLE(n text, s text, d text) LANGUAGE plpgsql AS $$
+            BEGIN RETURN QUERY {statement};
+              IF NOT FOUND THEN RAISE EXCEPTION 'SHOW ALL produced no rows'; END IF;
+            END$$
+        """)
+        query = f"SELECT * FROM p12_show_all_{kind}()"
+        assert cursor.execute(query, prepare=True, binary=True).fetchall() == settings
+    cursor.execute("""
+        CREATE FUNCTION p12_show_all_wrong_shape() RETURNS SETOF text LANGUAGE plpgsql AS $$
+        BEGIN RETURN QUERY SHOW ALL; END$$
+    """)
+    try:
+        with cursor.connection.transaction():
+            cursor.execute("SELECT * FROM p12_show_all_wrong_shape()")
+    except psycopg.errors.DatatypeMismatch as error:
+        assert error.diag.message_detail == (
+            "Number of returned columns (3) does not match expected column count (1)."
+        )
+    else:
+        raise AssertionError("SHOW ALL must validate the three-column result descriptor")
+
 
 def verify_plpgsql_return_query_call(cursor):
     cursor.execute("CREATE TABLE p12_return_call_effects(n integer)")

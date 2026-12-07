@@ -10479,6 +10479,46 @@ def verify_extended_show(peers):
             ]
             for message in expected:
                 assert peer.receive() == message
+            settings = peer.query("SHOW ALL")
+            assert len(settings) > 5
+            assert any(row[0] == "work_mem" for row in settings[5:])
+            all_columns = struct.pack("!H", 3) + b"".join(
+                name + b"\0" + field_type + b"\0\1"
+                for name in (b"name", b"setting", b"description")
+            )
+            show_statement = b"show_all_settings"
+            show_portal = b"show_all_settings_portal"
+            peer.socket.sendall(
+                parse("SHOW ALL", name=show_statement)
+                + bind((), results=(1,), statement=show_statement, portal=show_portal)
+                + frame(b"D", b"P" + show_portal + b"\0")
+                + frame(b"E", show_portal + b"\0" + struct.pack("!I", 5))
+                + frame(b"S", b"")
+            )
+            assert peer.receive() == (b"1", b"")
+            assert peer.receive() == (b"2", b"")
+            assert peer.receive() == (b"T", all_columns)
+            for index, row in enumerate(settings):
+                if index == 5:
+                    assert peer.receive() == (b"s", b"")
+                    assert peer.receive() == (b"Z", b"T")
+                    peer.query("SAVEPOINT preserve_show_all")
+                    try:
+                        peer.query("SELECT 1 / 0")
+                    except WireError as error:
+                        assert error.sqlstate == "22012"
+                    else:
+                        raise AssertionError("SAVEPOINT test must enter failed transaction state")
+                    peer.query("ROLLBACK TO SAVEPOINT preserve_show_all")
+                    old_work_mem = peer.query("SHOW work_mem")[0][0]
+                    new_work_mem = 128 if old_work_mem == "64kB" else 64
+                    peer.query(f"SET LOCAL work_mem = {new_work_mem}")
+                    assert peer.query("SHOW work_mem") == [[f"{new_work_mem}kB"]]
+                    peer.socket.sendall(frame(b"E", show_portal + bytes(5)) + frame(b"S", b""))
+                kind, body = peer.receive()
+                assert kind == b"D" and peer.data_row(body) == row
+            assert peer.receive() == (b"C", b"SHOW\0")
+            assert peer.receive() == (b"Z", b"T")
             statement = b"set_limit"
             portal = b"set_limit_portal"
             assert cycle(peer, [

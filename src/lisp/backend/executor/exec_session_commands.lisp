@@ -283,14 +283,21 @@ Do not perform wire I/O while restoring transaction state."
                 name)))
     (send-command-complete stream "RESET")))
 
-(defun sql-setting-value (name &optional missing-ok)
-  "Shared SHOW/current_setting value path, using C's human unit formatting."
+(defun sql-setting-value (name &optional missing-ok (configuration nil configuration-p))
+  "Render the effective display value, using a supplied startup snapshot for a bulk read."
   (setf name (string-downcase name))
   (when (string= name "effective_wal_level")
-    (return-from sql-setting-value (startup-effective-wal-level)))
-  (multiple-value-bind (value present-p) (session-extra-setting-value name)
+    (return-from sql-setting-value
+      (if configuration-p (startup-effective-wal-level configuration) (startup-effective-wal-level))))
+  (multiple-value-bind (value present-p)
+      (if configuration-p
+          (session-extra-setting-value name configuration)
+          (session-extra-setting-value name))
     (when present-p (return-from sql-setting-value value)))
-  (multiple-value-bind (value present-p) (startup-setting-show-value name)
+  (multiple-value-bind (value present-p)
+      (if configuration-p
+          (startup-setting-show-value name configuration)
+          (startup-setting-show-value name))
     (when present-p (return-from sql-setting-value value)))
   (cond
     ((string= name "transaction_isolation")
@@ -320,11 +327,141 @@ Do not perform wire I/O while restoring transaction state."
    :name (or (find name '("DateStyle" "IntervalStyle" "TimeZone") :test #'string-equal) name)
    :type-oid +textoid+ :typlen -1 :typmod -1))
 
+(defparameter *show-all-setting-descriptions*
+  '(("application_name" "Sets the application name to be reported in statistics and logs.")
+    ("archive_command" "Sets the shell command that will be called to archive a WAL file.")
+    ("archive_mode" "Allows archiving of WAL files using \"archive_command\".")
+    ("authentication_timeout" "Sets the maximum allowed time to complete client authentication.")
+    ("autovacuum" "Starts the autovacuum subprocess.")
+    ("autovacuum_freeze_max_age"
+     "Age at which to autovacuum a table to prevent transaction ID wraparound.")
+    ("autovacuum_vacuum_insert_scale_factor"
+     "Number of tuple inserts prior to vacuum as a fraction of reltuples.")
+    ("autovacuum_vacuum_insert_threshold" "Minimum number of tuple inserts prior to vacuum.")
+    ("autovacuum_vacuum_max_threshold"
+     "Maximum number of tuple updates or deletes prior to vacuum.")
+    ("autovacuum_vacuum_scale_factor"
+     "Number of tuple updates or deletes prior to vacuum as a fraction of reltuples.")
+    ("autovacuum_vacuum_threshold" "Minimum number of tuple updates or deletes prior to vacuum.")
+    ("bytea_output" "Sets the output format for bytea.")
+    ("check_function_bodies" "Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.")
+    ("checkpoint_timeout" "Sets the maximum time between automatic WAL checkpoints.")
+    ("client_encoding" "Sets the client's character set encoding.")
+    ("cluster_name" "Sets the name of the cluster, which is included in the process title.")
+    ("data_directory" "Sets the server's data directory." :restricted)
+    ("data_directory_mode" "Shows the mode of the data directory.")
+    ("DateStyle" "Sets the display format for date and time values.")
+    ("deadlock_timeout" "Sets the time to wait on a lock before checking for deadlock.")
+    ("default_transaction_read_only" "Sets the default read-only status of new transactions.")
+    ("effective_wal_level" "Shows effective WAL level.")
+    ("extra_float_digits" "Sets the number of digits displayed for floating-point values.")
+    ("full_page_writes" "Writes full pages to WAL when first modified after a checkpoint.")
+    ("hba_file" "Sets the server's \"hba\" configuration file." :restricted)
+    ("hot_standby" "Allows connections and queries during recovery.")
+    ("hot_standby_feedback"
+     "Allows feedback from a hot standby to the primary that will avoid query conflicts.")
+    ("ident_file" "Sets the server's \"ident\" configuration file." :restricted)
+    ("in_hot_standby" "Shows whether hot standby is currently active.")
+    ("IntervalStyle" "Sets the display format for interval values.")
+    ("listen_addresses" "Sets the host name or IP address(es) to listen to.")
+    ("log_hostname" "Logs the host name in the connection logs.")
+    ("log_min_duration_statement"
+     "Sets the minimum execution time above which all statements will be logged.")
+    ("log_min_error_statement"
+     "Causes all statements generating error at or above this level to be logged.")
+    ("log_statement" "Sets the type of statements logged.")
+    ("max_connections" "Sets the maximum number of concurrent connections.")
+    ("max_locks_per_transaction" "Sets the maximum number of locks per transaction.")
+    ("max_prepared_transactions"
+     "Sets the maximum number of simultaneously prepared transactions.")
+    ("max_replication_slots"
+     "Sets the maximum number of simultaneously defined replication slots.")
+    ("max_slot_wal_keep_size"
+     "Sets the maximum WAL size that can be reserved by replication slots.")
+    ("max_wal_senders" "Sets the maximum number of simultaneously running WAL sender processes.")
+    ("max_wal_size" "Sets the WAL size that triggers a checkpoint.")
+    ("max_worker_processes" "Maximum number of concurrent worker processes.")
+    ("pg_lisp.build_revision" "Shows the build revision of the pg-lisp server.")
+    ("pg_stat_statements.enabled" "Enables statement statistics collection.")
+    ("pg_stat_statements.max"
+     "Sets the maximum number of statements tracked by pg_stat_statements.")
+    ("pg_stat_statements.max_text_bytes" "Sets the statement text storage limit in bytes.")
+    ("pg_stat_statements.track" "Selects which statements are tracked by pg_stat_statements.")
+    ("pg_stat_statements.track_planning"
+     "Selects whether planning duration is tracked by pg_stat_statements.")
+    ("port" "Sets the TCP port the server listens on.")
+    ("primary_conninfo"
+     "Sets the connection string to be used to connect to the sending server." :restricted)
+    ("primary_slot_name" "Sets the name of the replication slot to use on the sending server.")
+    ("recovery_target"
+     "Set to \"immediate\" to end recovery as soon as a consistent state is reached.")
+    ("recovery_target_lsn"
+     "Sets the LSN of the write-ahead log location up to which recovery will proceed.")
+    ("recovery_target_name" "Sets the named restore point up to which recovery will proceed.")
+    ("recovery_target_time" "Sets the time stamp up to which recovery will proceed.")
+    ("recovery_target_timeline" "Specifies the timeline to recover into.")
+    ("recovery_target_xid" "Sets the transaction ID up to which recovery will proceed.")
+    ("reserved_connections"
+     "Sets the number of connection slots reserved for roles with privileges of pg_use_reserved_connections.")
+    ("restore_command"
+     "Sets the shell command that will be called to retrieve an archived WAL file.")
+    ("search_path" "Sets the schema search order for names that are not schema-qualified.")
+    ("server_encoding" "Shows the server (database) character set encoding.")
+    ("server_version" "Shows the server version.")
+    ("server_version_num" "Shows the server version as an integer.")
+    ("standard_conforming_strings"
+     "Nonstandard strings are no longer supported; this can only be true.")
+    ("statement_timeout" "Sets the maximum allowed duration of any statement.")
+    ("superuser_reserved_connections"
+     "Sets the number of connection slots reserved for superusers.")
+    ("synchronous_commit" "Sets the current transaction's synchronization level.")
+    ("synchronous_standby_names"
+     "Number of synchronous standbys and list of names of potential synchronous ones.")
+    ("temp_file_limit" "Limits the total size of all temporary files used by each process.")
+    ("TimeZone" "Sets the time zone for displaying and interpreting time stamps.")
+    ("track_commit_timestamp" "Collects transaction commit time.")
+    ("transaction_isolation" "Sets the current transaction's isolation level.")
+    ("transaction_read_only" "Sets the current transaction's read-only status.")
+    ("wal_keep_size" "Sets the size of WAL files held for standby servers.")
+    ("wal_level" "Sets the level of information written to the WAL.")
+    ("wal_log_hints"
+     "Writes full pages to WAL when first modified after a checkpoint, even for a non-critical modification.")
+    ("wal_receiver_status_interval"
+     "Sets the maximum interval between WAL receiver status reports to the sending server.")
+    ("wal_segment_size" "Shows the size of write ahead log segments.")
+    ("wal_writer_delay" "Time between WAL flushes performed in the WAL writer.")
+    ("wal_writer_flush_after" "Amount of WAL written out by WAL writer that triggers a flush.")
+    ("work_mem" "Sets the maximum memory to be used for query workspaces."))
+  "Display names, short descriptions and visibility flags for supported SQL settings.
+The standard entries follow guc_parameters.dat, omitting GUC_NO_SHOW_ALL.")
+
+(defun show-result-columns (name)
+  (if (string-equal name "all")
+      (mapcar #'show-result-column '("name" "setting" "description"))
+      (list (show-result-column name))))
+
+(defun show-result-rows (name)
+  "Read effective display values, omitting settings unavailable on this server."
+  (if (string-equal name "all")
+      (let ((configuration (startup-capture-configuration))
+            (read-all-p (sql-has-role "pg_read_all_settings" "USAGE")))
+        (loop for (display-name description restricted-p) in *show-all-setting-descriptions*
+              for value = (cond
+                            ((and restricted-p (not read-all-p)) +null+)
+                            ((and (null configuration) (null *physical-recovery-state*)
+                                  (string= display-name "effective_wal_level")) +null+)
+                            ((and (null configuration) (string= display-name "data_directory_mode")
+                                  (not (and *pgdata* (probe-file *pgdata*)))) +null+)
+                            (t (sql-setting-value display-name t configuration)))
+              unless (eq value +null+)
+                collect (list display-name value description)))
+      (list (list (sql-setting-value name)))))
+
 (defun exec-show (stream ast)
   (let* ((name (string-downcase (getf ast :name)))
-         (value (sql-setting-value name)))
-    (send-row-description stream (list (show-result-column name)))
-    (send-data-row-text stream (list value))
+         (rows (show-result-rows name)))
+    (send-row-description stream (show-result-columns name))
+    (dolist (row rows) (send-data-row-text stream row))
     (send-command-complete stream "SHOW")))
 
 ;;; ---- DDL ----

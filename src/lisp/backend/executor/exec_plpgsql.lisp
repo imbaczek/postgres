@@ -660,17 +660,20 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                           (list (cons "" (cdar fields)))))))
       (declare (dynamic-extent #'receive-row))
       (cond
-        ((member type '(:call :show))
-         (multiple-value-bind (row targets)
-             (ecase type
-               (:call (invoke-call-statement query routine :return-query))
-               (:show
-                ;; SPI resolves the setting while discovering the result descriptor.
-                (let ((value (sql-setting-value (getf query :name))))
-                  (check-procedural-utility-volatility routine "SHOW")
-                  (values (vector value) '((:type :text :typmod -1))))))
+        ((eq type :call)
+         (multiple-value-bind (row targets) (invoke-call-statement query routine :return-query)
            (check-utility-shape targets)
            (receive-row row)))
+        ((eq type :show)
+         (let* ((name (getf query :name))
+                ;; SPI resolves a single setting while discovering the result descriptor.
+                (rows (unless (string-equal name "all") (show-result-rows name))))
+           (check-procedural-utility-volatility routine "SHOW")
+           (check-utility-shape
+            (make-list (length (show-result-columns name))
+                       :initial-element '(:type :text :typmod -1)))
+           (dolist (row (or rows (show-result-rows name)))
+             (receive-row (coerce row 'vector)))))
         ((eq type :explain)
          ;; A read-only routine still analyzes the query before rejecting EXPLAIN.
          (let* ((*select-analysis-only-p*

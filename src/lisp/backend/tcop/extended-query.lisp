@@ -13,7 +13,7 @@
            scroll-spool scroll-p (cursor-position 0)
            hold-p hold-owner hold-targets held-p (hold-row-offset 0)
            fetch-owner fetch-iterator fetch-targets fetch-ready-p fetch-failed-p
-           explain-output (explain-offset 0) explain-failed-p)
+           show-rows explain-output (explain-offset 0) explain-failed-p)
 
 (defstruct extended-select-execution owner plan targets iterator observation queryid (at-end-p nil) (failed-p nil))
 
@@ -197,7 +197,8 @@
 (defun extended-close-portal (portal &optional failed-p discard-observation-p)
   ;; Failed cleanup keeps its owner reachable for retry. A failed transaction
   ;; may retain portal identity after executable state has been closed.
-  (setf (extended-portal-explain-output portal) nil)
+  (setf (extended-portal-show-rows portal) nil
+        (extended-portal-explain-output portal) nil)
   (let ((owner (extended-portal-hold-owner portal)))
     (when owner
       (multiple-value-bind (closed failures) (close-query-execution-owner owner)
@@ -1115,7 +1116,8 @@ Send its row description before execution and close it before reporting completi
                             (and retain-pending-hold-p (extended-portal-hold-owner portal))
                             (and checkpoint
                                  (member portal (backend-savepoint-portal-checkpoint checkpoint) :test #'eq)
-                                 (or (extended-portal-explain-output portal)
+                                 (or (extended-portal-show-rows portal)
+                                     (extended-portal-explain-output portal)
                                      (extended-portal-retainable-owner portal))))
                      collect portal))
            (owners
@@ -1242,8 +1244,8 @@ Send its row description before execution and close it before reporting completi
      (list (explain-result-column ast)))
     (:show
      (let ((name (string-downcase (getf ast :name))))
-       (sql-setting-value name)
-       (list (show-result-column name))))
+       (unless (string= name "all") (sql-setting-value name))
+       (show-result-columns name)))
     (:fetch-cursor
      (loop for column in (extended-portal-result-columns (find-sql-cursor (getf ast :name)))
            for copy = (copy-result-column column)
@@ -2055,16 +2057,18 @@ so it cannot identify the invalid span in a Bind field."
       (error condition))))
 
 (defun execute-extended-show (stream portal limit)
-  "Read the setting on first Execute and complete once the single row is drained."
-  (let ((first-p (not (extended-portal-executed-p portal))))
-    (when first-p
-      (let* ((ast (extended-statement-ast (extended-portal-statement portal)))
-             (name (string-downcase (getf ast :name))))
-        ;; Both wire formats encode text as its UTF-8 bytes.
-        (send-data-row-text stream (list (sql-setting-value name)))))
-    (if (and first-p (= limit 1))
-        (suspend-extended-portal stream)
-        (progn (send-command-complete stream "SHOW") t))))
+  "Capture SHOW values on first Execute and drain the result across bounded pulls."
+  (unless (extended-portal-executed-p portal)
+    (let ((ast (extended-statement-ast (extended-portal-statement portal))))
+      (setf (extended-portal-show-rows portal) (show-result-rows (getf ast :name)))))
+  ;; Both wire formats encode text as its UTF-8 bytes.
+  (loop for count from 1
+        while (extended-portal-show-rows portal)
+        do (send-data-row-text stream (pop (extended-portal-show-rows portal)))
+        when (= count limit)
+          do (return-from execute-extended-show (suspend-extended-portal stream)))
+  (send-command-complete stream "SHOW")
+  t)
 
 (defun render-extended-explain (portal ast)
   "Render with the bound parameters and the first Execute's statement snapshot."

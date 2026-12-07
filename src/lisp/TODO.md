@@ -2459,9 +2459,25 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     rows through the ordinary setting lookup. Paired checks cover
     prepared binary results, FOUND, a dynamic SHOW followed by a
     parameterized SELECT, and diagnostic precedence for unknown settings,
-    result type mismatch, and non-volatile functions. SHOW ALL
-    and MERGE RETURNING remain open. See
+      result type mismatch, and non-volatile functions. See
     `/var/tmp/pg-lisp-p12-return-query-show-final.A7OLkp/`.
+      The follow-up C probe confirmed three text columns named
+      name, setting and description for top-level and procedural
+      SHOW ALL. Static and dynamic RETURN QUERY return the same
+      rows after PL/pgSQL initialization. A one-column result raises
+      42804 with column-count detail, and a stable function raises
+      0A000. Ordinary current_setting('all', true) still returns NULL.
+      See `/var/tmp/pg-lisp-p12-return-query-show-all-c-oracle.IEbRnz/`.
+      Lisp now exposes SHOW ALL for its supported settings through
+      simple and prepared SHOW and static and dynamic RETURN QUERY.
+      The paired fixture checked all rows on each engine, exact names
+      and descriptions for 76 shared settings, and binary portal pulls
+      across savepoint rollback and a change to work_mem. Lisp reports
+      82 supported settings in the fixture, and C reports 427.
+      Restricted settings follow the inherited pg_read_all_settings
+      visibility rule. Rove covers that rule and uninstalled defaults.
+      See `/var/tmp/pg-lisp-p12-show-all-final-coherent-and-savepoint.nfcfv7/`.
+      MERGE RETURNING remains open.
     Static and dynamic RETURN QUERY EXPLAIN use the ordinary SELECT
     EXPLAIN renderer and its text or JSON result type. The prepared
     binary fixture checked multi-line text, dynamic USING, FOUND and

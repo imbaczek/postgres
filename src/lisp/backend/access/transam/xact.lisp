@@ -252,12 +252,12 @@ the lock that the backend is trying to acquire."
               (+ (get-internal-real-time)
                  (ceiling (* milliseconds internal-time-units-per-second) 1000)))))))
 
-(defun session-deadlock-timeout-ms (backend)
+(defun session-deadlock-timeout-ms (backend &optional (root nil root-p))
+  "Read the captured or current server default when the backend has no override."
   ;; STARTUP-CONFIGURATION is defined after transaction management loads.
   (declare (notinline startup-configuration-settings))
-  "Read the current server default when the backend has no session override."
   (or (gethash "deadlock_timeout" (backend-settings backend))
-      (let ((configuration (startup-capture-configuration)))
+      (let ((configuration (if root-p root (startup-capture-configuration))))
         (when configuration
           (startup-setting-value (startup-configuration-settings configuration) "deadlock_timeout")))
       1000))

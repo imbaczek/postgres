@@ -150,10 +150,10 @@ Return the escaped value, whether clipping occurred, and the clipped input text.
      (guc-clean-ascii-octets (string->bytes clipped))
      (not (equal text clipped)) clipped)))
 
-(defun session-effective-application-name ()
+(defun session-effective-application-name (&optional (root nil root-p))
   "Resolve a session override or the current server default."
   (or (and *backend* (gethash "application_name" (backend-settings *backend*)))
-      (let ((configuration (startup-capture-configuration)))
+      (let ((configuration (if root-p root (startup-capture-configuration))))
         (when configuration
           (getf (gethash "application_name" (startup-configuration-settings configuration))
                 :value)))
@@ -436,18 +436,29 @@ The saved settings allow an abort to restore the values in effect at transaction
                 (gethash (list :source name) settings) "session")))
     (session-extra-setting-value name)))
 
-(defun session-extra-setting-value (name)
+(defun session-extra-setting-value (name &optional (root nil root-p))
   (when *backend*
     (let ((spec (find-session-setting name)))
       (when (or spec (session-custom-setting-p name))
         (multiple-value-bind (value present-p) (gethash name (backend-settings *backend*))
           (cond
             ((and spec (eq :synchronous-commit (startup-setting-descriptor-kind spec)))
-             (values (session-synchronous-commit-value) t))
+             (if root-p
+                 (cond (present-p (values value t))
+                       (root (values (session-synchronous-commit-value root) t)))
+                 (values (session-synchronous-commit-value) t)))
             ((string= name "application_name")
-             (values (session-effective-application-name) t))
+             (values (if root-p
+                         (session-effective-application-name root)
+                         (session-effective-application-name))
+                     t))
             ((string= name "deadlock_timeout")
-             (values (startup-format-unit (session-deadlock-timeout-ms *backend*) :milliseconds) t))
+             (values (startup-format-unit
+                      (if root-p
+                          (session-deadlock-timeout-ms *backend* root)
+                          (session-deadlock-timeout-ms *backend*))
+                      :milliseconds)
+                     t))
             (spec
              (let ((value (if present-p value (startup-setting-descriptor-boot spec)))
                    (unit (startup-setting-descriptor-unit spec)))

@@ -517,6 +517,38 @@
         (uiop:delete-directory-tree *query-temp-instance-directory*
                                     :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest show-all-checks-inherited-settings-visibility
+    (let* ((*catalog* (make-catalog))
+           (settings (make-hash-table :test #'equal))
+           (*startup-installed-configuration* (make-startup-configuration :settings settings))
+           (*show-all-setting-descriptions*
+             (loop for entry in *show-all-setting-descriptions*
+                   when (member (first entry) '("data_directory" "work_mem") :test #'equal)
+                     collect entry)))
+      (setf (gethash "data_directory" settings) (list :value "/tmp/test-show-all")
+            (gethash "pg_monitor" (catalog-roles *catalog*))
+            (make-pg-role :name "pg_monitor" :oid 3373))
+      (let ((*backend* (make-backend :startup-user "show_all_reader")))
+        (rove:ok (equal (mapcar #'first (show-result-rows "all")) '("work_mem"))))
+      (let ((*backend* (make-backend :startup-user "pg_monitor")))
+        (rove:ok (equal (mapcar #'first (show-result-rows "all"))
+                        '("data_directory" "work_mem")))
+        (rove:ok (equal (second (first (show-result-rows "all"))) "/tmp/test-show-all")))))
+
+(rove:deftest show-all-omits-uninstalled-startup-defaults
+    (let ((*catalog* (make-catalog))
+          (*backend* (make-backend :startup-user "postgres"))
+          (*pgdata* #p"/tmp/")
+          (*physical-recovery-state* nil)
+          (*startup-installed-configuration* nil))
+      (let ((rows (show-result-rows "all")))
+        (rove:ok (equal (second (assoc "work_mem" rows :test #'equal)) "4MB"))
+        (rove:ok (null (assoc "effective_wal_level" rows :test #'equal)))
+        (rove:ok (null (assoc "synchronous_commit" rows :test #'equal))))
+      (setf (gethash "synchronous_commit" (backend-settings *backend*)) "off")
+      (rove:ok (equal (second (assoc "synchronous_commit" (show-result-rows "all") :test #'equal))
+                      "off"))))
+
 (defun call-with-select-portal-test (function)
   (let* ((*catalog* (make-catalog))
          (*backend* (make-backend :explicit t))
