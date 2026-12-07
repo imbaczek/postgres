@@ -320,10 +320,10 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                       (dolist (attnum attnums)
                         (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum))
                                                      t nil not-null-reservations database)))
-                    (when (table-constraint-name-used-p table name)
-                      (ereport "42710" "constraint ~s for relation ~s already exists" name table-name))
                     (when (name-in-use-p database name)
                       (ereport "42P07" "relation ~s already exists" name))
+                    (when (table-constraint-name-used-p table name)
+                      (ereport "42710" "constraint ~s for relation ~s already exists" name table-name))
                     (make-index-object (allocate-oid) name table attnums
                                        :unique t :primary primary :constraint t
                                        :nulls-not-distinct (getf constraint :nulls-not-distinct))))))

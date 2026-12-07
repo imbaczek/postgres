@@ -663,9 +663,9 @@ A concurrent build initially publishes it unready and invalid."
 (defun create-index* (db name table cols
                       &key unique primary constraint nulls-not-distinct)
   (check-index-definition table cols)
+  (check-new-relation-name db name)
   (when (and constraint (table-constraint-name-used-p table name db))
     (ereport "42710" "constraint ~s for relation ~s already exists" name (pg-class-name table)))
-  (check-new-relation-name db name)
   (let* ((oid (allocate-oid))
          (idx (make-index-object oid name table cols
                                  :unique unique

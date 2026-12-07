@@ -41,12 +41,13 @@
         (unless (string= new-name (pg-index-name idx))
           (check-new-relation-name db new-name))
         (with-catalog-mutation-rollback (db)
-          ;; Marking the index primary also marks it constraint-owned.
+          (when primary
+            (dolist (attnum (pg-index-columns idx))
+              (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum)) t)))
+          ;; Check generated NOT NULL names before marking this index constraint-owned.
           (when (table-constraint-name-used-p table new-name db)
             (ereport "23505" "constraint ~s already exists" new-name))
           (when primary
-            (dolist (attnum (pg-index-columns idx))
-              (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum)) t))
             (setf (pg-index-primary-p idx) t))
           (setf (pg-index-constraint-p idx) t
                 (pg-index-constraint-oid idx) (allocate-oid))
