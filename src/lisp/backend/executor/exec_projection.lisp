@@ -2,16 +2,18 @@
 
 (in-package #:pg)
 
-(defun materialize-routine-set (produce &key record-fields)
+(defun materialize-routine-set (produce &key record-fields record-values-only-p)
   "Finish a FROM routine's body before exposing its first row.
 PRODUCE normally transfers an independently owned SQL value to its receiver.
 With RECORD-FIELDS, every value is a record with that validated descriptor.
-Store only the row values and restore the shared descriptor when reading.
+Store only the row values. Restore the shared descriptor when reading unless
+RECORD-VALUES-ONLY-P requests the owned vectors for a FROM scan.
 A producer using RECORD-FIELDS can also pass a borrowed fixed row vector
 with a second argument of T. The spool copies it only for in-memory retention."
   ;; EXEC_ITERATOR is loaded after this file.
   (declare (notinline sql-iterator-next-after-poll))
   (let ((spool nil) (store nil) (complete nil)
+                    (wrap-record-p (and record-fields (not record-values-only-p)))
                     (output-owner *query-temp-cleanup-owner*)
                     (output-quota *query-temp-quota*))
     (unwind-protect
@@ -39,7 +41,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
                        (setf store (adopt-sealed-query-row-spool spool)))
                      (let ((reader (make-query-replay-reader store)))
                        (make-sql-iterator
-                        (if record-fields
+                        (if wrap-record-p
                             (lambda ()
                               (multiple-value-bind (row present-p)
                                   (sql-iterator-next-after-poll reader)
@@ -54,7 +56,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
                       (lambda ()
                         (when rows
                           (let ((row (pop rows)))
-                            (values (if record-fields
+                            (values (if wrap-record-p
                                         (make-sql-record :fields record-fields :values row)
                                         row)
                                     t))))
@@ -114,7 +116,8 @@ with a second argument of T. The spool copies it only for in-memory retention."
           (values (aref elements (prog1 index (incf index))) t)
           (values nil nil)))))
 
-(defun make-sql-set-function-iterator (call environment)
+(defun make-sql-set-function-iterator (call environment &optional record-values-only-p)
+  "Make a set iterator and report whether it yields fixed row vectors instead of SQL records."
   (let* ((arguments (mapcar (lambda (argument) (eval-expr argument environment)) (third call)))
          (properties (cdddr call))
          (signature (getf properties :routine-signature))
@@ -142,7 +145,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
             (lookup-stored-routine-for-call call signature) arguments
             (getf properties :materialize-routine-set-p)
             (getf properties :routine-input-collation)
-            (getf properties :expected-record-fields)))
+            (getf properties :expected-record-fields) record-values-only-p))
           (t (ereport "0A000" "unsupported set-returning function ~a" (second call))))))
 
 (defun project-set-row-origins (origins input-width output-width)

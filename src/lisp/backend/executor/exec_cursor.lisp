@@ -1633,6 +1633,7 @@ separate projection. Closing the result closes the sort and its source."
 (defun make-materialized-routine-scan (call)
   "Materialize on first pull and expose its scalar slot or fixed record fields."
   (let* ((input nil)
+         (vectors-p nil)
          (options (cdddr call))
          (width (when (eq (expr-type call) :record)
                   (length (or (getf options :expected-record-fields) (getf options :fields))))))
@@ -1641,12 +1642,13 @@ separate projection. Closing the result closes the sort and its source."
        (unless input
          (let ((*query-row-origins* nil)
                (*query-row-presence* #()))
-           (setf input (make-sql-set-function-iterator call #()))))
+           (multiple-value-setq (input vectors-p)
+             (make-sql-set-function-iterator call #() (not (null width))))))
        (multiple-value-bind (value present) (sql-iterator-next-after-poll input)
          (if present
              (values (cond ((null width) (vector value))
                            ((eq value +null+) (make-array width :initial-element +null+))
-                           (t (let ((row (sql-record-values value)))
+                           (t (let ((row (if vectors-p value (sql-record-values value))))
                                 (if (= (length row) width) row (subseq row 0 width)))))
                      t)
              (progn (close-sql-iterator input) (values nil nil)))))

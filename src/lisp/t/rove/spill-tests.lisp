@@ -451,6 +451,32 @@
                                            *statement-resource-usage*)))))
                 (close-sql-iterator reader))))))))
 
+(rove:deftest materialized-routine-set-can-replay-owned-record-vectors
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (fields '(("name" :text))))
+      (dolist (budget '(1 4096))
+        (let ((*query-work-memory-bytes* budget))
+          (with-query-temp-files
+            (let* ((payload (copy-seq "row1"))
+                   (scratch (vector payload))
+                   (reader (materialize-routine-set
+                            (lambda (receive)
+                              (funcall receive scratch t)
+                              (setf (char payload 3) #\2)
+                              (funcall receive scratch t)
+                              (setf (char payload 3) #\3))
+                            :record-fields fields :record-values-only-p t)))
+              (unwind-protect
+                   (let ((first (sql-iterator-next reader))
+                         (second (sql-iterator-next reader)))
+                     (rove:ok (equalp first #("row1")))
+                     (rove:ok (equalp second #("row2")))
+                     (setf (char (svref first 0) 0) #\x)
+                     (rove:ok (equalp second #("row2")))
+                     (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+                (close-sql-iterator reader))))))))
+
 (rove:deftest compact-query-row-spool-mixes-frame-formats
     (let ((*query-temp-directory* (uiop:temporary-directory))
           (*statement-resource-usage* (make-statement-resource-usage)))

@@ -1456,8 +1456,9 @@ Weak keys allow replaced descriptors to be collected."
                  (setf complete t))))
         (when (and store (not complete)) (close-query-replay-store store))))))
 
-(defun make-stored-routine-set-iterator (routine arguments &optional materialize-p input-collation expected-record-fields)
-  "Prepare a stored routine for target-list pulls or FROM materialization."
+(defun make-stored-routine-set-iterator (routine arguments &optional materialize-p input-collation expected-record-fields record-values-only-p)
+  "Prepare a stored routine for target-list pulls or FROM materialization.
+The second value is true when a FROM scan receives fixed row vectors."
   (when (and (pg-routine-strict-p routine) (find +null+ arguments))
     (return-from make-stored-routine-set-iterator
       (make-sql-iterator (lambda () (values nil nil)))))
@@ -1467,13 +1468,15 @@ Weak keys allow replaced descriptors to be collected."
                (null expected-record-fields))
       (ereport "0A000" "materialize mode required, but it is not allowed in this context"))
     (return-from make-stored-routine-set-iterator
-      (let ((record-fields (when (eq (pg-routine-result-type routine) :record)
-                             (or expected-record-fields (pg-routine-result-fields routine)))))
-        (materialize-routine-set
-         (lambda (receive)
-           (run-stored-plpgsql-routine routine arguments input-collation receive
-                                       expected-record-fields (not (null record-fields))))
-         :record-fields record-fields))))
+      (let* ((record-fields (when (eq (pg-routine-result-type routine) :record)
+                              (or expected-record-fields (pg-routine-result-fields routine))))
+             (vectors-p (and record-fields record-values-only-p)))
+        (values (materialize-routine-set
+                 (lambda (receive)
+                   (run-stored-plpgsql-routine routine arguments input-collation receive
+                                               expected-record-fields (not (null record-fields))))
+                 :record-fields record-fields :record-values-only-p vectors-p)
+                vectors-p))))
   (check-sql-routine-call-depth)
   (let* ((*sql-routine-input-collation* input-collation)
          (statements (parsed-stored-routine-body routine))

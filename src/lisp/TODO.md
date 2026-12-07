@@ -2646,6 +2646,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     3.70–4.58× C peak RSS. See
     `/var/tmp/pg-lisp-p12-borrowed-row-pinned.LlMutl/` and
     `/var/tmp/pg-lisp-p12-borrowed-row-warm.QPHA1Q/`.
+    Materialized FROM scans consume the fixed PL/pgSQL row vectors
+    directly. The iterator reports that result shape to the scan so
+    callers that use SQL record datums still receive their descriptors.
+    At 20,000 rows, 96 paired pulls with one image saved 0.59–0.62 MiB
+    of allocation per query. Paired median CPU fell 0.5–3.4% across
+    int4, int8, ASCII127 and bytea127 at 64 KiB and 4 MiB.
+    The 24 pinned cold trios reduced median CPU 1.5–21.0% versus the
+    prior Lisp image. Cold peak RSS ranged from 4.75 MiB lower to
+    1.68 MiB higher. The wide cases already started the measured
+    SELECT about 1.5–1.6 MiB higher. The cold trial used 4.10–5.89× C
+    CPU and 3.71–4.41× C peak RSS. The 2,196 Rove tests and paired
+    client matrix passed. See
+    `/var/tmp/pg-lisp-p12-fixed-vector-replay-warm.NkVjG5/`,
+    `/var/tmp/pg-lisp-p12-fixed-vector-replay-cold.sRoTS2/`, and
+    `/var/tmp/pg-lisp-p12-fixed-vector-replay-client.tAm1oz/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
