@@ -2224,8 +2224,31 @@ VISITOR must consume the record bytes before returning because storage can be re
               (begin-publication)
               (smgr-finish-deferred-pages *wal-deferred-toast-owner*))))))))
 
-(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source)
+(defun wal-admit-persisted-page-span (pages event span)
+  "Transfer an unborrowed resident WAL vector after its complete home write.
+The WAL lock excludes new borrows of the dirty reference during transfer."
+  (destructuring-bind (node block fork offset &optional lower gap compressed-end) span
+    (declare (ignore lower))
+    (when (and (eq fork :main) (not (or gap compressed-end))
+               ;; Normal clean misses also require a recognized page layout.
+               (= (page-u16 event (+ offset +pd-pagesize-version-off+))
+                  (logior +blcksz+ +pg-page-layout-version+)))
+      (let ((key (wal-page-key node block fork)))
+        (declare (dynamic-extent key))
+        (let* ((reference (gethash key pages))
+               (page (when (wal-dirty-reference-p reference)
+                       (wal-dirty-reference-page reference))))
+          (when (and page
+                     (wal-dirty-reference-recyclable-p reference)
+                     (not (buf-page-borrowed-p page))
+                     (smgr-admit-written-clean-page (wal-dirty-reference-key reference) page
+                                                    event offset *wal-storage-incarnation*))
+            ;; The dirty reference still accounts for the bytes until FIFO retirement.
+            (setf (wal-dirty-reference-recyclable-p reference) nil)))))))
+
+(defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages)
   "Apply validated page spans, preserving the batch's split fault point."
+  (when cache-pages (assert (sb-thread:holding-mutex-p *wal-lock*)))
   (let ((page nil)
         (slab nil)
         (paused nil)
@@ -2269,6 +2292,9 @@ VISITOR must consume the record bytes before returning because storage can be re
                                                   (plusp block))))
                                 (setf paused t)
                                 (wal-test-pause :after-btree-split-page-write))))
+                        (when cache-pages
+                          (loop for span in pending repeat count
+                                do (wal-admit-persisted-page-span cache-pages event span)))
                         (setf pending (nthcdr count pending))))))
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)

@@ -257,12 +257,15 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
         (remhash key *smgr-clean-pages*)
         (setf (aref *smgr-clean-slots* slot) nil)))))
 
+(defun smgr-clean-free-slot-locked (capacity)
+  (loop for offset below capacity
+        for slot = (mod (+ *smgr-clean-next-slot* offset) capacity)
+        unless (aref *smgr-clean-slots* slot) return slot))
+
 (defun smgr-clean-victim-locked (borrow-lock borrowed-pages)
   (let ((capacity (length *smgr-clean-slots*)))
     (if (< (hash-table-count *smgr-clean-pages*) capacity)
-        (loop for offset below capacity
-              for slot = (mod (+ *smgr-clean-next-slot* offset) capacity)
-              unless (aref *smgr-clean-slots* slot) return slot)
+        (smgr-clean-free-slot-locked capacity)
         (sb-thread:with-mutex (borrow-lock)
           (loop for offset below capacity
                 for slot = (mod (+ *smgr-clean-next-slot* offset) capacity)
@@ -272,12 +275,7 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
 (defvar *smgr-clean-read-spare* nil
   "Private buffer retained after a short clean read, protected by *SMGR-LOCK*.")
 
-(defun smgr-read-clean-page-locked (relfilenode block fork incarnation
-                                    verify borrow-lock borrowed-pages &optional scratch)
-  "Return a validated page and whether it is cached. Caller holds *SMGR-LOCK*.
-On a miss, a supplied SCRATCH page belongs to the caller and is never cached.
-The third value is the page key only when the validated read used SCRATCH."
-  (declare (ftype function wal-check-read-page))
+(defun smgr-ensure-clean-domain-locked (incarnation)
   (unless (and (= *smgr-clean-limit-pages* (length *smgr-clean-slots*))
                (eq incarnation *smgr-clean-incarnation*)
                (equal *pgdata* *smgr-clean-pgdata*)
@@ -287,7 +285,40 @@ The third value is the page key only when the validated read used SCRATCH."
       (smgr-clear-clean-pages-locked *smgr-clean-limit-pages*)
       (setf *smgr-clean-incarnation* incarnation
             *smgr-clean-pgdata* *pgdata*
-            *smgr-clean-streams* *relation-streams*)))
+            *smgr-clean-streams* *relation-streams*))))
+
+(defun smgr-store-clean-page-locked (key slot page)
+  (let ((entry (cons key page)))
+    (sb-sys:without-interrupts
+      (setf (gethash key *smgr-clean-pages*) slot
+            (aref *smgr-clean-slots* slot) entry
+            *smgr-clean-next-slot* (mod (1+ slot) *smgr-clean-limit-pages*)))))
+
+(defun smgr-clean-room-p (pages incarnation)
+  "Refresh the cache domain and check whether a publication fits without eviction."
+  (when (<= pages *smgr-clean-limit-pages*)
+    (sb-thread:with-mutex (*smgr-lock*)
+      (smgr-ensure-clean-domain-locked incarnation)
+      (<= (+ pages (hash-table-count *smgr-clean-pages*)) *smgr-clean-limit-pages*))))
+
+(defun smgr-admit-written-clean-page (key page image start incarnation)
+  "Fill an exclusively owned PAGE from its persisted image and admit it without eviction."
+  (sb-thread:with-mutex (*smgr-lock*)
+    (smgr-ensure-clean-domain-locked incarnation)
+    (when (and (< (hash-table-count *smgr-clean-pages*) *smgr-clean-limit-pages*)
+               (not (gethash key *smgr-clean-pages*)))
+      (let ((slot (smgr-clean-free-slot-locked *smgr-clean-limit-pages*)))
+        (replace page image :start2 start :end2 (+ start +blcksz+))
+        (smgr-store-clean-page-locked key slot page)
+        t))))
+
+(defun smgr-read-clean-page-locked (relfilenode block fork incarnation
+                                    verify borrow-lock borrowed-pages &optional scratch)
+  "Return a validated page and whether it is cached. Caller holds *SMGR-LOCK*.
+On a miss, a supplied SCRATCH page belongs to the caller and is never cached.
+The third value is the page key only when the validated read used SCRATCH."
+  (declare (ftype function wal-check-read-page))
+  (smgr-ensure-clean-domain-locked incarnation)
   (let* ((key (list relfilenode fork block))
          (deferred (smgr-deferred-read-page-locked
                     (smgr-deferred-relation-owner relfilenode fork) block incarnation scratch))
@@ -321,11 +352,7 @@ The third value is the page key only when the validated read used SCRATCH."
           ;; The validated page can escape through the cache or to the caller.
           (setf *smgr-clean-read-spare* nil))
         (when (and page victim)
-          (let ((entry (cons key page)))
-            (sb-sys:without-interrupts
-              (setf (gethash key *smgr-clean-pages*) victim
-                    (aref *smgr-clean-slots* victim) entry
-                    *smgr-clean-next-slot* (mod (1+ victim) *smgr-clean-limit-pages*))))
+          (smgr-store-clean-page-locked key victim page)
           (return-from smgr-read-clean-page-locked (values page t)))
         (values page nil (and (eq page scratch) page key))))))
 

@@ -230,15 +230,19 @@ fail-stop handling."
     (when (eq :pending (wal-page-publication-state owner))
       (wal-apply-relation-resets (wal-page-publication-resets owner))
       (when (wal-page-publication-resets owner) (wal-test-pause :after-relation-resets))
-      (let ((spool (wal-page-publication-spool owner))
-            (split-p (wal-page-publication-split-p owner))
-            (source (wal-page-publication-receipt-source owner)))
-        (if source
-            (wal-primary-apply-page-spool spool :split-p split-p
-                                         :fault-on-first-write fault-on-first-write
-                                         :receipt-source source)
-            (wal-primary-apply-page-spool spool :split-p split-p
-                                         :fault-on-first-write fault-on-first-write)))
+      (let* ((spool (wal-page-publication-spool owner))
+             (split-p (wal-page-publication-split-p owner))
+             (source (wal-page-publication-receipt-source owner))
+             (pages (wal-page-publication-pages owner))
+             (cache-pages (when (and (eq :transaction (wal-page-publication-kind owner))
+                                     (not split-p) (null source)
+                                     (null (wal-page-publication-resets owner))
+                                     (plusp (hash-table-count pages))
+                                     (smgr-clean-room-p (hash-table-count pages) *wal-storage-incarnation*))
+                            pages)))
+        (wal-primary-apply-page-spool spool :split-p split-p
+                                            :fault-on-first-write fault-on-first-write
+                                            :receipt-source source :cache-pages cache-pages))
       (setf (wal-page-publication-state owner) :applied))
     (when (eq :applied (wal-page-publication-state owner))
       (wal-close-primary-page-spool (wal-page-publication-spool owner))

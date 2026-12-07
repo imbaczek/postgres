@@ -48,7 +48,7 @@
    #:clog-complete-reserved-commit-under-wal-lock #:clog-release-unattempted-publication-under-wal-lock
    #:ereport #:heap-varlena-array-element-type #:logical-flush-utf8-output #:logical-spool-seal #:logical-utf8-characters
    #:logical-utf8-output-stream #:logical-utf8-size #:make-sql-array #:make-sql-interval #:make-sql-timetz
-   #:make-wal-owned-spool #:parse-wal-lsn #:pgoutput-string-utf8-size #:physical-fpw-check-fact
+   #:make-wal-owned-spool #:smgr-clean-room-p #:parse-wal-lsn #:pgoutput-string-utf8-size #:physical-fpw-check-fact
    #:physical-fpw-fact-from-state #:physical-fpw-fact-next #:physical-logical-check-fact
    #:physical-logical-fact-from-state #:physical-logical-fact-next #:physical-logical-merge-checkpoint-interval
    #:physical-manifest-checkpoint-start #:physical-policy-check-record-owner #:physical-policy-witness-equal-p
@@ -66,7 +66,7 @@
    #:sql-array-input #:sql-array-jsonb-count-limit #:sql-array-jsonb-count-stream #:sql-array-lower-bounds
    #:sql-array-output #:sql-array-p #:sql-array-space-p #:sql-bit-input #:sql-bit-resize #:sql-bit-to-integer
    #:sql-bytea-concat #:sql-bytea-concat-size #:sql-bytea-input #:sql-bytea-output
-                 #:fill-sql-bytea-hex-span #:write-sql-bytea-escape #:sql-integer-byte-width #:sql-bytea-to-integer
+   #:fill-sql-bytea-hex-span #:write-sql-bytea-escape #:sql-integer-byte-width #:sql-bytea-to-integer
    #:sql-cast-allowed-p #:sql-cast-boolean-input #:sql-cast-container-value #:sql-cast-integer-input
    #:sql-cast-string-value #:sql-cast-temporal-value #:sql-cast-value #:sql-char-input #:sql-char-output
    #:sql-current-local-microseconds #:sql-date-input #:sql-date-output #:sql-date-to-timestamp #:sql-decimal-p
@@ -180,7 +180,7 @@
                 #:clog-check-publication-handoff-under-wal-lock #:clog-check-queued-commits-under-wal-lock
                 #:clog-complete-reserved-commit-under-wal-lock
                 #:clog-release-unattempted-publication-under-wal-lock #:logical-spool-seal
-                #:make-wal-owned-spool #:wal-actual-publication-pressure #:wal-apply-relation-resets
+                #:make-wal-owned-spool #:smgr-clean-room-p #:wal-actual-publication-pressure #:wal-apply-relation-resets
                 #:wal-check-healthy #:wal-check-page-publication-owner-under-lock
                 #:wal-check-page-publication-queue-under-lock #:wal-check-publication-append
                 #:wal-close-owned-spool #:wal-close-primary-page-spool
@@ -261,7 +261,7 @@
                 #:sql-array-lower-bounds #:sql-array-output #:sql-array-p #:sql-array-space-p #:sql-bit-input
                 #:sql-bit-resize #:sql-bit-to-integer #:sql-bytea-concat #:sql-bytea-concat-size
                 #:sql-bytea-input #:sql-bytea-output #:fill-sql-bytea-hex-span #:write-sql-bytea-escape
-                              #:sql-integer-byte-width #:sql-bytea-to-integer #:sql-cast-allowed-p
+                #:sql-integer-byte-width #:sql-bytea-to-integer #:sql-cast-allowed-p
                 #:sql-cast-boolean-input #:sql-cast-container-value #:sql-cast-integer-input
                 #:sql-cast-string-value #:sql-cast-temporal-value #:sql-cast-value #:sql-char-input
                 #:sql-char-output #:sql-current-local-microseconds #:sql-date-input #:sql-date-output

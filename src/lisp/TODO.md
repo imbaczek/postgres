@@ -3065,6 +3065,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   regressed. All seven workloads matched their expected
   results. The trial was removed. See
   `/var/tmp/pg-lisp-p12-aggregate-private-page-io.c77Q2d/`.
+  Durable transaction apply can reuse an unborrowed resident
+  WAL page buffer for the exact persisted image in the clean
+  cache. It admits only complete main-fork spans with a recognized
+  page layout and only when the publication fits without eviction.
+  In 21 fresh trios, all
+  first scans on the five 20,000-row inputs used three read
+  syscalls, down from 92 or 412. Bytea127 first-scan CPU fell
+  57.4% to 1.87× C and allocation fell 3.27 MiB. Its repeat reads
+  stayed at two, with repeat CPU up 9.5%. Setup plus both scans
+  used 35.70 ms instead of 40.15 ms and peaked at 82.59 MiB
+  instead of 89.24 MiB. ASCII and SQL-text first scans saved
+  3.24–3.28 MiB but peaked around 1.7 MiB higher. The 50,000-row
+  holdouts retained their prior read counts. Both engines matched
+  exact results. A paired snapshot test checked updates under
+  a suspended cursor and verified Lisp rows after immediate
+  restart. See
+  `/var/tmp/pg-lisp-p12-write-admitted-clean-page-interned-cold.nF8GMU/`
+  and `/var/tmp/pg-lisp-p12-write-admitted-clean-page-interned-parity.zSj10P/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians
