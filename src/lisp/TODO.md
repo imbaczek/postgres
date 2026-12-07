@@ -2577,6 +2577,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     RETURN QUERY SELECT current_setting control used 17.05× C CPU.
     Lisp peaked at 71–73 MiB for SHOW and 87 MiB for the SELECT
     control. See `/var/tmp/pg-lisp-p12-return-query-show-benchmark.hZastS/`.
+    At `a845f213803`, 21 fresh pairs each verified one warm-up and
+    one timed query of 2,000 binary rows. RETURN QUERY CALL used
+    3.23–5.49× C CPU across int4, int8, ASCII127 and UTF-8. Static
+    and dynamic SHOW TimeZone used 5.06× and 5.28×. The static
+    SELECT current_setting control used 12.83× C CPU and allocated
+    14.47 MiB during the timed query. Peak RSS was 4.44–5.79× C.
+    See `/var/tmp/pg-lisp-p12-current-return-query-matrix.HBzQ8B/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
