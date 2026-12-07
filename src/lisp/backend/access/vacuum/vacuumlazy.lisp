@@ -131,9 +131,12 @@ RECYCLE-PAGE-CAPACITY can claim the shared recycle budget at a normal terminal."
   (setf *vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
   (values))
 
-(defun check-vacuum-page-retry-stop ()
-  "Publish earlier accepted pages before abandoning a rejected proposal."
-  (when (and *vacuum-stop-requested-p* (funcall *vacuum-stop-requested-p*))
+(defun check-vacuum-stop (&optional (visited-pages 0))
+  "Publish accepted edits before a cooperative stop.
+Poll every 64 scan or reap iterations and after each rejected page proposal."
+  (when (and *vacuum-stop-requested-p*
+             (zerop (mod visited-pages 64))
+             (funcall *vacuum-stop-requested-p*))
     (vacuum-commit-maintenance)
     (throw 'stop-autovacuum :stopped)))
 
@@ -165,7 +168,7 @@ page cleanup with buffer cleanup locks."
                        (,block ,block-value))
                    ,@body))
            (return))
-         (check-vacuum-page-retry-stop)))))
+         (check-vacuum-stop)))))
 
 (defun try-vacuum-page-publication
     (relfilenode block source-page &key page write-page-p
@@ -518,8 +521,10 @@ Sparse revisits use single-page reads to avoid fetching gaps between affected bl
         (frozen-pages 0))
     (loop with table = (btree-vacuum-tid-blocks-table dead)
           for block in blocks
+          for visited-pages from 0
           for offsets = (gethash block table)
-          do (let ((free-space nil))
+          do (check-vacuum-stop visited-pages)
+             (let ((free-space nil))
                (with-vacuum-page-retry (page source-page relfilenode block :copy-source-p nil)
                  (multiple-value-bind (status normalized derived-action-bytes reaped)
                      (vacuum-reap-page-proposal source-page page block offsets oldest-xmin freeze-cutoff)
@@ -658,7 +663,9 @@ sampled visibility bits, and a read-only source valid during the call, or NIL fo
                   (when after-batch-function (funcall after-batch-function)))))
          (report-vacuum-progress :scan-heap relfilenode 0 nblocks oldest-xmin freeze-cutoff 0)
          (loop for block from 0 below nblocks
+               for visited-pages from 0
                do (check-for-interrupts)
+                  (check-vacuum-stop visited-pages)
                   (let ((end (when (and (zerop pages-in-batch)
                                         (null after-page-function))
                                (min nblocks (+ block +vacuum-max-pages-per-batch+)))))

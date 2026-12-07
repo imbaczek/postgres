@@ -12713,6 +12713,28 @@ reload, and spill/LZ4 standby restart and promotion. All 2,174 Rove
 checks passed, including the resized indexed and unindexed batch test. See
 `/var/tmp/pg-lisp-p14-cutoff-production-qualification.uXmIyE/`.
 
+The two cold-built Lisp versions and C completed 108 result-checked
+ordinary VACUUM and CHECKPOINT runs. In paired medians across the six
+indexed workload and deletion-layout combinations at 240,000 rows,
+the higher cutoff used 17.0–47.0% less VACUUM CPU and generated 6.9–51.3% less WAL,
+with peak RSS changes of −0.88 to +3.93 MiB. Including CHECKPOINT,
+cluster CPU remained 2.81–5.49× C and Lisp server peak RSS was
+1.42–3.45× the C VACUUM backend peak. The smaller ASCII127 and
+external-data controls generated identical WAL, with VACUUM CPU
+changing by −0.1% to +6.5% and peak RSS by −0.53 to +4.70 MiB.
+See `/var/tmp/pg-lisp-p14-cutoff-production-paired.eMHeqw/`.
+
+The cooperative-stop fixture requested cancellation after the fifth
+heap page on a 12,000-row indexed table. Both the scan and reap stopped
+before processing page 65. After immediate restart, the scan cut retained
+the dead index entries and reserved heap slots. The reap cut retained
+the completed index deletion and freed only the published heap slots.
+A subsequent FREEZE reclaimed the remainder and returned the exact
+survivor set. All 2,175 Rove checks and the cold scheduler, restart,
+promotion, and mandatory-freeze suite passed. See
+`/var/tmp/pg-lisp-p14-cooperative-stop-live.cjOjXQ/` and
+`/var/tmp/pg-lisp-p14-cooperative-stop-qualification.UqC2Xo/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome

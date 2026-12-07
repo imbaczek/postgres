@@ -356,6 +356,51 @@
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))
 
+(rove:deftest vacuum-publishes-accepted-edits-before-a-mid-batch-stop
+    (let* ((names '(buf-nblocks buf-acquire-read-page visibilitymap-status
+                    visibilitymap-range-all-frozen-p heap-fsm-for-relation
+                    heap-vacuum-scan-page vacuum-reap-page-proposal
+                    try-vacuum-page-publication vacuum-commit-maintenance))
+           (saved (mapcar #'symbol-function names))
+           (visited 0)
+           (publications nil)
+           (*vacuum-stop-requested-p* (lambda () (>= visited 5))))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-nblocks) (constantly 300)
+                   (symbol-function 'buf-acquire-read-page) (constantly (make-page))
+                   (symbol-function 'visibilitymap-status) (constantly 0)
+                   (symbol-function 'visibilitymap-range-all-frozen-p) (constantly nil)
+                   (symbol-function 'heap-fsm-for-relation) (constantly t)
+                   (symbol-function 'heap-vacuum-scan-page)
+                   (lambda (&rest ignored)
+                     (declare (ignore ignored))
+                     (incf visited)
+                     (values nil t 0 1 0 0 nil 0))
+                   (symbol-function 'vacuum-reap-page-proposal)
+                   (lambda (&rest ignored)
+                     (declare (ignore ignored))
+                     (incf visited)
+                     (values 0 t nil nil))
+                   (symbol-function 'try-vacuum-page-publication) (constantly t)
+                   (symbol-function 'vacuum-commit-maintenance)
+                   (lambda (&rest ignored)
+                     (declare (ignore ignored))
+                     (push visited publications)))
+             (rove:ok (eq :stopped
+                          (catch 'stop-autovacuum
+                            (heap-vacuum-relation-locked 6203 nil 200 150))))
+             (rove:ok (equal publications '(64)))
+             (setf visited 0 publications nil)
+             (rove:ok (eq :stopped
+                          (catch 'stop-autovacuum
+                            (heap-vacuum-remove-dead-tids
+                             6203 (loop for i below 300 collect i)
+                             (make-btree-vacuum-tid-blocks) nil 200 150))))
+             (rove:ok (equal publications '(64))))
+        (mapc (lambda (name function) (setf (symbol-function name) function))
+              names saved))))
+
 (rove:deftest vacuum-survey-advances-across-frozen-batches
     (let* ((*backend* nil)
            (*next-xid* 1000)
