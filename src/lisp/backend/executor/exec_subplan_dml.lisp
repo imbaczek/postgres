@@ -1010,8 +1010,8 @@ Assignment evaluation already coerces to the destination typmod and checks origi
                     (and compatible origin)))))
       (values (eval-expr expression environment) nil nil)))
 
-(defun inline-heap-insert-target-p (prepared table xid)
-  "Check target invariants shared by inline VALUES and generated SELECT inserts."
+(defun inline-heap-insert-target-p (prepared table xid &optional allow-indexes-p)
+  "Check inline insert invariants and return captured ready indexes as a second value."
   (let ((attnums (getf prepared :attnums)))
     (and (not (or (getf prepared :conflict) (getf prepared :returning)
                   (getf prepared :ctes) (pg-class-checks table)
@@ -1020,9 +1020,12 @@ Assignment evaluation already coerces to the destination typmod and checks origi
          (loop for attnum in attnums for expected from 1 always (= attnum expected))
          (with-write-lock
            (ensure-current-table table)
-           (null (table-indexes table nil #'pg-index-ready-p))))))
+           (let ((indexes (table-indexes table nil #'pg-index-ready-p)))
+             (values (or (null indexes)
+                         (and allow-indexes-p (every #'literal-insert-batch-index-p indexes)))
+                     indexes))))))
 
-(defun literal-heap-insert-p (prepared table xid)
+(defun literal-heap-insert-p (prepared table xid &optional allow-indexes-p)
   "Batch only literal assignments whose row preparation has no SQL side effects."
   (let ((rows (getf prepared :rows))
         (width (length (pg-class-columns table))))
@@ -1035,9 +1038,10 @@ Assignment evaluation already coerces to the destination typmod and checks origi
                                      (immutable-literal-expression-p (second expression))))
                               row)))
                 rows)
-         (inline-heap-insert-target-p prepared table xid))))
+         (inline-heap-insert-target-p prepared table xid allow-indexes-p))))
 
-(defun prepare-literal-heap-insert (expressions columns xid cid &optional values-buffer layout-scratch)
+(defun prepare-literal-heap-insert (expressions columns xid cid &optional values-buffer layout-scratch
+                                                                  (return-varlena-p (not values-buffer)))
   "Prepare one inline row without publishing it.
 With VALUES-BUFFER, return only the owned tuple octets and reuse the buffer
 on the next call. Otherwise return the values, tuple, and varlena as a list.
@@ -1049,14 +1053,12 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
                          (map 'vector evaluate expressions))))
         (check-not-null values columns)
         (multiple-value-bind (tuple varlena)
-            (form-heap-tuple values columns xid 0 cid 0 0 (not values-buffer) layout-scratch)
+            (form-heap-tuple values columns xid 0 cid 0 0 return-varlena-p layout-scratch)
           (when (<= (length tuple) +toast-tuple-target+)
             (if values-buffer tuple (list values tuple varlena)))))
     (pg-error (condition)
       ;; Interrupt delivery may already have consumed the pending request.
-      (when (or (fatal-error-p condition)
-                (not (string= (pg-error-severity condition) "ERROR"))
-                (string= (pg-error-sqlstate condition) "57014"))
+      (unless (literal-insert-replayable-error-p condition)
         (error condition))
       nil)))
 
@@ -1067,12 +1069,14 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
     (unless (table-indexes table nil #'pg-index-ready-p)
       (heapam-insert-formed-tuples relfilenode tuples xid))))
 
-(defun insert-literal-heap-batches (table relfilenode xid columns rows scalar inserted retain-values-p)
+(defun insert-literal-heap-batches (table relfilenode xid columns rows scalar inserted retain-values-p &optional indexes)
   "Write bounded literal batches, using SCALAR for any chunk that cannot batch.
-When INSERTED only counts rows, reuse the evaluation and layout vectors."
+Reuse preparation vectors when neither indexes nor the callback need row values.
+After an indexed chunk falls back, leave the rest of the statement to SCALAR."
   (let* ((cid (backend-command-id *backend*))
          (width (length columns))
-         (values-buffer (unless retain-values-p (make-array width)))
+         (keep-values-p (or retain-values-p indexes))
+         (values-buffer (unless keep-values-p (make-array width)))
          (layout-scratch (unless retain-values-p
                            (cons (make-array width) (make-array width)))))
     (loop while rows
@@ -1080,18 +1084,25 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
                         (check-for-interrupts)
                         (loop repeat 64 while rows collect (pop rows)))
           for prepared = (loop for expressions in chunk
-                               for row = (prepare-literal-heap-insert expressions columns xid cid values-buffer layout-scratch)
+                               for row = (prepare-literal-heap-insert expressions columns xid cid values-buffer
+                                                                      layout-scratch retain-values-p)
                                while row collect row)
           for tids = (when (= (length prepared) (length chunk))
-                       (publish-inline-heap-insert-batch
-                        table relfilenode xid
-                        (if retain-values-p (mapcar #'second prepared) prepared)))
+                       (if indexes
+                           (publish-indexed-literal-insert-batch table relfilenode xid indexes prepared)
+                           (publish-inline-heap-insert-batch
+                            table relfilenode xid
+                            (if retain-values-p (mapcar #'second prepared) prepared))))
           do (if tids
                  (loop for row in prepared for (block . offnum) in tids
                        do (if retain-values-p
                               (funcall inserted (first row) (third row) block offnum cid)
                               (funcall inserted nil nil block offnum cid)))
-                 (dolist (expressions chunk) (funcall scalar expressions nil))))))
+                 (progn
+                   (dolist (expressions chunk) (funcall scalar expressions nil))
+                   (when indexes
+                     (dolist (expressions rows) (funcall scalar expressions nil))
+                     (return)))))))
 
 (defun map-insert-values-rows (prepared insert-row)
   "Evaluate multirow indirect inputs before applying bounds or grouping by attribute."
@@ -1329,18 +1340,20 @@ Copy each batch into heap pages before reusing its tuple buffers."
                      (incf count (insert-inline-select-batches source prepared table rel xid))
                      (map-insert-select-rows source prepared rel #'insert-row))
                  (let ((*datum-origin-capture* t))
-                   (if (literal-heap-insert-p prepared table xid)
-                       (insert-literal-heap-batches
-                        table rel xid columns (getf prepared :rows) #'insert-row
-                        (lambda (values varlena block offnum cid)
-                          (when child-probes
-                            (setf key-references
-                                  (nconc (lock-foreign-key-child-references
-                                          table child-probes values (list block offnum cid) nil nil varlena)
-                                         key-references)))
-                          (incf count))
-                        (not (null child-probes)))
-                       (map-insert-values-rows prepared #'insert-row))))))
+                   (multiple-value-bind (batchable-p indexes)
+                       (literal-heap-insert-p prepared table xid (null child-probes))
+                     (if batchable-p
+                         (insert-literal-heap-batches
+                          table rel xid columns (getf prepared :rows) #'insert-row
+                          (lambda (values varlena block offnum cid)
+                            (when child-probes
+                              (setf key-references
+                                    (nconc (lock-foreign-key-child-references
+                                            table child-probes values (list block offnum cid) nil nil varlena)
+                                           key-references)))
+                            (incf count))
+                          (not (null child-probes)) indexes)
+                         (map-insert-values-rows prepared #'insert-row)))))))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)
          (note-maintenance-changes rel (- count updated) updated 0)

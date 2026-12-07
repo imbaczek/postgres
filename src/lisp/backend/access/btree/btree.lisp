@@ -1447,6 +1447,13 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
                        (incf index group))))
           replacement)))))
 
+(declaim (inline btree-singleton-entry-fits-p))
+
+(defun btree-singleton-entry-fits-p (key)
+  "Check whether KEY and its TID can stand on an otherwise empty leaf."
+  (<= (+ +size-of-item-id+ (maxalign (+ 8 (length (btree-pack-key key)))))
+      (- +blcksz+ +size-of-page-header+)))
+
 (defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p)
   "Return (values split-p separator new-block).
 RIGHTMOST-P means descent used the last child of every ancestor."
@@ -1458,8 +1465,7 @@ RIGHTMOST-P means descent used the last child of every ancestor."
           (return-from btree-insert-rec (values nil nil nil)))
         ;; A posting may reuse an older key's compressed representation.
         ;; Check that the incoming key can stand alone before deduplication.
-        (unless (<= (+ +size-of-item-id+ (maxalign (+ 8 (length (btree-pack-key key)))))
-                    (- +blcksz+ +size-of-page-header+))
+        (unless (btree-singleton-entry-fits-p key)
           (ereport "54000" "index entry is too large"))
         (multiple-value-bind (left right separator)
             (btree-packed-leaf-split page key tid-block tid-off rightmost-p)

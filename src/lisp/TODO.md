@@ -12905,6 +12905,27 @@ remains above target on those duplicate-key cases at 6.2–11.1× cluster CPU an
 `/var/tmp/pg-lisp-p14-packed-leaf-insert-ab.aZTRjX/` and
 `/var/tmp/pg-lisp-p14-packed-leaf-insert-cold.NGXnh2/`.
 
+Indexed literal INSERT now batches heap publication when the ready indexes can
+be prepared without SQL side effects. Under the normal writer locks, strictly
+increasing keys and an empty physical range prove there is no conflict in each
+unique index. An occupied range, duplicate, or rejected preparation replays
+the unpublished rows through scalar INSERT in input order. The 108-run cold
+comparison included C and the indexed batch before layout reuse. The final
+72-run comparison reduced INSERT CPU by 35.6–36.0% for int4, 35.0–36.0% for
+int8, and 39.8–41.0% for indexed ASCII127. Allocation fell about 91 MiB for
+the integers and 77 MiB for indexed ASCII127. Setup peak RSS rose up to
+0.5 MiB for int4 and 0.4 MiB for indexed ASCII127 and fell 1.7–1.9 MiB for
+int8. Shuffled keys took the scalar path after their first rejected chunk,
+with allocation up 1.9 MiB and CPU changes of −2.2% to +2.9%. The network
+and unindexed ASCII127 controls had flat allocation. All 72 runs checked
+survivors and applicable index entries, matched paired WAL volume, and
+wrote no WAL on repeat FREEZE. Unique conflict order, both NULL uniqueness
+policies, concurrent commit and abort, savepoint rollback, and immediate
+restart passed. See
+`/var/tmp/pg-lisp-p14-indexed-heap-insert-production.KU6q6c/` and
+`/var/tmp/pg-lisp-p14-indexed-heap-insert-cold.isQsda/` and
+`/var/tmp/pg-lisp-p14-indexed-heap-insert-final.i9y9V8/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST

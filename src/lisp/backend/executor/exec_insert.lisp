@@ -61,22 +61,22 @@ The caller holds the writer lock for each unique index in INDEXES."
           (when (and vals (index-key-requires-uniqueness-check-p idx vals t))
             (multiple-value-bind (matched leaf)
                 (call-with-btree-equal-tid-probe-unlocked
-                  (pg-index-relfilenode idx)
-                  (lambda (probe)
-                    (funcall probe (encode-index-key vals (index-types idx table))
-                             (lambda (block offset)
-                               (unless (and exclude-tid
-                                            (= block (car exclude-tid)) (= offset (cdr exclude-tid)))
-                                 (let ((tuple (heapam-get-tuple (pg-class-relfilenode table)
-                                                                block offset (pg-class-columns table))))
-                                   (when tuple
-                                     (let ((status (unique-conflict-status tuple my-xid)))
-                                       (cond ((eq status :violation)
-                                              (setf violation (pg-index-name idx)))
-                                             ((not (eq status :free))
-                                              (setf wait (cdr status))))))))
-                               ;; Preserve the last wait and violation seen in index order.
-                               nil))))
+                 (pg-index-relfilenode idx)
+                 (lambda (probe)
+                   (funcall probe (encode-index-key vals (index-types idx table))
+                            (lambda (block offset)
+                              (unless (and exclude-tid
+                                           (= block (car exclude-tid)) (= offset (cdr exclude-tid)))
+                                (let ((tuple (heapam-get-tuple (pg-class-relfilenode table)
+                                                               block offset (pg-class-columns table))))
+                                  (when tuple
+                                    (let ((status (unique-conflict-status tuple my-xid)))
+                                      (cond ((eq status :violation)
+                                             (setf violation (pg-index-name idx)))
+                                            ((not (eq status :free))
+                                             (setf wait (cdr status))))))))
+                              ;; Preserve the last wait and violation seen in index order.
+                              nil))))
               (declare (ignore matched))
               (when leaf (push (cons idx leaf) leaves)))))))
     (values (cond (violation (cons :violation violation))
@@ -158,6 +158,94 @@ can claim an ON CONFLICT tuple or ask the released-lock loop to wait."
                             (cdr check)))
                   (t (setf wait-xid (cdr check))))))))
         (when wait-xid (wait-for-xid wait-xid :recheck-on-wakeup-p t))))))
+
+(defun literal-insert-batch-index-p (index)
+  "Recognize index keys that can be prepared before earlier rows publish.
+Allow plain columns and built-in integer remainder with a small positive divisor.
+A stored predicate could call SQL or observe the order of row publication."
+  (labels ((positive-literal-p (form)
+             (let ((value (if (and (eq (first form) :cast)
+                                   (member (expr-type form) '(:int2 :int4 :int8)))
+                              (second form)
+                              form)))
+               (and (eq (first value) :const)
+                    (typep (second value) '(integer 1 32767)))))
+           (mod-key-p (form)
+             (and (consp form) (eq (first form) :binop) (equal (second form) "%")
+                  (eq (first (third form)) :col)
+                  (member (expr-type (third form)) '(:int2 :int4 :int8))
+                  (positive-literal-p (fourth form)))))
+    (and (null (pg-index-predicate index))
+         (every (lambda (key) (or (integerp key) (mod-key-p key)))
+                (index-key-specifications index)))))
+
+
+(defun literal-insert-replayable-error-p (condition)
+  "A speculative literal batch can replay ordinary errors in row order."
+  (and (not (fatal-error-p condition))
+       (string= (pg-error-severity condition) "ERROR")
+       (not (string= (pg-error-sqlstate condition) "57014"))))
+
+
+(defun prepare-literal-insert-index-keys (table indexes prepared)
+  "Prepare all keys before heap writes. Return NIL to replay a rejected chunk."
+  (handler-case
+      (loop for (row) in prepared
+            collect (loop for index in indexes
+                          for values = (evaluate-index-key index row)
+                          for key = (index-storage-key index table values)
+                          do (when (or (btree-storage-key-p key)
+                                       (not (btree-singleton-entry-fits-p key)))
+                               (return-from prepare-literal-insert-index-keys nil))
+                          collect (cons key (index-key-requires-uniqueness-check-p index values))))
+    (pg-error (condition)
+      (unless (literal-insert-replayable-error-p condition)
+        (error condition))
+      nil)))
+
+(defun literal-insert-unique-range-empty-p (index position rows)
+  "Prove that the applicable unique keys increase and their physical range is empty.
+Any existing TID requires the normal scalar conflict and transaction-wait checks."
+  (let ((first nil)
+        (last nil))
+    (dolist (row rows)
+      (let ((candidate (nth position row)))
+        (when (cdr candidate)
+          (let ((key (car candidate)))
+            (when (and last (not (key< last key)))
+              (return-from literal-insert-unique-range-empty-p nil))
+            (unless first (setf first key))
+            (setf last key)))))
+    (or (null first)
+        (not (btree-scan-next-tid
+              (open-btree-scan-cursor-unlocked
+               (pg-index-relfilenode index)
+               (make-btree-scan-bound :prefix first)
+               (make-btree-scan-bound :prefix last)))))))
+
+
+(defun publish-indexed-literal-insert-batch (table relfilenode xid indexes prepared)
+  "Publish a heap batch and its index entries in input order under the writer locks.
+The range check runs before any write. The scalar replay may wait only after
+the locks held here have been released."
+  (let ((keys (prepare-literal-insert-index-keys table indexes prepared))
+        (*relation-acquisition-deadlock-check-at* :unarmed))
+    (when keys
+      (detach-select-index-scans)
+      (let ((nodes (mapcar #'pg-index-relfilenode indexes)))
+        (with-btree-relation-locks (nodes)
+          (with-write-lock
+            (ensure-current-table table)
+            (when (and (null (pg-class-toast table))
+                       (equal indexes (table-indexes table nil #'pg-index-ready-p))
+                       (loop for index in indexes for position from 0
+                             always (or (not (pg-index-unique-p index))
+                                        (literal-insert-unique-range-empty-p index position keys))))
+              (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
+                (loop for (block . offset) in tids for row-keys in keys
+                      do (loop for index in indexes for (key) in row-keys
+                               do (btree-insert-unlocked (pg-index-relfilenode index) key block offset)))
+                tids))))))))
 
 (defun exec-insert (stream ast)
   (call-with-observed-dml ast (lambda () (exec-insert-subqueries stream ast))))

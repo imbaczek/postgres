@@ -917,6 +917,42 @@
           (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
           (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
+(rove:deftest literal-insert-unique-range-requires-empty-physical-span
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (node 7374)
+              (index (make-pg-index :relfilenode node :unique-p t)))
+         (labels ((key (value) (encode-index-key (list value) '(:int8)))
+                  (empty-p (&rest values)
+                    (literal-insert-unique-range-empty-p
+                     index 0
+                     (loop for value in values
+                           collect (list (cons (key value)
+                                               (index-key-requires-uniqueness-check-p index
+                                                                                      (list value))))))))
+           (unwind-protect
+                (progn
+                  (btree-init node)
+                  (call-with-btree-relation-write-lock
+                   node
+                   (lambda ()
+                     (with-write-lock
+                       (btree-insert-unlocked node (key 10) 7 1)
+                       (rove:ok (empty-p 11 12))
+                       (rove:ok (not (empty-p 9 11)))
+                       (rove:ok (not (empty-p 10 11)))
+                       (rove:ok (not (empty-p 12 12)))
+                       (rove:ok (not (empty-p 13 12)))
+                       (rove:ok (empty-p 11 +null+ +null+ 12))
+                       (setf (pg-index-nulls-not-distinct-p index) t)
+                       (rove:ok (not (empty-p +null+ +null+)))))))
+             (smgr-close-all)
+             (btree-forget node)))))))
+
 (rove:deftest btree-packed-rebuild-preserves-posting-boundaries
     (dolist (width '(4 8 16 127))
       (let* ((key (make-array width :element-type '(unsigned-byte 8) :initial-element 71))
