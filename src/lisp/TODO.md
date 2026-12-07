@@ -13332,6 +13332,17 @@ Both integer widths used 3% less CPU with 0.9–2.5 MiB higher peaks.
 The writer remains opt-in. See
 `/var/tmp/pg-lisp-p14-vacuum-contiguous-writes-ab.uQa6ex/`.
 
+A follow-up restored compact images directly into the contiguous
+write buffer, skipping the intermediate page copy. A randomized
+comparison matched 10,000 restores across buffer slots and checked
+that a rejected destination left the buffer intact. Twelve pairs
+with batching enabled matched results, write syscall counts and
+first-run WAL, and all repeat FREEZE runs wrote zero WAL. Median
+FREEZE CPU fell 6% for int4 and 4% for random bytea, rose 1% for
+external text and 2% for network, and allocation stayed flat.
+The direct restore stayed experimental. See
+`/var/tmp/pg-lisp-p14-vacuum-direct-slab-ab.jymRjk/`.
+
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
 and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
