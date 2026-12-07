@@ -12833,6 +12833,31 @@ saved image. A subsequent FREEZE passed. See
 `/var/tmp/pg-lisp-p14-direct-toast-smoke.dLev3T/`, and
 `/var/tmp/pg-lisp-p14-direct-toast-crash.bIQvaK/`.
 
+The wider resident-spool trial passed 108 VACUUM and CHECKPOINT
+runs against the production defaults and the existing positional
+batch writer. Direct span writes kept pairwise WAL volume and
+write-call counts. Combined CPU changed from 6.9% lower to 9.0%
+higher versus the positional writer across the six cases and two
+deletion layouts. The trial stayed experimental.
+The TOAST-only trial completed 54 tmpfs runs and 18 runs on the
+regular filesystem. At 24,000 alternating external text rows it
+sent 24,000 pages through direct writes and removed 22,500 write
+calls. Median combined CPU fell 5.4% on tmpfs and 3.1% on the
+regular filesystem versus production defaults. Median disk elapsed
+time fell 2.3%. Middle deletes and the random-bytea and ASCII
+controls used the existing writer. WAL matched and all result
+checks passed. The gain stayed specific to alternating text,
+so both direct write trials were dropped. See
+`/var/tmp/pg-lisp-p14-direct-apply-ab.NOl4um/`,
+`/var/tmp/pg-lisp-p14-direct-toast-ab.g8W8rG/` and
+`/var/tmp/pg-lisp-p14-direct-toast-disk.AUB9sJ/`.
+
+The external-text scope visited 17 records containing 22.53 MB
+of events at 6,000 alternating-delete rows. The compact gap records
+had no exact resident preflight receipts. Retaining event buffers
+would exceed the existing 256 KiB deferred-owner budget. See
+`/var/tmp/pg-lisp-p14-deferred-receipt-census.HLUO76/`.
+
 The cooperative-stop fixture requested cancellation after the fifth
 heap page on a 12,000-row indexed table. Both the scan and reap stopped
 before processing page 65. After immediate restart, the scan cut retained
