@@ -12853,6 +12853,19 @@ stayed behind an earlier row conflict. See
 `/var/tmp/pg-lisp-p14-ordinary-delete-scale.hqLAZc/` and
 `/var/tmp/pg-lisp-p14-delete-production.KDfQsM/`.
 
+The cold production image passed 90 runs against the prior Lisp
+image and C. At 120,000 rows, indexed int4 and int8 DELETE CPU
+fell 83.7–91.2% and allocation fell 611–633 MiB. Integer peak
+RSS changed by −3.45 to +2.86 MiB. At 80,000 rows, ASCII127
+DELETE CPU fell 79.5–85.6% and allocation fell 533–620 MiB.
+The ASCII127 peak rose 3.60 MiB for alternating deletes and
+9.65 MiB for middle deletes. The increase accrued during DELETE,
+where collection CPU fell from 23–28 ms to 8–9 ms. Network and
+external-text control DELETE CPU changed by 0.7–2.2% with
+effectively flat allocation. All 60 Lisp repeat freezes wrote
+zero WAL. See
+`/var/tmp/pg-lisp-p14-ordinary-delete-cold.dtT7DI/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST
