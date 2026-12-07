@@ -1169,21 +1169,42 @@ Include alignment and line pointers in either case. Signal 54000 if no split fit
     (unless best (ereport "54000" "index entry is too large"))
     (values (subseq entries 0 best) (subseq entries best))))
 
+(defun btree-plain-leaf-items-valid-p (page count)
+  "Check every line pointer and entry shape before a plain-key insertion.
+The pinned path shares the portable bounds checks across direct word loads."
+  (let ((upper (page-upper page)))
+    (macrolet ((valid-item-p (upper start flags len read-field)
+                 `(and (= ,flags +lp-normal+) (>= ,len 8)
+                       (<= ,upper ,start (+ ,start ,len) +blcksz+)
+                       (let ((field ,read-field))
+                         (cond ((logbitp 15 field) nil)
+                               ((logbitp 14 field)
+                                (btree-leaf-item-shape page ,start ,len)
+                                t)
+                               (t (= field (- ,len 8))))))))
+      #+x86-64
+      (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
+                 (= (length page) +blcksz+)
+                 (<= 0 count (floor (- +blcksz+ +size-of-page-header+) +size-of-item-id+)))
+        (return-from btree-plain-leaf-items-valid-p
+          (sb-sys:with-pinned-objects (page)
+            (let ((sap (sb-sys:vector-sap page)))
+              (loop repeat count
+                    for position fixnum from +size-of-page-header+ by +size-of-item-id+
+                    always (multiple-value-bind (start flags len)
+                               (decode-page-line-pointer (sb-sys:sap-ref-32 sap position))
+                             (valid-item-p upper start flags len (sb-sys:sap-ref-16 sap start))))))))
+      (do-page-items (page slot start flags len)
+        (unless (valid-item-p upper start flags len (page-u16 page start))
+          (return-from btree-plain-leaf-items-valid-p nil)))
+      t)))
+
 (defun btree-plain-leaf-insert-slot (page key block offset)
   "Find a slot for a plain key without crossing an existing posting's TID range.
 A segmented key, non-normal pointer or overlapping posting needs a rebuild."
-  (let ((count (page-lp-count page))
-        (upper (page-upper page)))
-    (do-page-items (page slot start flags len)
-      (unless (and (= flags +lp-normal+) (>= len 8)
-                   (<= upper start (+ start len) +blcksz+))
-        (return-from btree-plain-leaf-insert-slot nil))
-      (let ((field (page-u16 page start)))
-        (cond ((logbitp 15 field)
-               (return-from btree-plain-leaf-insert-slot nil))
-              ((logbitp 14 field) (btree-leaf-item-shape page start len))
-              ((/= field (- len 8))
-               (return-from btree-plain-leaf-insert-slot nil)))))
+  (let ((count (page-lp-count page)))
+    (unless (btree-plain-leaf-items-valid-p page count)
+      (return-from btree-plain-leaf-insert-slot nil))
     (flet ((before-or-at-p (position)
              (let ((other-block (page-u32 page position)))
                (or (< block other-block)

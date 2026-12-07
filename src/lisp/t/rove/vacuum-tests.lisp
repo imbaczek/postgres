@@ -1056,6 +1056,24 @@
           (rove:ok (null (btree-rebuild-packed-leaf page key 12 2)))
           (rove:ok (equalp page original))))))
 
+(rove:deftest btree-plain-leaf-slot-checks-posting-bounds
+    (let* ((key (make-array 8 :element-type '(unsigned-byte 8) :initial-element 71))
+           (posting (make-btree-leaf-posting
+                     :key key :count 80
+                     :entries (loop for block from 10 below 90 collect (list key block 1))))
+           (page (btree-page-build (list posting) nil))
+           (portable (make-array (length page) :element-type '(unsigned-byte 8)
+                                               :initial-contents page :adjustable t)))
+      (dolist (buffer (list page portable))
+        (rove:ok (= 1 (btree-plain-leaf-insert-slot buffer key 9 2)))
+        (rove:ok (null (btree-plain-leaf-insert-slot buffer key 12 2)))
+        (rove:ok (= 2 (btree-plain-leaf-insert-slot buffer key 90 2)))
+        (multiple-value-bind (start flag length) (page-get-lp buffer 1)
+          (page-set-lp buffer 1 start flag (1- length)))
+        (rove:ok (equal "XX001"
+                        (handler-case (btree-plain-leaf-insert-slot buffer key 12 2)
+                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+
 (rove:deftest btree-packed-prefix-pages-handle-segmented-postings-and-holes
     (flet ((octets (&rest bytes)
              (make-array (length bytes) :element-type '(unsigned-byte 8)

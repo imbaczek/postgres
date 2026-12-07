@@ -12739,6 +12739,43 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            See `/var/tmp/pg-lisp-p13-indexed-select-case-ab.DeMYGE/`,
            `/var/tmp/pg-lisp-p13-indexed-select-case-production.p77oQY/`
            and `/var/tmp/pg-lisp-p13-indexed-select-case-cold.1SOVVo/`.
+           Twelve profiles on the committed build rechecked all
+           six analyzed client workloads at 50,000 rows. B-tree
+           insertion accounted for 28–33% of allocation samples
+           during setup. Heap batch insertion accounted for
+           9–18%. Both are inclusive counts. Plain-leaf slot
+           selection and 16-bit page reads were among the largest
+           CPU samples in each case. All result checks passed.
+           See `/var/tmp/pg-lisp-p13-indexed-case-population-profile.YyWlim/`.
+           A 48-run trial staged the index writes for each accepted
+           generated batch together. All 24 pairs matched setup WAL
+           volume and SQL results. Setup CPU fell 5.2–7.8% on the
+           integer cases and 2.3–4.2% on text and bytea, with less
+           than 0.8 MiB of allocation saved. ASCII127 setup used
+           1.5–8.3% more CPU and allocated 5.6 MiB more despite
+           5.7–7.5 MiB lower peak RSS. An injected error after the
+           fifth staged index mutation left both physical index
+           counts unchanged. A retry and immediate restart preserved
+           all 138 rows and both index counts. The existing per-entry
+           index publication stays in use. See
+           `/var/tmp/pg-lisp-p13-indexed-insert-wal-group-ab.Bu0ORQ/`
+           and `/var/tmp/pg-lisp-p13-indexed-insert-wal-fault.cEMSg1/`.
+           Direct pinned word reads during B-tree insert validate
+           the same line pointers and posting shapes as the portable
+           reader. The REPL matched 1,828 plain slot checks and 2,000
+           posting probes, including malformed entries and adjustable
+           arrays. All 24 warm pairs matched WAL and results, with
+           setup CPU down 9.9–13.1%. In 36 cold trios with C, setup
+           CPU fell 1.5–11.2% with effectively flat allocation and
+           peak RSS. The full client peak rose 5.9 MiB in the
+           4 MiB ordered ASCII127 case and stayed within 0.4 MiB in
+           the other cases. All client CPU medians stayed below 3× C.
+           All 2,184 Rove checks passed. The forced-spill test recovered
+           both indexes with identical TIDs and 341 posting entries
+           after immediate restart. See
+           `/var/tmp/pg-lisp-p13-native-leaf-slot-ab.qiww4M/`,
+           `/var/tmp/pg-lisp-p13-native-leaf-slot-cold.lWS2DN/` and
+           `/var/tmp/pg-lisp-p13-native-leaf-slot-postings.gFzmLJ/`.
            At 64 KiB the Lisp servers peaked at 102.0–114.1 MiB
            during population. The client phase added 0.2–2.8 MiB.
            A subsequent 50,000-row population profile found the
