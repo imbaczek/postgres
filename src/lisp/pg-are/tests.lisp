@@ -565,8 +565,113 @@
     (assert (not (pg-are::are-nfa-dfa program)))
     (assert (pg-are::are-nfa-match-p program text nil))))
 
+(defun test-nested-repetition-captures ()
+  ;; Variable-width nested repetitions containing captures must match ARE
+  ;; dissection across scan, scan-to-strings, scan-into, and match-span,
+  ;; regardless of input length relative to direct-VM fallback thresholds.
+  (dolist (spec `(("^(a+)+$" "aa" 1 2)
+                  ("^(a+)+$" ,(make-string 32 :initial-element #\a) 31 32)
+                  ("^(a+)+$" ,(make-string 64 :initial-element #\a) 63 64)
+                  ("^(a+?)+?$" "aa" 0 2)
+                  ("^(a+?)+?$" ,(make-string 32 :initial-element #\a) 0 32)
+                  ("^(a+?)+?$" ,(make-string 64 :initial-element #\a) 0 64)
+                  ("^(a{1,2}?)+?$" "aaa" 1 3)
+                  ("^(a+b?)+$" "aab" 1 3)
+                  ("^(a|bb+)+$" "abbbb" 3 5)
+                  ("^(a|bb+?)+?$" "abbbb" 1 5)
+                  ("^(ab)+$" "abab" 2 4)))
+    (destructuring-bind (pattern text expected-start expected-end) spec
+      (let* ((compiled (compile-pattern pattern))
+             (scanner (create-scanner pattern))
+             (into (create-scanner-into pattern))
+             (len (length text))
+             (expected-cap (subseq text expected-start expected-end))
+             (reg-starts (make-array 1 :initial-element nil))
+             (reg-ends (make-array 1 :initial-element nil)))
+        (assert (equal (list expected-start expected-end)
+                       (multiple-value-list (match-span compiled text))))
+        (assert (equalp (list 0 len (vector expected-start) (vector expected-end))
+                        (multiple-value-list (scan scanner text))))
+        (assert (equalp (list text (vector expected-cap))
+                        (multiple-value-list (scan-to-strings scanner text))))
+        (multiple-value-bind (ms me count) (scan-into into text reg-starts reg-ends)
+          (assert (and (eql ms 0) (eql me len) (eql count 1)
+                       (eql (aref reg-starts 0) expected-start)
+                       (eql (aref reg-ends 0) expected-end))))))))
+
+(defun test-large-numeric-escapes ()
+  ;; Numeric escapes >= CHAR-CODE-LIMIT up to #x7ffffffe must never collide with
+  ;; internal packed atom tag bits (bits 28-30) or signal internal array errors.
+  (dolist (pattern '("\\U00110000" "\\U10000000" "\\U10000100" "\\U20000000"
+                     "\\U40000041" "\\U400030e1" "\\U7ffffffe"
+                     "\\x110000" "\\x10000000" "\\x10000100" "\\x20000000"
+                     "\\x40000041" "\\x400030e1" "\\x7ffffffe"
+                     "\\U20000000+" "\\U10000100+" "\\U400030e1+"
+                     "(?:\\U400030e1|b)" "(?:\\U20000000|b)"
+                     "[\\U20000000]" "[\\U10000100-\\U20000000]"))
+    (let ((compiled (compile-pattern pattern)))
+      (assert (not (match-p compiled "a")))
+      (assert (not (match-p compiled "A")))
+      (assert (null (scan pattern "a")))))
+  ;; Optional and zero-or-more occurrences of unmatchable escapes still match zero times.
+  (dolist (pattern '("\\U20000000?" "\\U10000100*" "\\U400030e1?" "\\x20000000?"))
+    (let ((compiled (compile-pattern pattern)))
+      (assert (match-p compiled "a"))
+      (assert (equalp '(0 0 #() #()) (multiple-value-list (scan pattern "a"))))))
+  ;; Bracket ranges spanning from valid codes to large codes preserve numeric ordering.
+  (assert (match-p (compile-pattern "[a-\\U20000000]") "a"))
+  (assert (handler-case (progn (compile-pattern "[\\U20000000-\\U10000100]") nil)
+            (invalid-pattern () t))))
+
+(defun test-required-literal-window-merging ()
+  ;; Dense required-literal occurrences with unbounded prefix/suffix must stay
+  ;; exact, poll responsively, and scale linearly rather than quadratically.
+  (dolist (pattern '(".*000(?:aa|bb){35}"
+                     "(?p).*000(?:aa|bb){35}"
+                     "(?:aa|bb){35}000.*"
+                     "(?p)(?:aa|bb){35}000.*"))
+    (let* ((compiled (compile-pattern pattern))
+           (tail (apply #'concatenate 'string (loop repeat 35 collect "aa")))
+           (miss (make-string 1000 :element-type 'base-char :initial-element #\0))
+           (prefix-p (or (char= (char pattern 0) #\.)
+                         (and (>= (length pattern) 5) (string= "(?p)." pattern :end2 5))))
+           (hit (if prefix-p
+                    (concatenate 'string miss tail)
+                    (concatenate 'string tail miss))))
+      (assert (equal '(nil nil) (multiple-value-list (match-span compiled miss))))
+      (assert (equal (list 0 (length hit)) (multiple-value-list (match-span compiled hit))))))
+  ;; Polling fires during long window-expansion runs.
+  (let* ((compiled (compile-pattern "(?p).*000(?:aa|bb){35}"))
+         (text (concatenate 'string
+                            (make-string 10000 :element-type 'base-char :initial-element #\x)
+                            "000"))
+         (polls 0))
+    (assert (equal '(nil nil)
+                   (multiple-value-list
+                    (match-span compiled text :poll (lambda () (incf polls))))))
+    (assert (plusp polls)))
+  ;; Scaling check: doubling a large subject should not exhibit quadratic blowup.
+  (flet ((measure-ms (pattern length)
+           (let* ((compiled (compile-pattern pattern))
+                  (text (make-string length :element-type 'base-char :initial-element #\0))
+                  (ws (make-workspace compiled length))
+                  (t0 (get-internal-real-time)))
+             (assert (equal '(nil nil)
+                            (multiple-value-list (match-span compiled text :workspace ws))))
+             (* 1000.0d0 (/ (- (get-internal-real-time) t0) internal-time-units-per-second)))))
+    (dolist (pattern '(".*000(?:aa|bb){35}" "(?p).*000(?:aa|bb){35}" "(?p)(?:aa|bb){35}000.*"))
+      (let* ((small (measure-ms pattern 32000))
+             (large (measure-ms pattern 64000)))
+        ;; Linear work doubles (~2x); quadratic would ~4x and take >1000ms at 64k.
+        (assert (< large 250.0d0))
+        (when (> small 10.0d0)
+          (assert (< large (* 3.2d0 small))))))))
+
 (defun run-tests ()
   (test-portable-matches)
+  (test-nested-repetition-captures)
+  (test-large-numeric-escapes)
+  (test-required-literal-window-merging)
   (test-scanner-modes)
   (test-capture-selection)
   (test-bounded-assertions)

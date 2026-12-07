@@ -1,26 +1,38 @@
-# pg-are
+# cl-pg-are
 
-`pg-are` is a standalone SBCL library implementing PostgreSQL Advanced Regular
+`pg-are` is a fast, standalone SBCL library implementing PostgreSQL Advanced Regular
 Expressions (ARE) with C-collation character semantics. It depends only on SBCL
-and ASDF; PostgreSQL server integration and the native C regex fallback live
-elsewhere in the repository.
+and ASDF.
+
+**AI usage disclosure.** This project was built primarily by GPT 6.2 Sol,
+with a substantial contribution from Gemini 4 Neon.
 
 ## Loading and testing
 
-Add this directory to ASDF's source registry or load the system definition
-directly:
+Add this directory to ASDF's source registry or run the following from the
+repository root.
 
 ```lisp
 (require :asdf)
-(asdf:load-asd #P"/path/to/pg-are/pg-are.asd")
+(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))
 (asdf:load-system "pg-are")
 ```
 
-Run the standalone test suite with:
+In that REPL, run `(asdf:test-system "pg-are")`. From a shell in the
+repository root, run the full suite with:
 
-```lisp
-(asdf:test-system "pg-are")
+```sh
+sbcl --no-userinit --no-sysinit --non-interactive \
+  --eval '(require :asdf)' \
+  --eval '(declaim (sb-ext:muffle-conditions sb-ext:compiler-note))' \
+  --eval '(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))' \
+  --eval '(asdf:test-system "pg-are")'
 ```
+
+On a fresh build, SBCL can emit optimization notes such as “Type assertion
+too complex to check efficiently.” The `muffle-conditions` line hides those
+notes for this invocation while leaving warnings, errors, and test failures
+visible. Remove that line to see the optimization diagnostics.
 
 ## Usage
 
@@ -175,19 +187,10 @@ PostgreSQL's native C engine across 21 large-haystack workloads (9 at 10 GiB):
   RSS), with **0 bytes** of Lisp heap allocation during measured `pg-are` runs
   at all four sizes.
 
-### Running the benchmarks
-
-From the repository root:
-
-- `src/lisp/t/regex-competitive.sh all /path/to/rebar` — warm comparison
-  against Rust `regex` and PCRE2 JIT (requires SBCL, Cargo, a C compiler, PCRE2
-  8-bit dev headers with JIT, and a checkout of
-  [rebar at `463d00f`](https://github.com/BurntSushi/rebar/tree/463d00f31887e84c38467805b9e3122c314b9521);
-  pass `stock` to run without rebar or `compile` to benchmark compilation).
-- `src/lisp/t/regex-benchmark.sh` — large-subject scaling sweep (1–1024 MiB)
-  against `CL-PPCRE`, `one-more-re-nightmare`, Rust `regex`, and PostgreSQL's
-  C engine.
+See [Benchmark methodology](BENCHMARKS.md) for workload selection,
+correctness checks, and measurement details.
 
 ## License
 
-See [LICENSE](LICENSE) and the Spencer notice in [are.lisp](are.lisp).
+See [LICENSE](LICENSE) for the PostgreSQL License and [are.lisp](are.lisp)
+for the Henry Spencer and Tcl notices that apply to adapted code.
