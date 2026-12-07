@@ -9487,6 +9487,34 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p13-packed-page-functional.GTOBmj/`,
      `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-ab.qe7qpI/`, and
      `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-repeat.mCQhqP/`.
+     A follow-up used the same loaded function in both arms and enabled
+     the packed-page check through a shared wrapper. After the integer
+     index filter change, 60 trios still saved 1.69–5.99 MiB of setup
+     allocation, with exact client results. Setup peak RSS improved by
+     only 0.10–0.49 MiB across the twelve groups, and the 4 MiB int4
+     cursor still measured 3.002× C CPU. The bypass remains experimental.
+     See `/var/tmp/pg-lisp-p13-packed-page-current-index-filter-ab.JTfCGV/`.
+     A page-pool census found a retired WAL buffer at almost every
+     heap extension. With reuse enabled, int4, int8, short text and
+     short bytea each avoided one allocation per reused heap page and
+     incurred exactly one additional WAL page-copy allocation in its
+     place. ASCII127 saved 915 new heap-page allocations and incurred
+     only 342 additional page-copy allocations, for a net 573 pages
+     in each layout. See `pool-use.log` in
+     `/var/tmp/pg-lisp-p13-insert-recycled-heap-page-ab.JI9skt/`.
+     Heap batch extension now reinitializes retired private WAL
+     buffers. Across 60 controlled trios, ASCII127 setup allocated
+     about 4.48 MiB less and paired setup peak RSS fell 0.59–5.72 MiB.
+     The narrower workloads stayed effectively flat on allocation.
+     All 12 client CPU medians met 3× C. The initial UTF-8 holdout
+     measured 3.018× C CPU. A five-sample repeat measured 2.88×.
+     The repeated UTF-8 and 127-byte bytea holdouts allocated about
+     4.47 MiB less and used 4.48 and 0.72 MiB less setup peak RSS,
+     respectively. The 32-byte varchar holdout saved 0.30 MiB of
+     setup allocation. All 2,209 Rove tests, paired DML and portal
+     checks, psql smoke, and WAL crash recovery passed. See
+     `/var/tmp/pg-lisp-p13-insert-recycled-heap-page-holdouts-repeat.NI1VUG/`
+     and `/var/tmp/pg-lisp-p13-insert-recycled-heap-page-functional.lBtJer/`.
      Terminal wire projections now reuse the index scan's scratch row
      through filters that consume it before advancing. The projection
      still hands FETCH an owned result vector. In 60 controlled trios

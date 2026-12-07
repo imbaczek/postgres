@@ -1037,6 +1037,11 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
           (ereport "54000" "row is too large for a heap page"))
         (values block offnum)))))
 
+(defun init-insert-heap-page ()
+  "Initialize a new heap page from a retired private buffer when available."
+  (let ((page (wal-take-recycled-dirty-page)))
+    (if page (page-init page) (page-init))))
+
 (defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell)
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
 When RETURN-TIDS-P is false, report whether any tuples were supplied.
@@ -1078,7 +1083,7 @@ reuse a private workspace across batches, allocated only when compaction runs."
                      (let ((page (buf-read relfilenode block)))
                        (when page (fill-page page block t)))
                      (let ((new-block (buf-nblocks relfilenode))
-                           (page (page-init)))
+                           (page (init-insert-heap-page)))
                        (unless (fill-page page new-block nil)
                          (ereport "54000" "row is too large for a heap page"))))))
       (if return-tids-p (nreverse tids) t))))

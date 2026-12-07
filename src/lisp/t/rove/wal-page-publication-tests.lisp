@@ -161,6 +161,19 @@
          (rove:ok (null (wal-take-recycled-dirty-page)))
          (rove:ok (eq third (wal-dirty-reference-page (gethash key *wal-page-cache*))))))))
 
+(rove:deftest insert-initializes-retired-wal-buffer-as-a-fresh-heap-page
+    (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
+           (retired (make-page))
+           (fresh (page-init)))
+      (fill retired #xFF)
+      (wal-recycle-retired-dirty-page retired t)
+      (let ((page (init-insert-heap-page)))
+        (rove:ok (eq retired page))
+        (rove:ok (equalp fresh page))
+        (rove:ok (null (wal-take-recycled-dirty-page)))
+        (setf (aref page 100) 1)
+        (rove:ok (equalp fresh (init-insert-heap-page))))))
+
 (rove:deftest transaction-admits-only-unborrowed-resident-pages
     (call-with-queued-clog-test
      (lambda ()
