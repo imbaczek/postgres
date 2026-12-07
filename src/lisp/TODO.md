@@ -3021,6 +3021,47 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+  At `ade56644dee`, all 22 tmpfs workloads passed exact binary
+  checks in five paired samples per workload. Median routine CPU
+  was 1.69–2.76× C and met the target throughout. Median peak
+  RSS was 76.2–95.8 MiB, or 3.47–4.88× C. The expression-heavy
+  PL/pgSQL loop had the highest peak RSS. See
+  `/var/tmp/pg-lisp-p12-routine-matrix-wal-key-commit.1jN8Fn/`.
+  The three loop workloads and caught-exception workload allowed
+  58.5–58.9 MiB at 3× C. Lisp was already at 66.7–66.8 MiB
+  before setup and about 74.8–74.9 MiB after setup. The routine
+  added 11.9 MiB in each narrow integer loop, 20.5 MiB in the
+  expression-heavy loop, and 15.5 MiB in the exception case.
+  The ASCII127 and bytea127 set cases allowed 70.3–71.4 MiB at
+  3× C and reached 81.5–81.6 MiB during setup alone. This is the
+  same process peak measured by the existing benchmark.
+  Fresh allocation profiles attributed 26.4–27.6% of narrow-loop
+  samples to the bound evaluator constructor. The subtransaction
+  wrapper accounted for 62.8% of caught-exception samples.
+  These inclusive samples overlap callers. See
+  `/var/tmp/pg-lisp-p12-routine-residual-profile.1pXx28/`.
+  The phase census completed 12 exact-result checks. At the end
+  of setup and after the first routine, resident, spilled, and
+  pending WAL page counts were zero. There were 89 clean pages
+  in each narrow workload and 409 in each wide workload. The
+  diagnostic full GC after verification lowered current RSS to
+  65.6–65.9 MiB for narrow inputs and 70.2–70.5 MiB for wide
+  inputs, with the same clean-page counts. These snapshots
+  identify reclaimable heap residency and miss transient WAL
+  ownership within setup. See
+  `/var/tmp/pg-lisp-p12-routine-owner-census-fixed.7IHNVV/`.
+  The WAL seal probe completed 16 exact-result checks with physical
+  int4, int8, ASCII127, and bytea127 inputs at 20,000 and 50,000 rows.
+  At 20,000 rows each integer input held 89 dirty pages and
+  0.70 MiB of in-memory spool payload. Each wide input held 409
+  dirty pages and 3.20 MiB of in-memory spool payload. At 50,000
+  rows the integers held 222 dirty pages and 1.74 MiB of in-memory
+  spool payload. The wide inputs held 508 resident and 513 spilled
+  dirty pages, with 8.00 MiB in a file-backed publication spool.
+  There were no existing clean pages at those seal points.
+  The overlapping in-memory spool accounts for a bounded part
+  of setup residency. See
+  `/var/tmp/pg-lisp-p12-wal-seal-owner-census.T78XJS/`.
   At `f9510c1a39f`, the RAM-disk 22-case routine matrix passed five
   samples per engine per case with exact binary rows. All 22 cases met
   the CPU target at 1.75–2.87× C. The previous cold CPU outliers, the
@@ -9377,6 +9418,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      peak RSS target at both budgets. The other eight groups
      measured 3.57–3.85× C peak RSS. See
      `/var/tmp/pg-lisp-p13-wal-read-key-c-qualification.1WAPOF/`.
+     A follow-up stores prepared index keys in row-major order with
+     a parallel bit vector for uniqueness checks. In 36 trios
+     with the WAL change present in both Lisp arms, each group saved
+     1.85–1.89 MiB of setup allocation and 7.88–8.61 MiB of paired
+     setup peak RSS. Eleven of twelve groups met the client CPU
+     target against C. The 4 MiB int4 cursor measured 3.03× C.
+     In 30 additional trios at 4 MiB, all six groups met the CPU
+     target at 1.57–2.91× C. Peak RSS still exceeded 3× C for int4,
+     int8, short text and bytea. GC shifted into the timed client
+     phase for the trial's int4, text, and bytea workloads. Client
+     CPU excluding recorded GC changed by −6.8% to +1.8% across
+     all six groups. All 2,207 Rove tests passed with the updated
+     strided uniqueness fixture. Paired DML, portal continuation,
+     and restart passed on the first compact-key image. See
+     `/var/tmp/pg-lisp-p13-compact-keys-with-wal-c.cSXzZN/`,
+     `/var/tmp/pg-lisp-p13-compact-keys-gc-recheck.QEmiBi/`, and
+     `/var/tmp/pg-lisp-p13-compact-index-keys-dml.cahgQF/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same
@@ -15139,6 +15197,27 @@ segment. The trial stayed out of production. See
    The production change retains the stack key for its consistent
    savings in indexed population and its P13 peak RSS reduction.
    See `/var/tmp/pg-lisp-p14-wal-read-key-freeze-isolation.UA1h5C/`.
+   Compact index keys in INSERT at `445e54137a2` saved
+   2.93–2.98 MiB of setup allocation on indexed ASCII127 and
+   6.49–6.59 MiB on the multi-index integer and network loads.
+   The external bytea holdout allocated 0.65–0.69 MiB more.
+   Measured WAL matched across 42 same-image pairs, and all 84
+   repeat freezes emitted zero WAL. Paired peak RSS through
+   CHECKPOINT ranged from 10.32 MiB lower to 3.11 MiB higher.
+   Unindexed ASCII127 also showed lower peak RSS despite nearly
+   identical allocation, so these peak differences include effects
+   from the benchmark environment. Combined FREEZE and CHECKPOINT
+   CPU ranged from 35.9 ms lower to 3.5 ms higher. See
+   `/var/tmp/pg-lisp-p14-compact-index-keys-ab.U46LCL/`.
+   The exact `445e54137a2` comparison against C passed all 42
+   pairs, with zero WAL on all 42 Lisp repeat freezes. Five of
+   fourteen groups met both targets. Median first FREEZE plus
+   CHECKPOINT CPU ranged from 1.81× to 3.99× C. Median peak
+   RSS through CHECKPOINT ranged from 0.86× to 3.83× C.
+   Alternating external text and indexed ASCII127 exceeded the
+   CPU target. The int4 and int8 groups met the CPU target in
+   both layouts. See
+   `/var/tmp/pg-lisp-p14-compact-key-commit-c.hQWFer/`.
    A current-image phase profile matched 24 controlled tmpfs pairs
    at 6,000 rows. First-pass WAL was identical, every survivor check
    passed, and all 48 repeat freezes wrote zero WAL. For int4,
