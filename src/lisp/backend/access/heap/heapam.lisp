@@ -347,7 +347,7 @@ caller-owned offset and varlena vectors that can be overwritten next time."
     ;; Keep the flag behavior for a value vector longer than its columns.
     (when (or has-external
               (loop for index from natts below (length values)
-                    thereis (heap-external-varlena-p (aref values index))))
+                      thereis (heap-external-varlena-p (aref values index))))
       (setf infomask (logior infomask +heap-hasexternal+)))
     (when has-varwidth
       (setf infomask (logior infomask +heap-hasvarwidth+)))
@@ -366,19 +366,23 @@ caller-owned offset and varlena vectors that can be overwritten next time."
     (unless end (ereport "XX001" "unterminated name datum"))
     (bytes->string bytes :start start :end end)))
 
-(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch)
+(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
 Inline :bytea values are octet vectors copied into the returned tuple; callers
 must keep them stable during this call. :varchar, :text, :json, :jsonb, :bytea and :numeric may instead be
 physical external descriptors, written unaligned with HEAP_HASEXTERNAL set.
 This codec does not create or fetch TOAST data. RETURN-VARLENA-P also returns
 the encoded varlena payloads for reuse within this row. A caller supplying
-LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads."
+LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads.
+An octet DESTINATION must be private and disjoint from the input payloads.
+Reuse it when its size matches exactly, or allocate without changing it."
   (multiple-value-bind (cursor offsets varlena-data infomask hoff)
       (heap-tuple-layout values columns nil layout-scratch)
     (let ((natts (length columns))
-          (bytes (make-array cursor :element-type '(unsigned-byte 8)
-                                    :initial-element 0)))
+          (bytes (if (and destination (= (length destination) cursor))
+                     (fill destination 0)
+                     (make-array cursor :element-type '(unsigned-byte 8)
+                                        :initial-element 0))))
       ;; HeapTupleHeaderData stores 32-bit TransactionIds. The allocator keeps
       ;; full XIDs and advances the epoch when these low 32 bits wrap.
       (page-set-u32 bytes +heap-tuple-xmin-off+ (xid32-of xmin))
@@ -801,77 +805,77 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                       (logbitp (logand i 7) (aref bytes (+ bitmap-start (ash i -3)))))
             do (let ((type (pg-column-type col)))
                  (heap-decode-case type cursor start limit
-                     (:timetz
-                      (setf (aref values i)
-                            (make-sql-timetz (heap-read-int8 bytes cursor)
-                                             (heap-read-int4 bytes (+ cursor 8)))))
-                     (:interval
-                      (setf (aref values i)
-                            (make-sql-interval (heap-read-int4 bytes (+ cursor 12))
-                                               (heap-read-int4 bytes (+ cursor 8))
-                                               (heap-read-int8 bytes cursor))))
-                     (:float4
-                      (setf (aref values i) (sql-float-from-bits (page-u32 bytes cursor) :float4)))
-                     (:float8
-                      (setf (aref values i) (sql-float-from-bits (page-u64 bytes cursor) :float8)))
-                     (:bool (setf (aref values i) (not (zerop (aref bytes cursor)))))
-                     (:uuid (setf (aref values i) (sql-uuid-from-octets bytes cursor)))
-                     (:name (setf (aref values i) (heap-read-name bytes cursor)))
-                     (:int2
-                      (let ((v (page-u16 bytes cursor)))
-                        (when (>= v #x8000) (decf v #x10000))
-                        (setf (aref values i) v)))
-                     ((:oid :xid :regcollation)
-                      (setf (aref values i) (page-u32 bytes cursor)))
-                     ((:oid8 :xid8 :pg-lsn)
-                      (setf (aref values i) (page-u64 bytes cursor)))
-                     ((:int4 :date)
-                      (setf (aref values i) (heap-read-int4 bytes cursor)))
-                     ((:int8 :time :timestamp :timestamptz)
-                      (setf (aref values i) (heap-read-int8 bytes cursor)))
-                     (otherwise
-                      (when (heap-varlena-type-p type)
-                        (unless (and (< cursor limit) (not (zerop (aref bytes cursor))))
-                          (setf cursor (+ start (align-up (- cursor start) (heap-varlena-alignment type)))))
-                        (when (>= cursor limit) (ereport "XX001" "truncated heap attribute"))
-                         (if (and (or (null demand) (= i demand)) (null max-varlena-size)
-                                  (member type '(:text :varchar :json :numeric :bytea))
-                                  (/= 1 (aref bytes cursor))
-                                  (/= 2 (logand 3 (aref bytes cursor))))
-                             (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
-                               (setf (aref values i)
-                                     (cond ((and octet-slots (member i octet-slots))
-                                            (heap-inline-octet-count-for-size (- end start)))
-                                           ((eq type :bytea) (subseq bytes start end))
-                                           ((eq type :numeric)
-                                            (sql-numeric-from-varlena-payload bytes :start start :end end))
-                                           (t (or (and wire-text-slots (member i wire-text-slots)
-                                                       (member type '(:text :varchar))
-                                                       (copy-validated-utf8-span bytes start end))
-                                                  (bytes->string bytes :start start :end end :compact-ascii-p t))))
-                                     cursor end))
-                            (multiple-value-bind (physical-end raw-size)
-                                (heap-varlena-physical-end-and-raw-size bytes cursor limit)
-                              (cond ((and demand (/= i demand)) (setf cursor physical-end))
-                                    ((and max-varlena-size (> raw-size max-varlena-size))
-                                     (setf (aref values i) wide-value cursor physical-end))
-                                    ((and (member i octet-slots) (/= (aref bytes cursor) 1))
-                                     (setf (aref values i) (heap-inline-octet-count-for-size (- raw-size 4))
-                                           cursor physical-end))
-                                    (t (if (= (aref bytes cursor) 1)
-                                           (multiple-value-bind (pointer end)
-                                               (heap-decode-external-varlena bytes cursor limit)
-                                             (setf (aref values i) pointer cursor end may-have-external-values-p t))
-                                           (multiple-value-bind (payload end)
-                                               (heap-inline-varlena-bytes bytes cursor limit)
-                                             (when (and (not (eq metadata :none))
-                                                        (= (logand (aref bytes cursor) 3) 2))
-                                               (unless physical-compressed
-                                                 (setf physical-compressed (make-array natts :initial-element nil)))
-                                               (setf (aref physical-compressed i)
-                                                     (make-heap-compressed-varlena :payload (subseq bytes (+ cursor 4) end))))
-                                             (setf (aref values i) (heap-decode-varlena-payload payload type)
-                                                   cursor end))))))))))))
+                   (:timetz
+                    (setf (aref values i)
+                          (make-sql-timetz (heap-read-int8 bytes cursor)
+                                           (heap-read-int4 bytes (+ cursor 8)))))
+                   (:interval
+                    (setf (aref values i)
+                          (make-sql-interval (heap-read-int4 bytes (+ cursor 12))
+                                             (heap-read-int4 bytes (+ cursor 8))
+                                             (heap-read-int8 bytes cursor))))
+                   (:float4
+                    (setf (aref values i) (sql-float-from-bits (page-u32 bytes cursor) :float4)))
+                   (:float8
+                    (setf (aref values i) (sql-float-from-bits (page-u64 bytes cursor) :float8)))
+                   (:bool (setf (aref values i) (not (zerop (aref bytes cursor)))))
+                   (:uuid (setf (aref values i) (sql-uuid-from-octets bytes cursor)))
+                   (:name (setf (aref values i) (heap-read-name bytes cursor)))
+                   (:int2
+                    (let ((v (page-u16 bytes cursor)))
+                      (when (>= v #x8000) (decf v #x10000))
+                      (setf (aref values i) v)))
+                   ((:oid :xid :regcollation)
+                    (setf (aref values i) (page-u32 bytes cursor)))
+                   ((:oid8 :xid8 :pg-lsn)
+                    (setf (aref values i) (page-u64 bytes cursor)))
+                   ((:int4 :date)
+                    (setf (aref values i) (heap-read-int4 bytes cursor)))
+                   ((:int8 :time :timestamp :timestamptz)
+                    (setf (aref values i) (heap-read-int8 bytes cursor)))
+                   (otherwise
+                    (when (heap-varlena-type-p type)
+                      (unless (and (< cursor limit) (not (zerop (aref bytes cursor))))
+                        (setf cursor (+ start (align-up (- cursor start) (heap-varlena-alignment type)))))
+                      (when (>= cursor limit) (ereport "XX001" "truncated heap attribute"))
+                      (if (and (or (null demand) (= i demand)) (null max-varlena-size)
+                               (member type '(:text :varchar :json :numeric :bytea))
+                               (/= 1 (aref bytes cursor))
+                               (/= 2 (logand 3 (aref bytes cursor))))
+                          (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
+                            (setf (aref values i)
+                                  (cond ((and octet-slots (member i octet-slots))
+                                         (heap-inline-octet-count-for-size (- end start)))
+                                        ((eq type :bytea) (subseq bytes start end))
+                                        ((eq type :numeric)
+                                         (sql-numeric-from-varlena-payload bytes :start start :end end))
+                                        (t (or (and wire-text-slots (member i wire-text-slots)
+                                                    (member type '(:text :varchar))
+                                                    (copy-validated-utf8-span bytes start end))
+                                               (bytes->string bytes :start start :end end :compact-ascii-p t))))
+                                  cursor end))
+                          (multiple-value-bind (physical-end raw-size)
+                              (heap-varlena-physical-end-and-raw-size bytes cursor limit)
+                            (cond ((and demand (/= i demand)) (setf cursor physical-end))
+                                  ((and max-varlena-size (> raw-size max-varlena-size))
+                                   (setf (aref values i) wide-value cursor physical-end))
+                                  ((and (member i octet-slots) (/= (aref bytes cursor) 1))
+                                   (setf (aref values i) (heap-inline-octet-count-for-size (- raw-size 4))
+                                         cursor physical-end))
+                                  (t (if (= (aref bytes cursor) 1)
+                                         (multiple-value-bind (pointer end)
+                                             (heap-decode-external-varlena bytes cursor limit)
+                                           (setf (aref values i) pointer cursor end may-have-external-values-p t))
+                                         (multiple-value-bind (payload end)
+                                             (heap-inline-varlena-bytes bytes cursor limit)
+                                           (when (and (not (eq metadata :none))
+                                                      (= (logand (aref bytes cursor) 3) 2))
+                                             (unless physical-compressed
+                                               (setf physical-compressed (make-array natts :initial-element nil)))
+                                             (setf (aref physical-compressed i)
+                                                   (make-heap-compressed-varlena :payload (subseq bytes (+ cursor 4) end))))
+                                           (setf (aref values i) (heap-decode-varlena-payload payload type)
+                                                 cursor end))))))))))))
     (loop for i from physical-natts below required-natts
           do (setf (aref values i) (pg-column-missing-value (aref columns i))))
     (ecase metadata
@@ -934,8 +938,8 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
            (,number ,block))
        (with-wal-page-batch
          (buf-write ,node ,number ,page
-                     ,@(when owned-p
-                         (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
+                    ,@(when owned-p
+                        (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
          (visibilitymap-clear ,node ,number)))))
 
 (defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p)
@@ -1009,7 +1013,9 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
 The caller holds the write lock. Each page remains private until its heap and
 visibility-map changes publish together. As in C heap_multi_insert, the page
-copy and publication are shared across rows, while each row gets a stable TID."
+copy and publication are shared across rows, while each row gets a stable TID.
+Tuple bytes are copied into the private page, so callers may reuse the tuple
+buffers after this function returns."
   (when tuples
     (let ((fsm (heap-fsm-for-relation relfilenode))
           (tids nil))

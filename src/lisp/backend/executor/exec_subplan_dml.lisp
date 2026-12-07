@@ -27,10 +27,10 @@
 (defun analyze-insert-values-row (row attnums columns scope)
   "Analyze a VALUES row before applying destination types to its bare parameters."
   (let ((inputs (mapcar (lambda (raw)
-                         (if (eq (first raw) :default)
-                             :default
-                             (analyze-common-type-input raw scope t)))
-                       row)))
+                          (if (eq (first raw) :default)
+                              :default
+                              (analyze-common-type-input raw scope t)))
+                        row)))
     (loop for raw in row
           for input in inputs
           for attnum in attnums
@@ -194,7 +194,7 @@
              (loop for item across (sql-array-elements value)
                    for index from 0
                    when (zerop (logand index 4095)) do (check-for-interrupts)
-                   do (check-bit-assignment-width item element-type typmod)))
+                     do (check-bit-assignment-width item element-type typmod)))
            value)
           ((and (eq target :varchar-array) (>= typmod 4))
            (constrain-varchar-array-assignment value typmod))
@@ -659,9 +659,9 @@
                                          (unless (= (length row) width)
                                            (ereport "42601" "VALUES lists must all be the same length"))
                                          (let ((expressions (analyze-insert-values-row row attnums columns scope)))
-                                             (dolist (expression expressions)
-                                               (push (list :expr expression) targets))
-                                             expressions))
+                                           (dolist (expression expressions)
+                                             (push (list :expr expression) targets))
+                                           expressions))
                                        raw-rows)))))))
                 (setf sets (analyze-dml-update-assignments
                             (getf ast :sets) table scope (or (getf ast :alias) (pg-class-name table)) scope-table))
@@ -697,7 +697,7 @@
              (loop for (relation attnum) in attributes
                    for column = (when (= oid relation) (aref columns (1- attnum)))
                    when column collect (list attnum (pg-column-name column) (pg-column-type column)
-                                 (pg-column-typmod column)))))
+                                             (pg-column-typmod column)))))
       (setf (getf bound :table)
             (make-view-relation-reference :oid oid :name (sql-relation-base-name (getf bound :table))
                                           :attributes target-attributes))
@@ -714,10 +714,10 @@
   "Collect read and written column identities for a stored DML statement."
   (let* ((oid (pg-class-oid (getf prepared :table)))
          (target-attnums (append (getf prepared :attnums)
-                                (getf (getf prepared :conflict) :inference-columns)
-                         (mapcar (lambda (item) (pg-column-attnum (car item))) (getf prepared :sets))
-                         (mapcar (lambda (item) (pg-column-attnum (car item)))
-                                 (getf (getf prepared :conflict) :sets)))))
+                                 (getf (getf prepared :conflict) :inference-columns)
+                                 (mapcar (lambda (item) (pg-column-attnum (car item))) (getf prepared :sets))
+                                 (mapcar (lambda (item) (pg-column-attnum (car item)))
+                                         (getf (getf prepared :conflict) :sets)))))
     ;; The joined DML source projects every input slot for execution. The
     ;; enclosing DML expressions identify the slots the SQL actually reads.
     (let ((source (getf prepared :dml-source))
@@ -751,8 +751,8 @@
   (when (getf prepared :dml-source)
     (setf (getf prepared :dml-source-plan) (plan-prepared-select (getf prepared :dml-source))))
   (let ((assignments (remove-if-not (lambda (descriptor)
-                                       (eq (sql-subplan-kind descriptor) :multi-assignment))
-                                     (getf prepared :sublinks))))
+                                      (eq (sql-subplan-kind descriptor) :multi-assignment))
+                                    (getf prepared :sublinks))))
     (plan-expression-subqueries prepared)
     (when assignments
       (setf (getf prepared :correlated-set-subplans)
@@ -1168,11 +1168,14 @@ When INSERTED only counts rows, reuse the evaluation and layout vectors."
 
 (defun insert-inline-select-batches (source prepared table relfilenode xid)
   "Publish owned inline tuples in bounded batches. Use scalar insertion for
-oversized rows and batches rejected before publication because an index is ready."
+oversized rows and batches rejected before publication because an index is ready.
+Copy each batch into heap pages before reusing its tuple buffers."
   (let* ((columns (pg-class-columns table))
          (cid (backend-command-id *backend*))
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
+         (batch-size 64)
+         (tuple-buffers (make-array batch-size :initial-element nil))
          (tuples nil)
          (rows nil)
          (pending 0)
@@ -1205,12 +1208,14 @@ oversized rows and batches rejected before publication because an index is ready
                                                   (and (vectorp value)
                                                        (> (length value) +toast-tuple-target+))))
                                             values))
-                           (form-heap-tuple values columns xid 0 cid 0 0 nil layout))))
+                           (form-heap-tuple values columns xid 0 cid 0 0 nil layout
+                                            (svref tuple-buffers pending)))))
                    (if (and tuple (<= (length tuple) +toast-tuple-target+))
                        (progn
+                         (setf (svref tuple-buffers pending) tuple)
                          (push values rows)
                          (push tuple tuples)
-                         (when (= (incf pending) 64) (flush)))
+                         (when (= (incf pending) batch-size) (flush)))
                        (progn
                          (when tuple (fill (cdr layout) nil))
                          (flush)
@@ -1254,7 +1259,7 @@ oversized rows and batches rejected before publication because an index is ready
                                (setf (aref compressed (1- (pg-column-attnum column))) compression))
                              (when (and collect-conflict-origins datum-origin)
                                (unless datum-origins
-                                  (setf datum-origins (make-array (length columns) :initial-element nil)))
+                                 (setf datum-origins (make-array (length columns) :initial-element nil)))
                                (setf (aref datum-origins (1- (pg-column-attnum column))) datum-origin))
                              value)))
                     (let ((values
@@ -1265,7 +1270,7 @@ oversized rows and batches rejected before publication because an index is ready
                                      ;; before omitted defaults in physical attribute order.
                                      (source-values
                                        (when (and (cdr (getf prepared :rows))
-                                                   (null (getf prepared :indirect-input-rows)))
+                                                  (null (getf prepared :indirect-input-rows)))
                                          (coerce
                                           (loop for expression in expressions
                                                 for attnum in (getf prepared :attnums)
@@ -1404,12 +1409,12 @@ oversized rows and batches rejected before publication because an index is ready
      prepared
      (lambda (table rel xid)
        (let* ((columns (getf prepared :columns))
-             (count 0)
-             (references (referencing-foreign-keys table))
-             (toast-demand (unless (or references crosscheck)
-                             (simple-delete-toast-demand prepared table where)))
-             (prepared-changes nil)
-             (key-changes nil))
+              (count 0)
+              (references (referencing-foreign-keys table))
+              (toast-demand (unless (or references crosscheck)
+                              (simple-delete-toast-demand prepared table where)))
+              (prepared-changes nil)
+              (key-changes nil))
          (send-dml-returning-description stream (getf prepared :returning))
          (labels ((evaluation-tuple (tuple)
                     ;; Heap deletion still needs the original physical TOAST pointers.
@@ -1422,50 +1427,50 @@ oversized rows and batches rejected before publication because an index is ready
                           copy)
                         tuple))
                   (delete-candidate (candidate source environment modified-p)
-                  (declare (ignore environment))
-                  (check-for-interrupts)
-                  (detach-select-index-scans)
-                  (unless modified-p
-                    (setf prepared-changes nil)
-                    (multiple-value-bind (deleted tuple block off status publications)
-                        (heapam-delete-tid
-                         rel columns (htup-block candidate) (htup-offnum candidate) xid
-                         (backend-command-id *backend*)
-                         ;; Recheck the latest target with the original matched source, like
-                         ;; EPQ's nonlocking source rowmarks.
-                         (lambda (tuple)
-                           (let ((evaluation (evaluation-tuple tuple)))
-                             (materialize-select-tuple
-                              table evaluation *current-snapshot* :demand toast-demand
-                              :retain-external-p (not (null toast-demand)))
-                             (call-with-dml-expression-evaluation
-                              (lambda ()
-                                (or (null where)
-                                    (true-p (eval-expr
-                                             where (concatenate 'vector (htup-values evaluation) source))))))))
-                         (lambda () (logical-capture-publications (list table) :delete))
-                         t candidate
-                         (when (or references crosscheck)
+                    (declare (ignore environment))
+                    (check-for-interrupts)
+                    (detach-select-index-scans)
+                    (unless modified-p
+                      (setf prepared-changes nil)
+                      (multiple-value-bind (deleted tuple block off status publications)
+                          (heapam-delete-tid
+                           rel columns (htup-block candidate) (htup-offnum candidate) xid
+                           (backend-command-id *backend*)
+                           ;; Recheck the latest target with the original matched source, like
+                           ;; EPQ's nonlocking source rowmarks.
                            (lambda (tuple)
-                             (check-foreign-key-action-snapshot tuple crosscheck)
-                             (when references
-                               (setf prepared-changes
-                                     (lock-foreign-key-parent-change table references
-                                                                     (evaluation-tuple tuple)))))))
-                      (declare (ignore block off))
-                      (check-heapam-write-status status)
-                      (when deleted
-                        (setf key-changes (nreconc prepared-changes key-changes))
-                        (delete-tuple-toast-values table tuple xid (backend-command-id *backend*))
-                        (when (or (null toast-demand)
-                                  (logical-note-xid-mutation-needs-capture-p xid))
-                          (materialize-select-tuple table tuple *current-snapshot*)
-                          (logical-note-row-change :delete table :old-values (htup-values tuple)
-                                                   :publication-selection publications))
-                        (emit-dml-returning stream (getf prepared :returning) (htup-values tuple)
-                                            :old-values (htup-values tuple) :new-values nil :source-values source)
-                        (incf count))
-                      deleted))))
+                             (let ((evaluation (evaluation-tuple tuple)))
+                               (materialize-select-tuple
+                                table evaluation *current-snapshot* :demand toast-demand
+                                :retain-external-p (not (null toast-demand)))
+                               (call-with-dml-expression-evaluation
+                                (lambda ()
+                                  (or (null where)
+                                      (true-p (eval-expr
+                                               where (concatenate 'vector (htup-values evaluation) source))))))))
+                           (lambda () (logical-capture-publications (list table) :delete))
+                           t candidate
+                           (when (or references crosscheck)
+                             (lambda (tuple)
+                               (check-foreign-key-action-snapshot tuple crosscheck)
+                               (when references
+                                 (setf prepared-changes
+                                       (lock-foreign-key-parent-change table references
+                                                                       (evaluation-tuple tuple)))))))
+                        (declare (ignore block off))
+                        (check-heapam-write-status status)
+                        (when deleted
+                          (setf key-changes (nreconc prepared-changes key-changes))
+                          (delete-tuple-toast-values table tuple xid (backend-command-id *backend*))
+                          (when (or (null toast-demand)
+                                    (logical-note-xid-mutation-needs-capture-p xid))
+                            (materialize-select-tuple table tuple *current-snapshot*)
+                            (logical-note-row-change :delete table :old-values (htup-values tuple)
+                                                     :publication-selection publications))
+                          (emit-dml-returning stream (getf prepared :returning) (htup-values tuple)
+                                              :old-values (htup-values tuple) :new-values nil :source-values source)
+                          (incf count))
+                        deleted))))
            (if (and cascade-p (null crosscheck) (null references) (null (pg-class-toast table))
                     (not (logical-capture-xid-needed-p xid)))
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))

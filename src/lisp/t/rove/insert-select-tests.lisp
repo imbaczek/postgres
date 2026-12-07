@@ -58,6 +58,7 @@
            (original-publish (symbol-function 'publish-inline-heap-insert-batch))
            (original-insert (symbol-function 'insert-tuple-with-unique))
            (batch-sizes nil)
+           (first-tuple nil)
            (writes nil))
       (setf (gethash "postgres" (catalog-databases *catalog*)) database
             (gethash "dst" (database-tables database)) table)
@@ -72,10 +73,15 @@
                        (let ((first-batch-p (null batch-sizes)))
                          (push (length tuples) batch-sizes)
                          ;; Reject the second batch before publishing any of it.
-                         (when first-batch-p
-                           (dolist (tuple tuples)
-                             (push (aref (deform-heap-tuple tuple columns :metadata :none) 0) writes))
-                           t))))
+                         (if first-batch-p
+                             (progn
+                               (setf first-tuple (first tuples))
+                               (dolist (tuple tuples)
+                                 (push (aref (deform-heap-tuple tuple columns :metadata :none) 0) writes))
+                               t)
+                             (progn
+                               (rove:ok (eq first-tuple (first tuples)))
+                               nil)))))
                (setf (symbol-function 'insert-tuple-with-unique)
                      (lambda (target values &rest keys)
                        (declare (ignore target keys))

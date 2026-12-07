@@ -3658,6 +3658,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   20,000-row bytea routine used 15.6% more CPU. All 80 results matched.
   The precheck remains experimental. Logs are under
   `/var/tmp/pg-lisp-p12-insert-compaction-fit-ab.opH24C/`.
+  Reusing exact-size tuple buffers after each successful INSERT
+  SELECT batch matched C in all 40 baseline and 40 candidate runs
+  on the regular filesystem. Setup allocated 0.91–2.30 MiB less
+  for both integer widths and 3.34–8.37 MiB less for ASCII127 and
+  bytea127. Median setup CPU changed from 8.3% lower to 0.2%
+  higher. At 50,000 rows, ASCII127 setup peak fell 4.73 MiB and
+  bytea127 rose 1.88 MiB. Seven routine CPU medians met 3× C.
+  The 20,000-row bytea127 routine used 3.13× C, and none of the
+  eight routine peak RSS medians met 3×. Logs are under
+  `/var/tmp/pg-lisp-p12-tuple-slot-reuse.VQnAU7/`.
+  An additional trial reused the evaluated row vectors and removed
+  their per-row list cells. All 24 baseline and 24 candidate runs
+  matched C, and setup allocation fell another 0.89–2.32 MiB.
+  At 50,000 rows, ASCII127 setup peak rose 5.22 MiB and bytea127
+  fell 2.98 MiB. The existing tuple reuse remains in place and the
+  evaluated row vectors are still allocated per row. Logs are under
+  `/var/tmp/pg-lisp-p12-value-slot-reuse.TshVV0/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.
@@ -12895,6 +12912,20 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
 - [ ] Tune the shared lazy-vacuum path against C CPU, peak RSS and allocation.
+   A REPL comparison of WAL page-cache lookups matched the current
+   key results with zero allocation for packed integer keys on
+   typical relation numbers. Preserving the existing key shape and
+   keeping only read-side lookup keys on the stack also removed
+   temporary allocation. The reloaded REPL made 500,000 calls
+   through the current-page lookup with zero allocation. Across 36 pinned
+   tmpfs pairs, external workloads allocated 0.54–1.13 MiB less
+   during first FREEZE. CPU ranged from 7.3% lower to 26.1% higher,
+   with opposing results for int4 and int8 across delete layouts.
+   The largest relative CPU increase was 0.81 ms on middle-layout int4.
+   Paired first-pass WAL matched, survivor checks passed, and all
+   72 Lisp repeats wrote zero WAL. The current reader keeps its
+   existing keys. Logs are under
+   `/var/tmp/pg-lisp-p14-stack-wal-lookup.59SKDr/`.
    The production image with fused tuple flags and bounded refill cursors
    passed 36 pairs at 6,000 rows on the regular filesystem. First-FREEZE
    process CPU was 3.419–7.585× C. Including the following CHECKPOINT,

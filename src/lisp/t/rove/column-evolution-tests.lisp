@@ -28,6 +28,21 @@
         (rove:ok (equalp (subseq new-row 0 8) (deform-heap-tuple new-tuple old-columns))
                  "a narrower descriptor reads only its prefix but checks the physical bitmap"))))
 
+(rove:deftest form-heap-tuple-clears-a-reused-destination
+    (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                         '(:int4 :int4 :int4)))
+           (before (vector +null+ 5 7))
+           (after (vector 5 +null+ 7))
+           (destination (form-heap-tuple before columns 9 2 4 3 2))
+           (expected (form-heap-tuple after columns 11 0 0 0 0)))
+      (rove:ok (eq destination
+                   (form-heap-tuple after columns 11 0 0 0 0 nil nil destination)))
+      (rove:ok (equalp expected destination))
+      (rove:ok (equalp after (deform-heap-tuple destination columns)))
+      (let ((different (form-heap-tuple #(1 2 3) columns 11 0 0 0 0 nil nil destination)))
+        (rove:ok (not (eq different destination)))
+        (rove:ok (equalp expected destination)))))
+
 (rove:deftest heap-deformation-aligns-mixed-fields-relative-to-tuple-start
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                          '(:bool :int2 :text :int4 :varchar :int8 :bytea)))
