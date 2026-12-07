@@ -212,7 +212,13 @@
     (let* ((base (make-base-select-scope (getf ast :table) (getf ast :alias) table))
            (width (length (pg-class-columns table)))
            (scope (extend-dml-source-scope base source (* 3 width)))
-           (columns (select-scope-columns scope))
+           (merge-p (eq (getf ast :type) :merge))
+           (columns (if merge-p
+                        (append (nthcdr (length (select-scope-columns base)) (select-scope-columns scope))
+                                (select-scope-columns base))
+                        (select-scope-columns scope)))
+           (*merge-returning-action-slot*
+             (and merge-p (cons *select-cte-level* (1+ (select-scope-width scope)))))
            (options (getf ast :returning-options))
            (old-kind (getf *select-analysis-frame* :kind)))
       (loop for kind in '(:old :new)
@@ -294,14 +300,15 @@
           (when *dml-returning-spool*
             (close-query-row-spool *dml-returning-spool*)))))))
 
-(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()))
+(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()) action)
   ;; Evaluate against the mutation's row now, while its original snapshot is active.
   ;; Portals buffer until command completion. A procedural receiver keeps rows
   ;; already emitted if the statement later fails and its caller catches the error.
   (when targets
     (let* ((width (length values))
            (nulls (make-array width :initial-element +null+))
-           (environment (concatenate 'vector values (or old-values nulls) (or new-values nulls) source-values))
+           (environment (concatenate 'vector values (or old-values nulls) (or new-values nulls) source-values
+                                     (when action (list action))))
            (row (call-with-dml-expression-evaluation
                  (lambda () (make-select-result-row environment nil targets)))))
       (if *dml-returning-spool*
@@ -559,12 +566,11 @@
                    (unless attribute
                      (ereport "XX000" "unbound stored routine assignment column ~s" name))
                    (pg-column-name (aref columns (1- (first attribute))))))
-               (remap-assignments (items)
-                 (mapcar (lambda (item)
-                           (let ((copy (copy-list item)))
-                             (setf (getf copy :column) (current-name (getf item :column)))
-                             copy))
-                         items)))
+               (remap-assignment (item)
+                 (let ((copy (copy-list item)))
+                   (setf (getf copy :column) (current-name (getf item :column)))
+                   copy))
+               (remap-assignments (items) (mapcar #'remap-assignment items)))
         (let ((copy (copy-list ast)))
           (when (getf ast :columns)
             (setf (getf copy :columns)
@@ -573,13 +579,74 @@
           (dolist (key '(:column-targets :sets))
             (when (getf ast key)
               (setf (getf copy key) (remap-assignments (getf ast key)))))
+          (when (getf ast :arms)
+            (setf (getf copy :arms)
+                  (loop for raw in (getf ast :arms)
+                        for arm = (copy-list raw)
+                        do (case (getf arm :action)
+                             (:update (setf (getf arm :sets) (remap-assignments (getf raw :sets))))
+                             (:insert
+                              (setf (getf arm :columns)
+                                    (mapcar (lambda (item)
+                                              (if (stringp item) (current-name item)
+                                                  (remap-assignment item)))
+                                            (getf raw :columns)))))
+                        collect arm)))
           (when (getf (getf ast :on-conflict) :sets)
             (let ((conflict (copy-list (getf ast :on-conflict))))
               (setf (getf conflict :sets) (remap-assignments (getf conflict :sets))
                     (getf copy :on-conflict) conflict)))
           copy)))))
 
+(defun analyze-merge-insert-action (arm table scope)
+  "Prepare a single MERGE INSERT row with the ordinary INSERT assignment rules."
+  (unless (getf arm :default-values)
+    (let* ((values (getf arm :values))
+           (columns (pg-class-columns table))
+           (names (getf arm :columns))
+           (targets (if names
+                        (mapcar (lambda (item) (if (stringp item) (list :column item) item)) names)
+                        (loop for column across columns
+                              unless (pg-column-dropped-p column)
+                                collect (list :column (pg-column-name column))))))
+      (unless names
+        (when (> (length values) (length targets))
+          (ereport "42601" "INSERT has mismatched target and expression counts"))
+        (setf targets (subseq targets 0 (length values))))
+      (multiple-value-bind (attnums rows)
+          (analyze-indirect-insert (list :column-targets targets :rows (list values)) table columns scope)
+        (setf (getf arm :attnums) attnums
+              (getf arm :values) (first rows)))))
+  arm)
+
+(defun analyze-merge-arms (ast target-scope source-scope scope table scope-table)
+  "Resolve each WHEN arm in its SQL namespace, preserving physical slot offsets."
+  (let ((source-only (extend-dml-source-scope (make-select-scope) source-scope
+                                              (select-scope-width target-scope)))
+        (qualifier (or (getf ast :alias) (pg-class-name table))))
+    (loop for raw in (getf ast :arms)
+          for arm-scope = (ecase (getf raw :match)
+                            (:matched scope)
+                            (:not-matched-by-source target-scope)
+                            (:not-matched-by-target source-only))
+          for arm = (copy-list raw)
+          for condition = (getf raw :condition)
+          do (when condition
+               (setf (getf arm :condition) (analyze-boolean-operand condition arm-scope "WHEN")))
+             (case (getf arm :action)
+               (:insert (setf arm (analyze-merge-insert-action arm table arm-scope)))
+               (:update
+                (setf (getf arm :sets)
+                      (sort (analyze-dml-update-assignments (getf raw :sets) table arm-scope
+                                                            qualifier scope-table)
+                            #'< :key (lambda (item) (pg-column-attnum (car item)))))))
+          collect arm)))
+
 (defun analyze-dml-subqueries (ast &key deparse-p)
+  (when (eq (getf ast :type) :merge)
+    (when (getf ast :with-recursive)
+      (ereport "42601" "WITH RECURSIVE is not supported for MERGE statement"))
+    (validate-merge-when-clauses (getf ast :arms)))
   (let ((prepared
           (with-write-lock
             (let* ((*reuse-prepared-select-relation-locks-p*
@@ -606,12 +673,17 @@
                    (dml-source (when (getf ast :dml-source)
                                  (prepare-dml-source (getf ast :dml-source) base-scope)))
                    (scope (extend-dml-source-scope base-scope dml-source (length columns)))
+                   (merge-p (eq (getf ast :type) :merge))
+                   (merge-on (when merge-p
+                               (analyze-boolean-operand (getf ast :on) scope "JOIN/ON")))
                    (rows nil) (sets nil) (attnums nil) (targets nil)
                    (source nil) (source-assignments nil) (indirect-input-rows nil)
                    (where (when (getf ast :where)
                             (analyze-boolean-operand (getf ast :where) scope "WHERE")))
-                   (update-returning (when (eq (getf ast :type) :update)
-                                       (prepare-dml-returning ast scope-table dml-source))))
+                   (early-returning (when (or merge-p (eq (getf ast :type) :update))
+                                      (prepare-dml-returning ast scope-table dml-source)))
+                   (merge-arms (when merge-p
+                                 (analyze-merge-arms ast base-scope dml-source scope table scope-table))))
               (labels ((check-arity (width explicit)
                          (when (or (> width (length attnums))
                                    (and explicit (< width (length attnums))))
@@ -669,13 +741,14 @@
               (let* ((conflict (when (getf ast :on-conflict)
                                  (progn (setf (getf *select-analysis-frame* :kind) :on-conflict)
                                         (prepare-on-conflict table (getf ast :on-conflict) (getf ast :alias) scope-table))))
-                     (returning (if (eq (getf ast :type) :update)
-                                    update-returning
+                     (returning (if (or merge-p (eq (getf ast :type) :update))
+                                    early-returning
                                     (prepare-dml-returning ast scope-table dml-source))))
                 (list :dml-type (getf ast :type) :ctes definitions :sublinks (nreverse *select-sublinks*) :table table :columns columns :scope scope
                       :source-relations (loop for child in (list source dml-source)
                                               when child collect (list :subquery-prepared child))
                       :relations nil :where where
+                      :on merge-on :arms merge-arms
                       :targets (append (nreverse targets) (getf conflict :targets) returning)
                       :returning returning :conflict conflict
                       :rows rows :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item)))) :attnums attnums
@@ -708,12 +781,22 @@
         (setf (getf bound :columns)
               (mapcar (lambda (attnum) (pg-column-name (aref columns (1- attnum))))
                       (getf prepared :attnums))))
+      (loop for raw in (getf bound :arms)
+            for arm in (getf prepared :arms)
+            when (and (eq (getf raw :action) :insert) (null (getf raw :columns)))
+              do (setf (getf raw :columns)
+                       (mapcar (lambda (attnum) (pg-column-name (aref columns (1- attnum))))
+                               (getf arm :attnums))))
       (values prepared bound (adjoin oid relations :test #'eql) attributes sequences routines))))
 
 (defun routine-dml-attribute-dependencies (prepared)
   "Collect read and written column identities for a stored DML statement."
   (let* ((oid (pg-class-oid (getf prepared :table)))
          (target-attnums (append (getf prepared :attnums)
+                                 (loop for arm in (getf prepared :arms)
+                                       append (getf arm :attnums)
+                                       append (mapcar (lambda (item) (pg-column-attnum (car item)))
+                                                      (getf arm :sets)))
                                  (getf (getf prepared :conflict) :inference-columns)
                                  (mapcar (lambda (item) (pg-column-attnum (car item))) (getf prepared :sets))
                                  (mapcar (lambda (item) (pg-column-attnum (car item)))
@@ -844,10 +927,16 @@
 (defun dml-foreign-key-readers (table prepared)
   "Resolve counterpart tables and indexes before joint relation admission."
   (let* ((type (getf prepared :dml-type))
+         (merge-actions (when (eq type :merge) (mapcar (lambda (arm) (getf arm :action)) (getf prepared :arms))))
          (incoming (when (or (member type '(:update :delete))
+                             (intersection merge-actions '(:update :delete))
                              (eq :update (getf (getf prepared :conflict) :action)))
                      (referencing-foreign-keys table)))
-         (outgoing (unless (eq type :delete) (pg-class-foreign-keys table))))
+         (outgoing (when (case type
+                           (:delete nil)
+                           (:merge (intersection merge-actions '(:insert :update)))
+                           (otherwise t))
+                     (pg-class-foreign-keys table))))
     (with-write-lock
       (values (append (mapcar #'car incoming)
                       (mapcar (lambda (constraint)
@@ -1308,6 +1397,42 @@ bytes before releasing the batch, so tuple buffers can be reused."
       (flush))
     count))
 
+(defun insert-dml-row (table values compressed &optional command-id)
+  "Insert a checked row and record its logical change using the selected publications."
+  (multiple-value-bind (block off publications)
+      (insert-tuple-with-unique table values :publication-kind :insert :compressed-reuse compressed
+                                             :command-id command-id)
+    (logical-note-row-change :insert table :new-values values :publication-selection publications)
+    (values block off)))
+
+(defun merge-insert-row (arm table environment command-id)
+  "Evaluate a prepared INSERT arm and return its row values and TID."
+  (let* ((columns (pg-class-columns table))
+         (values (make-array (length columns) :initial-element +null+))
+         (compression nil)
+         (attnums (getf arm :attnums))
+         (expressions (getf arm :values)))
+    (call-with-dml-expression-evaluation
+     (lambda ()
+       (loop for column across columns for slot from 0
+             for input = (position (pg-column-attnum column) attnums)
+             for expression = (and input (nth input expressions))
+             do (setf (aref values slot)
+                      (if (or (null input) (eq expression :default))
+                          (coerce-dml-column-default column)
+                          (multiple-value-bind (value compressed)
+                              (eval-dml-assignment-with-origin expression environment column)
+                            (when compressed
+                              (unless compression
+                                (setf compression (make-array (length columns) :initial-element nil)))
+                              (setf (aref compression slot) compressed))
+                            value))))))
+    (check-not-null values columns)
+    (check-table-constraints table values)
+    (detach-select-index-scans)
+    (multiple-value-bind (block off) (insert-dml-row table values compression command-id)
+      (values values block off))))
+
 (defun exec-insert-subqueries-body (stream ast)
   ;; Successive rows can reuse retired copies without changing any page
   ;; borrowed by another reader or still owned by WAL.
@@ -1382,11 +1507,7 @@ bytes before releasing the batch, so tuple buffers can be reused."
                               (insert-tuple-on-conflict table values (getf prepared :conflict) state
                                                         :compressed-reuse compressed :datum-origins datum-origins
                                                         :parent-references parent-references)
-                              (multiple-value-bind (block off publications)
-                                  (insert-tuple-with-unique table values :publication-kind :insert
-                                                                         :compressed-reuse compressed)
-                                (logical-note-row-change :insert table :new-values values
-                                                         :publication-selection publications)
+                              (multiple-value-bind (block off) (insert-dml-row table values compressed)
                                 (values :insert values nil nil block off)))
                         (unless (eq action :nothing)
                           (when (eq action :update) (incf updated))
@@ -1590,6 +1711,53 @@ On success also return its last required zero-based column, or -1 for none."
       (flush))
     deleted))
 
+(defun check-merge-self-modification (tuple xid cid)
+  (let ((cmax (if (logtest +heap-combo-cid+ (htup-infomask tuple))
+                  (nth-value 1 (combo-command-id-values xid (htup-cid tuple)))
+                  (htup-cid tuple))))
+    (unless (= cmax cid)
+      (ereport "27000" "tuple to be updated or deleted was already modified by an operation triggered by the current command"))
+    (error 'pg-error :sqlstate "21000" :message "MERGE command cannot affect row a second time"
+                     :hint "Ensure that not more than one source row matches any one target row.")))
+
+(defun claim-merge-target (prepared table rel xid cid kind candidate source arm environment prepare-change claim-snapshot)
+  "Claim a target for UPDATE or DELETE, selecting the arm again on a newer version.
+Return the claimed row, its TID, selected arm, publications and any unmatched transition."
+  (let ((still-matches-p t))
+    (multiple-value-bind (claimed tuple block off status publications)
+        (heapam-delete-tid
+         rel (getf prepared :columns) (htup-block candidate) (htup-offnum candidate) xid cid
+         (lambda (replacement)
+           (materialize-select-tuple table replacement *current-snapshot*)
+           (setf environment (concatenate 'vector (htup-values replacement) source))
+           (let ((*query-row-origins* (and *datum-origin-capture*
+                                           (dml-target-row-origins replacement environment))))
+             (setf still-matches-p
+                   (or (eq kind :not-matched-by-source)
+                       (call-with-dml-expression-evaluation
+                        (lambda () (true-p (eval-expr (getf prepared :on) environment))))))
+             (when still-matches-p
+               (setf arm (select-merge-when-clause (getf prepared :arms) kind environment))
+               (member (getf arm :action) '(:update :delete)))))
+         (lambda ()
+           (when (eq (getf arm :action) :delete)
+             (logical-capture-publications (list table) :delete)))
+         t candidate
+         (lambda (physical)
+           (funcall prepare-change physical arm environment))
+         t claim-snapshot)
+      (check-heapam-write-status status)
+      (case status
+        (:self-modified (check-merge-self-modification tuple xid cid))
+        (:concurrent-delete
+         (when (eq kind :matched)
+           (values nil nil nil nil nil :not-matched-by-target)))
+        (:recheck-failed
+         (unless still-matches-p
+           (values tuple block off nil nil :no-longer-matched)))
+        (otherwise
+         (when claimed (values tuple block off arm publications nil)))))))
+
 (defun exec-delete-subqueries (stream ast &optional cascade-p crosscheck)
   (let* ((prepared (dml-execution-preparation ast))
          (where (or (getf prepared :dml-row-where) (getf prepared :where))))
@@ -1756,12 +1924,12 @@ On success also return its last required zero-based column, or -1 for none."
   reuse)
 
 (defun replace-claimed-dml-tuple (table tuple old-block old-offnum xid new assignments
-                                  compressed descriptors snapshot &key toast-demand)
+                                  compressed descriptors snapshot &key toast-demand command-id)
   "Replace a deleted, claimed tuple, keeping reused TOAST and publishing one logical update."
   (let ((reuse (unchanged-tuple-toast-pointers tuple assignments table new snapshot))
         (rel (pg-class-relfilenode table)))
     (dml-reuse-matching-external-descriptors table tuple new descriptors reuse snapshot)
-    (delete-tuple-toast-values table tuple xid (backend-command-id *backend*) reuse)
+    (delete-tuple-toast-values table tuple xid (or command-id (backend-command-id *backend*)) reuse)
     (materialize-select-tuple table tuple snapshot
                               :demand toast-demand :retain-external-p (not (null toast-demand)))
     (let ((old-compressed (unchanged-tuple-compressed-values tuple assignments new)))
@@ -1772,7 +1940,7 @@ On success also return its last required zero-based column, or -1 for none."
     (multiple-value-bind (block off publications)
         (insert-tuple-with-unique
          table new :exclude-tid (cons old-block old-offnum)
-         :toast-reuse reuse :compressed-reuse compressed :publication-kind :update
+         :toast-reuse reuse :compressed-reuse compressed :publication-kind :update :command-id command-id
          :on-success
          (lambda (next-block next-offnum)
            (unless (heapam-set-ctid-unlocked rel old-block old-offnum next-block next-offnum)
@@ -1870,3 +2038,112 @@ On success also return its last required zero-based column, or -1 for none."
 
 (defun exec-update-subqueries (stream ast &optional crosscheck)
   (call-with-maintenance-statement (lambda () (exec-update-subqueries-body stream ast crosscheck))))
+
+(defun exec-merge-body (stream ast)
+  (let* ((*datum-origin-capture* t)
+         (*query-row-origins* nil)
+         (prepared (dml-execution-preparation ast))
+         (returning (getf prepared :returning)))
+    (call-with-dml-subqueries
+     prepared
+     (lambda (table rel xid)
+       (let* ((arms (getf prepared :arms))
+              (actions (mapcar (lambda (arm) (getf arm :action)) arms))
+              (target (first (select-scope-relations (getf prepared :scope))))
+              (target-presence (vector (select-relation-identity target)))
+              (target-width (length (getf prepared :columns)))
+              (source-width (select-scope-width (getf (getf prepared :dml-source) :scope)))
+              (references (when (intersection actions '(:update :delete))
+                            (referencing-foreign-keys table)))
+              (child-probes (when (intersection actions '(:insert :update))
+                              (prepare-child-foreign-key-probes table)))
+              (key-references nil) (updated-keys nil) (deleted-keys nil)
+              (inserts 0) (updates 0) (deletes 0)
+              (cid (backend-command-id *backend*)))
+         (send-dml-returning-description stream returning)
+         (labels ((record-child (values block off &optional old own-p)
+                    (when child-probes
+                      (setf key-references
+                            (nconc (lock-foreign-key-child-references
+                                    table child-probes values (list block off cid) old own-p)
+                                   key-references))))
+                  (insert-action (arm source environment)
+                    (multiple-value-bind (new block off) (merge-insert-row arm table environment cid)
+                      (record-child new block off)
+                      (incf inserts)
+                      (emit-dml-returning stream returning new :new-values new :source-values source :action "INSERT")))
+                  (dispatch (kind candidate source environment &optional claim-snapshot)
+                    (let ((arm (select-merge-when-clause arms kind environment)))
+                      (case (getf arm :action)
+                        (:insert (insert-action arm source environment))
+                        ((:update :delete)
+                         (mutate-target kind candidate source arm environment claim-snapshot)))))
+                  (mutate-target (kind candidate source arm environment claim-snapshot)
+                    (detach-select-index-scans)
+                    (let (new compressed descriptors parent-changes)
+                      (multiple-value-bind (tuple block off selected publications transition)
+                          (claim-merge-target
+                           prepared table rel xid cid kind candidate source arm environment
+                           (lambda (physical action values)
+                             (let* ((old (subseq values 0 target-width))
+                                    (sets (getf action :sets))
+                                    (*query-row-origins*
+                                      (dml-target-row-origins physical values)))
+                               (when (eq (getf action :action) :update)
+                                 (multiple-value-setq (new compressed descriptors)
+                                   (call-with-dml-expression-evaluation
+                                    (lambda () (subquery-update-values table sets old values)))))
+                               (when references
+                                 (let ((evaluated (copy-htup physical)))
+                                   (setf (htup-values evaluated) old)
+                                   (setf parent-changes
+                                         (lock-foreign-key-parent-change table references evaluated new))))))
+                           claim-snapshot)
+                        (case transition
+                          (:no-longer-matched
+                           (let* ((absent (make-array source-width :initial-element +null+))
+                                  (values (concatenate 'vector (htup-values tuple) absent))
+                                  (*query-row-presence* target-presence)
+                                  (*query-row-origins* (dml-row-origins tuple nil values)))
+                             (dispatch :not-matched-by-source tuple absent values (backend-snapshot *backend*)))))
+                        (when transition
+                          (let* ((absent (make-array target-width :initial-element +null+))
+                                 (values (concatenate 'vector absent source))
+                                 (*query-row-presence*
+                                   (remove (aref target-presence 0) *query-row-presence*))
+                                 (*query-row-origins*
+                                   (when *query-row-origins*
+                                     (let ((origins (copy-seq *query-row-origins*)))
+                                       (fill origins nil :end target-width)
+                                       origins))))
+                            (dispatch :not-matched-by-target nil source values)))
+                        (case (getf selected :action)
+                          (:update
+                           (setf updated-keys (nreconc parent-changes updated-keys))
+                           (multiple-value-bind (new-block new-off)
+                               (replace-claimed-dml-tuple table tuple block off xid new (getf selected :sets)
+                                                          compressed descriptors *current-snapshot* :command-id cid)
+                             (materialize-select-tuple table tuple *current-snapshot*)
+                             (record-child new new-block new-off (htup-values tuple) (eql (htup-xmin tuple) xid)))
+                           (incf updates)
+                           (emit-dml-returning stream returning new :old-values (htup-values tuple)
+                                                                    :new-values new :source-values source :action "UPDATE"))
+                          (:delete
+                           (setf deleted-keys (nreconc parent-changes deleted-keys))
+                           (delete-tuple-toast-values table tuple xid cid)
+                           (materialize-select-tuple table tuple *current-snapshot*)
+                           (logical-note-row-change :delete table :old-values (htup-values tuple)
+                                                    :publication-selection publications)
+                           (incf deletes)
+                           (emit-dml-returning stream returning (htup-values tuple)
+                                               :old-values (htup-values tuple) :new-values nil :source-values source :action "DELETE")))))))
+           (stream-merge-candidates prepared table source-width #'dispatch))
+         (check-foreign-key-child-references table key-references)
+         (check-foreign-key-parent-changes table (nreverse updated-keys) t)
+         (check-foreign-key-parent-changes table (nreverse deleted-keys) nil)
+         (note-maintenance-changes rel inserts updates deletes)
+         (let ((count (+ inserts updates deletes)))
+           (finish-dml-command stream returning (format nil "MERGE ~a" count) count)))))))
+
+(defun exec-merge (stream ast)
+  (call-with-maintenance-statement (lambda () (exec-merge-body stream ast))))

@@ -249,7 +249,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
          (decoration (cond ((getf options :call-distinct) "DISTINCT")
                            ((getf options :call-order) "ORDER BY")
                            ((getf options :call-filter) "FILTER")
-                            ((getf options :call-star) "(*)"))))
+                           ((getf options :call-star) "(*)"))))
     (when decoration
       (let* ((schema (getf options :schema))
              (name (second expr))
@@ -383,8 +383,8 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (check-function-call-arity lookup-call scope)
     (multiple-value-bind (arguments names unresolved)
         (analyze-catalog-call-inputs inputs scope :defer-untyped-p t
-                                     :before-named-validation
-                                     (lambda () (setf filter (analyze-aggregate-filter call scope))))
+                                                  :before-named-validation
+                                                  (lambda () (setf filter (analyze-aggregate-filter call scope))))
       (declare (ignore names))
       (multiple-value-bind (kind sort-type fraction-type)
           (resolve-within-group-call call inputs arguments (getf (cdddr call) :schema) over-p)
@@ -447,7 +447,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (if (find :named-arg raw :key #'first)
         (multiple-value-bind (result arguments descriptor argument-order)
             (rank-mixed-named-routines name raw scope stored native options
-                                      :aggregate-p t :before-lookup before-lookup)
+                                       :aggregate-p t :before-lookup before-lookup)
           (values result descriptor arguments nil filter argument-order))
         (let ((signatures (positional-native-overload-signatures
                            native (length raw) (getf options :variadic))))
@@ -512,7 +512,17 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
            (record-prepared-routine-selection expr binding)
            result))))))
 
+(defvar *merge-returning-action-slot* nil
+  "The query level and hidden text slot of an enclosing MERGE RETURNING.")
+
 (defun analyze-function-call-expression (expr table)
+  (when (getf (cdddr expr) :merge-action-syntax)
+    (unless *merge-returning-action-slot*
+      (ereport "42601" "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"))
+    (return-from analyze-function-call-expression
+      (select-outer-reference
+       (list :col (cdr *merge-returning-action-slot*) :type :text :typmod -1)
+       (- *select-cte-level* (car *merge-returning-action-slot*)))))
   (when (getf (cdddr expr) :call-within-group)
     (return-from analyze-function-call-expression (analyze-within-group-inputs expr table)))
   (check-function-call-arity expr table)
@@ -977,10 +987,10 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                                (if order-positions
                                    (pop remaining-positions)
                                    (or (position (car item) targets
-                                             :key (lambda (target) (getf target :expr)) :test #'eq)
-                                   (position (car item) targets
-                                             :key (lambda (target) (getf target :expr))
-                                             :test #'selected-expression-equal-p))))
+                                                 :key (lambda (target) (getf target :expr)) :test #'eq)
+                                       (position (car item) targets
+                                                 :key (lambda (target) (getf target :expr))
+                                                 :test #'selected-expression-equal-p))))
                              (expression (if position
                                              (annotate-expression-collation
                                               (list :sort-output (1+ position)
@@ -1071,8 +1081,8 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (:column
      (when (and (not (third ast))
                 (not (and (string= (second ast) "tableoid")
-                           (some (lambda (relation) (select-catalog-tableoid relation scope))
-                                 (select-scope-system-column-relations scope))))
+                          (some (lambda (relation) (select-catalog-tableoid relation scope))
+                                (select-scope-system-column-relations scope))))
                 (not (find (second ast) (select-scope-columns scope)
                            :key #'select-column-name :test #'string=)))
        (let* ((name (second ast))
@@ -1145,7 +1155,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                    (analyze-group-key-expression (getf target :expr) scope)))
              (target-key (target)
                (let ((expression (or (when analyzed-targets (resolve-collated-arm-target target scope))
-                                       (target-expression target))))
+                                     (target-expression target))))
                  (when analyzed-targets
                    (check-selected-group-key expression)
                    (let ((raw (cdr (assoc target unresolved))))
@@ -1278,9 +1288,9 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     ((:count :row-number :rank :dense-rank :percent-rank :cume-dist) nil)
     (:string-agg (mapcar #'expr-type (second input)))
     ((:lead :lag :first-value :last-value :nth-value) (case (length input)
-                    (1 '(:anyelement))
-                    (2 '(:anyelement :int4))
-                    (3 '(:anycompatible :int4 :anycompatible))))
+                                                        (1 '(:anyelement))
+                                                        (2 '(:anyelement :int4))
+                                                        (3 '(:anycompatible :int4 :anycompatible))))
     (otherwise (list (expr-type input)))))
 
 (defun record-aggregate-window-call (raw kind input &optional direct-args selected-oid)
@@ -1357,7 +1367,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (if (find :named-arg raw :key #'first)
         (multiple-value-bind (result arguments builtin argument-order)
             (rank-mixed-named-routines name raw scope stored native options
-                                      :aggregate-p t :before-lookup before-lookup)
+                                       :aggregate-p t :before-lookup before-lookup)
           (values result arguments builtin (make-list (length arguments)) argument-order filter))
         (multiple-value-bind (stored builtins)
             (visible-positional-routine-overloads stored native (length raw) (getf options :schema)
@@ -1387,7 +1397,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                  (stored-routine-candidates name schema (length raw)))))
          (multiple-value-bind (result arguments builtins unresolved argument-order filter)
              (when (or candidates (find :named-arg raw :key #'first))
-                 (rank-aggregate-name-overloads expr scope candidates))
+               (rank-aggregate-name-overloads expr scope candidates))
            (declare (ignore builtins))
            (unless result
              (return-from analyze-competing-stored-aggregate-name
@@ -1445,10 +1455,10 @@ Routine replacement preserves the OID but can change volatility."
   (let ((*inside-aggregate-input-p* t))
     (multiple-value-bind (arguments names deferred)
         (if analyzed-arguments
-             (values analyzed-arguments nil
-                     (mapcar (lambda (input pending) (and pending input)) (third raw) unresolved))
-             (analyze-catalog-call-inputs (third raw) scope :defer-untyped-p t
-                                           :before-named-validation before-lookup))
+            (values analyzed-arguments nil
+                    (mapcar (lambda (input pending) (and pending input)) (third raw) unresolved))
+            (analyze-catalog-call-inputs (third raw) scope :defer-untyped-p t
+                                                           :before-named-validation before-lookup))
       (declare (ignore names))
       (let* ((preferred (if (find :bytea arguments :key #'expr-type) :bytea :text))
              (candidates (when (native-call-namespace-overrides-p)
@@ -1559,7 +1569,7 @@ Routine replacement preserves the OID but can change volatility."
               (descriptor (or transition
                               (find-native-aggregate-window-descriptor
                                (aggregate-window-call-name kind)
-                                (aggregate-window-input-signature kind argument)))))
+                               (aggregate-window-input-signature kind argument)))))
          (unless descriptor
            (ereport "42883" "function ~a(~a) does not exist" name (typed-arg-name argument)))
          (values argument (scalar-builtin-result-type descriptor)
@@ -1641,28 +1651,28 @@ An unknown literal is converted in place by C; compare its typed value."
                      (analyzed-order-direction item)))))
       (loop for item in order for sort-position from 0
             do
-        (let* ((expression (if ordered-set-p (nth sort-position arguments)
-                               (analyze-type-neutral-expression (getf item :expr) scope)))
-               (position (if ordered-set-p sort-position
-                             (aggregate-order-argument-position expression slots originals)))
-               (type (sort-type (if position (nth position slots) expression))))
-          (when (and position (eq (first expression) :parameter)
-                     (eq (expr-type expression) :unknown))
-            ;; The sort reference was replaced with the argument occurrence.
-            (setf (getf (cddr expression) :type) type))
-          (when (or (not (getf item :using)) (member type '(:json :json-array)))
-             (require-sql-ordering-operator type))
-          (unless position
-            (when distinct-p
-              (ereport "42P10" "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"))
-            (setf position (length slots)
-                  slots (append slots (list expression))))
-          (let ((direction (direction item)))
-             (when (and (getf item :using) (member type '(:xid :cstring)))
-               (let ((name (string-downcase (symbol-name type))))
-                 (ereport "42883" "operator does not exist: ~a ~a ~a"
-                          name (car (last (getf item :using))) name)))
-             (key position type direction (nth position slots) (getf item :using)))))
+               (let* ((expression (if ordered-set-p (nth sort-position arguments)
+                                      (analyze-type-neutral-expression (getf item :expr) scope)))
+                      (position (if ordered-set-p sort-position
+                                    (aggregate-order-argument-position expression slots originals)))
+                      (type (sort-type (if position (nth position slots) expression))))
+                 (when (and position (eq (first expression) :parameter)
+                            (eq (expr-type expression) :unknown))
+                   ;; The sort reference was replaced with the argument occurrence.
+                   (setf (getf (cddr expression) :type) type))
+                 (when (or (not (getf item :using)) (member type '(:json :json-array)))
+                   (require-sql-ordering-operator type))
+                 (unless position
+                   (when distinct-p
+                     (ereport "42P10" "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"))
+                   (setf position (length slots)
+                         slots (append slots (list expression))))
+                 (let ((direction (direction item)))
+                   (when (and (getf item :using) (member type '(:xid :cstring)))
+                     (let ((name (string-downcase (symbol-name type))))
+                       (ereport "42883" "operator does not exist: ~a ~a ~a"
+                                name (car (last (getf item :using))) name)))
+                   (key position type direction (nth position slots) (getf item :using)))))
       (when distinct-p
         (loop for argument in arguments for position from 0
               do (key position (sort-type argument) nil argument))))
@@ -1738,22 +1748,22 @@ An unknown literal is converted in place by C; compare its typed value."
 
 (defun check-aggregate-call-owner (owner input sort depth nested-depth arguments-preanalyzed)
   "Check nesting and placement after determining the aggregate's semantic owner."
-    (when (or (local-window-reference-p input)
-              (some #'local-window-reference-p (getf sort :order-inputs)))
-      (ereport "42803" "aggregate function calls cannot contain window function calls"))
-    (cond
-      ((and owner (not (member (getf owner :kind) '(:select-target :order-by :having :window))))
-       (ereport "42803" "aggregate functions are not allowed in ~a"
-                (case (getf owner :kind)
-                  (:filter "FILTER")
-                  (:group-by "GROUP BY")
-                  (:window-frame-range "window RANGE")
-                  (t "this expression"))))
-      ((and (null owner) *aggregate-disallowed-context*)
-       (ereport "42803" "aggregate functions are not allowed in ~a" *aggregate-disallowed-context*)))
-    (when (or (and owner (getf owner :inside-input))
-               (and arguments-preanalyzed (eql nested-depth depth)))
-      (ereport "42803" "aggregate function calls cannot be nested")))
+  (when (or (local-window-reference-p input)
+            (some #'local-window-reference-p (getf sort :order-inputs)))
+    (ereport "42803" "aggregate function calls cannot contain window function calls"))
+  (cond
+    ((and owner (not (member (getf owner :kind) '(:select-target :order-by :having :window))))
+     (ereport "42803" "aggregate functions are not allowed in ~a"
+              (case (getf owner :kind)
+                (:filter "FILTER")
+                (:group-by "GROUP BY")
+                (:window-frame-range "window RANGE")
+                (t "this expression"))))
+    ((and (null owner) *aggregate-disallowed-context*)
+     (ereport "42803" "aggregate functions are not allowed in ~a" *aggregate-disallowed-context*)))
+  (when (or (and owner (getf owner :inside-input))
+            (and arguments-preanalyzed (eql nested-depth depth)))
+    (ereport "42803" "aggregate function calls cannot be nested")))
 
 (defun analyze-aggregate-call (raw scope &optional analyzed-arguments unresolved analyzed-filter ordered-set-kind direct-args selected)
   ;; Semantic ownership follows referenced levels, not merely the syntactic query.
@@ -1809,7 +1819,7 @@ An unknown literal is converted in place by C; compare its typed value."
                input))
         (declare (ignore variable))
         (let* ((native-oid (record-aggregate-window-call raw kind input direct-args
-                                                            (when selected (native-implementation-oid selected))))
+                                                         (when selected (native-implementation-oid selected))))
                (owner (loop with current = frame repeat depth
                             do (setf current (getf current :parent))
                             finally (return current)))
@@ -1830,26 +1840,26 @@ An unknown literal is converted in place by C; compare its typed value."
                  (existing
                    (when (or (eq *aggregate-order-mode* :existing-only)
                              (and (not (analyzed-expression-volatile-p input))
-                                   (not (analyzed-expression-volatile-p filter))
-                                   (notany #'analyzed-expression-volatile-p direct-args)
+                                  (not (analyzed-expression-volatile-p filter))
+                                  (notany #'analyzed-expression-volatile-p direct-args)
                                   (notany #'analyzed-expression-volatile-p (getf sort :order-inputs))))
                      (position-if (lambda (descriptor)
                                     (and (eql native-oid (getf descriptor :native-oid))
                                          (selected-expression-equal-p input (getf descriptor :input))
-                                          (selected-expression-equal-p filter (getf descriptor :aggregate-filter))
-                                          (let ((previous (getf descriptor :direct-args)))
-                                            (if direct-key (equal direct-key (subquery-semantic-key previous))
-                                                (null previous)))
+                                         (selected-expression-equal-p filter (getf descriptor :aggregate-filter))
+                                         (let ((previous (getf descriptor :direct-args)))
+                                           (if direct-key (equal direct-key (subquery-semantic-key previous))
+                                               (null previous)))
                                          (equal (subquery-semantic-key sort)
-                                                 (subquery-semantic-key (getf descriptor :aggregate-sort)))))
+                                                (subquery-semantic-key (getf descriptor :aggregate-sort)))))
                                   descriptors)))
                  (index (or existing (length descriptors))))
             (when (and (eq *aggregate-order-mode* :existing-only) (null existing))
               (ereport "42803" "aggregate is not present in the SELECT list"))
             (unless existing
               (vector-push-extend (list* :kind kind :input input :type type :source-expr raw
-                                             :aggregate-sort sort :aggregate-filter filter :native-oid native-oid
-                                             (when direct-args (list :direct-args direct-args)))
+                                         :aggregate-sort sort :aggregate-filter filter :native-oid native-oid
+                                         (when direct-args (list :direct-args direct-args)))
                                   descriptors))
             (let ((reference (append (aggregate-output-ref
                                       (+ (length (getf analysis :group-keys)) index 1) type)
@@ -1857,11 +1867,11 @@ An unknown literal is converted in place by C; compare its typed value."
                                            :aggregate-key
                                            (make-sql-expression-key
                                             :value (list* :aggregate kind type
-                                                         (if sort (list* :ordered-input (subquery-semantic-key input)
-                                                                         (subquery-semantic-key sort)
-                                                                         (when direct-key (list direct-key)))
-                                                             (subquery-semantic-key input))
-                                                           (when filter (list (subquery-semantic-key filter)))))))))
+                                                          (if sort (list* :ordered-input (subquery-semantic-key input)
+                                                                          (subquery-semantic-key sort)
+                                                                          (when direct-key (list direct-key)))
+                                                              (subquery-semantic-key input))
+                                                          (when filter (list (subquery-semantic-key filter)))))))))
               (inherit-expression-collation
                reference (aggregate-collation-inputs kind input))
               (when (getf analysis :group-layout-pending)
@@ -1893,7 +1903,7 @@ An unknown literal is converted in place by C; compare its typed value."
             (descriptor (aref descriptors (- (second form) offset 1))))
        (list :aggregate (getf descriptor :kind) (getf descriptor :input)
              (getf descriptor :aggregate-sort) (getf descriptor :aggregate-filter)
-              (getf descriptor :direct-args))))
+             (getf descriptor :direct-args))))
     (t (map-local-expression-operands
         (lambda (operand) (aggregate-expression-signature operand descriptors)) form))))
 
@@ -1921,9 +1931,9 @@ An unknown literal is converted in place by C; compare its typed value."
              ((eq (first form) :subplan)
               (rewrite-subplan-group-columns form group-keys scope))
              ((eq (first form) :tableoid)
-               (ereport "42803"
-                        "column \"tableoid\" must appear in the GROUP BY clause or be used in an aggregate function"))
-              (t (ereport "42803"
+              (ereport "42803"
+                       "column \"tableoid\" must appear in the GROUP BY clause or be used in an aggregate function"))
+             (t (ereport "42803"
                          "whole-row reference must appear in the GROUP BY clause or be used in an aggregate function")))))
     ((eq (first form) :col)
      (if (getf (cddr form) :aggregate-output)
@@ -1933,8 +1943,8 @@ An unknown literal is converted in place by C; compare its typed value."
              (ereport "42803"
                       "column \"~a\" must appear in the GROUP BY clause or be used in an aggregate function"
                       (or (aggregate-input-column-name form scope) "?column?")
-                       :detail (when direct-argument-p
-                                 "Direct arguments of an ordered-set aggregate must use only grouped columns.")))
+                      :detail (when direct-argument-p
+                                "Direct arguments of an ordered-set aggregate must use only grouped columns.")))
            (inherit-expression-collation
             (aggregate-output-ref (1+ position) (expr-type form)) (list form)))))
     (t
@@ -1991,10 +2001,10 @@ An unknown literal is converted in place by C; compare its typed value."
                    do (setf (getf analyzed :expr)
                             (rewrite-aggregate-columns (getf analyzed :expr) group-keys scope))
                  when (some-local-plan-expression
-                        (lambda (form walk)
-                          (declare (ignore walk))
-                          (and (eq (first form) :col) (getf (cddr form) :aggregate-output)))
-                        (getf analyzed :expr))
+                       (lambda (form walk)
+                         (declare (ignore walk))
+                         (and (eq (first form) :col) (getf (cddr form) :aggregate-output)))
+                       (getf analyzed :expr))
                    do (setf (getf analyzed :source-expr)
                             (aggregate-expression-signature (getf analyzed :expr) descriptors)
                             (getf analyzed :aggregate-index) before
@@ -2029,8 +2039,8 @@ An unknown literal is converted in place by C; compare its typed value."
                (<= (abs (second raw)) +int4-max+))
       (unless (<= 1 (second raw) (length targets))
         (if (string= clause "ORDER BY")
-             (ereport "42P10" "ORDER BY position is not in select list")
-             (ereport "42P10" "~a position ~d is not in select list" clause (second raw))))
+            (ereport "42P10" "ORDER BY position is not in select list")
+            (ereport "42P10" "~a position ~d is not in select list" clause (second raw))))
       (return-from selected-order-target-position (resolve-order-target-position (1- (second raw)) targets)))
     (when (member (first raw) '(:const :bool :numeric-literal :bit-literal))
       (ereport "42601" "non-integer constant in ~a" clause))
@@ -2286,22 +2296,22 @@ An unknown literal is converted in place by C; compare its typed value."
                                   for coercion in (list left-coercion right-coercion)
                                   for expression = (set-operation-collation-input target)
                                   collect (cond
-                                           ((and (in-unknown-constant-p expression)
-                                                 (not (nth-value 1 (expr-collation expression))))
-                                            coercion)
-                                           ;; A type-changing coercion of an uncollated Var
-                                           ;; contributes the result type's default collation.
-                                           ((and (not (eq (expr-type expression) type))
-                                                 (member (first expression) '(:col :outer-ref))
-                                                 (zerop (expr-collation expression)))
-                                            coercion)
-                                           (t expression))))
+                                            ((and (in-unknown-constant-p expression)
+                                                  (not (nth-value 1 (expr-collation expression))))
+                                             coercion)
+                                            ;; A type-changing coercion of an uncollated Var
+                                            ;; contributes the result type's default collation.
+                                            ((and (not (eq (expr-type expression) type))
+                                                  (member (first expression) '(:col :outer-ref))
+                                                  (zerop (expr-collation expression)))
+                                             coercion)
+                                            (t expression))))
                           ;; A projected column with no collation contributes no
                           ;; preference. A conflict formed in this query still does.
                           (oid (merge-expression-collations inputs)))
                      (when (and (eql oid 0) (not (eq set-operation :union-all)))
                        (ereport "42P21" "could not determine common collation for ~a"
-                                 (sql-set-operation-name set-operation)))
+                                (sql-set-operation-name set-operation)))
                      (annotate-expression-collation output (or oid 0) nil)))
                  (push (list :name (getf ltarget :name) :type type :typmod typmod
                              :table-oid 0 :attnum 0 :expr output)
@@ -2321,8 +2331,8 @@ An unknown literal is converted in place by C; compare its typed value."
                  (ereport "42P01" "missing FROM-clause entry for table ~a" (second raw))
                  (ereport "42703" "column ~a does not exist" (second raw))))
            (ereport "0A000" "invalid UNION/INTERSECT/EXCEPT ORDER BY clause"
-                     :detail "Only result column names can be used, not expressions or functions."
-                     :hint "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")))
+                    :detail "Only result column names can be used, not expressions or functions."
+                    :hint "Add the expression/function to every SELECT, or move the UNION into a FROM clause.")))
        (require-sql-ordering-operator (getf (nth position targets) :type))
        (cons (getf (nth position targets) :expr) (analyzed-order-direction item))))
    order))
@@ -2376,7 +2386,7 @@ An unknown literal is converted in place by C; compare its typed value."
   (loop for (expression . direction) in order
         for position = (or (position expression targets :key (lambda (target) (getf target :expr)))
                            (position expression targets :key (lambda (target) (getf target :expr))
-                                     :test #'selected-expression-equal-p))
+                                                        :test #'selected-expression-equal-p))
         unless position
           do (ereport "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
         collect (cons (projected-target-ref (nth position targets) (1+ position)) direction)))

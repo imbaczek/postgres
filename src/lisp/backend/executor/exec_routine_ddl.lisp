@@ -82,7 +82,7 @@
     (unless (or procedure-p statements)
       (ereport "42P13" "empty function body"))
     (dolist (statement statements)
-      (unless (member (getf statement :type) '(:select :insert :update :delete :call))
+      (unless (member (getf statement :type) '(:select :insert :update :delete :merge :call))
         (ereport "0A000" "statement type ~a is not supported in a SQL function"
                  (getf statement :type))))
     (unless procedure-p
@@ -599,7 +599,8 @@ Keep the earlier path entry, or mark an equal-path duplicate ambiguous."
   (case (getf statement :type)
     (:insert #'exec-insert)
     (:update #'exec-update)
-    (:delete #'exec-delete)))
+    (:delete #'exec-delete)
+    (:merge #'exec-merge)))
 
 (defun call-with-sql-routine-statement (routine function)
   "Stable routines retain the caller snapshot; volatile statements get a fresh command ID."
@@ -1597,7 +1598,7 @@ The second value is true when a FROM scan receives fixed row vectors."
                    for kind = (getf statement :type)
                    for query = (case kind
                                  (:return (return-query (getf statement :expr)))
-                                 ((:select :insert :update :delete) statement)
+                                 ((:select :insert :update :delete :merge) statement)
                                  (:call (ereport "0A000" "CALL is not yet supported in unquoted SQL function body"))
                                  (t (ereport "0A000" "cannot bind statement ~a in SQL routine body" kind)))
                    collect

@@ -1305,7 +1305,7 @@ may omit attributes needed for cleanup, including dropped columns."
   ;; aborted xmax changes and VACUUM freezing do not change the row version.
   (list (htup-block tuple) (htup-offnum tuple)))
 
-(defun heap-delete-committed-action (tuple block offnum)
+(defun heap-delete-committed-action (tuple block offnum &optional report-conflicts-p)
   "Classify a committed xmax under the writer lock before following an UPDATE."
   (let ((updated-p (or (/= (htup-ctid-block tuple) block)
                        (/= (htup-ctid-offnum tuple) offnum))))
@@ -1315,11 +1315,12 @@ may omit attributes needed for cleanup, including dropped columns."
              (htup-xmax tuple)))
       ((and updated-p (not (and *backend* (eq (backend-isolation-level *backend*) :repeatable-read))))
        (list :follow (htup-ctid-block tuple) (htup-ctid-offnum tuple) (htup-xmax tuple)))
+      ((and report-conflicts-p (not updated-p)) :concurrent-delete)
       (t :skip))))
 
 (defun heapam-delete-tid (relfilenode columns block offnum xid cid
                           &optional (matches-p (constantly t)) on-delete
-                            outside-lock-recheck-p qualified-tuple before-claim)
+                            outside-lock-recheck-p qualified-tuple before-claim report-conflicts-p claim-snapshot)
   "Delete the latest qualifying version of TID, waiting for a writer.
 
 Under READ COMMITTED, follow a committed update's ctid chain and evaluate
@@ -1329,7 +1330,11 @@ snapshot. Return T, the tuple whose xmax was set, its physical location, and a
 status keyword. ON-DELETE runs under the successful mutation\'s writer lock;
 when supplied, its result is returned as a sixth value. BEFORE-CLAIM runs
 outside that lock on the qualified version, which is rechecked before writing
-xmax. It requires OUTSIDE-LOCK-RECHECK-P."
+xmax. It requires OUTSIDE-LOCK-RECHECK-P.
+REPORT-CONFLICTS-P exposes self-modification, committed deletion and a failed
+qualification of a refreshed target to callers that handle those separately.
+CLAIM-SNAPSHOT can carry the visibility horizon already refreshed by a prior
+claim while the statement continues to evaluate expressions at its original snapshot."
   ;; OUTSIDE-LOCK-RECHECK-P allows :QUALIFY to evaluate without the writer lock;
   ;; QUALIFIED-TUPLE identifies an already qualified version for TID revalidation.
   (when before-claim (assert outside-lock-recheck-p))
@@ -1337,7 +1342,7 @@ xmax. It requires OUTSIDE-LOCK-RECHECK-P."
   (let ((*relation-acquisition-deadlock-check-at* :unarmed)
         (target-block block)
         (target-offnum offnum)
-        (snapshot *current-snapshot*)
+        (snapshot (or claim-snapshot *current-snapshot*))
         (expected-xmin nil)
         (qualified-version (and qualified-tuple (heap-tuple-version-key qualified-tuple)))
         (prepared-version nil)
@@ -1358,14 +1363,16 @@ xmax. It requires OUTSIDE-LOCK-RECHECK-P."
                           (/= (htup-xmin tuple) expected-xmin))
                      :skip)
                     ((= (htup-xmax tuple) xid)
-                     (list :done tuple (when on-delete (funcall on-delete))))
+                     (if report-conflicts-p
+                         (list :self-modified tuple)
+                         (list :done tuple (when on-delete (funcall on-delete)))))
                     ((and (not (zerop (htup-xmax tuple)))
                           (xid-active-p (htup-xmax tuple))
                           (/= (htup-xmax tuple) xid))
                      (list :wait (htup-xmax tuple)))
                     ((and (not (zerop (htup-xmax tuple)))
                           (xid-committed-p (htup-xmax tuple)))
-                     (heap-delete-committed-action tuple target-block target-offnum))
+                     (heap-delete-committed-action tuple target-block target-offnum report-conflicts-p))
                     ((not (heap-tuple-visible-p
                            (htup-xmin tuple) (htup-xmax tuple) (htup-cid tuple)
                            snapshot
@@ -1389,12 +1396,18 @@ xmax. It requires OUTSIDE-LOCK-RECHECK-P."
           (:done (return (if on-delete
                              (values t (second action) target-block target-offnum :ok (third action))
                              (values t (second action) target-block target-offnum :ok))))
+          (:self-modified
+           (return (values nil (second action) target-block target-offnum :self-modified)))
+          (:concurrent-delete
+           (return (values nil nil nil nil :concurrent-delete)))
           (:skip (return (values nil nil nil nil :skip)))
           (:qualify
            (let ((tuple (second action)))
              (setf qualified-version (heap-tuple-version-key tuple))
              (unless (funcall matches-p tuple)
-               (return (values nil nil nil nil :skip)))
+               (return (if report-conflicts-p
+                           (values nil tuple target-block target-offnum :recheck-failed)
+                           (values nil nil nil nil :skip))))
              (when before-claim
                (funcall before-claim tuple)
                (setf prepared-version qualified-version))))

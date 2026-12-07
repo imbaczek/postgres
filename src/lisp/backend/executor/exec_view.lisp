@@ -244,13 +244,13 @@
           do (unless first-p (write-string ", " stream))
              (cond ((or (eq (first expression) :sort-output)
                         (and (getf prepared :distinct) (not (getf prepared :distinct-on-indices))
-                              (eq (first expression) :col)))
+                             (eq (first expression) :col)))
                     (format stream "~d" (second expression)))
                    (position (format stream "~d" (1+ position)))
                    (t (write-string (if (getf prepared :distinct-on-indices)
-                                         (distinct-on-view-key-sql expression render)
-                                         (funcall render expression))
-                                     stream)))
+                                        (distinct-on-view-key-sql expression render)
+                                        (funcall render expression))
+                                    stream)))
              (write-string (view-definition-order-direction-sql direction) stream))))
 
 (defun rank-view-call-overloads (stored native arguments argument-order)
@@ -335,26 +335,26 @@
                            collect (concatenate 'string (funcall render (nth position slots))
                                                 (view-definition-order-direction-sql direction)))))
             (t
-            (format stream "~a(~:[~;DISTINCT ~]~{~a~^, ~}" name (getf sort :distinct-width)
-                    (if argument-order
-                        (loop for (slot . argument-name) in argument-order
-                              for sql = (funcall render-argument (nth slot arguments))
-                              collect (if argument-name
-                                          (format nil "~a => ~a"
-                                                  (catalog-display-identifier argument-name) sql)
-                                          sql))
-                        (mapcar render-argument arguments)))
-            (when sort
-              (format stream " ORDER BY ~{~a~^, ~}"
-                      (loop for (position type direction) in (getf sort :keys)
-                            collect (concatenate 'string (funcall render (nth position slots))
-                                                 (view-definition-order-direction-sql direction)))))
-            (write-char #\) stream)))
+             (format stream "~a(~:[~;DISTINCT ~]~{~a~^, ~}" name (getf sort :distinct-width)
+                     (if argument-order
+                         (loop for (slot . argument-name) in argument-order
+                               for sql = (funcall render-argument (nth slot arguments))
+                               collect (if argument-name
+                                           (format nil "~a => ~a"
+                                                   (catalog-display-identifier argument-name) sql)
+                                           sql))
+                         (mapcar render-argument arguments)))
+             (when sort
+               (format stream " ORDER BY ~{~a~^, ~}"
+                       (loop for (position type direction) in (getf sort :keys)
+                             collect (concatenate 'string (funcall render (nth position slots))
+                                                  (view-definition-order-direction-sql direction)))))
+             (write-char #\) stream)))
       (when filter
         (format stream " FILTER (WHERE ~a)" (funcall render filter))))))
 
 (defun render-view-window-specification (descriptor render &optional parent (identifier-sql #'catalog-sql-quote-ident)
-                                                         (render-key #'funcall))
+                                                             (render-key #'funcall))
   (let ((partition (unless parent (getf descriptor :partition)))
         (order (unless (and parent (getf descriptor :window-parent)
                             (not (getf descriptor :window-local-order-p)))
@@ -393,8 +393,8 @@
       (write-char #\) stream))))
 
 (defun render-view-window-call (descriptor render &optional declarations
-                                (identifier-sql #'catalog-sql-quote-ident)
-                                (render-argument render) (render-key #'funcall))
+                                                    (identifier-sql #'catalog-sql-quote-ident)
+                                                    (render-argument render) (render-key #'funcall))
   (format nil "~a~a OVER ~a"
           (view-definition-aggregate-call-sql descriptor render render-argument)
           (case (getf descriptor :null-treatment)
@@ -403,7 +403,7 @@
             (otherwise ""))
           (if (and declarations (getf descriptor :named-clause-index))
               (funcall identifier-sql
-               (getf (nth (getf descriptor :named-clause-index) declarations) :name))
+                       (getf (nth (getf descriptor :named-clause-index) declarations) :name))
               (render-view-window-specification
                descriptor render
                (when (and declarations (getf descriptor :window-parent))
@@ -481,15 +481,15 @@
         (offset (getf prepared :offset))
         (prefix (if pretty-p (pretty-view-line-prefix 1) " ")))
     (labels ((count-sql (count)
-             (if (consp count) (format nil "(~a)" (funcall render count)) count))
-           (write-offset ()
-             (when offset
-               (format stream "~aOFFSET ~a" prefix
-                       (count-sql offset)))))
+               (if (consp count) (format nil "(~a)" (funcall render count)) count))
+             (write-offset ()
+               (when offset
+                 (format stream "~aOFFSET ~a" prefix
+                         (count-sql offset)))))
       (cond ((getf prepared :with-ties-p)
              (write-offset)
              (format stream "~aFETCH FIRST (~a) ROWS WITH TIES" prefix
-                      (if (consp limit) (funcall render limit) limit)))
+                     (if (consp limit) (funcall render limit) limit)))
             (t
              (when pretty-p (write-offset))
              (when limit (format stream "~aLIMIT ~a" prefix (count-sql limit)))
@@ -603,7 +603,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                    (render (rewrite-aggregate-columns
                             expression (getf prepared :group-keys) (getf prepared :scope)))
                    (render-input expression))))
-             (write-view-definition-order stream prepared #'render)
+            (write-view-definition-order stream prepared #'render)
             (write-view-definition-row-counts stream prepared #'render-input))
         (pg-error () nil)))))
 
@@ -668,7 +668,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
   "Resolve a sort slot to the projected expression used by the view."
   (if (or (eq (first expression) :sort-output)
           (and (getf prepared :distinct) (not (getf prepared :distinct-on-indices))
-                (eq (first expression) :col)))
+               (eq (first expression) :col)))
       (getf (nth (1- (second expression)) (getf prepared :targets)) :expr)
       expression))
 
@@ -692,7 +692,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
               (pretty-view-filter-p (third expression) columns))))))
 
 (defun write-pretty-view-sort-key (stream key prepared render table columns alias output-names
-                                  &optional (input-column #'identity) qualified-p)
+                                   &optional (input-column #'identity) qualified-p)
   "Render an analyzed sort key without letting an output alias change its binding."
   (let ((name (when (eq (first key) :col)
                 (pg-column-name (aref columns (1- (second key)))))))
@@ -700,9 +700,9 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                (loop for output in output-names
                      for target in (getf prepared :targets)
                      for projection = (funcall input-column (getf target :expr))
-                     thereis (and (equal name output)
-                                  (not (and (eq (first projection) :col)
-                                            (= (second key) (second projection)))))))
+                       thereis (and (equal name output)
+                                    (not (and (eq (first projection) :col)
+                                              (= (second key) (second projection)))))))
       (format stream "~a." (catalog-display-identifier (or alias (pg-class-name table)))))
     (write-string (if (getf prepared :distinct-on-indices)
                       (distinct-on-view-key-sql key render)
@@ -726,12 +726,12 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
           for column-name = (or (funcall column-name-for expression)
                                 (when (eq set-arm-p :right) "?column?"))
           for rendered = (cond ((and set-arm-p (in-unknown-constant-p expression)
-                                      (not (member :collate-clause-p expression)))
-                                 (if (eq (second expression) +null+) "NULL"
-                                     (catalog-sql-literal (second expression))))
-                                (set-arm-p
-                                 (pretty-view-bare-expression-sql expression (funcall render expression) :pretty-view))
-                                (t (funcall render expression)))
+                                     (not (member :collate-clause-p expression)))
+                                (if (eq (second expression) +null+) "NULL"
+                                    (catalog-sql-literal (second expression))))
+                               (set-arm-p
+                                (pretty-view-bare-expression-sql expression (funcall render expression) :pretty-view))
+                               (t (funcall render expression)))
           for field = (if (or (null name) (equal column-name name)) rendered
                           (format nil "~a AS ~a" rendered (catalog-display-identifier name)))
           for field-width = (sql-text-octet-length field)
@@ -990,17 +990,17 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                          (t (format stream "(~a)" (render key)))))))
         (with-output-to-string (stream)
           (let* ((prefix
-                    (cond (indices
-                           (with-output-to-string (prefix-stream)
-                             (write-string " SELECT DISTINCT ON (" prefix-stream)
-                             (loop for index in indices for first-p = t then nil
-                                   for key = (pretty-view-constant-order-key (car (nth index complete-order))
+                   (cond (indices
+                          (with-output-to-string (prefix-stream)
+                            (write-string " SELECT DISTINCT ON (" prefix-stream)
+                            (loop for index in indices for first-p = t then nil
+                                  for key = (pretty-view-constant-order-key (car (nth index complete-order))
                                                                             prepared)
-                                   do (unless first-p (write-string ", " prefix-stream))
-                                       (write-key prefix-stream key))
-                             (write-string ") " prefix-stream)))
-                          ((getf prepared :distinct) " SELECT DISTINCT ")
-                          (t " SELECT "))))
+                                  do (unless first-p (write-string ", " prefix-stream))
+                                     (write-key prefix-stream key))
+                            (write-string ") " prefix-stream)))
+                         ((getf prepared :distinct) " SELECT DISTINCT ")
+                         (t " SELECT "))))
             (write-pretty-view-targets
              stream (getf prepared :targets) output-names #'render
              (lambda (expression)
@@ -1118,8 +1118,8 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                             (setf (aref names index) name))
                           (push (list position name value) parts))))
     (loop for (nil names value) in
-          (stable-sort (nreverse parts) #'<
-                       :key (lambda (part) (or (first part) most-positive-fixnum)))
+                                (stable-sort (nreverse parts) #'<
+                                             :key (lambda (part) (or (first part) most-positive-fixnum)))
           collect (if (stringp names)
                       (format nil "~a = ~a" names (funcall render value))
                       (format nil "(~{~a~^, ~}) = ~a" (coerce names 'list)
@@ -1198,6 +1198,57 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                                                (catalog-display-identifier alias)))))
     (format stream "~{~a~^, ~}" returning)))
 
+(defun render-stored-merge-arm (arm column-name render)
+  (with-output-to-string (stream)
+    (format stream "~%   WHEN ~a"
+            (ecase (getf arm :match)
+              (:matched "MATCHED")
+              (:not-matched-by-source "NOT MATCHED BY SOURCE")
+              (:not-matched-by-target "NOT MATCHED")))
+    (when (getf arm :condition)
+      (format stream " AND ~a" (funcall render (getf arm :condition))))
+    (write-string " THEN " stream)
+    (ecase (getf arm :action)
+      (:nothing (write-string "DO NOTHING" stream))
+      (:delete (write-string "DELETE" stream))
+      (:update
+       (format stream "UPDATE SET ~{~a~^, ~}"
+               (stored-routine-assignment-sql
+                (loop for (column . expression) in (getf arm :sets)
+                      collect (cons (funcall column-name (pg-column-attnum column)) expression))
+                render)))
+      (:insert
+       (write-string "INSERT" stream)
+       (if (getf arm :default-values)
+           (write-string " DEFAULT VALUES" stream)
+           (progn
+             (when (getf arm :attnums)
+               (format stream " (~{~a~^, ~})" (mapcar column-name (getf arm :attnums))))
+             (when (getf arm :overriding)
+               (format stream " OVERRIDING ~a VALUE" (symbol-name (getf arm :overriding))))
+             (format stream " VALUES (~{~a~^, ~})" (mapcar render (getf arm :values)))))))))
+
+(defun write-stored-routine-dml-tail (stream prepared source source-alias used-source-slots source-values
+                                      options column-name render returning-item)
+  (let* ((kind (getf prepared :dml-type))
+         (merge-p (eq kind :merge))
+         (where (when (getf prepared :where) (funcall render (getf prepared :where))))
+         (merge-on (when merge-p (funcall render (getf prepared :on))))
+         (merge-arms (when merge-p
+                       (mapcar (lambda (arm) (render-stored-merge-arm arm column-name render))
+                               (getf prepared :arms))))
+         (returning (mapcar returning-item (getf prepared :returning))))
+    (when source
+      (format stream "~%   ~a (~a) AS ~a"
+              (if (or merge-p (eq kind :delete)) "USING" "FROM")
+              (render-stored-routine-dml-source source used-source-slots (reverse (car source-values)))
+              source-alias))
+    (when where (format stream "~%   WHERE ~a" where))
+    (when merge-p
+      (format stream "~%   ON ~a" merge-on)
+      (dolist (arm merge-arms) (write-string arm stream)))
+    (write-stored-routine-returning stream options returning)))
+
 (defun render-stored-sql-routine-dml (routine statement)
   "Render a stored mutation against current names on the bound target relation."
   (let* ((prepared (analyze-dml-subqueries statement :deparse-p t))
@@ -1205,8 +1256,9 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
          (columns (pg-class-columns table))
          (width (length columns))
          (source (getf prepared :dml-source))
+         (merge-p (eq (getf statement :type) :merge))
          (used-source-slots (when source (make-hash-table :test #'eql)))
-         (source-values nil)
+         (source-values (when source (list nil)))
          (options (getf statement :returning-options))
          (old (or (getf options :old) "old"))
          (new (or (getf options :new) "new"))
@@ -1243,6 +1295,9 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                     (let ((source-slot (- slot offset)))
                       (setf (gethash source-slot used-source-slots) t)
                       (format nil "~a.c~d" source-alias source-slot)))
+                   ((and merge-p (eq scope :returning)
+                         (= slot (1+ (+ offset (select-scope-width (getf source :scope))))))
+                    "MERGE_ACTION()")
                    (t (ereport "0A000" "cannot deparse stored DML column reference")))))
              (render (expression &optional scope)
                (if (eq expression :default)
@@ -1265,7 +1320,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                                  (format nil "excluded.~a" attribute)
                                  "(CASE WHEN TRUE THEN excluded.* END)"))
                             ((and source (integerp index) (<= 1 index (length (getf source :relations))))
-                             (pushnew (cons index attribute) source-values :test #'equal)
+                             (pushnew (cons index attribute) (car source-values) :test #'equal)
                              (format nil "~a.~a" source-alias
                                      (stored-dml-source-value-name index attribute)))
                             (t (ereport "0A000" "cannot deparse stored DML row reference"))))
@@ -1288,11 +1343,16 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
             (unless prefix (ereport "0A000" "cannot deparse stored DML CTEs"))
             (write-string prefix stream)))
         (write-string (ecase (getf statement :type)
-                        (:insert "INSERT INTO ") (:update "UPDATE ") (:delete "DELETE FROM "))
+                        (:insert "INSERT INTO ") (:update "UPDATE ") (:delete "DELETE FROM ")
+                        (:merge "MERGE INTO "))
                       stream)
+        (when (and merge-p (getf statement :only-p))
+          (write-string "ONLY " stream))
         (unless (and visible (typep visible 'pg-class) (= (pg-class-oid visible) (pg-class-oid table)))
           (write-string "public." stream))
         (write-string (catalog-display-identifier name) stream)
+        (when (and merge-p (getf statement :include-descendants-p))
+          (write-string " *" stream))
         (unless (equal alias name)
           (format stream " AS ~a" qualifier))
         (case (getf statement :type)
@@ -1308,15 +1368,8 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                     (loop for (column . expression) in (getf prepared :sets)
                           collect (cons (column-name (pg-column-attnum column)) expression))
                     #'render))))
-        (let ((where (when (getf prepared :where) (render (getf prepared :where))))
-              (returning (mapcar #'returning-item (getf prepared :returning))))
-          (when source
-            (format stream "~%   ~a (~a) AS ~a"
-                    (if (eq (getf statement :type) :delete) "USING" "FROM")
-                    (render-stored-routine-dml-source source used-source-slots (reverse source-values))
-                    source-alias))
-          (when where (format stream "~%   WHERE ~a" where))
-          (write-stored-routine-returning stream options returning))))))
+        (write-stored-routine-dml-tail stream prepared source source-alias used-source-slots source-values
+                                       options #'column-name #'render #'returning-item)))))
 
 (defun render-stored-sql-routine-body (routine)
   "Render bound SQL statements using currently visible catalog names."
@@ -1345,10 +1398,10 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                  (cond
                    (return-p
                     (let ((*catalog-routine-parameter-names* (pg-routine-argument-names routine)))
-                       (format nil "RETURN ~a"
-                               (if (or (getf prepared :aggregate-p) (getf prepared :windows))
-                                   (render-view-select-body prepared nil nil (getf (first targets) :expr))
-                                   (render-scalar (first targets))))))
+                      (format nil "RETURN ~a"
+                              (if (or (getf prepared :aggregate-p) (getf prepared :windows))
+                                  (render-view-select-body prepared nil nil (getf (first targets) :expr))
+                                  (render-scalar (first targets))))))
                    ((and (null (getf prepared :relations))
                          (not (getf prepared :aggregate-p))
                          (null (getf prepared :windows))
@@ -1358,11 +1411,11 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                          (not (getf (first (getf query :targets)) :alias))
                          (not (getf prepared :set-functions)))
                     (let* ((target (first targets))
-                            (raw (getf (first (getf query :targets)) :expr))
-                            (name (when (eq (first raw) :parameter)
-                                    (getf (cddr raw) :routine-argument-name))))
-                       (format nil "SELECT ~a~@[ AS ~a~]" (render-scalar target)
-                               (when name (catalog-display-identifier name)))))
+                           (raw (getf (first (getf query :targets)) :expr))
+                           (name (when (eq (first raw) :parameter)
+                                   (getf (cddr raw) :routine-argument-name))))
+                      (format nil "SELECT ~a~@[ AS ~a~]" (render-scalar target)
+                              (when name (catalog-display-identifier name)))))
                    (t (or (render-view-query-body prepared
                                                   (mapcar (lambda (target) (getf target :name)) targets))
                           (ereport "0A000" "cannot deparse stored SQL routine ~a"
@@ -1436,9 +1489,9 @@ A right subtree inherits hidden generated names on both of its arms."
                                                    left-nested-p (or set-arm :left)))
              (names (or *pretty-view-set-output-names*
                         (mapcar (lambda (target)
-                              (let ((name (getf target :name)))
-                                (unless (equal name "?column?") name)))
-                            (getf right :targets))))
+                                  (let ((name (getf target :name)))
+                                    (unless (equal name "?column?") name)))
+                                (getf right :targets))))
              (right-sql (render-pretty-view-set-arm right names wrap-column display-mode
                                                     right-nested-p :right)))
         (when (and left-sql right-sql)
@@ -1458,7 +1511,7 @@ A right subtree inherits hidden generated names on both of its arms."
 (defun render-pretty-view-core (prepared output-names wrap-column display-mode nested-p set-arm-p)
   (if (getf prepared :set-operation)
       (let ((*pretty-view-set-output-names*
-                (if nested-p *pretty-view-set-output-names* output-names)))
+              (if nested-p *pretty-view-set-output-names* output-names)))
         (render-pretty-view-set prepared output-names wrap-column display-mode set-arm-p))
       (render-pretty-view-select prepared output-names wrap-column display-mode nested-p set-arm-p)))
 
@@ -1487,17 +1540,17 @@ A right subtree inherits hidden generated names on both of its arms."
               for names = (or (getf query :cte-body-output-names)
                               (mapcar (lambda (target) (getf target :name)) (getf query :targets)))
               for sql = (let ((*pretty-view-indent* (+ *pretty-view-indent* 8))
-                               (*pretty-view-set-output-names* nil))
+                              (*pretty-view-set-output-names* nil))
                           (render-pretty-view-query query names wrap-column display-mode t))
               unless sql do (return-from render-pretty-view-query nil)
-              do (unless first-p (write-string ", " stream))
-                 (write-string (catalog-display-identifier name) stream)
-                 (when aliases
-                   (format stream "(~{~a~^, ~})" (mapcar #'catalog-display-identifier aliases)))
-                 (format stream " AS ~a(~%~a~a)"
-                         (ecase (sql-cte-materialized definition)
-                           ((nil) "") (:always "MATERIALIZED ") (:never "NOT MATERIALIZED "))
-                         sql (pretty-view-line-prefix 0 (+ *pretty-view-indent* 8))))
+                do (unless first-p (write-string ", " stream))
+                   (write-string (catalog-display-identifier name) stream)
+                   (when aliases
+                     (format stream "(~{~a~^, ~})" (mapcar #'catalog-display-identifier aliases)))
+                   (format stream " AS ~a(~%~a~a)"
+                           (ecase (sql-cte-materialized definition)
+                             ((nil) "") (:always "MATERIALIZED ") (:never "NOT MATERIALIZED "))
+                           sql (pretty-view-line-prefix 0 (+ *pretty-view-indent* 8))))
         (let ((sql (render-pretty-view-core prepared output-names wrap-column display-mode nested-p set-arm-p)))
           (unless sql (return-from render-pretty-view-query nil))
           (terpri stream)

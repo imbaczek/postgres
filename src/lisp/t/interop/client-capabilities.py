@@ -2696,6 +2696,8 @@ def plpgsql_return_query(cursor, _setup):
         (0, "empty"), (-1, "22004"),
     ]
     verify_plpgsql_return_query_dml(cursor)
+    if cursor.connection.info.server_version >= 180000:
+        verify_plpgsql_return_query_merge(cursor)
     verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_query_show(cursor)
     verify_plpgsql_return_query_explain(cursor)
@@ -3104,6 +3106,58 @@ def verify_plpgsql_return_query_dml(cursor):
     else:
         raise AssertionError("RETURN QUERY must validate RETURNING before executing DML")
     assert cursor.execute("SELECT id FROM p12_return_changes").fetchall() == []
+
+
+def verify_plpgsql_return_query_merge(cursor):
+    cursor.execute("CREATE TABLE p12_merge_target(id integer PRIMARY KEY, label text)")
+    merge = """
+        MERGE INTO p12_merge_target AS t
+        USING (VALUES (1, 'ONE'), (2, NULL), (4, 'four'), (5, NULL)) AS source(id, label)
+        ON t.id = source.id
+        WHEN MATCHED AND source.label IS NULL THEN DELETE
+        WHEN MATCHED THEN UPDATE SET label = source.label
+        WHEN NOT MATCHED BY TARGET AND source.label IS NOT NULL THEN
+          INSERT (id, label) VALUES (source.id, source.label)
+        WHEN NOT MATCHED BY SOURCE THEN DELETE
+        RETURNING WITH (OLD AS before, NEW AS after)
+          merge_action(), (SELECT merge_action()), before.id, after.id, source.id
+    """
+    expected = [
+        ("DELETE", "DELETE", 2, None, 2),
+        ("DELETE", "DELETE", 3, None, None),
+        ("INSERT", "INSERT", None, 4, 4),
+        ("UPDATE", "UPDATE", 1, 1, 1),
+    ]
+    for mode, body in (("static", merge), ("dynamic", f"EXECUTE $q${merge}$q$")):
+        cursor.execute("DELETE FROM p12_merge_target")
+        cursor.execute("INSERT INTO p12_merge_target VALUES (1,'one'),(2,'two'),(3,'three')")
+        cursor.execute(f"""
+            CREATE FUNCTION p12_merge_{mode}() RETURNS TABLE(
+              action text, nested_action text, before_id integer, after_id integer, source_id integer
+            ) LANGUAGE plpgsql AS $body$
+            BEGIN
+              RETURN QUERY {body};
+              IF NOT FOUND THEN RAISE EXCEPTION 'expected MERGE result rows'; END IF;
+            END $body$
+        """)
+        rows = cursor.execute(f"SELECT * FROM p12_merge_{mode}()", prepare=True, binary=True).fetchall()
+        assert sorted(rows) == expected
+        assert cursor.execute("SELECT * FROM p12_merge_target ORDER BY id").fetchall() == [
+            (1, "ONE"), (4, "four"),
+        ]
+    try:
+        with cursor.connection.transaction():
+            cursor.execute("""
+                MERGE INTO p12_merge_target AS t USING (VALUES (1), (1)) AS s(id)
+                ON t.id = s.id WHEN MATCHED THEN DELETE
+            """, prepare=True)
+    except psycopg.errors.CardinalityViolation:
+        pass
+    else:
+        raise AssertionError("MERGE accepted a duplicate target mutation")
+    assert cursor.execute("SELECT * FROM p12_merge_target ORDER BY id").fetchall() == [
+        (1, "ONE"), (4, "four"),
+    ]
 
 
 def verify_plpgsql_return_next(cursor):

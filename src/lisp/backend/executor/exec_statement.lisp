@@ -6,7 +6,7 @@
   "Check transaction restrictions before acquiring the statement snapshot."
   (when (and (backend-transaction-read-only-p)
              (member (getf ast :type)
-                     '(:insert :update :delete :copy-from :truncate :create-table :drop-table
+                     '(:insert :update :delete :merge :copy-from :truncate :create-table :drop-table
                        :create-view :drop-view :create-index :drop-index :alter-index :alter-table
                        :create-function :alter-function :drop-function :comment-function :language-acl
                        :create-sequence :alter-sequence :drop-sequence
@@ -81,6 +81,8 @@ without a change; each actual publication captures its own schema precondition."
                       (let ((*wal-row-page-write-p* t)) (exec-update stream ast)))
                      (:delete (note-backend-command-id-used)
                       (let ((*wal-row-page-write-p* t)) (exec-delete stream ast)))
+                     (:merge (note-backend-command-id-used)
+                      (let ((*wal-row-page-write-p* t)) (exec-merge stream ast)))
                      (:truncate (exec-truncate stream ast))
                      (:create-table (if stage-ddl-p
                                         (exec-stage-create-table stream ast)
@@ -100,8 +102,8 @@ without a change; each actual publication captures its own schema precondition."
                      (:apply-sequence-state
                       (exec-apply-sequence-state stream ast))
                      (:drop-sequence (if stage-ddl-p
-                                          (exec-stage-drop-sequence stream ast)
-                                          (exec-drop-sequence stream ast)))
+                                         (exec-stage-drop-sequence stream ast)
+                                         (exec-drop-sequence stream ast)))
                      (:create-publication (exec-create-publication stream ast))
                      (:alter-publication (exec-alter-publication stream ast))
                      (:drop-publication (exec-drop-publication stream ast))
@@ -251,7 +253,7 @@ without a change; each actual publication captures its own schema precondition."
                (not (foreign-key-rename-ddl-p ast))
                (not (and (member type '(:set :reset))
                          (member (getf ast :name) *session-local-setting-names* :test #'string-equal)))
-               (not (member type '(:select :explain :insert :update :delete :copy-to :copy-from
+               (not (member type '(:select :explain :insert :update :delete :merge :copy-to :copy-from
                                    :savepoint :release-savepoint :rollback-to-savepoint
                                    :declare-cursor :fetch-cursor :move-cursor :close-cursor
                                    :set-constraints :show :deallocate :begin :commit :rollback
@@ -283,7 +285,7 @@ without a change; each actual publication captures its own schema precondition."
                 (or (stageable-catalog-ddl-p statement)
                     (role-change-statement-p statement)
                     (member (getf statement :type)
-                            '(:select :insert :update :delete :copy-from :copy-to
+                            '(:select :insert :update :delete :merge :copy-from :copy-to
                               :truncate :explain :set :set-constraints :reset :show :do :call
                               :begin :commit :rollback :savepoint :release-savepoint
                               :rollback-to-savepoint :set-transaction-snapshot :vacuum :checkpoint
@@ -293,8 +295,8 @@ without a change; each actual publication captures its own schema precondition."
 (defvar *extended-simple-multi-p* nil)
 
 (defun begin-query-transaction (&key (implicit-query-block-p t)
-                                     (isolation-level :read-committed)
-                                     (read-only (backend-transaction-read-only-p *backend*)))
+                                  (isolation-level :read-committed)
+                                  (read-only (backend-transaction-read-only-p *backend*)))
   "Start a transaction owned by the current query or procedural segment."
   (with-write-lock (synchronize-relation-name-cache-generation))
   (sb-sys:without-interrupts

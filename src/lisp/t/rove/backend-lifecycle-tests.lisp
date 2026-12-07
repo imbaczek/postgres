@@ -851,6 +851,42 @@ DROP VIEW IF EXISTS v, w CASCADE")
       (rove:ok (equal '(:type :drop-view :names ("v" "w") :if-exists t :cascade t)
                       drop))))
 
+(rove:deftest merge-plan-preserves-arm-scopes-and-returning-action-correlation
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "merge_scope_test"))
+           (database (make-database :oid 80 :name "merge_scope_test"))
+           (target (make-pg-class
+                    :oid 81 :name "target" :relfilenode 91
+                    :columns (vector (make-pg-column :name "id" :attnum 1 :type :int4))))
+           (prefix "MERGE INTO target t USING (VALUES (1)) s(id) ON t.id = s.id "))
+      (setf (gethash "merge_scope_test" (catalog-databases *catalog*)) database
+            (gethash "target" (database-tables database)) target)
+      (flet ((prepare (suffix)
+               (plan-dml-subqueries
+                (analyze-dml-subqueries
+                 (first (parse-statements (concatenate 'string prefix suffix))) :deparse-p t))))
+        (let* ((plan (prepare
+                      "WHEN MATCHED THEN UPDATE SET id = s.id
+                       WHEN NOT MATCHED BY TARGET THEN INSERT (id) VALUES (s.id)
+                       WHEN NOT MATCHED BY SOURCE AND t.id > 0 THEN DELETE
+                       RETURNING merge_action(), (SELECT merge_action())"))
+               (arms (getf plan :arms))
+               (descriptor (first (getf plan :sublinks))))
+          (rove:ok (equal '(:update :insert :delete) (mapcar (lambda (arm) (getf arm :action)) arms)))
+          (rove:ok (equal '(1) (getf (second arms) :attnums)))
+          (rove:ok (equal '(:text :text) (mapcar (lambda (column) (getf column :type))
+                                                 (getf plan :returning))))
+          (rove:ok (and (sql-subplan-plan descriptor) (equal '(1) (sql-subplan-depths descriptor)))))
+        (dolist (suffix '("WHEN NOT MATCHED BY TARGET AND t.id = 1 THEN DO NOTHING"
+                          "WHEN NOT MATCHED BY SOURCE AND s.id = 1 THEN DO NOTHING"))
+          (rove:ok (equal "42P01"
+                          (handler-case (progn (prepare suffix) nil)
+                            (pg-error (condition) (pg-error-sqlstate condition))))))
+        (rove:ok (equal "42601"
+                        (handler-case (progn (prepare "WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE")
+                                             nil)
+                          (pg-error (condition) (pg-error-sqlstate condition))))))))
+
 (rove:deftest stored-view-relation-reference-resolves-by-oid
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "view_test"))

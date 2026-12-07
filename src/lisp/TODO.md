@@ -2477,7 +2477,46 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       Restricted settings follow the inherited pg_read_all_settings
       visibility rule. Rove covers that rule and uninstalled defaults.
       See `/var/tmp/pg-lisp-p12-show-all-final-coherent-and-savepoint.nfcfv7/`.
-      MERGE RETURNING remains open.
+      The follow-up 22-workload routine matrix passed five fresh
+      samples per engine with exact binary results. Median CPU was
+      1.73–2.96× C and median peak RSS was 3.47–4.98× C.
+      See `/var/tmp/pg-lisp-p12-routine-matrix-show-all-qualified.n1WdOU/`.
+      Named composite whole-row MERGE RETURNING remains open.
+      A C oracle exercised top-level MERGE and static and dynamic
+      RETURN QUERY with UPDATE, INSERT, matched and target-only
+      DELETE, and a skipped source row in one statement. It verified
+      merge_action(), OLD and NEW aliases, null-extended source
+      columns, FOUND, and final table contents. A repeated target
+      mutation raised 21000 and rolled back the first change. An
+      unreachable WHEN raised 42601, out-of-scope target/source
+      references raised 42P01, and rowless RETURN QUERY raised 42601
+      without applying the mutation. See
+      `/var/tmp/pg-lisp-p12-merge-returning-c-oracle.RKec38/`.
+      The independent upstream regression cases live in
+      `src/test/regress/sql/merge.sql`. They also cover source-before-target
+      expansion of unqualified RETURNING *, named whole-row outputs,
+      merge_action() inside a scalar subquery, parameterized SQL routines,
+      and procedural RETURNING INTO. The existing Lisp join-driven DML
+      path removes duplicate updates and has inner-join presence semantics.
+      MERGE needs both unmatched sides and must report repeated target
+      mutations separately from repeated matches that take no action.
+      The Lisp implementation now matches the C mixed-action fixture over
+      simple and prepared binary queries and static and dynamic RETURN QUERY.
+      Both direct and scalar-subquery merge_action() return the action for
+      each row. Paired concurrency probes matched C for WHEN reselection,
+      updates that move a target out of the ON match, concurrent deletion,
+      and the repeatable-read serialization error. A refreshed target
+      uses the heap claim's visibility horizon for its follow-on mutation,
+      while the source and expressions retain the statement snapshot.
+      See `/var/tmp/pg-lisp-p12-merge-action.VuTkb9/` and
+      `/var/tmp/pg-lisp-p12-merge-concurrent.Q37ECU/`.
+      The shared hash join handles complete equijoins and preserves target
+      TIDs through spill. Warm 4,096-row integer cases improved from roughly
+      5.8 seconds to 0.10–0.12 seconds, versus roughly 0.007 seconds in C.
+      The three int4, int8 and ASCII varchar(127) workloads returned the
+      expected row counts and final contents at both 4 MB and 64 kB work
+      memory. These timings are wall clock and leave the tuning target open.
+      See `/var/tmp/pg-lisp-p12-merge-equality-hash.wLjUwj/`.
     Static and dynamic RETURN QUERY EXPLAIN use the ordinary SELECT
     EXPLAIN renderer and its text or JSON result type. The prepared
     binary fixture checked multi-line text, dynamic USING, FOUND and

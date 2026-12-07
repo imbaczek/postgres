@@ -104,8 +104,8 @@ those arguments therefore occur before any row execution or sequence effects."
                            (:binop (unless (distinctness-operator-p (second copy))
                                      (list (third copy) (fourth copy))))
                            (:concat (unless (sql-array-element-type (expr-type copy))
-                                       (list (second copy) (third copy))))
-                            (:array-length (list (second copy) (third copy)))
+                                      (list (second copy) (third copy))))
+                           (:array-length (list (second copy) (third copy)))
                            ((:cast :not) (list (second copy)))
                            (:unary (list (third copy)))
                            (:func
@@ -132,13 +132,13 @@ those arguments therefore occur before any row execution or sequence effects."
       (when (eq (getf ast :type) :insert)
         (let ((omitted (loop for column across columns for attnum from 1
                              unless (member attnum (getf prepared :attnums)) collect column))
-               (explicit
-                 (if (getf prepared :indirect-input-rows)
-                     (loop for row in (getf prepared :indirect-input-rows)
-                           append (loop for cell across row when (eq (cdr cell) :default) collect (car cell)))
-                     (loop for row in (getf prepared :rows)
-                           append (loop for expression in row for attnum in (getf prepared :attnums)
-                                        when (eq expression :default) collect (aref columns (1- attnum)))))))
+              (explicit
+                (if (getf prepared :indirect-input-rows)
+                    (loop for row in (getf prepared :indirect-input-rows)
+                          append (loop for cell across row when (eq (cdr cell) :default) collect (car cell)))
+                    (loop for row in (getf prepared :rows)
+                          append (loop for expression in row for attnum in (getf prepared :attnums)
+                                       when (eq expression :default) collect (aref columns (1- attnum)))))))
           ;; A multi-row VALUES is a source RTE, planned after outer omitted
           ;; defaults. Its explicit DEFAULT expressions retain source order.
           (if (cdr (getf prepared :rows))
@@ -146,6 +146,19 @@ those arguments therefore occur before any row execution or sequence effects."
               (fold-needed (append omitted explicit)))))
       (fold-needed (loop for assignment in (getf prepared :sets)
                          when (eq (cdr assignment) :default) collect (car assignment)))
+      (dolist (arm (getf prepared :arms))
+        (case (getf arm :action)
+          (:insert
+           (let ((attnums (getf arm :attnums))
+                 (expressions (getf arm :values)))
+             (fold-needed
+              (loop for column across columns for attnum from 1
+                    for slot = (position attnum attnums)
+                    when (or (null slot) (eq (nth slot expressions) :default))
+                      collect column))))
+          (:update
+           (fold-needed (loop for assignment in (getf arm :sets)
+                              when (eq (cdr assignment) :default) collect (car assignment))))))
       ;; planner.c preprocesses targetList before onConflictSet.
       (fold-needed (loop for assignment in (getf (getf prepared :conflict) :sets)
                          when (eq (getf (cdr assignment) :expr) :default) collect (car assignment)))

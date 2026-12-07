@@ -228,9 +228,9 @@
     (when (or (kw-p p "search") (kw-p p "cycle"))
       (ereport "0A000" "recursive SEARCH and CYCLE clauses are not supported"))
     (unless (or (kw-p p "select") (kw-p p "values") (kw-p p "table") (punct-p p #\()
-                (kw-p p "insert") (kw-p p "update") (kw-p p "delete"))
+                (kw-p p "insert") (kw-p p "update") (kw-p p "delete") (kw-p p "merge"))
       (ereport "0A000" "unsupported statement after WITH"))
-    (let ((query (if (or (kw-p p "insert") (kw-p p "update") (kw-p p "delete"))
+    (let ((query (if (or (kw-p p "insert") (kw-p p "update") (kw-p p "delete") (kw-p p "merge"))
                      (parse-statement p) (parse-select-expression p))))
       (when (getf query :with) (syntax-error p "multiple WITH clauses"))
       (setf (getf query :with) definitions

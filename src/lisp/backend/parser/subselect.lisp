@@ -137,7 +137,7 @@ references expose the operand evaluated in the outer frame."
 
 (defun map-prepared-query-expressions
     (function prepared &optional (depth 0) (seen (make-hash-table :test #'eq)) before-children
-                        include-window-validation-keys-p)
+                         include-window-validation-keys-p)
   "Rewrite executable expressions with nesting depth, excluding saved raw ASTs.
 A non-NIL result from BEFORE-CHILDREN replaces the node and stops descent.
 INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
@@ -191,9 +191,9 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
                          (mapcar (lambda (form) (expression form level)) (getf aggregate :direct-args))))
                  (setf (getf aggregate :input) (expression (getf aggregate :input) level))
                  (when (getf aggregate :aggregate-filter)
-                    (setf (getf aggregate :aggregate-filter)
-                          (expression (getf aggregate :aggregate-filter) level)))
-                  (let ((sort (getf aggregate :aggregate-sort)))
+                   (setf (getf aggregate :aggregate-filter)
+                         (expression (getf aggregate :aggregate-filter) level)))
+                 (let ((sort (getf aggregate :aggregate-sort)))
                    (when sort
                      (setf (getf sort :order-inputs)
                            (mapcar (lambda (form) (expression form level)) (getf sort :order-inputs))))))
@@ -214,6 +214,14 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
   "Visit expression roots in PREPARED without rewriting any query storage."
   (unless (getf prepared :set-operation)
     (funcall function (getf prepared :where))
+    (when (eq (getf prepared :dml-type) :merge)
+      (funcall function (getf prepared :on))
+      (dolist (arm (getf prepared :arms))
+        (funcall function (getf arm :condition))
+        (dolist (assignment (getf arm :sets))
+          (funcall function (cdr assignment)))
+        (dolist (value (getf arm :values))
+          (when (consp value) (funcall function value)))))
     (funcall function (getf prepared :having))
     (dolist (key '(:group-keys :set-functions))
       (mapc function (getf prepared key)))
@@ -245,7 +253,7 @@ INCLUDE-WINDOW-VALIDATION-KEYS-P also visits analysis-only window keys."
   (values))
 
 (defun visit-prepared-query-expressions (function prepared &optional (depth 0) query-function descend-p expression-leaf-p
-                                           include-window-declarations-p)
+                                                             include-window-declarations-p)
   "Visit executable nodes and query scopes, pruning scopes rejected by DESCEND-P.
 EXPRESSION-LEAF-P can stop descent beneath an already visited node.
 INCLUDE-WINDOW-DECLARATIONS-P also visits expressions in unused named windows."
@@ -398,7 +406,7 @@ local and outer-reference rewrites."
       (dolist (target targets)
         (setf (getf target :expr) (rewrite (getf target :expr))))
       (let ((order (if projected-order-p order
-                        (mapcar (lambda (item) (cons (rewrite (car item)) (cdr item))) order))))
+                       (mapcar (lambda (item) (cons (rewrite (car item)) (cdr item))) order))))
         ;; PostgreSQL checks window keys as junk targets even for unused declarations.
         (dolist (target window-key-targets)
           (rewrite (getf target :expr)))
@@ -414,11 +422,11 @@ local and outer-reference rewrites."
     (labels ((note (depth expression)
                (setf minimum (if minimum (min minimum depth) depth))
                (if (and (eq (first expression) :col)
-                         (getf (cddr expression) :aggregate-output))
-                    (setf aggregate-minimum
-                          (if aggregate-minimum (min aggregate-minimum depth) depth))
-                    (setf variable-minimum
-                          (if variable-minimum (min variable-minimum depth) depth))))
+                        (getf (cddr expression) :aggregate-output))
+                   (setf aggregate-minimum
+                         (if aggregate-minimum (min aggregate-minimum depth) depth))
+                   (setf variable-minimum
+                         (if variable-minimum (min variable-minimum depth) depth))))
              (note-cte (prepared level)
                (dolist (relation (getf prepared :source-relations (getf prepared :relations)))
                  (let ((cte (or (getf relation :cte) (getf relation :cte-worktable)))
@@ -530,8 +538,8 @@ local and outer-reference rewrites."
               (getf (cddr form) :aggregate-key))
          (sql-expression-key-value (getf (cddr form) :aggregate-key)))
         ((and (consp form) (eq (first form) :tableoid))
-          (list :tableoid (getf (cddr form) :source-index) (getf (cddr form) :table-oid)))
-         ((and (consp form) (eq (first form) :whole-row))
+         (list :tableoid (getf (cddr form) :source-index) (getf (cddr form) :table-oid)))
+        ((and (consp form) (eq (first form) :whole-row))
          (list :whole-row (getf (cdddr form) :source-index)
                (subquery-semantic-key (third form))
                :type (expr-type form) :typmod (expr-typmod form)
@@ -589,8 +597,8 @@ local and outer-reference rewrites."
                          (list (getf aggregate :kind) (getf aggregate :type)
                                (subquery-semantic-key (getf aggregate :input))
                                (subquery-semantic-key (getf aggregate :aggregate-sort))
-                                (subquery-semantic-key (getf aggregate :aggregate-filter))
-                                (subquery-semantic-key (getf aggregate :direct-args))))
+                               (subquery-semantic-key (getf aggregate :aggregate-filter))
+                               (subquery-semantic-key (getf aggregate :direct-args))))
                        (getf prepared :aggregates))
    :order (subquery-semantic-key (getf prepared :order))
    :limit (subquery-semantic-key (getf prepared :limit))
@@ -599,8 +607,8 @@ local and outer-reference rewrites."
    :windows (subquery-semantic-key (getf prepared :windows))
    :window-keys (subquery-semantic-key (getf prepared :window-keys))
    :distinct (if (getf prepared :distinct-on-indices)
-                  (list :on (getf prepared :distinct-on-indices) (getf prepared :explicit-order-count))
-                  (getf prepared :distinct))
+                 (list :on (getf prepared :distinct-on-indices) (getf prepared :explicit-order-count))
+                 (getf prepared :distinct))
    :set-functions (subquery-semantic-key (getf prepared :set-functions))))
 
 (defun analyze-sublink (expression scope)
