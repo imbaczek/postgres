@@ -12735,6 +12735,37 @@ promotion, and mandatory-freeze suite passed. See
 `/var/tmp/pg-lisp-p14-cooperative-stop-live.cjOjXQ/` and
 `/var/tmp/pg-lisp-p14-cooperative-stop-qualification.UqC2Xo/`.
 
+The first polling comparison ran 18 ordinary VACUUM pairs. All result
+checks passed and first-pass WAL was identical. Median paired CPU changed
+by −3.2% to +0.3% in int4, int8, network, ASCII127 and random bytea,
+and by +6.9% in external text. Median peak RSS changed by −1.47 to
++0.12 MiB across the six cases. A follow-up isolates call overhead before
+attributing the external-text result. See
+`/var/tmp/pg-lisp-p14-cooperative-stop-overhead.J3R8Hw/`.
+
+An isolated startup REPL probe tested validating a predecessor batch
+once and reading only its verified record addresses for later lookups.
+A 64-record maintenance batch restored identical pages while rejecting
+an interior record address and a bound before the terminal. In one run,
+CPU fell from 190 to 5 ms. A second fixture restored row-DML pages from
+a 36-record batch across two segments in reverse order. It rejected a
+bound before the commit, matched every page, and used 21 ms of CPU versus
+333 ms for repeated validation. These probes made no production WAL or
+standby replay changes.
+The receive-store REPL prototype used the existing mutex-held prefix
+traversal to validate the batch and retain each real record's start,
+end and wire checksum. With a 36-record row-DML batch that rotated
+segments, the receipt reader reopened only the selected store file.
+Every restored page matched standby's existing reader and both
+interior addresses and pre-commit limits were rejected. One synthetic
+run used 4 ms of CPU versus 121 ms for repeated prefix validation.
+In a follow-up, an actual receive-store compaction advanced the retained
+floor and invalidated the earlier lookup scope. A replay timeline change
+also invalidated that scope. A separate selected-history fixture forked
+inside one segment. The certified reader matched the existing child-page
+reader, rejected the parent segment file for that child page, and rejected
+an ancestor batch under the child replay timeline.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
