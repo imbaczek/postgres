@@ -641,7 +641,12 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (flet ((receive-row (row)
              (append-plpgsql-fixed-row row fields)
              (setf found t)
-             nil))
+             nil)
+           (check-utility-shape (targets)
+             (check-plpgsql-return-query-shape
+              targets (if (eq (pg-routine-result-type routine) :record)
+                          fields
+                          (list (cons "" (cdar fields)))))))
       (declare (dynamic-extent #'receive-row))
       (cond
         ((member type '(:call :show))
@@ -653,11 +658,14 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                 (let ((value (sql-setting-value (getf query :name))))
                   (check-procedural-utility-volatility routine "SHOW")
                   (values (vector value) '((:type :text :typmod -1))))))
-           (check-plpgsql-return-query-shape
-            targets (if (eq (pg-routine-result-type routine) :record)
-                        fields
-                        (list (cons "" (cdar fields)))))
+           (check-utility-shape targets)
            (receive-row row)))
+        ((eq type :explain)
+         (let ((output (render-explain query (lambda ()
+                                               (check-procedural-utility-volatility routine "EXPLAIN")))))
+           (check-utility-shape (list (list :type (explain-output-type query) :typmod -1)))
+           (map-explain-output query output 0 0
+                               (lambda (value) (receive-row (vector value))))))
         ((eq type :select)
          (let* ((plan (plan-select-query query))
                 (targets (getf (query-plan-prepared plan) :targets)))
@@ -679,7 +687,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (if row
                 (receive-row row)
                 (check-plpgsql-return-query-shape targets fields)))))
-        (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, or DML with RETURNING"))))
+        (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, EXPLAIN, or DML with RETURNING"))))
     found))
 
 (defun execute-plpgsql-return-query (ast)

@@ -2698,12 +2698,40 @@ def plpgsql_return_query(cursor, _setup):
     verify_plpgsql_return_query_dml(cursor)
     verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_query_show(cursor)
+    verify_plpgsql_return_query_explain(cursor)
     verify_plpgsql_dynamic_token_bindings(cursor)
     verify_plpgsql_return_query_table(cursor)
     verify_plpgsql_return_next(cursor)
     verify_plpgsql_record_shape(cursor)
     verify_sql_record_shape(cursor)
     verify_scalar_record_shape(cursor)
+
+
+def verify_plpgsql_return_query_explain(cursor):
+    cursor.execute("""
+        CREATE FUNCTION p12_return_explain(n integer) RETURNS SETOF text LANGUAGE plpgsql AS $$
+        BEGIN
+          RETURN QUERY EXPLAIN (COSTS OFF) VALUES (2), (1) ORDER BY 1;
+          IF FOUND THEN RETURN QUERY SELECT 'found'::text; END IF;
+          RETURN QUERY EXECUTE 'EXPLAIN (COSTS OFF) SELECT $1::integer' USING n;
+        END$$
+    """)
+    static_plan = cursor.execute("EXPLAIN (COSTS OFF) VALUES (2), (1) ORDER BY 1").fetchall()
+    assert len(static_plan) > 1
+    bound_plan = cursor.execute("EXPLAIN (COSTS OFF) SELECT %s::integer", (7,)).fetchall()
+    assert cursor.execute(
+        "SELECT * FROM p12_return_explain(%s)", (7,), prepare=True, binary=True,
+    ).fetchall() == static_plan + [("found",)] + bound_plan
+    cursor.execute("""
+        CREATE FUNCTION p12_return_explain_json() RETURNS SETOF json LANGUAGE plpgsql AS $$
+        BEGIN RETURN QUERY EXPLAIN (COSTS OFF, FORMAT JSON) SELECT 1; END$$
+    """)
+    ordinary = cursor.execute("EXPLAIN (COSTS OFF, FORMAT JSON) SELECT 1").fetchall()
+    rows = cursor.execute(
+        "SELECT * FROM p12_return_explain_json()", prepare=True, binary=True,
+    ).fetchall()
+    assert cursor.description[0].type_code == 114
+    assert len(rows) == 1 and rows == ordinary
 
 
 def verify_plpgsql_return_query_table(cursor):

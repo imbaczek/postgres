@@ -621,8 +621,8 @@
         (setf (getf execute :type) :do-return-query)
         execute)
       (let ((query (parse-statement p)))
-        (unless (member (getf query :type) '(:select :call :show :insert :update :delete))
-          (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, or DML with RETURNING"))
+        (unless (member (getf query :type) '(:select :call :show :explain :insert :update :delete))
+          (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, EXPLAIN, or DML with RETURNING"))
         (list :type :do-return-query :query query))))
 
 (defun parse-plpgsql-transaction-end (p type)

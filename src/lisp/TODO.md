@@ -2459,9 +2459,20 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     rows through the ordinary setting lookup. Paired checks cover
     prepared binary results, FOUND, a dynamic SHOW followed by a
     parameterized SELECT, and diagnostic precedence for unknown settings,
-    result type mismatch, and non-volatile functions. SHOW ALL,
-    EXPLAIN and MERGE RETURNING remain open. See
+    result type mismatch, and non-volatile functions. SHOW ALL
+    and MERGE RETURNING remain open. See
     `/var/tmp/pg-lisp-p12-return-query-show-final.A7OLkp/`.
+    Static and dynamic RETURN QUERY EXPLAIN use the ordinary SELECT
+    EXPLAIN renderer and its text or JSON result type. The prepared
+    binary fixture checked multi-line text, dynamic USING, FOUND and
+    JSON against each engine's ordinary plan. Paired diagnostics
+    matched for missing relations, stable routines, descriptor
+    mismatches and ANALYZE errors. The planners emitted different
+    plans as they do for ordinary EXPLAIN. Four cold pairs returned
+    2,000 plans per query. Static text used 3.90× C CPU and peaked at
+    81 MiB. Dynamic JSON used 5.93× C CPU and peaked at 89 MiB.
+    See `/var/tmp/pg-lisp-p12-return-query-explain-final.reqVsU/`
+    and `/var/tmp/pg-lisp-p12-return-query-explain-benchmark.5rbE8E/`.
     Twelve cold pairs returned 2,000 exact binary rows per query.
     Static TimeZone and work_mem used 3.85× and 3.40× C CPU.
     Dynamic TimeZone used 6.38× C CPU. The existing

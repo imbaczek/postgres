@@ -134,7 +134,7 @@
                      (map-explain-dependent-plans
                       (lambda (child-plan child-relations child-relationship child-label)
                         (write-child (explain-execution-tree (query-plan-physical child-plan))
-                                    child-plan child-relations
+                                     child-plan child-relations
                                      t child-relationship child-label))
                       plan relations)))
                  (when opened-p (write-char #\] stream)))
@@ -154,8 +154,9 @@
         (format stream ",\"Native Peak Temp Bytes\":~d" temp-peak))
       (write-string "}]" stream))))
 
-(defun render-explain (ast)
-  "Plan the SELECT and render the requested EXPLAIN output."
+(defun render-explain (ast &optional before-plan)
+  "Render EXPLAIN, calling BEFORE-PLAN after SELECT analysis and before planning."
+  (declare (dynamic-extent before-plan))
   (let* ((analyze-p (getf ast :analyze-p))
          (timing-p (getf ast :timing-p t))
          (json-p (eq (getf ast :format) :json))
@@ -167,6 +168,7 @@
                  (let ((prepared
                          (multiple-value-call #'bind-select-portal-inline-routines
                            (prepare-select (getf ast :statement) :explain))))
+                   (when before-plan (funcall before-plan))
                    (when (and json-p *statement-statistics-store*)
                      (setf query-id (statement-select-fingerprint prepared)))
                    (plan-prepared-select prepared))))
@@ -208,25 +210,33 @@
       (call-with-admitted-select-plan plan #'prepare-explain))
     description))
 
+(defun explain-output-type (ast)
+  (if (eq (getf ast :format) :json) :json :text))
+
 (defun explain-result-column (ast)
   "Describe the single column shared by simple and extended EXPLAIN."
   (make-result-column :name "QUERY PLAN"
-                      :type-oid (if (eq (getf ast :format) :json) (type-oid :json) +textoid+)
+                      :type-oid (type-oid (explain-output-type ast))
                       :typlen -1 :typmod -1))
 
-(defun send-explain-output (stream ast output start limit)
-  "Send up to LIMIT output rows and return the next offset and completion status."
+(defun map-explain-output (ast output start limit receive)
+  "Emit up to LIMIT rendered rows and return the next offset and completion status."
+  (declare (dynamic-extent receive))
   (let ((json-p (eq (getf ast :format) :json))
         (length (length output)))
     (loop while (< start length)
           for end = (and (not json-p) (position #\Newline output :start start))
           for count from 1
-          do ;; Both wire formats encode text and json as UTF-8 bytes.
-             (send-data-row-text stream (list (if json-p output (subseq output start end))))
+          do (funcall receive (if json-p output (subseq output start end)))
              (setf start (if end (1+ end) length))
              (when (= count limit)
                (return (values start nil)))
           finally (return (values start t)))))
+
+(defun send-explain-output (stream ast output start limit)
+  "Send up to LIMIT output rows and return the next offset and completion status."
+  (map-explain-output ast output start limit
+                      (lambda (value) (send-data-row-text stream (list value)))))
 
 (defun exec-explain (stream ast)
   (let ((description (render-explain ast)))
