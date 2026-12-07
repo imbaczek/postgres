@@ -9469,6 +9469,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      remains a separate call. See
      `/var/tmp/pg-lisp-p13-inline-canonical-row-gate.Nj4Rts/`.
 
+     A follow-up inlined the existing XID-field reader inside the
+     heap visibility callback. All 30 pairs passed exact checks.
+     Client CPU changes ranged from −2.8% to +1.0%, with ordered
+     bytea down 1.8%. Peak RSS rose 0.48–1.55 MiB in every group.
+     The trial stayed out of production. See
+     `/var/tmp/pg-lisp-p13-inline-page-visibility-word.SEjdJc/`.
+
      At `078a314dae7`, the five default client workloads passed 50
      cold pairs against C at 64 KiB and 4 MiB. Indexed ordered bytea
      used 3.10× and 3.12× C CPU. The other eight medians met the
