@@ -120,6 +120,28 @@
       (rove:ok (equalp first-values (deform-heap-tuple first columns)))
       (rove:ok (equalp second-values (deform-heap-tuple second columns)))))
 
+(rove:deftest index-key-storage-keeps-compression-boundaries
+    (let* ((column (make-pg-column :name "payload" :type :text :storage #\x))
+           (table (make-pg-class :columns (vector column)))
+           (index (make-pg-index :columns '(1)))
+           (at-target (list (make-string (- +toast-index-target+ 4) :initial-element #\x)))
+           (over-target (list (make-string (- +toast-index-target+ 3) :initial-element #\x)))
+           (short (list (make-string 128 :initial-element #\x)))
+           (inherited (vector (make-heap-compressed-varlena))))
+      (let ((key (index-storage-key index table at-target)))
+        (rove:ok (equalp key (encode-index-key at-target '(:text)))))
+      (let ((key (index-storage-key index table over-target)))
+        (rove:ok (btree-storage-key-p key))
+        (rove:ok (equalp (btree-logical-key key) (encode-index-key over-target '(:text)))))
+      (let ((key (index-storage-key index table short inherited)))
+        (rove:ok (btree-storage-key-p key))
+        (rove:ok (equalp (btree-logical-key key) (encode-index-key short '(:text)))))
+      (setf (pg-column-type column) :bytea)
+      (let* ((bytes (make-array (floor +toast-index-target+ 2)
+                                :element-type '(unsigned-byte 8) :initial-element 0))
+             (key (index-storage-key index table (list bytes))))
+        (rove:ok (equalp key (encode-index-key (list bytes) '(:bytea)))))))
+
 (rove:deftest rightmost-insert-route-preserves-btree-pages
     (call-with-wal-scan-test-files
      nil 0

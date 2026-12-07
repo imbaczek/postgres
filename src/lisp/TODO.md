@@ -13264,6 +13264,29 @@ used 1.95–3.84× C. Four of twelve workload and budget groups
 met the peak RSS target. See
 `/var/tmp/pg-lisp-p13-unique-append-edge-final-c.Xs3SFq/`.
 
+The setup profiles attributed 13% of sampled int4 and int8
+allocation to index storage-key encoding. Single-column
+uncompressed keys now return the existing encoded vector.
+For text, varchar and bytea whose encoded lengths bound the
+heap payload below the index compression target, key formation
+skips the heap layout calculation. Inherited compression and
+values above the target still follow the existing checks. See
+`/var/tmp/pg-lisp-p13-unique-append-edge-setup-profile.eDTbuO/`.
+
+The 36 P13 cold trios saved about 6.9 MiB of indexed setup
+allocation per workload and budget. Setup CPU changed by
+−10% to +5%. The largest client peak increase was 8.0 MiB in
+ordered ASCII127 at 64 KiB, where peak RSS still met the 3×
+target. The 30 P14 cold pairs saved 11–16 MiB in default-cache
+indexed int4, int8 and network INSERT, and 41.5 MiB for indexed
+ASCII127. The latter used 9% less CPU and peaked 3.1 MiB lower.
+All repeat FREEZE runs wrote zero WAL. Live checks matched C
+for short, multibyte, compressed, escaped and NULL keys before
+and after an immediate restart. See
+`/var/tmp/pg-lisp-p13-index-key-encoding-cold.JEEB5B/`,
+`/var/tmp/pg-lisp-p14-index-key-encoding-cold.T3e4Vj/`, and
+`/var/tmp/pg-lisp-p13-index-key-encoding-live.aaH4P3/`.
+
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
 and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
