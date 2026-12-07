@@ -739,7 +739,7 @@ For supported strict ordered transitions the aggregate has one input."
 
 (declaim (ftype function make-select-sort-iterator aggregate-transition-results))
 
-(defun call-with-ordered-aggregate-input (state sort function)
+(defun call-with-ordered-aggregate-input (state sort function &key reuse-consumed-items-p)
   "Open the completed sort and keep its replay resources alive for FUNCTION."
   (let* ((buffer (ordered-aggregate-transition-buffer state))
          (spool (ordered-aggregate-transition-spool state))
@@ -752,7 +752,8 @@ For supported strict ordered transitions the aggregate has one input."
            (setf ordered
                  (if buffer
                      (finish-query-sort-run-buffer buffer nil nil
-                                                   (lambda (iterator) (setf ordered iterator)))
+                                                   (lambda (iterator) (setf ordered iterator))
+                                                   reuse-consumed-items-p)
                      (progn
                        (query-row-spool-seal spool)
                        (setf store (adopt-sealed-query-row-spool spool)
@@ -979,7 +980,8 @@ For supported strict ordered transitions the aggregate has one input."
                     (step-aggregate-transition-states transition plain input 0)
                     (when distinct-slots (setf previous row)))))
               (setf (aref states index) (aref transition 0)
-                    transition nil))))
+                    transition nil)))
+          :reuse-consumed-items-p (and string-agg-p (not (getf sort :distinct-width))))
       (close-aggregate-transition-states transition))))
 
 (defun aggregate-transition-results (states descriptors &optional (seal-p t) group)

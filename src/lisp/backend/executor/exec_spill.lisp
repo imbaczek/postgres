@@ -1139,7 +1139,7 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
           (sb-sys:without-interrupts
             (multiple-value-setq (,pathname ,stream)
               (open-query-temp-output ,@(when bivalent-p (list bivalent-p))))
-             ,@(when on-open `((funcall ,on-open ,pathname))))
+            ,@(when on-open `((funcall ,on-open ,pathname))))
           ,@body)
         (lambda (,normal) (finish-query-temp-stream ,stream ,normal))))))
 
@@ -1213,7 +1213,7 @@ Adopt a simple compact address and normalize an adjustable general address."
   (make-sql-inet :address (if (typep address '(simple-array (unsigned-byte 8) (*)))
                               address
                               (make-array (length address) :element-type '(unsigned-byte 8)
-                                          :initial-contents address))
+                                                           :initial-contents address))
                  :prefix prefix))
 
 (defun query-spill-decode (value)
@@ -1553,7 +1553,7 @@ Adopt a simple compact address and normalize an adjustable general address."
                t))
             (sql-uuid
              (write-hash-spill-address-record stream pathname +hash-spill-uuid-tag+
-                                             (sql-uuid-bytes key) nil source))
+                                              (sql-uuid-bytes key) nil source))
             (pg.sql-types::sql-inet
              (multiple-value-bind (address prefix) (sql-inet-parts key)
                ;; The byte-span writer needs a simple array. The compact encoder
@@ -1805,10 +1805,11 @@ Write within [START, LIMIT) and leave the frame length relative to START."
         (subseq buffer start end))))
 
 (defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0)
-                                                       projected-key-slots projected-keys)
+                                                  projected-key-slots projected-keys reusable-vector)
   "Decode a compact frame in BUFFER spanning [START, END).
 WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode.
 A mixed terminal spool can supply masks for multiple record widths.
+REUSABLE-VECTOR and its immediate vector children belong to a consumed sort row.
 For an intermediate merge, fill PROJECTED-KEYS and return the sequence without
 materializing the other fields. Return NIL for an envelope that needs ordinary replay."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
@@ -1826,7 +1827,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                (let ((length (take-size)))
                  (when (> length (- end position)) (error "Truncated spill vector"))
                  length))
-             (take-value (&optional text-slots wire-text-p discard-p)
+             (take-value (&optional text-slots wire-text-p discard-p reuse reuse-children-p)
                (ecase (take-byte)
                  (0 nil)
                  (1 +null+)
@@ -1836,31 +1837,36 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                     (incf position 4)
                     (if (logbitp 31 value) (- value #x100000000) value)))
                  (5 (let* ((size (take-size))
-                            (last (+ position size)))
+                           (last (+ position size)))
                       (when (> last end) (error "Truncated sort spill string"))
                       (prog1 (if (and (or discard-p wire-text-p)
                                       (%utf8-span-valid-p buffer position last))
                                  (unless discard-p
                                    (query-spill-octet-field buffer position last t))
                                  (bytes->string buffer :start position :end last :compact-ascii-p t))
-                         (setf position last))))
+                        (setf position last))))
                  (6 (let* ((length (take-vector-length))
                            (text-slots (if (consp text-slots)
                                            (find length text-slots :key #'length)
                                            text-slots))
-                           (value (make-array length)))
+                           (reusing-p (and (simple-vector-p reuse) (= length (length reuse))))
+                           (reuse-elements-p (and reusing-p reuse-children-p))
+                           (value (if reusing-p reuse (make-array length))))
                       (if (and text-slots (= length (length text-slots)))
                           (dotimes (index length value)
                             (setf (svref value index)
-                                  (take-value nil (= 1 (sbit text-slots index)))))
+                                  (take-value nil (= 1 (sbit text-slots index)) nil
+                                              (when reuse-elements-p (svref value index)))))
                           (dotimes (index length value)
-                            (setf (svref value index) (take-value))))))
+                            (setf (svref value index)
+                                  (take-value nil nil nil
+                                              (when reuse-elements-p (svref value index))))))))
                  (7 (cons (take-value) (take-value)))
                  (8 (let* ((length (take-size))
                            (last (+ position length)))
                       (when (> last end) (error "Truncated sort spill bytes"))
                       (prog1 (unless discard-p
-                            (query-spill-octet-field buffer position last wire-text-p))
+                               (query-spill-octet-field buffer position last wire-text-p))
                         (setf position last))))
                  (9 (when (> (+ position 8) end) (error "Truncated sort spill bigint"))
                   (prog1 (heap-read-int8 buffer position)
@@ -1878,8 +1884,8 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                        (make-query-spill-inet (take-value) prefix)))
                  (12 (when (> (+ position +sql-uuid-size+) end)
                        (error "Truncated sort spill uuid"))
-                   (prog1 (sql-uuid-from-octets buffer position)
-                     (incf position +sql-uuid-size+))))))
+                  (prog1 (sql-uuid-from-octets buffer position)
+                    (incf position +sql-uuid-size+))))))
       (declare (inline take-byte take-size take-vector-length))
       (if projected-key-slots
           (block projected
@@ -1904,7 +1910,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                         (decf remaining)))))
                 (unless (= position end) (error "Invalid sort spill item length"))
                 (when (zerop remaining) sequence))))
-          (let ((value (take-value wire-text-slots)))
+          (let ((value (take-value wire-text-slots nil nil reusable-vector t)))
             (unless (= position end) (error "Invalid sort spill item length"))
             value)))))
 
@@ -1934,7 +1940,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
 (defun make-sort-merge-frame (capacity slots key-count)
   "Own one encoded frame and comparison item for an intermediate merge input."
   (let ((frame (%make-sort-merge-frame (make-array capacity :element-type '(unsigned-byte 8))
-                                        slots)))
+                                       slots)))
     (setf (sort-merge-frame-item frame)
           (make-query-sort-item 0 (make-array key-count) frame))
     frame))
@@ -1953,7 +1959,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
             (svref item 0) sequence)
       item)))
 
-(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame)
+(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame reusable-vector)
   "Read and account for one sort record, or return the spill EOF marker.
 MERGE-FRAME is private to one intermediate input and reused only after its item is written."
   (let ((header (read-byte stream nil nil)))
@@ -1982,7 +1988,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
            (error "Invalid sort spill frame length"))
          ;; The validated frame length already includes the header bytes.
          (prog1 (or (when frame (decode-sort-merge-frame frame size header))
-                    (decode-query-sort-spill-item buffer size wire-text-slots))
+                    (decode-query-sort-spill-item buffer size wire-text-slots 0 nil nil reusable-vector))
            (when (and *statement-resource-usage*
                       (typep stream '(or file-stream hash-spill-input)))
              (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size))))))))
@@ -2063,7 +2069,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
     (when (query-row-spool-scroll-p spool)
       ;; The ASCII footer has a fixed byte width even for multibyte row values.
       (let ((output (make-instance 'query-temp-limited-character-stream
-                                    :stream stream :pathname (query-row-spool-pathname spool))))
+                                   :stream stream :pathname (query-row-spool-pathname spool))))
         (format output "~16,'0x~%" start)))))
 
 (defun query-row-spool-spill (spool &optional write-retained)
@@ -2077,7 +2083,7 @@ both before writing can be interrupted."
   (unless (query-row-spool-output-stream spool)
     (sb-sys:without-interrupts
       (multiple-value-bind (pathname stream) (open-query-temp-output (query-row-spool-compact-p spool)
-                                                      (query-row-spool-hash-spill-p spool))
+                                                                     (query-row-spool-hash-spill-p spool))
         (setf (query-row-spool-pathname spool) pathname
               (query-row-spool-output-stream spool) stream))
       (when (query-row-spool-indexed-p spool)
@@ -2251,8 +2257,8 @@ without switching scopes. Open and write spill files under TEMP-OWNER."
             (dotimes (index count)
               (check-for-interrupts)
               (let ((row (if compact-p
-                              (read-query-sort-spill-item stream buffer)
-                              (query-spill-read-record stream))))
+                             (read-query-sort-spill-item stream buffer)
+                             (query-spill-read-record stream))))
                 (when (eq row +query-spill-eof+) (error "Query spool prefix ended early"))
                 (when (eq (funcall callback row index) :stop)
                   (return-from map-query-row-spool-prefix :stop))))))
@@ -2270,7 +2276,7 @@ without switching scopes. Open and write spill files under TEMP-OWNER."
       (let* ((compact-p (query-row-spool-compact-p spool))
              (buffer (when compact-p (make-query-sort-spill-buffer))))
         (with-query-temp-input (stream (query-row-spool-pathname spool)
-                                      compact-p (query-row-spool-hash-spill-p spool))
+                                       compact-p (query-row-spool-hash-spill-p spool))
           (loop for index from 0
                 for row = (if compact-p
                               (read-query-sort-spill-item stream buffer)

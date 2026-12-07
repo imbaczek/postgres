@@ -24,8 +24,8 @@
 (defun write-query-sort-run (items order &optional (buffer (make-query-sort-spill-buffer)))
   "Write a stable sorted run and return its path and leading fixnum bounds."
   (let ((sorted (sb-sys:with-interrupts
-                   (stable-sort items
-                                (lambda (left right) (select-sort-item-less-p left right order)))))
+                  (stable-sort items
+                               (lambda (left right) (select-sort-item-less-p left right order)))))
         (last-item nil)
         (owned nil)
         (complete nil))
@@ -33,7 +33,7 @@
       (unwind-protect
            (multiple-value-prog1
                (sb-sys:with-interrupts
-                   (with-query-temp-output (pathname output t #'register-run)
+                 (with-query-temp-output (pathname output t #'register-run)
                    (dolist (item sorted)
                      (write-query-sort-spill-item output pathname buffer item)
                      (setf last-item item))
@@ -55,10 +55,11 @@ across runs, while preserving the order of equal keys."
                   always (or (null next) (funcall less-p (third run) (second next))))
         ordered))))
 
-(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item)
+(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item reuse-consumed-items-p)
   "Pull stable sort items from runs, keeping one decoded item per input.
 Ordinary items own their payloads and share one decode buffer.
-READ-ITEM may borrow a frame until the next pull on an intermediate merge.
+READ-ITEM supplies a custom decoder for intermediate merges; it takes precedence over reuse.
+With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item.
 The iterator closes inputs at EOF and closes any active inputs on teardown.
 DELETE-RUNS-P also releases exhausted run files and removes the remaining
 runs at teardown, including after an early stop."
@@ -67,10 +68,10 @@ runs at teardown, including after an early stop."
         (buffer nil)
         (count 0)
         (initialized nil))
-    (labels ((read-next (input)
+    (labels ((read-next (input &optional consumed-item)
                (if read-item
                    (funcall read-item input buffer)
-                   (read-query-sort-spill-item input buffer)))
+                   (read-query-sort-spill-item input buffer nil nil consumed-item)))
              (less-p (left right)
                (select-sort-item-less-p (car left) (car right) order))
              (sift-down (position)
@@ -113,7 +114,7 @@ runs at teardown, including after an early stop."
              (advance ()
                (when (plusp count)
                  (let* ((entry (aref heap 0))
-                        (next (read-next (cdr entry))))
+                        (next (read-next (cdr entry) (when reuse-consumed-items-p (car entry)))))
                    (if (eq next +query-spill-eof+)
                        (progn
                          (retire-input (cdr entry))
@@ -135,10 +136,12 @@ runs at teardown, including after an early stop."
          (when delete-runs-p
            (dolist (path runs) (delete-query-temp-file path))))))))
 
-(defun make-disjoint-query-sort-iterator (runs)
-  "Pull strictly ordered runs, reclaiming each file before opening the next."
+(defun make-disjoint-query-sort-iterator (runs &optional reuse-consumed-items-p)
+  "Pull strictly ordered runs, reclaiming each file before opening the next.
+With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item."
   (let ((input nil)
         (path nil)
+        (consumed-item nil)
         (buffer (make-query-sort-spill-buffer)))
     (make-sql-iterator
      (lambda ()
@@ -148,8 +151,9 @@ runs at teardown, including after an early stop."
            (sb-sys:without-interrupts
              (setf path (first (pop runs))
                    input (open-query-temp-input path t))))
-         (let ((item (read-query-sort-spill-item input buffer)))
+         (let ((item (read-query-sort-spill-item input buffer nil nil consumed-item)))
            (unless (eq item +query-spill-eof+)
+             (when reuse-consumed-items-p (setf consumed-item item))
              (return (values item t))))
          (finish-query-temp-stream input t)
          (delete-query-temp-file path)
@@ -224,13 +228,13 @@ with an ineligible frame switches to owning reads for the rest of that run."
                runs order
                (lambda (item)
                  (let ((row (query-sort-item-row item)))
-                    (if (sort-merge-frame-p row)
-                        (let ((bytes (sort-merge-frame-bytes row)))
-                          (write-compact-sort-spill-frame output pathname bytes 0
-                                                          (compact-sort-frame-end bytes 0)))
-                        (write-query-sort-spill-item output pathname buffer item)))
+                   (if (sort-merge-frame-p row)
+                       (let ((bytes (sort-merge-frame-bytes row)))
+                         (write-compact-sort-spill-frame output pathname bytes 0
+                                                         (compact-sort-frame-end bytes 0)))
+                       (write-query-sort-spill-item output pathname buffer item)))
                  nil)
-                (make-projected-sort-merge-reader order max-item-bytes)))
+               (make-projected-sort-merge-reader order max-item-bytes)))
             pathname)))
     (dolist (path runs)
       (delete-query-temp-file path))
@@ -388,9 +392,12 @@ POLL-FIRST-P is a macro option. Omit the first poll when a preceding loop checke
 Return the permutation in INDICES or SCRATCH. The caller budgets both arrays
 and the 256-entry histogram in BUCKETS."
   (declare (type (simple-array (unsigned-byte 32) (*)) indices scratch buckets)
+           (ignorable buckets)
            (optimize (speed 3) (safety 1)))
   (let ((size (length indices))
         (input indices) (output scratch))
+    ;; SORT-KEY's expansion uses these bindings.
+    (declare (ignorable size output))
     (macrolet ((sort-key (keys reverse-p type shifts)
                  `(let ((keys (the (simple-array (signed-byte ,type) (*)) ,keys)))
                     (dolist (shift ,shifts)
@@ -400,23 +407,23 @@ and the 256-entry histogram in BUCKETS."
                         (declare (type (unsigned-byte 8) mask))
                         (fill buckets 0)
                         (do-radix-sort-positions (index size)
-                           (let* ((key (aref keys index))
-                                  (digit (logxor mask (ldb (byte 8 shift) key))))
-                             (declare (type (signed-byte ,type) key)
-                                      (type (unsigned-byte 8) digit))
-                             (incf (aref buckets digit))))
+                          (let* ((key (aref keys index))
+                                 (digit (logxor mask (ldb (byte 8 shift) key))))
+                            (declare (type (signed-byte ,type) key)
+                                     (type (unsigned-byte 8) digit))
+                            (incf (aref buckets digit))))
                         (unless (find size buckets)
                           (loop with offset fixnum = 0 for digit fixnum below 256
                                 do (incf offset (shiftf (aref buckets digit) offset)))
                           (do-radix-sort-positions (position size nil)
-                             (let* ((index (aref input position))
-                                    (key (aref keys index))
-                                    (digit (logxor mask (ldb (byte 8 shift) key))))
-                               (declare (type (unsigned-byte 32) index)
-                                        (type (signed-byte ,type) key)
-                                        (type (unsigned-byte 8) digit))
-                               (setf (aref output (aref buckets digit)) index)
-                               (incf (aref buckets digit))))
+                            (let* ((index (aref input position))
+                                   (key (aref keys index))
+                                   (digit (logxor mask (ldb (byte 8 shift) key))))
+                              (declare (type (unsigned-byte 32) index)
+                                       (type (signed-byte ,type) key)
+                                       (type (unsigned-byte 8) digit))
+                              (setf (aref output (aref buckets digit)) index)
+                              (incf (aref buckets digit))))
                           (rotatef input output)))))))
       (flet ((order (keys reverse-p)
                (etypecase keys
@@ -428,12 +435,12 @@ and the 256-entry histogram in BUCKETS."
         (order leading descending-leading-p)))
     input))
 
-(defun open-query-sort-runs (runs order memory-limit max-item-bytes publish)
+(defun open-query-sort-runs (runs order memory-limit max-item-bytes publish &optional reuse-consumed-items-p)
   "Open sorted RUNS and publish their reader before admitting interrupts."
   (let ((disjoint (disjoint-query-sort-runs runs (order-descending-p (cdar order)))))
     (if disjoint
         (sb-sys:without-interrupts
-          (let ((reader (make-disjoint-query-sort-iterator disjoint)))
+          (let ((reader (make-disjoint-query-sort-iterator disjoint reuse-consumed-items-p)))
             (funcall publish reader)
             (values reader :external-runs)))
         (let* ((paths (mapcar #'first runs))
@@ -448,7 +455,8 @@ and the 256-entry histogram in BUCKETS."
                    (loop while (> (length paths) fan-in)
                          do (setf paths (merge-query-sort-run-pass paths order fan-in #'register-run max-item-bytes)))
                    (sb-sys:without-interrupts
-                     (let ((reader (make-query-sort-merge-iterator paths order :delete-runs-p t)))
+                     (let ((reader (make-query-sort-merge-iterator paths order :delete-runs-p t
+                                                                               :reuse-consumed-items-p reuse-consumed-items-p)))
                        (funcall publish reader)
                        (setf complete t)
                        (values reader :external-merge))))
@@ -482,7 +490,7 @@ and the 256-entry histogram in BUCKETS."
                       (member type '(:int2 :int4 :int8)))
             do (return nil)
           when (eq type :int8) do (setf key-bytes 8)
-          collect (1- (second key)) into slots
+            collect (1- (second key)) into slots
           finally (return (values slots key-bytes)))))
 
 (defconstant +compact-sort-run-permutation-entry-bytes+ 8
@@ -519,7 +527,7 @@ and the 256-entry histogram in BUCKETS."
          (old (length frames))
          (available (- budget +compact-sort-run-fixed-bytes+ old
                        (* (+ (compact-sort-run-index-entry-bytes (compact-sort-run-key-bytes run))
-                              +compact-sort-run-permutation-entry-bytes+)
+                             +compact-sort-run-permutation-entry-bytes+)
                           (length (compact-sort-run-offsets run)))))
          (new (min available (max required 4096 (* 2 old)))))
     (when (>= new required)
@@ -610,7 +618,7 @@ and the 256-entry histogram in BUCKETS."
     ;; A prefix that already fills ordinary work_mem can be spilled directly.
     ;; Keep a smaller prefix in memory so fallback also works at zero quota.
     (when (and run (>= (query-sort-run-buffer-bytes buffer)
-                     (query-sort-run-buffer-memory-limit buffer)))
+                       (query-sort-run-buffer-memory-limit buffer)))
       (flush-compact-sort-run buffer))
     (setf (query-sort-run-buffer-compact-key-slots buffer) nil
           (query-sort-run-buffer-compact-run buffer) nil)
@@ -703,7 +711,7 @@ and the 256-entry histogram in BUCKETS."
         (multiple-value-bind (path start end)
             (sb-sys:allow-with-interrupts
               (write-query-sort-run (nreverse items) (query-sort-run-buffer-order buffer)
-                                     spill-buffer))
+                                    spill-buffer))
           (push (list path start end) (query-sort-run-buffer-runs buffer)))))
     (reset-query-sort-arena arena)))
 
@@ -732,7 +740,7 @@ and the 256-entry histogram in BUCKETS."
         (query-sort-run-buffer-compact-run buffer) nil
         (query-sort-run-buffer-bytes buffer) 0))
 
-(defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish)
+(defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish reuse-consumed-items-p)
   "Return the sorted iterator and method, transferring buffered items to the reader."
   (let ((order (query-sort-run-buffer-order buffer))
         (compact (query-sort-run-buffer-compact-run buffer)))
@@ -748,14 +756,14 @@ and the 256-entry histogram in BUCKETS."
     (cond
       ((query-sort-run-buffer-runs buffer)
        (flush-query-sort-run buffer arena)
-        (setf (query-sort-run-buffer-spill-buffer buffer) nil)
+       (setf (query-sort-run-buffer-spill-buffer buffer) nil)
        (flet ((handoff (reader)
                 (when publish (funcall publish reader))
                 (setf (query-sort-run-buffer-runs buffer) nil)))
          (open-query-sort-runs (reverse (query-sort-run-buffer-runs buffer)) order
                                (query-sort-run-buffer-memory-limit buffer)
                                (query-sort-run-buffer-max-item-bytes buffer)
-                               #'handoff)))
+                               #'handoff reuse-consumed-items-p)))
       (t
        (let ((items (query-sort-run-buffer-items buffer)))
          (unless top-n-p (setf items (copy-sort-run-into-arena items arena)))

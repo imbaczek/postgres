@@ -12524,6 +12524,48 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            concurrent splits, exactly-once effects and reload checks.
            Logs are under
            `/var/tmp/pg-lisp-p13-index-parking-qualified.AVTY6d/`.
+           Reusing the consumed sort envelope and its immediate
+           vectors saved about 22 MiB per 200,000 REPL decodes across
+           int4, int8, ASCII127, UTF-8 and bytea. The live trial keeps
+           a separate row for each input and only reuses it on that
+           input's next read. It enables reuse only during final
+           replay for non-DISTINCT STRING_AGG. All 42 same-image
+           50,000-row pairs matched. The three spilling interleaved
+           bytea, text and ASCII cases at 64 KiB saved 4.55–4.61 MiB
+           with median CPU changes of +1.3%, −0.2%, and −3.6%.
+           At 4 MiB, ASCII still spilled and saved 4.60 MiB of
+           allocation and peak RSS. The other interleaved cases
+           stayed within 0.03 MiB of baseline allocation. Reports
+           are under `/var/tmp/pg-lisp-p13-sort-vector-replay.Tlrflj/`.
+           An instrumented production-default run returned the
+           expected ordered bytea result with 11,983 reused decodes
+           on 12,000 rows. The DISTINCT query returned the expected
+           result and recorded zero reuse. The focused merge test
+           also checks that the two inputs maintain separate row
+           identities. Logs are under
+           `/var/tmp/pg-lisp-p13-sort-vector-replay-production.5HnRjP/`.
+           Against the unchanged build on disk, the 64 KiB
+           interleaved aggregates saved 4.55–4.63 MiB of allocation
+           and 0.69–2.55 MiB of peak RSS. CPU changed by −1.0%,
+           +1.5%, and −1.5% for bytea, text, and ASCII respectively.
+           The disk run had large CPU swings in the 4 MiB integer
+           cursor controls. Five fresh tmpfs pairs at 4 MiB put
+           cursor CPU within −3.5% to +2.6%, and non-spilling bytea
+           changed −0.3%. Spilling ASCII used 3.7% less CPU, allocated
+           4.59 MiB less, and reached a 1.69 MiB lower peak RSS.
+           All 61 pairs passed. Logs are under
+           `/var/tmp/pg-lisp-p13-sort-vector-replay-exact.vWTOBX/`
+           and `/var/tmp/pg-lisp-p13-sort-vector-replay-final.KJjOTm/`.
+           The combined unit suite and the live binary, aggregate,
+           quota, window, concurrency and restart checks passed,
+           including 1,659 paired C comparisons. Logs are under
+           `/var/tmp/pg-lisp-p13-sort-vector-wire.6IgxKp/`.
+           A fresh 50,000-row matrix against C passed all 36 pairs.
+           All twelve client CPU medians met the 3× target
+           (1.87–2.87× C). Peak RSS was 1.98–3.94× C. The ASCII127
+           cursor and ASCII127 aggregate met both targets at each
+           work_mem setting. Logs are under
+           `/var/tmp/pg-lisp-p13-sort-vector-c-paired.9GYx6P/`.
 
 ## P14 — Autovacuum
 

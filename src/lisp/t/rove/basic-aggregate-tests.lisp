@@ -577,6 +577,26 @@
                                                          (query-sort-item-row (funcall read-item second buffer)))))
                                    (finish-query-temp-stream first t)
                                    (finish-query-temp-stream second t)))
+                               (let ((reader (make-query-sort-merge-iterator
+                                              runs order :reuse-consumed-items-p t))
+                                     (first-item nil) (second-item nil))
+                                 (unwind-protect
+                                      (loop for row across rows for index from 0
+                                            do (multiple-value-bind (item present)
+                                                   (sql-iterator-next reader)
+                                                 (rove:ok present)
+                                                 (rove:ok (= index (query-sort-item-sequence item)))
+                                                 (rove:ok (equalp row (query-sort-item-row item)))
+                                                 (case index
+                                                   (0 (setf first-item (cons item (query-sort-item-row item))))
+                                                   (1 (setf second-item (cons item (query-sort-item-row item)))
+                                                    (rove:ok (not (eq (car first-item) item)))
+                                                    (rove:ok (not (eq (cdr first-item) (query-sort-item-row item)))))
+                                                   (2 (rove:ok (eq (car first-item) item))
+                                                    (rove:ok (eq (cdr first-item) (query-sort-item-row item))))
+                                                   (3 (rove:ok (eq (car second-item) item))
+                                                    (rove:ok (eq (cdr second-item) (query-sort-item-row item)))))))
+                                   (close-sql-iterator reader)))
                                (let* ((merged (merge-query-sort-runs runs order #'identity 192))
                                       (input (open-query-temp-input merged t)))
                                  (unwind-protect
