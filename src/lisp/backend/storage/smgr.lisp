@@ -383,22 +383,26 @@ The third value is the page key only when the validated read used SCRATCH."
   (declare (ignore relfilenode incarnation))
   #-linux nil)
 
+(defun smgr-deferred-prefix-header-p (page start)
+  "Check the header requirements for a deferred prefix in a bounded page image."
+  (and (<= +size-of-page-header+ (page-u16 page (+ start +pd-lower-off+)) 128)
+       (= (page-u16 page (+ start +pd-upper-off+)) +blcksz+)
+       (= (page-u16 page (+ start +pd-special-off+)) +blcksz+)))
+
 (defun smgr-deferred-prefix-size (page)
   "Recognize a heap page with reserved dead slots and an exact zero tail."
   (when (and (typep page '(simple-array (unsigned-byte 8) (*)))
-             (= (length page) +blcksz+))
-    (let ((lower (page-lower page)))
-      (when (and (<= +size-of-page-header+ lower 128)
-                 (= (page-upper page) +blcksz+)
-                 (= (page-u16 page +pd-special-off+) +blcksz+))
-        (let ((dead-p nil))
-          (do-page-items (page offnum offset flags length)
-            (case flags
-              (#.+lp-dead+ (setf dead-p t))
-              (#.+lp-unused+)
-              (otherwise (return-from smgr-deferred-prefix-size nil))))
-          (when (and dead-p (wal-page-gap-zero-p page lower +blcksz+))
-            lower))))))
+             (= (length page) +blcksz+)
+             (smgr-deferred-prefix-header-p page 0))
+    (let ((lower (page-lower page))
+          (dead-p nil))
+      (do-page-items (page offnum offset flags length)
+        (case flags
+          (#.+lp-dead+ (setf dead-p t))
+          (#.+lp-unused+)
+          (otherwise (return-from smgr-deferred-prefix-size nil))))
+      (when (and dead-p (wal-page-gap-zero-p page lower +blcksz+))
+        lower))))
 
 (defun smgr-retire-deferred-page (owner block)
   (when owner

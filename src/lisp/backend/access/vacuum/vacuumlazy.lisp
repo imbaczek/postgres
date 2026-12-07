@@ -620,6 +620,7 @@ Read ahead only within a consecutive run of affected heap blocks."
            (when *vacuum-dirty-page-watermark*
              (make-array 2 :fill-pointer 0 :initial-element nil)))
          (*wal-maintenance-page-event-pool* nil)
+         (*wal-maintenance-page-write-scratch* (list nil))
          (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
          (*vacuum-source-page* (make-page))
          (*vacuum-compare-page* (make-page))

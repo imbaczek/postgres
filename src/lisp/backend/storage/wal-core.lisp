@@ -2250,25 +2250,56 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
             ;; The dirty reference still accounts for the bytes until FIFO retirement.
             (setf (wal-dirty-reference-recyclable-p reference) nil)))))))
 
+(defvar *wal-maintenance-page-write-scratch* nil
+  "Optional scan-owned slot for lazily allocating a reusable page-write slab.")
+
+(defvar *wal-maintenance-batched-page-spool* nil
+  "Exact maintenance spool allowed to use the scan's page-write slab.")
+
+(defun wal-maintenance-run-writable-p (spans count event)
+  "Return true if this run cannot contain a page eligible for deferred TOAST write."
+  (let ((owner *smgr-deferred-write-owner*))
+    (or (null owner)
+        (not (and (= (caar spans) (smgr-deferred-page-owner-node owner))
+                  (eq (third (first spans)) :main)))
+        ;; Gap images retain the complete page header. Keep compressed images
+        ;; and existing pages that might qualify on the scalar deferral path.
+        (loop for span in spans repeat count
+              always (or (>= (second span) (smgr-deferred-page-owner-blocks owner))
+                         (and (null (seventh span))
+                              (not (smgr-deferred-prefix-header-p event (fourth span)))))))))
+
 (defun wal-primary-apply-page-spool (spool &key split-p fault-on-first-write receipt-source cache-pages)
-  "Apply validated page spans, preserving the batch's split fault point."
+  "Apply validated page spans, preserving the batch's split fault point.
+Default maintenance runs amortize slab filling over at least four pages.
+The explicit batching flag retains its existing short-run and deferral policy."
   (when cache-pages (assert (sb-thread:holding-mutex-p *wal-lock*)))
-  (let ((page nil)
-        (slab nil)
-        (paused nil)
-        (*smgr-deferred-write-owner*
-          (when (and *wal-deferred-page-spool* (eq spool *wal-deferred-page-spool*)
-                     (not split-p) *wal-deferred-toast-owner*
-                     (eq *wal-storage-incarnation*
-                         (smgr-deferred-page-owner-incarnation *wal-deferred-toast-owner*)))
-            *wal-deferred-toast-owner*))
-        (batch-p (and *wal-batch-page-writes-p* (not (and split-p fault-on-first-write)))))
+  (let* ((page nil)
+         (maintenance-scratch (when (eq spool *wal-maintenance-batched-page-spool*)
+                                *wal-maintenance-page-write-scratch*))
+         (slab (car maintenance-scratch))
+         (paused nil)
+         (*smgr-deferred-write-owner*
+           (when (and *wal-deferred-page-spool* (eq spool *wal-deferred-page-spool*)
+                      (not split-p) *wal-deferred-toast-owner*
+                      (eq *wal-storage-incarnation*
+                          (smgr-deferred-page-owner-incarnation *wal-deferred-toast-owner*)))
+             *wal-deferred-toast-owner*))
+         (batch-p (and (or *wal-batch-page-writes-p* maintenance-scratch)
+                       (not (and split-p fault-on-first-write)))))
     (flet ((apply-record (spans event)
              (when (and spans (null page))
                (setf page (make-page)))
              (loop with pending = spans
                    while pending
-                   do (let ((count (if batch-p (wal-primary-page-span-run-length pending) 1)))
+                   do (let ((count (if batch-p
+                                       (let ((run (wal-primary-page-span-run-length pending)))
+                                         (if (or *wal-batch-page-writes-p*
+                                                 (and (>= run 4)
+                                                      (wal-maintenance-run-writable-p pending run event)))
+                                             run
+                                             1))
+                                       1)))
                         (if (> count 1)
                             (let ((offsets
                                     (when (and *port-positional-relation-io-p*
@@ -2284,7 +2315,9 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
                                   (progn
                                     (unless slab
                                       (setf slab (make-array (* +wal-page-write-run-limit+ +blcksz+)
-                                                             :element-type '(unsigned-byte 8))))
+                                                             :element-type '(unsigned-byte 8)))
+                                      (when maintenance-scratch
+                                        (setf (car maintenance-scratch) slab)))
                                     (wal-write-primary-page-span-run slab page event pending count))))
                             (destructuring-bind (relfilenode block fork &rest fields) (first pending)
                               (declare (ignore fields))

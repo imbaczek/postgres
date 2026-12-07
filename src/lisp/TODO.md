@@ -13787,6 +13787,43 @@ instrumentation and nested timings. The alternating random bytea,
 indexed int4 and indexed ASCII127 controls also passed. See
 `/var/tmp/pg-lisp-p14-reap-current-phase-cpu-census.YPU1A6/`.
 
+The WAL run census found up to 22,746 avoidable write calls on
+alternating external text in runs of four or more adjacent page images.
+Nearly every page in those runs used the compact gap encoding. A
+prototype that reconstructed gap images directly into the run buffer
+had no consistent CPU benefit over the existing run writer. A second
+prototype skipped every spool with a deferred TOAST owner and saved
+only 346 write calls on that workload. The accepted path reuses one
+lazy slab per heap scan, scopes default batching to its exact
+maintenance spool, and retains per-page processing when any page in
+the run might qualify for TOAST deferral. It shares the header
+requirements with the scalar deferral path. See
+`/var/tmp/pg-lisp-p14-wal-apply-run-census.qGmDSQ/`,
+`/var/tmp/pg-lisp-p14-wal-apply-direct-gap-ab.GO1tCo/`, and
+`/var/tmp/pg-lisp-p14-wal-apply-owner-guarded-ab.9Knh2h/`.
+
+The saved image used 1,863 write calls for alternating text on tmpfs,
+down from 24,879, with unchanged read calls and WAL volume. First
+FREEZE allocated 1.48 MiB less, and combined FREEZE and CHECKPOINT
+cluster CPU fell 2.8% in the paired median to 3.77× C. The smaller
+regular-filesystem alternating-text case saved 17,255 write calls
+and 1.05 MiB of allocation. Its single paired CPU result was 0.6%
+lower and 3.57× C. All 20 tmpfs and 10 regular-filesystem trios
+passed survivor and index checks. Read counts and Lisp first-pass
+WAL matched in all cases. Every Lisp repeat FREEZE wrote zero WAL.
+Write calls fell across both layouts of text, random bytea, indexed
+int4, indexed int8 and indexed ASCII127 on both devices. Paired CPU
+medians changed by −12.4% to +2.6% on tmpfs, and the single disk
+samples changed by −8.0% to +11.9%.
+The Rove fixture checks a mixed four-page run with both physically
+written and deferred pages, then checks reuse of the slab across
+two physical runs. All 2,212 Rove tests passed. Scheduler, deferred
+TOAST crash recovery, standby promotion, WAL crash recovery and
+reloptions reload passed. See
+`/var/tmp/pg-lisp-p14-wal-apply-exact-ab.fg0HlI/`,
+`/var/tmp/pg-lisp-p14-wal-apply-exact-disk-ab.BGeu44/`, and
+`/var/tmp/pg-lisp-p14-wal-apply-defer-aware-functional.Sfuds8/`.
+
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
