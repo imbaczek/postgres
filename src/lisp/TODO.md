@@ -2479,7 +2479,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     unused `1/0` argument, while a missing relation still reports
     42P01. Option validation still follows the ordinary parser's
     timing, so TIMING without ANALYZE can report 22023 before the
-    volatility check. See
+    volatility check. A SQL replacement of a bootstrap routine can
+    also still fold an argument during SELECT analysis before that
+    check. See
     `/var/tmp/pg-lisp-p12-return-query-explain-precedence.SYubIh/`.
     Twelve cold pairs returned 2,000 exact binary rows per query.
     Static TimeZone and work_mem used 3.85× and 3.40× C CPU.
@@ -8510,6 +8512,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   seven expected diagnostics. Extended wire, DML restart, portal
   lifecycle, windows and transactional catalog checks also passed.
   Reports are under `/var/tmp/pg-lisp-p12-p14-current-interop.AdhW5m/`.
+  The local workflow passed again after the procedural EXPLAIN
+  changes. Each engine passed 189 psql 20 scenarios and 182 psql 16
+  scenarios plus seven matching diagnostics. Extended wire, DML and
+  restart, portal lifecycle, windows, transactional catalog, and the
+  paired segmented and unsigned index VACUUM checks passed.
+  Reports are under
+  `/var/tmp/pg-lisp-p13-post-return-explain-client-parity.7pbucC/`
+  and `/var/tmp/pg-lisp-p13-post-return-explain-workflow.jkZJ8j/`.
   The current image passed required local parity again. Both engines
   passed 189 scenarios with psql 20devel and 182 scenarios with seven
   expected diagnostics with psql 16. The tracked workflow is absent
