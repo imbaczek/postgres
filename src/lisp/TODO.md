@@ -10064,6 +10064,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   expected diagnostics. The owned startup-timeout scenario
   was deferred in both runs. Logs are under
   `/var/tmp/pg-lisp-p13-heap-layout-client-matrix.sHQxXb/`.
+  The saved image at `566bbe1cdf1`, after the indexed INSERT changes,
+  reproduced those results with psycopg2 2.9.11 and psycopg 3.2.9.
+  The same image passed the local extended-protocol, DML and
+  RETURNING, portal lifecycle, window spill, and transactional catalog
+  checks. The segmented text, segmented bytea, and unsigned index
+  VACUUM comparisons passed with zero Lisp repeat FREEZE WAL. The
+  pg-are ASDF suite also passed. See the matrix and workflow logs in
+  `/var/tmp/pg-lisp-p13-current-client-parity.Yr9js3/` and
+  `/var/tmp/pg-lisp-p13-current-workflow.9D8ebV/`.
   A separate REPL trial reused up to 64 assignment vectors within
   generated INSERT SELECT batches. The 150-row rejection fixture
   preserved order and values, including all 86 retained scalar
@@ -12888,6 +12897,20 @@ met both 3× targets. Indexed alternating ASCII127 used 3.84× C CPU and
 3.35× C peak RSS, and alternating external text used 3.95× C CPU and
 1.14× C peak RSS. See
 `/var/tmp/pg-lisp-p14-current-after-insert-c.9DbnxI/`.
+
+A same-image VACUUM trial used pinned x86-64 reads for validated
+singleton leaf items. Rebuilt leaf bytes or SQLSTATE matched in 3,248
+plain, posting, adjustable-vector and malformed-page comparisons.
+Another 130 key widths matched with maximum-width encoded TIDs.
+Isolated leaf-scan CPU fell by about 55% for 4-, 8-, 16- and 127-byte
+keys. All 28 end-to-end pairs passed, with zero repeat FREEZE WAL.
+Combined VACUUM FREEZE and CHECKPOINT CPU changed by −6% and +3%
+for the two int4 layouts, −2% and −1% for int8, and +17% and +2%
+for indexed ASCII127. Peak RSS for indexed ASCII127 rose by about
+10 and 15 MiB. The native scan stayed out of production. A separate
+REPL-only survivor-copy trial produced equal leaf bytes and lowered
+isolated copy CPU by roughly 12–15% in the narrow cases. See
+`/var/tmp/pg-lisp-p14-vacuum-pinned-leaf-ab.uBC8Bm/`.
 
 After index WAL batching, twelve single-pair ordinary VACUUM profiles
 passed survivor checks on tmpfs. The indexed and ASCII127 cases used
