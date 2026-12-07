@@ -289,7 +289,7 @@
                  (when (and routine (eql (pg-routine-oid routine) (getf (cdddr node) :routine-oid)))
                    (multiple-value-bind (admitted-p unused identity-p expression)
                        (portal-inline-sql-routine-p routine (third node)
-                                                   (getf (cdddr node) :routine-input-collation))
+                                                    (getf (cdddr node) :routine-input-collation))
                      (when admitted-p
                        (setf (getf (cdddr node) :portal-inline-routine) routine)
                        (when (and (zerop unused) (consp (third node)) (null (rest (third node))))
@@ -361,18 +361,24 @@ for an extended-protocol portal and validate its result against Parse."
 (defvar *backend-select-data-row-buffers* (make-hash-table :test #'eq :weakness :key :synchronized t)
   "Reusable DataRow scratch keyed by backend without changing the live backend layout.")
 
-(defun extended-data-row-buffer ()
-  (or (and *backend* (gethash *backend* *backend-select-data-row-buffers*))
-      (let ((buffer (make-array +select-data-row-buffer-size+
-                                :element-type '(unsigned-byte 8))))
-        (when *backend*
-          (setf (gethash *backend* *backend-select-data-row-buffers*) buffer))
-        buffer)))
+(defvar *extended-data-row-buffer-in-use-p* nil
+  "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
 
-(defun extended-send-batched-fetch (stream iterator targets &optional packed-rows)
-  "Send a materialized FETCH, writing runs of complete small frames together.
+(defun extended-data-row-buffer ()
+  (let ((backend (unless *extended-data-row-buffer-in-use-p* *backend*)))
+    (or (and backend (gethash backend *backend-select-data-row-buffers*))
+        (let ((buffer (make-array +select-data-row-buffer-size+
+                                  :element-type '(unsigned-byte 8))))
+          (when backend
+            (setf (gethash backend *backend-select-data-row-buffers*) buffer))
+          buffer))))
+
+(defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
+  "Send an unbounded result, writing runs of complete small frames together.
 PACKED-ROWS is the SQL row count when the spool also holds encoded runs."
-  (let ((buffer nil) (used 0) (count 0))
+  (let ((buffer nil) (used 0) (count 0)
+                     (outer-before-message *before-frontend-message*)
+                     (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
     (labels ((drain (flush-p)
                ;; A failed write closes the stream. Never retry a partially sent run.
                (sb-sys:without-interrupts
@@ -382,60 +388,67 @@ PACKED-ROWS is the SQL row count when the spool also holds encoded runs."
                      (write-select-data-row-buffer stream buffer end flush-p)))))
              (emit (row)
                (check-select-data-row-layout row targets)
-               (unless buffer (setf buffer (extended-data-row-buffer)))
+               (unless buffer
+                 (setf buffer (extended-data-row-buffer)
+                       *extended-data-row-buffer-in-use-p* t))
                (let ((end (encode-small-select-data-row row targets buffer used)))
                  (when (and (null end) (plusp used))
                    (drain nil)
                    (setf end (encode-small-select-data-row row targets buffer)))
                  (if end
                      (setf used end)
-                     (send-select-data-row stream row targets nil)))))
-      (unwind-protect
-           (loop
-             (multiple-value-bind (row present) (sql-iterator-next iterator)
-               (unless present
-                 (when (or buffer packed-rows) (drain t))
-                 (return (values (or packed-rows count) t)))
-               (cond
-                 ((and packed-rows (typep row 'simple-vector)
-                       (= (length row) 2) (eq t (svref row 1)))
-                  (let ((octets (svref row 0)))
-                    (check-type octets (vector (unsigned-byte 8)))
-                    (when (plusp used) (drain nil))
-                    ;; A spilled run may borrow the reader's frame buffer.
-                    (write-select-data-row-buffer stream octets (length octets) nil)))
-                 (t
-                  (let ((*select-toast-demand* nil)
-                        (*select-toast-slice-plan* nil)
-                        (*toast-slice-current* nil))
-                    (if (zerop count)
-                        (send-select-data-row stream row targets)
-                        (emit row)))))
-               (incf count)))
-        ;; Match stream-buffered delivery if a later row fails to decode.
-        (when (plusp used) (drain nil))))))
+                     (send-select-data-row stream row targets nil))))
+             (before-message (destination)
+               (when outer-before-message (funcall outer-before-message destination))
+               (when (and (eq stream destination) (plusp used)) (drain nil))))
+      (declare (dynamic-extent #'before-message))
+      (when outer-before-message (funcall outer-before-message stream))
+      (let ((*before-frontend-message* #'before-message))
+        (unwind-protect
+             (loop
+               (multiple-value-bind (row present) (sql-iterator-next iterator)
+                 (unless present
+                   (when (or buffer packed-rows) (drain t))
+                   (return (values (or packed-rows count) t)))
+                 (cond
+                   ((and packed-rows (typep row 'simple-vector)
+                         (= (length row) 2) (eq t (svref row 1)))
+                    (let ((octets (svref row 0)))
+                      (check-type octets (vector (unsigned-byte 8)))
+                      (when (plusp used) (drain nil))
+                      ;; A spilled run may borrow the reader's frame buffer.
+                      (write-select-data-row-buffer stream octets (length octets) nil)))
+                   (t
+                    (let ((values (if values-only-p row (car row))))
+                      (when row-receiver (funcall row-receiver values))
+                      (let ((*select-toast-demand* nil)
+                            (*select-toast-slice-plan* nil)
+                            (*toast-slice-current* nil))
+                        (if (zerop count)
+                            (send-select-data-row stream values targets)
+                            (emit values))))))
+                 (incf count)))
+          ;; Match stream-buffered delivery if a later row fails to decode.
+          (when (plusp used) (drain nil)))))))
 
 (defun extended-send-portal-rows (stream iterator targets limit &key values-only-p batch-p row-receiver)
+  (when (and stream batch-p (<= limit 0))
+    (return-from extended-send-portal-rows
+      (extended-send-batched-rows stream iterator targets
+                                  :values-only-p values-only-p :row-receiver row-receiver)))
   ;; Observe EOF only through a pull allowed by LIMIT, even for a sealed store.
-  (let ((count 0)
-        (frame-buffer nil))
+  (let ((count 0))
     (loop while (or (<= limit 0) (< count limit))
           do (multiple-value-bind (row present) (sql-iterator-next iterator)
                (unless present
-                 (when (and stream batch-p (> count 1))
-                   (write-select-data-row-buffer stream nil 0 t))
                  (return-from extended-send-portal-rows (values count t)))
-               (when (and stream batch-p (= count 1))
-                 ;; The writer consumes each frame synchronously before the next row.
-                 (setf frame-buffer (extended-data-row-buffer)))
                (let ((values (if values-only-p row (car row))))
                  (when row-receiver (funcall row-receiver values))
                  (when stream
                    (let ((*select-toast-demand* nil)
                          (*select-toast-slice-plan* nil)
                          (*toast-slice-current* nil))
-                     (send-select-data-row stream values targets
-                                           (or (not batch-p) (zerop count)) frame-buffer))))
+                     (send-select-data-row stream values targets))))
                (incf count)))
     (values count nil)))
 
@@ -653,7 +666,7 @@ On completion or error, close the iterators while those leases are still held."
              (progn
                (setf (query-execution-owner-binding owner '*select-result-formats*) formats)
                (multiple-value-bind (rows at-end)
-                    (run-select-portal stream portal limit row-receiver finish-receiver)
+                   (run-select-portal stream portal limit row-receiver finish-receiver)
                  (setf (extended-portal-cursor-on-row-p portal) (and (plusp rows) (not at-end)))
                  (unless (or (extended-portal-scroll-spool portal) already-at-end)
                    (incf (extended-portal-cursor-position portal) (+ rows (if at-end 1 0))))
@@ -775,8 +788,8 @@ On completion or error, close the iterators while those leases are still held."
                   (if (cached-cursor-on-row-p portal) 1 0)
                   (handler-case
                       (multiple-value-prog1
-                           (run-scroll-cursor-fetch (unless move-p stream) portal direction count formats row-receiver)
-                         (when finish-receiver (funcall finish-receiver)))
+                          (run-scroll-cursor-fetch (unless move-p stream) portal direction count formats row-receiver)
+                        (when finish-receiver (funcall finish-receiver)))
                     (error (condition)
                       (mark-sql-cursor-failed portal)
                       (error condition))))))
@@ -809,7 +822,7 @@ On completion or error, close the iterators while those leases are still held."
                          (if (extended-portal-cursor-on-row-p portal) 1 0)
                          (run-sql-cursor-slice (unless move-p stream) portal
                                                (if (eq count :all) 0 count) formats
-                                                row-receiver finish-receiver))))
+                                               row-receiver finish-receiver))))
       (when stream
         (send-command-complete stream (format nil "~a ~d" (if move-p "MOVE" "FETCH") delivered)))
       delivered)))
@@ -1019,13 +1032,13 @@ Send its row description before execution and close it before reporting completi
 (defun materialize-holdable-cursor (portal execution)
   "Retain all scrollable rows or only unread forward rows before releasing the live SELECT."
   (let* ((owner (make-extended-portal-execution-owner portal :suppress-datum-origins t))
-        (source (extended-portal-scroll-spool portal))
-        (position (extended-portal-cursor-position portal))
-        (row-offset (if (extended-portal-scroll-p portal) 0
-                        (- position (if (extended-select-execution-at-end-p execution) 1 0))))
-        (source-owner (extended-select-execution-owner execution))
-        (targets (extended-select-execution-targets execution))
-        (spool nil) (temp-owner nil))
+         (source (extended-portal-scroll-spool portal))
+         (position (extended-portal-cursor-position portal))
+         (row-offset (if (extended-portal-scroll-p portal) 0
+                         (- position (if (extended-select-execution-at-end-p execution) 1 0))))
+         (source-owner (extended-select-execution-owner execution))
+         (targets (extended-select-execution-targets execution))
+         (spool nil) (temp-owner nil))
     (setf (extended-portal-hold-owner portal) owner)
     (call-with-query-execution-owner
      owner
@@ -1237,8 +1250,8 @@ Send its row description before execution and close it before reporting completi
      (extended-select-result-columns (getf ast :query) register-p)
      nil)
     (:call
-      (mapcar #'target->result-column
-              (procedure-result-targets (getf (cdddr (or bound-call (prepare-call-statement ast))) :fields))))
+     (mapcar #'target->result-column
+             (procedure-result-targets (getf (cdddr (or bound-call (prepare-call-statement ast))) :fields))))
     ((:do :move-cursor :deallocate :set :reset) nil)
     (:copy-from (copy-from-target ast) nil)
     (otherwise
@@ -1351,7 +1364,7 @@ Send its row description before execution and close it before reporting completi
                (prog1 (sql-bytea-to-integer (if (and (zerop offset) (= end size))
                                                 bytes
                                                 (subseq bytes offset end))
-                                             integer-type)
+                                            integer-type)
                  (setf offset end)))))
       (let* ((value (read-field (if (eq type :date) :int4 :int8)))
              (result
@@ -1527,7 +1540,7 @@ so it cannot identify the invalid span in a Bind field."
 (defun decode-extended-parameter-text (bytes start end)
   "Decode a UTF-8 Bind field, rejecting malformed sequences and embedded NULs."
   (let ((text (handler-case (sb-ext:octets-to-string bytes :start start :end end
-                                                       :external-format :utf-8)
+                                                           :external-format :utf-8)
                 (sb-int:character-decoding-error ()
                   (invalid-extended-utf8-input bytes start end)))))
     (when (position (code-char 0) text)
@@ -1606,9 +1619,9 @@ so it cannot identify the invalid span in a Bind field."
       (loop for column in columns for index from 0
             for format = (case (length formats) (0 0) (1 (first formats)) (otherwise (aref format-vector index)))
             do (unless (or (= format 0) (and (= format 1)
-                                 (let ((type (extended-type-from-oid (result-column-type-oid column))))
-                                   ;; C resolves the scalar ACL sender when the first row is emitted.
-                                   (or (eq type :aclitem) (extended-binary-output-type-p type)))))
+                                             (let ((type (extended-type-from-oid (result-column-type-oid column))))
+                                               ;; C resolves the scalar ACL sender when the first row is emitted.
+                                               (or (eq type :aclitem) (extended-binary-output-type-p type)))))
                  (ereport "0A000" "unsupported binary result format"))
                (setf (aref result index) format
                      (result-column-format column) format))
@@ -1906,11 +1919,11 @@ so it cannot identify the invalid span in a Bind field."
 (defun spool-extended-fetch-rows (portal ast cursor spool targets pack-p)
   "Materialize FETCH under the cursor owner and return the SQL row count for a packed spill."
   (let ((frames nil) (packet nil) (view nil) (emitted-packet-p nil)
-        (formats (extended-portal-result-formats portal))
-        (field-type (getf (first targets) :type))
-        (rows 0) (used 0)
-        (*extended-fetch-portal* portal)
-        (temp-owner *query-temp-cleanup-owner*))
+                     (formats (extended-portal-result-formats portal))
+                     (field-type (getf (first targets) :type))
+                     (rows 0) (used 0)
+                     (*extended-fetch-portal* portal)
+                     (temp-owner *query-temp-cleanup-owner*))
     (labels ((append-row (row)
                ;; Spill I/O belongs to FETCH, even while the cursor produces rows.
                (query-row-spool-append spool row #'query-row-spool-spill temp-owner))
@@ -1950,7 +1963,7 @@ so it cannot identify the invalid span in a Bind field."
                ;; A finite quota must see the ordinary spill byte accounting.
                (query-row-spool-spill
                 spool (when (and (not (effective-query-temp-file-limit *backend*))
-                                (packed-fetch-source-p cursor))
+                                 (packed-fetch-source-p cursor))
                         #'pack-prefix)))
              (receive (row)
                (if frames
@@ -2023,7 +2036,7 @@ so it cannot identify the invalid span in a Bind field."
                      (let ((iterator (extended-portal-fetch-iterator portal))
                            (targets (extended-portal-fetch-targets portal)))
                        (if (and stream (zerop limit))
-                           (extended-send-batched-fetch stream iterator targets packed-rows)
+                           (extended-send-batched-rows stream iterator targets :packed-rows packed-rows)
                            (extended-send-portal-rows stream iterator targets limit :values-only-p t)))))
                   (values 0 t))
             (if at-end
@@ -2130,58 +2143,58 @@ so it cannot identify the invalid span in a Bind field."
         (setf (extended-query-state-implicit-p state) t))
       (let* ((*procedural-wire-portal* (unless (extended-query-state-executed-in-cycle-p state) portal))
              (completed
-              (cond
-                ((extended-portal-select-p portal)
-                 (execute-select-portal stream portal limit))
-                ((eq :fetch-cursor (getf (extended-statement-ast (extended-portal-statement portal)) :type))
-                 (execute-extended-fetch stream portal
-                                         (extended-statement-ast (extended-portal-statement portal)) limit))
-                ((eq :show (getf (extended-statement-ast (extended-portal-statement portal)) :type))
-                 (execute-extended-show stream portal limit))
-                ((eq :explain (getf (extended-statement-ast (extended-portal-statement portal)) :type))
-                 (handler-case (execute-extended-explain stream portal limit)
-                   (error (condition)
-                     (setf (extended-portal-explain-failed-p portal) t
-                           (extended-portal-explain-output portal) nil)
-                     (error condition))))
-                ((eq :call (getf (extended-statement-ast (extended-portal-statement portal)) :type))
+               (cond
+                 ((extended-portal-select-p portal)
+                  (execute-select-portal stream portal limit))
+                 ((eq :fetch-cursor (getf (extended-statement-ast (extended-portal-statement portal)) :type))
+                  (execute-extended-fetch stream portal
+                                          (extended-statement-ast (extended-portal-statement portal)) limit))
+                 ((eq :show (getf (extended-statement-ast (extended-portal-statement portal)) :type))
+                  (execute-extended-show stream portal limit))
+                 ((eq :explain (getf (extended-statement-ast (extended-portal-statement portal)) :type))
+                  (handler-case (execute-extended-explain stream portal limit)
+                    (error (condition)
+                      (setf (extended-portal-explain-failed-p portal) t
+                            (extended-portal-explain-output portal) nil)
+                      (error condition))))
+                 ((eq :call (getf (extended-statement-ast (extended-portal-statement portal)) :type))
                   (handler-case (execute-extended-call stream portal name limit)
                     (error (condition)
                       (setf (extended-portal-call-failed-p portal) t)
                       (error condition))))
                  ((extended-portal-returns-rows-p portal)
                   (extended-execute-dml-portal stream portal limit))
-                (t
-                 (when (extended-portal-executed-p portal)
-                   (ereport "55000" "portal already executed"))
-                 (let* ((statement (extended-portal-statement portal))
-                        (ast (extended-statement-ast statement))
-                        (*statement-command-start-advance-p* nil))
-                   (if (or (extended-catalog-ddl-p ast)
-                           (member (getf ast :type) '(:do :copy-from :declare-cursor
-                                                     :move-cursor :deallocate :set :reset)))
-                       (let ((*query-parameter-types* (extended-statement-types statement))
-                             (*query-parameter-values* (extended-portal-values portal))
-                             (*prepared-coercions* (extended-statement-coercions statement))
-                             (*record-prepared-coercions-p* nil)
-                             (*prepared-routine-bindings*
-                               (when (eq (getf ast :type) :declare-cursor)
-                                 (extended-statement-routine-bindings statement))))
-                         (prog1 (execute-statement stream ast
-                                                   :require-staged-ddl-p (extended-catalog-ddl-p ast))
-                           (when *prepared-routine-bindings*
-                             (publish-extended-prepared-analysis statement))))
-                       (let ((execution (extended-dml-execution-for portal)))
-                         (unless execution
-                           (ereport "55000" "portal has no initialized DML execution"))
-                         (call-with-query-execution-owner
-                          (extended-dml-execution-owner execution)
-                          (lambda ()
-                            (let ((*dml-bound-preparation*
-                                    (cons ast (extended-dml-execution-prepared execution))))
-                              (call-with-extended-dml-observation
-                               execution (lambda () (execute-statement stream ast)))))))))
-                 t))))
+                 (t
+                  (when (extended-portal-executed-p portal)
+                    (ereport "55000" "portal already executed"))
+                  (let* ((statement (extended-portal-statement portal))
+                         (ast (extended-statement-ast statement))
+                         (*statement-command-start-advance-p* nil))
+                    (if (or (extended-catalog-ddl-p ast)
+                            (member (getf ast :type) '(:do :copy-from :declare-cursor
+                                                       :move-cursor :deallocate :set :reset)))
+                        (let ((*query-parameter-types* (extended-statement-types statement))
+                              (*query-parameter-values* (extended-portal-values portal))
+                              (*prepared-coercions* (extended-statement-coercions statement))
+                              (*record-prepared-coercions-p* nil)
+                              (*prepared-routine-bindings*
+                                (when (eq (getf ast :type) :declare-cursor)
+                                  (extended-statement-routine-bindings statement))))
+                          (prog1 (execute-statement stream ast
+                                                    :require-staged-ddl-p (extended-catalog-ddl-p ast))
+                            (when *prepared-routine-bindings*
+                              (publish-extended-prepared-analysis statement))))
+                        (let ((execution (extended-dml-execution-for portal)))
+                          (unless execution
+                            (ereport "55000" "portal has no initialized DML execution"))
+                          (call-with-query-execution-owner
+                           (extended-dml-execution-owner execution)
+                           (lambda ()
+                             (let ((*dml-bound-preparation*
+                                     (cons ast (extended-dml-execution-prepared execution))))
+                               (call-with-extended-dml-observation
+                                execution (lambda () (execute-statement stream ast)))))))))
+                  t))))
         (setf (extended-portal-executed-p portal) t
               (extended-query-state-executed-in-cycle-p state) t)
         (when completed
@@ -2208,7 +2221,7 @@ so it cannot identify the invalid span in a Bind field."
                  (when (extended-statement-returns-rows-p statement)
                    (let ((*query-parameter-types* (extended-statement-types statement))
                          (*prepared-coercions* (extended-statement-coercions statement))
-                          (*record-prepared-coercions-p* nil)
+                         (*record-prepared-coercions-p* nil)
                          (*prepared-routine-bindings* (extended-statement-routine-bindings statement)))
                      (multiple-value-prog1
                          (values (extended-check-result-signature

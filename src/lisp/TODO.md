@@ -8996,6 +8996,25 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+    Unbounded SELECT now shares the materialized FETCH DataRow batch
+    writer. It flushes the first row as before and drains pending
+    frames before protocol notices and other messages on the same
+    connection. Nested encoders use separate scratch when the outer
+    batch owns the backend buffer. Rove checks frame ordering through
+    a nested scratch use, a notice, a 70,000-byte streaming row, and a
+    late producer error. Binary output, spill/quota cleanup, and
+    suspended portal lifecycle checks pass. See
+    `/var/tmp/pg-lisp-p12-select-datarow-p13-final.U3we9H/`.
+    In the P12 fixed-record profile, wire delivery accounted for
+    19.7–38.9% of CPU samples across int4, int8, ASCII127 and bytea127.
+    Batching used 7.1–15.4% less median paired CPU in 96 same-image
+    comparisons at 20,000 rows, with allocation effectively flat.
+    See `/var/tmp/pg-lisp-p12-return-query-current-profile.pLMVIF/`
+    and `/var/tmp/pg-lisp-p12-select-datarow-batch-warm.ox85YH/`.
+    The final 24 pinned cold trios reduced CPU by 2.0–10.2% and
+    peak RSS by 0.16–0.35 MiB across all eight P12 cases. CPU was
+    3.004–5.46× C and peak RSS was 3.69–4.28× C. See
+    `/var/tmp/pg-lisp-p12-select-datarow-batch-final-cold.B87UCX/`.
     In the 36 fresh comparisons from the small B-tree key encoding build,
     all twelve client CPU medians met 3× C and the four ASCII127 groups
     also met peak RSS. The other eight groups had median RSS budgets of

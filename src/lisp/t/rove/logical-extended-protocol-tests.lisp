@@ -585,6 +585,49 @@
       (rove:ok (null (encode-small-select-data-row values targets buffer 42)))
       (rove:ok (equalp (subseq buffer 0 42) (concatenate 'vector single single)))))
 
+(rove:deftest select-row-batch-preserves-frames-across-nested-scratch-and-error
+    (let* ((*backend* (make-backend))
+           (*select-result-formats* #(1 0))
+           (targets '((:type :int4) (:type :varchar)))
+           (rows (vector #(1 "first") #(2 "pending") #(3 "after notice")
+                         (vector 4 (make-string 70000 :initial-element #\x))
+                         #(5 "before error")))
+           (next 0)
+           (path (merge-pathnames
+                  (format nil "pg-select-row-batch-~d-~d" (sb-posix:getpid) (random 1000000))
+                  (uiop:temporary-directory)))
+           (wire-error "test producer stopped"))
+      (unwind-protect
+           (progn
+             (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+               (let ((iterator
+                       (make-sql-iterator
+                        (lambda ()
+                          (when (= next 2)
+                            (fill (extended-data-row-buffer) #xee)
+                            (send-notice out "test notice" "WARNING"))
+                          (when (= next (length rows)) (error "~a" wire-error))
+                          (values (aref rows (prog1 next (incf next))) t)))))
+                 (handler-case
+                     (progn (extended-send-portal-rows out iterator targets 0
+                                                       :values-only-p t :batch-p t)
+                            (rove:ok nil))
+                   (error (condition)
+                     (rove:ok (string= wire-error (princ-to-string condition)))))))
+             (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+               (loop for row across rows
+                     for value = (aref row 1)
+                     for index from 0
+                     do (when (= index 2)
+                          (rove:ok (= (read-message-frame in) (char-code #\N))))
+                        (multiple-value-bind (tag length payload) (read-message-frame in)
+                          (rove:ok (= tag (char-code #\D)))
+                          (rove:ok (= (bytes-to-u32 length 0) (+ 18 (length value))))
+                          (rove:ok (= (bytes-to-u32 payload 6) (aref row 0)))
+                          (rove:ok (string= value (bytes->string payload :start 14)))))
+               (rove:ok (not (read-byte in nil nil)))))
+        (when (probe-file path) (delete-file path)))))
+
 (rove:deftest select-row-ascii-prefix-and-utf8-fallback
     (let* ((*select-result-formats* #(0 1))
            (values (vector (coerce "abc" 'simple-base-string) "abcé"))

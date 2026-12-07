@@ -221,10 +221,15 @@ Production callers run this inside the live-operation gate."
 
 (declaim (ftype (function (t) t) backend-frontend-output-suppressed-p))
 
+(defvar *before-frontend-message* nil
+  "Drain pending output for the destination stream before writing a protocol frame.")
+
 (defun write-message (stream type payload)
   "Write a frame to the frontend unless this backend has suppressed output."
   (when (backend-frontend-output-suppressed-p stream)
     (return-from write-message nil))
+  (when *before-frontend-message*
+    (funcall *before-frontend-message* stream))
   (write-byte (char-code type) stream)
   (write-sequence (u32-to-bytes (+ 4 (length payload))) stream)
   (write-sequence payload stream)
