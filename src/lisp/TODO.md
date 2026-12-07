@@ -2633,6 +2633,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     rows retained in memory. Once the compact spool has opened its
     output file, it encodes each new row synchronously and need only
     borrow its payload during that call.
+    Fixed PL/pgSQL result rows now use that borrowing contract.
+    A mutable producer fixture verifies memory retention, immediate
+    spill, and a spill after one retained row. The paired client
+    matrix and all 2,195 Rove tests passed. In 96 alternating
+    same-image pairs at 20,000 rows, 64 KiB spill cases used 7.9–9.5%
+    less CPU across int4, int8, ASCII127 and bytea127. At 4 MiB,
+    paired medians ranged from 4.9% lower to 0.1% higher. Allocations
+    fell by 0.59–3.94 MiB per run. Separate pinned cold images used
+    less peak RSS in all eight cases, but CPU medians were mixed.
+    The pinned cold trial still used 3.71–5.62× C CPU and
+    3.70–4.58× C peak RSS. See
+    `/var/tmp/pg-lisp-p12-borrowed-row-pinned.LlMutl/` and
+    `/var/tmp/pg-lisp-p12-borrowed-row-warm.QPHA1Q/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

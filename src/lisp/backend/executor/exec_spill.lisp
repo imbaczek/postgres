@@ -2107,11 +2107,13 @@ both before writing can be interrupted."
           (query-row-spool-memory-bytes spool) 0))
   spool)
 
-(defun query-row-spool-append (spool row &optional (spill #'query-row-spool-spill) temp-owner)
+(defun query-row-spool-append (spool row &optional (spill #'query-row-spool-spill) temp-owner copy-row)
   "Retain ROW, using SPILL when the spool first needs a file.
 TEMP-OWNER lets a producer under a different scope append in memory
-without switching scopes. Open and write spill files under TEMP-OWNER."
-  (declare (dynamic-extent spill))
+without switching scopes. Open and write spill files under TEMP-OWNER.
+If COPY-ROW is supplied, use it only when retaining a borrowed row in memory.
+Spill writers finish encoding borrowed rows before returning."
+  (declare (dynamic-extent spill copy-row))
   (when (query-row-spool-sealed-p spool)
     (error "Cannot append to a sealed query row spool"))
   (let* ((output (query-row-spool-output-stream spool))
@@ -2129,7 +2131,7 @@ without switching scopes. Open and write spill files under TEMP-OWNER."
              (if (query-row-spool-output-stream spool)
                  (query-row-spool-write-row spool row)
                  (progn
-                   (push row (query-row-spool-rows spool))
+                   (push (if copy-row (funcall copy-row row) row) (query-row-spool-rows spool))
                    (incf (query-row-spool-memory-bytes spool) row-bytes)))))
       (declare (inline append-row) (dynamic-extent #'append-row))
       (if (and temp-owner (or output spill-p))

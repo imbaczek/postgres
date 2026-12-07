@@ -9,7 +9,10 @@
 (defvar *plpgsql-return-tag* nil)
 
 (defvar *plpgsql-result-receiver* nil
-  "Accept detached rows for the current set-returning invocation.")
+  "Accept detached values, or checked fixed rows when borrowing is enabled.")
+
+(defvar *plpgsql-result-receiver-borrows-rows-p* nil
+  "Whether the current receiver accepts a checked fixed row with a second argument of T.")
 
 (defvar *plpgsql-result-variables* nil
   "The invocation's output parameters, even when a nested block shadows their names.")
@@ -625,11 +628,13 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                              (length targets) (length fields)))))
 
 (defun append-plpgsql-fixed-row (row fields)
-  "Detach a returned row from the producing statement or procedural variables."
-  (funcall *plpgsql-result-receiver*
-           (if (eq (pg-routine-result-type *plpgsql-routine*) :record)
-               (make-sql-record :fields fields :values (copy-subquery-value row))
-               (copy-subquery-value (aref row 0)))))
+  "Deliver a checked row to the receiver, detaching any payload it may retain."
+  (cond (*plpgsql-result-receiver-borrows-rows-p*
+         (funcall *plpgsql-result-receiver* row t))
+        ((eq (pg-routine-result-type *plpgsql-routine*) :record)
+         (funcall *plpgsql-result-receiver*
+                  (make-sql-record :fields fields :values (copy-subquery-value row))))
+        (t (funcall *plpgsql-result-receiver* (copy-subquery-value (aref row 0))))))
 
 (defun append-plpgsql-return-query-rows (query)
   "Append a query's rows and return true if any were added."
@@ -1153,13 +1158,14 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
       (vector (car items))
       (coerce items 'vector)))
 
-(defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields)
+(defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields borrow-result-rows-p)
   "Execute a validated block with a fresh procedural frame."
   (with-plpgsql-variable-pool-scope
     (let* ((qualifier (plpgsql-invocation-label routine))
            (exit-tag (cons nil nil))
            (*plpgsql-routine* routine)
            (*plpgsql-result-receiver* receive)
+           (*plpgsql-result-receiver-borrows-rows-p* borrow-result-rows-p)
            (*plpgsql-expected-record-fields* expected-record-fields)
            (*plpgsql-execution-p* t)
            (*statement-nested-p* t)

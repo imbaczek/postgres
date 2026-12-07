@@ -1025,7 +1025,7 @@ Weak keys allow replaced descriptors to be collected."
                             (database-routines (current-database)))))
           (setf (backend-portal-routine-accept-pending-p *backend*) t))))))
 
-(defun run-stored-plpgsql-routine (routine arguments input-collation &optional receive expected-record-fields)
+(defun run-stored-plpgsql-routine (routine arguments input-collation &optional receive expected-record-fields borrow-result-rows-p)
   (check-sql-routine-call-depth)
   (detach-select-index-scans)
   (let ((*nonatomic-plpgsql-p* (and *nonatomic-plpgsql-p* (pg-routine-procedure-p routine)))
@@ -1034,7 +1034,7 @@ Weak keys allow replaced descriptors to be collected."
         (*select-index-lease-groups* nil)
         (*sql-routine-call-depth* (1+ *sql-routine-call-depth*)))
     (run-plpgsql-block nil (select-plpgsql-routine-body routine)
-                       routine arguments input-collation receive expected-record-fields)))
+                       routine arguments input-collation receive expected-record-fields borrow-result-rows-p)))
 
 (defun evaluate-scalar-sql-record-routine (routine arguments input-collation expected-record-fields)
   "Use SQL's result projector, consuming just the first row of a scalar call."
@@ -1467,12 +1467,13 @@ Weak keys allow replaced descriptors to be collected."
                (null expected-record-fields))
       (ereport "0A000" "materialize mode required, but it is not allowed in this context"))
     (return-from make-stored-routine-set-iterator
-      (materialize-routine-set
-       (lambda (receive)
-         (run-stored-plpgsql-routine routine arguments input-collation receive
-                                     expected-record-fields))
-       :record-fields (when (eq (pg-routine-result-type routine) :record)
-                        (or expected-record-fields (pg-routine-result-fields routine))))))
+      (let ((record-fields (when (eq (pg-routine-result-type routine) :record)
+                             (or expected-record-fields (pg-routine-result-fields routine)))))
+        (materialize-routine-set
+         (lambda (receive)
+           (run-stored-plpgsql-routine routine arguments input-collation receive
+                                       expected-record-fields (not (null record-fields))))
+         :record-fields record-fields))))
   (check-sql-routine-call-depth)
   (let* ((*sql-routine-input-collation* input-collation)
          (statements (parsed-stored-routine-body routine))

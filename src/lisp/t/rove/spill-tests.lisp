@@ -418,6 +418,39 @@
                                            *statement-resource-usage*)))))
                 (close-sql-iterator reader))))))))
 
+(rove:deftest materialized-routine-set-detaches-borrowed-fixed-rows
+    (let* ((*backend* nil)
+           (*query-temp-directory* (uiop:temporary-directory))
+           (fields '(("id" :int4) ("payload" :varchar 2)))
+           (payload (copy-seq "東京"))
+           (scratch (vector 0 payload))
+           (one-row-budget (+ 32 (query-spill-value-size scratch))))
+      (dolist (budget (list 1 one-row-budget 4096))
+        (let ((*query-work-memory-bytes* budget)
+              (*statement-resource-usage* (make-statement-resource-usage)))
+          (with-query-temp-files
+            (let ((reader (materialize-routine-set
+                           (lambda (receive)
+                             (dotimes (id 3)
+                               (setf (svref scratch 0) id
+                                     (char payload 0) (char "東京市" id))
+                               (funcall receive scratch t))
+                             (setf (svref scratch 0) -1 (char payload 0) #\x))
+                           :record-fields fields)))
+              (unwind-protect
+                   (progn
+                     (loop for id from 0
+                           for expected in '("東京" "京京" "市京")
+                           do (multiple-value-bind (row present-p) (sql-iterator-next reader)
+                                (rove:ok present-p)
+                                (rove:ok (eq fields (sql-record-fields row)))
+                                (rove:ok (equalp (sql-record-values row) (vector id expected)))))
+                     (rove:ok (not (nth-value 1 (sql-iterator-next reader))))
+                     (rove:ok (eql (< budget (* 3 one-row-budget))
+                                   (plusp (statement-resource-usage-spill-read-bytes
+                                           *statement-resource-usage*)))))
+                (close-sql-iterator reader))))))))
+
 (rove:deftest compact-query-row-spool-mixes-frame-formats
     (let ((*query-temp-directory* (uiop:temporary-directory))
           (*statement-resource-usage* (make-statement-resource-usage)))
