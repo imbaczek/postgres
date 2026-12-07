@@ -3034,16 +3034,23 @@ def verify_plpgsql_record_shape(cursor):
         else:
             raise AssertionError(query)
     cursor.execute("""
-        CREATE FUNCTION p12_record_next() RETURNS SETOF record
+        CREATE FUNCTION p12_record_next(many boolean DEFAULT false) RETURNS SETOF record
         LANGUAGE plpgsql AS $$BEGIN
           RETURN NEXT ROW(4::integer, 'bare'::varchar(4));
           RETURN NEXT NULL;
+          IF many THEN
+            RETURN QUERY SELECT i, 'tail'::varchar(4) FROM generate_series(5, 2052) AS g(i);
+          END IF;
         END$$
     """)
     assert cursor.execute(
         "SELECT * FROM p12_record_next() AS r(n integer, label varchar(4))",
         prepare=True, binary=True,
     ).fetchall() == [(4, "bare"), (None, None)]
+    assert cursor.execute(
+        "SELECT * FROM p12_record_next(true) AS r(n integer, label varchar(4))",
+        prepare=True, binary=True,
+    ).fetchall() == [(4, "bare"), (None, None)] + [(i, "tail") for i in range(5, 2053)]
     with_mod = "SELECT * FROM p12_record_next() AS r(n integer, label varchar(5))"
     try:
         with cursor.connection.transaction():

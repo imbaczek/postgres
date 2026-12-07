@@ -386,6 +386,38 @@
              (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
         (close-sql-iterator reader))))
 
+(rove:deftest materialized-routine-set-replays-fixed-record-fields
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (fields '(("id" :int4) ("payload" :varchar 131))))
+      (dolist (budget '(1 4096))
+        (let ((*query-work-memory-bytes* budget)
+              (*statement-resource-usage* (make-statement-resource-usage)))
+          (with-query-temp-files
+            (let ((reader (materialize-routine-set
+                           (lambda (receive)
+                             (dotimes (id 2)
+                               (funcall receive
+                                        (make-sql-record :fields fields
+                                                         :values (vector id (copy-seq "東京"))))))
+                           :record-fields fields)))
+              (unwind-protect
+                   (progn
+                     (let ((rows (loop repeat 2 collect
+                                                (multiple-value-bind (row present-p) (sql-iterator-next reader)
+                                                  (rove:ok present-p)
+                                                  row))))
+                       (loop for row in rows for id from 0
+                             do (rove:ok (eq fields (sql-record-fields row)))
+                                (rove:ok (equalp (sql-record-values row) (vector id "東京"))))
+                       (setf (char (aref (sql-record-values (first rows)) 1) 0) #\x)
+                       (rove:ok (string= "東京" (aref (sql-record-values (second rows)) 1))))
+                     (rove:ok (not (nth-value 1 (sql-iterator-next reader))))
+                     (rove:ok (eql (= budget 1)
+                                   (plusp (statement-resource-usage-spill-read-bytes
+                                           *statement-resource-usage*)))))
+                (close-sql-iterator reader))))))))
+
 (rove:deftest compact-query-row-spool-mixes-frame-formats
     (let ((*query-temp-directory* (uiop:temporary-directory))
           (*statement-resource-usage* (make-statement-resource-usage)))

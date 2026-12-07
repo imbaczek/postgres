@@ -2532,9 +2532,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     88–92% across the three formats. Allocation fell 28 MiB for
     both integer widths and 56 MiB for ASCII127. Peak RSS fell
     17–18 MiB for integer cases and was essentially flat for
-    ASCII127. The prototype is still REPL-only. See
+    ASCII127. See
     `/var/tmp/pg-lisp-p12-return-query-table-materialization-profile.4nRNRm/`
     and `/var/tmp/pg-lisp-p12-return-query-fixed-record-spool-ab.xmRB2p/`.
+    Fixed-shape PL/pgSQL result spools now retain the validated
+    descriptor once and reconstruct records on in-memory or spilled
+    replay. Rove verified both storage paths and ownership across
+    subsequent pulls. The paired client fixture checked binary output
+    for 2,050 caller-shaped rows from both RETURN NEXT and RETURN QUERY,
+    along with the declared TABLE result and earlier routine cases.
+    All 2,193 Rove tests passed. See
+    `/var/tmp/pg-lisp-p12-fixed-record-spool-client.n8r3SZ/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

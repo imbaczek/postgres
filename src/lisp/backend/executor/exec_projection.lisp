@@ -2,14 +2,16 @@
 
 (in-package #:pg)
 
-(defun materialize-routine-set (produce)
+(defun materialize-routine-set (produce &key record-fields)
   "Finish a FROM routine's body before exposing its first row.
-PRODUCE transfers an independently owned SQL value to the spool on each call."
+PRODUCE transfers an independently owned SQL value to the spool on each call.
+With RECORD-FIELDS, every value is a record with that validated descriptor.
+Store only the row values and restore the shared descriptor when reading."
   ;; EXEC_ITERATOR is loaded after this file.
   (declare (notinline sql-iterator-next-after-poll))
   (let ((spool nil) (store nil) (complete nil)
-        (output-owner *query-temp-cleanup-owner*)
-        (output-quota *query-temp-quota*))
+                    (output-owner *query-temp-cleanup-owner*)
+                    (output-quota *query-temp-quota*))
     (unwind-protect
          (progn
            (setf spool (make-compact-query-row-spool))
@@ -23,7 +25,8 @@ PRODUCE transfers an independently owned SQL value to the spool on each call."
              (funcall produce
                       (lambda (value)
                         (let ((*query-temp-quota* output-quota))
-                          (query-row-spool-append spool value #'spill)))))
+                          (query-row-spool-append
+                           spool (if record-fields (sql-record-values value) value) #'spill)))))
            (query-row-spool-seal spool)
            (prog1
                (if (query-row-spool-pathname spool)
@@ -31,13 +34,26 @@ PRODUCE transfers an independently owned SQL value to the spool on each call."
                      (sb-sys:without-interrupts
                        (setf store (adopt-sealed-query-row-spool spool)))
                      (let ((reader (make-query-replay-reader store)))
-                       (make-sql-iterator (lambda () (sql-iterator-next-after-poll reader))
-                                          (lambda () (close-query-replay-store store)))))
+                       (make-sql-iterator
+                        (if record-fields
+                            (lambda ()
+                              (multiple-value-bind (row present-p)
+                                  (sql-iterator-next-after-poll reader)
+                                (when present-p
+                                  (values (make-sql-record :fields record-fields :values row) t))))
+                            (lambda () (sql-iterator-next-after-poll reader)))
+                        (lambda () (close-query-replay-store store)))))
                    ;; The body already detached each value. This reader alone
                    ;; owns the private spool, so it can transfer rows as it pops them.
                    (let ((rows (nreverse (shiftf (query-row-spool-rows spool) nil))))
                      (make-sql-iterator
-                      (lambda () (when rows (values (pop rows) t)))
+                      (lambda ()
+                        (when rows
+                          (let ((row (pop rows)))
+                            (values (if record-fields
+                                        (make-sql-record :fields record-fields :values row)
+                                        row)
+                                    t))))
                       (lambda () (setf rows nil)))))
              (setf complete t)))
       (unless complete

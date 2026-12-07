@@ -1469,7 +1469,9 @@ Weak keys allow replaced descriptors to be collected."
       (materialize-routine-set
        (lambda (receive)
          (run-stored-plpgsql-routine routine arguments input-collation receive
-                                     expected-record-fields)))))
+                                     expected-record-fields))
+       :record-fields (when (eq (pg-routine-result-type routine) :record)
+                        (or expected-record-fields (pg-routine-result-fields routine))))))
   (check-sql-routine-call-depth)
   (let* ((*sql-routine-input-collation* input-collation)
          (statements (parsed-stored-routine-body routine))
