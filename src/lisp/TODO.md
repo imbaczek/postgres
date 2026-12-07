@@ -8754,6 +8754,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     The peak target in these groups requires earlier memory savings or
     a change in retained setup memory. See
     `/var/tmp/pg-lisp-p13-index-key-encoding-cold.JEEB5B/report.jsonl`.
+    A statement-local WAL key cache reused immutable relation, fork,
+    and block keys during INSERT. A collision test retained old keys
+    in a shared map after their cache slots were replaced. All 2,192
+    Rove tests and 36 fresh benchmark trios against C passed. The cache
+    saved 4.80–4.87 MiB of setup allocation per workload. Setup peak
+    fell 3.3–3.5 MiB for ASCII127 and rose 4.1–5.5 MiB for the integers,
+    short text and bytea. Setup CPU ranged from 6% lower to 10% higher.
+    The cache stayed experimental. See
+    `/var/tmp/pg-lisp-p13-setup-wal-key-cache-cold.zgz7AI/`.
   At 50,000 rows and 64 KiB work_mem, the tmpfs benchmark's 72 MiB
   launcher exhausted its dynamic heap growing the ASCII127 ordered
   STRING_AGG result from about 4 MiB to 8 MiB. The same core with a
