@@ -576,7 +576,7 @@ partial deletion cannot commit."
                   (tuple (when page
                            (with-live-page-item (page offnum offset length)
                              (heapam-deform-page-item page block offnum offset length
-                                                      *toast-chunk-columns* t)))))
+                                                      *toast-chunk-columns* t '(2))))))
              (setf last-block block last-page page)
              (when tuple
                (let* ((values (htup-values tuple))

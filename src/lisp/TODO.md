@@ -13121,6 +13121,47 @@ and allocation by about 210 MiB with flat peak RSS. Integer,
 ASCII127, external text and random bytea controls were within
 roughly 1% in CPU. See
 `/var/tmp/pg-lisp-p14-literal-inline-toast-insert-ab.rjnS4n/`.
+The committed build passed 42 cold pairs against C with exact
+survivor and index checks and zero WAL on all Lisp repeat FREEZE
+runs. Indexed network INSERT used 4.96× C CPU in both layouts,
+down from 7.24× alternating and 7.02× middle in the preceding run.
+Combined FREEZE and CHECKPOINT used 1.95–3.95× C CPU and
+0.89–3.90× C peak RSS. Five of fourteen workload and layout
+groups met both 3× targets. See
+`/var/tmp/pg-lisp-p14-current-after-literal-inline-c.dN58WJ/`.
+
+TOAST DELETE validates the stored length of an uncompressed
+inline chunk without copying its payload. Compressed chunks still
+undergo full PGLZ validation and external descriptors still fail
+chunk validation. The selected unit and physical tests cover short
+and four-byte headers, length mismatches and invalid PGLZ streams.
+A forced-spill test passed savepoint rollback, old-snapshot reads,
+immediate restart and FREEZE. The saved image passed the scheduler,
+mandatory freeze, paired reloptions and threshold reload, spill/LZ4
+restart and promotion, and the paired external workloads against C.
+See `/var/tmp/pg-lisp-p14-toast-delete-inline-length-live.EvulgR/`
+and `/var/tmp/pg-lisp-p14-toast-delete-inline-length-qualification.MyUv2u/`.
+The 20 final cold external pairs saved approximately 41 MiB of
+allocation for text and 82 MiB for random bytea per DELETE run.
+CPU fell by up to 3%. Median paired peak RSS fell 1.5–4.9 MiB in
+three workload and layout combinations and rose 1.4 MiB for middle
+random bytea. First FREEZE WAL volume matched and both arms wrote
+zero WAL on repeat FREEZE. Twelve inline holdout pairs kept CPU
+within 4% and peak RSS within 0.3 MiB. See
+`/var/tmp/pg-lisp-p14-toast-delete-inline-length-final-ab.ewCaFx/`.
+
+Sharing a branch-read buffer with indexed literal INSERT regressed
+INSERT CPU by 6–14% across the indexed int4, int8, network and
+ASCII127 holdouts in ten paired runs. One buffer per index cut
+physical branch spill reads from 9,824 to 23 in a forced-spill
+6,000-row test, with both indexes exact after immediate restart.
+That trial still used 7–15% more CPU in the default-cache holdouts.
+Both versions stayed experimental. Their buffers also bypassed
+clean-cache admission on a clean miss. See
+`/var/tmp/pg-lisp-p14-index-literal-branch-scratch-ab.tQmyuX/`,
+`/var/tmp/pg-lisp-p14-index-literal-per-index-scratch-ab.IF1MPo/`,
+`/var/tmp/pg-lisp-p14-index-literal-branch-read-count.2NlaNh/`, and
+`/var/tmp/pg-lisp-p14-index-literal-branch-read-count.MKEysG/`.
 
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture

@@ -520,12 +520,17 @@ validating TOAST semantics. The result does not retain or own BYTES."
              :id-width width)
             end)))
 
+(defstruct (heap-inline-octet-count (:constructor make-heap-inline-octet-count (size)))
+  "The byte count of a varlena datum for callers that need only its size."
+  (size 0 :type fixnum :read-only t))
+
 (defun toast-assemble-chunks (chunks size chunk-size &key (offset 0) (length (- size offset))
                                                        validate-only)
   "Validate the selected TOAST chunks and return a fresh copy of the requested slice.
 CHUNKS contains ordered (sequence . octet-vector) pairs covering the slice.
 VALIDATE-ONLY performs the same bounds, sequence, octet and length checks,
-returns NIL, and does not allocate the result vector."
+returns NIL, and does not allocate the result vector. In this mode, a chunk
+may provide the validated byte length of an inline datum instead of its data."
   (unless (and (typep size '(integer 0 1073741823))
                (typep chunk-size '(integer 1 *))
                (typep offset '(integer 0 *))
@@ -549,10 +554,12 @@ returns NIL, and does not allocate the result vector."
                                 (- size (* expected chunk-size))
                                 chunk-size)))
         (unless (and (eql sequence expected) (<= expected last)
-                     (vectorp data)
-                     (= (length data) expected-size)
-                     (or (typep data '(vector (unsigned-byte 8)))
-                         (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)))
+                     (if (and validate-only (heap-inline-octet-count-p data))
+                         (= (heap-inline-octet-count-size data) expected-size)
+                         (and (vectorp data)
+                              (= (length data) expected-size)
+                              (or (typep data '(vector (unsigned-byte 8)))
+                                  (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)))))
           (ereport "XX001" "invalid TOAST chunk ~a" sequence))
         (incf expected)))
     (unless (= expected (1+ last))
@@ -611,10 +618,6 @@ reject external and compressed datums and lengths outside BYTES."
       (heap-decode-inline-compressed bytes offset limit)
       (multiple-value-bind (start end) (heap-inline-varlena-range bytes offset limit)
         (values (subseq bytes start end) end))))
-
-(defstruct (heap-inline-octet-count (:constructor make-heap-inline-octet-count (size)))
-  "A scan-private result for a varlena slot proven to have only octet-count consumers."
-  (size 0 :type fixnum :read-only t))
 
 (defparameter +short-heap-inline-octet-counts+
   (map 'simple-vector #'make-heap-inline-octet-count
@@ -794,17 +797,16 @@ reject external and compressed datums and lengths outside BYTES."
       values)))
 
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
-                                          (start 0) (limit (length bytes)) destination octet-slots wire-text-slots decode-through)
+                                          (start 0) (limit (length bytes)) destination octet-slots wire-text-slots decode-through inline-octet-slots)
   "Return values, XIDs, command ID, infomask, and successor TID.
-Inline compressed attributes are decompressed. Inline :bytea values own their bytes.
-External attributes remain physical descriptors for deferred TOAST fetching. START and LIMIT give the inclusive start and
-exclusive end of the tuple. Use the physical attribute count to locate its
-bitmap and decode the descriptor prefix; later attributes use missing values.
-Decoded values never retain the page. METADATA :NONE returns only values.
-:COMPRESSION also returns compressed-datum provenance and a flag indicating
-that external values may need materialization.
+Decoded values never retain the page. Inline compressed attributes are decompressed,
+and external attributes remain physical descriptors for deferred TOAST fetching.
+START and LIMIT bound the tuple. Attributes beyond its physical count use missing values.
+METADATA :NONE returns only values. :COMPRESSION also returns compressed-datum
+provenance and a flag indicating that external values may need materialization.
 DESTINATION, when supplied, is a caller-owned row vector with one slot per column.
-OCTET-SLOTS requests private inline size results for proven zero-based slots.
+OCTET-SLOTS requests private size results for proven zero-based slots.
+INLINE-OCTET-SLOTS leaves compressed and external datum decoding in place.
 WIRE-TEXT-SLOTS requests owned UTF-8 bytes at zero-based terminal output slots.
 DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length bytes))
@@ -867,7 +869,8 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                                (/= 2 (logand 3 (aref bytes cursor))))
                           (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
                             (setf (aref values i)
-                                  (cond ((and octet-slots (member i octet-slots))
+                                  (cond ((or (and octet-slots (member i octet-slots))
+                                             (and inline-octet-slots (member i inline-octet-slots)))
                                          (heap-inline-octet-count-for-size (- end start)))
                                         ((eq type :bytea) (subseq bytes start end))
                                         ((eq type :numeric)
@@ -914,8 +917,8 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                (page-u16 bytes (+ start +heap-tuple-ctid-offnum-off+))
                physical-compressed)))))
 
-(defun heapam-deform-page-item (page block offnum off len columns &optional toast-visibility-p)
-  "Deform a live line pointer in an already acquired page."
+(defun heapam-deform-page-item (page block offnum off len columns &optional toast-visibility-p inline-octet-slots)
+  "Deform a live line pointer, optionally taking inline sizes for selected slots."
   (when (< len +size-of-heap-tuple-header+)
     (ereport "XX001" "invalid heap tuple bounds"))
   (when (logtest +heap-xmin-invalid+ (page-u16 page (+ off +heap-tuple-infomask-off+)))
@@ -929,7 +932,8 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                      (= (clog-get xmin) +clog-aborted+)))
       (multiple-value-bind (values raw-xmin xmax cid infomask
                             ctid-block ctid-offnum physical-compressed)
-          (deform-heap-tuple page columns :start off :limit (+ off len))
+          (deform-heap-tuple page columns :start off :limit (+ off len)
+            :inline-octet-slots inline-octet-slots)
         (declare (ignore raw-xmin))
         (make-htup :block block :offnum offnum
                    :ctid-block ctid-block :ctid-offnum ctid-offnum
