@@ -2993,6 +2993,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   workspace also passed direct tests with fragmented pages,
   unchanged line pointers and an oversized-row error after a
   published prefix.
+  ProjectSet reuses the temporary result slots and visited bits for
+  expansion attempts. Emitted rows still own their slots. In 21
+  fresh cold trios the change saved 1.20–1.23 MiB and lowered peak
+  RSS by 0.35–1.99 MiB across all seven 20,000-row inputs. CPU
+  medians varied from 14.6% lower to 5.0% higher. Across 84 warm
+  pairs, allocation fell 1.18–1.23 MiB and paired CPU medians
+  varied from 8.4% lower to 1.3% higher. Paired SQL checks
+  matched C for NULL padding, empty sets, multiple input rows,
+  sorting, volatile target order, and bounded portal pulls. See
+  `/var/tmp/pg-lisp-p12-population-projectset-scratch-cold.b2ocsY/`,
+  `/var/tmp/pg-lisp-p12-population-projectset-scratch-warm.0pLPk5/`
+  and `/var/tmp/pg-lisp-p12-projectset-scratch-parity.zRGFQc/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians

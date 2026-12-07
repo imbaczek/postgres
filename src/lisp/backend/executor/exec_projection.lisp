@@ -157,14 +157,16 @@ with a second argument of T. The spool copies it only for in-memory retention."
       (when origins (replace result origins :end1 (min input-width (length origins))))
       result)))
 
-(defun project-set-next-values (environment sets &optional attempt-function)
+(defun project-set-next-values (environment sets values visited attempt-function)
   "Advance each set at most once, padding exhausted calls and suppressing an all-empty row.
-ATTEMPT-FUNCTION lets fused projection advance sets in target-list order."
+ATTEMPT-FUNCTION lets fused projection advance sets in target-list order.
+VALUES and VISITED are scratch for one expansion attempt. Copy the returned
+slots before reusing them."
   (declare (notinline sql-iterator-p))
-  (let* ((width (length sets))
-         (values (make-array width :initial-element +null+))
-         (visited (when attempt-function (make-array width :element-type 'bit :initial-element 0)))
-         (any-row-p nil))
+  (let ((width (length sets))
+        (any-row-p nil))
+    (fill values +null+)
+    (when visited (fill visited 0))
     (flet ((step-set (index)
              (check-for-interrupts)
              (let ((state (aref sets index)))

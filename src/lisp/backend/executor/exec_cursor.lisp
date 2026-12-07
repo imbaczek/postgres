@@ -993,9 +993,12 @@ so scanning a larger relation does not evict an otherwise useful cache."
      (lambda () (close-sql-iterator input)))))
 
 (defun make-project-set-iterator (input calls &key attempt-function)
-  "Keep the current input row until all of its sets are exhausted."
-  (let ((width (length calls))
-        (environment nil) (input-origins nil) (input-presence nil) (sets nil))
+  "Keep the current input row until all of its sets are exhausted.
+Reuse expansion scratch because each emitted row owns a copy of its slots."
+  (let* ((width (length calls))
+         (set-values (make-array width))
+         (visited (when attempt-function (make-array width :element-type 'bit)))
+         (environment nil) (input-origins nil) (input-presence nil) (sets nil))
     (make-sql-iterator
      (lambda ()
        (loop
@@ -1007,7 +1010,7 @@ so scanning a larger relation does not evict an otherwise useful cache."
                    sets (map 'simple-vector #'identity calls))))
          (let* ((*query-row-origins* input-origins)
                 (*query-row-presence* input-presence)
-                (values (project-set-next-values environment sets attempt-function)))
+                (values (project-set-next-values environment sets set-values visited attempt-function)))
            (if values
                (return (values (concatenate 'vector environment values) t
                                (project-set-row-origins input-origins (length environment) width)
