@@ -13842,6 +13842,41 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## P14 — Autovacuum
 
+The full tmpfs matrix at `fc4ad08b7ad` passed 42 C/Lisp pairs
+across seven workloads and two delete layouts. Every repeat Lisp
+FREEZE wrote zero WAL. Median FREEZE plus CHECKPOINT CPU was
+1.86–3.55× C and median peak RSS was 0.88–3.90× C. Four of
+fourteen groups met both targets. The CPU misses were alternating
+indexed ASCII127 (3.55×), external text (3.40×), and indexed int8
+(3.17×). The middle-delete variants of those workloads met the
+CPU target. See
+`/var/tmp/pg-lisp-p14-current-after-reap-wal-qualification.xl254N/`.
+
+A single-walk reap trial used the compacting pass to detect whether
+it had reclaimed a requested slot. It retained the existing rewrite
+when no slot matched and the existing derived-action path. The
+proposal test matched the expected page bytes even with stale offsets.
+All 20 tmpfs trios passed survivor and index checks, with matching
+Lisp first-pass WAL and zero WAL on repeat FREEZE. External workloads
+allocated 0.40–0.85 MiB less, but median CPU moved in both directions.
+Indexed ASCII127 alternating used 4.9% more CPU, so the trial stayed
+out of production. See
+`/var/tmp/pg-lisp-p14-reap-single-walk-ab.l0ir9f/`.
+
+The alternating phase census measured 62 ms in WAL page apply and
+53 ms in page-record append on external text. The separate reapability
+check accounted for 3.2 ms across 12,153 calls. On indexed ASCII127,
+the initial scan took 24 ms and indexed reap took 32 ms, while the
+reapability check accounted for 0.5 ms. The measurements include
+wrapper overhead and nested phases. See
+`/var/tmp/pg-lisp-p14-current-vacuum-outlier-phase-census.6Anuvy/`.
+
+The indexed int8 comparison spent 11.5 ms in B-tree cleanup for
+alternating deletes versus 8.4 ms for middle deletes. Indexed
+heap reap took 5.1 versus 1.8 ms, and the reapability check took
+less than 0.2 ms in both. The initial scan stayed near 6.7 ms.
+See `/var/tmp/pg-lisp-p14-current-vacuum-int8-phase-census.WwlIjm/`.
+
 The retired-buffer heap extension build passed all 14 paired VACUUM
 layouts with survivor and index checks. Every Lisp repeat FREEZE wrote
 zero WAL. This single-sample check measured 2.01–4.43× C cluster CPU
