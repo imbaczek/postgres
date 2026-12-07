@@ -3039,6 +3039,32 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   `/var/tmp/pg-lisp-p12-portal-concat-length-cold.Jn7XUd/`,
   `/var/tmp/pg-lisp-p12-portal-concat-length-warm.NOEeOI/` and
   `/var/tmp/pg-lisp-p12-portal-concat-length-final-parity.HtVo3H/`.
+  Reusing sequential page readers across pages saved 0.18 MiB
+  for the bytea SQL set, with CPU down 0.6% and peak RSS up
+  0.24 MiB. The set still used 4.58× C CPU. Text and integer
+  controls moved in both directions. All 2,200 Rove tests
+  passed, and a suspended multi-page cursor matched C across
+  concurrent UPDATE, DELETE and INSERT, including NULL, wide
+  values and early close. The trial was removed. See
+  `/var/tmp/pg-lisp-p12-reusable-page-reader-cold.3kZ9Mi/`
+  and `/var/tmp/pg-lisp-p12-reusable-page-reader-parity.txSNCC/`.
+  Five first-scan allocation profiles per case found the bytea
+  SQL set allocating 3.62 MiB with 412 read syscalls, versus
+  0.28 MiB and two reads on the follow-up scan. In the first
+  representative stack report, 137 of 147 samples included
+  page allocation under the clean-read path. ASCII and SQL
+  text also allocated about 3.3 MiB more on the first scan.
+  The int8 SQL set difference was 0.81 MiB. See
+  `/var/tmp/pg-lisp-p12-matrix-cold-scan-profile.cXd5Yc/`.
+  A private read page for eligible ungrouped SUM scans reduced
+  first-scan bytea CPU by 47.2% to 2.50× C, allocation by
+  3.20 MiB and peak RSS by 7.76 MiB. It also improved the
+  ASCII octet-length first scan. Both cases reread 411 pages
+  per subsequent scan instead of two. Bytea repeat and steady
+  CPU rose about 36%, and ASCII and integer repeats also
+  regressed. All seven workloads matched their expected
+  results. The trial was removed. See
+  `/var/tmp/pg-lisp-p12-aggregate-private-page-io.c77Q2d/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians
