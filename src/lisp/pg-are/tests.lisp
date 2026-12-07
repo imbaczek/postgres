@@ -599,6 +599,50 @@
                        (eql (aref reg-starts 0) expected-start)
                        (eql (aref reg-ends 0) expected-end))))))))
 
+(defun test-lazy-optional-empty-captures ()
+  ;; Lazy optional repeats of always-empty capturing bodies still participate in
+  ;; PostgreSQL ARE dissection, whereas nullable non-zero-width lazy bodies stay
+  ;; unmatched on empty matches.
+  (dolist (spec '(("()??b" "b" 0 1 #(0) #(0) #(""))
+                  ("(a{0})??b" "b" 0 1 #(0) #(0) #(""))
+                  ("((a{0}))??b" "b" 0 1 #(0 0) #(0 0) #("" ""))
+                  ("(?:())??b" "b" 0 1 #(0) #(0) #(""))
+                  ("(()())??b" "b" 0 1 #(0 0 0) #(0 0 0) #("" "" ""))
+                  ("(()??)b" "b" 0 1 #(0 0) #(0 0) #("" ""))
+                  ("()??" "" 0 0 #(0) #(0) #(""))
+                  ("(){0,1}?b" "b" 0 1 #(0) #(0) #(""))
+                  ("(a*?)??b" "b" 0 1 #(nil) #(nil) #(nil))
+                  ("(a??)??b" "b" 0 1 #(nil) #(nil) #(nil))
+                  ("(a){0,0}?b" "b" 0 1 #(nil) #(nil) #(nil))))
+    (destructuring-bind (pattern text ms me rs re strs) spec
+      (let* ((compiled (compile-pattern pattern))
+             (scanner (create-scanner pattern))
+             (into (create-scanner-into pattern))
+             (ncaps (length rs))
+             (reg-starts (make-array ncaps :initial-element :sentinel))
+             (reg-ends (make-array ncaps :initial-element :sentinel)))
+        (assert (equal (list (aref rs 0) (aref re 0))
+                       (multiple-value-list (match-span compiled text))))
+        (assert (equalp (list ms me rs re)
+                        (multiple-value-list (scan scanner text))))
+        (assert (equalp (list (subseq text ms me) strs)
+                        (multiple-value-list (scan-to-strings scanner text))))
+        (multiple-value-bind (got-ms got-me count) (scan-into into text reg-starts reg-ends)
+          (assert (and (eql got-ms ms) (eql got-me me) (eql count ncaps)
+                       (equalp reg-starts rs) (equalp reg-ends re)))))))
+  ;; Sliced scan and scan-into must report the slice-relative capture offset.
+  (let* ((scanner (create-scanner "()??b"))
+         (into (create-scanner-into "()??b"))
+         (reg-starts (make-array 1 :initial-element nil))
+         (reg-ends (make-array 1 :initial-element nil)))
+    (assert (equalp '(1 2 #(1) #(1))
+                    (multiple-value-list (scan scanner "xbz" :start 1 :end 2))))
+    (assert (equalp '("b" #(""))
+                    (multiple-value-list (scan-to-strings scanner "xbz" :start 1 :end 2))))
+    (multiple-value-bind (ms me count) (scan-into into "xbz" reg-starts reg-ends :start 1 :end 2)
+      (assert (and (eql ms 1) (eql me 2) (eql count 1)
+                   (eql (aref reg-starts 0) 1) (eql (aref reg-ends 0) 1))))))
+
 (defun test-large-numeric-escapes ()
   ;; Numeric escapes >= CHAR-CODE-LIMIT up to #x7ffffffe must never collide with
   ;; internal packed atom tag bits (bits 28-30) or signal internal array errors.
@@ -670,6 +714,7 @@
 (defun run-tests ()
   (test-portable-matches)
   (test-nested-repetition-captures)
+  (test-lazy-optional-empty-captures)
   (test-large-numeric-escapes)
   (test-required-literal-window-merging)
   (test-scanner-modes)
