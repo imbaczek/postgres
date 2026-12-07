@@ -323,7 +323,7 @@
            (saved (mapcar #'symbol-function names)))
       (unwind-protect
            (progn
-             (setf (symbol-function 'buf-nblocks) (constantly 40)
+             (setf (symbol-function 'buf-nblocks) (constantly 136)
                    (symbol-function 'visibilitymap-status) (constantly 0)
                    (symbol-function 'visibilitymap-range-all-frozen-p) (constantly nil)
                    (symbol-function 'heap-fsm-for-relation) (constantly t)
@@ -339,8 +339,9 @@
                    (lambda (&rest ignored)
                      (declare (ignore ignored))
                      (values 0 0)))
-             (loop for (indexes expected) in '((nil (8192 8192 8192 8192 8192))
-                                               ((6204) (32768 8192)))
+             (loop for (indexes expected)
+                     in (list (list nil (make-list 17 :initial-element 8192))
+                              '((6204) (131072 8192)))
                    do (let* ((batches nil)
                              (*vacuum-progress-function*
                                (lambda (phase node scanned total horizon cutoff reclaimed)
@@ -350,7 +351,7 @@
                         (multiple-value-bind (retained reclaimed)
                             (heap-vacuum-relation-locked 6203 indexes 200 150)
                           (rove:ok (zerop retained))
-                          (rove:ok (= reclaimed 40960))
+                          (rove:ok (= reclaimed 139264))
                           (rove:ok (equal (reverse batches) expected))))))
         (mapc (lambda (name function) (setf (symbol-function name) function))
               names saved))))

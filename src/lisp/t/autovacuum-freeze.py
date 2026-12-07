@@ -182,7 +182,7 @@ def verify_busy_retry(server, connection):
 
 
 def verify_multiple_vacuum_batches(server, connection):
-    deleted = 35000
+    deleted = 135000
     survivor = deleted + 1
     connection.query("CREATE TABLE batch_probe (id integer PRIMARY KEY) WITH "
                      "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)")
@@ -2124,8 +2124,8 @@ def verify_multi_batch_vacuum_recovery(fixture):
     table = table_form(name)
     point = "after-vacuum-index-cleanup"
     # Leave room for the first batch's final page to exceed the TID limit.
-    late_key = 34000
-    deleted = 35000
+    late_key = 134000
+    deleted = 135000
     survivor = deleted + 1
 
     def index_entries_form(key):

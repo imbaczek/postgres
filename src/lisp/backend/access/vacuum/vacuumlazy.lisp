@@ -5,8 +5,9 @@
 (defconstant +vacuum-freeze-min-age+ 50000000)
 (defconstant +vacuum-aggressive-freeze-age+ 150000000)
 (defconstant +vacuum-max-dead-tids+ 8192)
-(defconstant +vacuum-max-indexed-dead-tids+ 32768
-  "Trigger indexed heap cleanup at this pending TID count, after the current page.")
+(defconstant +vacuum-max-indexed-dead-tids+ 131072
+  "Collect more dead TIDs to amortize a full scan of each index.
+Check the threshold after the current heap page.")
 (defconstant +vacuum-max-pages-per-batch+ 8192)
 
 (defvar *vacuum-proposal-page* nil

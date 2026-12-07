@@ -12696,6 +12696,23 @@ the external workloads allocated 87–219 MiB more than default. The
 trial stayed out of production. See
 `/var/tmp/pg-lisp-p14-packed-wal-raw-apply-validated.pdgpsh/`.
 
+The indexed heap TID limit trial compared 32,768, 65,536, and 131,072
+in a shared image. At 240,000 rows, the median paired result per
+deletion layout at 131,072 reduced first-FREEZE CPU by 22.3–40.9% in
+int4 and int8 and by 44.9–47.9% for network keys. Peak RSS changed
+by −4.47 to +3.79 MiB for the integers and rose 5.33–8.79 MiB for
+network keys. Network allocation fell 21.88–65.76 MiB. A separate
+300,000-row indexed int8 check deleted alternating rows and verified
+five passes over each of the three indexes at 32,768 and two at 131,072.
+The surviving heap rows matched after both runs. These
+are REPL comparisons. See `/var/tmp/pg-lisp-p14-index-cutoff-scale.9EoP3R/`
+and `/var/tmp/pg-lisp-p14-index-cutoff-boundaries.KBGLf6/`.
+The 131,072 build passed strict compilation, the scheduler suite with
+the second-batch crash probe, paired relation options and threshold
+reload, and spill/LZ4 standby restart and promotion. All 2,174 Rove
+checks passed, including the resized indexed and unindexed batch test. See
+`/var/tmp/pg-lisp-p14-cutoff-production-qualification.uXmIyE/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
