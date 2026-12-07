@@ -217,11 +217,12 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
             (unless first (setf first key))
             (setf last key)))))
     (or (null first)
-        (not (btree-scan-next-tid
-              (open-btree-scan-cursor-unlocked
-               (pg-index-relfilenode index)
-               (make-btree-scan-bound :prefix first)
-               (make-btree-scan-bound :prefix last)))))))
+        (let ((node (pg-index-relfilenode index))
+              (lower (make-btree-scan-bound :prefix first)))
+          (or (btree-right-edge-below-bound-p node lower)
+              (not (btree-scan-next-tid
+                    (open-btree-scan-cursor-unlocked node lower
+                                                     (make-btree-scan-bound :prefix last)))))))))
 
 
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p)

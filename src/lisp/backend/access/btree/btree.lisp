@@ -822,14 +822,17 @@ A detaching clone can give newly visited leaves a private LEAF-SCRATCH cell."
 
 (declaim (inline btree-internal-item-shape))
 
-(defun btree-internal-item-shape (page start length value-size)
-  "Validate an internal item extent and return the key field and downlink position."
+(defun btree-internal-item-shape (page start length value-size &optional decline-invalid-p)
+  "Validate an internal item extent and return the key field and downlink position.
+DECLINE-INVALID-P returns NIL when the extent cannot certify a shortcut."
   (unless (and (>= length (+ 2 value-size))
                (<= (page-upper page) start (+ start length) (length page)))
+    (when decline-invalid-p (return-from btree-internal-item-shape nil))
     (ereport "XX001" "invalid B-tree page entry"))
   (let ((field (page-u16 page start))
         (key-end (- (+ start length) value-size)))
     (unless (= key-end (+ start 2 (logand field #x7fff)))
+      (when decline-invalid-p (return-from btree-internal-item-shape nil))
       (ereport "XX001" "invalid B-tree page entry"))
     (values field key-end)))
 
@@ -1293,6 +1296,38 @@ A segmented key, non-normal pointer or overlapping posting needs a rebuild."
   (and (<= +size-of-page-header+ (page-lower page) (page-upper page) +blcksz+)
        (= (page-u16 page +pd-special-off+) +blcksz+)
        (zerop (mod (- (page-lower page) +size-of-page-header+) +size-of-item-id+))))
+
+(defun btree-right-edge-below-bound-p (relfilenode lower)
+  "Prove the physical index ends before the inclusive LOWER bound.
+The caller holds the index writer lock. Exclude every earlier child without
+decoding branch keys, then apply the ordinary scan predicate to the last leaf.
+Return NIL when the ordinary range scan is needed."
+  (multiple-value-bind (level root) (btree-read-meta relfilenode)
+    (loop with block = root
+          for depth from level downto 0
+          do (check-for-interrupts)
+             (with-buf-read-page (page relfilenode block)
+               (unless page (return-from btree-right-edge-below-bound-p nil))
+               (when (zerop depth)
+                 (return-from btree-right-edge-below-bound-p
+                   (and (= (btree-page-type page) +btree-page-leaf+)
+                        (btree-leaf-page-layout-p page)
+                        (loop for slot from 1 to (page-lp-count page)
+                              never (btree-scan-leaf-tid page slot lower nil)))))
+               (unless (= (btree-page-type page) +btree-page-internal+)
+                 (return-from btree-right-edge-below-bound-p nil))
+               (let ((child nil))
+                 (do-live-page-items (page slot start size)
+                   (multiple-value-bind (field key-end) (btree-internal-item-shape page start size 4 t)
+                     (let ((key-start (+ start 2)))
+                       (unless (and field (not (logbitp 15 field))
+                                    (or (null child)
+                                        (plusp (btree-bound-slice-order
+                                                page key-start (- key-end key-start) lower))))
+                         (return-from btree-right-edge-below-bound-p nil))
+                       (setf child (page-u32 page key-end)))))
+                 (unless child (return-from btree-right-edge-below-bound-p nil))
+                 (setf block child))))))
 
 (defun btree-insert-plain-leaf (page key block offset)
   "Insert into an owned leaf with room for the new tuple and its line pointer.

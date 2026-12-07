@@ -165,6 +165,36 @@
            (setf (symbol-function 'btree-read-meta) read-meta)
            (smgr-close-all))))))
 
+(rove:deftest right-edge-proof-respects-inclusive-prefix-bounds
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 8813)
+             (payload (make-string 220 :initial-element #\x)))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (with-btree-relation-locks ((list node))
+                  (rove:ok (btree-right-edge-below-bound-p
+                            node (make-btree-scan-bound :prefix (encode-index-key '(0) '(:int4)))))
+                  (loop for i below 1800
+                        for key = (encode-index-key (list (* 2 i) payload) '(:int4 :text))
+                        do (btree-insert-unlocked node key i 1))
+                  (rove:ok (>= (btree-read-meta node) 2))
+                  (dolist (number '(-1 0 257 3597 3598 3599 4400))
+                    (let* ((lower (make-btree-scan-bound
+                                   :prefix (encode-index-key (list number) '(:int4))))
+                           (proved (btree-right-edge-below-bound-p node lower)))
+                      (rove:ok (eq proved
+                                   (not (btree-scan-next-tid
+                                         (open-btree-scan-cursor-unlocked node lower nil)))))
+                      (rove:ok (eq proved (> number 3598)))))))
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest test-btree-scan-boundaries
     (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
            (upper (make-btree-scan-bound :prefix #(4)))

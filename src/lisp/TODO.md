@@ -13233,6 +13233,36 @@ RSS. The cursor controls kept allocation flat and peaked about
 0.9–1.1 MiB lower. See
 `/var/tmp/pg-lisp-p13-ordered-spill-payload-final-ab.1jeBQQ/`
 and `/var/tmp/pg-lisp-p13-ordered-spill-payload-live.o2TGUi/`.
+The local client matrix also passed. With psql 20, both engines
+passed all 189 scenarios. With psql 16, both passed 182 scenarios
+and produced the same seven expected diagnostics. See
+`/var/tmp/pg-lisp-p13-ordered-spill-payload-client-parity.s1Sf43/`.
+
+Indexed INSERT can prove an applicable unique range empty by
+checking the right edge of the index while holding the writer
+lock. Every later separator must be strictly below the inclusive
+lower bound, and the final leaf must contain no qualifying
+physical TID. Inconclusive pages use the existing bounded
+cursor and preserve scalar conflict checks. The new fixture
+covers empty and multilevel indexes and inclusive composite
+prefixes. Interior int4 and int8 inserts matched C, including
+duplicate rejection and rollback. See
+`/var/tmp/pg-lisp-p13-unique-append-edge-interior.6zAqqL/`.
+
+The 36 P13 cold trios saved about 11.6 MiB of indexed setup
+allocation per workload and budget. Setup CPU changed by
+−8% to +3%. Four of twelve groups met both 3× client targets.
+The 30 P14 cold pairs saved 24–30 MiB in default-cache indexed
+int4, int8 and network INSERT, with CPU within 1%. Peak RSS
+changed by −1.3 to +4.1 MiB across those three cases. Both arms
+matched survivor and index checks and wrote zero WAL on repeat
+FREEZE. See `/var/tmp/pg-lisp-p13-unique-append-edge-cold.jdHxmF/`
+and `/var/tmp/pg-lisp-p14-unique-append-edge-cold.wEuvoC/`.
+The final P13 rerun with the conservative page guards passed
+36 pairs against C. Client CPU used 1.69–2.76× C, and peak RSS
+used 1.95–3.84× C. Four of twelve workload and budget groups
+met the peak RSS target. See
+`/var/tmp/pg-lisp-p13-unique-append-edge-final-c.Xs3SFq/`.
 
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
