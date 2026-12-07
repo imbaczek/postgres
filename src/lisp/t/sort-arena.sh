@@ -6,12 +6,13 @@ BASE=$(cd "$(dirname "$0")/.." && pwd)
 PORT=${PORT:-5490}
 CONTROL_PORT=${CONTROL_PORT:-$((PORT + 1))}
 SBCL=${SBCL:-sbcl}
+. "$BASE/t/test-support.sh"
+test_require_disk_space "${TMPDIR:-/tmp}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-sort-arena.XXXXXX")
 PGDATA="$TMP/data"
 LOG="$TMP/server.log"
 SRV=
 CLIENT=
-. "$BASE/t/test-support.sh"
 test_debug_setup sort-arena "$PORT" "$TMP" "$LOG"
 
 cleanup() {
@@ -110,9 +111,9 @@ control <<'LISP' >/dev/null
 (defvar *ordered-limit-run-count* 0)
 (let ((original (symbol-function 'pg::write-query-sort-run)))
   (setf (symbol-function 'pg::write-query-sort-run)
-        (lambda (items order)
+          (lambda (&rest arguments)
           (incf *ordered-limit-run-count*)
-          (funcall original items order))))
+            (apply original arguments))))
 LISP
 ordered='select id, label from arena_rows order by id % 11'
 run -c "$ordered limit 550" > "$TMP/top-n.out" || fail "ordered LIMIT failed"

@@ -9,6 +9,7 @@ import runpy
 import shutil
 import signal
 import struct
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -3151,6 +3152,29 @@ def main():
                         help="check compressed-WAL standby replay, restart and promotion")
     args = parser.parse_args()
     fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
+    create_server = fixture["OwnedLisp"]
+    roots = []
+
+    def owned_server(*args, **kwargs):
+        server = create_server(*args, **kwargs)
+        roots.append(server.root)
+        return server
+
+    fixture["OwnedLisp"] = owned_server
+    try:
+        run_checks(fixture, args)
+    except BaseException:
+        for root in roots:
+            if root.exists():
+                print(f"autovacuum-freeze: retained artifacts={root}", file=sys.stderr)
+        raise
+    else:
+        for root in roots:
+            if root.exists():
+                shutil.rmtree(root)
+
+
+def run_checks(fixture, args):
     if args.check_spill_lz4_promotion:
         verify_spill_lz4_standby_promotion(fixture)
         print("autovacuum-freeze: spill LZ4 standby restart and promotion PASS")

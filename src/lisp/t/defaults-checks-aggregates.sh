@@ -7,7 +7,7 @@ PG_C_BINDIR=${PG_C_BINDIR:?set PG_C_BINDIR to the repository C PostgreSQL bin di
 PYTHON=${PYTHON:-python3}
 PORT=${PORT:-6732}
 REFERENCE_PORT=${REFERENCE_PORT:-6733}
-test_require_disk_space "${TMPDIR:-/tmp}"
+test_require_disk_space "${TMPDIR:-/tmp}" /tmp
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-defaults-checks-aggregates.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 NATIVE= C_RUNNING=

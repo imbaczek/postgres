@@ -7,12 +7,13 @@ set -eu
 
 BASE=$(cd "$(dirname "$0")/.." && pwd)
 PORT=${PORT:-5461}
+. "$BASE/t/test-support.sh"
+test_require_disk_space "${TMPDIR:-/tmp}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg-smoke.XXXXXX")
 LOG="$TMP/server.log"
 OUT="$TMP/out"
 GOLDEN="$BASE/t/psql-smoke.out"
 SRV=
-. "$BASE/t/test-support.sh"
 test_debug_setup psql-smoke "$PORT" "$TMP" "$LOG"
 
 cleanup() {

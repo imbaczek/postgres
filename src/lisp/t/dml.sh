@@ -7,7 +7,7 @@ PG_C_BINDIR=${PG_C_BINDIR:?set PG_C_BINDIR to the repository C PostgreSQL bin di
 PYTHON=${PYTHON:-python3}
 PORT=${PORT:-6752}
 REFERENCE_PORT=${REFERENCE_PORT:-6753}
-test_require_disk_space "${TMPDIR:-/tmp}"
+test_require_disk_space "${TMPDIR:-/tmp}" /tmp
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pg-dml.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 NATIVE= C_RUNNING=
