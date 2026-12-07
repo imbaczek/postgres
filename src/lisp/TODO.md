@@ -2622,6 +2622,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     for 4, 5 and 9 stacks respectively. See
     `/var/tmp/pg-lisp-p12-return-query-direct-spool-values.FzTxCs/`
     and `/var/tmp/pg-lisp-p12-return-query-table-direct-from-profile.1dcH9I/`.
+    A REPL quota-counter comparison verified per-file and total byte
+    counts in five runs of 2,097,152 writes per pattern. Mutable
+    counters and a last-path cache saved roughly 1–2 ns per update
+    over the current hash update for burst and alternating patterns.
+    That saves tens of microseconds at 20,000 rows, so quota
+    accounting kept its current representation. The same allocation
+    profiles attribute 28.1% of ASCII127 samples and 12.5–12.6% of
+    integer samples to copying fixed return rows. That copy protects
+    rows retained in memory. Once the compact spool has opened its
+    output file, it encodes each new row synchronously and need only
+    borrow its payload during that call.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
