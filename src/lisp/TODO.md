@@ -13746,6 +13746,29 @@ and 0.85–3.89× C peak RSS for FREEZE plus CHECKPOINT. Three layouts
 met both 3× targets. See
 `/var/tmp/pg-lisp-p14-recycled-heap-extension-qualification.j5cchZ/`.
 
+The heap reap pass batches reads within consecutive affected blocks.
+A relation I/O census at 24,000 rows counted 12,031 alternating-text
+TOAST reap reads before and 1,531 after, each totaling 93.99 MiB.
+Sparse alternating bytea TOAST reap still read 32 pages individually.
+All 30 tmpfs trios passed survivor and index checks, with matching
+first-pass Lisp WAL volume and zero WAL on all 60 Lisp repeat freezes.
+Paired cluster CPU medians changed by −5.3% to +7.4% for FREEZE plus
+CHECKPOINT. Alternating text used 3.84× C cluster CPU on tmpfs.
+Two regular-filesystem trios per text layout measured paired CPU
+reductions of 37.9% for alternating and 19.3% for middle deletes.
+The alternating trial still used 3.98× C. The large random-bytea
+regular-filesystem run timed out during VACUUM. Six smaller
+regular-filesystem pairs passed, all with zero WAL on repeat FREEZE.
+The Rove fixture checks two contiguous runs and an isolated block
+against the physical read spans. All 2,211 Rove tests and the
+scheduler, reloptions, standby and WAL crash checks passed. See
+`/var/tmp/pg-lisp-p14-vacuum-relation-io-census.WjkpCj/`,
+`/var/tmp/pg-lisp-p14-vacuum-bounded-reap-io-census.9WMFeC/`,
+`/var/tmp/pg-lisp-p14-bounded-reap-reads-ab.Wr0kCm/`,
+`/var/tmp/pg-lisp-p14-bounded-reap-reads-disk-ab.fZ9fLp/`,
+`/var/tmp/pg-lisp-p14-bounded-reap-reads-disk-final.TWDVuq/` and
+`/var/tmp/pg-lisp-p14-bounded-reap-reads-functional.Gsr5OV/`.
+
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT

@@ -518,15 +518,26 @@ OFFSETS is this block's entry, so the walk avoids a store lookup for each dead s
 
 (defun heap-vacuum-remove-dead-tids (relfilenode blocks dead fsm oldest-xmin freeze-cutoff)
   "Reap indexed LP_DEAD slots in heap block order using the index cleanup store.
-Sparse revisits use single-page reads to avoid fetching gaps between affected blocks."
-  (let ((*smgr-read-window* nil)
-        (visible-pages 0)
-        (frozen-pages 0))
+Read ahead only within a consecutive run of affected heap blocks."
+  ;; BLOCKS is ascending. The zero limit makes the first block set its run bound.
+  (let* ((read-window (when (and *vacuum-source-page* (cdr blocks))
+                        (make-smgr-read-window *vacuum-source-page* 0)))
+         (*smgr-read-window* read-window)
+         (visible-pages 0)
+         (frozen-pages 0))
     (loop with table = (btree-vacuum-tid-blocks-table dead)
-          for block in blocks
+          for tail on blocks
+          for block = (car tail)
           for visited-pages from 0
           for offsets = (gethash block table)
           do (check-vacuum-stop visited-pages)
+             (when (and read-window (>= block (smgr-read-window-block-limit read-window)))
+               (setf (smgr-read-window-block-limit read-window)
+                     (loop with run-end = (1+ block)
+                           for next in (cdr tail)
+                           while (= next run-end)
+                           do (incf run-end)
+                           finally (return run-end))))
              (let ((free-space nil))
                (with-vacuum-page-retry (page source-page relfilenode block :copy-source-p nil)
                  (multiple-value-bind (status normalized derived-action-bytes reaped)

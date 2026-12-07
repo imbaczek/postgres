@@ -190,6 +190,49 @@
       (rove:ok (eq retired (wal-take-recycled-dirty-page)))
       (rove:ok (zerop (hash-table-count (heap-fsm-pages fsm))))))
 
+(rove:deftest vacuum-reap-read-ahead-stops-at-block-gaps
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*wal-control-metadata* nil)
+             (*vacuum-source-page* (make-page))
+             (*vacuum-source-page-handle* (make-buf-page-handle))
+             (node 126)
+             (page (page-init))
+             (blocks '(0 1 4 6 7))
+             (reads nil)
+             (visited nil)
+             (read-span (symbol-function 'port-read-relation-span))
+             (proposal (symbol-function 'vacuum-reap-page-proposal))
+             (vm-status (symbol-function 'visibilitymap-status)))
+         (unwind-protect
+              (progn
+                (smgr-create node)
+                (dotimes (block 8)
+                  (setf (aref page 100) block)
+                  (smgr-write node block page))
+                (setf (symbol-function 'port-read-relation-span)
+                      (lambda (stream block bytes size)
+                        (push (list block (/ size +blcksz+)) reads)
+                        (funcall read-span stream block bytes size))
+                      (symbol-function 'vacuum-reap-page-proposal)
+                      (lambda (source scratch block offsets xmin cutoff)
+                        (declare (ignore scratch block offsets xmin cutoff))
+                        (push (aref source 100) visited)
+                        (values 0 nil nil nil))
+                      (symbol-function 'visibilitymap-status)
+                      (constantly 0))
+                (heap-vacuum-remove-dead-tids node blocks (make-btree-vacuum-tid-blocks)
+                                              (make-heap-fsm) 3 3)
+                (rove:ok (equal blocks (nreverse visited)))
+                (rove:ok (equal '((0 2) (4 1) (6 2)) (nreverse reads))))
+           (setf (symbol-function 'port-read-relation-span) read-span
+                 (symbol-function 'vacuum-reap-page-proposal) proposal
+                 (symbol-function 'visibilitymap-status) vm-status)
+           (smgr-close-all))))))
+
 (rove:deftest transaction-admits-only-unborrowed-resident-pages
     (call-with-queued-clog-test
      (lambda ()
