@@ -14,6 +14,9 @@
 (defvar *plpgsql-result-receiver-borrows-rows-p* nil
   "Whether the current receiver accepts a checked fixed row with a second argument of T.")
 
+(defvar *plpgsql-result-wire-text-slots* nil
+  "Result fields whose terminal receiver can consume UTF-8 bytes.")
+
 (defvar *plpgsql-result-variables* nil
   "The invocation's output parameters, even when a nested block shadows their names.")
 
@@ -683,7 +686,12 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (call-with-admitted-select-plan
             plan
             (lambda (relations)
-              (map-query-plan-rows plan relations #'receive-row :borrow-row-values-p t)))))
+              (let* ((root (query-plan-physical plan))
+                     (*select-wire-text-demand*
+                       ;; A sort may write its own spill before the routine receiver.
+                       (when (and *plpgsql-result-wire-text-slots* (eq (first root) :project))
+                         (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
+                (map-query-plan-rows plan relations #'receive-row :borrow-row-values-p t))))))
         (executor
          (unless (getf query :returning)
            (ereport "42601" "~a query does not return tuples" (symbol-name type)))
@@ -1158,7 +1166,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
       (vector (car items))
       (coerce items 'vector)))
 
-(defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields borrow-result-rows-p)
+(defun run-plpgsql-block (stream block &optional routine arguments input-collation receive expected-record-fields borrow-result-rows-p result-wire-text-slots)
   "Execute a validated block with a fresh procedural frame."
   (with-plpgsql-variable-pool-scope
     (let* ((qualifier (plpgsql-invocation-label routine))
@@ -1166,6 +1174,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (*plpgsql-routine* routine)
            (*plpgsql-result-receiver* receive)
            (*plpgsql-result-receiver-borrows-rows-p* borrow-result-rows-p)
+           (*plpgsql-result-wire-text-slots* result-wire-text-slots)
            (*plpgsql-expected-record-fields* expected-record-fields)
            (*plpgsql-execution-p* t)
            (*statement-nested-p* t)

@@ -19,7 +19,8 @@ with a second argument of T. The spool copies it only for in-memory retention."
                     (output-quota *query-temp-quota*))
     (unwind-protect
          (progn
-           (setf spool (make-compact-query-row-spool))
+           (setf spool (make-compact-query-row-spool)
+                 (query-row-spool-wire-text-slots spool) wire-text-slots)
            (flet ((spill (spool)
                     ;; Retain the output file after the routine body owner closes.
                     (unless output-owner

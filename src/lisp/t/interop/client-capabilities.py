@@ -2867,6 +2867,12 @@ def verify_plpgsql_return_query_table(cursor):
     assert sorted(cursor.execute(
         "SELECT * FROM p12_return_table_filtered(%s)", (3,), prepare=True, binary=True,
     ).fetchall()) == [(3, wide_label), *expected]
+    with_ordinality = cursor.execute(
+        "SELECT * FROM p12_return_table_filtered(%s) WITH ORDINALITY",
+        (10,), prepare=True, binary=True,
+    ).fetchall()
+    assert sorted((n, label) for n, label, _ in with_ordinality) == expected
+    assert [ordinal for _, _, ordinal in with_ordinality] == list(range(1, 601))
     assert cursor.execute("""
         SELECT count(*) FROM p12_return_table_filtered(%s) WHERE length(label) = 127
     """, (10,), prepare=True, binary=True).fetchone() == (600,)

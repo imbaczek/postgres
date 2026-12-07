@@ -32,8 +32,8 @@ original expression objects because slice lookup uses EQ."
                            (loop for descriptor in specification
                                  append (remove nil
                                                 (list* (getf descriptor :input) (getf descriptor :aggregate-filter)
-                                                      (getf (getf descriptor :aggregate-sort)
-                                                            :order-inputs))))))
+                                                       (getf (getf descriptor :aggregate-sort)
+                                                             :order-inputs))))))
                (targets (mapcar (lambda (expr) (list :expr expr)) (append groups inputs))))
           (let ((projection (list :project targets (fourth aggregate))))
             (values (simple-select-toast-demand projection relations)
@@ -103,8 +103,9 @@ Unrecognized plans and expression forms require full materialization."
 (defvar *select-wire-text-demand* nil
   "Physical scan and zero-based slots used only by terminal DataRow writers.")
 
-(defun simple-select-wire-text-demand (node relations)
-  "Prove that selected text columns are used only as terminal result fields."
+(defun simple-select-wire-text-demand (node relations &optional result-slots)
+  "Prove that selected text columns are used only as terminal result fields.
+When RESULT-SLOTS is supplied, unmarked targets consume SQL values."
   (let ((order nil))
     (when (member (first node) '(:distinct-on :hash-distinct-on)) (setf node (third node)))
     (case (first node)
@@ -129,10 +130,11 @@ Unrecognized plans and expression forms require full materialization."
                          t))
                      (walk (expression)
                        (walk-toast-demand-expression expression #'record-consumer :wire))
-                     (walk-target (target)
+                     (walk-target (target ordinal)
                        (let* ((expr (getf target :expr))
                               (slot (when (eq (first expr) :col) (second expr))))
-                         (if (and (integerp slot) (<= 1 slot (length columns))
+                         (if (and (or (null result-slots) (= 1 (sbit result-slots ordinal)))
+                                  (integerp slot) (<= 1 slot (length columns))
                                   (member (getf target :type) '(:text :varchar))
                                   (member (pg-column-type (aref columns (1- slot))) '(:text :varchar)))
                              (progn (pushnew slot candidates) t)
@@ -146,7 +148,11 @@ Unrecognized plans and expression forms require full materialization."
                              (walk expr)))))
               (when (and table (not (getf relation :row-source))
                          (not (getf relation :join-order-base))
-                         (every #'walk-target targets) candidates
+                         (or (null result-slots) (= (length result-slots) (length targets)))
+                         (loop for target in targets
+                               for ordinal from 0
+                               always (walk-target target ordinal))
+                         candidates
                          (every #'walk filters)
                          (every #'walk-order order)
                          (or (eq (first scan) :seq-scan)

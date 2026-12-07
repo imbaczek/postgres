@@ -562,6 +562,41 @@
          (rove:ok (rove:signals (make-query-replay-reader store :borrow-memory-p t) 'error))
       (close-query-replay-store store))))
 
+(rove:deftest compact-spill-preserves-wire-text-and-bytea-types
+    (let* ((*backend* nil)
+           (*query-temp-directory* (uiop:temporary-directory))
+           (text (make-string 65 :initial-element #\月))
+           (bytes (sb-ext:string-to-octets text :external-format :utf-8))
+           (row (vector bytes bytes)))
+      (let* ((ascii (sb-ext:string-to-octets "a" :external-format :utf-8))
+             (decoded (bytes->string ascii :compact-ascii-p t)))
+        (rove:ok (= (query-spill-value-size (vector ascii) #*1)
+                    (query-spill-value-size (vector decoded)))))
+      (dolist (buffer-size '(16 1024))
+        (with-query-temp-files
+          (let ((spool (make-compact-query-row-spool 1))
+                (store nil))
+            (unwind-protect
+                 (progn
+                   (setf (query-row-spool-wire-text-slots spool) #*10
+                         (query-row-spool-compact-output-buffer spool)
+                         (make-array buffer-size :element-type '(unsigned-byte 8)))
+                   (query-row-spool-append spool row)
+                   (query-row-spool-seal spool)
+                   (setf store (adopt-sealed-query-row-spool spool))
+                   (let ((sql-reader (make-query-replay-reader store))
+                         (wire-reader (make-query-replay-reader store :wire-text-slots #*10)))
+                     (rove:ok (equalp (sql-iterator-next sql-reader) (vector text bytes)))
+                     (let ((wire-row (sql-iterator-next wire-reader)))
+                       (if (= buffer-size 16)
+                           (rove:ok (equalp wire-row (vector text bytes)))
+                           (progn
+                             (rove:ok (equalp wire-row row))
+                             (rove:ok (array-displacement (svref wire-row 0))))))))
+              (if store
+                  (close-query-replay-store store)
+                  (close-query-row-spool spool))))))))
+
 (rove:deftest compact-row-spool-charges-base-strings-by-storage-width
     (let ((*query-temp-directory* (uiop:temporary-directory)))
       (with-query-temp-files

@@ -1147,7 +1147,7 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
 
 (defconstant +query-spill-vector-overhead+ 64)
 
-(defun query-spill-value-size (value)
+(defun query-spill-value-size (value &optional wire-text-slots)
   "Estimate retained row memory without building its printed representation."
   (cond
     ((integerp value)
@@ -1160,8 +1160,15 @@ Normal close errors propagate; abnormal cleanup preserves the original exit."
      (+ 40 (* 4 (length value))))
     ((simple-vector-p value)
      (+ +query-spill-vector-overhead+
-        (loop for index below (length value)
-              sum (query-spill-value-size (svref value index)))))
+        (if wire-text-slots
+            (loop for element across value
+                  for slot across wire-text-slots
+                  ;; Text octets use at most the decoded string's storage width.
+                  sum (if (and (= slot 1) (typep element '(vector (unsigned-byte 8))))
+                          (+ 40 (length element))
+                          (query-spill-value-size element)))
+            (loop for index below (length value)
+                  sum (query-spill-value-size (svref value index))))))
     ((and (vectorp value) (typep value '(vector (unsigned-byte 8))))
      (+ +query-spill-vector-overhead+ (length value)))
     ((vectorp value)
@@ -1702,10 +1709,12 @@ Adopt a simple compact address and normalize an adjustable general address."
 (defun make-query-sort-spill-buffer ()
   (make-array +query-sort-spill-buffer-size+ :element-type '(unsigned-byte 8)))
 
-(defun encode-query-sort-spill-item (value buffer &optional (start 0) (limit (length buffer)))
+(defun encode-query-sort-spill-item (value buffer &optional (start 0) (limit (length buffer)) wire-text-slots)
   "Encode VALUE into BUFFER and return the frame size.
 Return NIL if the value, nesting depth, or encoded size needs the general format.
-Write within [START, LIMIT) and leave the frame length relative to START."
+Write within [START, LIMIT) and leave the frame length relative to START.
+WIRE-TEXT-SLOTS is an exact-width top-level row mask. Octets in marked
+fields are validated UTF-8 supplied by the terminal producer."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum start limit))
   (unless (<= 0 start (+ start 3) limit (length buffer))
@@ -1730,7 +1739,7 @@ Write within [START, LIMIT) and leave the frame length relative to START."
                  (put-byte 5)
                  (put-size (- end start))
                  (setf position end)))
-             (put-value (value depth)
+             (put-value (value depth &optional wire-text-p)
                (declare (type (integer 0 33) depth))
                (when (> depth 32) (return-from encode-query-sort-spill-item nil))
                (cond
@@ -1754,7 +1763,7 @@ Write within [START, LIMIT) and leave the frame length relative to START."
                   (let ((size (length value)))
                     (when (> (+ position 3 size) limit)
                       (return-from encode-query-sort-spill-item nil))
-                    (put-byte 8)
+                    (put-byte (if wire-text-p 5 8))
                     (put-size size)
                     (replace buffer value :start1 position)
                     (incf position size)))
@@ -1763,7 +1772,11 @@ Write within [START, LIMIT) and leave the frame length relative to START."
                     (return-from encode-query-sort-spill-item nil))
                   (put-byte 6)
                   (put-size (length value))
-                  (loop for element across value do (put-value element (1+ depth))))
+                  (if (and wire-text-slots (zerop depth))
+                      (loop for element across value
+                            for slot from 0
+                            do (put-value element 1 (= 1 (sbit wire-text-slots slot))))
+                      (loop for element across value do (put-value element (1+ depth)))))
                  ((and (eq (type-of value) 'sql-array)
                        (sql-array-type (sql-array-element-type-id value)))
                   (put-byte 10)
@@ -1930,16 +1943,25 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
     (write-sequence buffer stream :start start :end end)
     (query-temp-account-space pathname size stream)))
 
-(defun write-query-sort-spill-item (stream pathname buffer item)
+(defun write-query-sort-spill-item (stream pathname buffer item &optional wire-text-slots)
   "Write ITEM to the owned sort run and account for its temporary-file bytes."
-  (let ((size (encode-query-sort-spill-item item buffer)))
+  (let ((size (encode-query-sort-spill-item item buffer 0 (length buffer) wire-text-slots)))
     (if size
         (write-compact-sort-spill-frame stream pathname buffer 0 size)
         (progn
           (query-temp-check-space pathname 1)
           (write-byte #xff stream)
           (query-temp-account-space pathname 1 stream)
-          (query-spill-write-record stream item)))))
+          (query-spill-write-record
+           stream
+           (if wire-text-slots
+               ;; The general format must retain the SQL text representation.
+               (map 'vector (lambda (value slot)
+                              (if (and (= slot 1) (typep value '(vector (unsigned-byte 8))))
+                                  (bytes->string value :compact-ascii-p t)
+                                  value))
+                    item wire-text-slots)
+               item))))))
 
 (defstruct (sort-merge-frame (:constructor %make-sort-merge-frame (bytes slots)))
   bytes slots item)
@@ -2062,6 +2084,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
   (scroll-anchor-offset 0)
   hash-spill-p
   compact-p
+  wire-text-slots
   compact-output-buffer
   indexed-p
   index-pathname
@@ -2118,7 +2141,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
          (or (query-row-spool-compact-output-buffer spool)
              (setf (query-row-spool-compact-output-buffer spool)
                    (make-query-sort-spill-buffer)))
-         row)
+         row (query-row-spool-wire-text-slots spool))
         (query-spill-write-record stream row))
     (when (query-row-spool-index-stream spool)
       (append-query-row-spool-offset spool start))
@@ -2169,7 +2192,7 @@ Spill writers finish encoding borrowed rows before returning."
          (row-bytes (unless (or output (query-row-spool-hash-spill-p spool))
                       (if (query-row-spool-compact-p spool)
                           ;; The list cell and index slot coexist during adoption.
-                          (+ 32 (query-spill-value-size row))
+                          (+ 32 (query-spill-value-size row (query-row-spool-wire-text-slots spool)))
                           (query-spill-record-size row))))
          (spill-p (and (not output)
                        (or (query-row-spool-hash-spill-p spool)

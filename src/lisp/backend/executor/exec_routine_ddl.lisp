@@ -1025,7 +1025,7 @@ Weak keys allow replaced descriptors to be collected."
                             (database-routines (current-database)))))
           (setf (backend-portal-routine-accept-pending-p *backend*) t))))))
 
-(defun run-stored-plpgsql-routine (routine arguments input-collation &optional receive expected-record-fields borrow-result-rows-p)
+(defun run-stored-plpgsql-routine (routine arguments input-collation &optional receive expected-record-fields borrow-result-rows-p result-wire-text-slots)
   (check-sql-routine-call-depth)
   (detach-select-index-scans)
   (let ((*nonatomic-plpgsql-p* (and *nonatomic-plpgsql-p* (pg-routine-procedure-p routine)))
@@ -1034,7 +1034,8 @@ Weak keys allow replaced descriptors to be collected."
         (*select-index-lease-groups* nil)
         (*sql-routine-call-depth* (1+ *sql-routine-call-depth*)))
     (run-plpgsql-block nil (select-plpgsql-routine-body routine)
-                       routine arguments input-collation receive expected-record-fields borrow-result-rows-p)))
+                       routine arguments input-collation receive expected-record-fields borrow-result-rows-p
+                       result-wire-text-slots)))
 
 (defun evaluate-scalar-sql-record-routine (routine arguments input-collation expected-record-fields)
   "Use SQL's result projector, consuming just the first row of a scalar call."
@@ -1470,13 +1471,18 @@ The second value is true when a FROM scan receives fixed row vectors."
     (return-from make-stored-routine-set-iterator
       (let* ((record-fields (when (eq (pg-routine-result-type routine) :record)
                               (or expected-record-fields (pg-routine-result-fields routine))))
-             (vectors-p (and record-fields record-values-only-p)))
+             (vectors-p (and record-fields record-values-only-p))
+             ;; WITH ORDINALITY adds an outer slot after materialization.
+             (result-wire-text-slots (when (and vectors-p wire-text-slots
+                                                (= (length wire-text-slots) (length record-fields)))
+                                       wire-text-slots)))
         (values (materialize-routine-set
                  (lambda (receive)
                    (run-stored-plpgsql-routine routine arguments input-collation receive
-                                               expected-record-fields (not (null record-fields))))
+                                               expected-record-fields (not (null record-fields))
+                                               result-wire-text-slots))
                  :record-fields record-fields :record-values-only-p vectors-p
-                 :wire-text-slots (when vectors-p wire-text-slots))
+                 :wire-text-slots result-wire-text-slots)
                 vectors-p))))
   (check-sql-routine-call-depth)
   (let* ((*sql-routine-input-collation* input-collation)

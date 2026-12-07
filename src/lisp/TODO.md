@@ -2712,6 +2712,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     3.32–4.45× C CPU and 3.03–3.74× C peak RSS. See
     `/var/tmp/pg-lisp-p12-routine-wire-spill-warm.Wgqnov/` and
     `/var/tmp/pg-lisp-p12-routine-wire-spill-cold.qyBrcl/`.
+    Terminal fixed PL/pgSQL result producers now preserve inline
+    UTF-8 through eligible heap projections and compact spill. The
+    planner excludes columns used as SQL values, and the general
+    spill format still writes text. The masked octet charge matches
+    the previous ASCII string charge. In 42 pinned cold trios the
+    producer trial reduced CPU by 22.1–30.7% across six Unicode
+    cases and allocation by up to 5.39 MiB per 20,000 rows. Unicode
+    cases used 2.60–3.18× C CPU and 3.02–3.74× C peak RSS. The same-image
+    ASCII127 paired medians improved by 1.7% and 2.9% across the two
+    memory budgets. The integer and bytea paired medians varied by
+    −0.5% to +1.8%. See
+    `/var/tmp/pg-lisp-p12-routine-source-wire-warm.9C813c/` and
+    `/var/tmp/pg-lisp-p12-routine-source-wire-cold.DIXXfB/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
