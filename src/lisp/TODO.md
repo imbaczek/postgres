@@ -13900,6 +13900,16 @@ are from one instrumented run per layout. All ten survivor checks
 passed and the repeat freezes wrote zero WAL. See
 `/var/tmp/pg-lisp-p14-wal-subphase-census.aJtSSb/`.
 
+A full GC between the fixture checkpoint and FREEZE was tested in
+24 same-image tmpfs pairs across external text and indexed int4, int8
+and ASCII127. All pairs passed survivor and index checks, matched WAL
+and wrote zero WAL on repeat FREEZE. Paired peak RSS fell by
+0.07–13.22 MiB, but including the collection raised median total
+CPU by 2.76–15.00 ms in every case and layout. Alternating indexed
+ASCII127 was faster during FREEZE plus CHECKPOINT, but the preceding
+collection cost more than it saved. The GC was a diagnostic only.
+See `/var/tmp/pg-lisp-p14-current-before-freeze-gc.WNN8LG/`.
+
 A B-tree cleanup trial probed the block-keyed dead-TID store using
 the decoded block and offset directly. The flat-store path retained
 its packed key. Four focused leaf tests passed. Rebuilt leaf bytes
