@@ -13877,6 +13877,18 @@ heap reap took 5.1 versus 1.8 ms, and the reapability check took
 less than 0.2 ms in both. The initial scan stayed near 6.7 ms.
 See `/var/tmp/pg-lisp-p14-current-vacuum-int8-phase-census.WwlIjm/`.
 
+A B-tree cleanup trial probed the block-keyed dead-TID store using
+the decoded block and offset directly. The flat-store path retained
+its packed key. Four focused leaf tests passed. Rebuilt leaf bytes
+matched across int4, int8 and 16- and 127-byte keys for alternating,
+middle and no-delete layouts. The alternating isolated leaf medians
+were 1.9–3.3% slower. All 20 tmpfs trios passed survivor and index
+checks, with matching Lisp first-pass WAL and zero WAL on repeat
+FREEZE. Combined CPU rose 4.0% and 4.8% on alternating int4 and
+int8, respectively. Allocation was effectively flat. The trial
+stayed out of production. See
+`/var/tmp/pg-lisp-p14-btree-direct-tid-probe-ab.ocFpiC/`.
+
 The retired-buffer heap extension build passed all 14 paired VACUUM
 layouts with survivor and index checks. Every Lisp repeat FREEZE wrote
 zero WAL. This single-sample check measured 2.01–4.43× C cluster CPU
