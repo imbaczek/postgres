@@ -12817,6 +12817,27 @@ checks with zero repeat WAL. See
 `/var/tmp/pg-lisp-p14-posting-types-ab.VGKLtx/` and
 `/var/tmp/pg-lisp-p14-guarded-posting-qualification.AANZ2L/`.
 
+The cold production image passed 90 VACUUM and CHECKPOINT runs
+against the prior Lisp image and C. Alternating-delete combined CPU
+fell 6.8% for int4, 7.6% for int8, 3.3% for indexed inet, and 0.9%
+for indexed ASCII127 versus the prior Lisp image. Combined CPU was
+3.28–3.84× C on those four alternating cases and 2.05–2.40× on
+their middle-delete counterparts. Peak RSS ranged from 2.59× to
+3.55× C across all cases, with the highest ratios on the unindexed
+ASCII control. First-pass WAL matched across Lisp images.
+See `/var/tmp/pg-lisp-p14-guarded-posting-cold.1S2QAJ/`.
+
+Separating setup from VACUUM showed that INSERT and DELETE had
+already raised the process peak to 117.9–126.7 MiB in the two
+240,000-row indexed integer cases. DELETE alone allocated about
+1.80 GiB in each case, compared with about 28 MiB in VACUUM.
+At 40,000 rows, copies in WAL buffer reads accounted for about
+57% of DELETE allocation samples, and hash-table growth for
+another 37%. The 80,000-row unindexed ASCII127 workload reached
+117.8 MiB after DELETE and 118.3 MiB after VACUUM. See
+`/var/tmp/pg-lisp-p14-setup-peak.SyQecs/` and
+`/var/tmp/pg-lisp-p14-setup-alloc-graph.dsmoRG/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST
