@@ -2543,6 +2543,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     along with the declared TABLE result and earlier routine cases.
     All 2,193 Rove tests passed. See
     `/var/tmp/pg-lisp-p12-fixed-record-spool-client.n8r3SZ/`.
+    All 20 cold trios matched exact binary results against C. The
+    compiled change cut unordered CPU 87–90% at both work budgets
+    and ordered CPU 79% at 64 KiB. Allocation fell about 28 MiB
+    for either integer width and 55–56 MiB for ASCII127. Unordered
+    peak RSS fell 5.2–8.2 MiB. The scalar result control varied by
+    2% in CPU and 0.12 MiB in peak RSS with flat allocation.
+    Composite cases still used 5.47–7.48× C CPU and 3.70–4.92× peak
+    RSS. See `/var/tmp/pg-lisp-p12-fixed-record-spool-qualified-cold.BgFSKS/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
