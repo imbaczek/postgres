@@ -314,13 +314,14 @@ Use a fresh list and finish the releases after a timeout before reporting it."
 
 (defun spool-raw-select-index-tids (cursor spool)
   "Copy unread TIDs in order as bounded blocks of heap block and offset pairs."
-  (let ((chunk (make-array +select-index-tid-chunk-bytes+ :element-type '(unsigned-byte 8)))
-        (position 0)
-        ;; A clone can share its current leaf with the original. Only
-        ;; newly visited leaves can use the private copy.
-        (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))
+  (let* ((chunk (make-array +select-index-tid-chunk-bytes+ :element-type '(unsigned-byte 8)))
+         (position 0)
+         ;; A clone can share its current leaf with the original. Only
+         ;; newly visited leaves can use the private copy.
+         (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil)))
+         (tid-scratch (when leaf-scratch (cons nil nil))))
     (loop for tid = (if leaf-scratch
-                        (btree-scan-next-tid cursor leaf-scratch)
+                        (btree-scan-next-tid cursor leaf-scratch tid-scratch)
                         (select-index-cursor-next-tid cursor))
           while tid
           do (check-for-interrupts)
@@ -340,11 +341,12 @@ Use raw chunks for forced spill and after the first full batch that cannot
 be encoded in fewer bytes."
   (when (<= (query-row-spool-memory-limit spool) 1)
     (return-from spool-select-index-tids (spool-raw-select-index-tids cursor spool)))
-  (let ((scratch (make-array +select-index-tid-run-buffer-bytes+
-                             :element-type '(unsigned-byte 8)))
-        (position 1) (rows 0) (run 0) (first-offset 0) (block nil)
-        ;; Only newly visited leaves may use this private copy.
-        (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil))))
+  (let* ((scratch (make-array +select-index-tid-run-buffer-bytes+
+                              :element-type '(unsigned-byte 8)))
+         (position 1) (rows 0) (run 0) (first-offset 0) (block nil)
+         ;; Only newly visited leaves may use this private copy.
+         (leaf-scratch (when (btree-scan-cursor-p cursor) (list nil)))
+         (tid-scratch (when leaf-scratch (cons nil nil))))
     (setf (aref scratch 0) +select-index-tid-run-marker+)
     (labels ((finish-run ()
                (when (plusp run)
@@ -364,7 +366,7 @@ be encoded in fewer bytes."
                  (setf position 1 rows 0)
                  smaller-p)))
       (loop for tid = (if leaf-scratch
-                          (btree-scan-next-tid cursor leaf-scratch)
+                          (btree-scan-next-tid cursor leaf-scratch tid-scratch)
                           (select-index-cursor-next-tid cursor))
             while tid
             for next-block = (car tid)

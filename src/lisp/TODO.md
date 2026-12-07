@@ -9491,6 +9491,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      pages to return the same rows. See
      `/var/tmp/pg-lisp-p13-range-memory-qualified.FZrxVZ/`.
 
+     The detached range spool now reuses a TID pair in both its
+     compact and raw encoders. A same-image REPL comparison covered
+     consecutive, mixed and shuffled TIDs with resident and forced
+     spill budgets. Both directions replayed exactly, including
+     the compact-to-raw fallback. Across six pairs per group, each
+     measurement encoded 18,240 TIDs. Paired median allocation
+     fell 272–291 KiB and CPU fell 2.2–6.5%. All 45 range cases
+     and three writer overlaps passed at 100,000 rows, as did
+     portal lifecycle with reload, snapshot and quota checks. See
+     `/var/tmp/pg-lisp-p13-detached-tid-scratch-functional.xMASOQ/`.
+
      The TOAST probe and key encoding image passed 36 fresh paired
      client checks at 50,000 rows, with 64 KiB and 4 MiB work memory.
      All twelve CPU medians met the target at 1.63–2.82× C. Both
