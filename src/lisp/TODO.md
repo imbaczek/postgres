@@ -9487,6 +9487,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p13-packed-page-functional.GTOBmj/`,
      `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-ab.qe7qpI/`, and
      `/var/tmp/pg-lisp-p13-packed-page-compaction-typed-repeat.mCQhqP/`.
+     Terminal wire projections now reuse the index scan's scratch row
+     through filters that consume it before advancing. The projection
+     still hands FETCH an owned result vector. In 60 controlled trios
+     against C at both work memory settings, int4, int8 and ASCII127
+     cursors allocated 1.51–1.54 MiB less during delivery. Cold peak
+     RSS changed by at most 0.1 MiB. All 12 client CPU medians were
+     within 3× C. The eight narrow or short-value groups still used
+     3.60–3.86× C peak RSS. Exact binary results also passed for
+     50,000 mixed-width UTF-8 values. All 2,207 Rove tests and paired
+     DML, portal continuation, restart and psql smoke checks passed.
+     See `/var/tmp/pg-lisp-p13-filtered-index-row-scratch-control.nEwvmR/`
+     and `/var/tmp/pg-lisp-p13-filtered-index-row-scratch-functional.AXf4h9/`.
+     In 18 sustained trios with eight executions per setup at 4 MiB,
+     the cursors allocated 12.20–12.25 MiB less. Their median paired
+     CPU changed by −1.72 to +1.60 ms across all eight executions,
+     and peak RSS changed by −0.01 to +1.24 MiB. See
+     `/var/tmp/pg-lisp-p13-filtered-index-row-scratch-sustained.PiZnwj/`.
     Unbounded SELECT now shares the materialized FETCH DataRow batch
     writer. It flushes the first row as before and drains pending
     frames before protocol notices and other messages on the same

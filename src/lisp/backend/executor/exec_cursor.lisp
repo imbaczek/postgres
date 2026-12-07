@@ -731,8 +731,10 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
 
 (defconstant +index-scan-terminal-cache-min-page-acquisitions+ 8)
 
-(defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots)
-  "Read TIDs against SNAPSHOT, retaining at most one immutable heap page."
+(defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
+                                        &optional row-destination)
+  "Read TIDs against SNAPSHOT, retaining at most one immutable heap page.
+ROW-DESTINATION can be reused by a consumer that copies out its values before the next pull."
   (let* ((tids (make-select-index-tid-iterator table path environment))
          (presence (vector (ensure-select-source-identity relation)))
          (placement (make-select-scan-row-placement relations relation))
@@ -778,7 +780,7 @@ The iterator may reuse its TID vector. Read both slots before pulling again."
                      (when visible-p
                        (let* ((limit (+ offset length))
                               (canonical-row (and canonical-reader
-                                                  (funcall canonical-reader page offset limit infomask nil))))
+                                                  (funcall canonical-reader page offset limit infomask row-destination))))
                          (multiple-value-bind (row origins)
                              (if canonical-row
                                  (values canonical-row nil)
@@ -889,7 +891,8 @@ so scanning a larger relation does not evict an otherwise useful cache."
          (fixed-layout (when (eq values-mode :fixed)
                          (make-fixed-heap-row-layout columns)))
          (scratch (and (not placement) (not source)
-                       (or ephemeral-slot (member values-mode '(:fixed :inline)))
+                       (or (eq (select-scan-path-kind path) :index-scan)
+                           ephemeral-slot (member values-mode '(:fixed :inline)))
                        (eql (length (car scratch)) (length columns)) scratch))
          (octet-reader (when (and scratch ephemeral-slot (member ephemeral-slot octet-slots))
                          (make-inline-octet-column-reader columns ephemeral-slot (car scratch))))
@@ -914,7 +917,8 @@ so scanning a larger relation does not evict an otherwise useful cache."
     (when (eq (select-scan-path-kind path) :index-scan)
       (return-from make-select-scan-iterator
         (make-select-index-scan-iterator table path snapshot relation relations
-                                         environment capture-p demand (wire-text-slots-for-scan node))))
+                                         environment capture-p demand (wire-text-slots-for-scan node)
+                                         (car scratch))))
     (unless (eq (select-scan-path-kind path) :seq-scan)
       (error "A resumable producer requires a SeqScan plan"))
     (when (and fixed-layout (cdr scratch))
@@ -1503,11 +1507,27 @@ separate projection. Closing the result closes the sort and its source."
         (1- (second expression))))))
 
 (defun make-terminal-wire-column-iterator (node relations slot)
-  "Project a terminal column into an owned vector suitable for a FETCH spool."
+  "Project a terminal column into an owned vector suitable for a FETCH spool.
+Filters consume each borrowed scan row before the next pull. Other operators
+use the ordinary iterator because they may retain input rows."
   (instrument-physical-plan-iterator
    node
    (make-mapping-sql-iterator
-    (make-physical-plan-iterator (third node) relations)
+    (labels ((build-input (input relations)
+               (case (first input)
+                 (:index-scan
+                  (let* ((relation (physical-scan-relation input relations))
+                         (columns (pg-class-columns (getf relation :table)))
+                         (scratch (list (make-array (length columns)))))
+                    (instrument-physical-plan-iterator
+                     input (make-select-scan-iterator input relations nil nil nil nil nil scratch))))
+                 (:filter
+                  (instrument-physical-plan-iterator
+                   input (make-physical-filter-iterator input relations nil nil #'build-input)))
+                 (otherwise (make-physical-plan-iterator input relations)))))
+      (if *datum-origin-capture*
+          (make-physical-plan-iterator (third node) relations)
+          (build-input (third node) relations)))
     (lambda (row)
       (if (and row (not *datum-origin-capture*))
           (values (vector (aref row slot)) t nil)
@@ -2919,7 +2939,7 @@ Check the first byte before loading words, which skip shared UUID prefixes."
                (if negated (not matched) matched)))))
        t (make-ascii-regex-pair-test fold negated) nil nil nil pattern-slot))))
 
-(defun make-physical-filter-iterator (node relations &optional count-only-p key-slot)
+(defun make-physical-filter-iterator (node relations &optional count-only-p key-slot (make-input #'make-physical-plan-iterator))
   (let* ((qual (second node))
          (child (third node))
          (metadata (and *query-plan-instrumentation-p* *cte-active-plan*
@@ -2937,7 +2957,7 @@ Check the first byte before loading words, which skip shared UUID prefixes."
                (eq (first child) :seq-scan)
                (make-select-scan-iterator child relations slot accept-value count-only-p span-compare key-slot))
           (make-mapping-sql-iterator
-           (make-physical-plan-iterator child relations)
+           (funcall make-input child relations)
            (lambda (row)
              (let ((accepted-p (if fast-filter (funcall fast-filter row)
                                    (true-p (eval-expr qual row)))))
