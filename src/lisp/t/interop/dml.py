@@ -26,6 +26,13 @@ SETUP = (
 )
 
 CASES = [
+    "CREATE TABLE dml_adopted_index(id int)",
+    "INSERT INTO dml_adopted_index VALUES(1),(2)",
+    "CREATE UNIQUE INDEX dml_adopted_key ON dml_adopted_index(id)",
+    "ALTER TABLE dml_adopted_index ADD PRIMARY KEY USING INDEX dml_adopted_key",
+    "DROP INDEX dml_adopted_key",
+    "INSERT INTO dml_adopted_index VALUES(1)",
+    "INSERT INTO dml_adopted_index VALUES(NULL)",
     "UPDATE dml_successor SET v=20 WHERE id=1 RETURNING old.v,new.v",
     "INSERT INTO dml_successor VALUES(1,30) ON CONFLICT(id) DO UPDATE SET v=excluded.v RETURNING old.v,new.v",
     "INSERT INTO dml_varchar VALUES ('éλ  ') RETURNING v",
@@ -211,6 +218,9 @@ def check_restart(reference, native, base, socket):
                     "SELECT * FROM dml_nullable", "SELECT * FROM dml_self ORDER BY id",
                     "SELECT count(*),sum(id) FROM dml_generated",
                     "SELECT count(*) FROM dml_sink", "SELECT count(*) FROM dml_cancel",
+                    "SELECT id FROM dml_adopted_index ORDER BY id",
+                    "INSERT INTO dml_adopted_index VALUES(1) ON CONFLICT ON CONSTRAINT dml_adopted_key DO NOTHING",
+                    "INSERT INTO dml_adopted_index VALUES(NULL)",
                     "INSERT INTO dml_target(id) VALUES(70) ON CONFLICT(id) DO UPDATE SET v=excluded.id RETURNING id,old.v,new.v",
                     "DELETE FROM dml_target WHERE id=70 RETURNING id,v"):
             outcomes = [peer.observe(sql) for peer in peers]
