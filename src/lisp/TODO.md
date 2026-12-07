@@ -9454,6 +9454,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p13-index-build-recycle-verified.lbBvDN/` and
      `/var/tmp/pg-lisp-p13-index-contention-current.kCa0N3/`.
 
+     With recycling enabled in both arms, the maximum-key check
+     passed 36 more exact client pairs. Ascending heap order saved
+     29.3–32.9% setup CPU and about 37.6 MiB of allocation. Shuffled
+     order kept setup CPU within 0.8% and allocated another
+     2.7–2.8 MiB. Ascending setup peak RSS rose 4.5–5.0 MiB, and
+     shuffled peak RSS rose in five of six workloads. The maximum-key
+     trial stayed out of production. See
+     `/var/tmp/pg-lisp-p13-recycled-index-max-key-ab.IR7qGT/`.
+
      At `7bcdca655ed`, 48 paired client checks at 50,000 rows
      passed with 64 KiB and 4 MiB work memory. Autovacuum was disabled
      for the test tables. CPU medians were 1.82–3.16× C. Ordered
