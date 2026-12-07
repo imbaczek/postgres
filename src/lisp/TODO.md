@@ -2984,6 +2984,22 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   exception, ASCII127 and bigint SQL holdouts showed no material
   allocation change. All 2,201 Rove tests passed. See
   `/var/tmp/pg-lisp-p12-plpgsql-lexical-stack-arguments.HgS1E7/`.
+  The required paired client matrix then passed 189 scenarios on each
+  engine. See `/var/tmp/pg-lisp-p12-plpgsql-lexical-stack-interop.N6vJtn/`.
+  Savepoint capture now reuses the immutable empty foreign-key state
+  and captures the two relation ownership lists without temporary
+  lists. In 15 fresh trios of ordinary int4, nested int4 and bigint
+  exception blocks with exact binary rows, first-query allocation fell
+  1.85–3.71 MiB and paired peak RSS fell 0.66–2.33 MiB. Paired first
+  CPU medians fell 0.3–2.2%. Repeat CPU improved 7.2% for nested and
+  3.6% for bigint and regressed 2.3% for ordinary int4. First CPU for
+  bigint with more frequent catches was still 3.18× C. Six other
+  integer, ASCII127 and bytea127 controls showed unchanged allocation.
+  The paired rollback probe and Rove cover first-grant cleanup,
+  deferred checks, timing overrides, and surviving handler writes.
+  See `/var/tmp/pg-lisp-p12-savepoint-empty-holdouts.fP9DJo/`,
+  `/var/tmp/pg-lisp-p12-savepoint-empty-checkpoints.6whNKX/` and
+  `/var/tmp/pg-lisp-p12-savepoint-empty-fk-parity.wEQiSt/`.
   At `f9510c1a39f`, cold allocation profiles for bytea127, ASCII127,
   SQL text and bigint set inputs found three read calls per first query
   and two per repeat. In the warmed CPU profiles the ungrouped SUM
@@ -13406,7 +13422,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
-medians ranged from 1.92–4.01× C CPU and 0.87–4.10× C peak RSS. Five
+medians ranged from 1.92–4.01× C cluster CPU and 0.87–4.10× C peak RSS. Five
 of fourteen workload and layout combinations met both 3× targets.
 Alternating external text remained the CPU outlier at 4.01× C.
 Alternating indexed int4 remained the peak RSS outlier at 4.10× C.

@@ -264,6 +264,25 @@
                  (rove:ok (null (gethash (cons index younger) *referenced-key-grants*))))))
         (release-relation-writer-xid 991006))))
 
+(rove:deftest empty-foreign-key-checkpoint-clears-first-events-and-grants
+    (let* ((*backend* (make-backend :xid 991006))
+           (key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7))
+           (index 994001)
+           (checkpoint (capture-foreign-key-savepoint-state *backend*)))
+      (unwind-protect
+           (progn
+             (acquire-referenced-key-lock index key :exclusive)
+             (setf (backend-deferred-foreign-key-checks *backend*) (list :new-check)
+                   (backend-foreign-key-constraint-modes *backend*)
+                   (list (cons :all :immediate)))
+             (restore-foreign-key-savepoint-state *backend* checkpoint)
+             (rove:ok (null (backend-deferred-foreign-key-checks *backend*)))
+             (rove:ok (null (backend-foreign-key-constraint-modes *backend*)))
+             (rove:ok (null (referenced-key-grant-checkpoint (backend-xid *backend*))))
+             (sb-thread:with-mutex (*relation-lock-mutex*)
+               (rove:ok (null (gethash (cons index key) *referenced-key-grants*)))))
+        (release-relation-writer-xid 991006))))
+
 (rove:deftest parse-subtransaction-command-names
     (let ((statements (parse-statements "SAVEPOINT p; ROLLBACK WORK TO SAVEPOINT p; RELEASE p")))
       (rove:ok (equal '(:savepoint :rollback-to-savepoint :release-savepoint)

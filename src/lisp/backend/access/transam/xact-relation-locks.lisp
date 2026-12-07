@@ -424,18 +424,22 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
   (values))
 
 (defstruct foreign-key-savepoint-state
-  checks modes grants)
+  (checks nil :read-only t)
+  (modes nil :read-only t)
+  (grants nil :read-only t))
 
 (defun capture-savepoint-relation-access (backend)
   (let ((owner (relation-lock-owner-xid (backend-xid backend) backend)))
-    (destructuring-bind (&optional readers writers)
-        (when owner
-          (sb-thread:with-mutex (*relation-lock-mutex*)
-            (loop for table in (list *relation-readers* *relation-writers*)
-                  collect (loop for node being the hash-keys in table using (hash-value owners)
-                                when (member owner owners :test #'=) collect node))))
-      (list readers writers (backend-virtual-relation-reads backend)
-            (gethash backend *transaction-exclusive-relation-locks*)))))
+    (flet ((owned-relations (table)
+             (loop for node being the hash-keys in table using (hash-value owners)
+                   when (member owner owners :test #'=) collect node)))
+      (multiple-value-bind (readers writers)
+          (when owner
+            (sb-thread:with-mutex (*relation-lock-mutex*)
+              (values (owned-relations *relation-readers*)
+                      (owned-relations *relation-writers*))))
+        (list readers writers (backend-virtual-relation-reads backend)
+              (gethash backend *transaction-exclusive-relation-locks*))))))
 
 (defun restore-savepoint-relation-gates (backend checkpoint)
   "Release admission gates acquired after the savepoint."
@@ -612,10 +616,14 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
 
 (defun capture-foreign-key-savepoint-state (backend)
   "Capture pending checks, timing overrides and referenced-key grants."
-  (make-foreign-key-savepoint-state
-   :checks (backend-deferred-foreign-key-checks backend)
-   :modes (backend-foreign-key-constraint-modes backend)
-   :grants (when (backend-xid backend) (referenced-key-grant-checkpoint (backend-xid backend)))))
+  (let* ((xid (backend-xid backend))
+         (checks (backend-deferred-foreign-key-checks backend))
+         (modes (backend-foreign-key-constraint-modes backend))
+         (grants (when xid (referenced-key-grant-checkpoint xid))))
+    (if (or checks modes grants)
+        (make-foreign-key-savepoint-state :checks checks :modes modes :grants grants)
+        ;; Restore still clears state acquired after this empty checkpoint.
+        (load-time-value (make-foreign-key-savepoint-state) t))))
 
 (defun restore-foreign-key-savepoint-state (backend state)
   "Restore foreign-key state after the owning subtransaction's writes are undone."
