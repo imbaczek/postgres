@@ -808,7 +808,8 @@ inlining rules for cost and volatility."
           (setf (getf (cdddr call) :bootstrap-routine-oid) oid)
           (when fixed-p
             (setf (getf (cdddr call) :bootstrap-fixed-p) t))
-          (unless (or (pg-routine-returns-set-p routine)
+          (unless (or (not *plan-bootstrap-routines-p*)
+                      (pg-routine-returns-set-p routine)
                       (eq (pg-routine-result-type routine) :record)
                       (member oid *planning-bootstrap-routines*)
                       (member *persistent-expression-context* '(:routine-default :table-expression))

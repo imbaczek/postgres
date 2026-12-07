@@ -2761,6 +2761,30 @@ def verify_plpgsql_return_query_explain(cursor):
         else:
             raise AssertionError(f"EXPLAIN {suffix} should report {state}")
 
+    with cursor.connection.transaction(force_rollback=True):
+        cursor.execute("""
+            CREATE OR REPLACE FUNCTION pg_catalog.abs(integer) RETURNS integer
+            LANGUAGE sql STABLE AS 'SELECT 1'
+        """)
+        for suffix, statement, volatility, state in (
+            ("static", "EXPLAIN SELECT pg_catalog.abs(1/0)", "STABLE", "0A000"),
+            ("dynamic", "EXECUTE 'EXPLAIN SELECT pg_catalog.abs(1/0)'", "STABLE", "0A000"),
+            ("volatile", "EXPLAIN SELECT pg_catalog.abs(1/0)", "VOLATILE", "22012"),
+            ("nested_missing", "EXPLAIN SELECT * FROM (SELECT pg_catalog.abs(1/0)) s "
+             "CROSS JOIN p12_explain_missing", "STABLE", "42P01"),
+        ):
+            cursor.execute(f"""
+                CREATE FUNCTION p12_explain_bootstrap_{suffix}() RETURNS SETOF text
+                LANGUAGE plpgsql {volatility} AS $$BEGIN RETURN QUERY {statement}; END$$
+            """)
+            try:
+                with cursor.connection.transaction():
+                    cursor.execute(f"SELECT * FROM p12_explain_bootstrap_{suffix}()")
+            except psycopg.Error as error:
+                assert error.sqlstate == state
+            else:
+                raise AssertionError(f"EXPLAIN bootstrap {suffix} should report {state}")
+
 
 def verify_plpgsql_return_query_table(cursor):
     cursor.execute("CREATE TABLE p12_return_table_input(n integer, label text)")

@@ -2481,10 +2481,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     after SELECT analysis and the volatility check. The paired
     static and dynamic cases match C for 22023 in a volatile routine,
     0A000 in a stable routine, and 42P01 for a missing relation.
-    Ordinary EXPLAIN retains its parser-time validation. A SQL
-    replacement of a bootstrap routine can still fold an argument
-    during SELECT analysis before the volatility check. See
-    `/var/tmp/pg-lisp-p12-return-query-explain-precedence.SYubIh/`
+    Ordinary EXPLAIN retains its parser-time validation. In read-only
+    routines, SELECT analysis resolves bootstrap replacements.
+    The volatility check rejects EXPLAIN before their bodies are
+    planned. Constant window sort keys can still fold during analysis.
+    Paired client traces for the bootstrap replacement cover static
+    and dynamic 0A000, volatile 22012, and nested 42P01. See
+    `/var/tmp/pg-lisp-p12-bootstrap-explain.mq1mdu/`,
+    `/var/tmp/pg-lisp-p12-return-query-explain-precedence.SYubIh/`,
     and `/var/tmp/pg-lisp-p12-return-query-explain-timing-final.gV9lRr/`.
     Twelve cold pairs returned 2,000 exact binary rows per query.
     Static TimeZone and work_mem used 3.85× and 3.40× C CPU.

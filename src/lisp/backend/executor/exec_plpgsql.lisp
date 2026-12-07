@@ -631,6 +631,9 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                (make-sql-record :fields fields :values (copy-subquery-value row))
                (copy-subquery-value (aref row 0)))))
 
+(defvar *plan-bootstrap-routines-p* t
+  "Allow replacement-body planning during analysis when the query can execute.")
+
 (defun append-plpgsql-return-query-rows (query)
   "Append a query's rows and return true if any were added."
   (let* ((type (getf query :type))
@@ -662,8 +665,12 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (check-utility-shape targets)
            (receive-row row)))
         ((eq type :explain)
-         (let ((output (render-explain query (lambda ()
-                                               (check-procedural-utility-volatility routine "EXPLAIN")))))
+         ;; A read-only routine still analyzes the query before rejecting EXPLAIN.
+         (let* ((*plan-bootstrap-routines-p*
+                  (and *plan-bootstrap-routines-p*
+                       (or (null routine) (eq (pg-routine-volatility routine) :volatile))))
+                (output (render-explain query (lambda ()
+                                                (check-procedural-utility-volatility routine "EXPLAIN")))))
            (check-utility-shape (list (list :type (explain-output-type query) :typmod -1)))
            (map-explain-output query output 0 0
                                (lambda (value) (receive-row (vector value))))))
