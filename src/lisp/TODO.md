@@ -14000,6 +14000,15 @@ ASCII127 was faster during FREEZE plus CHECKPOINT, but the preceding
 collection cost more than it saved. The GC was a diagnostic only.
 See `/var/tmp/pg-lisp-p14-current-before-freeze-gc.WNN8LG/`.
 
+Reducing the dirty resident limit from 512 to 128 pages during
+fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,
+by 1.1–3.3 MiB on indexed ASCII127 and by 1.3–3.6 MiB on network.
+Int4 and int8 stayed within 0.2 MiB. External text peaked
+14.7–14.9 MiB higher. Both arms restored 512 pages before FREEZE.
+All 24 pairs passed survivor and index checks, matched first-pass
+WAL and wrote zero WAL on repeat FREEZE. The default stays at
+512 pages. See `/var/tmp/pg-lisp-p14-setup-dirty-window-ab.Rk9mOg/`.
+
 A ten-layout allocation census charged the whole WAL page-record
 reader in location-collecting mode. That mode accounted for at
 most 3.52 MiB and 4.84% of first-FREEZE allocation per layout.
