@@ -12683,6 +12683,19 @@ for the external workloads. RSS compares the Lisp server process with
 the C VACUUM backend. The CPU measurement also includes the C checkpointer.
 See `/var/tmp/pg-lisp-p14-vacuum-checkpoint-pair.PxcH9M/`.
 
+A REPL trial wrote existing LZ4 WAL records and reused the encoder's
+stamped raw images for local apply. It validated the packed record before
+append and kept the raw spool under its existing owner. The 48 measured
+8,000-row runs passed survivor and freeze checks, with zero WAL on all
+repeats. Packed-WAL volume matched the existing LZ4 path and was 66–95%
+lower than default for network, ASCII127 and external text, and 8–12%
+lower for random bytea. Raw apply lowered network CPU relative to
+ordinary LZ4, but still used 18–94% more CPU than the default across the
+eight workload/layout combinations. Peak RSS rose up to 14.1 MiB and
+the external workloads allocated 87–219 MiB more than default. The
+trial stayed out of production. See
+`/var/tmp/pg-lisp-p14-packed-wal-raw-apply-validated.pdgpsh/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
