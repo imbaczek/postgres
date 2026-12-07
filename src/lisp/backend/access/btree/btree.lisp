@@ -594,9 +594,10 @@ below the previous minimum, so examine every entry."
 
 (defstruct (btree-prefix-scan-workspace
             (:constructor make-btree-prefix-scan-workspace (relfilenode)))
-  "Order checks for repeated probes while the caller excludes index changes."
+  "Validated search state for repeated probes under one unchanged index lease."
   (relfilenode nil :read-only t)
-  (pages (make-array 8 :fill-pointer 0) :read-only t))
+  (pages (make-array 8 :fill-pointer 0) :read-only t)
+  root level)
 
 (defun btree-prefix-entries-unlocked (relfilenode prefix &optional workspace)
   "Return matching leaf entries in index order under the caller's relation lease."
@@ -943,19 +944,26 @@ result places it below, including when the key is shorter than PREFIX."
 (defun btree-map-prefix-entries-unlocked (relfilenode prefix function &optional workspace)
   "Visit matches in index order under the caller's relation lease.
 Reuse WORKSPACE only for one uninterrupted lease that excludes index changes."
-  (let ((checked-pages (when (and workspace
-                                  (eql relfilenode (btree-prefix-scan-workspace-relfilenode workspace)))
-                         (btree-prefix-scan-workspace-pages workspace))))
-    (multiple-value-bind (level root) (btree-read-meta relfilenode)
-      (labels ((walk (depth block)
-                 (let* ((leaf-p (zerop depth))
-                        (items (with-buf-read-page (page relfilenode block)
-                                 (unless page (ereport "XX001" "index page ~a is missing" block))
-                                 (btree-prefix-page-items page prefix block leaf-p checked-pages))))
-                   (if leaf-p
-                       (dolist (entry items) (funcall function entry))
-                       (dolist (child items) (walk (1- depth) child))))))
-        (walk level root))))
+  (let* ((workspace (and workspace
+                         (eql relfilenode (btree-prefix-scan-workspace-relfilenode workspace))
+                         workspace))
+         (checked-pages (and workspace (btree-prefix-scan-workspace-pages workspace)))
+         (root (and workspace (btree-prefix-scan-workspace-root workspace)))
+         (level (when root (btree-prefix-scan-workspace-level workspace))))
+    (unless root
+      (multiple-value-setq (level root) (btree-read-meta relfilenode))
+      (when workspace
+        (setf (btree-prefix-scan-workspace-level workspace) level
+              (btree-prefix-scan-workspace-root workspace) root)))
+    (labels ((walk (depth block)
+               (let* ((leaf-p (zerop depth))
+                      (items (with-buf-read-page (page relfilenode block)
+                               (unless page (ereport "XX001" "index page ~a is missing" block))
+                               (btree-prefix-page-items page prefix block leaf-p checked-pages))))
+                 (if leaf-p
+                     (dolist (entry items) (funcall function entry))
+                     (dolist (child items) (walk (1- depth) child))))))
+      (walk level root)))
   (values))
 
 (defun btree-page-key-lower-bound (page logical low high value-size &optional after-equal-p)
@@ -2143,17 +2151,25 @@ the parent, while following a one skips the parent and the zero subtree."
 
 (declaim (inline encode-single-index-component))
 
+(declaim (inline write-fixed-index-key-component))
+
+(defun write-fixed-index-key-component (key start tag bits width)
+  "Fill one fixed-width component using the ordered tag and bits."
+  (setf (aref key start) tag)
+  (loop for offset from (1+ start)
+        for shift from (* 8 (1- width)) downto 0 by 8
+        do (setf (aref key offset) (ldb (byte 8 shift) bits)))
+  key)
+
 (defun encode-single-index-component (value type)
   "Encode common standalone keys directly, returning NIL for the general path."
   (unless (eq value +null+)
     (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
       (when tag
-        (let ((key (make-array (1+ width) :element-type '(unsigned-byte 8))))
-          (setf (aref key 0) tag)
-          (loop for offset from 1 to width
-                for shift from (* 8 (1- width)) downto 0 by 8
-                do (setf (aref key offset) (ldb (byte 8 shift) bits)))
-          (return-from encode-single-index-component key)))))
+        (return-from encode-single-index-component
+          (write-fixed-index-key-component
+           (make-array (1+ width) :element-type '(unsigned-byte 8))
+           0 tag bits width)))))
   (case type
     ((:pg-lsn-array :xid8-array :oid8-array)
      (when (sql-array-p value)

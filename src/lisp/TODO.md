@@ -3000,6 +3000,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   See `/var/tmp/pg-lisp-p12-savepoint-empty-holdouts.fP9DJo/`,
   `/var/tmp/pg-lisp-p12-savepoint-empty-checkpoints.6whNKX/` and
   `/var/tmp/pg-lisp-p12-savepoint-empty-fk-parity.wEQiSt/`.
+  The resulting image passed the required paired client matrix with
+  189 successful scenarios per engine. See
+  `/var/tmp/pg-lisp-p12-savepoint-empty-interop.rQJSCT/`.
   At `f9510c1a39f`, cold allocation profiles for bytea127, ASCII127,
   SQL text and bigint set inputs found three read calls per first query
   and two per repeat. In the warmed CPU profiles the ungrouped SUM
@@ -14881,6 +14884,40 @@ segment. The trial stayed out of production. See
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
 - [ ] Tune the shared lazy-vacuum path against C CPU, peak RSS and allocation.
+    In the current alternating external-value profiles, maintenance WAL
+    commit accounted for 34 of 62 backend CPU samples for text and
+    54 of 104 for random bytea during first FREEZE. WAL home apply
+    accounted for 13 and 23 of those samples, respectively. During
+    the preceding DELETE, repeated B-tree metapage reads accounted
+    for 3 of 110 samples for text and 4 of 124 for random bytea.
+    The measurements are inclusive and overlap their callers.
+    All 28 profiled runs passed survivor and payload checks and emitted
+    zero WAL on repeat FREEZE.
+    See `/var/tmp/pg-lisp-p14-current-savepoint-freeze-profile-separated-load.d7GYr5/`.
+    Reusing validated B-tree root metadata under the TOAST index
+    writer lease cut DELETE allocation by 1.87–1.90 MiB on the four
+    external text and bytea workload and layout combinations in a
+    42-trio run. DELETE CPU for separate Lisp images moved in opposite
+    directions on the two text layouts. All 84 Lisp repeats wrote zero
+    WAL, and first-pass FREEZE and CHECKPOINT WAL volume matched
+    between both Lisp images. The same-image toggle was added to
+    distinguish the metadata effect from saved-image variation.
+    See `/var/tmp/pg-lisp-p14-toast-prefix-workspace-root.mWL25I/`.
+    In five same-image pairs per external layout, metadata reuse reduced
+    DELETE allocation by 1.86–1.97 MiB and paired peak RSS by 1.04–3.48
+    MiB. DELETE CPU changed from 5.3% lower to 1.0% higher. A separate
+    same-image trial built fixed TOAST keys in their final buffer,
+    sharing component encoding with singleton B-tree keys. DELETE
+    allocation fell by 3.25 MiB on text and 6.54–6.56 MiB on bytea.
+    DELETE CPU fell 1.2–6.5% and peak RSS changed by −3.37 to +3.18
+    MiB. Rove checks cache reuse and relation mismatch, and compares
+    packed keys with generic encoding at OID and int4 boundaries.
+    See `/var/tmp/pg-lisp-p14-toast-prefix-workspace-same-image.dMPz79/`
+    and `/var/tmp/pg-lisp-p14-toast-packed-chunk-keys.lYYSS0/`.
+    Both changes together passed all 2,204 Rove tests, the TOAST DML
+    script, scheduler and mandatory freeze, paired reloptions and
+    threshold reload, and spill/LZ4 standby restart and promotion.
+    See `/var/tmp/pg-lisp-p14-toast-prefix-key-final-functional.dc2MUX/`.
    A REPL comparison of WAL page-cache lookups matched the current
    key results with zero allocation for packed integer keys on
    typical relation numbers. Preserving the existing key shape and

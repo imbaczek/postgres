@@ -81,8 +81,16 @@ ownership durable; table rollback or drop handles their eventual removal."
 
 (defun toast-chunk-key (value-id sequence)
   "Encode the unsigned 32-bit OID and signed int4 sequence as an ordered key.
-The OID encoding alone is a byte prefix of every key for that value."
-  (encode-index-key (list value-id sequence) '(:oid :int4)))
+The OID encoding alone is a byte prefix of every key for that value.
+For two fixed components, allocate only the final key vector."
+  (if (or (eq value-id +null+) (eq sequence +null+))
+      (encode-index-key (list value-id sequence) '(:oid :int4))
+      (multiple-value-bind (oid-tag oid-bits oid-width) (fixed-index-key-component value-id :oid)
+        (multiple-value-bind (seq-tag seq-bits seq-width) (fixed-index-key-component sequence :int4)
+          (let* ((split (1+ oid-width))
+                 (key (make-array (+ split 1 seq-width) :element-type '(unsigned-byte 8))))
+            (write-fixed-index-key-component key 0 oid-tag oid-bits oid-width)
+            (write-fixed-index-key-component key split seq-tag seq-bits seq-width))))))
 
 (defvar *toast-next-value-id* 1
   "Next candidate TOAST value ID; the index is authoritative after restart.")

@@ -1132,6 +1132,51 @@
           (fill leaf 0)
           (rove:ok (equalp (btree-storage-key-payload (caar entries)) payload))))))
 
+(rove:deftest btree-prefix-workspace-reuses-only-its-own-index-metadata
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (first-node 990731)
+              (other-node 990732)
+              (read-meta (symbol-function 'btree-read-meta))
+              (reads nil)
+              (workspace (make-btree-prefix-scan-workspace first-node)))
+         (unwind-protect
+              (progn
+                (btree-init first-node)
+                (btree-init other-node)
+                (dotimes (i 80)
+                  (btree-insert first-node (encode-index-key (list i) '(:int4)) i 1))
+                (btree-insert other-node (encode-index-key (list 97) '(:int4)) 97 1)
+                (setf (symbol-function 'btree-read-meta)
+                      (lambda (node)
+                        (push node reads)
+                        (funcall read-meta node)))
+                (with-btree-relation-lock (first-node)
+                  (let ((entries (btree-prefix-entries-unlocked first-node #() workspace)))
+                    (rove:ok (= (length entries) 80))
+                    (rove:ok (equalp entries (btree-prefix-entries-unlocked first-node #() workspace)))))
+                (with-btree-relation-lock (other-node)
+                  (let ((entries (btree-prefix-entries-unlocked other-node #() workspace)))
+                    (rove:ok (equal (mapcar #'second entries) '(97)))))
+                (rove:ok (equal reads (list other-node first-node))))
+           (setf (symbol-function 'btree-read-meta) read-meta)
+           (smgr-close-all)
+           (btree-forget first-node)
+           (btree-forget other-node))))))
+
+(rove:deftest toast-chunk-key-matches-the-composite-index-encoding
+    (let ((ids (list +null+ 0 1 255 256 #xffff #x80000000 #xffffffff))
+          (sequences (list +null+ (- (ash 1 31)) -65536 -1 0 1 256 (1- (ash 1 31)))))
+      (rove:ok (loop for id in ids
+                     always (loop for sequence in sequences
+                                  always (equalp (toast-chunk-key id sequence)
+                                                 (encode-index-key (list id sequence)
+                                                                   '(:oid :int4))))))))
+
 (rove:deftest vacuum-leaf-probes-validate-segmented-keys-on-miss
     (let* ((logical (make-array 2 :element-type '(unsigned-byte 8) :initial-contents '(42 43)))
            (payload (make-array 21 :element-type '(unsigned-byte 8) :initial-element 0))
