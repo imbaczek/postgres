@@ -1512,7 +1512,23 @@ separate projection. Closing the result closes the sort and its source."
               (project-physical-row row (second node) nil nil)
             (values (car projected) t origins)))))))
 
-(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot borrow-row-values-p)
+(defvar *terminal-routine-wire-demand* nil
+  "The exact terminal FROM scan node and its wire-only text slots during iterator construction.")
+
+(defun terminal-routine-wire-demand (root relations)
+  "Identify a direct wire projection of an unfiltered materialized record scan."
+  (unless (or *datum-origin-capture* *query-plan-instrumentation-p*)
+    (let ((scan (identity-projection-input root relations)))
+      (when (and (eq (first scan) :subquery-scan)
+                 (let ((call (materialized-from-call (fourth scan))))
+                   (and call (eq (expr-type call) :record))))
+        (let ((slots (map 'simple-bit-vector (lambda (target)
+                                               (if (member (getf target :type) '(:text :varchar)) 1 0))
+                          (second root))))
+          (when (find 1 slots)
+            (cons scan slots)))))))
+
+(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot borrow-row-values-p terminal-wire-p)
   ;; Restore the plan's TOAST demand and instrumentation context for each pull;
   ;; the caller owns the returned iterator and closes it when the plan ends.
   (multiple-value-bind (demand slice-plan)
@@ -1523,6 +1539,8 @@ separate projection. Closing the result closes the sort and its source."
            (*cte-active-plan* plan)
            (*select-terminal-sort-node* (and projected-only-p (query-plan-physical plan)))
            (node (query-plan-physical plan))
+           (*terminal-routine-wire-demand* (when terminal-wire-p
+                                             (terminal-routine-wire-demand node relations)))
            (identity-input (and borrow-row-values-p
                                 (not terminal-column-slot)
                                 (not *datum-origin-capture*)
@@ -1642,7 +1660,7 @@ that can be reused on the next pull. Copy any values retained after the callback
                     (and (= (length targets) 1) (slot-one-p (getf (first targets) :expr))))
             call))))))
 
-(defun make-materialized-routine-scan (call)
+(defun make-materialized-routine-scan (call &optional wire-text-slots)
   "Materialize on first pull and expose its scalar slot or fixed record fields."
   (let* ((input nil)
          (vectors-p nil)
@@ -1655,7 +1673,7 @@ that can be reused on the next pull. Copy any values retained after the callback
          (let ((*query-row-origins* nil)
                (*query-row-presence* #()))
            (multiple-value-setq (input vectors-p)
-             (make-sql-set-function-iterator call #() (not (null width))))))
+             (make-sql-set-function-iterator call #() (not (null width)) wire-text-slots))))
        (multiple-value-bind (value present) (sql-iterator-next-after-poll input)
          (if present
              (values (cond ((null width) (vector value))
@@ -1687,7 +1705,11 @@ that can be reused on the next pull. Copy any values retained after the callback
                                   (make-count-join-probe-iterator raw-input relations key-slot))
                                  ((and raw-input scratch)
                                   (make-reusable-identity-scan-iterator raw-input relations scratch))
-                                 (routine-call (make-materialized-routine-scan routine-call))
+                                 (routine-call
+                                  (make-materialized-routine-scan
+                                   routine-call
+                                   (when (eq node (car *terminal-routine-wire-demand*))
+                                     (cdr *terminal-routine-wire-demand*))))
                                  (t (make-physical-plan-iterator
                                      (or raw-input (fourth node)) relations))))
                (let ((owned input))

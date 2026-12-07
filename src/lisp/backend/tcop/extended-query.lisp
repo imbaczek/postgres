@@ -489,7 +489,8 @@ On completion or error, close the iterators while those leases are still held."
                        (unless iterator
                          (setf iterator (make-resumable-query-plan-iterator
                                          plan relations
-                                         :projected-only-p t :terminal-column-slot terminal-slot)
+                                         :projected-only-p t :terminal-column-slot terminal-slot
+                                         :terminal-wire-p (and stream batch-p (not row-receiver)))
                                (extended-select-execution-iterator execution) iterator))
                        (multiple-value-bind (delivered at-end)
                            (extended-send-portal-rows stream iterator targets limit

@@ -1456,7 +1456,7 @@ Weak keys allow replaced descriptors to be collected."
                  (setf complete t))))
         (when (and store (not complete)) (close-query-replay-store store))))))
 
-(defun make-stored-routine-set-iterator (routine arguments &optional materialize-p input-collation expected-record-fields record-values-only-p)
+(defun make-stored-routine-set-iterator (routine arguments &optional materialize-p input-collation expected-record-fields record-values-only-p wire-text-slots)
   "Prepare a stored routine for target-list pulls or FROM materialization.
 The second value is true when a FROM scan receives fixed row vectors."
   (when (and (pg-routine-strict-p routine) (find +null+ arguments))
@@ -1475,7 +1475,8 @@ The second value is true when a FROM scan receives fixed row vectors."
                  (lambda (receive)
                    (run-stored-plpgsql-routine routine arguments input-collation receive
                                                expected-record-fields (not (null record-fields))))
-                 :record-fields record-fields :record-values-only-p vectors-p)
+                 :record-fields record-fields :record-values-only-p vectors-p
+                 :wire-text-slots (when vectors-p wire-text-slots))
                 vectors-p))))
   (check-sql-routine-call-depth)
   (let* ((*sql-routine-input-collation* input-collation)

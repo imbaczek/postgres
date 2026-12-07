@@ -222,7 +222,7 @@ ownership is claimed, close the newly created store."
                                          wire-text-slots)
   "Read owned rows unless BORROW-MEMORY-P is set for a sealed spool.
 VALUES-ONLY-P omits origin and presence output and permits borrowing the row payload of a metadata spool.
-WIRE-TEXT-SLOTS is for terminal FETCH output only. Marked fields read from
+WIRE-TEXT-SLOTS is for synchronous terminal wire output. Marked fields read from
 compact records can borrow octets until the next pull from this reader.
 Borrowed rows are read-only and valid while the store is open. CANDIDATE-P may inspect, but must not retain or modify,
 the borrowed row before copying it. A rejected row advances the position and

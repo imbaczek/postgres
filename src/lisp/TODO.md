@@ -2699,6 +2699,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     before its recorded row count. The truncation fixture cuts a
     sealed compact spool between frames and checks both block
     replay and the bookmarked stream reader.
+    A fresh unbounded wire execution can borrow validated UTF-8
+    fields from a spilled fixed PL/pgSQL result when the outer
+    projection passes the whole record through directly. The
+    DataRow writer consumes each borrowed field before the next
+    pull. Paired text and binary checks cover ASCII, multibyte
+    labels, an oversized fallback and an outer predicate that uses
+    the text value. In 42 pinned cold trios, 127-character Unicode
+    payloads used 18.5–27.6% less CPU and 8.83–10.29 MiB less
+    allocation per 20,000 rows. ASCII127 saved 1.52–1.55 MiB
+    with cold CPU within 1.3% of baseline. Unicode cases used
+    3.32–4.45× C CPU and 3.03–3.74× C peak RSS. See
+    `/var/tmp/pg-lisp-p12-routine-wire-spill-warm.Wgqnov/` and
+    `/var/tmp/pg-lisp-p12-routine-wire-spill-cold.qyBrcl/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

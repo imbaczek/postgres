@@ -2853,6 +2853,23 @@ def verify_plpgsql_return_query_table(cursor):
     wide_label = "wide" * 18_000
     cursor.execute("INSERT INTO p12_return_table_input VALUES (3, %s)", (wide_label,))
     assert cursor.execute(filtered, (3,), prepare=True, binary=True).fetchall() == [(3, wide_label)]
+    labels = ("a" * 127, "月" * 127)
+    cursor.execute("""
+        INSERT INTO p12_return_table_input
+        SELECT i, CASE WHEN i %% 2 = 0 THEN %s::text ELSE %s::text END
+        FROM generate_series(10, 609) g(i)
+    """, labels)
+    expected = [(i, labels[i % 2]) for i in range(10, 610)]
+    for binary in (False, True):
+        assert sorted(cursor.execute(
+            "SELECT * FROM p12_return_table_filtered(%s)", (10,), prepare=True, binary=binary,
+        ).fetchall()) == expected
+    assert sorted(cursor.execute(
+        "SELECT * FROM p12_return_table_filtered(%s)", (3,), prepare=True, binary=True,
+    ).fetchall()) == [(3, wide_label), *expected]
+    assert cursor.execute("""
+        SELECT count(*) FROM p12_return_table_filtered(%s) WHERE length(label) = 127
+    """, (10,), prepare=True, binary=True).fetchone() == (600,)
 
 
 def verify_plpgsql_dynamic_token_bindings(cursor):

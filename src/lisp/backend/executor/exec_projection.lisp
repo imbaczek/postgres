@@ -2,12 +2,13 @@
 
 (in-package #:pg)
 
-(defun materialize-routine-set (produce &key record-fields record-values-only-p)
+(defun materialize-routine-set (produce &key record-fields record-values-only-p wire-text-slots)
   "Finish a FROM routine's body before exposing its first row.
 PRODUCE normally transfers an independently owned SQL value to its receiver.
 With RECORD-FIELDS, every value is a record with that validated descriptor.
 Store only the row values. Restore the shared descriptor when reading unless
 RECORD-VALUES-ONLY-P requests the owned vectors for a FROM scan.
+WIRE-TEXT-SLOTS may borrow validated UTF-8 bytes for a terminal wire encoder.
 A producer using RECORD-FIELDS can also pass a borrowed fixed row vector
 with a second argument of T. The spool copies it only for in-memory retention."
   ;; EXEC_ITERATOR is loaded after this file.
@@ -39,7 +40,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
                    (progn
                      (sb-sys:without-interrupts
                        (setf store (adopt-sealed-query-row-spool spool)))
-                     (let ((reader (make-query-replay-reader store)))
+                     (let ((reader (make-query-replay-reader store :wire-text-slots wire-text-slots)))
                        (make-sql-iterator
                         (if wrap-record-p
                             (lambda ()
@@ -116,7 +117,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
           (values (aref elements (prog1 index (incf index))) t)
           (values nil nil)))))
 
-(defun make-sql-set-function-iterator (call environment &optional record-values-only-p)
+(defun make-sql-set-function-iterator (call environment &optional record-values-only-p wire-text-slots)
   "Make a set iterator and report whether it yields fixed row vectors instead of SQL records."
   (let* ((arguments (mapcar (lambda (argument) (eval-expr argument environment)) (third call)))
          (properties (cdddr call))
@@ -145,7 +146,7 @@ with a second argument of T. The spool copies it only for in-memory retention."
             (lookup-stored-routine-for-call call signature) arguments
             (getf properties :materialize-routine-set-p)
             (getf properties :routine-input-collation)
-            (getf properties :expected-record-fields) record-values-only-p))
+            (getf properties :expected-record-fields) record-values-only-p wire-text-slots))
           (t (ereport "0A000" "unsupported set-returning function ~a" (second call))))))
 
 (defun project-set-row-origins (origins input-width output-width)
