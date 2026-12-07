@@ -8745,6 +8745,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+    In the 36 fresh comparisons from the small B-tree key encoding build,
+    all twelve client CPU medians met 3× C and the four ASCII127 groups
+    also met peak RSS. The other eight groups had median RSS budgets of
+    79–87 MiB based on 3× C. Lisp peaked at 102–103 MiB during population
+    in those groups, from about 66 MiB before setup. ANALYZE added at most
+    0.1 MiB and the client added at most 2.8 MiB beyond the setup peak.
+    The peak target in these groups requires earlier memory savings or
+    a change in retained setup memory. See
+    `/var/tmp/pg-lisp-p13-index-key-encoding-cold.JEEB5B/report.jsonl`.
   At 50,000 rows and 64 KiB work_mem, the tmpfs benchmark's 72 MiB
   launcher exhausted its dynamic heap growing the ASCII127 ordered
   STRING_AGG result from about 4 MiB to 8 MiB. The same core with a
