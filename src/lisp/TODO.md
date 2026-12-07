@@ -8237,6 +8237,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   both engines (94 psql, 62 psycopg, and five psycopg2).
 - [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
+  At commit `6d92928e3f3`, the local tmpfs workflow matched both
+  engines for 189 psql 20 scenarios and 182 psql 16 scenarios plus
+  seven expected diagnostics. Extended wire, DML restart, portal
+  lifecycle, windows and transactional catalog checks also passed.
+  Reports are under `/var/tmp/pg-lisp-p12-p14-current-interop.AdhW5m/`.
   The current image passed required local parity again. Both engines
   passed 189 scenarios with psql 20devel and 182 scenarios with seven
   expected diagnostics with psql 16. The tracked workflow is absent
@@ -12993,6 +12998,25 @@ against C PostgreSQL, and spill/LZ4 standby restart and promotion.
    external cases had 18 and 21 eligible main-heap proposals.
    The census changes no publication behavior. Logs are under
    `/var/tmp/pg-lisp-p14-main-defer-census.VnIwZr/`.
+   The main-heap deferral trial raises the per-page limit to
+   1,024 bytes under the indexed heap's maintenance gate and keeps
+   the existing shared 256 KiB and page-count bounds. In two live
+   restart probes, readers saw a deferred 928-byte prefix before
+   its home write. Crashes before and after index cleanup replayed
+   the same page bytes. The heap returned exactly the expected
+   2,000 rows and the index had 2,000 leaf entries. Each second
+   FREEZE wrote zero WAL. Logs are under
+   `/var/tmp/pg-lisp-p14-deferred-main-recovery.vpSiAt/`.
+   The 36 matched regular-filesystem benchmark groups showed
+   that the trial saved 176 reads and 176 writes for each of int4
+   and int8, and 533 of each for network middle deletions. The
+   external text and bytea cases saved 18 and 21 of each. First
+   FREEZE WAL bytes matched across the baseline and trial. Median
+   CPU fell 2.9% for int4 and rose 2.5% for int8 and 4.7% for
+   network, with about 1 MiB higher peak RSS in all three cases.
+   Dropped the trial because the I/O savings did not yield a
+   general CPU or RSS improvement. Reports are under
+   `/var/tmp/pg-lisp-p14-deferred-main-heap.QMBK7B/`.
    The production image with fused tuple flags and bounded refill cursors
    passed 36 pairs at 6,000 rows on the regular filesystem. First-FREEZE
    process CPU was 3.419–7.585× C. Including the following CHECKPOINT,
