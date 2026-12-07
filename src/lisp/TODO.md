@@ -9429,6 +9429,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     A 72-run diagnostic compared maintaining the fixture's primary-key
+     index during population with loading the same rows first and
+     building an equivalent unique index afterward. Both engines
+     passed the six exact-result client workloads in three samples
+     per setup. Building after population reduced C setup CPU by
+     about 32–40%. Lisp setup CPU rose 118–300% and allocated another
+     486–498 MiB, with peak RSS changing by −4.69 to +7.44 MiB.
+     Keep incremental index maintenance in the qualification fixture.
+     See `/var/tmp/pg-lisp-p13-client-index-population-order.5AYptR/`.
+
      At `7bcdca655ed`, 48 paired client checks at 50,000 rows
      passed with 64 KiB and 4 MiB work memory. Autovacuum was disabled
      for the test tables. CPU medians were 1.82–3.16× C. Ordered
