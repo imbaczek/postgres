@@ -307,24 +307,33 @@ Redo and history supply their own page handling after the common ordering checks
           (progn ,@body)
        (wal-recovery-close-staging))))
 
-(defun wal-find-completed-page-record (scan record-start record-end decode)
-  "Return DECODE's candidate only when its WAL batch completes.
-SCAN calls its visitor in record order, starting at an exact retained batch boundary.
-It must honor :STOP and must already enforce the selected timeline and durable limit."
+(defun wal-find-completed-page-record (scan batch-start record-start record-end decode
+                                       &optional note-page-record)
+  "Return DECODE's candidate and its terminal end only when its WAL batch completes.
+NOTE-PAGE-RECORD observes page record boundaries before validation finishes.
+SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's WAL scope."
   (let ((candidate nil)
         (anchor nil)
+        (terminal-end nil)
         (scratch nil))
     (with-wal-replay-staging ()
       (funcall
        scan
        (lambda (record)
          (let ((type (wal-record-type record)))
-           (when (= type +wal-record-batch-start+)
-             (setf candidate nil))
+           (cond ((not *wal-recovery-group-active*)
+                  (unless (and (= (wal-record-start record) batch-start)
+                               (= type +wal-record-batch-start+))
+                    (error "invalid vacuum WAL predecessor batch start")))
+                 ((= type +wal-record-batch-start+)
+                  (return-from wal-find-completed-page-record nil)))
+           ;; Predecessor receipts are only minted for batches of full page images.
+           ;; Staging refuses mixed compact records, which could require recursive redo.
            (cond
              ((wal-recovery-stage-batch-record
                record
                (lambda (page-record)
+                 (when note-page-record (funcall note-page-record page-record))
                  (let ((payload (wal-record-payload page-record))
                        (end (wal-record-end page-record)))
                    (if (and (= (wal-record-start page-record) record-start) (= end record-end))
@@ -337,20 +346,10 @@ It must honor :STOP and must already enforce the selected timeline and durable l
               (wal-recovery-decode-terminal record)
               (wal-recovery-reset-batch nil)
               (when candidate
-                (setf anchor candidate)
-                :stop)))))))
-    anchor))
-
-(defun wal-find-completed-page-anchor (scan record-start record-end node fork block)
-  "Read one exact page from a complete batch supplied by an authorized WAL scan."
-  (let ((page-key (list node fork block)))
-    (wal-find-completed-page-record
-     scan record-start record-end
-     (lambda (payload end scratch)
-       (multiple-value-bind (images next-scratch)
-           (wal-read-page-image-record payload end 0 :decode scratch page-key)
-         (when (rest images) (error "ambiguous WAL page anchor"))
-         (values (first images) next-scratch))))))
+                (setf anchor candidate terminal-end (wal-record-end record)))
+              :stop))))
+       batch-start))
+    (values anchor terminal-end)))
 
 (defun wal-index-anchor-page-locations (locations)
   "Index qualified spans and reject duplicate page identities in the record."
@@ -363,53 +362,78 @@ It must honor :STOP and must already enforce the selected timeline and durable l
             (error "ambiguous WAL page anchor"))
           (setf (gethash key index) entry))))))
 
-(defun wal-make-completed-page-anchor-reader (scan)
-  "Return an exact-page reader retaining one completed record for this scan.
-The owner must discard the reader when the authorized timeline or bounds change."
-  (let ((cached-batch nil)
-        (cached-start nil)
+(defconstant +wal-anchor-record-address-limit+ 1024
+  "Bound scan-local page record addresses. Larger batches use complete rescans.")
+
+(defun wal-index-anchor-record (bytes end offset &optional scratch borrowed-p)
+  "Keep validated page locations with the wire bytes that contain them."
+  (multiple-value-bind (locations next-scratch)
+      (wal-read-page-image-record bytes end offset :anchor-locations scratch)
+    (values (cons (if borrowed-p (copy-seq bytes) bytes)
+                  (wal-index-anchor-page-locations locations))
+            next-scratch)))
+
+(defun wal-make-completed-page-anchor-reader (scan &key read-exact-record replay-limit)
+  "Read exact pages from completed batches in an owner-authorized WAL scope.
+READ-EXACT-RECORD reads an owned wire record at a validated address and CRC.
+REPLAY-LIMIT supplies the current bound. Discard the reader when the WAL scope
+changes. Bound retained addresses independently of the size of a WAL batch."
+  (let ((cached-start nil)
         (cached-end nil)
-        (record nil))
-    (lambda (batch-start start end node fork block)
-      (unless (and (eql batch-start cached-batch) (eql start cached-start) (eql end cached-end))
-        (setf record
-              (wal-find-completed-page-record
-               (lambda (visitor)
-                 (let ((first-p t))
-                   (funcall scan
-                            (lambda (record)
-                              (let ((type (wal-record-type record)))
-                                (cond
-                                  (first-p
-                                   (unless (and (= (wal-record-start record) batch-start)
-                                                (= type +wal-record-batch-start+))
-                                     (error "invalid vacuum WAL predecessor batch start"))
-                                   (setf first-p nil)
-                                   (funcall visitor record))
-                                  ((= type +wal-record-batch-start+) :stop)
-                                  (t (or (funcall visitor record)
-                                         (when (wal-terminal-record-type-p type) :stop))))))
-                            batch-start)))
-               start end
-               (lambda (payload end scratch)
-                 (multiple-value-bind (locations next-scratch)
-                     (wal-read-page-image-record payload end 0 :anchor-locations scratch)
-                   (values (cons (copy-seq payload) (wal-index-anchor-page-locations locations))
-                           next-scratch))))
-              cached-batch (and record batch-start)
-              cached-start (and record start)
-              cached-end (and record end)))
-      (when record
-        (let ((matched (gethash (list node fork block) (cdr record))))
-          (when matched
-            (destructuring-bind (span xids-start xids-end flags) matched
-              (let ((payload (car record)))
-                (make-wal-page-image
-                 :relfilenode node :block block :fork fork
-                 :page (wal-restore-primary-page-span (make-page) payload span)
-                 :xids (loop for index from xids-start below xids-end by 8
-                             collect (wal-u64 payload index))
-                 :provenance (ecase flags (0 :unknown) (2 :row) (3 :maintenance)))))))))))
+        (cached-batch nil)
+        (record nil)
+        (addresses nil)
+        (terminal-end nil))
+    (labels ((scan-target (batch-start start end)
+               (let ((pending (when read-exact-record (make-hash-table :test #'eql))))
+                 (multiple-value-bind (candidate terminal)
+                     (wal-find-completed-page-record
+                      scan batch-start start end
+                      (lambda (payload end scratch)
+                        (wal-index-anchor-record payload end 0 scratch t))
+                      (when pending
+                        (lambda (record)
+                          (when pending
+                            (if (or (null (wal-record-crc record))
+                                    (>= (hash-table-count pending) +wal-anchor-record-address-limit+))
+                                (setf pending nil)
+                                (setf (gethash (wal-record-start record) pending)
+                                      (cons (wal-record-end record) (wal-record-crc record))))))))
+                   (setf addresses (when candidate pending)
+                         terminal-end terminal)
+                   candidate)))
+             (read-target (start end)
+               (let ((address (gethash start addresses)))
+                 (when (and address (= (car address) end))
+                   (wal-index-anchor-record (funcall read-exact-record start end (cdr address))
+                                            end +wal-header-size+)))))
+      (lambda (batch-start start end node fork block)
+        (block lookup
+          (let ((same-batch-p (eql batch-start cached-batch)))
+            (when (and same-batch-p replay-limit terminal-end (> terminal-end (funcall replay-limit)))
+              (return-from lookup nil))
+            (unless (and same-batch-p (eql start cached-start) (eql end cached-end))
+              (let* ((certified-p (and same-batch-p addresses))
+                     (next (if certified-p
+                               (read-target start end)
+                               (scan-target batch-start start end))))
+                (when (and certified-p (null next))
+                  (return-from lookup nil))
+                (setf record next
+                      cached-batch (and record batch-start)
+                      cached-start (and record start)
+                      cached-end (and record end)))))
+          (when record
+            (let ((matched (gethash (list node fork block) (cdr record))))
+              (when matched
+                (destructuring-bind (span xids-start xids-end flags) matched
+                  (let ((payload (car record)))
+                    (make-wal-page-image
+                     :relfilenode node :block block :fork fork
+                     :page (wal-restore-primary-page-span (make-page) payload span)
+                     :xids (loop for index from xids-start below xids-end by 8
+                                 collect (wal-u64 payload index))
+                     :provenance (ecase flags (0 :unknown) (2 :row) (3 :maintenance)))))))))))))
 
 (defun wal-reconstruct-vacuum-page (anchor-reader node block lsn payload destination)
   "Restore a main-fork redo payload via a reader scoped to authorized WAL."
@@ -526,7 +550,14 @@ Return the rebound evidence and current token, or the unchanged pair."
          (checkpoint *wal-checkpoint-lsn*)
          (reader (wal-make-completed-page-anchor-reader
                   (lambda (visitor batch-start)
-                    (wal-scan visitor batch-start :end-lsn (funcall limit-function))))))
+                    (wal-scan visitor batch-start :end-lsn (funcall limit-function)))
+                  :read-exact-record
+                  (lambda (start end crc)
+                    (with-open-file (stream (wal-segment-path (floor start +wal-segment-size+)
+                                                              timeline namespace)
+                                            :element-type '(unsigned-byte 8))
+                      (wal-read-primary-page-receipt stream start end crc)))
+                  :replay-limit limit-function)))
     (lambda (batch-start start end node fork block)
       (unless (and (eq incarnation *wal-storage-incarnation*)
                    (eql timeline *wal-insert-timeline*)

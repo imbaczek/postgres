@@ -66,13 +66,15 @@
        (list (list 0 prefix record terminal))
        (+ end (length terminal))
        (lambda ()
-         (flet ((scan-complete (visitor) (wal-scan visitor 0 :end-lsn (+ end (length terminal))))
-                (scan-incomplete (visitor) (wal-scan visitor 0 :end-lsn end)))
-           (let ((anchor (wal-find-completed-page-anchor #'scan-complete start end node :main block)))
+         (flet ((scan-complete (visitor batch) (wal-scan visitor batch :end-lsn (+ end (length terminal))))
+                (scan-incomplete (visitor batch) (wal-scan visitor batch :end-lsn end)))
+           (let* ((complete (wal-make-completed-page-anchor-reader #'scan-complete))
+                  (incomplete (wal-make-completed-page-anchor-reader #'scan-incomplete))
+                  (anchor (funcall complete 0 start end node :main block)))
              (rove:ok (equalp expected (wal-page-image-page anchor)))
-             (rove:ok (eq :maintenance (wal-page-image-provenance anchor))))
-           (rove:ok (null (wal-find-completed-page-anchor #'scan-incomplete start end node :main block)))
-           (rove:ok (null (wal-find-completed-page-anchor #'scan-complete start end node :vm block)))
+             (rove:ok (eq :maintenance (wal-page-image-provenance anchor)))
+             (rove:ok (null (funcall incomplete 0 start end node :main block)))
+             (rove:ok (null (funcall complete 0 start end node :vm block))))
            (let* ((scans 0)
                   (reader (wal-make-completed-page-anchor-reader
                            (lambda (visitor batch-start)
@@ -216,6 +218,59 @@
                     "an earlier batch cannot authorize pages in a later batch")
            (rove:ok (rove:signals (funcall reader batch-start start end node :main 20) 'error)
                     "an unambiguous requested block cannot hide duplicate anchors elsewhere"))))))
+
+(rove:deftest completed-page-anchor-reuses-validated-record-addresses
+    (let* ((node 8110)
+           (prefix (wal-encode-record +wal-record-batch-start+ 0 0 #()))
+           (start (length prefix)))
+      (flet ((encode (start block)
+               (let* ((page (page-init (make-page)))
+                      (image (make-wal-page-image :relfilenode node :block block :fork :main
+                                                  :page page :xids '(5) :provenance :row))
+                      (end (+ start +wal-header-size+ (wal-page-payload-length (list image)))))
+                 (page-add-item page (make-array 88 :element-type '(unsigned-byte 8)
+                                                    :initial-element block))
+                 (values (wal-encode-record +wal-record-pages+ 0 start
+                                            (wal-encode-page-images (list image) end))
+                         end page))))
+        (multiple-value-bind (first middle first-page) (encode start 1)
+          (multiple-value-bind (second end second-page) (encode middle 2)
+            (let* ((terminal (wal-encode-record +wal-record-commit+ 5 end
+                                                (wal-encode-commit-timestamp 0)))
+                   (durable-end (+ end (length terminal)))
+                   (limit durable-end)
+                   (scans 0)
+                   (reads 0))
+              (call-with-wal-scan-test-files
+               (list (list 0 prefix first second terminal)) durable-end
+               (lambda ()
+                 (let ((reader
+                         (wal-make-completed-page-anchor-reader
+                          (lambda (visitor batch-start)
+                            (incf scans)
+                            (wal-scan visitor batch-start :end-lsn limit))
+                          :read-exact-record
+                          (lambda (start end crc)
+                            (incf reads)
+                            (with-open-file (stream (wal-segment-path 0) :element-type '(unsigned-byte 8))
+                              (wal-read-primary-page-receipt stream start end crc)))
+                          :replay-limit (lambda () limit))))
+                   (rove:ok (equalp first-page
+                                    (wal-page-image-page (funcall reader 0 start middle node :main 1))))
+                   (let ((image (funcall reader 0 middle end node :main 2)))
+                     (rove:ok (equalp second-page (wal-page-image-page image)))
+                     (rove:ok (equal '(5) (wal-page-image-xids image)))
+                     (rove:ok (eq :row (wal-page-image-provenance image))))
+                   (rove:ok (= scans reads 1))
+                   (setf limit end)
+                   (rove:ok (null (funcall reader 0 middle end node :main 2)))
+                   (rove:ok (null (funcall reader 0 start middle node :main 1)))
+                   (setf limit durable-end)
+                   (rove:ok (null (funcall reader 0 (1+ middle) end node :main 2)))
+                   (rove:ok (null (funcall reader 0 middle (1- end) node :main 2)))
+                   (rove:ok (equalp second-page
+                                    (wal-page-image-page (funcall reader 0 middle end node :main 2))))
+                   (rove:ok (= scans reads 1) "unqualified addresses do not read WAL or evict the cache"))))))))))
 
 (rove:deftest physical-vacuum-anchor-requires-a-permitted-completed-prefix
     (call-with-wal-scan-test-files

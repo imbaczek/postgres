@@ -349,6 +349,59 @@
                (ok (= 2 (pg::physical-store-prefix-timeline store 120))))
           (pg::physical-store-close store)))))
 
+(deftest vacuum-anchor-looks-up-certified-records-in-the-selected-child-file
+    (with-physical-store-directory (root)
+      (let* ((store (pg::physical-store-open root 123 1 :create t))
+             (fork 32)
+             (eor (store-history-eor fork 2 1))
+             (batch (+ fork (length eor)))
+             (prefix (pg::wal-encode-record pg::+wal-record-batch-start+ 0 batch #()))
+             (first-start (+ batch (length prefix)))
+             (node 8110))
+        (flet ((encode (start block)
+                 (let* ((page (pg::page-init (pg::make-page)))
+                        (image (pg::make-wal-page-image :relfilenode node :block block
+                                                        :fork :main :page page))
+                        (end (+ start pg::+wal-header-size+
+                                (pg::wal-page-payload-length (list image)))))
+                   (values (pg::wal-encode-record pg::+wal-record-pages+ 0 start
+                                                  (pg::wal-encode-page-images (list image) end))
+                           end page))))
+          (unwind-protect
+               (multiple-value-bind (first second-start first-page) (encode first-start 1)
+                 (multiple-value-bind (second terminal-start second-page) (encode second-start 2)
+                   (let* ((terminal (pg::wal-encode-record pg::+wal-record-maintenance+ 0 terminal-start #()))
+                          (limit (+ terminal-start (length terminal)))
+                          (checked nil))
+                     (pg::physical-store-input store 0 (sample-physical-record))
+                     (pg::physical-store-flush store)
+                     (pg::physical-store-select-history store 2 (store-history-text 1 fork) eor)
+                     (pg::physical-store-input store fork eor)
+                     (pg::physical-store-input store batch prefix)
+                     (pg::physical-store-input store first-start first)
+                     (pg::physical-store-input store second-start second)
+                     (pg::physical-store-input store terminal-start terminal)
+                     (pg::physical-store-flush store)
+                     (let ((pg::*physical-receive-store* store)
+                           (pg::*physical-recovery-state* (list :timeline 1 :replay-timeline 2)))
+                       (pg::physical-store-map-durable-records
+                        store
+                        (lambda (record raw)
+                          (declare (ignore raw))
+                          (when (= batch (pg::wal-record-start record))
+                            (let* ((history (getf (pg::physical-store-selection store) :history))
+                                   (reader (pg::physical-make-vacuum-anchor-reader
+                                            store 2 history (lambda () limit))))
+                              (ok (equalp first-page (pg::wal-page-image-page
+                                                      (funcall reader batch first-start second-start node :main 1))))
+                              (ok (equalp second-page (pg::wal-page-image-page
+                                                       (funcall reader batch second-start terminal-start node :main 2))))
+                              (setf limit terminal-start)
+                              (ok (null (funcall reader batch second-start terminal-start node :main 2)))
+                              (setf checked t))))))
+                     (ok checked))))
+            (pg::physical-store-close store))))))
+
 (deftest receive-history-rejects-child-data-without-exact-eor
     (dolist (bad '(:ordinary :wrong-eor))
       (with-physical-store-directory (root)

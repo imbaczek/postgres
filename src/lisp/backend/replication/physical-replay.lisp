@@ -33,9 +33,9 @@ explicit NIL. Otherwise preserve the two-value interface."
                                              :stage-proven-p stage-proven-p :timeline timeline))
              (*physical-history-reset-forks* nil)
              (removed (make-hash-table :test #'eql))
-              (anchor-scope (physical-make-vacuum-anchor-scope store (lambda () (physical-recovery-resource-history store state))
-                                  (lambda () (getf state :timeline-policy))))
-              (*wal-recovery-vacuum-anchor-reader* nil))
+             (anchor-scope (physical-make-vacuum-anchor-scope store (lambda () (physical-recovery-resource-history store state))
+                                                              (lambda () (getf state :timeline-policy))))
+             (*wal-recovery-vacuum-anchor-reader* nil))
         (when fact
           (unless (<= (getf fact :resource-lsn) start)
             (error "resource seed is newer than its replay position"))
@@ -475,10 +475,11 @@ Cold restart replay defers this check to startup admission."
         (when *physical-resource-pause* :resource-paused)))))
 
 (defun physical-make-vacuum-anchor-reader (store timeline history limit-function
-                                            &optional (policy (getf *physical-recovery-state* :timeline-policy)))
+                                           &optional (policy (getf *physical-recovery-state* :timeline-policy)))
   "Read compact predecessors inside the replay owner's already validated receive store.
 The caller holds the store mutex through the outer replay traversal."
   (let* ((floor (physical-store-floor-lsn store))
+         (selection (physical-store-selection store))
          (reader
            (wal-make-completed-page-anchor-reader
             (lambda (visitor batch-start)
@@ -496,10 +497,19 @@ The caller holds the store mutex through the outer replay traversal."
                                 (physical-policy-check-record-owner
                                  (wal-record-start record) (wal-record-end record) timeline history)
                                 (when (eq :stop (funcall visitor record))
-                                  (return-from anchor-scan nil))))))))))
+                                  (return-from anchor-scan nil)))))))
+            :read-exact-record
+            (lambda (start end crc)
+              (physical-policy-check-record-owner start end timeline history)
+              (with-open-file (stream (physical-store-segment-path
+                                       store (floor start +wal-segment-size+) timeline)
+                                      :element-type '(unsigned-byte 8))
+                (wal-read-primary-page-receipt stream start end crc)))
+            :replay-limit limit-function)))
     (lambda (batch-start start end node fork block)
       (unless (and (eq store *physical-receive-store*)
                    (= floor (physical-store-floor-lsn store))
+                   (eq selection (physical-store-selection store))
                    (= timeline (physical-recovery-replay-timeline))
                    (<= floor batch-start)
                    (< batch-start start end)
@@ -513,17 +523,17 @@ Stop before the next record when a published terminal causes a resource pause."
   (physical-recovery-control-frontier *physical-recovery-state* start-lsn)
   (with-physical-replay-staging ()
     (let* ((next-xid *next-xid*)
-          (resource-fact (wal-copy-control-resource-fields (getf *physical-recovery-state* :source-resource-fact)))
-          (fpw-fact (physical-fpw-copy-fact (getf *physical-recovery-state* :source-fpw-fact)))
-          (logical-fact (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact)))
-          (resource-history (lambda ()
-                              (physical-recovery-resource-history
-                               *physical-receive-store* *physical-recovery-state*)))
-          (source-xids (copy-tree (getf *physical-recovery-state* :source-xids)))
-          (reservation (copy-list (getf *physical-recovery-state* :source-reservation)))
-          (anchor-scope (physical-make-vacuum-anchor-scope *physical-receive-store* resource-history
-                           (lambda () (getf *physical-recovery-state* :timeline-policy))))
-          (*wal-recovery-vacuum-anchor-reader* nil))
+           (resource-fact (wal-copy-control-resource-fields (getf *physical-recovery-state* :source-resource-fact)))
+           (fpw-fact (physical-fpw-copy-fact (getf *physical-recovery-state* :source-fpw-fact)))
+           (logical-fact (physical-logical-copy-fact (getf *physical-recovery-state* :source-logical-fact)))
+           (resource-history (lambda ()
+                               (physical-recovery-resource-history
+                                *physical-receive-store* *physical-recovery-state*)))
+           (source-xids (copy-tree (getf *physical-recovery-state* :source-xids)))
+           (reservation (copy-list (getf *physical-recovery-state* :source-reservation)))
+           (anchor-scope (physical-make-vacuum-anchor-scope *physical-receive-store* resource-history
+                                                            (lambda () (getf *physical-recovery-state* :timeline-policy))))
+           (*wal-recovery-vacuum-anchor-reader* nil))
       (when (or fpw-fact logical-fact)
         (physical-replay-check-policy-seeds
          fpw-fact logical-fact (funcall resource-history) start-lsn (physical-recovery-replay-timeline)))

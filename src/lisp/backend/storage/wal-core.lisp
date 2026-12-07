@@ -1747,9 +1747,10 @@ the transaction (see SnapBuildCommitTxn and CreateInitDecodingContext)."
   "The staged page record's version and end LSN fields.")
 
 (defun wal-read-primary-page-receipt (stream start end crc &optional buffer)
-  "Read one local page record bound by its exact append address and checksum.
-The caller selects the segment from the publication's WAL identity and
-keeps it retained. This reader never repairs or truncates a segment."
+  "Read one local page record bound by its verified address and checksum.
+The caller supplies append or completed-batch evidence, selects the
+segment in that WAL scope, and keeps it retained. This reader never
+repairs or truncates a segment."
   (let ((length (- end start))
         (offset (mod start +wal-segment-size+)))
     (unless (and (<= 0 start)

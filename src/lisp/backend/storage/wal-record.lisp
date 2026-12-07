@@ -53,7 +53,7 @@
 (declaim (ftype function wal-end-of-recovery-record-info))
 
 (defstruct wal-record
-  version type xid start end payload)
+  version type xid start end payload crc)
 
 (defun wal-u16 (bytes offset)
   (logior (aref bytes offset)
@@ -457,7 +457,8 @@ keep the octet input unchanged for the lifetime of the read-only payload."
                         (subseq bytes +wal-header-size+)))
            (end (+ expected-lsn (length bytes))))
       (let ((record (make-wal-record :version version :type type :xid xid
-                                     :start expected-lsn :end end :payload payload)))
+                                     :start expected-lsn :end end :payload payload
+                                     :crc (wal-u32 bytes 28))))
         (when (= type +wal-record-end-of-recovery+)
           (wal-end-of-recovery-record-info record))
         record))))

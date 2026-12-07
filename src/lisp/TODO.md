@@ -12742,6 +12742,14 @@ and by +6.9% in external text. Median peak RSS changed by −1.47 to
 +0.12 MiB across the six cases. A follow-up isolates call overhead before
 attributing the external-text result. See
 `/var/tmp/pg-lisp-p14-cooperative-stop-overhead.J3R8Hw/`.
+The 90-run follow-up compared no call, the production call, and an
+inlined check in one build. All result checks passed and WAL was
+identical within each triple. Relative to no call, the production
+call changed median paired external-text CPU by −2.75% at 10,000
+rows and +0.22% at 24,000. Inlining changed it by −3.13% and +0.91%.
+The six groups gave mixed differences between the two polling paths
+and did not reproduce the larger external-text increase. The production
+call stayed in place. See `/var/tmp/pg-lisp-p14-cooperative-stop-inline.M7sULZ/`.
 
 An isolated startup REPL probe tested validating a predecessor batch
 once and reading only its verified record addresses for later lookups.
@@ -12765,6 +12773,13 @@ also invalidated that scope. A separate selected-history fixture forked
 inside one segment. The certified reader matched the existing child-page
 reader, rejected the parent segment file for that child page, and rejected
 an ancestor batch under the child replay timeline.
+The startup and standby readers now retain up to 1,024 exact record
+addresses from one validated predecessor batch. Larger batches fall
+back to complete scans. Each exact read checks the recorded checksum,
+and each lookup checks the replay limit against the completing terminal.
+On the 36-record row-DML rotation fixture, the wired startup reader took
+10.1–11.9 ms of CPU versus 239.9–586.7 ms for the full-scan path over
+three runs. All 2,176 unit checks and the selected-child tests passed.
 
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
