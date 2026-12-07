@@ -261,7 +261,7 @@ VALUES remains unchanged; EXTERNAL-P says whether the relation has a TOAST table
                (layout)
                (when (and external-p (> (size-at best) max-data))
                  (externalize best))
-            ;; The later phases run only for rows above this target.
+               ;; The later phases run only for rows above this target.
             finally (when (<= size +toast-tuple-target+)
                       (return-from toast-plan-tuple
                         (values physical (nreverse selected) compressed-selected))))
@@ -561,7 +561,7 @@ partial deletion cannot commit."
          (heap-node (pg-toast-relfilenode toast))
          (chunks nil)
          (tids nil))
-    (when (< (buf-nblocks index-node) 2)
+    (unless (buf-has-at-least-nblocks-p index-node 2)
       (ereport "XX001" "TOAST index is missing"))
     (dolist (entry (btree-prefix-entries-unlocked
                     index-node (encode-index-key (list id) '(:oid))))

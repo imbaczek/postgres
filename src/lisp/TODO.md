@@ -12897,6 +12897,34 @@ met both 3× targets. Indexed alternating ASCII127 used 3.84× C CPU and
 3.35× C peak RSS, and alternating external text used 3.95× C CPU and
 1.14× C peak RSS. See
 `/var/tmp/pg-lisp-p14-current-after-insert-c.9DbnxI/`.
+Phase medians from the same runs place most of the indexed ASCII127
+peak in DELETE. Peak RSS moved from 108.4 to 121.8 MiB for alternating
+deletes and from 108.3 to 125.9 MiB for middle deletes, then held
+through FREEZE and CHECKPOINT. Network rows showed the same pattern,
+with setup peaks of 112.0 and 111.7 MiB and DELETE peaks of 126.9 and
+122.0 MiB. For indexed int4 and int8, setup already reached 106.9–109.3
+MiB. DELETE and FREEZE added at most about 6 MiB to those peaks.
+
+DELETE CPU and allocation profiles covered seven workloads and two
+delete layouts. The TOAST index existence guard's exact WAL extent
+walk accounted for 4.2–12.2% of DELETE CPU samples for external text
+and random bytea. TOAST DELETE now uses the existing two-block
+lower-bound check. It retains sparse dirty-page and replacement
+semantics, and the invalid-pointer diagnostic still precedes the
+missing-index diagnostic. See
+`/var/tmp/pg-lisp-p14-delete-phase-profile.tzxECZ/`.
+Across 24 paired runs, median DELETE CPU fell 8.3–17.6% for external
+text and 12.1–14.4% for random bytea. Peak RSS through DELETE fell
+about 7 MiB in alternating text and middle bytea and changed less
+than 0.3 MiB in the other external cases. Allocation stayed within
+0.05 MiB. Network and indexed ASCII127 controls changed by −3.9% to
++3.9% in CPU. All pairs matched survivor checks and first FREEZE WAL
+volume. Every repeat FREEZE wrote zero WAL. All 2,184 Rove tests
+passed. See `/var/tmp/pg-lisp-p14-toast-delete-extent-ab.blf1A6/`.
+The saved image passed the scheduler, mandatory freeze, C reloptions
+and threshold reload, and spill/LZ4 standby restart and promotion.
+Both external workloads also passed the fresh C FREEZE comparison.
+See `/var/tmp/pg-lisp-p14-toast-extent-qualification.l6Cist/`.
 
 A same-image VACUUM trial used pinned x86-64 reads for validated
 singleton leaf items. Rebuilt leaf bytes or SQLSTATE matched in 3,248
