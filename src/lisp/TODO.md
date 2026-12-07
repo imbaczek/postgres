@@ -8986,6 +8986,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   The segmented comparison log recorded no errors and the
   workflow removed its tmpfs checkout data. See
   `/var/tmp/pg-lisp-p13-compact-keys-local-ci.u1ZWzM/`.
+  The clean-cache tmpfs workflow passed at `43419f7eca1`. Each engine
+  passed 189 psql 20devel scenarios and 182 psql 16 scenarios with seven
+  matching diagnostics. The startup-timeout scenario was deferred.
+  Extended wire, DML restart, portal reload, windows, transactional
+  catalog, mandatory freeze, reloptions reload, standby recovery and
+  the segmented and unsigned-index VACUUM comparisons passed.
+  The detached checkout and runtime fixtures were removed. See
+  `/var/tmp/pg-lisp-p13-recycled-heap-current-local-workflow.lSbFkM/`.
+  The subsequent oversized heap batch fix passed 2,210 Rove tests
+  and paired DML, psql smoke and WAL crash recovery. See
+  `/var/tmp/pg-lisp-p13-oversized-heap-batch-functional.NkBk1n/`.
   The saved image with the P14 DELETE and visibility-map changes passed
   required local parity again. Each engine passed 189 psql 20devel matrix
   scenarios, and 182 psql 16.15 matrix scenarios plus seven matching
