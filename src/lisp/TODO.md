@@ -13287,6 +13287,28 @@ and after an immediate restart. See
 `/var/tmp/pg-lisp-p14-index-key-encoding-cold.T3e4Vj/`, and
 `/var/tmp/pg-lisp-p13-index-key-encoding-live.aaH4P3/`.
 
+The build with the index encoding change passed 42 fresh P14 pairs
+against C with exact survivors and index contents and zero WAL on
+repeat FREEZE. Combined FREEZE and CHECKPOINT used 1.94–3.93× C CPU
+and 0.92–4.05× C peak RSS. Five of fourteen groups met both 3× targets.
+Alternating external text had the highest CPU ratio. Indexed int4
+and int8 in the alternating layout met the CPU target and peaked at
+4.05× and 3.93× C RSS respectively. See
+`/var/tmp/pg-lisp-p14-current-after-index-key-encoding-c.9XTUq7/`.
+
+In the alternating FREEZE profiles, copying B-tree leaves with
+posting lists accounted for 14–16% of sampled allocation for indexed
+int4 and int8 and 12% for indexed ASCII127. A private scratch vector
+for partial posting items preserved exact page bytes. Twelve balanced
+workload pairs matched results and first-run WAL, and all repeats
+wrote zero WAL. The scratch vector saved 0.56–0.74 MiB of allocation
+in the three posting workloads. Median FREEZE CPU rose 5% for both
+integer widths and fell 4% for indexed ASCII127. The scratch vector
+stayed experimental. WAL application accounted for 23 of 66 sampled
+FREEZE CPU stacks on alternating external text. See
+`/var/tmp/pg-lisp-p14-current-vacuum-checkpoint-profile.9EWqd2/`
+and `/var/tmp/pg-lisp-p14-vacuum-posting-item-buffer-ab.4KDBit/`.
+
 The rightmost build passed 42 cold P14 pairs against C with exact
 survivors and indexes and zero WAL on repeat FREEZE. Combined FREEZE
 and CHECKPOINT used 1.83–4.13× C CPU and 0.90–4.10× C peak RSS.
