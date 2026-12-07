@@ -13708,6 +13708,18 @@ and int8 in the alternating layout met the CPU target and peaked at
 4.05× and 3.93× C RSS respectively. See
 `/var/tmp/pg-lisp-p14-current-after-index-key-encoding-c.9XTUq7/`.
 
+The repeat qualification at `3cb26ef6e70` passed 42 fresh C/Lisp
+pairs, including survivor, freeze-horizon and visibility checks.
+The indexed ASCII127 fixture used a payload-only index and also
+verified the physical Lisp leaf-entry count after vacuum. All 42
+Lisp repeat FREEZE runs wrote zero WAL. Combined FREEZE and
+CHECKPOINT cluster CPU was 1.73–4.15× C and peak RSS was
+0.91–4.10× C. Four of fourteen workload and layout combinations
+met both 3× targets. Alternating external text was the highest
+CPU case. Its DELETE phase used 21.55× C CPU for alternating IDs
+and 15.08× for a middle range. See
+`/var/tmp/pg-lisp-p14-current-projectset-qualification.GxUbUW/`.
+
 In the alternating FREEZE profiles, copying B-tree leaves with
 posting lists accounted for 14–16% of sampled allocation for indexed
 int4 and int8 and 12% for indexed ASCII127. A private scratch vector
