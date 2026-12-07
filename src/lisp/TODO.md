@@ -12776,6 +12776,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            `/var/tmp/pg-lisp-p13-native-leaf-slot-ab.qiww4M/`,
            `/var/tmp/pg-lisp-p13-native-leaf-slot-cold.lWS2DN/` and
            `/var/tmp/pg-lisp-p13-native-leaf-slot-postings.gFzmLJ/`.
+           A 72-run stock SBCL trial restored the 32 MiB GC interval
+           before ANALYZE and client execution. A 16 MiB interval
+           during setup reduced full client peak RSS by 7.7–17.1 MiB.
+           Setup CPU changed by −2.2% to +6.6%. Client CPU rose by
+           9.2–13.9% for ordered text and 6.1–9.9% for ordered bytea
+           despite restoring the default. The 24 MiB setup interval
+           saved less memory and had mixed CPU results. Every
+           result check passed. The server default stays at 32 MiB.
+           See `/var/tmp/pg-lisp-p13-setup-only-gc-ab.0LOZNV/`.
+           The follow-up ran 108 checks against fresh C with 8
+           and 16 MiB setup-only intervals. At 8 MiB all four
+           integer cursor medians still used 3.22–3.29× C peak
+           RSS, and both int4 and both ASCII127 cursor medians
+           exceeded 3× C CPU. At 16 MiB every client CPU median
+           met 3×, with both ASCII127 cursor and both ASCII127
+           aggregate groups also meeting the RSS target. No
+           interval met both targets across the matrix. See
+           `/var/tmp/pg-lisp-p13-setup-gc-floor-c.Bv0EVp/`.
            At 64 KiB the Lisp servers peaked at 102.0–114.1 MiB
            during population. The client phase added 0.2–2.8 MiB.
            A subsequent 50,000-row population profile found the
@@ -12859,6 +12877,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 The current-tree RAM-disk rerun passed strict compilation, the scheduler
 and mandatory-freeze suite, paired relation options and threshold reload
 against C PostgreSQL, and spill/LZ4 standby restart and promotion.
+The saved image at `f4bdd32bede` passed the same functional checks
+again after the indexed INSERT changes. See
+`/var/tmp/pg-lisp-p14-current-scheduler.CNnaKb/`.
+The same build passed 42 cold pairs against C with exact survivor and
+index checks and zero WAL on all 42 Lisp repeat FREEZE runs. Combined
+VACUUM FREEZE and CHECKPOINT medians ranged from 2.03–3.95× C CPU and
+0.89–3.95× C peak RSS. Four of fourteen workload and layout combinations
+met both 3× targets. Indexed alternating ASCII127 used 3.84× C CPU and
+3.35× C peak RSS, and alternating external text used 3.95× C CPU and
+1.14× C peak RSS. See
+`/var/tmp/pg-lisp-p14-current-after-insert-c.9DbnxI/`.
 
 After index WAL batching, twelve single-pair ordinary VACUUM profiles
 passed survivor checks on tmpfs. The indexed and ASCII127 cases used
