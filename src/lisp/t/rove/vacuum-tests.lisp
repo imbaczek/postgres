@@ -917,6 +917,37 @@
           (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
           (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
+(rove:deftest delete-inline-batch-rejects-physical-external-attributes
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 0))
+              (node 7374)
+              (columns (vector (make-pg-column :attnum 1 :type :text)))
+              (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
+                                                   :id-width 4 :value-id 1 :relation-id 2))
+              (page (page-init))
+              (inline (make-htup :block 0 :offnum 1 :infomask 0))
+              (external (make-htup :block 0 :offnum 2 :infomask 0)))
+         (unwind-protect
+              (progn
+                (smgr-create node)
+                (heap-page-add-tuple page (form-heap-tuple #("inline") columns +frozen-xid+ 0 0 0 0)
+                                     0 nil)
+                (heap-page-add-tuple page (form-heap-tuple (vector pointer) columns +frozen-xid+ 0 0 0 0)
+                                     0 nil)
+                (buf-write node 0 page)
+                (let ((original (buf-read node 0)))
+                  ;; Even if the scan header does not advertise an external
+                  ;; value, the current physical header prevents publication.
+                  (rove:ok (null (heapam-delete-page-candidates node 0 (list inline external) 44 0 :inline-only-p t)))
+                  (rove:ok (equalp original (buf-read node 0))))
+                (rove:ok (heapam-delete-page-candidates node 0 (list inline) 44 0 :inline-only-p t)))
+           (smgr-close-all))))))
+
 (rove:deftest literal-insert-unique-range-requires-empty-physical-span
     (call-with-wal-scan-test-files
      nil 0

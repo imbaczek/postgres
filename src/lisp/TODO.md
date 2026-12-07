@@ -12926,6 +12926,53 @@ restart passed. See
 `/var/tmp/pg-lisp-p14-indexed-heap-insert-cold.isQsda/` and
 `/var/tmp/pg-lisp-p14-indexed-heap-insert-final.i9y9V8/`.
 
+The 48-run resident-memory census separated saved-image mappings and
+anonymous mappings through setup, FREEZE and CHECKPOINT. Ready servers
+used about 51 MiB in core mappings and 13 MiB in anonymous mappings.
+Alternating ASCII127 added about 16 MiB of anonymous RSS during DELETE;
+its core mapping stayed near 57 MiB. A 192-page setup dirty window,
+restored to the default 512 pages before VACUUM, reduced indexed and
+unindexed alternating ASCII127 peak RSS by 6.9 and 2.9 MiB. Network
+DELETE CPU rose 12.9–21.3% with 48–95 MiB more allocation, ruling out
+the 192-page window as a general change. See
+`/var/tmp/pg-lisp-p14-rss-census.Ce1mZB/`.
+
+The TOAST chunk metadata trial read inline chunk lengths without copying
+their payloads. Its 84 runs matched survivors, WAL and repeat FREEZE.
+At 24,000 rows, external DELETE allocation fell 45–90 MiB; CPU changed
+by −4.2% to +1.3%, and peak RSS changed by −8.1 to +9.4 MiB. The trial
+stayed experimental. In a separate 8,000-row publication census, grouping
+across DELETE parents would reduce middle external-text chunk writes from
+4,000 to 2,039, with no savings for alternating text or either bytea
+layout. The network rows sent no work to TOAST; their table's storage
+capability alone had been keeping them on scalar DELETE. See
+`/var/tmp/pg-lisp-p14-toast-chunk-metadata-ab.Ac4zlK/` and
+`/var/tmp/pg-lisp-p14-toast-parent-overlap.UQXtZd/`.
+
+The 40-run stock SBCL trial reduced the GC interval to 24 MiB only during
+DELETE, then restored 32 MiB for VACUUM and CHECKPOINT. Network DELETE
+peak RSS fell 10.8 MiB for alternating rows and 1.2 MiB for middle rows,
+while CPU rose 9.7–10.3%. Alternating ASCII127 peak RSS fell 5.7 MiB.
+Middle int8 DELETE CPU rose 11.0% for a 0.8 MiB peak reduction. The trial
+isolates a GC contribution to the peak, and the CPU cost rules out a
+general default change. See `/var/tmp/pg-lisp-p14-delete-gc-window.e4kJGj/`.
+
+Ordinary DELETE can batch inline rows in a TOAST-capable relation. The
+writer checks the physical external-value flag before publishing the group,
+including on tuples with a dropped attribute. Known external rows go directly
+to scalar DELETE when no earlier batch is pending. At 40,000 network rows,
+the final cold run reduced DELETE CPU by 79.7–80.7% and allocation by 232–240
+MiB. DELETE peak RSS rose 7.4 MiB for alternating rows and 0.9 MiB for
+middle rows. The final external text and random-bytea controls changed
+DELETE CPU by +0.4% to +1.4% and allocated about 1 MiB less each.
+The live checks covered mixed inline and external values,
+dropped columns, an older snapshot, savepoint rollback, and immediate restart.
+A concurrent update from inline to external forced scalar requalification:
+the matching successor was deleted with its chunks, the nonmatching successor
+survived, and REPEATABLE READ raised 40001. Reports are in
+`/var/tmp/pg-lisp-p14-inline-toast-delete-final.R8if2U/` and
+`/var/tmp/pg-lisp-p14-inline-toast-epq.HB54aZ/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST

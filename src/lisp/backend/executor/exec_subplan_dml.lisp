@@ -1465,7 +1465,7 @@ On success also return its last required zero-based column, or -1 for none."
                   (and (member (second form) '("=" "<>" "<" "<=" ">" ">=") :test #'equal)
                        (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
       (values (or (null where) (predicate-p where)) last-slot))))
-(defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot)
+(defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
   "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
   (let ((block nil)
         (candidates nil)
@@ -1480,7 +1480,8 @@ On success also return its last required zero-based column, or -1 for none."
                (setf candidates (nreverse candidates)
                      candidate-origins (nreverse candidate-origins))
                (detach-select-index-scans)
-               (if (heapam-delete-page-candidates relfilenode block candidates xid cid)
+               (if (heapam-delete-page-candidates relfilenode block candidates xid cid
+                                                  :inline-only-p (not (null toast-demand)))
                    (incf deleted size)
                    (let ((*query-row-presence* presence))
                      (loop for candidate in candidates
@@ -1495,13 +1496,18 @@ On success also return its last required zero-based column, or -1 for none."
          (let ((candidate-block (htup-block candidate)))
            (when (or (= size 64) (not (eql block candidate-block)))
              (flush))
-           (setf block candidate-block
-                 presence *query-row-presence*)
-           (incf size)
-           (push candidate candidates)
-           (push *query-row-origins* candidate-origins))
+           ;; Preserve scan order if earlier candidates still need to publish.
+           (if (and toast-demand (null candidates)
+                    (logtest +heap-hasexternal+ (htup-infomask candidate)))
+               (funcall scalar candidate #() nil nil)
+               (progn
+                 (setf block candidate-block
+                       presence *query-row-presence*)
+                 (incf size)
+                 (push candidate candidates)
+                 (push *query-row-origins* candidate-origins))))
          nil)
-       nil
+       toast-demand
        (when (< (1+ last-slot) (length (pg-class-columns table)))
          last-slot))
       (flush))
@@ -1581,12 +1587,15 @@ On success also return its last required zero-based column, or -1 for none."
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
                (multiple-value-bind (batchable-p last-slot)
-                   (and (null crosscheck) (null references) (null (pg-class-toast table))
+                   (and (null crosscheck) (null references)
+                        (or (null (pg-class-toast table))
+                            (and (not cascade-p) toast-demand))
                         (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
                         (delete-batch-qual-p where))
                  (if (and batchable-p (not (logical-capture-xid-needed-p xid)))
                      (incf count
-                           (delete-dml-page-batches prepared table rel xid #'delete-candidate last-slot))
+                           (delete-dml-page-batches prepared table rel xid #'delete-candidate
+                                                    last-slot toast-demand))
                      (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
          (note-maintenance-changes rel 0 0 count)
