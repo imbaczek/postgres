@@ -183,7 +183,7 @@
                        ((member kind '(:ident :op :punct)) (write-string value stream))
                        (t (return-from normalized-statement-text nil))))))))
 
-(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p tokens)
+(defun parse-statements (sql &key collect-statement-text-p collect-activity-text-p tokens return-query-p)
   "Parse SQL from scratch. Optional TOKENS are read-only scanner output for SQL."
   (let* ((tokens (or tokens (tokenize sql)))
          (p (make-sql-parser :tokens tokens :source sql))
@@ -194,7 +194,7 @@
         (return (nreverse stmts)))
       (let* ((start (sql-parser-pos p))
              (*statement-structural-tokens* (when collect-statement-text-p '(nil)))
-             (statement (parse-statement p)))
+             (statement (parse-statement p return-query-p)))
         (when (eq (getf statement :type) :create-view)
           (let ((from (token-pos (nth (getf statement :view-query-start) tokens)))
                 (through (token-pos (nth (sql-parser-pos p) tokens))))
@@ -620,7 +620,7 @@
           (syntax-error p "INTO is not allowed in RETURN QUERY"))
         (setf (getf execute :type) :do-return-query)
         execute)
-      (let ((query (parse-statement p)))
+      (let ((query (parse-statement p t)))
         (unless (member (getf query :type) '(:select :call :show :explain :insert :update :delete))
           (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, EXPLAIN, or DML with RETURNING"))
         (list :type :do-return-query :query query))))
@@ -760,7 +760,7 @@
 (defun select-keyword-start-p (p)
   (or (kw-p p "select") (kw-p p "with") (kw-p p "values") (kw-p p "table")))
 
-(defun parse-statement (p)
+(defun parse-statement (p &optional return-query-p)
   (cond
     ((match-kw p "grant")
      (cond ((language-acl-clause-p p) (parse-language-acl-change p nil))
@@ -770,7 +770,7 @@
      (if (language-acl-clause-p p) (parse-language-acl-change p t)
          (parse-role-membership-change p t)))
     ((match-kw p "comment") (parse-comment-on-routine p))
-    ((match-kw p "explain") (parse-explain p))
+    ((match-kw p "explain") (parse-explain p return-query-p))
     ((match-kw p "do") (parse-do p))
     ((match-kw p "call") (parse-call-statement p))
     ((kw-p p "with") (parse-with-select p))
@@ -885,7 +885,11 @@
      (not (null (member (token-value (pnext p)) '("true" "on") :test #'string-equal))))
     (t (syntax-error p (format nil "~a requires a Boolean value" name)))))
 
-(defun parse-explain (p)
+(defun check-explain-timing (analyze-p timing-p)
+  (when (and (eq timing-p t) (not analyze-p))
+    (ereport "22023" "EXPLAIN option TIMING requires ANALYZE")))
+
+(defun parse-explain (p &optional defer-timing-p)
   (let ((analyze-p (match-kw p "analyze"))
         (timing-p :default)
         (buffers-p nil)
@@ -915,11 +919,10 @@
                 (t (ereport "42601" "unrecognized EXPLAIN option ~s" name))))
         (unless (match-punct p #\,) (return)))
       (expect-punct p #\)))
-    (when (and (eq timing-p t) (not analyze-p))
-      (ereport "22023" "EXPLAIN option TIMING requires ANALYZE"))
+    (unless defer-timing-p (check-explain-timing analyze-p timing-p))
     (if (or (select-keyword-start-p p) (punct-p p #\())
         (list :type :explain :analyze-p analyze-p
-              :timing-p (and analyze-p (not (null timing-p)))
+              :timing-p (or (eq timing-p t) (and analyze-p (not (null timing-p))))
               :format output-format :buffers-p buffers-p
               :costs-p (if (eq costs-p :default) (eq output-format :json) costs-p)
               :statement (parse-select-expression p))

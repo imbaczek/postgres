@@ -168,6 +168,7 @@
                  (multiple-value-bind (prepared routine-map)
                      (prepare-select (getf ast :statement) :explain)
                    (when before-plan (funcall before-plan))
+                   (check-explain-timing analyze-p timing-p)
                    (setf prepared (bind-select-portal-inline-routines prepared routine-map))
                    (when (and json-p *statement-statistics-store*)
                      (setf query-id (statement-select-fingerprint prepared)))
