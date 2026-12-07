@@ -2561,6 +2561,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     fell about 2 MiB. ASCII127 peaks varied by at most 0.2 MiB.
     See `/var/tmp/pg-lisp-p12-return-query-table-fixed-record-profile.6tUuPz/`
     and `/var/tmp/pg-lisp-p12-return-query-record-projection-retry.1G5pbn/`.
+    The compiled FROM shortcut admits only a full, in-order projection
+    of a fixed materialized record. The paired client fixture covers
+    declared and caller-supplied records, result spill, reordered
+    outer output and ordinality. All 2,194 Rove tests and 20 cold
+    trios against C passed. Unordered CPU fell 7–23% and peak RSS
+    fell 1.3–2.6 MiB. Ordered int4 had one slower cold sample, but
+    five additional balanced same-image pairs at 64 KiB gave median
+    ordered CPU changes of −9%, −7% and −1% for int4, int8 and
+    ASCII127. Unordered composite CPU still used 4.45–5.42× C.
+    See `/var/tmp/pg-lisp-p12-direct-record-from-client.6Nvsss/`,
+    `/var/tmp/pg-lisp-p12-direct-record-from-cold.ZSXkwf/` and
+    `/var/tmp/pg-lisp-p12-return-query-record-projection-ordered-check.VHyJyA/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

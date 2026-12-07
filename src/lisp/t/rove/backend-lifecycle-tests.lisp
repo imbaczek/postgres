@@ -773,6 +773,20 @@
                            (pg-error (condition) (pg-error-sqlstate condition)))))
          (rove:ok (eq :idle (backend-state *backend*)))))))
 
+(rove:deftest materialized-routine-record-projection-requires-identity
+    (let* ((*datum-origin-capture* nil)
+           (*query-plan-instrumentation-p* nil)
+           (call '(:set-func "probe" nil :type :record :routine-signature ("probe")
+                   :materialize-routine-set-p t :fields (("x" :int4) ("y" :text))))
+           (targets '((:expr (:record-field (:col 1 :type :record) 0))
+                      (:expr (:record-field (:col 1 :type :record) 1))))
+           (source (list :project-set (list call) '(:result) 0)))
+      (rove:ok (eq call (materialized-from-call (list :project targets source))))
+      (rove:ok (null (materialized-from-call (list :project (cdr targets) source))))
+      (rove:ok (null (materialized-from-call (list :project (reverse targets) source))))
+      (let ((*datum-origin-capture* t))
+        (rove:ok (null (materialized-from-call (list :project targets source)))))))
+
 (rove:deftest procedural-token-cache-borrows-exact-source-tokens
     (let* ((*plpgsql-execute-token-cache* :pending)
            (sql (copy-seq "SELECT 12"))

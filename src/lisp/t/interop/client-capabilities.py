@@ -2727,6 +2727,13 @@ def verify_plpgsql_return_query_table(cursor):
     assert cursor.execute(sql, (2,), prepare=True, binary=True).fetchall() == [
         (1, "one"), (2, None), (1, "one"),
     ]
+    assert cursor.execute("""
+        SELECT label, ordinality, n
+        FROM p12_return_table(%s) WITH ORDINALITY
+        ORDER BY ordinality
+    """, (2,), prepare=True, binary=True).fetchall() == [
+        ("one", 1, 1), (None, 2, 2), ("one", 3, 1),
+    ]
 
 
 def verify_plpgsql_dynamic_token_bindings(cursor):

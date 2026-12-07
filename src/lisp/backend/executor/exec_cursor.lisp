@@ -1599,30 +1599,43 @@ separate projection. Closing the result closes the sort and its source."
                    :stored-view-expansion-p))
     (identity-projection-input (fourth node) relations)))
 
-(defun scalar-materialized-from-call (projection)
-  "Recognize the identity projection over a sole stored scalar function in FROM."
+(defun materialized-from-call (projection)
+  "Recognize the identity projection over a single stored set-returning function in FROM."
   (when (and (not *datum-origin-capture*) (not *query-plan-instrumentation-p*)
              (eq (first projection) :project))
     (let* ((targets (second projection))
-           (expression (getf (first targets) :expr))
            (set-node (third projection))
            (calls (when (eq (first set-node) :project-set) (second set-node)))
-           (call (first calls)))
-      (when (and (= (length targets) 1)
-                 (eq (first expression) :col) (eql (second expression) 1)
-                 (eq (first set-node) :project-set)
+           (call (first calls))
+           (options (cdddr call)))
+      (when (and (eq (first set-node) :project-set)
                  (eql (fourth set-node) 0)
                  (eq (first (third set-node)) :result)
                  (= (length calls) 1)
                  (eq (first call) :set-func)
-                 (not (eq (expr-type call) :record))
-                 (getf (cdddr call) :routine-signature)
-                 (getf (cdddr call) :materialize-routine-set-p))
-        call))))
+                 (getf options :routine-signature)
+                 (getf options :materialize-routine-set-p))
+        (flet ((slot-one-p (expression)
+                 (and (eq (first expression) :col) (eql (second expression) 1))))
+          (when (if (eq (expr-type call) :record)
+                    (let ((fields (or (getf options :expected-record-fields) (getf options :fields))))
+                      (and fields
+                           (= (length targets) (length fields))
+                           (loop for target in targets
+                                 for position from 0
+                                 for expression = (getf target :expr)
+                                 always (and (eq (first expression) :record-field)
+                                             (slot-one-p (second expression))
+                                             (eql (third expression) position)))))
+                    (and (= (length targets) 1) (slot-one-p (getf (first targets) :expr))))
+            call))))))
 
-(defun make-scalar-materialized-routine-scan (call)
-  "Materialize on first pull and expose only the function's scalar output slot."
-  (let ((input nil))
+(defun make-materialized-routine-scan (call)
+  "Materialize on first pull and expose its scalar slot or fixed record fields."
+  (let* ((input nil)
+         (options (cdddr call))
+         (width (when (eq (expr-type call) :record)
+                  (length (or (getf options :expected-record-fields) (getf options :fields))))))
     (make-sql-iterator
      (lambda ()
        (unless input
@@ -1631,7 +1644,11 @@ separate projection. Closing the result closes the sort and its source."
            (setf input (make-sql-set-function-iterator call #()))))
        (multiple-value-bind (value present) (sql-iterator-next-after-poll input)
          (if present
-             (values (vector value) t)
+             (values (cond ((null width) (vector value))
+                           ((eq value +null+) (make-array width :initial-element +null+))
+                           (t (let ((row (sql-record-values value)))
+                                (if (= (length row) width) row (subseq row 0 width)))))
+                     t)
              (progn (close-sql-iterator input) (values nil nil)))))
      (lambda () (close-sql-iterator input)))))
 
@@ -1641,7 +1658,7 @@ separate projection. Closing the result closes the sort and its source."
     (let* ((frames (cons frame *subquery-outer-frames*))
            (ordinal (when (getf (physical-scan-relation node relations) :ordinality) 0))
            (raw-input (view-identity-projection-input node relations))
-           (routine-call (unless raw-input (scalar-materialized-from-call (fourth node))))
+           (routine-call (unless raw-input (materialized-from-call (fourth node))))
            (projected-input-p (or raw-input routine-call))
            (input nil)
            (iterator nil))
@@ -1656,7 +1673,7 @@ separate projection. Closing the result closes the sort and its source."
                                   (make-count-join-probe-iterator raw-input relations key-slot))
                                  ((and raw-input scratch)
                                   (make-top-n-identity-scan-iterator raw-input relations scratch))
-                                 (routine-call (make-scalar-materialized-routine-scan routine-call))
+                                 (routine-call (make-materialized-routine-scan routine-call))
                                  (t (make-physical-plan-iterator
                                      (or raw-input (fourth node)) relations))))
                (let ((owned input))
