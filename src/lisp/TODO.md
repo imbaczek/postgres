@@ -14022,6 +14022,16 @@ int8, respectively. Allocation was effectively flat. The trial
 stayed out of production. See
 `/var/tmp/pg-lisp-p14-btree-direct-tid-probe-ab.ocFpiC/`.
 
+A follow-up decoded the six-byte heap TID under one pin. The REPL
+matched 240 reads across aligned and unaligned locations and
+three vector representations. Isolated rebuilt pages matched.
+All 24 live tmpfs pairs passed survivor and index checks, matched
+first-pass WAL and wrote zero WAL on repeat FREEZE. Alternating
+int4 used 7.4% more CPU, and the two alternating int8 samples
+moved in opposite directions. Allocation was effectively flat.
+The trial stayed experimental. See
+`/var/tmp/pg-lisp-p14-pin-once-leaf-tid-ab.emMUAr/`.
+
 The existing positional relation I/O option passed 24 tmpfs and 12 disk
 trios with survivor and index checks, matching first-pass Lisp WAL and
 zero WAL on repeat FREEZE. External-text CPU changed by less than 0.3%
