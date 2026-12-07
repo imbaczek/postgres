@@ -24,6 +24,9 @@
         unless (pg-column-dropped-p column)
           do (let ((input (getf origin :expr))
                    (type (pg-column-type column)))
+               (when (eq type :record)
+                 (let ((oid (expression-named-row-type-oid input)))
+                   (when oid (setf (getf (cddr expr) :row-type-oid) oid))))
                (when (or input bootstrap-p (pg-column-collation-oid column))
                  (let ((oid (or (pg-column-collation-oid column)
                                 (getf origin :collation-oid)
@@ -34,10 +37,10 @@
                    (unless (= oid (sql-type-collation-oid type))
                      (nconc expr (list :collation-oid oid :explicit-collation-p nil))))))
           and
-          collect (make-select-column
-                   :name (pg-column-name column) :expr expr
-                   :type (pg-column-type column) :typmod (pg-column-typmod column)
-                   :table-oid table-oid :attnum attnum)))
+            collect (make-select-column
+                     :name (pg-column-name column) :expr expr
+                     :type (pg-column-type column) :typmod (pg-column-typmod column)
+                     :table-oid table-oid :attnum attnum)))
 
 (defun select-relation-initial-scope (relation)
   "Construct the first FROM namespace from one relation's columns and width."
@@ -148,7 +151,7 @@
                     (let ((operands (analyze-comparison-operands
                                      (select-column-expr (getf pair :left))
                                      (select-column-expr (getf pair :right))
-                                      "=" t)))
+                                     "=" t)))
                       (list :binop "=" (first operands) (second operands) :type :bool :typmod -1)))
                   pairs)))
     (reduce (lambda (left right)

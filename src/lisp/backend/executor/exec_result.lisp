@@ -3,11 +3,12 @@
 (in-package #:pg)
 
 (defun target->result-column (target)
-  (let ((oid (type-oid (getf target :type))))
+  (let* ((whole-row (expression-named-row-metadata (getf target :expr)))
+         (oid (or (expression-named-row-type-oid (getf target :expr)) (type-oid (getf target :type))))
+         (table-oid (or (getf whole-row :table-oid) (getf target :table-oid))))
     (make-result-column :name (getf target :name)
-                        :table-oid (getf target :table-oid)
-                        :attnum (sql-result-column-attnum
-                                 (getf target :table-oid) (getf target :attnum))
+                        :table-oid table-oid
+                        :attnum (if whole-row 0 (sql-result-column-attnum table-oid (getf target :attnum)))
                         :type-oid oid
                         :typlen (sql-expression-type-length (getf target :type))
                         :typmod (getf target :typmod)
@@ -119,8 +120,8 @@
           for output-type = (if (eq type :unknown) :text type)
           do (check-for-interrupts)
              (unless (and oid (or (eq value +null+)
-                              (eq output-type :aclitem)
-                              (extended-binary-output-type-p output-type)))
+                                  (eq output-type :aclitem)
+                                  (extended-binary-output-type-p output-type)))
                (ereport "0A000" "unsupported binary record field type ~a" type))
              (funcall emit (u32-to-bytes oid))
              (select-row-binary-member-write value output-type emit limit))))
@@ -159,7 +160,7 @@
         ((:bit :varbit)
          (let* ((count (length value))
                 (packed (make-array (ceiling count 8) :element-type '(unsigned-byte 8)
-                                                       :initial-element 0)))
+                                                      :initial-element 0)))
            (emit (u32-to-bytes count))
            (emit (pack-sql-bit-bytes value packed 0))))
         (:timetz
@@ -234,11 +235,11 @@ Keep the callback here so the common DataRow paths can keep their buffer
 position in a local variable."
   (block overflow
     (select-row-binary-write value type
-      (lambda (octets)
-        (let ((end (+ position (length octets))))
-          (when (> end limit) (return-from overflow nil))
-          (replace buffer octets :start1 position)
-          (setf position end))))
+                             (lambda (octets)
+                               (let ((end (+ position (length octets))))
+                                 (when (> end limit) (return-from overflow nil))
+                                 (replace buffer octets :start1 position)
+                                 (setf position end))))
     position))
 
 (defun encode-small-select-data-row (values targets buffer &optional (start 0))
@@ -258,11 +259,11 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                (incf position 4)
                (when (> position limit) (return-from encode-small-select-data-row nil))
                (labels ((emit (octets)
-                        (let ((end (+ position (length octets))))
-                          (when (> end limit)
-                            (return-from encode-small-select-data-row nil))
-                          (replace buffer octets :start1 position)
-                          (setf position end)))
+                          (let ((end (+ position (length octets))))
+                            (when (> end limit)
+                              (return-from encode-small-select-data-row nil))
+                            (replace buffer octets :start1 position)
+                            (setf position end)))
                         (emit-string (string)
                           (let ((end (try-copy-utf8-string-to-octets string buffer position limit)))
                             (if end (setf position end) (emit (string->bytes string))))))

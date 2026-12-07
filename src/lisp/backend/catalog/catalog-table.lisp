@@ -15,7 +15,7 @@
             (sql-name-input column-name column-bytes) label)))
 
 (defun catalog-set-column-not-null (table column required-p &optional name reserved-names
-                              (database (and *backend* (current-database))))
+                                                              (database (and *backend* (current-database))))
   "Keep the column's enforcement flag and durable constraint identity in sync."
   (setf (pg-column-notnull column) required-p)
   (cond
@@ -58,6 +58,43 @@
                    (sql-format-type-name type -1)))
         oid))))
 
+(defun catalog-row-array-name (database relation-name &optional reserved-name
+                                                        (transaction (and *backend* (backend-catalog-transaction *backend*))))
+  "Choose an unoccupied public array type name, clipping the base before its suffix."
+  (flet ((occupied-p (candidate)
+           (when (or (equal candidate relation-name) (equal candidate reserved-name))
+             (return-from occupied-p t))
+           (catalog-map-visible-relations
+            (lambda (name table)
+              (when (or (equal name candidate)
+                        (equal (pg-class-row-array-name table) candidate))
+                (return-from occupied-p t)))
+            database :table nil transaction)
+           nil))
+    (loop for index from 0
+          for suffix = (if (zerop index) "" (format nil "_~d" index))
+          for candidate = (concatenate 'string "_" (sql-name-input relation-name (- 62 (length suffix))) suffix)
+          unless (occupied-p candidate) return candidate)))
+
+(defun catalog-row-array-relation (database array-name &optional (transaction (and *backend* (backend-catalog-transaction *backend*))))
+  "Find the transaction-visible relation that owns ARRAY-NAME."
+  (catalog-map-visible-relations
+   (lambda (name table)
+     (declare (ignore name))
+     (when (equal (pg-class-row-array-name table) array-name)
+       (return-from catalog-row-array-relation table)))
+   database :table nil transaction)
+  nil)
+
+(defun displace-catalog-row-array-name (database relation-name &optional (transaction (and *backend* (backend-catalog-transaction *backend*))))
+  "Return a detached definition when RELATION-NAME claims an existing array's name."
+  (let ((owner (catalog-row-array-relation database relation-name transaction)))
+    (when owner
+      (let ((replacement (copy-pg-class owner)))
+        (setf (pg-class-row-array-name replacement)
+              (catalog-row-array-name database relation-name nil transaction))
+        replacement))))
+
 (defun make-table-definition (database name columns &optional autovacuum-options reserved-names)
   "Reserve a table identity and build its metadata before creating storage."
   (dolist (definition columns)
@@ -69,7 +106,9 @@
           (ereport "42804" "sequence default requires an integer column")))))
   (let* ((oid (allocate-oid))
          (table (make-pg-class
-                 :oid oid :name name :relfilenode oid :relfrozenxid (oldest-xmin)
+                 :oid oid :row-type-oid (allocate-oid) :row-array-type-oid (allocate-oid)
+                 :row-array-name (catalog-row-array-name database name)
+                 :name name :relfilenode oid :relfrozenxid (oldest-xmin)
                  :autovacuum-options autovacuum-options
                  :columns (coerce
                            (loop for definition in columns for attnum from 1
@@ -92,12 +131,16 @@
     table))
 
 (defun create-table* (db name columns &optional reserved-names autovacuum-options
-                                                (not-null-reserved-names reserved-names))
+                                        (not-null-reserved-names reserved-names))
   "COLUMNS is a list of plists with :name :type :typmod :notnull :primary,
 :unique, and :nulls-not-distinct. Returns the new pg-class."
   (check-new-relation-name db name)
   (let* ((class (make-table-definition db name columns autovacuum-options not-null-reserved-names))
-         (cols (pg-class-columns class)))
+         (cols (pg-class-columns class))
+         (displaced (displace-catalog-row-array-name db name)))
+    (when displaced
+      (setf (pg-class-row-array-name class)
+            (catalog-row-array-name db name (pg-class-row-array-name displaced))))
     (setf (gethash name (database-tables db)) class)
     (handler-case
         (progn
@@ -131,6 +174,9 @@
                               :nulls-not-distinct
                               (getf def :nulls-not-distinct)))
                             t))))
+          (when displaced
+            (setf (pg-class-row-array-name (gethash (pg-class-name displaced) (database-tables db)))
+                  (pg-class-row-array-name displaced)))
           class)
       (error (e)
         ;; A column constraint can fail after the table and earlier indexes

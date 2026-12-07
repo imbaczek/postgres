@@ -1086,7 +1086,7 @@ Hold the drained admission gate and borrow the real postmaster ownership."
           (physical-source-pin-load)
           (catalog-remove-orphan-relations)
           (complete-xid-wraparound)
-          (migrate-legacy-constraint-oids)))))))
+          (migrate-legacy-catalog-oids)))))))
 
 (defun startup-check-cold-installation-state ()
   "Require no page, CLOG or WAL temporary cleanup debt before a cold stage.

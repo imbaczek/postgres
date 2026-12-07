@@ -13,27 +13,27 @@
 (defparameter +sql-keywords-needing-identifier-quotes+
   (loop with keywords = (make-hash-table :test #'equal)
         for name in
-              '("all" "analyse" "analyze" "and" "any" "array" "as" "asc"
-                "asymmetric" "authorization" "between" "bigint" "binary" "bit" "boolean" "both"
-                "case" "cast" "char" "character" "check" "coalesce" "collate" "collation"
-                "column" "concurrently" "constraint" "create" "cross" "current_catalog" "current_date" "current_role"
-                "current_schema" "current_time" "current_timestamp" "current_user" "dec" "decimal" "default" "deferrable"
-                "desc" "distinct" "do" "else" "end" "except" "exists" "extract"
-                "false" "fetch" "float" "for" "foreign" "freeze" "from" "full"
-                "grant" "greatest" "group" "grouping" "having" "ilike" "in" "initially"
-                "inner" "inout" "int" "integer" "intersect" "interval" "into" "is"
-                "isnull" "join" "json" "json_array" "json_arrayagg" "json_exists" "json_object" "json_objectagg"
-                "json_query" "json_scalar" "json_serialize" "json_table" "json_value" "lateral" "leading" "least"
-                "left" "like" "limit" "localtime" "localtimestamp" "merge_action" "national" "natural"
-                "nchar" "none" "normalize" "not" "notnull" "null" "nullif" "numeric"
-                "offset" "on" "only" "or" "order" "out" "outer" "overlaps"
-                "overlay" "placing" "position" "precision" "primary" "real" "references" "returning"
-                "right" "row" "select" "session_user" "setof" "similar" "smallint" "some"
-                "substring" "symmetric" "system_user" "table" "tablesample" "then" "time" "timestamp"
-                "to" "trailing" "treat" "trim" "true" "union" "unique" "user"
-                "using" "values" "varchar" "variadic" "verbose" "when" "where" "window"
-                "with" "xmlattributes" "xmlconcat" "xmlelement" "xmlexists" "xmlforest" "xmlnamespaces" "xmlparse"
-                "xmlpi" "xmlroot" "xmlserialize" "xmltable")
+        '("all" "analyse" "analyze" "and" "any" "array" "as" "asc"
+          "asymmetric" "authorization" "between" "bigint" "binary" "bit" "boolean" "both"
+          "case" "cast" "char" "character" "check" "coalesce" "collate" "collation"
+          "column" "concurrently" "constraint" "create" "cross" "current_catalog" "current_date" "current_role"
+          "current_schema" "current_time" "current_timestamp" "current_user" "dec" "decimal" "default" "deferrable"
+          "desc" "distinct" "do" "else" "end" "except" "exists" "extract"
+          "false" "fetch" "float" "for" "foreign" "freeze" "from" "full"
+          "grant" "greatest" "group" "grouping" "having" "ilike" "in" "initially"
+          "inner" "inout" "int" "integer" "intersect" "interval" "into" "is"
+          "isnull" "join" "json" "json_array" "json_arrayagg" "json_exists" "json_object" "json_objectagg"
+          "json_query" "json_scalar" "json_serialize" "json_table" "json_value" "lateral" "leading" "least"
+          "left" "like" "limit" "localtime" "localtimestamp" "merge_action" "national" "natural"
+          "nchar" "none" "normalize" "not" "notnull" "null" "nullif" "numeric"
+          "offset" "on" "only" "or" "order" "out" "outer" "overlaps"
+          "overlay" "placing" "position" "precision" "primary" "real" "references" "returning"
+          "right" "row" "select" "session_user" "setof" "similar" "smallint" "some"
+          "substring" "symmetric" "system_user" "table" "tablesample" "then" "time" "timestamp"
+          "to" "trailing" "treat" "trim" "true" "union" "unique" "user"
+          "using" "values" "varchar" "variadic" "verbose" "when" "where" "window"
+          "with" "xmlattributes" "xmlconcat" "xmlelement" "xmlexists" "xmlforest" "xmlnamespaces" "xmlparse"
+          "xmlpi" "xmlroot" "xmlserialize" "xmltable")
         do (setf (gethash name keywords) t)
         finally (return keywords))
   "Non-unreserved keywords from the pinned PostgreSQL parser keyword table.")
@@ -93,8 +93,8 @@
     (:bit (if (minusp typmod) "\"bit\"" (format nil "bit(~d)" typmod)))
     (:varbit (if (minusp typmod) "bit varying" (format nil "bit varying(~d)" typmod)))
     ((:int2 :int4 :int8 :float4 :float8 :bool :uuid :inet :text :json :jsonb :bytea :name
-      :oid :oid-array :oid8 :regclass :regcollation :regcollation-array :pg-lsn :pg-lsn-array :xid :xid-array :xid8 :char :int2vector :text-array :name-array :bytea-array :json-array :jsonb-array :inet-array
-            :bool-array :int2-array :int4-array :int8-array :uuid-array :xid8-array :oid8-array)
+            :oid :oid-array :oid8 :regclass :regcollation :regcollation-array :pg-lsn :pg-lsn-array :xid :xid-array :xid8 :char :int2vector :text-array :name-array :bytea-array :json-array :jsonb-array :inet-array
+      :bool-array :int2-array :int4-array :int8-array :uuid-array :xid8-array :oid8-array)
      (sql-type-display-name type))
     (otherwise (ereport "0A000" "cannot serialize stored expression type ~a" type))))
 
@@ -123,7 +123,7 @@
     ((:int2 :int4 :int8 :oid :oid8 :float4 :float8 :numeric) #\N)
     ((:any :variadic-any :anyarray :anyelement :anynonarray :anycompatible
       :anycompatiblearray :cstring :internal :trigger :language-handler :record :record-array
-      :void :table-am-handler :index-am-handler) #\P)
+           :void :table-am-handler :index-am-handler) #\P)
     ((:name :text :varchar) #\S)
     (:interval #\T)
     ((:bit :varbit) #\V)
@@ -175,7 +175,7 @@
         ((zerop oid) "-")
         (t (let ((type (or (sql-type-from-oid oid)
                            (first (find oid +sql-catalog-pseudotypes+ :key #'second)))))
-             (if type (sql-format-type-name type typmod) "???")))))
+             (if type (sql-format-type-name type typmod) (or (sql-named-row-type-output oid) "???"))))))
 
 (defun catalog-temporal-value-text (value type)
   "Format a temporal value in a session-independent representation."
@@ -192,8 +192,8 @@
                                      (type-sql (unless (or (eq type :pg-node-tree)
                                                            (and (eq type :record) (eq value +null+)))
                                                  (if postfix-cast-p
-                                                      (sql-format-type-name type typmod)
-                                                      (catalog-expression-type-sql type typmod)))))
+                                                     (sql-format-type-name type typmod)
+                                                     (catalog-expression-type-sql type typmod)))))
     (when (eq type :pg-node-tree)
       (unless (eq value +null+) (ereport "0A000" "cannot serialize pg_node_tree constant"))
       (return-from catalog-canonical-constant-sql "NULL"))
@@ -214,10 +214,10 @@
                       (:bool (if value "true" "false"))
                       ((:int2 :int4 :int8 :oid) (princ-to-string value))
                       ((:text :varchar :name) value)
-                     (:regclass (sql-regclass-output value (not postfix-cast-p)))
+                      (:regclass (sql-regclass-output value (not postfix-cast-p)))
                       (otherwise (value->text value type)))))
           (format nil (if postfix-cast-p "~a::~a" "CAST(~a AS ~a)")
-                   (catalog-sql-literal text) type-sql)))))
+                  (catalog-sql-literal text) type-sql)))))
 
 (defun catalog-row-constructor-sql (node render)
   "Keep unknown fields untyped when a stored row constructor is reanalyzed."
@@ -472,15 +472,15 @@ for catalog output. Replay uses explicit quoting and typed literals."
                (unless (consp node) (ereport "0A000" "cannot serialize stored expression ~s" node))
                (case (first node)
                  (:assignment (render (second node)))
-               (:parameter
-                (let* ((position (second node))
-                       (name (nth (1- position) *catalog-routine-parameter-names*)))
-                  (cond ((null name) (format nil "$~d" position))
-                        (*catalog-routine-parameter-qualifier*
-                         (format nil "~a.~a"
-                                 (catalog-display-identifier *catalog-routine-parameter-qualifier*)
-                                 (catalog-display-identifier name)))
-                        (t (catalog-display-identifier name)))))
+                 (:parameter
+                  (let* ((position (second node))
+                         (name (nth (1- position) *catalog-routine-parameter-names*)))
+                    (cond ((null name) (format nil "$~d" position))
+                          (*catalog-routine-parameter-qualifier*
+                           (format nil "~a.~a"
+                                   (catalog-display-identifier *catalog-routine-parameter-qualifier*)
+                                   (catalog-display-identifier name)))
+                          (t (catalog-display-identifier name)))))
                  (:outer-ref
                   (unless outer-renderer
                     (ereport "0A000" "cannot serialize an outer reference without its query scope"))
@@ -494,11 +494,11 @@ for catalog output. Replay uses explicit quoting and typed literals."
                           (mapcar #'render (third node)) (second node) (mapcar #'render (fourth node))))
                  (:row-constructor (catalog-row-constructor-sql node #'render))
                  (:tableoid
-                   (cond (row-renderer
-                          (funcall row-renderer (getf (cddr node) :source-index) "tableoid"))
-                         (table "tableoid")
-                         (t (ereport "0A000" "tableoid requires a relation name for deparsing"))))
-                  (:whole-row
+                  (cond (row-renderer
+                         (funcall row-renderer (getf (cddr node) :source-index) "tableoid"))
+                        (table "tableoid")
+                        (t (ereport "0A000" "tableoid requires a relation name for deparsing"))))
+                 (:whole-row
                   (unless row-renderer
                     (ereport "0A000" "cannot serialize a whole row without its query scope"))
                   (funcall row-renderer (getf (cdddr node) :source-index)))
@@ -511,9 +511,9 @@ for catalog output. Replay uses explicit quoting and typed literals."
                       (if (and display-p (eq (getf (cddr node) :type) :int4)
                                (typep (second node) '(integer 0 #x7fffffff)))
                           (format nil "~d" (second node))
-                        (if index-display-p
-                            (catalog-display-index-constant-sql node)
-                            (catalog-canonical-constant-sql node)))))
+                          (if index-display-p
+                              (catalog-display-index-constant-sql node)
+                              (catalog-canonical-constant-sql node)))))
                  (:bool (if index-display-p
                             (if (second node) "true" "false")
                             (if (second node) "TRUE" "FALSE")))
@@ -523,7 +523,7 @@ for catalog output. Replay uses explicit quoting and typed literals."
                                                   (member display-p '(:ordinary-view :pretty-view))))
                  (:unary (format nil "(~a ~a)" (second node) (render (third node))))
                  ((:binop :indeterminate-comparison)
-                   (catalog-render-binary-expression node #'render (eq display-p :pretty-index)))
+                  (catalog-render-binary-expression node #'render (eq display-p :pretty-index)))
                  (:concat (format nil "(~a || ~a)" (render (second node)) (render (third node))))
                  ((:and :or :not)
                   (catalog-render-boolean-expression node #'render pretty index-display-p))
@@ -536,13 +536,13 @@ for catalog output. Replay uses explicit quoting and typed literals."
                           (if (fourth node) " WITH UNIQUE KEYS" "")))
                  (:is-bool (format nil "(~a IS ~a~a)" (render (second node))
                                    (if (third node) "NOT " "") (case (fourth node)
-                                                                  (:unknown "UNKNOWN")
-                                                                  ((nil) "FALSE")
-                                                                  (otherwise "TRUE"))))
+                                                                 (:unknown "UNKNOWN")
+                                                                 ((nil) "FALSE")
+                                                                 (otherwise "TRUE"))))
                  (:in (format nil "(~a ~aIN (~{~a~^, ~}))" (render (second node))
                               (if (fourth node) "NOT " "") (mapcar #'render (third node))))
                  ((:any :all) (catalog-render-quantified-comparison
-                    node #'render (member display-p '(:index :pretty-index))))
+                               node #'render (member display-p '(:index :pretty-index))))
                  (:array (if (second node)
                              (format nil "ARRAY[~{~a~^, ~}]" (mapcar #'render (second node)))
                              "CAST('{}' AS text[])"))
@@ -554,7 +554,7 @@ for catalog output. Replay uses explicit quoting and typed literals."
                          (field (nth (third node) fields)))
                     (unless field (ereport "0A000" "cannot serialize stored record field"))
                     (format nil "(~a).~a" (render record) (funcall (if display-p #'catalog-display-identifier #'catalog-sql-quote-ident)
-                                     (first field)))))
+                                                                   (first field)))))
                  (:array-slice
                   (format nil "(~a)~{[~a:~a]~}" (render (second node))
                           (loop for (lower upper) in (third node)
@@ -628,8 +628,8 @@ for catalog output. Replay uses explicit quoting and typed literals."
                  (concatenate 'string (catalog-expression-type-sql type typmod) " without time zone"))
                 ((:bool :uuid :date :interval :timetz :timestamptz :time :float4 :float8 :int2 :int4 :int8
                   :numeric :text :name :json :jsonb :inet :bytea :bytea-array :json-array :jsonb-array :inet-array :varchar :bit :varbit :bit-array :varbit-array
-                        :bool-array :int2-array :int4-array :int8-array :text-array :varchar-array :name-array :uuid-array
-                        :oid :oid-array :xid :xid-array :oid8 :oid8-array :xid8 :xid8-array :pg-lsn :pg-lsn-array :regcollation :regcollation-array)
+                  :bool-array :int2-array :int4-array :int8-array :text-array :varchar-array :name-array :uuid-array
+                  :oid :oid-array :xid :xid-array :oid8 :oid8-array :xid8 :xid8-array :pg-lsn :pg-lsn-array :regcollation :regcollation-array)
                  (catalog-expression-type-sql type typmod))
                 (otherwise (error "cannot publish unsupported type ~a" type)))))
     (when (pg-column-collation-oid column)
@@ -788,8 +788,8 @@ An explicitly disabled autovacuum option is represented by NIL."
                 " NULLS NOT DISTINCT" "")
             (when (pg-index-predicate index)
               (if display-p
-                (catalog-display-expression-sql (pg-index-predicate index) table pretty)
-                (catalog-canonical-expression-sql (pg-index-predicate index) table))))))
+                  (catalog-display-expression-sql (pg-index-predicate index) table pretty)
+                  (catalog-canonical-expression-sql (pg-index-predicate index) table))))))
 
 (defun catalog-sequence-definition-sql (sequence)
   (format nil "CREATE SEQUENCE IF NOT EXISTS ~a INCREMENT BY ~d MINVALUE ~d MAXVALUE ~d START WITH ~d"
@@ -872,16 +872,16 @@ user-defined routines, which the logical bootstrap cannot restore."
                              ;; pg_index.indrelid records index ownership;
                              ;; preserve that relation before schema filtering.
                                (progn
-                                  (when require-replayable-p
-                                    (map-index-expression-routine-oids
-                                     (lambda (oid)
-                                       (declare (ignore oid))
-                                       (ereport "0A000" "logical bootstrap cannot export routine-backed index ~s"
-                                                (pg-index-name index)))
-                                     index))
-                                  (list :table-name (pg-class-name table)
-                                        :name (pg-index-name index)
-                                        :sql (catalog-standalone-index-definition-sql index table)))))
+                                 (when require-replayable-p
+                                   (map-index-expression-routine-oids
+                                    (lambda (oid)
+                                      (declare (ignore oid))
+                                      (ereport "0A000" "logical bootstrap cannot export routine-backed index ~s"
+                                               (pg-index-name index)))
+                                    index))
+                                 (list :table-name (pg-class-name table)
+                                       :name (pg-index-name index)
+                                       :sql (catalog-standalone-index-definition-sql index table)))))
           :sequences sequences)))
 
 (defun publication-definition-data (publication db)

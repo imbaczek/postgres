@@ -70,12 +70,17 @@
                         (routine-oid (catalog-routine-dependency-oid constant))
                         (value (second constant)))
                    (when routine-oid (pushnew routine-oid routine-oids :test #'eql))
-                   (when (and (eq (expr-type constant) :regclass) (integerp value))
-                     (let ((relation (sql-public-relation-by-oid value (current-database))))
-                       (typecase relation
-                         ((or pg-class pg-index) (push value relation-literals))
-                         (pg-sequence
-                          (push (cons (pg-sequence-name relation) value) sequence-literals))))))))
+                   (when (integerp value)
+                     (case (expr-type constant)
+                       (:regtype
+                        (let ((oid (getf (cddr constant) :stored-relation-literal-oid)))
+                          (when oid (push oid relation-literals))))
+                       (:regclass
+                        (let ((relation (sql-public-relation-by-oid value (current-database))))
+                          (typecase relation
+                            ((or pg-class pg-index) (push value relation-literals))
+                            (pg-sequence
+                             (push (cons (pg-sequence-name relation) value) sequence-literals))))))))))
              *view-literal-bindings*)
     (values prepared
             (map-view-query-syntax
@@ -1249,6 +1254,28 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
       (dolist (arm merge-arms) (write-string arm stream)))
     (write-stored-routine-returning stream options returning)))
 
+(defun write-stored-routine-dml-target (stream prepared statement table alias qualifier visible)
+  "Write the shared statement prefix and preserve the target's name and alias."
+  (when (getf prepared :ctes)
+    (let* ((*catalog-routine-parameter-names* nil)
+           (prefix (render-view-with-clause (getf prepared :ctes))))
+      (unless prefix (ereport "0A000" "cannot deparse stored DML CTEs"))
+      (write-string prefix stream)))
+  (let* ((kind (getf statement :type))
+         (merge-p (eq kind :merge))
+         (name (pg-class-name table)))
+    (write-string (ecase kind
+                    (:insert "INSERT INTO ") (:update "UPDATE ") (:delete "DELETE FROM ")
+                    (:merge "MERGE INTO "))
+                  stream)
+    (when (and merge-p (getf statement :only-p)) (write-string "ONLY " stream))
+    (unless (and visible (typep visible 'pg-class) (= (pg-class-oid visible) (pg-class-oid table)))
+      (write-string "public." stream))
+    (write-string (catalog-display-identifier name) stream)
+    (when (and merge-p (getf statement :include-descendants-p)) (write-string " *" stream))
+    (unless (equal alias name)
+      (format stream " AS ~a" qualifier))))
+
 (defun render-stored-sql-routine-dml (routine statement)
   "Render a stored mutation against current names on the bound target relation."
   (let* ((prepared (analyze-dml-subqueries statement :deparse-p t))
@@ -1262,6 +1289,11 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
          (options (getf statement :returning-options))
          (old (or (getf options :old) "old"))
          (new (or (getf options :new) "new"))
+         (source-count (if source (length (select-scope-relations (getf source :scope))) 0))
+         (row-identities (getf prepared :returning-identities))
+         (row-images (when row-identities
+                       (remove nil (list (when (aref row-identities 1) old)
+                                         (when (aref row-identities 2) new)))))
          (name (pg-class-name table))
          (alias (or (getf statement :alias) name))
          (qualifier (catalog-display-identifier alias))
@@ -1311,19 +1343,25 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                         (render-view-sublink descriptor
                                              (lambda (outer) (render outer scope)))))
                     (lambda (index &optional attribute)
-                      (cond ((eql index 0)
-                             (if attribute
-                                 (format nil "~a.~a" qualifier attribute)
-                                 (format nil "(CASE WHEN TRUE THEN ~a.* END)" qualifier)))
-                            ((and (eq scope :conflict) (eql index 1))
-                             (if attribute
-                                 (format nil "excluded.~a" attribute)
-                                 "(CASE WHEN TRUE THEN excluded.* END)"))
-                            ((and source (integerp index) (<= 1 index (length (getf source :relations))))
-                             (pushnew (cons index attribute) (car source-values) :test #'equal)
-                             (format nil "~a.~a" source-alias
-                                     (stored-dml-source-value-name index attribute)))
-                            (t (ereport "0A000" "cannot deparse stored DML row reference"))))
+                      (let ((image (when (and row-images (eq scope :returning)
+                                              (integerp index) (> index source-count))
+                                     (nth (- index source-count 1) row-images))))
+                        (cond (image
+                               (let ((name (catalog-display-identifier image)))
+                                 (if attribute (format nil "~a.~a" name attribute) name)))
+                              ((eql index 0)
+                               (if attribute
+                                   (format nil "~a.~a" qualifier attribute)
+                                   (format nil "(CASE WHEN TRUE THEN ~a.* END)" qualifier)))
+                              ((and (eq scope :conflict) (eql index 1))
+                               (if attribute
+                                   (format nil "excluded.~a" attribute)
+                                   "(CASE WHEN TRUE THEN excluded.* END)"))
+                              ((and source (integerp index) (<= 1 index (length (getf source :relations))))
+                               (pushnew (cons index attribute) (car source-values) :test #'equal)
+                               (format nil "~a.~a" source-alias
+                                       (stored-dml-source-value-name index attribute)))
+                              (t (ereport "0A000" "cannot deparse stored DML row reference")))))
                     :ordinary-view)))
              (returning-item (target)
                (let* ((expression (getf target :expr))
@@ -1337,24 +1375,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                      (format nil "~a AS ~a" sql (catalog-display-identifier output-name))
                      sql))))
       (with-output-to-string (stream)
-        (when (getf prepared :ctes)
-          (let* ((*catalog-routine-parameter-names* nil)
-                 (prefix (render-view-with-clause (getf prepared :ctes))))
-            (unless prefix (ereport "0A000" "cannot deparse stored DML CTEs"))
-            (write-string prefix stream)))
-        (write-string (ecase (getf statement :type)
-                        (:insert "INSERT INTO ") (:update "UPDATE ") (:delete "DELETE FROM ")
-                        (:merge "MERGE INTO "))
-                      stream)
-        (when (and merge-p (getf statement :only-p))
-          (write-string "ONLY " stream))
-        (unless (and visible (typep visible 'pg-class) (= (pg-class-oid visible) (pg-class-oid table)))
-          (write-string "public." stream))
-        (write-string (catalog-display-identifier name) stream)
-        (when (and merge-p (getf statement :include-descendants-p))
-          (write-string " *" stream))
-        (unless (equal alias name)
-          (format stream " AS ~a" qualifier))
+        (write-stored-routine-dml-target stream prepared statement table alias qualifier visible)
         (case (getf statement :type)
           (:insert
            (write-stored-routine-insert-input stream prepared statement #'column-name #'render)

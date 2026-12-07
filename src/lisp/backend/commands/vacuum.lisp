@@ -465,6 +465,8 @@ implementation's replacement metadata transition atomic as well."
                     (list (pg-toast-relfilenode (pg-class-toast table))
                           (pg-toast-index-relfilenode (pg-class-toast table)))))))
     (with-current-table-index-set (table indexes)
+      ;; A concurrent type-name displacement preserves the live descriptor identity.
+      (setf (pg-class-row-array-name new-table) (pg-class-row-array-name table))
       (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
       (let ((old-flush-generation (wal-catalog-flush-generation))
             (wal-appended nil))

@@ -1626,7 +1626,10 @@ so it cannot identify the invalid span in a Bind field."
       (loop for column in columns for index from 0
             for format = (case (length formats) (0 0) (1 (first formats)) (otherwise (aref format-vector index)))
             do (unless (or (= format 0) (and (= format 1)
-                                             (let ((type (extended-type-from-oid (result-column-type-oid column))))
+                                             (let* ((oid (result-column-type-oid column))
+                                                    (type (or (sql-type-from-oid oid)
+                                                              (when (sql-composite-row-type-by-oid oid) :record)
+                                                              (extended-type-from-oid oid))))
                                                ;; C resolves the scalar ACL sender when the first row is emitted.
                                                (or (eq type :aclitem) (extended-binary-output-type-p type)))))
                  (ereport "0A000" "unsupported binary result format"))

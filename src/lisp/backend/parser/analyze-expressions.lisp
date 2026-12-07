@@ -174,7 +174,7 @@
               (setf (svref supplied (1- (length supplied)))
                     (inherit-expression-collation array elements)))))
         (let* ((persistent-p (member *persistent-expression-context*
-                                      '(:routine-default :table-expression :view)))
+                                     '(:routine-default :table-expression :view)))
                (defer-defaults-p (member *persistent-expression-context*
                                          '(:routine-default :table-expression)))
                (inputs (loop for type in types for slot from 0
@@ -237,7 +237,7 @@
                             (scalar-builtin-canonical-signature builtin)
                             (scalar-builtin-argument-types expanded)
                             (append (butlast types) (make-list (1+ (- arity (length types)))
-                                                              :initial-element element))
+                                                               :initial-element element))
                             (scalar-builtin-implicit-arguments-p expanded) t)
                       expanded)
                     builtin)
@@ -250,7 +250,7 @@
       (or (plusp (hash-table-count (database-native-routine-namespaces (current-database))))
           (and transaction
                (loop for key being the hash-keys of (catalog-transaction-names transaction)
-                     thereis (eq (car key) :native-routine-namespace)))))))
+                       thereis (eq (car key) :native-routine-namespace)))))))
 
 (defun native-implementation-oid (builtin)
   "Identify a native implementation by its canonical signature."
@@ -353,7 +353,7 @@ Within one schema prefer a fixed call over a variadic expansion of the same sign
                 (or (null replacement-oids)
                     (pg-routine-p routine)
                     (not (member (third (native-procedure-entry (scalar-builtin-name routine)
-                                                               (scalar-builtin-canonical-signature routine)))
+                                                                (scalar-builtin-canonical-signature routine)))
                                  replacement-oids))))))
        candidates))))
 
@@ -474,8 +474,8 @@ routine DDL can apply the full-signature catalog scan rules."
                     do (let ((routine (sql-native-procedure-by-oid oid)))
                          (when routine
                            (visit routine oid (if all-arguments-p
-                                                 (append types (mapcar #'second (native-builtin-output-fields routine)))
-                                                 types)
+                                                  (append types (mapcar #'second (native-builtin-output-fields routine)))
+                                                  types)
                                   schema))))))
         (dolist (routine routines)
           (when (string= schema (pg-routine-schema routine))
@@ -680,7 +680,7 @@ A stored descriptor includes the transaction-visible signature and generation."
                               for type = (first tail)
                               for name = (pop names)
                               for default = (pop defaults)
-                               for declaration = (sql-routine-argument-declaration name type)
+                              for declaration = (sql-routine-argument-declaration name type)
                               when (and variadic-array-p (null (rest tail)))
                                 do (setf declaration (concatenate 'string "VARIADIC " declaration))
                               collect (if default
@@ -689,25 +689,25 @@ A stored descriptor includes the transaction-visible signature and generation."
                                           declaration))
                         (loop for (name type) in fields
                               collect (format nil "OUT ~a" (sql-routine-argument-declaration name type))))))))
-      (typecase routine
-        (scalar-builtin
-         (render (second metadata) (sixth metadata)
-                 (when include-defaults-p (tenth metadata))
-                 (native-builtin-output-fields routine)
-                 (scalar-builtin-catalog-variadic-element-type routine)))
-        (pg-routine
-         (if (or (pg-routine-procedure-p routine) (pg-routine-parameter-modes routine))
-             (format nil "~{~a~^, ~}"
-                     (loop for (name type mode default) in (procedure-parameter-declarations routine)
-                           collect (format nil "~@[~a ~]~a~@[ DEFAULT ~a~]"
-                                           (ecase mode (:in (when (pg-routine-procedure-p routine) "IN"))
-                                                        (:out "OUT") (:inout "INOUT") (:variadic "VARIADIC"))
-                                           (sql-routine-argument-declaration name type)
-                                           (when (and default include-defaults-p)
-                                             (sql-routine-default-display default type)))))
-             (render (pg-routine-argument-types routine) (pg-routine-argument-names routine)
-                     (when include-defaults-p (pg-routine-argument-defaults routine)))))
-        (otherwise +null+))))
+    (typecase routine
+      (scalar-builtin
+       (render (second metadata) (sixth metadata)
+               (when include-defaults-p (tenth metadata))
+               (native-builtin-output-fields routine)
+               (scalar-builtin-catalog-variadic-element-type routine)))
+      (pg-routine
+       (if (or (pg-routine-procedure-p routine) (pg-routine-parameter-modes routine))
+           (format nil "~{~a~^, ~}"
+                   (loop for (name type mode default) in (procedure-parameter-declarations routine)
+                         collect (format nil "~@[~a ~]~a~@[ DEFAULT ~a~]"
+                                         (ecase mode (:in (when (pg-routine-procedure-p routine) "IN"))
+                                                (:out "OUT") (:inout "INOUT") (:variadic "VARIADIC"))
+                                         (sql-routine-argument-declaration name type)
+                                         (when (and default include-defaults-p)
+                                           (sql-routine-default-display default type)))))
+           (render (pg-routine-argument-types routine) (pg-routine-argument-names routine)
+                   (when include-defaults-p (pg-routine-argument-defaults routine)))))
+      (otherwise +null+))))
 
 (defun sql-function-argument-list (oid include-defaults-p)
   (multiple-value-bind (routine metadata) (sql-routine-by-oid oid)
@@ -747,7 +747,7 @@ A stored descriptor includes the transaction-visible signature and generation."
 (defun sql-native-function-definition-options (routine metadata)
   "Render nondefault pg_proc options for a native routine."
   (destructuring-bind (name types oid source &optional parallel names language
-                       cost rows defaults leakproof-p kind)
+                                               cost rows defaults leakproof-p kind)
       metadata
     (declare (ignore name types source names defaults))
     (let ((cost (or cost 1.0f0))
@@ -848,7 +848,7 @@ These OIDs execute Lisp builtins, so there is no SQL AST for the deparser.")
        (plusp (length expression))
        (member (char expression 0) '(#\R #\B))
        (loop for (oid) in +native-function-deparsed-bodies+
-             thereis (equal expression (sql-native-function-deparsed-body oid nil)))))
+               thereis (equal expression (sql-native-function-deparsed-body oid nil)))))
 
 (defun sql-routine-estimate-literal (value)
   "Render an estimate as a numeric literal even when it overflowed to infinity."
@@ -878,8 +878,8 @@ These OIDs execute Lisp builtins, so there is no SQL AST for the deparser.")
                    (remove nil (list (case (pg-routine-volatility routine)
                                        (:immutable "IMMUTABLE") (:stable "STABLE"))
                                      (case (pg-routine-parallel routine)
-                                        (:safe "PARALLEL SAFE")
-                                        (:restricted "PARALLEL RESTRICTED"))
+                                       (:safe "PARALLEL SAFE")
+                                       (:restricted "PARALLEL RESTRICTED"))
                                      (when (pg-routine-strict-p routine) "STRICT")
                                      (when (pg-routine-leakproof-p routine) "LEAKPROOF")
                                      (let ((cost (pg-routine-effective-cost routine)))
@@ -915,8 +915,8 @@ These OIDs execute Lisp builtins, so there is no SQL AST for the deparser.")
             (write-line parsed-body stream)
             ;; C extends the tag even if the source only contains its prefix.
             (let* ((prefix (loop for tag = (if (and (pg-routine-p routine) (pg-routine-procedure-p routine))
-                                                "$procedure" "$function")
-                                  then (concatenate 'string tag "x")
+                                               "$procedure" "$function")
+                                   then (concatenate 'string tag "x")
                                  until (not (search tag source)) finally (return tag)))
                    (delimiter (concatenate 'string prefix "$")))
               (format stream "AS ~a~a~a~%" delimiter source delimiter)))))))
@@ -1063,8 +1063,8 @@ These OIDs execute Lisp builtins, so there is no SQL AST for the deparser.")
          (unresolved-p (some #'identity unresolved))
          (arguments (mapcar (lambda (input unknown-p)
                               (if unknown-p
-                                   (progn (resolve-deferred-parameter-collation input)
-                                          (list :const +null+ :type :text))
+                                  (progn (resolve-deferred-parameter-collation input)
+                                         (list :const +null+ :type :text))
                                   (analyze-expr input table)))
                             raw unresolved)))
     (when before-lookup (funcall before-lookup))
@@ -1081,8 +1081,8 @@ These OIDs execute Lisp builtins, so there is no SQL AST for the deparser.")
                (selected (select-ranked-callable qualified-name ranked arguments nil procedure-p))
                (stored-p (pg-routine-p selected)))
           (when (and procedure-p (not stored-p))
-             (report-call-to-function name schema arguments nil))
-           (when (and (not stored-p) (getf options :variadic)
+            (report-call-to-function name schema arguments nil))
+          (when (and (not stored-p) (getf options :variadic)
                      (scalar-builtin-variadic-analyzer selected)
                      (eq (car (last (scalar-builtin-argument-types selected))) :any)
                      (car (last unresolved)))
@@ -1187,12 +1187,12 @@ The mapping also projects positional calls that omit trailing defaults."
                                     stored-routines))
                      "This call would be correct if the variadic array were labeled VARIADIC and placed last."))
                  (selected (select-ranked-callable qualified-name ranked arguments argument-names
-                                                  procedure-p missing-hint)))
+                                                   procedure-p missing-hint)))
             (destructuring-bind (routine layout signature) selected
               (check-named-variadic-slot qualified-name layout (getf options :variadic)
                                          arguments argument-names procedure-p)
               (when (and procedure-p (not (pg-routine-p routine)))
-                 (report-call-to-function name schema arguments argument-names))
+                (report-call-to-function name schema arguments argument-names))
               (when (pg-routine-p routine)
                 (check-stored-routine-call-kind routine procedure-p qualified-name arguments argument-names)
                 (when options
@@ -1211,10 +1211,10 @@ The mapping also projects positional calls that omit trailing defaults."
                             do (setf (svref slots slot)
                                      (coerce-common-expression argument (second (nth slot signature)))))
                       (values nil (coerce slots 'list) routine
-                                (when aggregate-p
-                                  (loop for operand in raw for slot across layout
-                                        collect (cons slot (when (eq (first operand) :named-arg)
-                                                             (second operand))))))))))))))))
+                              (when aggregate-p
+                                (loop for operand in raw for slot across layout
+                                      collect (cons slot (when (eq (first operand) :named-arg)
+                                                           (second operand))))))))))))))))
 
 (defun visible-stored-routine (signature &optional committed)
   (let ((transaction (backend-catalog-transaction *backend*)))
@@ -1235,7 +1235,7 @@ The mapping also projects positional calls that omit trailing defaults."
        (let ((calls (prepared-routine-bindings-calls bindings)))
          (or (null calls)
              (loop for binding being the hash-values of calls
-                    always (or (native-call-binding-p binding)
+                   always (or (native-call-binding-p binding)
                               (sql-native-procedure-by-oid (pg-routine-oid binding))
                               (eq binding (visible-prepared-stored-routine (pg-routine-signature binding)))))))
        (loop for (key oid version) in (prepared-routine-bindings-regclass-literals bindings)
@@ -1346,7 +1346,7 @@ The mapping also projects positional calls that omit trailing defaults."
                 (or (member target '(:text :varchar :name)) (eq source target)
                     (member source '(:text :varchar :name))
                     (loop for (nil from to nil nil method) in +sql-builtin-casts+
-                          thereis (and (eq from source) (eq to target) (char= method #\b))))
+                            thereis (and (eq from source) (eq to target) (char= method #\b))))
                 (not (and (not restricted-p) (null binding)
                           (find source (stored-routine-candidates name schema 1)
                                 :key (lambda (routine) (first (pg-routine-argument-types routine)))))))
@@ -1404,7 +1404,7 @@ A rename can put fixed and variadic signatures from different families under one
           ((and mixed-p (find :named-arg raw :key #'first))
            (multiple-value-bind (stored inputs selected)
                (rank-mixed-named-routines name raw table nil builtins (list* :schema schema options)
-                                         :aggregate-p t)
+                                          :aggregate-p t)
              (declare (ignore stored))
              (values inputs nil selected)))
           (t
@@ -1446,17 +1446,17 @@ A rename can put fixed and variadic signatures from different families under one
          (name (second expr))
          (raw (third expr))
          (argument-names (mapcar (lambda (input)
-                                  (when (eq (first input) :named-arg) (second input)))
-                                raw)))
+                                   (when (eq (first input) :named-arg) (second input)))
+                                 raw)))
     (when (and (getf options :call-filter)
                (or (some (lambda (builtin)
-                            (member :variadic-any (scalar-builtin-argument-types builtin)))
-                          builtins)
+                           (member :variadic-any (scalar-builtin-argument-types builtin)))
+                         builtins)
                    (loop for input in raw for argument in arguments
                          for operand = (if (eq (first input) :named-arg) (third input) input)
                          for parameter = (query-parameter-under-collation operand)
-                         thereis (and parameter (in-unknown-constant-p argument)
-                                      (not (untyped-query-parameter-p parameter))))))
+                           thereis (and parameter (in-unknown-constant-p argument)
+                                        (not (untyped-query-parameter-p parameter))))))
       (let* ((qualified-name (if schema (format nil "~a.~a" schema name) name))
              (stored (stored-routine-candidates name schema (length raw)))
              (ranked
@@ -1568,7 +1568,7 @@ A rename can put fixed and variadic signatures from different families under one
              (let* ((variadic-p (some #'scalar-builtin-variadic-analyzer builtins))
                     (signatures (when variadic-p
                                   (positional-native-overload-signatures
-                                    builtins arity (getf options :variadic)))))
+                                   builtins arity (getf options :variadic)))))
                (when (or (not variadic-p)
                          (some (lambda (builtin)
                                  (or (scalar-builtin-catalog-variadic-element-type builtin)
@@ -1577,7 +1577,7 @@ A rename can put fixed and variadic signatures from different families under one
                  (multiple-value-bind (visible-stored visible-native)
                      (visible-positional-routine-overloads
                       candidates (if variadic-p (mapcar #'car signatures) builtins)
-                       arity schema (getf options :variadic))
+                      arity schema (getf options :variadic))
                    (multiple-value-bind (stored analyzed ranked-native)
                        (rank-mixed-positional-routines name raw table visible-stored visible-native options)
                      (when stored (return-from analyze-function-expression stored))
@@ -1627,7 +1627,7 @@ A rename can put fixed and variadic signatures from different families under one
   (let ((oid (cond ((pg-routine-p binding) (pg-routine-oid binding))
                    ((native-scalar-call-binding-p binding)
                     (third (native-procedure-entry (native-scalar-binding-name binding (second expr))
-                                                    (native-scalar-binding-signature binding)))))))
+                                                   (native-scalar-binding-signature binding)))))))
     (when oid
       (multiple-value-bind (native metadata) (sql-native-procedure-by-oid oid)
         (when native
@@ -1655,10 +1655,10 @@ A rename can put fixed and variadic signatures from different families under one
         (let ((result (analyze-function-expression expr table binding lookup-arguments)))
           (unless binding
             (let* ((properties (when (member (first result) '(:func :set-func :single-record))
-                                  (cdddr result)))
-                  (signature (getf properties :routine-signature))
-                  (winner (if signature (visible-prepared-stored-routine signature)
-                              (analyzed-native-call-binding expr result properties))))
+                                 (cdddr result)))
+                   (signature (getf properties :routine-signature))
+                   (winner (if signature (visible-prepared-stored-routine signature)
+                               (analyzed-native-call-binding expr result properties))))
               (record-prepared-routine-selection expr winner)))
           result))))
 
@@ -1783,11 +1783,11 @@ A rename can put fixed and variadic signatures from different families under one
              (t (analyze-function-expression expr table nil lookup-arguments)))))
     ;; Deparse prints defaults that were materialized by analysis.
     (when (and *rendering-bound-view-p*
-                (native-call-binding-p selected)
+               (native-call-binding-p selected)
                (member (first result) '(:func :set-func :single-record))
                (or (stored-routine-candidates (second expr) nil (length (third expr)))
-                    (and (/= (length (third expr)) (length (third result)))
-                         (stored-routine-candidates (second expr) nil (length (third result))))))
+                   (and (/= (length (third expr)) (length (third result)))
+                        (stored-routine-candidates (second expr) nil (length (third result))))))
       (setf (getf (cdddr result) :qualified-native-call) t))
     (when (and *view-routine-bindings* (null binding))
       (let* ((properties (when (member (first result) '(:func :set-func :single-record))
@@ -1795,8 +1795,8 @@ A rename can put fixed and variadic signatures from different families under one
              (oid (getf properties :routine-oid)))
         (record-view-routine-array-tail expr properties)
         (record-view-call-site-binding
-          expr (if oid (cons oid (getf properties :routine-signature))
-                   (analyzed-native-call-binding expr result properties)))))
+         expr (if oid (cons oid (getf properties :routine-signature))
+                  (analyzed-native-call-binding expr result properties)))))
     result))
 
 (defun expression-contains-column-p (form)
@@ -1825,6 +1825,9 @@ A rename can put fixed and variadic signatures from different families under one
 (defun bind-persistent-constant (syntax constant)
   "Keep resolved literals in views and record persistent catalog identities."
   (let* ((type (expr-type constant))
+         (named-relation (when (and *persistent-expression-context* (eq type :regtype)
+                                    (integerp (second constant)))
+                           (sql-composite-row-type-by-oid (second constant) t)))
          (oid (and *persistent-expression-context*
                    (member type '(:regproc :regprocedure))
                    (integerp (second constant))
@@ -1837,10 +1840,13 @@ A rename can put fixed and variadic signatures from different families under one
                    (let ((index (find-index-by-oid (second constant))))
                      (and index (pg-index-logical-visible-p index)))))
       (setf (getf (cddr constant) :stored-relation-literal-oid) (second constant)))
+    (when named-relation
+      (setf (getf (cddr constant) :stored-relation-literal-oid) (pg-class-oid named-relation)))
     (when (and *view-literal-bindings* syntax
                (or (and (eq type :regclass)
                         ;; Sequence calls already selected their durable syntax.
                         (not (gethash syntax *view-literal-bindings*)))
+                   named-relation
                    (member type '(:regproc :regprocedure))
                    (member (or (sql-array-element-type type) type)
                            '(:date :time :timetz :timestamp :timestamptz :interval))))
@@ -2113,7 +2119,7 @@ Visit present uppers before lowers and preserve omitted bounds."
                    ((and (or (sql-array-element-type target) int2vector-literal)
                          (eq (first raw) :array-literal))
                     (analyze-array-literal raw scope (if int2vector-literal :int2
-                                                        (sql-array-element-type target))))
+                                                         (sql-array-element-type target))))
                    (t (analyze-expr raw scope))))
            (source (expr-type argument)))
       (sql-expression-type-description target)
@@ -2632,8 +2638,8 @@ the known operand's type. VARCHAR comparisons use the TEXT operator."
   "Resolve inet distance or a bigint address offset before numeric arithmetic."
   (let ((left-inet (eq (expr-type left) :inet)))
     (when (and (string= operator "-") (or (not left-inet)
-                                         (eq (expr-type right) :inet)
-                                         (in-unknown-constant-p right)))
+                                          (eq (expr-type right) :inet)
+                                          (in-unknown-constant-p right)))
       (return-from analyze-inet-arithmetic (analyze-inet-operator operator left right)))
     (let ((offset (if left-inet right left)))
       (unless (or (in-unknown-constant-p offset)
@@ -2650,7 +2656,7 @@ the known operand's type. VARCHAR comparisons use the TEXT operator."
   (when (and *query-parameter-types* (member operator '("?" "?|" "?&" "#-") :test #'string=))
     (return-from analyze-binary-operands
       (analyze-comparison-inputs left right scope nil :left-type :jsonb
-                                 :right-type (if (string= operator "?") :text :text-array))))
+                                                      :right-type (if (string= operator "?") :text :text-array))))
   (when (and *query-parameter-types*
              (member operator '("#>" "#>>" "->" "->>") :test #'string=))
     (let ((selector-type (if (char= (char operator 0) #\#) :text-array :text)))
@@ -2676,7 +2682,7 @@ the known operand's type. VARCHAR comparisons use the TEXT operator."
                                 (analyze-remainder-expression left-value right-value))
                                ((string= operator "^")
                                 (analyze-exponentiation left-value right-value))
-                                (t (analyze-bitwise-expression operator left-value right-value)))))
+                               (t (analyze-bitwise-expression operator left-value right-value)))))
              (expr-type (if left-p (third typed) (fourth typed)))))))))
   (let ((type-selector
           (when *query-parameter-types*
@@ -2805,9 +2811,9 @@ The original typed operands retain their collation through internal casts."
                                       (resolve-deferred-query-parameter
                                        right-field (comparison-parameter-type left) scope)
                                       right-field))
-                            (operands (analyze-comparison-operands
-                                       left right (if (distinctness-operator-p operator) "=" operator) t)))
-                       (list operands (eql (scalar-comparison-collation left right operands) 0)))))))
+                           (operands (analyze-comparison-operands
+                                      left right (if (distinctness-operator-p operator) "=" operator) t)))
+                      (list operands (eql (scalar-comparison-collation left right operands) 0)))))))
 
 (defun analyze-row-equality (operator left right scope)
   (let* ((conjunction-p (string= operator "="))
@@ -3121,8 +3127,8 @@ The original typed operands retain their collation through internal casts."
          (otherwise (analyze-common-type-input fallback scope t)))
     (multiple-value-bind (coerced type)
         (coerce-common-type-inputs (cons fallback (mapcar #'second raw-branches))
-                                  (cons otherwise (mapcar #'second branches))
-                                  scope "CASE")
+                                   (cons otherwise (mapcar #'second branches))
+                                   scope "CASE")
       (when (analyzed-expression-contains-set-p (list branches otherwise))
         (ereport "0A000" "set-returning functions are not allowed in CASE"))
       (inherit-expression-collation
@@ -3535,8 +3541,8 @@ The original typed operands retain their collation through internal casts."
               (when array-type
                 (bind-persistent-constant
                  raw (inherit-expression-collation
-                        (append array (list :type array-type :typmod -1))
-                        (list comparison-array))))))))
+                      (append array (list :type array-type :typmod -1))
+                      (list comparison-array))))))))
       (let ((result (list (first expression) operator (first operands) array
                           :element-source element :element-target (expr-type (second operands))
                           :type :bool :typmod -1)))

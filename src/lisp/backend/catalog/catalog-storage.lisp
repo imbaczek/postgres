@@ -95,7 +95,7 @@ removed.  Other names and fork types are not selected by this scan."
              (heap (deadline (pg-class-relfrozenxid table)
                              (catalog-relation-freeze-age table nil server-age)))
              (owned (and toast (deadline (pg-toast-relfrozenxid toast)
-                                        (catalog-relation-freeze-age table t server-age)))))
+                                         (catalog-relation-freeze-age table t server-age)))))
         (values (if (and heap owned) (min heap owned) (or heap owned))
                 heap owned)))))
 
@@ -414,14 +414,20 @@ longer contain transaction-status references."
         (loop repeat 4 collect (allocate-oid)))
   constraint)
 
-(defun migrate-legacy-constraint-oids ()
-  "Allocate missing constraint and referential hook identities on a writable primary."
+(defun migrate-legacy-catalog-oids ()
+  "Allocate missing catalog object identities on a writable primary."
   (with-write-catalog-locks
-    (let ((legacy nil))
+    (let ((legacy nil) (legacy-row-types nil))
       (maphash (lambda (name database)
                  (declare (ignore name))
                  (maphash (lambda (name table)
                             (declare (ignore name))
+                            (unless (and (pg-class-row-type-oid table)
+                                         (pg-class-row-array-type-oid table)
+                                         (pg-class-row-array-name table))
+                              (push (list database table (pg-class-row-type-oid table)
+                                          (pg-class-row-array-type-oid table) (pg-class-row-array-name table))
+                                    legacy-row-types))
                             (let ((checks (pg-class-checks table))
                                   (columns (pg-class-columns table))
                                   (foreign-keys (pg-class-foreign-keys table)))
@@ -435,7 +441,7 @@ longer contain transaction-status references."
                                 (push (list database table checks columns foreign-keys) legacy))))
                           (database-tables database)))
                (catalog-databases *catalog*))
-      (when legacy
+      (when (or legacy legacy-row-types)
         (let ((next-oid (catalog-next-oid *catalog*)))
           (call-with-catalog-durability-rollback-under-lock
            (lambda ()
@@ -445,7 +451,13 @@ longer contain transaction-status references."
                  (declare (ignore database))
                  (setf (pg-class-checks table) checks
                        (pg-class-columns table) columns
-                       (pg-class-foreign-keys table) foreign-keys))))
+                       (pg-class-foreign-keys table) foreign-keys)))
+             (dolist (entry legacy-row-types)
+               (destructuring-bind (database table row-type array-type array-name) entry
+                 (declare (ignore database))
+                 (setf (pg-class-row-type-oid table) row-type
+                       (pg-class-row-array-type-oid table) array-type
+                       (pg-class-row-array-name table) array-name))))
            (lambda ()
              (dolist (entry legacy)
                (destructuring-bind (database table checks columns foreign-keys) entry
@@ -466,6 +478,13 @@ longer contain transaction-status references."
                          do (let ((copy (copy-pg-column column)))
                               (setf (aref (pg-class-columns table) index) copy)
                               (catalog-set-column-not-null table copy t nil nil database)))))
+             (dolist (entry legacy-row-types)
+               (destructuring-bind (database table row-type array-type array-name) entry
+                 (unless array-type (setf (pg-class-row-array-type-oid table) (allocate-oid)))
+                 (unless row-type (setf (pg-class-row-type-oid table) (allocate-oid)))
+                 (unless array-name
+                   (setf (pg-class-row-array-name table)
+                         (catalog-row-array-name database (pg-class-name table))))))
              (save-catalog)))))))
   (values))
 

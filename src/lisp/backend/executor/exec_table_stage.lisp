@@ -20,6 +20,7 @@
         (let ((names (mapcar (lambda (column) (getf column :name)) columns)))
           (unless (= (length names) (length (remove-duplicates names :test #'string=)))
             (ereport "42701" "column specified more than once")))
+        (stage-catalog-row-array-displacement transaction name)
         (setf class (make-table-definition (catalog-transaction-database transaction) name columns
                                            (getf ast :autovacuum-options)
                                            (table-not-null-reserved-names columns constraints)))
@@ -337,7 +338,7 @@
                                       :key #'pg-foreign-key-name :test #'string=)))
                (if foreign-key
                    (prepare-staged-foreign-key-rename transaction descriptor foreign-key
-                                                       (getf ast :new-name))
+                                                      (getf ast :new-name))
                    (prepare-staged-not-null-constraint-change transaction descriptor ast))))
             (:drop-constraint
              (prepare-staged-not-null-constraint-change transaction descriptor ast))
@@ -398,7 +399,7 @@
             (pg-class-statistics target) nil
             (pg-class-columns target) columns
             (pg-column-type column) target-type
-              (pg-column-collation-oid column) nil
+            (pg-column-collation-oid column) nil
             (pg-column-typmod column) (getf ast :target-typmod)
             (pg-column-storage column) nil)
       (loop for copy across columns do (setf (pg-column-missing-value copy) +null+))
@@ -478,8 +479,8 @@
          (with-write-catalog-locks
            (ensure-current-table source)
            (catalog-transaction-stage transaction :table (pg-class-name source) target)
-            (loop for index in indexes for bindings in index-routine-bindings
-                  do (stage-built-index transaction index bindings)))
+           (loop for index in indexes for bindings in index-routine-bindings
+                 do (stage-built-index transaction index bindings)))
          (capture-staged-transaction-ddl (transaction)
            (list :type :alter-table :table (pg-class-name source) :action :alter-column-type
                  :column (getf ast :column) :target-type (getf ast :target-type)
@@ -543,12 +544,12 @@
            (with-write-catalog-locks
              (ensure-current-table table)
              (catalog-transaction-stage transaction :table (pg-class-name table) descriptor))
-            (dolist (action actions)
-              (when (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options))
-                (capture-staged-transaction-ddl (transaction)
-                  (list :type :alter-table :table (pg-class-name table)
-                        :action (getf action :action)
-                        :autovacuum-options (copy-list (getf action :autovacuum-options)))))))
+           (dolist (action actions)
+             (when (member (getf action :action) '(:set-autovacuum-options :reset-autovacuum-options))
+               (capture-staged-transaction-ddl (transaction)
+                 (list :type :alter-table :table (pg-class-name table)
+                       :action (getf action :action)
+                       :autovacuum-options (copy-list (getf action :autovacuum-options)))))))
          (dolist (name skipped)
            (send-notice stream (format nil "column ~s already exists, skipping" name)
                         "NOTICE" "42701"))))
@@ -582,7 +583,7 @@
                        append (append (catalog-relation-storage-nodes table)
                                       (mapcar #'pg-index-relfilenode (table-indexes table))))
                  (cascade-index-relation-locks (fourth cascade))
-                   (loop for dependency in (third cascade)
+                 (loop for dependency in (third cascade)
                        collect (pg-class-relfilenode (first dependency))))))
       (with-write-catalog-locks
         (dolist (table tables)
@@ -675,7 +676,7 @@
      (with-write-lock
        (append (drop-index-relation-lock-set entries #'find-table-by-oid)
                (cascade-index-relation-locks (fourth cascade))
-                 (loop for dependency in (third cascade)
+               (loop for dependency in (third cascade)
                      collect (pg-class-relfilenode (first dependency))))))
     (with-write-catalog-locks
       (loop for (name . index) in entries

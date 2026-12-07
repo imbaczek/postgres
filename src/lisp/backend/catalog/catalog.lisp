@@ -67,6 +67,9 @@ The owning PG-CLASS stores the output descriptor in attnum order."
 
 (defstruct pg-class
   oid
+  row-type-oid
+  row-array-type-oid
+  row-array-name
   name
   relfilenode
   (heap-generation 0)

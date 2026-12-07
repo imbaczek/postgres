@@ -2481,7 +2481,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       samples per engine with exact binary results. Median CPU was
       1.73–2.96× C and median peak RSS was 3.47–4.98× C.
       See `/var/tmp/pg-lisp-p12-routine-matrix-show-all-qualified.n1WdOU/`.
-      Named composite whole-row MERGE RETURNING remains open.
+      Direct whole-row MERGE RETURNING emits named OLD, NEW and target
+      records and an anonymous derived-source record. Paired text and
+      binary checks matched C for values, NULL row images, type OIDs,
+      relation origins, zero attribute numbers and pg_typeof on absent
+      OLD and NEW images. See
+      `/var/tmp/pg-lisp-p12-merge-whole-row.zKViLu/`.
+      A follow-up matched C for named composites crossing a scalar
+      subquery and a LATERAL derived projection. Atomic routine
+      definitions round-tripped whole-row OLD after a column rename
+      and addition. A legacy catalog upgraded successfully and kept
+      relation, row-type and array-type OIDs through ALTER TABLE,
+      VACUUM FULL, CREATE OR REPLACE VIEW and a crash restart. Stored
+      named regtype constants now track relation dependencies. See
+      `/var/tmp/pg-lisp-p12-merge-whole-row.HIoUSz/`,
+      `/var/tmp/pg-lisp-p12-merge-whole-row-deparse.kF2R2H/`,
+      `/var/tmp/pg-lisp-p12-composite-legacy-restart.SC8x6s/`, and
+      `/var/tmp/pg-lisp-p12-composite-type-dependency.olZgTn/`.
       A C oracle exercised top-level MERGE and static and dynamic
       RETURN QUERY with UPDATE, INSERT, matched and target-only
       DELETE, and a skipped source row in one statement. It verified

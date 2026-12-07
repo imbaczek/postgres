@@ -207,9 +207,9 @@
 (defun eval-subquery-assignment (expression environment)
   (coerce-subquery-assignment-value expression (eval-expr (second expression) environment)))
 
-(defun prepare-dml-returning (ast table &optional source)
+(defun prepare-dml-returning (ast table &optional source row-identities (whole-row-table table))
   (when (getf ast :returning)
-    (let* ((base (make-base-select-scope (getf ast :table) (getf ast :alias) table))
+    (let* ((base (make-base-select-scope (getf ast :table) (getf ast :alias) table whole-row-table))
            (width (length (pg-class-columns table)))
            (scope (extend-dml-source-scope base source (* 3 width)))
            (merge-p (eq (getf ast :type) :merge))
@@ -221,7 +221,11 @@
              (and merge-p (cons *select-cte-level* (1+ (select-scope-width scope)))))
            (options (getf ast :returning-options))
            (old-kind (getf *select-analysis-frame* :kind)))
+      (when row-identities
+        (setf (aref row-identities 0)
+              (select-relation-identity (first (select-scope-relations base)))))
       (loop for kind in '(:old :new)
+            for index from 1
             for offset in (list width (* 2 width))
             for implicit in '("old" "new")
             for explicit = (getf options kind)
@@ -231,11 +235,14 @@
             do (when (and explicit collision)
                  (ereport "42712" "table name ~s specified more than once" name))
                (unless collision
-                 (setf scope
-                       (extend-select-scope
-                        scope (make-select-relation
-                               :name (pg-class-name table) :alias name :table table
-                               :offset offset :width width)))))
+                 (let ((identity (when row-identities (make-select-source-identity))))
+                   (when row-identities (setf (aref row-identities index) identity))
+                   (setf scope
+                         (extend-select-scope
+                          scope (make-select-relation
+                                 :name (pg-class-name table) :alias name :table table
+                                 :whole-row-table whole-row-table
+                                 :identity identity :offset offset :width width))))))
       ;; OLD/NEW remain qualified-only; the current row and sources expand bare *.
       (setf (select-scope-columns scope) columns
             (select-scope-width scope) (+ (* 3 width) (if source (select-scope-width (getf source :scope)) 0)))
@@ -300,7 +307,7 @@
           (when *dml-returning-spool*
             (close-query-row-spool *dml-returning-spool*)))))))
 
-(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()) action)
+(defun emit-dml-returning (stream targets values &key old-values (new-values values) (source-values #()) action row-identities)
   ;; Evaluate against the mutation's row now, while its original snapshot is active.
   ;; Portals buffer until command completion. A procedural receiver keeps rows
   ;; already emitted if the statement later fails and its caller catches the error.
@@ -309,6 +316,15 @@
            (nulls (make-array width :initial-element +null+))
            (environment (concatenate 'vector values (or old-values nulls) (or new-values nulls) source-values
                                      (when action (list action))))
+           (*query-row-presence*
+             (if row-identities
+                 (combine-query-row-presence
+                  *query-row-presence*
+                  (coerce (remove nil (list (aref row-identities 0)
+                                            (when old-values (aref row-identities 1))
+                                            (when new-values (aref row-identities 2))))
+                          'vector))
+                 *query-row-presence*))
            (row (call-with-dml-expression-evaluation
                  (lambda () (make-select-result-row environment nil targets)))))
       (if *dml-returning-spool*
@@ -680,8 +696,9 @@
                    (source nil) (source-assignments nil) (indirect-input-rows nil)
                    (where (when (getf ast :where)
                             (analyze-boolean-operand (getf ast :where) scope "WHERE")))
+                   (returning-identities (when (and merge-p (getf ast :returning)) (make-array 3 :initial-element nil)))
                    (early-returning (when (or merge-p (eq (getf ast :type) :update))
-                                      (prepare-dml-returning ast scope-table dml-source)))
+                                      (prepare-dml-returning ast scope-table dml-source returning-identities table)))
                    (merge-arms (when merge-p
                                  (analyze-merge-arms ast base-scope dml-source scope table scope-table))))
               (labels ((check-arity (width explicit)
@@ -748,7 +765,7 @@
                       :source-relations (loop for child in (list source dml-source)
                                               when child collect (list :subquery-prepared child))
                       :relations nil :where where
-                      :on merge-on :arms merge-arms
+                      :on merge-on :arms merge-arms :returning-identities returning-identities
                       :targets (append (nreverse targets) (getf conflict :targets) returning)
                       :returning returning :conflict conflict
                       :rows rows :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item)))) :attnums attnums
@@ -2043,7 +2060,8 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
   (let* ((*datum-origin-capture* t)
          (*query-row-origins* nil)
          (prepared (dml-execution-preparation ast))
-         (returning (getf prepared :returning)))
+         (returning (getf prepared :returning))
+         (row-identities (getf prepared :returning-identities)))
     (call-with-dml-subqueries
      prepared
      (lambda (table rel xid)
@@ -2071,7 +2089,7 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                     (multiple-value-bind (new block off) (merge-insert-row arm table environment cid)
                       (record-child new block off)
                       (incf inserts)
-                      (emit-dml-returning stream returning new :new-values new :source-values source :action "INSERT")))
+                      (emit-dml-returning stream returning new :new-values new :source-values source :action "INSERT" :row-identities row-identities)))
                   (dispatch (kind candidate source environment &optional claim-snapshot)
                     (let ((arm (select-merge-when-clause arms kind environment)))
                       (case (getf arm :action)
@@ -2127,7 +2145,7 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                              (record-child new new-block new-off (htup-values tuple) (eql (htup-xmin tuple) xid)))
                            (incf updates)
                            (emit-dml-returning stream returning new :old-values (htup-values tuple)
-                                                                    :new-values new :source-values source :action "UPDATE"))
+                                                                    :new-values new :source-values source :action "UPDATE" :row-identities row-identities))
                           (:delete
                            (setf deleted-keys (nreconc parent-changes deleted-keys))
                            (delete-tuple-toast-values table tuple xid cid)
@@ -2136,7 +2154,7 @@ Return the claimed row, its TID, selected arm, publications and any unmatched tr
                                                     :publication-selection publications)
                            (incf deletes)
                            (emit-dml-returning stream returning (htup-values tuple)
-                                               :old-values (htup-values tuple) :new-values nil :source-values source :action "DELETE")))))))
+                                               :old-values (htup-values tuple) :new-values nil :source-values source :action "DELETE" :row-identities row-identities)))))))
            (stream-merge-candidates prepared table source-width #'dispatch))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse updated-keys) t)

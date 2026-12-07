@@ -99,6 +99,18 @@
       (list :outer-ref depth expression :type (expr-type expression)
                                         :typmod (expr-typmod expression))))
 
+(defun expression-named-row-metadata (expression)
+  "Return the declared row type of a whole-row expression across query levels."
+  (loop while (eq (first expression) :outer-ref) do (setf expression (third expression)))
+  (when (eq (first expression) :whole-row) (cdddr expression)))
+
+(defun expression-named-row-type-oid (expression)
+  "Return the nominal type independently of the expression's wire column origin."
+  (loop while (eq (first expression) :outer-ref) do (setf expression (third expression)))
+  (case (first expression)
+    (:whole-row (getf (cdddr expression) :row-type-oid))
+    ((:subplan :col) (getf (cddr expression) :row-type-oid))))
+
 (defun select-catalog-tableoid (relation scope)
   "Build the system attribute for a projected catalog base relation."
   (let* ((oid (pg-class-oid (select-relation-table relation)))
@@ -109,6 +121,9 @@
             :type :oid :typmod -1 :table-oid oid :attnum -6
             :source-index (+ (select-scope-source-index-base scope)
                              (position relation (select-scope-relations scope) :test #'eq))))))
+
+(defvar *merge-returning-action-slot* nil
+  "The query level and hidden text slot of an enclosing MERGE RETURNING.")
 
 (defun resolve-select-column (scope qualifier name)
   ;; Search one scope at a time; outer references retain their lexical depth.
@@ -148,6 +163,7 @@
                            :type (expr-type expression) :typmod (expr-typmod expression))))))
            (when (and (null qualifier)
                       (eq (getf (select-scope-analysis-frame current) :kind) :returning)
+                      (null *merge-returning-action-slot*)
                       (find name (select-scope-relations current)
                             :key #'select-relation-qualifier :test #'equal))
              (ereport "0A000" "whole-row RETURNING requires named composite types"))
@@ -169,19 +185,22 @@
 (defun resolve-select-whole-row (scope qualifier)
   ;; A scalar function alias denotes its scalar column, even with a column alias.
   ;; Other sources build a record, including one-column derived relations.
-  ;; Named composite types and whole-row RETURNING are not supported here.
   (multiple-value-bind (relation depth owner)
       (resolve-select-qualified-relation scope qualifier)
     (when (select-relation-scalar-function-p relation)
       (return-from resolve-select-whole-row
         (select-outer-reference (select-column-expr (first (select-relation-columns relation))) depth)))
-    (when (eq (getf (select-scope-analysis-frame owner) :kind) :returning)
+    (when (and (eq (getf (select-scope-analysis-frame owner) :kind) :returning)
+               (null *merge-returning-action-slot*))
       (ereport "0A000" "whole-row RETURNING requires named composite types"))
     (let* ((columns (select-relation-columns
                      relation (or (and *select-live-whole-row-fields-p*
                                        (select-relation-whole-row-table relation))
                                   (select-relation-table relation))))
            (identity (select-relation-identity relation))
+           (row-table (or (select-relation-whole-row-table relation) (select-relation-table relation)))
+           (row-type (when (and *merge-returning-action-slot* row-table)
+                       (pg-class-row-type-oid row-table)))
            (expression
              (list :whole-row identity (mapcar #'select-column-expr columns)
                    :type :record :typmod -1
@@ -189,8 +208,11 @@
                                     (position relation (select-scope-relations owner) :test #'eq))
                    :fields (mapcar (lambda (column)
                                      (list (select-column-name column) (select-column-type column)
-                                            (select-column-typmod column)))
+                                           (select-column-typmod column)))
                                    columns))))
+      (when row-type
+        (setf (getf (cdddr expression) :row-type-oid) row-type
+              (getf (cdddr expression) :table-oid) (pg-class-oid row-table)))
       (unless identity (ereport "XX000" "whole-row source has no query identity"))
       (select-outer-reference expression depth))))
 
@@ -305,8 +327,8 @@ NIL means no collatable input and zero means conflicting implicit inputs."
            (setf selected oid explicit-p t))
           ((and (not explicit-p)
                 (not (in-unknown-constant-p input))
-                  ;; An indeterminate projected column has no preference.
-                  (not (and (zerop oid) (member (first input) '(:col :outer-ref))))
+                ;; An indeterminate projected column has no preference.
+                (not (and (zerop oid) (member (first input) '(:col :outer-ref))))
                 (plusp (sql-type-collation-oid (expr-type input))))
            (cond ((null selected) (setf selected oid))
                  ((or (zerop selected) (zerop oid)) (setf selected 0))
@@ -381,7 +403,7 @@ NIL means no collatable input and zero means conflicting implicit inputs."
               (loop for start from 0 below end by 4096
                     for span = (%string-span-utf8-size text start (min end (+ start 4096)))
                     unless span return nil
-                    sum span))))
+                      sum span))))
       (length (string->bytes text))))
 
 (defun sql-lower-c (value)

@@ -2698,6 +2698,7 @@ def plpgsql_return_query(cursor, _setup):
     verify_plpgsql_return_query_dml(cursor)
     if cursor.connection.info.server_version >= 180000:
         verify_plpgsql_return_query_merge(cursor)
+        verify_merge_whole_rows(cursor)
     verify_plpgsql_return_query_call(cursor)
     verify_plpgsql_return_query_show(cursor)
     verify_plpgsql_return_query_explain(cursor)
@@ -3158,6 +3159,55 @@ def verify_plpgsql_return_query_merge(cursor):
     assert cursor.execute("SELECT * FROM p12_merge_target ORDER BY id").fetchall() == [
         (1, "ONE"), (4, "four"),
     ]
+
+
+def verify_merge_whole_rows(cursor):
+    cursor.execute("CREATE TABLE p12_merge_row(id integer PRIMARY KEY, label text)")
+    relation, row_type = cursor.execute("""
+        SELECT oid, reltype FROM pg_class WHERE relname = 'p12_merge_row'
+    """).fetchone()
+    assert row_type != 2249
+    assert cursor.execute("""
+        SELECT 'public.p12_merge_row'::regtype::oid,
+               pg_type_is_visible('p12_merge_row'::regtype)
+    """).fetchone() == (row_type, True)
+    merge = """
+        MERGE INTO p12_merge_row t USING (VALUES (1, 'ONE'), (4, 'four')) s(id, label)
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET label = s.label
+        WHEN NOT MATCHED BY TARGET THEN INSERT VALUES(s.id, s.label)
+        WHEN NOT MATCHED BY SOURCE THEN DELETE
+        RETURNING merge_action(), old, new, t, s, pg_typeof(old)::text, pg_typeof(new)::text,
+                  (SELECT old), pg_typeof((SELECT new))::text,
+                  (SELECT item FROM LATERAL (SELECT old AS item) q)
+    """
+    type_name = b"p12_merge_row"
+
+    def binary_record(id_, label):
+        length = len(label) if label is not None else -1
+        return struct.pack("!iiiiii", 2, 23, 4, id_, 25, length) + (label or b"")
+
+    def text_record(id_, label):
+        return b"(" + str(id_).encode("ascii") + b"," + (label or b"") + b")"
+
+    for binary, record in ((False, text_record), (True, binary_record)):
+        cursor.execute("DELETE FROM p12_merge_row")
+        cursor.execute("INSERT INTO p12_merge_row VALUES (1,'one'),(3,NULL)")
+        result = cursor.execute(merge, prepare=True, binary=binary).pgresult
+        assert [result.ftype(i) for i in range(10)] == [
+            25, row_type, row_type, row_type, 2249, 25, 25, row_type, 25, row_type,
+        ]
+        assert [result.ftable(i) for i in range(10)] == [0, relation, relation, relation, 0, 0, 0, 0, 0, 0]
+        assert all(result.ftablecol(i) == 0 for i in range(10))
+        rows = [tuple(result.get_value(r, i) for i in range(10)) for r in range(result.ntuples)]
+        assert sorted(rows) == [
+            (b"DELETE", record(3, None), None, record(3, None), None, type_name, type_name,
+             record(3, None), type_name, record(3, None)),
+            (b"INSERT", None, record(4, b"four"), record(4, b"four"), record(4, b"four"), type_name, type_name,
+             None, type_name, None),
+            (b"UPDATE", record(1, b"one"), record(1, b"ONE"), record(1, b"ONE"), record(1, b"ONE"),
+             type_name, type_name, record(1, b"one"), type_name, record(1, b"one")),
+        ]
 
 
 def verify_plpgsql_return_next(cursor):

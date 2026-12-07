@@ -512,16 +512,13 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
            (record-prepared-routine-selection expr binding)
            result))))))
 
-(defvar *merge-returning-action-slot* nil
-  "The query level and hidden text slot of an enclosing MERGE RETURNING.")
-
 (defun analyze-function-call-expression (expr table)
   (when (getf (cdddr expr) :merge-action-syntax)
     (unless *merge-returning-action-slot*
       (ereport "42601" "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"))
     (return-from analyze-function-call-expression
       (select-outer-reference
-       (list :col (cdr *merge-returning-action-slot*) :type :text :typmod -1)
+       (list :col (cdr *merge-returning-action-slot*) :type :text :typmod -1 :attnum 0)
        (- *select-cte-level* (car *merge-returning-action-slot*)))))
   (when (getf (cdddr expr) :call-within-group)
     (return-from analyze-function-call-expression (analyze-within-group-inputs expr table)))
@@ -716,8 +713,9 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
           :name name
           :type type
           :typmod typmod
-          :table-oid (if direct-column
-                         (or (getf direct-column :table-oid) 0)
+          :table-oid (or (and (eq type :record)
+                              (getf (expression-named-row-metadata resolved) :table-oid))
+                         (and direct-column (getf direct-column :table-oid))
                          0)
           :attnum (if direct-column
                       (or (getf direct-column :attnum)

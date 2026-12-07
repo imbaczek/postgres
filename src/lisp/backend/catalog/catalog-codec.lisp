@@ -241,7 +241,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:index-relfilenode pg-toast-index-relfilenode :index-relfilenode)
   (:relfrozenxid pg-toast-relfrozenxid :relfrozenxid)
   (:vacuum-page-estimate pg-toast-vacuum-page-estimate :vacuum-page-estimate :omit-default t
-                                                                          :snapshot-copy #'copy-list))
+                                                                             :snapshot-copy #'copy-list))
 
 (defun view-definition-to-sexp (definition)
   (when definition
@@ -269,6 +269,9 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
 
 (define-catalog-codec (class copy-pg-class) make-pg-class
   (:oid pg-class-oid :oid)
+  (:row-type-oid pg-class-row-type-oid :row-type-oid :omit-default t)
+  (:row-array-type-oid pg-class-row-array-type-oid :row-array-type-oid :omit-default t)
+  (:row-array-name pg-class-row-array-name :row-array-name :omit-default t)
   (:name pg-class-name :name)
   (:relfilenode pg-class-relfilenode :relfilenode)
   (:heap-generation pg-class-heap-generation :heap-generation :default 0 :omit-default t)
@@ -344,13 +347,13 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:language pg-routine-language :language)
   (:source pg-routine-source :source)
   (:sql-body pg-routine-sql-body :sql-body :omit-default t
-             :encode #'sql-routine-body-to-sexp :decode #'sql-routine-body-from-sexp)
+                                           :encode #'sql-routine-body-to-sexp :decode #'sql-routine-body-from-sexp)
   (:owner pg-routine-owner :owner)
   (:description pg-routine-description :description :omit-default t)
   (:cost pg-routine-cost :cost :omit-default t
-        :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+                               :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:rows pg-routine-rows :rows :omit-default t
-        :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+                               :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:generation pg-routine-generation :generation :default 0)
   (:volatility pg-routine-volatility :volatility :default :volatile)
   (:parallel pg-routine-parallel :parallel :default :unsafe :omit-default t)
@@ -416,12 +419,12 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
     ,@(when (plusp (hash-table-count (database-language-acls db)))
         (list :language-acls
               (loop for oid being the hash-keys of (database-language-acls db)
-                    using (hash-value acl)
+                      using (hash-value acl)
                     collect (cons oid (catalog-acl-to-sexp acl)))))
     ,@(when (plusp (hash-table-count (database-native-routine-namespaces db)))
         (list :native-routine-namespaces
               (loop for oid being the hash-keys of (database-native-routine-namespaces db)
-                    using (hash-value namespace)
+                      using (hash-value namespace)
                     collect (cons oid namespace))))
     :applied-logical-event-ids
     ,(loop for key being the hash-keys of

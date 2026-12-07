@@ -3646,15 +3646,22 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
      (let* ((tokens (tokenize text))
             (p (make-sql-parser :tokens tokens))
             (start (progn (skip-type-database-qualifier p) (sql-parser-pos p)))
-            (name (when (eq (pkind p) :ident) (pident p))))
-       (when (and (equal name "pg_catalog") (match-punct p #\.))
-         (setf name (pident p)))
-       (let ((catalog-type (and name (at-eof-p p)
-                                (or (find name +sql-catalog-pseudotypes+ :test #'string= :key #'third)
-                                    (find name +sql-expression-types+ :test #'string=
-                                                                      :key (lambda (entry) (sql-type-catalog-name (first entry))))))))
-         (if catalog-type
-             (second catalog-type)
+            (quoted (token-quoted-p (pcur p)))
+            (name (when (eq (pkind p) :ident) (pident p)))
+            (schema (when (and name (match-punct p #\.))
+                      (prog1 name (setf name (pident p))))))
+       (let* ((array-syntax (and name (parse-array-type-bounds p)))
+              (oid (when (and name (at-eof-p p)
+                              ;; The standard spellings in C's type grammar select pg_catalog.
+                              (or schema quoted
+                                  (not (member name '("int" "integer" "smallint" "bigint" "real"
+                                                      "float" "double" "numeric" "decimal" "dec" "boolean"
+                                                      "character" "char" "nchar" "national" "varchar"
+                                                      "bit" "interval" "time" "timestamp")
+                                               :test #'equal))))
+                     (sql-visible-type-name-oid name schema array-syntax))))
+         (if oid
+             oid
              (progn
                (setf (sql-parser-pos p) start)
                (handler-case

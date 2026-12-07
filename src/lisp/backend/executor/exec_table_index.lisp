@@ -284,8 +284,10 @@ before this removal horizon is captured."
       (with-logical-ddl-publication (ast)
         (let* ((*catalog-save-error-after-durable-p* nil)
                (reserved-names (table-constraint-reserved-names cols constraints))
+               (array-owner (catalog-row-array-relation db name))
+               (prior-array-name (when array-owner (pg-class-row-array-name array-owner)))
                (class (create-table* db name cols reserved-names (getf ast :autovacuum-options)
-                                      (table-not-null-reserved-names cols constraints)))
+                                     (table-not-null-reserved-names cols constraints)))
                (durable-generation *catalog-durable-generation*)
                (terminal-appended nil))
           ;; Once the terminal catalog WAL record is appended, recovery owns the
@@ -299,6 +301,8 @@ before this removal horizon is captured."
                      ;; build must not leave earlier indexes published.
                      (when (eq class (lookup-table name))
                        (drop-table* db name))
+                     (when array-owner
+                       (setf (pg-class-row-array-name array-owner) prior-array-name))
                      (save-catalog :applied-logical-event-id nil))))
             (install-table-expressions class cols constraints)
             (dolist (c (remove-if (lambda (c) (eq (getf c :kind) :check)) constraints))
@@ -485,7 +489,7 @@ Release these locks before waiting for commit or sending replies."
     (with-relation-build-lock ((pg-class-relfilenode table))
       (let ((*current-snapshot* (refresh-statement-snapshot))
             (idx nil)
-              (routine-bindings nil)
+            (routine-bindings nil)
             (preserve-relfile nil))
         ;; The table gate prevents schema changes and writers while the build
         ;; runs. Resolve the columns and reserve the OID only after the gate is

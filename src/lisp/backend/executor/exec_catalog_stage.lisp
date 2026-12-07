@@ -134,8 +134,8 @@ An alternate inherited option keeps the role's outgoing grants valid."
                        while item
                        do (unless cascade-p
                             (error 'pg-error :sqlstate "2BP01"
-                                   :message "dependent privileges exist"
-                                   :hint "Use CASCADE to revoke them too."))
+                                             :message "dependent privileges exist"
+                                             :hint "Use CASCADE to revoke them too."))
                           (setf items (remove item items :test #'eq :count 1))
                           (when (logtest usage (sql-aclitem-grant-options item))
                             (prune (sql-aclitem-grantee item)))))))
@@ -146,11 +146,11 @@ An alternate inherited option keeps the role's outgoing grants valid."
   "Require the grantor's grant option to survive revocation from the recipient."
   (unless (eql grantor +bootstrap-role-oid+)
     (let* ((without-options
-             (remove-if (lambda (item)
-                          (and (eql grantee (sql-aclitem-grantee item))
-                               (logtest (sql-acl-rights-mask "U")
-                                        (sql-aclitem-grant-options item))))
-                        items))
+               (remove-if (lambda (item)
+                            (and (eql grantee (sql-aclitem-grantee item))
+                                 (logtest (sql-acl-rights-mask "U")
+                                          (sql-aclitem-grant-options item))))
+                          items))
            (independent (revoke-dependent-language-grants without-options grantee t memberships)))
       (unless (language-acl-grant-option-p independent grantor memberships)
         (ereport "0LP01" "grant options cannot be granted back to your own grantor")))))
@@ -184,7 +184,7 @@ An alternate inherited option keeps the role's outgoing grants valid."
                  (setf items (nconc items (list updated)))))))
         (when (and revoke-p item (logtest usage (sql-aclitem-grant-options item)))
           (setf items (revoke-dependent-language-grants items grantee cascade-p
-                                                       (sql-role-memberships))))))
+                                                        (sql-role-memberships))))))
     (sql-routine-metadata-array :aclitem items)))
 
 (defun select-language-grantor (items role superuser-p memberships)
@@ -239,22 +239,22 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
   (let* ((revoke-p (getf ast :revoke-p))
          (grant-option-p (getf ast :grant-option-p))
          (languages (mapcar (lambda (name)
-                             (or (sql-language-entry name)
-                                 (ereport "42704" "language \"~a\" does not exist" name)))
-                           (getf ast :languages)))
+                              (or (sql-language-entry name)
+                                  (ereport "42704" "language \"~a\" does not exist" name)))
+                            (getf ast :languages)))
          (grantees (mapcar (lambda (identity)
-                           (if (eq identity :public)
-                               0
-                               (sql-privilege-role-identity (sql-role-specifier-name identity))))
-                         (getf ast :grantees))))
+                             (if (eq identity :public)
+                                 0
+                                 (sql-privilege-role-identity (sql-role-specifier-name identity))))
+                           (getf ast :grantees))))
     (dolist (privilege (getf ast :privileges))
       (unless (string= privilege "usage")
         (ereport "0LP01" "invalid privilege type ~a for language" (string-upcase privilege))))
     (dolist (language languages)
       (unless (fifth language)
         (error 'pg-error :sqlstate "42809"
-               :message (format nil "language \"~a\" is not trusted" (third language))
-               :detail "GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages.")))
+                         :message (format nil "language \"~a\" is not trusted" (third language))
+                         :detail "GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages.")))
     (when (and (not revoke-p) grant-option-p (member 0 grantees))
       (ereport "0LP01" "grant options can only be granted to roles"))
     (multiple-value-bind (role superuser-p) (sql-current-role-identity)
@@ -319,12 +319,12 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                     (when primary
                       (dolist (attnum attnums)
                         (catalog-set-column-not-null table (aref (pg-class-columns table) (1- attnum))
-                                                      t nil not-null-reservations database)))
+                                                     t nil not-null-reservations database)))
                     (when (table-constraint-name-used-p table name)
-                       (ereport "42710" "constraint ~s for relation ~s already exists" name table-name))
-                     (when (name-in-use-p database name)
-                       (ereport "42P07" "relation ~s already exists" name))
-                     (make-index-object (allocate-oid) name table attnums
+                      (ereport "42710" "constraint ~s for relation ~s already exists" name table-name))
+                    (when (name-in-use-p database name)
+                      (ereport "42P07" "relation ~s already exists" name))
+                    (make-index-object (allocate-oid) name table attnums
                                        :unique t :primary primary :constraint t
                                        :nulls-not-distinct (getf constraint :nulls-not-distinct))))))
           (catalog-transaction-create-storage (pg-index-relfilenode index) :btree)
@@ -530,7 +530,9 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                               routine-dependencies)
             (analyze-view-query (getf ast :query))
           (let ((columns (view-output-columns prepared (getf ast :aliases))))
-            (when previous (check-view-replacement-columns previous columns))
+            (if previous
+                (check-view-replacement-columns previous columns)
+                (stage-catalog-row-array-displacement transaction name))
             (loop for column across columns
                   for type = (pg-column-type column)
                   when (member type '(:cstring :cstring-array :record-array))
@@ -544,6 +546,10 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
             (catalog-transaction-stage
              transaction :table name
              (make-pg-class :oid (if previous (pg-class-oid previous) (allocate-oid))
+                            :row-type-oid (if previous (pg-class-row-type-oid previous) (allocate-oid))
+                            :row-array-type-oid (if previous (pg-class-row-array-type-oid previous) (allocate-oid))
+                            :row-array-name (if previous (pg-class-row-array-name previous)
+                                                (catalog-row-array-name (current-database) name))
                             :name name :columns columns
                             :view-definition
                             (make-pg-view-definition
@@ -623,8 +629,8 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
     (when roots
       (acquire-transaction-relation-locks
        (append (loop for dependency in (third cascade)
-                      collect (pg-class-relfilenode (first dependency)))
-                (with-write-lock (cascade-index-relation-locks (fourth cascade)))))
+                     collect (pg-class-relfilenode (first dependency)))
+               (with-write-lock (cascade-index-relation-locks (fourth cascade)))))
       (with-write-catalog-locks
         (dolist (view roots) (ensure-current-table view))
         (admit-staged-view-ddl transaction)
