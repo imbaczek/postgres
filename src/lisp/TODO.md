@@ -12866,6 +12866,24 @@ effectively flat allocation. All 60 Lisp repeat freezes wrote
 zero WAL. See
 `/var/tmp/pg-lisp-p14-ordinary-delete-cold.dtT7DI/`.
 
+The packed B-tree leaf rebuild reduces INSERT setup cost when adjacent
+singletons can be compacted onto one page. It copies existing posting spans
+and uses the same physical size limit as decoded compaction. The decoded
+insertion path handles overlapping postings and pages that still need a split.
+The 90 cold runs checked alternating and middle deletions after 40,000-row
+inserts, including survivor rows, physical Lisp index entries, and matching
+before/after Lisp WAL. All 60 Lisp repeat freezes wrote zero WAL. Duplicate-key
+int4 INSERT CPU fell 5.9–6.0%, allocation fell 114 MiB,
+and setup peak RSS fell 2.9–3.0 MiB. Int8 CPU fell 6.5–6.8%, allocation fell
+158 MiB, and peak RSS fell 4.3–4.4 MiB. Indexed ASCII127 CPU fell 3.7–5.1%,
+allocation fell 112 MiB, and peak RSS fell 3.0–3.3 MiB. Network and unindexed
+ASCII127 control CPU changed by −1.3% to +0.7%, with flat allocation.
+C-relative setup INSERT
+remains above target on those duplicate-key cases at 6.2–11.1× cluster CPU and
+3.5–4.1× peak RSS. The same-image trial and cold comparison are in
+`/var/tmp/pg-lisp-p14-packed-leaf-insert-ab.aZTRjX/` and
+`/var/tmp/pg-lisp-p14-packed-leaf-insert-cold.NGXnh2/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST
