@@ -14060,6 +14060,20 @@ are from one instrumented run per layout. All ten survivor checks
 passed and the repeat freezes wrote zero WAL. See
 `/var/tmp/pg-lisp-p14-wal-subphase-census.aJtSSb/`.
 
+A local 256-bit VPCLMULQDQ CRC32C prototype matched 199,416 seeded
+slices, including unaligned starts and lengths through 1 MiB. It used
+about 28–32% less CPU for 1 KiB through 1 MiB slices, with zero observed
+allocation. A ten-run census found that slices of at least 256 bytes
+covered more than 99.9% of the bytes entering the existing native fold
+on both external layouts and the indexed controls. Across 30 matched
+tmpfs pairs, median FREEZE plus CHECKPOINT CPU fell 2.4–4.2% on external
+text and 6.8% on middle-delete random bytea, and rose 0.5% on alternating
+random bytea. Indexed int4, int8 and ASCII127 medians ranged from 6.0%
+lower to 1.1% higher. All pairs matched survivor and index checks and
+first-pass WAL volume. Every repeat freeze wrote zero WAL. See
+`/var/tmp/pg-lisp-p14-wide-crc-ab.TsOPzg/` and
+`/var/tmp/pg-lisp-p14-wide-crc-slice-census.djAwjQ/`.
+
 A full GC between the fixture checkpoint and FREEZE was tested in
 24 same-image tmpfs pairs across external text and indexed int4, int8
 and ASCII127. All pairs passed survivor and index checks, matched WAL
@@ -14069,6 +14083,16 @@ CPU by 2.76–15.00 ms in every case and layout. Alternating indexed
 ASCII127 was faster during FREEZE plus CHECKPOINT, but the preceding
 collection cost more than it saved. The GC was a diagnostic only.
 See `/var/tmp/pg-lisp-p14-current-before-freeze-gc.WNN8LG/`.
+
+A same-image comparison at `f5d547623eb` tested 32 and 16 MiB GC
+intervals from setup through repeat FREEZE. All 42 tmpfs pairs matched
+survivors and first-pass WAL, and all repeat freezes wrote zero WAL.
+The 16 MiB interval lowered cumulative peak RSS by 14.6–17.2 MiB on
+external text and 7.5–10.4 MiB on random bytea. FREEZE plus CHECKPOINT
+CPU rose 2.2–4.3% on text and 1.4–11.0% on bytea. Indexed int4 and int8
+lowered peak RSS by 11.7–17.5 MiB, while middle-delete vacuum plus
+checkpoint CPU rose 19.9% and 19.0% respectively. The server default
+stays at 32 MiB. See `/var/tmp/pg-lisp-p14-gc-interval-ab.i7Um16/`.
 
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,
