@@ -2950,6 +2950,51 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+  At `f9510c1a39f`, the RAM-disk 22-case routine matrix passed five
+  samples per engine per case with exact binary rows. All 22 cases met
+  the CPU target at 1.75–2.87× C. The previous cold CPU outliers, the
+  bytea127 set routine and SQL text scalar routine, measured 1.93× and
+  2.66× C respectively. Median peak RSS was 76.1–98.3 MiB and
+  3.48–5.01× C. Median peak RSS was already 74.8–74.9 MiB after
+  populating narrow inputs. The expression-heavy PL/pgSQL loop reached
+  98.3 MiB and allocated 45.4 MiB during the query. The caught-exception
+  case reached 94.6 MiB and allocated 16.0 MiB during the query.
+  The run partially overlapped profiling on the sibling
+  hardware thread and should be repeated in isolation for close CPU
+  comparisons. See
+  `/var/tmp/pg-lisp-p12-routine-matrix-after-wal-admission.zMvGkD/`.
+  The isolated rerun confirmed all 22 CPU results at 1.72–2.84× C.
+  Peak RSS was 76.6–98.6 MiB and 3.49–5.02× C. The bytea127 set
+  routine measured 1.80× C CPU and the SQL text scalar 2.65× C.
+  See `/var/tmp/pg-lisp-p12-routine-matrix-isolated-after-wal-admission.KAEheK/`.
+  Warm PL/pgSQL allocation profiles placed 35.6–35.9% of allocation
+  samples in the bound integer evaluator constructor for the int4 and
+  int8 WHILE loops, and 64.3% for the expression-heavy WHILE loop.
+  The exception case spent 68.7% of allocation samples inside the
+  subtransaction wrapper, a separate source of allocations. See
+  `/var/tmp/pg-lisp-p12-matrix-plpgsql-rss-profile.KcZ4DV/`.
+  The single-variable bound integer evaluator uses a call-local
+  argument vector, following the transient evaluator's dynamic-extent
+  convention. In 21 fresh trios with exact binary rows, allocation
+  fell 1.84 MiB in each narrow integer loop and 15.55 MiB in the
+  expression-heavy loop. First-query peak RSS fell 0.73–0.95 MiB.
+  First-query paired CPU changed by +0.2% for int4, −0.9% for int8
+  and −7.8% for the expression-heavy loop. Repeat CPU changed by
+  +4.0%, −1.6% and −12.0%, respectively. The dynamic FOR, caught
+  exception, ASCII127 and bigint SQL holdouts showed no material
+  allocation change. All 2,201 Rove tests passed. See
+  `/var/tmp/pg-lisp-p12-plpgsql-lexical-stack-arguments.HgS1E7/`.
+  At `f9510c1a39f`, cold allocation profiles for bytea127, ASCII127,
+  SQL text and bigint set inputs found three read calls per first query
+  and two per repeat. In the warmed CPU profiles the ungrouped SUM
+  input reader itself accounted for 4.9% of bytea samples and 6.7% of
+  bigint samples. The per-row scan iterator added another 8.5% and 5.6%,
+  respectively. Those costs also appeared for ASCII127 and SQL text,
+  with proportionally more time in value decoding and evaluation.
+  These measurements support trying a shared page-at-a-time SUM path
+  that preserves row order and checked transitions. Logs are under
+  `/var/tmp/pg-lisp-p12-matrix-after-wal-admission-profile.xDXDwm/`
+  and `/var/tmp/pg-lisp-p12-matrix-after-wal-admission-isolated-warm.jdKmDN/`.
   At `e1709fe51d9`, a pinned 64 KiB phase probe used fresh servers
   for seven 20,000-row inputs and two load methods. Lisp started at
   65.6–66.3 MiB on connect. INSERT SELECT raised the peak
@@ -13357,6 +13402,20 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            See `/var/tmp/pg-lisp-p13-population-gc-intervals.Y18dMJ/`.
 
 ## P14 — Autovacuum
+
+The WAL clean-page admission candidate passed 42 paired RAM-disk cases
+against C PostgreSQL with exact survivor and index checks. All 42 Lisp
+repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
+medians ranged from 1.92–4.01× C CPU and 0.87–4.10× C peak RSS. Five
+of fourteen workload and layout combinations met both 3× targets.
+Alternating external text remained the CPU outlier at 4.01× C.
+Alternating indexed int4 remained the peak RSS outlier at 4.10× C.
+The benchmark preceded the final guard that keeps unsupported page
+layouts out of the clean cache. The guarded image passed the scheduler,
+mandatory freeze, paired reloptions and threshold reload, and spill/LZ4
+standby restart and promotion checks. Logs are under
+`/var/tmp/pg-lisp-p14-written-clean-admission-qualification.vj2yg8/`
+and `/var/tmp/pg-lisp-p14-written-clean-admission-functional.yA0AbP/`.
 
 The current-tree RAM-disk rerun passed strict compilation, the scheduler
 and mandatory-freeze suite, paired relation options and threshold reload

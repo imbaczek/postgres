@@ -126,9 +126,11 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (defun make-plpgsql-integer-evaluator (expression bindings evaluator result-type)
   "Return a closure that reads live local variables and returns a value and SQL type."
   (if (plpgsql-variable-p bindings)
-      (let ((values (make-array 1)))
-        (lambda ()
-          (setf (svref values 0) (plpgsql-variable-value bindings))
+      (lambda ()
+        (let ((values (make-array 1 :initial-element (plpgsql-variable-value bindings))))
+          ;; The evaluator only reads the slot, so a cached loop expression
+          ;; needs to capture its variable but need not own an argument vector.
+          (declare (dynamic-extent values))
           (eval-plpgsql-integer-values expression values evaluator result-type)))
       (let ((values (make-array (length bindings))))
         (lambda ()
