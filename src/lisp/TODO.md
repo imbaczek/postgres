@@ -12781,6 +12781,28 @@ On the 36-record row-DML rotation fixture, the wired startup reader took
 10.1–11.9 ms of CPU versus 239.9–586.7 ms for the full-scan path over
 three runs. All 2,176 unit checks and the selected-child tests passed.
 
+The DELETE-predecessor writer trial completed 72 first and repeat
+FREEZE runs. All checks passed and repeats emitted zero WAL. On indexed
+workloads it moved compact records from reaping to the initial prune
+and raised first-pass WAL by 9.8–190.2% compared with the default writer.
+The ASCII127 control gained compact records and cut alternating-delete
+WAL by 95.7%. Median paired CPU rose 23.3–75.1% across the matrix.
+The 15-run phase census confirmed the predecessor addresses. See
+`/var/tmp/pg-lisp-p14-delete-anchor-writer.GaG7H6/` and
+`/var/tmp/pg-lisp-p14-delete-anchor-phase.W6a1GZ/`.
+
+Keeping normal compaction and certified gaps available in a follow-up
+reduced alternating-delete WAL by 27.4–30.5% for integer and network
+indexes, 95.7% for ASCII127, and 50.8% for external text. Random bytea
+WAL was effectively unchanged. The six single-sample comparisons used
+10.4–67.3% more CPU, and external-text peak RSS rose 31.9 MiB. All 18
+survivor and repeat-FREEZE runs passed. An independent receive-store
+fixture restored a DELETE predecessor before compaction of the receive
+store. After the floor advanced to the DELETE terminal, compact VACUUM
+redo could no longer read it, even though its bytes were in the same
+segment. The trial stayed out of production. See
+`/var/tmp/pg-lisp-p14-delete-anchor-preserve-gaps.tFLNIK/`.
+
 - [x] Deliver the shared scheduler for P15 and P18. Start with one worker,
   bounded dispatch, cooperative cancellation, owned database/backend contexts
   and one active job per relation incarnation. Track transaction-outcome
