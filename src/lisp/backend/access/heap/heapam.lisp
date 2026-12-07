@@ -1082,10 +1082,12 @@ reuse a private workspace across batches, allocated only when compaction runs."
               do (if block
                      (let ((page (buf-read relfilenode block)))
                        (when page (fill-page page block t)))
-                     (let ((new-block (buf-nblocks relfilenode))
-                           (page (init-insert-heap-page)))
-                       (unless (fill-page page new-block nil)
-                         (ereport "54000" "row is too large for a heap page"))))))
+                     (progn
+                       (when (> required (- +blcksz+ +size-of-page-header+))
+                         (ereport "54000" "row is too large for a heap page"))
+                       (let ((new-block (buf-nblocks relfilenode))
+                             (page (init-insert-heap-page)))
+                         (fill-page page new-block nil))))))
       (if return-tids-p (nreverse tids) t))))
 
 (defun heap-savepoint-header-entry (relfilenode block offnum page offset)

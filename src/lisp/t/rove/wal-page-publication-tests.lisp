@@ -174,6 +174,22 @@
         (setf (aref page 100) 1)
         (rove:ok (equalp fresh (init-insert-heap-page))))))
 
+(rove:deftest oversized-heap-batch-keeps-the-retired-page-and-fsm
+    (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
+           (*heap-fsms* (make-hash-table :test #'eql))
+           (relfilenode 7310)
+           (fsm (make-heap-fsm))
+           (retired (make-page))
+           (tuple (make-page)))
+      (setf (gethash relfilenode *heap-fsms*) fsm)
+      (wal-recycle-retired-dirty-page retired t)
+      (rove:ok (equal "54000"
+                      (handler-case
+                          (heapam-insert-formed-tuples relfilenode (list tuple) 3)
+                        (pg-error (condition) (pg-error-sqlstate condition)))))
+      (rove:ok (eq retired (wal-take-recycled-dirty-page)))
+      (rove:ok (zerop (hash-table-count (heap-fsm-pages fsm))))))
+
 (rove:deftest transaction-admits-only-unborrowed-resident-pages
     (call-with-queued-clog-test
      (lambda ()
