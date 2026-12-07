@@ -3759,6 +3759,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   The larger byte budget raised both wide peaks by 3.4–4.0 MiB.
   All result checks passed. Neither byte budget was adopted. See
   `/var/tmp/pg-lisp-p12-inline-byte-bound.SKrzOd/`.
+  Skipping construction of the returned TID list for generated inline
+  INSERT SELECT preserved stored CTIDs and savepoint entries. The
+  600-row REPL fixture produced three byte-identical heap pages.
+  At 50,000 rows, setup allocated 1.49–1.53 MiB less across all
+  six workloads. Cold images raised peak RSS by about 4 MiB on
+  ASCII127 and bytea127. Eight further cold pairs per case reproduced
+  increases of 5.12 and 5.14 MiB. The mapping snapshots after setup
+  put about 4.1 MiB of the wide increase in anonymous pages and
+  about 1 MiB in saved-core mappings. The prototype was dropped.
+  See `/var/tmp/pg-lisp-p12-no-tids-cold-paired.iRrqur/`,
+  `/var/tmp/pg-lisp-p12-no-tids-cold-recheck.4MroRZ/` and
+  `/var/tmp/pg-lisp-p12-rss-mappings.UfagFz/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.
