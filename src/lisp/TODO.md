@@ -9439,6 +9439,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      Keep incremental index maintenance in the qualification fixture.
      See `/var/tmp/pg-lisp-p13-client-index-population-order.5AYptR/`.
 
+     Ordinary index builds now reuse retired WAL page copies and the
+     per-batch scratch maps across inserted entries. In 18 same-image
+     comparisons per variant, recycling saved about 430 MiB per
+     50,000-row build across all six fixtures. Setup CPU fell
+     8.2–10.9% in five cases and rose 1.6% in the sixth. Peak RSS
+     rose by 0.05–1.66 MiB. A separate maximum-key trial saved
+     about 38 MiB and 13.9–27.5% setup CPU while increasing peak
+     RSS by 4.6–6.7 MiB. The build retains the existing uniqueness
+     scan. All 54 runs passed exact client checks, and all 2,213 Rove
+     tests, index-build contention, uniqueness concurrency and WAL crash recovery passed
+     with recycling compiled in. See
+     `/var/tmp/pg-lisp-p13-deferred-index-max-key-ab.hXJ15O/` and
+     `/var/tmp/pg-lisp-p13-index-build-recycle-verified.lbBvDN/` and
+     `/var/tmp/pg-lisp-p13-index-contention-current.kCa0N3/`.
+
      At `7bcdca655ed`, 48 paired client checks at 50,000 rows
      passed with 64 KiB and 4 MiB work memory. Autovacuum was disabled
      for the test tables. CPU medians were 1.82–3.16× C. Ordered

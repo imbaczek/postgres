@@ -140,14 +140,14 @@ install_output=$(control <<EOF
             (write-string "attempting" out)))
           (funcall *index-build-test-original-writer* writes reads xid)))
 (setf (symbol-function 'condition-wait-with-timeout)
-      (lambda (waitqueue mutex)
+        (lambda (waitqueue mutex &optional deadline)
         (when (and *backend* *index-build-test-writer-xid*
                    (eql mutex *relation-lock-mutex*)
                    (eql (backend-xid *backend*) *index-build-test-writer-xid*))
           (with-open-file (out "$TMP/same-writer-waiting"
                                :direction :output :if-exists :supersede)
             (write-string "waiting" out)))
-        (funcall *index-build-test-original-wait* waitqueue mutex)))
+          (funcall *index-build-test-original-wait* waitqueue mutex deadline)))
 (setf *index-build-test-label* "bulk-build")
 (quit)
 EOF
@@ -344,8 +344,8 @@ echo "$failure_output" | grep -q ':PUBLICATION-ROLLED-BACK' \
 echo "$failure_output" | grep -Eq ';; (read )?error:' \
     && fail "failed index publication inspection failed"
 PUBLICATION_RELFILE=$(cat "$TMP/publication-failure.relfilenode")
-[ -e "$TMP/data/base/$PUBLICATION_RELFILE" ] \
-    || fail "publication rollback removed the relfile before recovery"
+[ ! -e "$TMP/data/base/$PUBLICATION_RELFILE" ] \
+    || fail "publication rollback left the failed index relation file"
 plan=$(run -c 'explain select id from build_failure_a where category = 3')
 plan_contains_indented_node "$plan" "Seq Scan on build_failure_a" \
     || fail "failed index publication remained usable by SELECT"

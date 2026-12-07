@@ -185,7 +185,12 @@ The default horizon includes local activity and physical slots.
 UNIQUE checks only tuples visible to the fresh statement snapshot.  The caller
 holds the table DDL gate, which has drained other writers and maintenance
 before this removal horizon is captured."
-  (let* ((heap-relfilenode (pg-class-relfilenode table))
+  ;; As in INSERT SELECT, reuse retired private pages and WAL batch scratch
+  ;; between rows.
+  (let* ((*wal-dirty-page-recycle-pool*
+           (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
+         (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
+         (heap-relfilenode (pg-class-relfilenode table))
          (index-relfilenode (pg-index-relfilenode idx))
          (columns (pg-class-columns table))
          (snapshot *current-snapshot*)
