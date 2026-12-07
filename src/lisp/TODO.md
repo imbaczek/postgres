@@ -3744,6 +3744,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   0.5–2.4% and wide-row peak RSS rose 1.1 MiB. The ProjectSet
   scratch trial stayed out of production. See
   `/var/tmp/pg-lisp-p12-project-set-scratch.foSTXz/`.
+  The fixed 64-, 128-, and 256-row inline insert batch trial passed
+  all 54 result checks. At 50,000 rows, 256 reduced integer setup
+  CPU by 6.4–10.2%. ASCII127 and bytea127 setup allocated 4.65 and
+  4.70 MiB less, but their setup peak RSS rose 4.93 MiB. The
+  production limit stayed at 64. See
+  `/var/tmp/pg-lisp-p12-inline-batch-size.e4cjIR/`.
+  Charging aligned tuple bytes and line pointers against a one-page
+  budget made the 600-row REPL fixture emit batches of 227, 227
+  and 146 narrow rows and 50 wide rows per batch. A 54-run comparison
+  tested one page and one and a half pages against the 64-row cap.
+  At one page, integer setup CPU fell 2.2–6.7%, but wide inputs
+  allocated about 1.8 MiB more and bytea127 peak RSS rose 3.3 MiB.
+  The larger byte budget raised both wide peaks by 3.4–4.0 MiB.
+  All result checks passed. Neither byte budget was adopted. See
+  `/var/tmp/pg-lisp-p12-inline-byte-bound.SKrzOd/`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.
