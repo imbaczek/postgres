@@ -917,7 +917,7 @@
           (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
           (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
-(rove:deftest delete-inline-batch-rejects-physical-external-attributes
+(rove:deftest delete-batch-collects-claimed-physical-external-attributes
     (call-with-wal-scan-test-files
      nil 0
      (lambda ()
@@ -931,7 +931,8 @@
                                                    :id-width 4 :value-id 1 :relation-id 2))
               (page (page-init))
               (inline (make-htup :block 0 :offnum 1 :infomask 0))
-              (external (make-htup :block 0 :offnum 2 :infomask 0)))
+              (external (make-htup :block 0 :offnum 2 :infomask 0))
+              (absent (make-htup :block 0 :offnum 3)))
          (unwind-protect
               (progn
                 (smgr-create node)
@@ -941,11 +942,18 @@
                                      0 nil)
                 (buf-write node 0 page)
                 (let ((original (buf-read node 0)))
-                  ;; Even if the scan header does not advertise an external
-                  ;; value, the current physical header prevents publication.
-                  (rove:ok (null (heapam-delete-page-candidates node 0 (list inline external) 44 0 :inline-only-p t)))
+                  (multiple-value-bind (accepted pointers)
+                      (heapam-delete-page-candidates node 0 (list inline external absent) 44 0
+                                                     :toast-columns columns)
+                    (rove:ok (null accepted))
+                    (rove:ok (null pointers)))
                   (rove:ok (equalp original (buf-read node 0))))
-                (rove:ok (heapam-delete-page-candidates node 0 (list inline) 44 0 :inline-only-p t)))
+                ;; The scan candidate has no values and no external flag.
+                (multiple-value-bind (accepted pointers)
+                    (heapam-delete-page-candidates node 0 (list inline external) 44 0
+                                                   :toast-columns columns)
+                  (rove:ok accepted)
+                  (rove:ok (equalp pointers (list pointer)))))
            (smgr-close-all))))))
 
 (rove:deftest literal-insert-unique-range-requires-empty-physical-span

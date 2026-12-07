@@ -1178,17 +1178,13 @@ The caller must abort on a missing tuple, including across page boundaries."
    snapshot (and *backend* (backend-xid *backend*))
    (page-u16 page (+ offset +heap-tuple-infomask-off+)) committed-xid-cache))
 
-(defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key inline-only-p)
+(defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns)
   "Delete qualified same-page CANDIDATES in one publication, or return NIL.
 The statement retains the snapshot that protects candidate TIDs from reuse.
 Its writer admission and logical capture decision must precede this call.
-INLINE-ONLY-P rejects the whole batch if any parent still owns external values."
-  ;; Scan headers can avoid a page copy on scalar replay. Recheck accepted
-  ;; candidates against the current physical header under the writer lock.
-  (when (and inline-only-p
-             (some (lambda (tuple) (logtest +heap-hasexternal+ (htup-infomask tuple)))
-                   candidates))
-    (return-from heapam-delete-page-candidates nil))
+When TOAST-COLUMNS is supplied, also return the claimed versions' external pointers.
+Collect them from physical tuples after validating the whole batch. Scan rows
+may omit attributes needed for cleanup, including dropped columns."
   (with-write-lock
     (let ((page (buf-read relfilenode block))
           (items nil)
@@ -1202,16 +1198,24 @@ INLINE-ONLY-P rejects the whole batch if any parent still owns external values."
                       (ereport "XX001" "invalid heap tuple bounds"))
                     ;; Leave conflicts, including an aborted xmax, to the scalar
                     ;; path. No candidate is changed if any one needs rechecking.
-                    (when (and (or (not inline-only-p)
-                                   (not (logtest +heap-hasexternal+
-                                                 (page-u16 page (+ offset +heap-tuple-infomask-off+)))))
-                               (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
+                    (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
                                (not (on-conflict-row-lock-owner relfilenode block offnum xid))
                                (heap-page-item-visible-p page offset *current-snapshot*
                                                          committed-xid-cache))
                       (push (cons offnum offset) items)))
             (return-from heapam-delete-page-candidates nil))))
-      (publish-heap-delete-items relfilenode block page (nreverse items) xid cid))))
+      (setf items (nreverse items))
+      (let ((pointers
+              (when toast-columns
+                (loop for (offnum . offset) in items
+                      when (logtest +heap-hasexternal+
+                                    (page-u16 page (+ offset +heap-tuple-infomask-off+)))
+                        append (let* ((limit (+ offset (nth-value 2 (page-get-lp page offnum))))
+                                      (row (deform-heap-tuple page toast-columns :metadata :none
+                                                                                 :start offset :limit limit)))
+                                 (loop for value across row
+                                       when (heap-external-varlena-p value) collect value))))))
+        (values (publish-heap-delete-items relfilenode block page items xid cid) pointers)))))
 
 (defun heapam-set-ctid-unlocked (relfilenode block offnum ctid-block ctid-offnum)
   (unless (sb-thread:holding-mutex-p *write-lock*)

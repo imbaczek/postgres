@@ -12957,10 +12957,9 @@ Middle int8 DELETE CPU rose 11.0% for a 0.8 MiB peak reduction. The trial
 isolates a GC contribution to the peak, and the CPU cost rules out a
 general default change. See `/var/tmp/pg-lisp-p14-delete-gc-window.e4kJGj/`.
 
-Ordinary DELETE can batch inline rows in a TOAST-capable relation. The
-writer checks the physical external-value flag before publishing the group,
-including on tuples with a dropped attribute. Known external rows go directly
-to scalar DELETE when no earlier batch is pending. At 40,000 network rows,
+The inline-only DELETE milestone batched inline rows in a TOAST-capable
+relation. Its writer checked the physical external-value flag before
+publishing, including on tuples with a dropped attribute. At 40,000 network rows,
 the final cold run reduced DELETE CPU by 79.7–80.7% and allocation by 232–240
 MiB. DELETE peak RSS rose 7.4 MiB for alternating rows and 0.9 MiB for
 middle rows. The final external text and random-bytea controls changed
@@ -12972,6 +12971,23 @@ the matching successor was deleted with its chunks, the nonmatching successor
 survived, and REPEATABLE READ raised 40001. Reports are in
 `/var/tmp/pg-lisp-p14-inline-toast-delete-final.R8if2U/` and
 `/var/tmp/pg-lisp-p14-inline-toast-epq.HB54aZ/`.
+
+The external DELETE path now claims parent tuples by heap page and reads
+TOAST pointers from the validated physical rows. It retains cleanup of
+physically present dropped attributes and replays a rejected parent group
+in scalar scan order. TOAST index lock acquisitions cover an estimated
+64 chunks, with oversized values handled individually. In the 108-run cold
+comparison, DELETE CPU fell 20.8–22.7% on external text, 15.2–18.3% on
+random bytea, and 17.8–18.3% on repeated bytea. Allocation fell 103–106 MiB.
+DELETE peak RSS fell 8.5–9.1 MiB for random bytea and 3.2–12.4 MiB for
+repeated bytea, and rose 0.9–6.6 MiB for text. Live checks covered older
+snapshots, dropped-column pointers, savepoint rollback, restart, and
+READ COMMITTED and REPEATABLE READ successor rechecks. Network and inline
+controls kept the same allocation, with DELETE CPU changes from −1.1% to
++5.5%. All 108 runs checked survivors, matched paired Lisp WAL volume,
+and wrote zero WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-accepted-parent-toast-cold.KPSuS7/` and
+`/var/tmp/pg-lisp-p14-accepted-parent-toast-budget.98Upua/`.
 
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.

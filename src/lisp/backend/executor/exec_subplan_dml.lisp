@@ -1473,21 +1473,26 @@ On success also return its last required zero-based column, or -1 for none."
         (presence nil)
         (size 0)
         (deleted 0)
-        (cid (backend-command-id *backend*)))
+        (cid (backend-command-id *backend*))
+        (toast-columns (when toast-demand (pg-class-columns table))))
     (flet ((flush ()
              (when candidates
                (check-for-interrupts)
                (setf candidates (nreverse candidates)
                      candidate-origins (nreverse candidate-origins))
                (detach-select-index-scans)
-               (if (heapam-delete-page-candidates relfilenode block candidates xid cid
-                                                  :inline-only-p (not (null toast-demand)))
-                   (incf deleted size)
-                   (let ((*query-row-presence* presence))
-                     (loop for candidate in candidates
-                           for origins in candidate-origins
-                           do (let ((*query-row-origins* origins))
-                                (funcall scalar candidate #() nil nil)))))
+               (multiple-value-bind (accepted pointers)
+                   (heapam-delete-page-candidates relfilenode block candidates xid cid
+                                                  :toast-columns toast-columns)
+                 (if accepted
+                     (progn
+                       (when pointers (delete-batched-toast-pointers table pointers xid cid))
+                       (incf deleted size))
+                     (let ((*query-row-presence* presence))
+                       (loop for candidate in candidates
+                             for origins in candidate-origins
+                             do (let ((*query-row-origins* origins))
+                                  (funcall scalar candidate #() nil nil))))))
                (setf candidates nil candidate-origins nil size 0))))
       (stream-joined-dml-candidates
        prepared table
@@ -1496,16 +1501,11 @@ On success also return its last required zero-based column, or -1 for none."
          (let ((candidate-block (htup-block candidate)))
            (when (or (= size 64) (not (eql block candidate-block)))
              (flush))
-           ;; Preserve scan order if earlier candidates still need to publish.
-           (if (and toast-demand (null candidates)
-                    (logtest +heap-hasexternal+ (htup-infomask candidate)))
-               (funcall scalar candidate #() nil nil)
-               (progn
-                 (setf block candidate-block
-                       presence *query-row-presence*)
-                 (incf size)
-                 (push candidate candidates)
-                 (push *query-row-origins* candidate-origins))))
+           (setf block candidate-block
+                 presence *query-row-presence*)
+           (incf size)
+           (push candidate candidates)
+           (push *query-row-origins* candidate-origins))
          nil)
        toast-demand
        (when (< (1+ last-slot) (length (pg-class-columns table)))

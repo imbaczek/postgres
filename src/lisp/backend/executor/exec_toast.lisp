@@ -142,22 +142,48 @@ row can carry a physical datum across a concurrent-update recheck."
                        (aref source (1- slot))))))
         result))))
 
+(defun delete-toast-pointers (table pointers xid cid)
+  "Delete external values from versions already claimed by this transaction.
+Detach scan leases before acquiring the TOAST index lock and the write lock."
+  (when pointers
+    (let ((toast (pg-class-toast table)))
+      (unless toast
+        (ereport "XX001" "external value has no owning TOAST relation"))
+      (detach-select-index-scans)
+      (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
+        (with-write-lock
+          (ensure-current-table table)
+          (dolist (pointer pointers)
+            (toast-delete-value-unlocked toast pointer xid cid)))))))
+
+(defconstant +toast-delete-batch-chunks+ 64
+  "Estimated chunk budget per TOAST lock acquisition during batched DELETE.")
+
+(defun delete-batched-toast-pointers (table pointers xid cid)
+  "Share a TOAST index lock over a bounded chunk budget.
+Raw size bounds stored size. Give a value above the budget its own lock
+acquisition, as scalar deletion does."
+  (let ((pending nil)
+        (chunks 0))
+    (flet ((flush ()
+             (when pending
+               (check-for-interrupts)
+               (delete-toast-pointers table (nreverse pending) xid cid)
+               (setf pending nil chunks 0))))
+      (dolist (pointer pointers)
+        (let ((estimated-chunks (ceiling (heap-external-varlena-raw-size pointer) +toast-oid-chunk-size+)))
+          (when (> (+ estimated-chunks chunks) +toast-delete-batch-chunks+)
+            (flush))
+          (push pointer pending)
+          (incf chunks estimated-chunks)))
+      (flush))))
+
 (defun delete-tuple-toast-values (table tuple xid cid &optional reuse)
   "Mark the physical external attributes of a claimed parent tuple deleted.
-TUPLE must still contain its physical pointers: materialization replaces them
-with SQL values. Detach scan leases before taking the TOAST index lock, and take
-that lock before the write lock. The transaction must abort on partial failure."
+TUPLE must still contain its physical pointers, since materialization replaces
+them with SQL values. The transaction must abort on partial failure."
   (let ((pointers (loop for pointer across (htup-values tuple) for i from 0
                         when (and (heap-external-varlena-p pointer)
                                   (not (and reuse (aref reuse i))))
                           collect pointer)))
-    (when (plusp (length pointers))
-      (let ((toast (pg-class-toast table)))
-        (unless toast
-          (ereport "XX001" "external value has no owning TOAST relation"))
-        (detach-select-index-scans)
-        (with-btree-relation-locks ((list (pg-toast-index-relfilenode toast)))
-          (with-write-lock
-            (ensure-current-table table)
-            (loop for pointer in pointers
-                  do (toast-delete-value-unlocked toast pointer xid cid))))))))
+    (delete-toast-pointers table pointers xid cid)))
