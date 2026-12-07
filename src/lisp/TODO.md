@@ -13163,6 +13163,19 @@ clean-cache admission on a clean miss. See
 `/var/tmp/pg-lisp-p14-index-literal-branch-read-count.2NlaNh/`, and
 `/var/tmp/pg-lisp-p14-index-literal-branch-read-count.MKEysG/`.
 
+The shipped literal INSERT path keeps one lazy spill buffer per index.
+Clean misses still use ordinary cache admission, even after a spill
+buffer has been allocated. A spill buffer is reused only while its
+validated page still matches the current WAL reference and page key.
+In 30 cold pairs, the four indexed forced-spill workloads used 11–15%
+less INSERT CPU, allocated 36–273 MiB less and peaked 1.8–10.4 MiB
+lower. Default-cache allocation changed by less than 0.1 MiB. First
+FREEZE WAL matched in every pair and repeat FREEZE wrote zero WAL.
+A live 6,000-row run used 23 physical branch spill reads and verified
+both indexes before and after immediate restart. See
+`/var/tmp/pg-lisp-p14-index-literal-spill-saved-ab.KawHj1/` and
+`/var/tmp/pg-lisp-p14-index-literal-spill-production-live.nXkEDC/`.
+
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture
 confirmed WAL spill, visibility to an older snapshot, index and

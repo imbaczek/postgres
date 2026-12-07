@@ -1095,6 +1095,7 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
          (width (length columns))
          (keep-values-p (or retain-values-p indexes))
          (values-buffer (unless keep-values-p (make-array width)))
+         (branch-scratches (loop repeat (length indexes) collect (make-buf-spill-read-cache :spill-only-p t)))
          (layout-scratch (unless retain-values-p
                            (cons (make-array width) (make-array width)))))
     (loop while rows
@@ -1107,7 +1108,8 @@ After an indexed chunk falls back, leave the rest of the statement to SCALAR."
                                while row collect row)
           for tids = (when (= (length prepared) (length chunk))
                        (if indexes
-                           (publish-indexed-insert-batch table relfilenode xid indexes prepared :inline-toast-p t)
+                           (publish-indexed-insert-batch table relfilenode xid indexes prepared
+                                                         :branch-scratches branch-scratches :inline-toast-p t)
                            (publish-inline-heap-insert-batch
                             table relfilenode xid
                             (if retain-values-p (mapcar #'second prepared) prepared))))

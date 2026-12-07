@@ -238,11 +238,15 @@ the accounting entry; interrupts and deadlines cannot strand that entry."
                   page)
               nil t))))
 
-(defstruct buf-spill-read-cache
-  "An immutable spilled page retained in private scratch.
-The reference is valid only until the next acquire using this cache."
-  (page (make-page) :read-only t)
-  reference)
+(defstruct (buf-spill-read-cache
+            (:constructor make-buf-spill-read-cache
+                (&key spill-only-p (page (unless spill-only-p (make-page))) reference)))
+  "Keep one validated spilled page until the next acquire with this cache.
+SPILL-ONLY-P defers page allocation until a spill read and lets clean reads
+use the usual storage cache admission policy."
+  page
+  reference
+  (spill-only-p nil :read-only t))
 
 (defun buf-acquire-read-page (handle relfilenode block &optional (fork :main) scratch)
   "Fill an empty, already owned HANDLE and return the page for read-only use.
@@ -253,10 +257,13 @@ dirty pages can be borrowed under the WAL lock; scratch and compatibility
 entries use owned reads.  When the borrow budget is full, return an owned
 copy instead. SCRATCH may receive a spilled page or a clean cache miss.
 It can be a private page or a BUF-SPILL-READ-CACHE that owns one.
+A spill-only cache leaves clean misses to ordinary cache admission.
 Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
   (assert (null (buf-page-handle-page handle)))
   (let* ((cache (and scratch (buf-spill-read-cache-p scratch) scratch))
+         (spill-only-p (and cache (buf-spill-read-cache-spill-only-p cache)))
          (scratch (if cache (buf-spill-read-cache-page cache) scratch))
+         (clean-scratch (unless spill-only-p scratch))
          (cached-reference (when cache
                              (shiftf (buf-spill-read-cache-reference cache) nil)))
          (spill-reference nil)
@@ -264,7 +271,7 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
     (multiple-value-bind (page copy-p validated-p)
         (cond
           (replacement (replacement-read-page replacement block))
-          ((not *wal-ready*) (buf-read-clean-page handle relfilenode block fork scratch))
+          ((not *wal-ready*) (buf-read-clean-page handle relfilenode block fork clean-scratch))
           (t
            (with-wal-page-state-lock
              (let* ((key (wal-page-key relfilenode block fork))
@@ -279,6 +286,9 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
                         (copy-seq resident))))
                  ((wal-dirty-reference-p reference)
                   (setf spill-reference reference)
+                  (when (and spill-only-p (null scratch))
+                    (setf scratch (make-page)
+                          (buf-spill-read-cache-page cache) scratch))
                   (if (and (eq reference cached-reference)
                            (equal key (wal-dirty-reference-key reference)))
                       scratch
@@ -287,7 +297,7 @@ Release HANDLE before reusing SCRATCH. Acquisition holds no lock across use."
                                                      (= (length scratch) +blcksz+)
                                                      scratch))))
                  (reference (values reference t))
-                 (t (buf-read-clean-page handle relfilenode block fork scratch)))))))
+                 (t (buf-read-clean-page handle relfilenode block fork clean-scratch)))))))
       (setf page (if copy-p (copy-seq page) page)
             (buf-page-handle-page handle) page)
       (prog1 (if validated-p page (buf-verify-page page relfilenode block fork))

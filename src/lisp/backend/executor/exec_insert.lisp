@@ -224,10 +224,11 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
                (make-btree-scan-bound :prefix last)))))))
 
 
-(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch inline-toast-p)
+(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p)
   "Publish a heap batch and its index entries in input order under the writer locks.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
+BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
 The range check runs before any write. The scalar replay may wait only after
 the locks held here have been released."
   (let ((keys (prepare-insert-batch-index-keys table indexes prepared))
@@ -246,7 +247,9 @@ the locks held here have been released."
               (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
                 (loop for (block . offset) in tids for row-keys in keys
                       do (loop for index in indexes for (key) in row-keys
-                               do (btree-insert-unlocked (pg-index-relfilenode index) key block offset nil branch-scratch)))
+                               for scratches = branch-scratches then (cdr scratches)
+                               do (btree-insert-unlocked (pg-index-relfilenode index) key block offset nil
+                                                         (or (car scratches) branch-scratch))))
                 tids))))))))
 
 (defun exec-insert (stream ast)
