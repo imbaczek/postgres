@@ -9463,6 +9463,20 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      trial stayed out of production. See
      `/var/tmp/pg-lisp-p13-recycled-index-max-key-ab.IR7qGT/`.
 
+     Inlining the canonical heap-row layout guard in a matched
+     same-image trial passed 30 exact client pairs. Median client
+     CPU changed by −1.9% to +1.8% with flat allocation. The guard
+     remains a separate call. See
+     `/var/tmp/pg-lisp-p13-inline-canonical-row-gate.Nj4Rts/`.
+
+     At `078a314dae7`, the five default client workloads passed 50
+     cold pairs against C at 64 KiB and 4 MiB. Indexed ordered bytea
+     used 3.10× and 3.12× C CPU. The other eight medians met the
+     CPU target at 1.89–3.00×. Only the two ASCII127 groups met the
+     peak RSS target, at 2.90–2.91×. All other groups exceeded their
+     workload's 3× RSS ceiling during setup. See
+     `/var/tmp/pg-lisp-p13-index-recycle-client-qualification.XdLsud/`.
+
      At `7bcdca655ed`, 48 paired client checks at 50,000 rows
      passed with 64 KiB and 4 MiB work memory. Autovacuum was disabled
      for the test tables. CPU medians were 1.82–3.16× C. Ordered
