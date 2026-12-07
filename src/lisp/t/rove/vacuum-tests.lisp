@@ -1005,12 +1005,15 @@
               (index (make-pg-index :relfilenode node :unique-p t)))
          (labels ((key (value) (encode-index-key (list value) '(:int8)))
                   (empty-p (&rest values)
-                    (literal-insert-unique-range-empty-p
-                     index 0
-                     (loop for value in values
-                           collect (list (cons (key value)
-                                               (index-key-requires-uniqueness-check-p index
-                                                                                      (list value))))))))
+                    ;; The preceding index's keys would make this check fail.
+                    (let ((index-values (loop for value in values append (list 10 value))))
+                      (literal-insert-unique-range-empty-p
+                       index 1 2
+                       (map 'simple-vector #'key index-values)
+                       (map 'simple-bit-vector
+                            (lambda (value)
+                              (if (index-key-requires-uniqueness-check-p index (list value)) 1 0))
+                            index-values)))))
            (unwind-protect
                 (progn
                   (btree-init node)
