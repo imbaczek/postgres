@@ -138,6 +138,23 @@ test_debug_setup() {
 test_debug_start_server() {
     TEST_DEBUG_START_LOG=$1
     shift
+    TEST_DEBUG_START_DATA=
+    TEST_DEBUG_EXPECT_DATA=0
+    for TEST_DEBUG_ARG do
+        if [ "$TEST_DEBUG_EXPECT_DATA" = 1 ]; then
+            TEST_DEBUG_START_DATA=$TEST_DEBUG_ARG
+            TEST_DEBUG_EXPECT_DATA=0
+        else
+            case "$TEST_DEBUG_ARG" in
+                -D|--pgdata) TEST_DEBUG_EXPECT_DATA=1 ;;
+                -D?*) TEST_DEBUG_START_DATA=${TEST_DEBUG_ARG#-D} ;;
+                --pgdata=*) TEST_DEBUG_START_DATA=${TEST_DEBUG_ARG#*=} ;;
+            esac
+        fi
+    done
+    # A fixture can put its database and log on different devices.
+    test_require_disk_space "$TEST_DEBUG_START_LOG" \
+        "${TEST_DEBUG_START_DATA:-${PGDATA:-./pgdata}}" || return
     if [ "$TEST_DEBUG_ON_FAILURE" = 1 ]; then
         "$BASE/pg-lisp.sh" "$@" --swank-port "$TEST_DEBUG_SWANK_PORT" \
             >> "$TEST_DEBUG_START_LOG" 2>&1 &
