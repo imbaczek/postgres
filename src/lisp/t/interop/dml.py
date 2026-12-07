@@ -37,6 +37,14 @@ CASES = [
     "CREATE UNIQUE INDEX dml_adoption_collision_id_not_null ON dml_adoption_collision(id)",
     "ALTER TABLE dml_adoption_collision ADD PRIMARY KEY USING INDEX dml_adoption_collision_id_not_null",
     "INSERT INTO dml_adoption_collision VALUES(NULL)",
+    "ALTER TABLE dml_adoption_collision ADD PRIMARY KEY USING INDEX dml_adoption_collision_id_not_null",
+    "CREATE TABLE dml_adoption_name_taken(i int)",
+    "ALTER TABLE dml_adoption_collision ADD CONSTRAINT dml_adoption_name_taken "
+    "PRIMARY KEY USING INDEX dml_adoption_collision_id_not_null",
+    "ALTER TABLE dml_adoption_collision ADD CONSTRAINT dml_adoption_unused_name "
+    "PRIMARY KEY USING INDEX dml_adoption_collision_id_not_null",
+    "SELECT to_regclass('dml_adoption_unused_name')",
+    "INSERT INTO dml_adoption_collision VALUES(NULL)",
     "DROP INDEX dml_adoption_collision_id_not_null",
     "CREATE TABLE dml_duplicate_implicit(a int,b int, CONSTRAINT dml_dup UNIQUE(a), CONSTRAINT dml_dup UNIQUE(b))",
     "BEGIN",

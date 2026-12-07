@@ -33,9 +33,7 @@
                    (pg-class-name table)))
         (when (pg-index-nulls-not-distinct-p idx)
           (ereport "42P16"
-                   "primary keys cannot use NULLS NOT DISTINCT indexes"))
-        (check-not-null-existing table (pg-index-columns idx)
-                                 (getf ast :constraint-name)))
+                   "primary keys cannot use NULLS NOT DISTINCT indexes")))
       (let* ((new-name (or (getf ast :constraint-name)
                            (pg-index-name idx))))
         (unless (string= new-name (pg-index-name idx))
@@ -48,6 +46,8 @@
           (when (table-constraint-name-used-p table new-name db)
             (ereport "23505" "constraint ~s already exists" new-name))
           (when primary
+            ;; PostgreSQL validates existing rows after the catalog name checks.
+            (check-not-null-existing table (pg-index-columns idx) nil)
             (setf (pg-index-primary-p idx) t))
           (setf (pg-index-constraint-p idx) t
                 (pg-index-constraint-oid idx) (allocate-oid))
