@@ -721,11 +721,13 @@ XID lock.  Relation waiters are notified after the registrations are removed."
 
 (defun on-conflict-row-lock-owner (relfilenode block offnum xid)
   (sb-thread:with-mutex (*on-conflict-row-lock-mutex*)
-    (let* ((key (list relfilenode block offnum))
-           (owner (gethash key *on-conflict-row-locks*)))
-      (when (and owner (/= owner xid))
-        (if (xid-active-p owner) owner
-            (progn (remhash key *on-conflict-row-locks*) nil))))))
+    (unless (zerop (hash-table-count *on-conflict-row-locks*))
+      (let ((key (list relfilenode block offnum)))
+        (declare (dynamic-extent key))
+        (let ((owner (gethash key *on-conflict-row-locks*)))
+          (when (and owner (/= owner xid))
+            (if (xid-active-p owner) owner
+                (progn (remhash key *on-conflict-row-locks*) nil))))))))
 
 (defun claim-on-conflict-row-lock (relfilenode block offnum xid)
   ;; Return an active owner to wait for, or record ownership until XID release.

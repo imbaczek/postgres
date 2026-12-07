@@ -15037,6 +15037,35 @@ segment. The trial stayed out of production. See
     The alternating CPU spike did not recur. See
     `/var/tmp/pg-lisp-p14-toast-prefix-key-combined.MJ05Ne/` and
     `/var/tmp/pg-lisp-p14-toast-final-ascii-recheck.qUjCVY/`.
+    A fresh exact-commit qualification at `4bb8e9704b2` passed all 42
+    cold C pairs over 14 groups. The runner verified live rows and
+    indexed ASCII payloads. All 42 Lisp repeat FREEZE passes wrote
+    zero WAL. Median combined FREEZE and CHECKPOINT cluster CPU was
+    1.96–3.90× C and median peak RSS was 0.88–3.99× C. Nine groups
+    met the CPU target, six met the RSS target, and five met both.
+    In the narrow integer and unindexed ASCII groups, median peak
+    RSS was already 106.6–107.3 MiB after INSERT and 110.3–117.4 MiB
+    after DELETE. Later maintenance raised those medians by at most
+    4.3 MiB, so reducing the maintenance peak alone cannot meet the
+    narrow workload RSS target. See
+    `/var/tmp/pg-lisp-p14-show-all-commit-current-qualification.ZoKgyS/`.
+    A same-image screen moved conflict row-lock lookup keys off the heap
+    and skipped key construction when the lock map was empty. Across
+    15 alternating pairs, DELETE allocated 1.83–1.85 MiB less in every
+    int4, int8, network and indexed or unindexed ASCII127 group. DELETE
+    CPU ranged from −8.4% to +5.8%, with peak RSS changes from
+    −7.18 to +1.57 MiB. All survivor checks passed and all 30 Lisp
+    repeat FREEZE passes wrote zero WAL. CPU and RSS did not improve
+    uniformly. See
+    `/var/tmp/pg-lisp-p14-delete-row-lock-allocation-ab.DC4OLb/`.
+    A second same-image run used five pairs for each of four middle
+    layouts. DELETE saved 1.80–1.85 MiB on int4, int8 and indexed
+    ASCII127 and 0.56 MiB on external text. Median DELETE CPU changed
+    by −8.2%, −1.6%, −1.8% and +2.8% respectively. The three
+    narrow workloads also reduced peak RSS through CHECKPOINT by
+    0.17–7.27 MiB, while external text rose 0.24 MiB. All 40
+    repeat FREEZE passes wrote zero WAL. See
+    `/var/tmp/pg-lisp-p14-delete-row-lock-middle-ab.bbO82F/`.
    A REPL comparison of WAL page-cache lookups matched the current
    key results with zero allocation for packed integer keys on
    typical relation numbers. Preserving the existing key shape and
