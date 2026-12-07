@@ -3062,6 +3062,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   The overlapping in-memory spool accounts for a bounded part
   of setup residency. See
   `/var/tmp/pg-lisp-p12-wal-seal-owner-census.T78XJS/`.
+  Compact bindings reused the typed template and paired it
+  with the live lexical variable. In a balanced 35-trio run,
+  this saved 1.22 MiB in each narrow integer loop and 10.40 MiB
+  in the expression-heavy loop. Paired peak RSS fell about
+  0.2 MiB in those cases. The expression-heavy loop used 4.2%
+  more CPU. Reusing the scalar evaluator instead of the vector
+  kept the allocation savings and showed a similar CPU increase.
+  A scalar closure retained allocation within 0.03 MiB of
+  baseline across the seven holdouts. Its median paired CPU
+  changes on int4, int8 and the expression-heavy loop were
+  −3.6%, −0.2% and −1.1%, with at most 0.33 MiB less peak RSS.
+  The trials passed exact-result checks and the compact scalar
+  image passed all 2,207 Rove tests and 189 client scenarios on
+  each engine. None of the variants improved peak RSS materially
+  across the holdouts, so the existing evaluator was retained.
+  See `/var/tmp/pg-lisp-p12-compact-bound-expressions-balanced.PoNbFE/`,
+  `/var/tmp/pg-lisp-p12-scalar-bound-expressions.DzhRrT/`, and
+  `/var/tmp/pg-lisp-p12-scalar-closure-comparison.tELTKa/`.
   At `f9510c1a39f`, the RAM-disk 22-case routine matrix passed five
   samples per engine per case with exact binary rows. All 22 cases met
   the CPU target at 1.75–2.87× C. The previous cold CPU outliers, the
