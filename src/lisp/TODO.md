@@ -13905,11 +13905,20 @@ See `/var/tmp/pg-lisp-p14-current-positional-io-ab.RRHJho/`,
 An isolated C write probe compared contiguous 16-page assembly with
 gathering prefix, zero-fill and suffix spans via pwritev. Exact readback
 passed. Median disk CPU fell by 8–19% across the four gap sizes, with
-single-digit millisecond savings per 256 MiB in most cases. The live
-Lisp prototype timed out on its first control request and yielded no
-application comparison. See
-`/var/tmp/pg-lisp-p14-compact-write-syscall-screen.Zt8kd6/` and
-`/var/tmp/pg-lisp-p14-compact-gather-live-ab.FWOZRC/`.
+single-digit millisecond savings per 256 MiB in most cases. See
+`/var/tmp/pg-lisp-p14-compact-write-syscall-screen.Zt8kd6/`.
+
+The live Lisp prototype completed 12 same-image tmpfs pairs with
+positional I/O enabled in both arms. The trial gathered writes in
+every layout, from 19 batches on middle-delete external text to
+1,536 on alternating external text. All pairs passed survivor and
+index checks, matched first-pass WAL volume and wrote zero WAL on
+repeat FREEZE. Combined FREEZE and CHECKPOINT CPU fell 4.6% on
+alternating external text, rose 11.3% on middle external text and
+rose 0.6–4.7% on random bytea. Indexed holdouts moved in both
+directions. Alternating external text allocated 3.38 MiB more.
+The prototype stayed out of production. See
+`/var/tmp/pg-lisp-p14-compact-gather-live-ab.ZllSZs/`.
 
 The retired-buffer heap extension build passed all 14 paired VACUUM
 layouts with survivor and index checks. Every Lisp repeat FREEZE wrote
