@@ -13910,6 +13910,16 @@ ASCII127 was faster during FREEZE plus CHECKPOINT, but the preceding
 collection cost more than it saved. The GC was a diagnostic only.
 See `/var/tmp/pg-lisp-p14-current-before-freeze-gc.WNN8LG/`.
 
+A ten-layout allocation census charged the whole WAL page-record
+reader in location-collecting mode. That mode accounted for at
+most 3.52 MiB and 4.84% of first-FREEZE allocation per layout.
+The indexed int4, int8 and ASCII127 layouts used 0.18–0.64 MiB in
+that mode. These numbers include validation and scratch allocation,
+so they bound the savings from changing the location representation.
+All ten runs passed survivor and index checks and wrote zero WAL
+on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-wal-locations-allocation.NMf20H/`.
+
 A B-tree cleanup trial probed the block-keyed dead-TID store using
 the decoded block and offset directly. The flat-store path retained
 its packed key. Four focused leaf tests passed. Rebuilt leaf bytes
