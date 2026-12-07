@@ -8962,6 +8962,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   reloptions reload, and standby restart and promotion passed.
   The segmented and unsigned-index VACUUM comparisons passed.
   See `/var/tmp/pg-lisp-p13-composite-commit-local-ci.dzCwsm/`.
+  The same pinned-cache workflow passed at `445e54137a2` after
+  the INSERT key layout change, including the psql 16 and 20
+  comparisons and all restart, recovery and VACUUM checks.
+  The segmented comparison log recorded no errors and the
+  workflow removed its tmpfs checkout data. See
+  `/var/tmp/pg-lisp-p13-compact-keys-local-ci.u1ZWzM/`.
   The saved image with the P14 DELETE and visibility-map changes passed
   required local parity again. Each engine passed 189 psql 20devel matrix
   scenarios, and 182 psql 16.15 matrix scenarios plus seven matching
@@ -15218,6 +15224,17 @@ segment. The trial stayed out of production. See
    CPU target. The int4 and int8 groups met the CPU target in
    both layouts. See
    `/var/tmp/pg-lisp-p14-compact-key-commit-c.hQWFer/`.
+   The seal census covered both delete layouts on 24,000-row
+   external text and bytea and 80,000-row indexed ASCII127, int4,
+   and int8. All ten survivor checks passed and all ten repeat
+   freezes wrote zero WAL. All 368 measured seals used in-memory
+   event spools, with no dirty-page spill or WAL-backed receipts.
+   The largest individual spool was 3.01 MiB and the largest
+   concurrent dirty set was 385 pages. Alternating external
+   text accumulated 87.49 MiB across 69 spools and indexed
+   ASCII127 accumulated 13.71 MiB across 11. Spool file writes
+   cannot account for the extra write traffic in these runs.
+   See `/var/tmp/pg-lisp-p14-wal-seal-owner-census-fixed.Rds5tP/`.
    A current-image phase profile matched 24 controlled tmpfs pairs
    at 6,000 rows. First-pass WAL was identical, every survivor check
    passed, and all 48 repeat freezes wrote zero WAL. For int4,
