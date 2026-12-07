@@ -13066,6 +13066,51 @@ Scheduler, mandatory freeze, reloptions reload, spill restart and
 promotion, and paired external FREEZE also passed. See
 `/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-saved-ab.5EeHYF/` and
 `/var/tmp/pg-lisp-p14-toast-verified-heap-reuse-qualification.014Bh4/`.
+Another 42 cold pairs against C passed the survivor and index checks
+and wrote zero WAL on Lisp repeat FREEZE. Combined FREEZE and
+CHECKPOINT medians used 1.94–3.99× C CPU and 0.88–3.93× C peak RSS.
+Four of fourteen groups met both 3× targets. Measured separately,
+external DELETE used 14.7–18.9× C CPU for text and 6.1–6.9× for
+random bytea. See
+`/var/tmp/pg-lisp-p14-current-after-toast-heap-reuse-c.SPtynP/`.
+
+A follow-up uses the existing locked prefix workspace to retain
+the index root and level after the first successful metadata read.
+In a live DELETE of 1,536 external values, metadata reads fell
+from 1,536 to 59 and index extent checks fell from 3,072 to 118.
+Both runs recorded 2,943 certified page hits. The forced-spill
+test passed rollback, an older snapshot, immediate restart and
+FREEZE. All 2,184 Rove tests passed, and a fresh workspace kept
+the existing missing-index and invalid-pointer diagnostics.
+See `/var/tmp/pg-lisp-p14-toast-prefix-meta-baseline-counts.eFkwgX/`
+and `/var/tmp/pg-lisp-p14-toast-prefix-meta-counts.EwUMaE/`.
+The 24 saved-image pairs confirmed about 2.2–2.3 MiB less
+external DELETE allocation. External CPU changed by −9.7% to
++4.5% and peak RSS by −6.2 to +2.5 MiB. The cache stayed out of
+production because the CPU and RSS gains did not hold across
+layouts. See `/var/tmp/pg-lisp-p14-toast-prefix-meta-saved-ab.OUGj1k/`.
+
+A current INSERT profile attributed 67% of sampled allocation to
+B-tree insertion for both multi-index integer cases, 42% for
+indexed ASCII127 and 23% for network rows. Reusing an owned buffer
+for home-page reads passed direct success, EOF and validation-error
+checks, but changed INSERT allocation by under 0.4 MiB across the
+16-pair workload screen. It stayed experimental. Caching one
+validated leaf per index inside an uninterrupted literal-batch
+writer scope gave small mixed CPU changes in ten pairs. A second
+ten-pair trial retained every verified leaf touched by the batch.
+It saved about 6% and 4% INSERT CPU for int4 and int8 but added
+about 4.6 MiB of allocation to each, with mixed peak RSS. The trials
+matched all first FREEZE WAL counts and wrote zero WAL on repeat
+FREEZE. An independent 18,000-case page check matched the original
+insert bytes. A forced-spill fixture reused 32,957 of 37,891 leaf
+shape checks, with all three indexes exact after immediate restart.
+The validation caches stayed out of production. See
+`/var/tmp/pg-lisp-p14-current-insert-phase-profile.x6Vu5W/`,
+`/var/tmp/pg-lisp-p14-home-owned-read-reuse-ab.mu13Ck/`,
+`/var/tmp/pg-lisp-p14-index-leaf-validation-cache-ab.UiOirp/`,
+`/var/tmp/pg-lisp-p14-index-leaf-validation-set-ab.ivN0Lh/`, and
+`/var/tmp/pg-lisp-p14-index-leaf-validation-set-live.2aTKml/`.
 The saved image recorded 2,943 certified page hits in a mixed
 inline and external DELETE before savepoint rollback. The fixture
 confirmed WAL spill, visibility to an older snapshot, index and
