@@ -683,7 +683,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
            (call-with-admitted-select-plan
             plan
             (lambda (relations)
-              (map-query-plan-rows plan relations (lambda (result) (receive-row (car result))))))))
+              (map-query-plan-rows plan relations #'receive-row :borrow-row-values-p t)))))
         (executor
          (unless (getf query :returning)
            (ereport "42601" "~a query does not return tuples" (symbol-name type)))

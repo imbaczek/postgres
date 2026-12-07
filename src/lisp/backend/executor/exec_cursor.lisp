@@ -1512,7 +1512,7 @@ separate projection. Closing the result closes the sort and its source."
               (project-physical-row row (second node) nil nil)
             (values (car projected) t origins)))))))
 
-(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot)
+(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot borrow-row-values-p)
   ;; Restore the plan's TOAST demand and instrumentation context for each pull;
   ;; the caller owns the returned iterator and closes it when the plan ends.
   (multiple-value-bind (demand slice-plan)
@@ -1523,9 +1523,19 @@ separate projection. Closing the result closes the sort and its source."
            (*cte-active-plan* plan)
            (*select-terminal-sort-node* (and projected-only-p (query-plan-physical plan)))
            (node (query-plan-physical plan))
-           (input (if terminal-column-slot
-                      (make-terminal-wire-column-iterator node relations terminal-column-slot)
-                      (make-physical-plan-iterator node relations))))
+           (identity-input (and borrow-row-values-p
+                                (not terminal-column-slot)
+                                (not *datum-origin-capture*)
+                                (not *query-plan-instrumentation-p*)
+                                (not *query-sort-project*)
+                                (identity-projection-input node relations)))
+           (unwrap-p (and borrow-row-values-p (not (or identity-input terminal-column-slot))))
+           (input (cond (identity-input
+                         (make-reusable-identity-scan-iterator
+                          identity-input relations (cons (make-array (length (second node))) nil)))
+                        (terminal-column-slot
+                         (make-terminal-wire-column-iterator node relations terminal-column-slot))
+                        (t (make-physical-plan-iterator node relations)))))
       (make-sql-iterator
        (lambda ()
          (let ((*select-toast-demand* demand)
@@ -1536,11 +1546,14 @@ separate projection. Closing the result closes the sort and its source."
            (multiple-value-bind (row present origins toast-context presence)
                (sql-iterator-next-after-poll input)
              (declare (ignore toast-context))
-             (values row present origins nil presence))))
+             (values (if (and unwrap-p present) (car row) row)
+                     present origins nil presence))))
        (lambda () (close-sql-iterator input))))))
 
-(defun map-query-plan-rows (plan relations function &key projected-only-p)
-  "Consume a plan in the current statement domain, closing it even on early stop."
+(defun map-query-plan-rows (plan relations function &key projected-only-p borrow-row-values-p)
+  "Consume a plan in the current statement domain, closing it even on early stop.
+With BORROW-ROW-VALUES-P, FUNCTION receives a read-only projected vector
+that can be reused on the next pull. Copy any values retained after the callback."
   (let* ((root-p (not *subquery-execution-active-p*))
          (*subquery-result-cache* (if root-p (make-hash-table :test #'eq) *subquery-result-cache*))
          (*subquery-registered-relations* (if root-p relations *subquery-registered-relations*))
@@ -1561,10 +1574,9 @@ separate projection. Closing the result closes the sort and its source."
          (call-with-select-index-lease-domain
           (query-plan-index-relfilenodes plan relations)
           (lambda ()
-            (let ((iterator (if projected-only-p
-                                (make-resumable-query-plan-iterator
-                                 plan relations :projected-only-p t)
-                                (make-resumable-query-plan-iterator plan relations))))
+            (let ((iterator (make-resumable-query-plan-iterator
+                             plan relations :projected-only-p projected-only-p
+                             :borrow-row-values-p borrow-row-values-p)))
               (unwind-protect
                    (map-sql-iterator
                     iterator
@@ -1674,7 +1686,7 @@ separate projection. Closing the result closes the sort and its source."
                                  ((and raw-input key-slot)
                                   (make-count-join-probe-iterator raw-input relations key-slot))
                                  ((and raw-input scratch)
-                                  (make-top-n-identity-scan-iterator raw-input relations scratch))
+                                  (make-reusable-identity-scan-iterator raw-input relations scratch))
                                  (routine-call (make-materialized-routine-scan routine-call))
                                  (t (make-physical-plan-iterator
                                      (or raw-input (fourth node)) relations))))
@@ -1694,8 +1706,8 @@ separate projection. Closing the result closes the sort and its source."
                         (lambda () (close-input owned))))))
           (unless iterator (close-input input)))))))
 
-(defun make-top-n-identity-scan-iterator (node relations scratch)
-  "Pass SCRATCH through row-preserving scans only. The sorter owns retained rows."
+(defun make-reusable-identity-scan-iterator (node relations scratch)
+  "Pass SCRATCH through row-preserving scans whose consumer owns any retained rows."
   (case (first node)
     (:seq-scan (make-select-scan-iterator node relations nil nil nil nil nil scratch))
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
@@ -2933,7 +2945,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                          (make-top-n-key-cutoff :slot (1- (second key))
                                                 :descending-p (order-descending-p (cdar order)))))
                (scratch (cons (make-array (length (second project))) cutoff)))
-          (values (make-top-n-identity-scan-iterator input relations scratch) scratch))
+          (values (make-reusable-identity-scan-iterator input relations scratch) scratch))
         (make-physical-plan-iterator project relations))))
 
 (defun aggregate-descriptors-for-admitted-input (descriptors groups child relations)

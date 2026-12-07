@@ -2661,6 +2661,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     `/var/tmp/pg-lisp-p12-fixed-vector-replay-warm.NkVjG5/`,
     `/var/tmp/pg-lisp-p12-fixed-vector-replay-cold.sRoTS2/`, and
     `/var/tmp/pg-lisp-p12-fixed-vector-replay-client.tAm1oz/`.
+    RETURN QUERY SELECT now borrows the scan vector for an exact
+    identity projection, reusing the scan buffer where supported.
+    The receiver finishes copying or encoding the row before the next
+    pull. Paired binary tests cover a filtered scan, NULL, FOUND on
+    an empty result, and a 72,000-byte text value. In 96 alternating
+    same-image pairs at 20,000 rows, CPU fell 9.4–15.5% and allocation
+    fell 0.90–1.53 MiB for int4, int8, ASCII127 and bytea127 at
+    64 KiB and 4 MiB. The 24 pinned cold trios reduced CPU 4.2–30.5%
+    and peak RSS 0.68–7.81 MiB relative to the prior Lisp image.
+    The candidate still used 3.27–5.65× C CPU and 3.69–4.24× C
+    peak RSS. See
+    `/var/tmp/pg-lisp-p12-return-query-borrow-scan-warm.ndYVVr/` and
+    `/var/tmp/pg-lisp-p12-return-query-borrow-scan-cold.KMbey8/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a

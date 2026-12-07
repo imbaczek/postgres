@@ -2837,6 +2837,22 @@ def verify_plpgsql_return_query_table(cursor):
     """, (2,), prepare=True, binary=True).fetchall() == [
         ("one", 1, 1), (None, 2, 2), ("one", 3, 1),
     ]
+    cursor.execute("""
+        CREATE FUNCTION p12_return_table_filtered(cutoff integer)
+        RETURNS TABLE(n integer, label text) LANGUAGE plpgsql STABLE AS $$
+        BEGIN
+          RETURN QUERY SELECT t.n, t.label FROM p12_return_table_input t WHERE t.n >= cutoff;
+          IF NOT FOUND THEN RETURN QUERY SELECT -1, 'empty'::text; END IF;
+        END$$
+    """)
+    filtered = "SELECT * FROM p12_return_table_filtered(%s) ORDER BY n"
+    assert cursor.execute(filtered, (1,), prepare=True, binary=True).fetchall() == [
+        (1, "one"), (2, None),
+    ]
+    assert cursor.execute(filtered, (3,), prepare=True, binary=True).fetchall() == [(-1, "empty")]
+    wide_label = "wide" * 18_000
+    cursor.execute("INSERT INTO p12_return_table_input VALUES (3, %s)", (wide_label,))
+    assert cursor.execute(filtered, (3,), prepare=True, binary=True).fetchall() == [(3, wide_label)]
 
 
 def verify_plpgsql_dynamic_token_bindings(cursor):
