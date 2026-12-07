@@ -2083,7 +2083,9 @@ A borrowed result shares the work buffer. The fifth value marks its payload end.
                    (wal-set-u32 event 0 +wal-version+)
                    (wal-set-u64 event 4 lsn)
                    (logical-spool-append spool event)
-                   (unless (or compress-p gap-p)
+                   ;; Preflight records the validated spans for both full and
+                   ;; gap images. Apply checks the appended record CRC first.
+                   (unless compress-p
                      (wal-note-resident-page-preflight spool event start end crc)))))
            (when (and (not compress-p) (or receipt-source (logical-spool-stream spool)))
              (setf buffer event)))))))

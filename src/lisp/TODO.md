@@ -13824,6 +13824,45 @@ reloptions reload passed. See
 `/var/tmp/pg-lisp-p14-wal-apply-exact-disk-ab.BGeu44/`, and
 `/var/tmp/pg-lisp-p14-wal-apply-defer-aware-functional.Sfuds8/`.
 
+The batched write path still restored 73,668 compact gap images
+during alternating-text FREEZE, once during preflight, once when
+reading the staged record for apply, and once to build the write.
+Admitting eligible compact records to the existing resident preflight
+cache reduced this to 49,112 restorations. Apply used 69 cached span
+lists, each guarded by the existing complete-record CRC and LSN
+checks. Alternating random bytea restored 25,626 images instead of
+26,439, indexed int4 restored 2,316 instead of 3,474, and indexed
+ASCII127 restored 6,802 instead of 10,203. See
+`/var/tmp/pg-lisp-p14-wal-batched-apply-phase-census.LtXoVK/` and
+`/var/tmp/pg-lisp-p14-gap-resident-preflight-restore-census.3tlBoI/`.
+
+All 20 tmpfs and 10 regular-filesystem comparison trios passed
+survivor and index checks, with matching Lisp first-pass WAL and
+zero WAL on repeat FREEZE. On alternating text, the tmpfs median
+for FREEZE plus CHECKPOINT fell 7.5% to 3.47× C, and FREEZE
+allocated 0.49 MiB less. The smaller regular-filesystem sample
+used 4.2% less CPU and came in at 3.01× C. The other CPU results
+varied. See `/var/tmp/pg-lisp-p14-gap-resident-preflight-current-ab.Kdwfds/`
+and `/var/tmp/pg-lisp-p14-gap-resident-preflight-current-disk-ab.n5G50x/`.
+
+The 20-pair tmpfs repeat used alternating deletes on all five
+datatypes. It matched first-pass WAL and wrote zero WAL on repeat
+FREEZE. Median allocation fell on every datatype, by 0.04–0.52 MiB.
+Paired CPU changed by −6.2% on text, +1.3% on random bytea, +0.1%
+on int4, +3.3% on int8, and −2.8% on indexed ASCII127. Peak RSS
+rose 4.7 MiB on text and moved by −2.1 to +0.1 MiB across the
+other four. See
+`/var/tmp/pg-lisp-p14-gap-resident-preflight-holdouts-repeat.RuMStK/`.
+
+The real maintenance append and drain used one validated gap proof
+when a nine-page record stayed resident and none when the same
+record spilled. Both modes wrote all nine expected pages. All 2,212
+Rove tests passed, including rejection of a changed mixed record
+before its first home write. The saved image passed the scheduler,
+mandatory freeze, deferred TOAST and WAL crash recovery, standby
+promotion, and paired reloptions reload checks. See
+`/var/tmp/pg-lisp-p14-gap-resident-preflight-current-functional.ZPq64f/`.
+
 The WAL clean-page admission candidate passed 42 paired RAM-disk cases
 against C PostgreSQL with exact survivor and index checks. All 42 Lisp
 repeat FREEZE runs wrote zero WAL. Combined FREEZE and CHECKPOINT
