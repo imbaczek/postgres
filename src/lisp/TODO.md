@@ -3021,6 +3021,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+   At `b5ae93f7c6f`, 66 fresh tmpfs trios passed exact binary checks
+   with C and the same Lisp image at 32 and 8 MiB GC intervals.
+   The 8 MiB interval lowered routine peak RSS by 7.39–15.15 MiB
+   for the three WHILE loops, by 10.32 MiB for caught exceptions,
+   and by 9.48–9.63 MiB for SQL text and ASCII127. Peak RSS still
+   ranged from 3.50–4.38× C. The strict set routine rose from 2.36×
+   to 3.12× C CPU and used 3.66 MiB more peak RSS. Scalar integer
+   and bytea127 controls also had higher peak RSS. The server
+   default stays at 32 MiB. See
+   `/var/tmp/pg-lisp-p12-current-gc-profile.4I8JtB/`.
+
    At `7bcdca655ed`, 66 fresh tmpfs pairs across all 22 routine cases
    passed exact binary checks. Median routine CPU was 1.75–2.80× C.
    Peak RSS was 76.2–97.9 MiB, or 3.46–4.98× C. The 3× RSS
