@@ -9501,6 +9501,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      used 3.06× C. Only the two interleaved ASCII127 groups met the
      peak RSS target. See
      `/var/tmp/pg-lisp-p13-leaf-batch-final.XrvAwW/`.
+     A 54-pair exact-commit confirmation put the int4 cursor at
+     2.89× C CPU at 64 KiB and 2.96× at 4 MiB. Int8 and ASCII127
+     also met CPU at both budgets. The integer cases still missed
+     peak RSS. A one-column packed binary FETCH encoder matched
+     96 direct comparisons and 20 live pairs. Median CPU rose
+     4.2% on int4 and 0.6% on int8, and fell 6.8% on ASCII127.
+     The existing encoder stays in place. See
+     `/var/tmp/pg-lisp-p13-leaf-batch-cursor-cpu-confirmation.0a07Hc/`
+     and `/var/tmp/pg-lisp-p13-one-field-binary-fetch-ab.gViyq6/`.
 
      At `078a314dae7`, the five default client workloads passed 50
      cold pairs against C at 64 KiB and 4 MiB. Indexed ordered bytea
