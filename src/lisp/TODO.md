@@ -2481,6 +2481,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     after SELECT analysis and the volatility check. The paired
     static and dynamic cases match C for 22023 in a volatile routine,
     0A000 in a stable routine, and 42P01 for a missing relation.
+    Procedural EXPLAIN also checks malformed options after SELECT
+    analysis and volatility, with missing FORMAT arguments checked
+    during result descriptor resolution. The paired fixture covers
+    invalid TIMING with a later duplicate, invalid and omitted FORMAT,
+    a missing relation, and a window key that would fail during folding.
+    See `/var/tmp/pg-lisp-p12-explain-options-final.ZBRVxl/`.
     Ordinary EXPLAIN retains its parser-time validation. In read-only
     routines, SELECT analysis resolves bootstrap replacements.
     The volatility check rejects EXPLAIN before their bodies are

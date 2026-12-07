@@ -2742,8 +2742,17 @@ def verify_plpgsql_return_query_explain(cursor):
         ("missing", "EXPLAIN SELECT * FROM p12_explain_missing", "STABLE", "42P01"),
         ("timing_stable", "EXPLAIN (TIMING ON) SELECT 1", "STABLE", "0A000"),
         ("timing_dynamic", "EXECUTE 'EXPLAIN (TIMING ON) SELECT 1'", "STABLE", "0A000"),
-        ("timing_volatile", "EXPLAIN (TIMING ON) SELECT 1", "VOLATILE", "22023"),
+        ("timing_volatile", "EXPLAIN (TIMING ON) SELECT row_number() OVER (ORDER BY 1/0)",
+         "VOLATILE", "22023"),
         ("timing_missing", "EXPLAIN (TIMING ON) SELECT * FROM p12_explain_missing", "STABLE", "42P01"),
+        ("bad_timing", "EXPLAIN (TIMING 2) SELECT 1", "STABLE", "0A000"),
+        ("bad_timing_dynamic", "EXECUTE 'EXPLAIN (TIMING 1.5) SELECT 1'", "STABLE", "0A000"),
+        ("bad_timing_duplicate", "EXPLAIN (TIMING 2, TIMING OFF) SELECT 1", "VOLATILE", "42601"),
+        ("bad_format", "EXPLAIN (FORMAT wrong) SELECT row_number() OVER (ORDER BY 1/0)",
+         "VOLATILE", "22023"),
+        ("bad_format_missing", "EXPLAIN (FORMAT wrong) SELECT * FROM p12_explain_missing", "VOLATILE", "42P01"),
+        ("missing_format", "EXPLAIN (TIMING 2, FORMAT) SELECT 1", "STABLE", "42601"),
+        ("negative_format", "EXPLAIN (FORMAT -1.5) SELECT 1", "VOLATILE", "22023"),
         ("window_static", "EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)", "STABLE", "0A000"),
         ("window_dynamic", "EXECUTE 'EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)'", "STABLE", "0A000"),
         ("window_volatile", "EXPLAIN SELECT row_number() OVER (ORDER BY 1/0)", "VOLATILE", "22012"),
@@ -2760,8 +2769,16 @@ def verify_plpgsql_return_query_explain(cursor):
             assert error.sqlstate == state
             if state == "0A000":
                 assert error.diag.message_primary == "EXPLAIN is not allowed in a non-volatile function"
-            if state == "22023":
+            if suffix == "timing_volatile":
                 assert error.diag.message_primary == "EXPLAIN option TIMING requires ANALYZE"
+            if suffix == "bad_timing_duplicate":
+                assert error.diag.message_primary == "timing requires a Boolean value"
+            if suffix == "bad_format":
+                assert error.diag.message_primary == 'unrecognized value for EXPLAIN option "format": "wrong"'
+            if suffix == "missing_format":
+                assert error.diag.message_primary == "format requires a parameter"
+            if suffix == "negative_format":
+                assert error.diag.message_primary == 'unrecognized value for EXPLAIN option "format": "-1.5"'
         else:
             raise AssertionError(f"EXPLAIN {suffix} should report {state}")
 
