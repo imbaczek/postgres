@@ -2431,6 +2431,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    regressions, 1,649 SQL comparisons, and the paired DML portal and
    recovery suite passed. Logs are under
    `/var/tmp/pg-lisp-p12-multi-return-query.0Ro6gL/`.
+    A paired oracle checked additional static and dynamic RETURN QUERY
+    inputs. VALUES matched. C also accepted TABLE, SHOW, EXPLAIN,
+    output-bearing CALL, and MERGE RETURNING, all still open in Lisp.
+    For CALL, C reports a rowless procedure as 42601 and keeps a call
+    inside RETURN QUERY atomic (2D000 for a procedure COMMIT).
+    Bad argument evaluation takes precedence over a wrong result shape,
+    and a stable function rejects CALL with 0A000. See
+    `/var/tmp/pg-lisp-p12-return-query-utility-oracle.IZJ6K0/` and
+    `/var/tmp/pg-lisp-p12-return-query-call-oracle.iftZlU/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
