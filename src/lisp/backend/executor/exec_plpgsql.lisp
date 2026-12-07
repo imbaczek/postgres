@@ -610,7 +610,8 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 
 (defun append-plpgsql-return-query-rows (query)
   "Append a query's rows and return true if any were added."
-  (let* ((routine *plpgsql-routine*)
+  (let* ((type (getf query :type))
+         (routine *plpgsql-routine*)
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
          (executor (scalar-routine-dml-executor query))
@@ -621,15 +622,21 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
              nil))
       (declare (dynamic-extent #'receive-row))
       (cond
-        ((eq (getf query :type) :call)
+        ((member type '(:call :show))
          (multiple-value-bind (row targets)
-             (invoke-call-statement query routine :return-query)
+             (ecase type
+               (:call (invoke-call-statement query routine :return-query))
+               (:show
+                ;; SPI resolves the setting while discovering the result descriptor.
+                (let ((value (sql-setting-value (getf query :name))))
+                  (check-procedural-utility-volatility routine "SHOW")
+                  (values (vector value) '((:type :text :typmod -1))))))
            (check-plpgsql-return-query-shape
             targets (if (eq (pg-routine-result-type routine) :record)
                         fields
                         (list (cons "" (cdar fields)))))
            (receive-row row)))
-        ((eq (getf query :type) :select)
+        ((eq type :select)
          (let* ((plan (plan-select-query query))
                 (targets (getf (query-plan-prepared plan) :targets)))
            (check-plpgsql-return-query-shape targets fields)
@@ -639,10 +646,10 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
               (map-query-plan-rows plan relations (lambda (result) (receive-row (car result))))))))
         (executor
          (unless (getf query :returning)
-           (ereport "42601" "~a query does not return tuples" (symbol-name (getf query :type))))
+           (ereport "42601" "~a query does not return tuples" (symbol-name type)))
          (unless (eq (pg-routine-volatility routine) :volatile)
            (ereport "0A000" "~a is not allowed in a non-volatile function"
-                    (symbol-name (getf query :type))))
+                    (symbol-name type)))
          (call-with-routine-dml-returning
           executor query
           :live-receiver
@@ -650,7 +657,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (if row
                 (receive-row row)
                 (check-plpgsql-return-query-shape targets fields)))))
-        (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, or DML with RETURNING"))))
+        (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, or DML with RETURNING"))))
     found))
 
 (defun execute-plpgsql-return-query (ast)

@@ -2697,10 +2697,63 @@ def plpgsql_return_query(cursor, _setup):
     ]
     verify_plpgsql_return_query_dml(cursor)
     verify_plpgsql_return_query_call(cursor)
+    verify_plpgsql_return_query_show(cursor)
     verify_plpgsql_return_next(cursor)
     verify_plpgsql_record_shape(cursor)
     verify_sql_record_shape(cursor)
     verify_scalar_record_shape(cursor)
+
+
+def verify_plpgsql_return_query_show(cursor):
+    cursor.execute("SET LOCAL TimeZone = 'UTC'")
+    cursor.execute("""
+        CREATE FUNCTION p12_return_show(marker text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+        BEGIN
+          RETURN QUERY SHOW TimeZone;
+          IF FOUND THEN RETURN QUERY SELECT marker; END IF;
+          RETURN QUERY EXECUTE 'SHOW work_mem; SELECT $1' USING marker;
+        END$$
+    """)
+    sql = "SELECT * FROM p12_return_show(%s)"
+    for marker in ("bound", "second"):
+        assert cursor.execute(sql, (marker,), prepare=True, binary=True).fetchall() == [
+            ("UTC",), (marker,), ("64kB",), (marker,),
+        ]
+    cursor.execute("""
+        CREATE FUNCTION p12_return_show_unknown() RETURNS SETOF integer STABLE LANGUAGE plpgsql AS $$
+        BEGIN RETURN QUERY SHOW p12_nonexistent_setting; END$$
+    """)
+    try:
+        with cursor.connection.transaction():
+            cursor.execute("SELECT * FROM p12_return_show_unknown()")
+    except psycopg.errors.UndefinedObject as error:
+        assert error.diag.message_primary == 'unrecognized configuration parameter "p12_nonexistent_setting"'
+    else:
+        raise AssertionError("SHOW must resolve its setting before checking volatility")
+    cursor.execute("""
+        CREATE FUNCTION p12_return_show_stable() RETURNS SETOF text STABLE LANGUAGE plpgsql AS $$
+        BEGIN RETURN QUERY SHOW TimeZone; END$$
+    """)
+    try:
+        with cursor.connection.transaction():
+            cursor.execute("SELECT * FROM p12_return_show_stable()")
+    except psycopg.errors.FeatureNotSupported as error:
+        assert error.diag.message_primary == "SHOW is not allowed in a non-volatile function"
+    else:
+        raise AssertionError("SHOW must reject known settings in a non-volatile function")
+    cursor.execute("""
+        CREATE FUNCTION p12_return_show_mismatch() RETURNS SETOF integer LANGUAGE plpgsql AS $$
+        BEGIN RETURN QUERY SHOW TimeZone; END$$
+    """)
+    try:
+        with cursor.connection.transaction():
+            cursor.execute("SELECT * FROM p12_return_show_mismatch()")
+    except psycopg.errors.DatatypeMismatch as error:
+        assert error.diag.message_detail == (
+            'Returned type text does not match expected type integer in column "" (position 1).'
+        )
+    else:
+        raise AssertionError("SHOW must validate the text result descriptor")
 
 
 def verify_plpgsql_return_query_call(cursor):

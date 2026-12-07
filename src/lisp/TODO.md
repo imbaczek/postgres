@@ -2447,8 +2447,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     followed by another query, and rollback of procedure writes.
     Thirty-four creation and execution outcomes matched byte for byte.
     Two missing-procedure cases matched SQLSTATE and primary message,
-    with an extra DETAIL on C. TABLE, SHOW, EXPLAIN and MERGE RETURNING
-    remain open. See
+    with an extra DETAIL on C. See
     `/var/tmp/pg-lisp-p12-return-query-call-qualified.JB1Ch2/`.
     Twelve cold pairs checked 2,000 output-bearing calls per query
     with int4, int8, ASCII127 and UTF-8 data at 64 KiB work_mem.
@@ -2456,6 +2455,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     2.65×, 4.00× and 4.66×. Lisp peak RSS was 78–80 MiB
     (4.64–4.76× C), with 9.0–10.8 MiB allocated during the query.
     See `/var/tmp/pg-lisp-p12-return-query-call-benchmark.TEHJc5/`.
+    Static and dynamic RETURN QUERY SHOW now return single-setting text
+    rows through the ordinary setting lookup. Paired checks cover
+    prepared binary results, FOUND, a dynamic SHOW followed by a
+    parameterized SELECT, and diagnostic precedence for unknown settings,
+    result type mismatch, and non-volatile functions. TABLE, SHOW ALL,
+    EXPLAIN and MERGE RETURNING remain open. See
+    `/var/tmp/pg-lisp-p12-return-query-show-final.A7OLkp/`.
+    Twelve cold pairs returned 2,000 exact binary rows per query.
+    Static TimeZone and work_mem used 3.85× and 3.40× C CPU.
+    Dynamic TimeZone used 6.38× C CPU. The existing
+    RETURN QUERY SELECT current_setting control used 17.05× C CPU.
+    Lisp peaked at 71–73 MiB for SHOW and 87 MiB for the SELECT
+    control. See `/var/tmp/pg-lisp-p12-return-query-show-benchmark.hZastS/`.
    A separate C probe found that RETURN NEXT assignment-coerces scalar
    values and keeps FOUND unchanged. TABLE routines use bare RETURN NEXT
    to copy the current output variables. C rejects an expression for a
