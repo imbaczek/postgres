@@ -12838,6 +12838,21 @@ another 37%. The 80,000-row unindexed ASCII127 workload reached
 `/var/tmp/pg-lisp-p14-setup-peak.SyQecs/` and
 `/var/tmp/pg-lisp-p14-setup-alloc-graph.dsmoRG/`.
 
+The ordinary DELETE trial reused the same-page publication path
+for safe single-table predicates. At 240,000 rows, three pairs per
+integer workload and layout reduced DELETE CPU by 86.4–90.8% and
+allocation by 1.22–1.69 GiB. Integer peak RSS changed by −7.4 to
++1.9 MiB. At 80,000 rows, unindexed ASCII127 DELETE CPU fell
+80.3–86.3% and allocation fell 534–620 MiB, with peak RSS up
+2.3–2.9 MiB. The external text and network controls stayed on
+the scalar path. All 90 runs checked survivors and freeze
+results. The guarded executor preserved savepoint rollback,
+RETURNING, immediate restart, READ COMMITTED row rechecks and
+REPEATABLE READ serialization errors. A later division error
+stayed behind an earlier row conflict. See
+`/var/tmp/pg-lisp-p14-ordinary-delete-scale.hqLAZc/` and
+`/var/tmp/pg-lisp-p14-delete-production.KDfQsM/`.
+
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
 Alternating external text produced 6,046 gap images under the TOAST

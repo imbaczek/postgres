@@ -85,6 +85,22 @@
           (let ((row (vector value)))
             (rove:ok (eq (funcall qualification row) (eval-in-expression expression row))))))))
 
+(rove:deftest delete-batches-with-nonthrowing-integer-qualifications
+    (with-joined-dml-test-catalog
+        (flet ((batchable-p (sql)
+                 (let ((prepared (prepare-dml-subqueries (first (parse-statements sql)))))
+                   (delete-batch-qual-p (or (getf prepared :dml-row-where)
+                                            (getf prepared :where))))))
+          (dolist (sql '("DELETE FROM dst"
+                         "DELETE FROM dst WHERE true"
+                         "DELETE FROM dst WHERE id % 2 = 0 AND v > 0"
+                         "DELETE FROM dst WHERE id % 2::bigint = 0"))
+            (rove:ok (batchable-p sql)))
+          (dolist (sql '("DELETE FROM dst WHERE id % 0 = 0"
+                         "DELETE FROM dst WHERE id = 1 OR 10 / (id - 2) > 0"
+                         "DELETE FROM dst WHERE id::smallint = 1"))
+            (rove:ok (not (batchable-p sql)))))))
+
 (rove:deftest raw-heap-equality-retains-signed-and-inline-text-matches
     (dolist (case (list (list :int2 -101 -100)
                         (list :int4 -101 -100)

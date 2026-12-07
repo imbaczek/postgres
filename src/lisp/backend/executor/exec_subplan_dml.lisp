@@ -1408,6 +1408,87 @@ Copy each batch into heap pages before reusing its tuple buffers."
                  :update))
         (when (< (length slots) width) (cons table slots))))))
 
+(defun delete-batch-qual-p (where)
+  "Recognize qualifications that can be evaluated before an earlier row is locked.
+A later qualification must never raise an error ahead of an earlier row conflict."
+  (labels ((integer-width (form)
+             (case (expr-type form) (:int2 16) (:int4 32) (:int8 64)))
+           (literal-integer (form)
+             (let ((width (integer-width form)))
+               (when width
+                 (case (first form)
+                   (:const (and (integerp (second form)) (second form)))
+                   (:cast
+                    (let ((value (literal-integer (second form))))
+                      (when (and value (< (integer-length value) width))
+                        value)))))))
+           (integer-operand-p (form)
+             (let ((width (integer-width form)))
+               (when width
+                 (case (first form)
+                   (:col t)
+                   (:const (literal-integer form))
+                   (:cast
+                    (let ((operand (second form)))
+                      (or (literal-integer form)
+                          (and (integer-operand-p operand)
+                               (<= (integer-width operand) width)))))
+                   (:binop
+                    (and (equal (second form) "%")
+                         (integer-operand-p (third form))
+                         (let ((divisor (literal-integer (fourth form))))
+                           (and divisor (plusp divisor)))))))))
+           (predicate-p (form)
+             (case (first form)
+               ((:bool :const)
+                (and (eq (expr-type form) :bool)
+                     (member (second form) (list t nil +null+))))
+               ((:and :or)
+                (and (predicate-p (second form)) (predicate-p (third form))))
+               (:not (predicate-p (second form)))
+               (:binop
+                (and (member (second form) '("=" "<>" "<" "<=" ">" ">=") :test #'equal)
+                     (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
+    (or (null where) (predicate-p where))))
+(defun delete-dml-page-batches (prepared table relfilenode xid scalar)
+  "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
+  (let ((block nil)
+        (candidates nil)
+        (candidate-origins nil)
+        (presence nil)
+        (size 0)
+        (deleted 0)
+        (cid (backend-command-id *backend*)))
+    (flet ((flush ()
+             (when candidates
+               (check-for-interrupts)
+               (setf candidates (nreverse candidates)
+                     candidate-origins (nreverse candidate-origins))
+               (detach-select-index-scans)
+               (if (heapam-delete-page-candidates relfilenode block candidates xid cid)
+                   (incf deleted size)
+                   (let ((*query-row-presence* presence))
+                     (loop for candidate in candidates
+                           for origins in candidate-origins
+                           do (let ((*query-row-origins* origins))
+                                (funcall scalar candidate #() nil nil)))))
+               (setf candidates nil candidate-origins nil size 0))))
+      (stream-joined-dml-candidates
+       prepared table
+       (lambda (candidate source environment modified-p)
+         (declare (ignore source environment modified-p))
+         (let ((candidate-block (htup-block candidate)))
+           (when (or (= size 64) (not (eql block candidate-block)))
+             (flush))
+           (setf block candidate-block
+                 presence *query-row-presence*)
+           (incf size)
+           (push candidate candidates)
+           (push *query-row-origins* candidate-origins))
+         nil))
+      (flush))
+    deleted))
+
 (defun exec-delete-subqueries (stream ast &optional cascade-p crosscheck)
   (let* ((prepared (dml-execution-preparation ast))
          (where (or (getf prepared :dml-row-where) (getf prepared :where))))
@@ -1481,7 +1562,13 @@ Copy each batch into heap pages before reusing its tuple buffers."
                     (not (logical-capture-xid-needed-p xid)))
                (let ((batched (delete-cascade-candidates prepared table rel xid #'delete-candidate)))
                  (incf count batched))
-               (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand)))
+               (if (and (null crosscheck) (null references) (null (pg-class-toast table))
+                        (null (getf prepared :dml-source-plan)) (null (getf prepared :returning))
+                        (delete-batch-qual-p where)
+                        (not (logical-capture-xid-needed-p xid)))
+                   (incf count
+                         (delete-dml-page-batches prepared table rel xid #'delete-candidate))
+                   (stream-joined-dml-candidates prepared table #'delete-candidate toast-demand))))
          (check-foreign-key-parent-changes table (nreverse key-changes) nil)
          (note-maintenance-changes rel 0 0 count)
          (finish-dml-command stream (getf prepared :returning) (format nil "DELETE ~a" count) count))))))
