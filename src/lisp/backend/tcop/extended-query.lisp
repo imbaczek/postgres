@@ -293,9 +293,12 @@
                      (when admitted-p
                        (setf (getf (cdddr node) :portal-inline-routine) routine)
                        (when (and (zerop unused) (consp (third node)) (null (rest (third node))))
-                         (let ((evaluate (make-portal-unary-routine-evaluator routine expression)))
+                         (multiple-value-bind (evaluate measure)
+                             (make-portal-unary-routine-evaluator routine expression)
                            (when evaluate
-                             (setf (getf (cdddr node) :portal-unary-routine-evaluator) evaluate))))
+                             (setf (getf (cdddr node) :portal-unary-routine-evaluator) evaluate))
+                           (when measure
+                             (setf (getf (cdddr node) :portal-unary-routine-length-evaluator) measure))))
                        (when identity-p
                          (setf (getf (cdddr node) :portal-inline-identity-p) t))
                        (when (plusp unused)

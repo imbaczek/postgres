@@ -828,9 +828,11 @@ inlining rules for cost and volatility."
                     (setf (getf (cdddr call) :portal-inline-unused-arguments) unused))))))))))
   call)
 
-(defun make-simple-routine-expression-evaluator (expression &optional (argument-layout :list))
+(defun make-simple-routine-expression-evaluator (expression &optional (argument-layout :list) concat-length-p)
   "Bind callbacks to the validated operators and input layout.
-:ROW reads columns from the row and parameters from the current Bind."
+:ROW reads columns from the row and parameters from the current Bind.
+For a text concatenation, CONCAT-LENGTH-P also returns a length callback
+sharing the compiled operands."
   (labels ((compile-child (child)
              (make-simple-routine-expression-evaluator child argument-layout)))
     (ecase (first expression)
@@ -900,30 +902,38 @@ inlining rules for cost and volatility."
       (:concat
        (let ((left (compile-child (second expression)))
              (right (compile-child (third expression))))
-         (lambda (arguments)
-           (sql-strict-let ((a (funcall left arguments)) (b (funcall right arguments)))
-             (sql-text-concat a b))))))))
+         (values
+          (lambda (arguments)
+            (sql-strict-let ((a (funcall left arguments)) (b (funcall right arguments)))
+              (sql-text-concat a b)))
+          (when concat-length-p
+            (lambda (arguments mode)
+              (sql-strict-let ((a (funcall left arguments)) (b (funcall right arguments)))
+                (native-concat-length a b mode :text))))))))))
 
 (defun make-simple-sql-routine-evaluator
     (routine &optional (expression (prepare-simple-sql-routine-expression routine))
-               (argument-layout :list))
+               (argument-layout :list) concat-length-p)
   (when expression
-    (let ((evaluate (make-simple-routine-expression-evaluator expression argument-layout))
-          (source (expr-type expression))
-          (target (pg-routine-result-type routine)))
-      ;; Integer arithmetic checks its result width at the operator boundary.
-      ;; A text Var or literal can share storage and must be copied.
-      (cond ((and (eq source target)
-                  (member target '(:int2 :int4 :int8))
-                  (eq (first expression) :binop))
-             evaluate)
-            ((and (member source '(:text :varchar))
-                  (member (first expression) '(:parameter :const)))
-             (lambda (arguments)
-               (sql-cast-value (copy-subquery-value (funcall evaluate arguments)) source target -1)))
-            (t
-             (lambda (arguments)
-               (sql-cast-value (funcall evaluate arguments) source target -1)))))))
+    (multiple-value-bind (evaluate measure)
+        (make-simple-routine-expression-evaluator expression argument-layout concat-length-p)
+      (let ((source (expr-type expression))
+            (target (pg-routine-result-type routine)))
+        (values
+         ;; Integer arithmetic checks its result width at the operator boundary.
+         ;; A text Var or literal can share storage and must be copied.
+         (cond ((and (eq source target)
+                     (member target '(:int2 :int4 :int8))
+                     (eq (first expression) :binop))
+                evaluate)
+               ((and (member source '(:text :varchar))
+                     (member (first expression) '(:parameter :const)))
+                (lambda (arguments)
+                  (sql-cast-value (copy-subquery-value (funcall evaluate arguments)) source target -1)))
+               (t
+                (lambda (arguments)
+                  (sql-cast-value (funcall evaluate arguments) source target -1))))
+         measure)))))
 
 (defvar *select-routine-evaluator-cache* nil
   "Last scalar evaluator within one SELECT slice, or NIL outside a slice.")
@@ -969,15 +979,24 @@ inlining rules for cost and volatility."
                (consp types) (null (rest types))
                (member (first types) '(:int2 :int4 :int8 :text :varchar))
                (member (pg-routine-result-type routine) '(:int2 :int4 :int8 :text :varchar)))
-      (let ((evaluate (make-simple-sql-routine-evaluator routine expression :scalar))
+      (let ((concat-length-p (and (eq (pg-routine-volatility routine) :immutable)
+                                  (eq (first expression) :concat)
+                                  (eq (expr-type expression) :text)
+                                  (eq (pg-routine-result-type routine) :text)))
             (strict-p (pg-routine-strict-p routine)))
-        (when evaluate
-          (lambda (value)
-            (if (and strict-p (eq value +null+))
-                +null+
-                (progn
-                  (check-sql-routine-call-depth)
-                  (funcall evaluate value)))))))))
+        (multiple-value-bind (evaluate measure)
+            (make-simple-sql-routine-evaluator routine expression :scalar concat-length-p)
+          (when evaluate
+            (flet ((call-checked (function value &optional mode)
+                     (if (and strict-p (eq value +null+))
+                         +null+
+                         (progn
+                           (check-sql-routine-call-depth)
+                           (if mode (funcall function value mode) (funcall function value))))))
+              (declare (inline call-checked))
+              (values (lambda (value) (call-checked evaluate value))
+                      (when measure
+                        (lambda (value mode) (call-checked measure value mode)))))))))))
 
 (defun evaluate-scalar-sql-routine (routine arguments input-collation)
   "Execute a scalar SQL function in the caller's statement and transaction."

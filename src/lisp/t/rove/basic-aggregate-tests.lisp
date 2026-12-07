@@ -255,6 +255,31 @@
                (rove:ok (equal (reverse seen) (list 7 +null+ -3))))
           (close-sql-iterator iterator)))))
 
+(rove:deftest portal-concat-routine-length-uses-the-bound-body
+    (let* ((*statement-statistics-store* nil)
+           (routine (make-pg-routine :name "portal_concat" :oid 20001 :language :sql
+                                     :argument-types '(:text) :result-type :text
+                                     :strict-p t :volatility :immutable :source "SELECT $1 || '月'"))
+           (signature (pg-routine-signature routine))
+           (routine-map (make-hash-table :test #'equal))
+           (input (list :const "é" :type :text))
+           (call (list :func "portal_concat" (list input)
+                       :type :text :routine-signature signature :routine-oid 20001))
+           (characters (list :func "length" (list call) :type :int4 :builtin-argument-types '(:text)))
+           (octets (list :func "octet_length" (list call) :type :int4 :builtin-argument-types '(:text))))
+      (setf (gethash signature routine-map) routine)
+      (bind-select-portal-inline-routines (list :targets (list (list :expr call))) routine-map)
+      (rove:ok (string= "é月" (eval-expr call nil)))
+      (setf (getf (cdddr call) :portal-unary-routine-evaluator)
+            (lambda (value)
+              (declare (ignore value))
+              (error "The length consumer materialized the concatenation")))
+      (rove:ok (= 2 (eval-expr characters nil)))
+      (rove:ok (= 5 (eval-expr octets nil)))
+      (setf (second input) +null+)
+      (rove:ok (eq +null+ (eval-expr characters nil)))
+      (rove:ok (eq +null+ (eval-expr octets nil)))))
+
 (rove:deftest sorted-aggregate-replays-distinct-argument-pairs
     (let* ((rows (list #("a" "/") #("a" ":") #("a" ":") #("b" "=")))
            (source (make-sql-iterator (lambda () (when rows (values (pop rows) t))) nil))

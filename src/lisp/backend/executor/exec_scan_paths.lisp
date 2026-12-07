@@ -704,7 +704,7 @@ back the NULL mass excluded by both comparisons."
                    (when terms
                      (setf selectivity (* selectivity
                                           (or (planner-scalar-bounds-selectivity
-                                                table attnum (index-range-cost-terms terms type))
+                                               table attnum (index-range-cost-terms terms type))
                                               (if (rest terms) 0.1d0 0.333333d0)))))
                    (return))))
     (when (or allow-unbounded-p endpoints (and equalities
@@ -735,8 +735,8 @@ back the NULL mass excluded by both comparisons."
                                     (and (string= (second qual) "=")
                                          (or (eq (first (third qual)) :outer-ref)
                                              (eq (first (fourth qual)) :outer-ref)
-                                              (mixed-datetime-comparison-p
-                                               (expr-type (third qual)) (expr-type (fourth qual))))))))
+                                             (mixed-datetime-comparison-p
+                                              (expr-type (third qual)) (expr-type (fourth qual))))))))
                          conjuncts)))
       (let ((comparisons (index-range-comparisons conjuncts offset)))
         (when comparisons
@@ -769,6 +769,7 @@ back the NULL mass excluded by both comparisons."
                      (setf (second copy) oid)
                      (remf (cdddr copy) :portal-inline-routine)
                      (remf (cdddr copy) :portal-unary-routine-evaluator)
+                     (remf (cdddr copy) :portal-unary-routine-length-evaluator)
                      (remf (cdddr copy) :portal-inline-unused-arguments)
                      (remf (cdddr copy) :index-inline-omitted)
                      (remf (cdddr copy) :routine-signature)
@@ -1084,7 +1085,7 @@ switch pages for almost every row even when all pages fit in shared buffers."
             (when (and path (satisfy-index-order table path order targets comparisons))
               (let* ((bounds (where-conjuncts (select-scan-path-qual path)))
                      (residual-p (some (lambda (qual) (not (member qual bounds :test #'eq)))
-                                         (partial-index-residual-conjuncts path conjuncts)))
+                                       (partial-index-residual-conjuncts path conjuncts)))
                      (candidate-cost (if limit
                                          (ordered-select-scan-cost table path limit residual-p conjuncts)
                                          (unbounded-ordered-index-cost table path conjuncts correlation))))
@@ -1093,8 +1094,8 @@ switch pages for almost every row even when all pages fit in shared buffers."
                                  (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
                     (setf cost
                           (nth-value 2
-                            (explain-sort-cost (select-scan-filter-cost table fallback conjuncts)
-                                               rows (if limit (min rows limit) rows) table)))))
+                                     (explain-sort-cost (select-scan-filter-cost table fallback conjuncts)
+                                                        rows (if limit (min rows limit) rows) table)))))
                 (when (<= candidate-cost cost)
                   (setf best path cost candidate-cost))))))))))
 

@@ -3023,6 +3023,22 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   after 81.5 MiB setup, and the many-expression loop peaked at
   98.8 MiB after 75.0 MiB setup and allocated 46.04 MiB in the
   routine itself. See `/var/tmp/pg-lisp-p12-routine-matrix-current.jMZTR0/`.
+  The SQL-text profile attributed 48.5% of allocation samples to
+  concatenation and 48.6% to heap deformation. Exact native length
+  calls can now measure a portal-bound immutable unary text
+  concatenation through the same bounded size calculation used
+  for direct concatenation, without building the result string.
+  Cold SQL-text CPU fell 18.0% to 2.81× C, after saving 3.06 MiB
+  of allocation and 3.55 MiB of peak RSS per 20,000 rows. In
+  84 warm pairs, ASCII character length and Unicode character and
+  octet length used 15.8–18.7% less paired CPU, saving 3.07 MiB
+  for ASCII and 10.06 MiB for Unicode. Cold control CPU was noisy.
+  The paired SQL check covered NULL, Unicode, argument side effects,
+  C collation, exact native binding and prepared execution after
+  routine replacement. See `/var/tmp/pg-lisp-p12-matrix-outliers-profile.xn7BHn/`,
+  `/var/tmp/pg-lisp-p12-portal-concat-length-cold.Jn7XUd/`,
+  `/var/tmp/pg-lisp-p12-portal-concat-length-warm.NOEeOI/` and
+  `/var/tmp/pg-lisp-p12-portal-concat-length-final-parity.HtVo3H/`.
   The current guarded CRC build passed strict compilation and a
   fresh SQL set-routine comparison at 20,000 and 50,000 rows, with
   five samples per engine and case. Seven of eight CPU medians

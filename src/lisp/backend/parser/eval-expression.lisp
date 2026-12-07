@@ -165,11 +165,11 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
                          (when (and indeterminate-p (not (or (eq left +null+) (eq value +null+))))
                            (report-indeterminate-comparison-collation (second expression)))
                          (if mixed-datetime-p
-                              (sql-strict-let ((a left) (b value))
-                                (sql-compare operator
-                                             (sql-mixed-datetime-compare a b left-type element-type)
-                                             0))
-                              (sql-compare operator left value)))
+                             (sql-strict-let ((a left) (b value))
+                               (sql-compare operator
+                                            (sql-mixed-datetime-compare a b left-type element-type)
+                                            0))
+                             (sql-compare operator left value)))
           do (when (eq result (not all-p)) (return-from eval-any-expression result))
              (when (eq result +null+) (setf null-seen t)))
     (if null-seen +null+ all-p)))
@@ -643,14 +643,14 @@ truncate and interpret the result at TYPE's signed width."
                (return-from eval-row-order +null+))
              (when (car flags)
                (if (and (sql-array-p a) (sql-array-p b))
-                    (check-indeterminate-array-ordering a b operator)
-                    (report-indeterminate-comparison-collation operator)))
+                   (check-indeterminate-array-ordering a b operator)
+                   (report-indeterminate-comparison-collation operator)))
              (check-sql-array-ordering a b)
              (let* ((left-type (expr-type left))
-                     (right-type (expr-type right))
-                     (comparison (if (mixed-datetime-comparison-p left-type right-type)
-                                     (sql-mixed-datetime-compare a b left-type right-type)
-                                     (compare-3way a b))))
+                    (right-type (expr-type right))
+                    (comparison (if (mixed-datetime-comparison-p left-type right-type)
+                                    (sql-mixed-datetime-compare a b left-type right-type)
+                                    (compare-3way a b))))
                (unless (zerop comparison)
                  (return-from eval-row-order (sql-compare operator comparison 0)))))
     (sql-compare operator 0 0)))
@@ -682,28 +682,31 @@ truncate and interpret the result at TYPE's signed width."
   (cond ((eq value +null+) +null+)
         ((eq mode :octets) (sql-varlena-octet-length value))
         (t (length value))))
+(defun native-concat-length (left right mode type)
+  "Measure two non-NULL concatenation operands using the native result limits."
+  (ecase type
+    (:bytea
+     (if (and (typep left '(vector (unsigned-byte 8)))
+              (typep right '(vector (unsigned-byte 8))))
+         (sql-bytea-concat-size (length left) (length right))
+         (native-length-inline-value (sql-bytea-concat left right) mode)))
+    (:text
+     (let ((characters (and (stringp left) (stringp right)
+                            (+ (length left) (length right)))))
+       ;; Allow four UTF-8 bytes per character plus the varlena header.
+       (if (and characters
+                (<= characters (min (floor (- #x3fffffff 4) 4)
+                                    (1- array-dimension-limit)
+                                    (1- array-total-size-limit))))
+           (ecase mode
+             (:characters characters)
+             (:octets (+ (sql-text-octet-length left) (sql-text-octet-length right))))
+           (native-length-inline-value (sql-text-concat left right) mode))))))
 (defun eval-native-concat-length (argument env mode type)
   "Count native text or bytea concatenation without materializing the result when possible."
   (sql-strict-let ((left (eval-expr (second argument) env))
                    (right (eval-expr (third argument) env)))
-    (ecase type
-      (:bytea
-       (if (and (typep left '(vector (unsigned-byte 8)))
-                (typep right '(vector (unsigned-byte 8))))
-           (sql-bytea-concat-size (length left) (length right))
-           (native-length-inline-value (sql-bytea-concat left right) mode)))
-      (:text
-       (let ((characters (and (stringp left) (stringp right)
-                              (+ (length left) (length right)))))
-         ;; Allow four UTF-8 bytes per character plus the varlena header.
-         (if (and characters
-                  (<= characters (min (floor (- #x3fffffff 4) 4)
-                                      (1- array-dimension-limit)
-                                      (1- array-total-size-limit))))
-             (ecase mode
-               (:characters characters)
-               (:octets (+ (sql-text-octet-length left) (sql-text-octet-length right))))
-             (native-length-inline-value (sql-text-concat left right) mode)))))))
+    (native-concat-length left right mode type)))
 (defun eval-function-expression (expr env)
   "Evaluate a bound scalar call, including scan-private TOAST operands."
   (let ((binding (getf (cdddr expr) :index-inline-omitted)))
@@ -727,10 +730,16 @@ truncate and interpret the result at TYPE's signed width."
   (multiple-value-bind (mode argument) (native-length-input expr)
     (when mode
       (return-from eval-function-expression
-        (let ((concat-type (when (eq (first argument) :concat) (expr-type argument))))
-          (if (member concat-type '(:text :bytea))
-              (eval-native-concat-length argument env mode concat-type)
-              (native-length-inline-value (eval-expr argument env) mode))))))
+        (let ((concat-type (when (eq (first argument) :concat) (expr-type argument)))
+              (measure (when (and (eq (first argument) :func) (not *statement-statistics-store*))
+                         (let ((options (cdddr argument)))
+                           (unless (or (getf options :index-inline-omitted)
+                                       (getf options :deferred-routine-defaults))
+                             (getf options :portal-unary-routine-length-evaluator))))))
+          (cond (measure (funcall measure (eval-expr (first (third argument)) env) mode))
+                ((member concat-type '(:text :bytea))
+                 (eval-native-concat-length argument env mode concat-type))
+                (t (native-length-inline-value (eval-expr argument env) mode)))))))
   (let* ((unused (getf (cdddr expr) :portal-inline-unused-arguments))
          (arguments
            (if unused
@@ -806,12 +815,12 @@ truncate and interpret the result at TYPE's signed width."
       :fields (getf (cddr expr) :fields)
       :values (map 'vector (lambda (field) (eval-expr field env)) (second expr))))
     (:whole-row (eval-whole-row-expression expr env))
-            (:tableoid
-             (unless (simple-vector-p *query-row-presence*)
-               (ereport "XX000" "tableoid evaluation requires source presence metadata"))
-             (if (find (second expr) *query-row-presence* :test #'eql)
-                 (getf (cddr expr) :table-oid)
-                 +null+))
+    (:tableoid
+     (unless (simple-vector-p *query-row-presence*)
+       (ereport "XX000" "tableoid evaluation requires source presence metadata"))
+     (if (find (second expr) *query-row-presence* :test #'eql)
+         (getf (cddr expr) :table-oid)
+         +null+))
     (:array (eval-array-constructor expr env))
     (:array-subscript (eval-array-subscript expr env))
     (:array-slice (eval-array-slice expr env))
