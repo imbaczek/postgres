@@ -3744,6 +3744,26 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   0.5–2.4% and wide-row peak RSS rose 1.1 MiB. The ProjectSet
   scratch trial stayed out of production. See
   `/var/tmp/pg-lisp-p12-project-set-scratch.foSTXz/`.
+  Returning a fresh ProjectSet output vector directly for an empty
+  input prefix removed one copy per result. The REPL and paired binary
+  result checks covered row ownership, NULL padding and source metadata.
+  Across 24 warm pairs and 24 cold trios with C, setup allocation fell
+  0.56–1.56 MiB. Cold integer setup CPU fell 2.9–5.1%, but peak RSS at
+  50,000 rows rose 5.0 MiB for ASCII127 and 4.9 MiB for bytea127.
+  Both increases reproduced in all three pairs, with readiness peaks
+  less than 0.2 MiB apart. The change was reverted. See
+  `/var/tmp/pg-lisp-p12-project-set-empty-prefix-ab.u3KiuO/` and
+  `/var/tmp/pg-lisp-p12-project-set-prefix-cold.0l1jed/`.
+  A 36-run census of the restored code sampled Linux RSS during setup
+  and counted collections through the existing SBCL hook. At 48,000
+  rows, ASCII127 and bytea127 both peaked near 108 MiB, versus 104.4 MiB
+  at 50,000 and 52,000 rows. The difference was in anonymous pages.
+  The wide cases collected once at 48,000 and 50,000 rows and twice at
+  52,000 rows. Int4 and int8 collected once at each size and peaked
+  near 91–93 MiB. All 36 binary result checks passed. This establishes
+  a nonmonotonic setup baseline without attributing the prior
+  candidate's RSS increase to a specific cause. See
+  `/var/tmp/pg-lisp-p12-setup-gc-peak-census.YT1Bgt/`.
   The fixed 64-, 128-, and 256-row inline insert batch trial passed
   all 54 result checks. At 50,000 rows, 256 reduced integer setup
   CPU by 6.4–10.2%. ASCII127 and bytea127 setup allocated 4.65 and
@@ -13019,6 +13039,79 @@ FREEZE. External-text middle deletes used 1.5% more combined CPU and
 5.1 MiB more peak RSS. The compared Lisp runs matched WAL and wrote zero
 WAL on repeat FREEZE. See
 `/var/tmp/pg-lisp-p14-vacuum-vm-extent-cold.WZHvI2/`.
+
+A 48-run ramdisk trial staged each bounded multi-pointer TOAST DELETE
+cleanup group in one WAL page batch. Each of the 24 pairs matched DELETE
+WAL bytes, and all 48 repeat FREEZE runs wrote zero WAL. External DELETE
+CPU ranged from 6.5% lower to 0.2% higher, allocation fell 3.3–3.6 MiB,
+and peak RSS moved between 5.0 MiB lower and 2.9 MiB higher. The int8,
+network and inline ASCII controls used the existing cleanup path. The
+prototype was dropped. It would have required restoring savepoint undo,
+maintenance and dirty-relation state on a discarded group and retaining
+per-page publication on private replacement forks, which write outside
+the WAL batch. See `/var/tmp/pg-lisp-p14-toast-wal-group-ab.YAnP9o/`.
+
+The post-change VACUUM profile covered seven workloads in both deletion
+layouts. All 14 repeat FREEZE runs wrote zero WAL. On alternating
+external text, writes accounted for 11 of 76 CPU samples, and restoring
+the omitted heap-page gap accounted for eight inclusive samples. The
+primary page spool could therefore still spend CPU reconstructing pages
+before relation writes. The narrower cases collected only 3–14 CPU
+samples per FREEZE, so the profile does not rank their costs reliably.
+See `/var/tmp/pg-lisp-p14-vacuum-post-extent-profile.iYGDrJ/`.
+
+A warm REPL comparison reconstructed the same heap pages from the
+same compact payloads, either filling the omitted gap or copying from a
+zero page. In 300,000 calls per arm and size, copying added 14–20 ns at
+32–128 bytes, saved about 5 ns at 1 KiB, and saved 46–114 ns at 4,096
+and 8,000 bytes. This isolates the reconstruction call and excludes I/O.
+An independent REPL comparison with nonuniform payloads and differently
+prefilled destinations matched all 4,728 valid span shapes tested.
+The unguarded 56-run paired trial matched WAL volume in all 28 pairs and
+wrote no WAL on repeat FREEZE. Combined FREEZE and CHECKPOINT CPU fell
+9.1% for alternating random bytea and 1.9% for alternating external
+text, with peak RSS up 4.0 MiB and 1.9 MiB respectively. It rose
+1.9–2.8% for int8 and 3.1–5.8% for alternating ASCII127. FREEZE
+allocation stayed within 0.05 MiB across all workloads. See
+`/var/tmp/pg-lisp-p14-vacuum-zero-copy-ab.mWe7OI/`.
+The 2 KiB cutoff trial also matched all 28 pairs and wrote zero WAL on
+every repeat FREEZE. Combined CPU rose 1.6–2.7% on random bytea and
+peak RSS rose 1.5–4.1 MiB. Alternating external text was flat on
+both measures. Int4, int8, network and ASCII controls had mixed
+results. The original gap fill remains in use. See
+`/var/tmp/pg-lisp-p14-vacuum-large-gap-copy-ab.cwg5h7/`.
+
+A second REPL trial checksummed retained WAL bytes directly, using
+two small CRC32C transform tables to advance over arbitrary zero gaps.
+The transforms matched the scalar recurrence at all 8,192 lengths,
+and reconstructed-page checksums matched at all 8,168 valid gap widths.
+The reader returned the same spans and decoded pages and rejected
+changed prefix bytes, suffix bytes and LSNs across seven tested widths.
+The isolated comparison saved about 45 ns at 4 KiB and 130 ns at
+6 KiB, with smaller gaps slower. The paired reader trial uses a 4 KiB
+cutoff and retains the current fast path for nearly empty pages.
+An x86 carry-less multiply alternative used a 32 KiB factor table in
+place of the 96 KiB portable transforms. It matched both exhaustive
+width checks. In a million-call REPL comparison each transition used
+6–7 ns with zero allocation, and complete checksum timings were
+effectively the same. The native transition does not move the measured
+crossover.
+All 28 pairs in the 4 KiB cutoff trial matched WAL volume and wrote
+zero WAL on repeat FREEZE. Alternating external text allocated 1.03 MiB
+less during FREEZE and used 1.0% less combined FREEZE and CHECKPOINT CPU,
+with peak RSS up 3.9 MiB. Random bytea used 4.4–7.2% more combined CPU,
+and int8 used 2.7–7.3% more. The reader keeps its current checksum
+paths. See `/var/tmp/pg-lisp-p14-vacuum-nibble-crc-ab.9DSF9Q/`.
+
+The WSL2 host supports io_uring. A C probe wrote 49,152 buffered 8 KiB
+pages per arm in a noncontiguous block order, verified every completion
+and read back every block. On tmpfs the median CPU was 54 ms for pwrite,
+59 ms for seek plus write, and 94–100 ms for io_uring batches of 32.
+On the regular filesystem the corresponding medians were 52 ms, 54 ms
+and 94–96 ms. Linked and unlinked submissions were both slower. The
+probe excludes WAL, Lisp and explicit disk flushes, and gives no reason
+to add this submission path for the measured buffered writes.
+See `/var/tmp/pg-lisp-p14-sparse-io-seek.NyFXy5/`.
 
 A read-only census at 6,000 rows with alternating deletions counted 262
 network gap images and 254 adjacent writes within a record.
