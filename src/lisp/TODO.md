@@ -12566,6 +12566,34 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            cursor and ASCII127 aggregate met both targets at each
            work_mem setting. Logs are under
            `/var/tmp/pg-lisp-p13-sort-vector-c-paired.9GYx6P/`.
+           At 64 KiB the Lisp servers peaked at 102.0–114.1 MiB
+           during population. The client phase added 0.2–2.8 MiB.
+           A subsequent 50,000-row population profile found the
+           plain-leaf insertion slot search in 27 of 159 int4 CPU
+           samples and 25 of 160 int8 samples. It also appeared in
+           the ASCII, mixed UTF-8 and bytea CPU profiles. Tuple
+           formation was prominent in mixed UTF-8 allocation, and
+           WAL page-key construction appeared in every allocation
+           profile. The allocation runs reached their 4,000-sample
+           cap. Logs are under
+           `/var/tmp/pg-lisp-p13-current-population-profile.mEGsVQ/`.
+           A REPL trial reused the pinned line-pointer walker for
+           the plain-leaf insertion checks. It matched the current
+           slot decisions with int4 and int8 keys at four leaf
+           sizes and rejected a malformed pointer in each case.
+           At 128 and 256 slots, the isolated trials used about
+           half the existing validation-and-search CPU.
+           All 25 client pairs at 50,000 rows returned the expected
+           results. Population used 3.2–11.4% less CPU. Allocation
+           changed by no more than 0.03 MiB and the population peak
+           rose 0.71–1.00 MiB. Nine further pairs with int4, int8 and
+           network indexes used 6.6–9.2% less setup CPU. Their peak
+           RSS changed by −0.62 to +1.17 MiB. Reports are under
+           `/var/tmp/pg-lisp-p13-insert-leaf-validation.YzpNps/`
+           and `/var/tmp/pg-lisp-p13-insert-leaf-key-holdouts.TAsyBN/`.
+           Seven focused Rove tests and the paired DML, concurrency,
+           RETURNING and immediate restart checks passed. Logs are
+           under `/var/tmp/pg-lisp-p13-insert-leaf-dml.BVQ0cM/`.
 
 ## P14 — Autovacuum
 
