@@ -1516,7 +1516,9 @@ On success also return its last required zero-based column, or -1 for none."
       (values (or (null where) (predicate-p where)) last-slot))))
 (defun delete-dml-page-batches (prepared table relfilenode xid scalar last-slot &optional toast-demand)
   "Publish qualified DELETE candidates by heap page, with scalar rechecks on rejection."
-  (let ((block nil)
+  (let ((*wal-dirty-page-recycle-pool* *wal-dirty-page-recycle-pool*)
+        (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
+        (block nil)
         (candidates nil)
         (candidate-origins nil)
         (presence nil)
@@ -1535,7 +1537,12 @@ On success also return its last required zero-based column, or -1 for none."
                                                   :toast-columns toast-columns)
                  (if accepted
                      (progn
-                       (when pointers (delete-batched-toast-pointers table pointers xid cid))
+                       (when pointers
+                         ;; Successive TOAST deletes can replace the same chunk page.
+                         (unless *wal-dirty-page-recycle-pool*
+                           (setf *wal-dirty-page-recycle-pool*
+                                 (make-array 2 :fill-pointer 0 :initial-element nil)))
+                         (delete-batched-toast-pointers table pointers xid cid))
                        (incf deleted size))
                      (let ((*query-row-presence* presence))
                        (loop for candidate in candidates

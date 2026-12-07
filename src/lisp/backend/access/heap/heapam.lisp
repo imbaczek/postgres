@@ -1150,7 +1150,9 @@ sees page edits that reached the buffer manager."
               journal))
       (write-heap-delete-header page (cdr item) xid cid))
     (sb-sys:without-interrupts
-      (publish-heap-page relfilenode block page t)
+      (if *wal-dirty-page-recycle-pool*
+          (publish-heap-page relfilenode block page :recycle)
+          (publish-heap-page relfilenode block page t))
       (when recording (setf (backend-heap-undo-log *backend*) journal))
       (mark-dirty relfilenode)))
   t)

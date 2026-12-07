@@ -12926,6 +12926,53 @@ and threshold reload, and spill/LZ4 standby restart and promotion.
 Both external workloads also passed the fresh C FREEZE comparison.
 See `/var/tmp/pg-lisp-p14-toast-extent-qualification.l6Cist/`.
 
+A same-image DELETE trial reused two retired WAL page vectors and
+small publication maps for each eligible statement. Across 28 pairs,
+allocation fell 11.5–58.3 MiB for external values and 0.6–5.1 MiB
+for the inline holdouts. Alternating int4 used 16% more CPU, and
+alternating unindexed ASCII127 peaked 6.6 MiB higher. A three-arm
+screen attributed 48.2 MiB of the middle external-text allocation
+savings to page recycling and 10.1 MiB to publication-map reuse.
+Map reuse changed median DELETE CPU by −3% to +1% in that screen.
+Page recycling alone saved 2.8 MiB in both integer cases but raised
+int8 CPU 5%. All 28 pairs and all 12 three-arm groups matched first
+FREEZE WAL volume and wrote zero WAL on repeat FREEZE. A forced-spill
+fixture passed savepoint rollback, an older snapshot, and immediate
+restart. A concurrent update forced scalar requalification and kept
+the nonmatching TOAST successor through immediate restart. See
+`/var/tmp/pg-lisp-p14-delete-reuse-ab.wlJRaz/`,
+`/var/tmp/pg-lisp-p14-delete-reuse-components.wouttc/`,
+`/var/tmp/pg-lisp-p14-delete-reuse-live.TfsMAr/`, and
+`/var/tmp/pg-lisp-p14-delete-reuse-recheck.QQrKuX/`.
+The follow-up prototype reused small publication maps for all admitted
+statements and initialized the page pool on the first batch with actual
+external pointers. It passed the same forced-spill and concurrent recheck
+fixtures, including a mixed table with 128 inline rows before the first
+external row. See `/var/tmp/pg-lisp-p14-delete-reuse-lazy-live.QpsrhL/`
+and `/var/tmp/pg-lisp-p14-delete-reuse-lazy-recheck.Kq4sLp/`.
+All 42 broad A/B pairs matched first FREEZE WAL volume and wrote
+zero WAL on repeat FREEZE. DELETE allocation fell 11.5–58.3 MiB in
+the external workloads and 0.5–1.4 MiB across the inline holdouts.
+All 2,184 Rove tests passed on the same source. The saved image
+passed the scheduler, reloptions, spill recovery, promotion and paired
+external FREEZE checks. It also passed the mixed forced-spill and
+concurrent recheck fixtures without REPL overrides. See
+`/var/tmp/pg-lisp-p14-delete-reuse-lazy-ab.7NV3NN/`,
+`/var/tmp/pg-lisp-p14-delete-reuse-qualification.RPdnJs/`,
+`/var/tmp/pg-lisp-p14-delete-reuse-saved-live.iZK4Eb/`, and
+`/var/tmp/pg-lisp-p14-delete-reuse-saved-recheck.u5gpxq/`.
+The initial REPL A/B had a 4 MiB starting RSS difference from compiling
+one variant per server. A 21-pair repeat compiled both variants before
+selecting one. Another 21 pairs ran separate saved images without
+REPL overrides. Both retained the allocation gains. In the direct
+saved-image run, DELETE allocated 11.5–58.3 MiB less for external
+values and 0.6–1.4 MiB less for the three inline holdouts. Median CPU
+changed by −2.3% to +3.7% across the seven workload and layout groups.
+Peak RSS through DELETE changed by −4.1 to +4.1 MiB. All 42 pairs
+matched first FREEZE WAL volume and wrote zero WAL on repeat FREEZE.
+See `/var/tmp/pg-lisp-p14-delete-reuse-balanced-ab.UgUcRs/` and
+`/var/tmp/pg-lisp-p14-delete-reuse-saved-ab.omXVIS/`.
+
 A same-image VACUUM trial used pinned x86-64 reads for validated
 singleton leaf items. Rebuilt leaf bytes or SQLSTATE matched in 3,248
 plain, posting, adjustable-vector and malformed-page comparisons.
