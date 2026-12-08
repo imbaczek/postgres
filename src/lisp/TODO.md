@@ -9697,6 +9697,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      measurements for evaluating an image-size or allocation change.
      See `/var/tmp/pg-lisp-p13-rss-maps.wFyUWw/`.
 
+     A client-phase allocation census at `6d6131dd41a` covered four
+     cursors and three ordered aggregates at 64 KiB and 4 MiB.
+     All fourteen 50,000-row result checks passed. In the ASCII127
+     aggregate, result UTF-8 conversion accounted for 37–47% of
+     sampled allocation and heap-row text decoding for 24–31%.
+     The client raised the observed peak from about 116 MiB to
+     123–124 MiB. Short bytea and UTF-8 aggregates added at most
+     1.5 MiB above their setup peak. These are profiler runs, so
+     their timing and RSS should be compared only against runs
+     with equivalent instrumentation. Logs and replay are under
+     `/var/tmp/pg-lisp-p13-current-client-allocation-profile.2Nygcs/`.
+
+     A wire-output trial reused a bounded UTF-8 scratch vector to
+     preflight and send rendered strings while preserving byte counts,
+     CRCs, and encoding errors. The REPL matched 90 combinations of
+     character widths, displaced strings and chunk boundaries; three
+     existing Rove checks passed. The first 56 same-image pairs
+     matched all client results. ASCII127 allocated 12.25 MiB less
+     and used 8.5–10.6% less CPU. A 25% CPU increase for short UTF-8
+     at 4 MiB did not repeat in the 40-pair holdout run.
+     In the holdouts, ASCII127 and wide Latin text used 7.0–7.4% and
+     2.4–3.6% less CPU, respectively. Wide mixed UTF-8 allocated
+     10.16 MiB less but used 2.6–2.7% more CPU at both budgets. Peak
+     RSS increased by 1.31 MiB for ASCII127 at 64 KiB and changed
+     by less than 0.1 MiB elsewhere. The trial stayed out of production.
+     The replay and reversible patch are under
+     `/var/tmp/pg-lisp-p13-rendered-wire-scratch-ab.KToaFK/` and
+     `/var/tmp/pg-lisp-p13-rendered-wire-scratch-holdouts.wLAKRq/`.
+
      A flat in-memory store for bounded scalar FETCH saved
      2.37–2.40 MiB of client allocation in each admitted group,
      across 60 same-image pairs at 50,000 rows. Median client CPU
