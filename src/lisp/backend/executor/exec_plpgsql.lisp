@@ -942,16 +942,29 @@ direct projection."
                   (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*))
             projection)))))
 
-(defun deliver-direct-plpgsql-return-query-row (targets fields receive-row &optional (parameter-values *query-parameter-values*))
+(defun deliver-direct-plpgsql-return-query-row (targets fields receive-row &optional (parameter-values *query-parameter-values*) evaluate-target)
   "Check the descriptor before evaluating a source-free projection."
   (declare (dynamic-extent receive-row))
   (check-plpgsql-return-query-shape targets fields)
   (check-for-interrupts)
   (let ((row (let ((*query-parameter-values* parameter-values))
-               (car (make-select-result-row #() nil targets)))))
+               (if evaluate-target
+                   (map 'vector evaluate-target targets)
+                   (car (make-select-result-row #() nil targets))))))
     (if (eq (funcall receive-row row) :stop)
         :stop
         (check-for-interrupts))))
+
+(defun eval-plpgsql-return-query-setting-target (target)
+  "Evaluate a resolved native setting target against the live session."
+  (let* ((expression (getf target :expr))
+         (arguments (third expression))
+         (name (first arguments))
+         (missing-ok (second arguments)))
+    (if (and (eq (first name) :const) (stringp (second name))
+             (or (null missing-ok) (eq (first missing-ok) :bool)))
+        (sql-setting-value (second name) (second missing-ok))
+        (eval-expr expression #()))))
 
 (defun map-plpgsql-return-query-select (query fields receive-row &optional static-p)
   "Check the SELECT descriptor before delivering any of its rows."
@@ -959,7 +972,9 @@ direct projection."
   (let ((settings (prepare-plpgsql-return-query-setting-targets query static-p)))
     (when settings
       (return-from map-plpgsql-return-query-select
-        (deliver-direct-plpgsql-return-query-row settings fields receive-row))))
+        (deliver-direct-plpgsql-return-query-row settings fields receive-row
+                                                 *query-parameter-values*
+                                                 #'eval-plpgsql-return-query-setting-target))))
   (let* ((prepared (prepare-select (if static-p (own-plpgsql-syntax query) query)))
          (direct-targets (direct-plpgsql-return-query-targets prepared)))
     (if direct-targets

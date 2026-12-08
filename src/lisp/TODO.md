@@ -3293,6 +3293,10 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    after writes, SHOW ALL and error precedence. All 2,234 Rove
    tests passed. SELECT current_setting still used 3.82× C CPU.
    See `/var/tmp/pg-lisp-p12-literal-show-final-ab.O54ZHI/summary.txt`.
+   The full clean tmpfs workflow passed on `41fe1c23a7f`, including
+   both client matrices, strict compile, portal and window checks,
+   restart and promotion, and six zero-WAL repeat FREEZE passes.
+   See `/var/tmp/pg-lisp-p12-literal-show-local-workflow.AiGtIF/`.
    Snapshot release now broadcasts on the drain wait queue only when
    the active set becomes empty. The waiters use that predicate and
    recheck it under the count lock. Threaded probes verified failed
@@ -3302,6 +3306,34 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    groups. SELECT current_setting reached 3.45× C CPU and 2.19×
    RSS growth. See
    `/var/tmp/pg-lisp-p12-snapshot-drain-ready-ab.VPQBlq/summary.txt`.
+   A disposable direct evaluator preserved the SELECT snapshot and
+   called the native setting resolver on the checked literal operands.
+   Eighteen trios matched exact results across four setting arguments
+   and two controls. Paired CPU savings ranged from 2.3% to 12.8%
+   for the setting cases. Both Lisp arms peaked near 101 MiB, unlike
+   the clean qualification runs, so these results do not qualify
+   memory growth or the CPU target. The evaluator stays unchanged.
+   See `/var/tmp/pg-lisp-p12-current-setting-direct-ab.zEn6z4/summary.txt`.
+   A wraparound-gate trial avoided the mutex for an enrolled backend
+   while keeping the failure check and resource-free gate. Six
+   physical recovery tests and an injected-failure probe passed.
+   The live census counted all 4,000 nested calls in both SELECT
+   current_setting and int4 CALL with an enrolled virtual reader.
+   The fast path therefore ran on the workload, but the paired
+   median SELECT current_setting CPU rose from 3.18× to 3.58× C.
+   This trial was reverted. See
+   `/var/tmp/pg-lisp-p12-wrap-admission-ready-ab.Wr76xC/report.jsonl`
+   and `/var/tmp/pg-lisp-p12-wrap-admission-census.TA0J7b/report.jsonl`.
+   The admitted source-free RETURN QUERY path now reads checked
+   native current_setting literals through the setting resolver
+   inside the existing SELECT snapshot. The resolver still reads
+   live values on each call. All 2,234 Rove tests passed. Across
+   33 exact-output trios, work_mem and missing-ok CPU improved
+   to 2.38× and 2.68× C, and RSS growth to 1.87× and 1.94× C.
+   The two TimeZone variants still used 3.67–3.75× C CPU and
+   2.43× C RSS growth. Four typed CALL and three SHOW controls
+   remained within both targets. See
+   `/var/tmp/pg-lisp-p12-bound-setting-ready-ab.gTCH5E/summary.txt`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
@@ -18164,6 +18196,16 @@ segment. The trial stayed out of production. See
      between Lisp arms, and every Lisp repeat wrote zero WAL.
      The collection settings stay unchanged. See
      `/var/tmp/pg-lisp-p14-freeze-gc24-ready-ab.NOBKFb/summary.txt`.
+     An owned-page release trial skipped deadline setup when there
+     was no shared borrow. Four focused Rove tests passed. The
+     isolated release saved less than 1 ms per 400,000 calls with
+     no allocation change. Across 30 trios, alternating external
+     text saved 2.89 ms but still used 3.33× C CPU. Middle text and
+     alternating random bytea used 4.86 and 3.68 ms more CPU, and
+     alternating ASCII127 used 5.45 ms more. All paired Lisp runs
+     matched first FREEZE WAL and emitted zero repeat FREEZE WAL.
+     The trial was reverted. See
+     `/var/tmp/pg-lisp-p14-owned-page-release-ab.TsyhN9/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
