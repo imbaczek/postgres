@@ -15187,6 +15187,29 @@ Repeat Lisp FREEZE wrote no WAL. See
 `/var/tmp/pg-lisp-common-gc14.HZaE4D/routine-client-summary.txt` and
 `/var/tmp/pg-lisp-common-gc14.HZaE4D/vacuum-summary.txt`.
 
+A bounded per-slot tuple buffer trial reused exact-size encoded tuples
+across literal INSERT chunks. In 30 fresh tmpfs trios, setup allocation
+fell 5.77–5.78 MiB for indexed ASCII127 and 1.54–1.57 MiB for indexed
+int4 and int8. Combined FREEZE and checkpoint CPU rose 5.5–14.2%
+across the ASCII127 layouts and 11.0–15.5% across the int4 layouts.
+External-value setup allocation grew 0.19–0.73 MiB. Survivor, index,
+first-pass WAL parity and zero-WAL repeat checks passed. The trial was
+reverted. See `/var/tmp/pg-lisp-p14-literal-buffers.emuY6i/summary.txt`.
+Paired medians recorded 0.87–1.09 ms more FREEZE and checkpoint GC
+CPU for int4 and 0.23–2.14 ms more for ASCII127. The ASCII127
+middle-delete case added 2.35 ms of total combined CPU and only
+0.23 ms of GC CPU. External-value setup added 5.15–7.16 ms of
+GC CPU. See `/var/tmp/pg-lisp-p14-literal-buffers.emuY6i/gc-summary.txt`.
+
+On the current 12 MiB deferred-SIMD build, dirty WAL page installation
+accounted for 46–52% of first-FREEZE allocation samples across indexed
+int4, int8, ASCII127, external text and external bytea. Contributor
+tracking accounted for 9.8–17.4% within those totals. Read and write
+accounted for 28–35% of the external CPU samples. The three indexed CPU
+profiles captured only 6–10 first-FREEZE samples each. All five shapes
+passed survivor checks and wrote no WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-current-phase-profile.LmGYYQ/`.
+
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
 runs still validate the complete run before cache invalidation or
