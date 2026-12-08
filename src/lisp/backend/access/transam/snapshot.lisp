@@ -220,7 +220,7 @@ reusable token also checks a generation before delayed cleanup."
   "Release the snapshot, WAL retention pin, and active-count entry once."
   (let ((pinned nil)
         (generation nil)
-        (active nil)
+        (notify-empty-p nil)
         (release-pending nil))
     (sb-sys:without-interrupts
       (unwind-protect
@@ -234,12 +234,10 @@ reusable token also checks a generation before delayed cleanup."
                (cond
                  ((and (snapshot-registration-active-p registration)
                        (not (snapshot-registration-releasing-p registration)))
-                  (setf active t
-                        pinned
-                        (snapshot-registration-wal-retention-lsn registration))
+                  (setf pinned (snapshot-registration-wal-retention-lsn registration))
                   (when (remhash (snapshot-registration-snapshot registration)
                                  *active-snapshot-set*)
-                    (decf *active-snapshots*))
+                    (setf notify-empty-p (zerop (decf *active-snapshots*))))
                   (setf (snapshot-registration-snapshot registration) nil
                         (snapshot-registration-active-p registration) nil
                         (snapshot-registration-releasing-p registration) t
@@ -259,7 +257,8 @@ reusable token also checks a generation before delayed cleanup."
              (when release-pending
                (finish-snapshot-registration-release
                 registration generation pinned)))
-        (when active
+        ;; The wait queue is only for a completely drained active set.
+        (when notify-empty-p
           (sb-thread:with-mutex (*snapshot-cv-mutex*)
             (sb-thread:condition-broadcast *snapshot-cv*))))))
   (values))

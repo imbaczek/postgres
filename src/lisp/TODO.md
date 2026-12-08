@@ -3293,6 +3293,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    after writes, SHOW ALL and error precedence. All 2,234 Rove
    tests passed. SELECT current_setting still used 3.82× C CPU.
    See `/var/tmp/pg-lisp-p12-literal-show-final-ab.O54ZHI/summary.txt`.
+   Snapshot release now broadcasts on the drain wait queue only when
+   the active set becomes empty. The waiters use that predicate and
+   recheck it under the count lock. Threaded probes verified failed
+   final release, token reuse and preservation of a new WAL pin.
+   All 2,234 Rove tests passed. In 24 trios with the same SHOW code
+   on both sides, paired median CPU fell 2–14% across the eight
+   groups. SELECT current_setting reached 3.45× C CPU and 2.19×
+   RSS growth. See
+   `/var/tmp/pg-lisp-p12-snapshot-drain-ready-ab.VPQBlq/summary.txt`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
