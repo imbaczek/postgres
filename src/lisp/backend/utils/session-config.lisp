@@ -5,15 +5,20 @@
 (in-package #:pg)
 
 (defun session-custom-setting-p (name)
-  (let ((parts (uiop:split-string name :separator ".")))
-    (and (> (length parts) 1)
-         (every (lambda (part)
-                  (and (plusp (length part))
-                       (or (alpha-char-p (char part 0)) (char= (char part 0) #\_))
-                       (every (lambda (character)
-                                (or (alphanumericp character) (find character "_$")))
-                              part)))
-                parts))))
+  "Check dotted session setting names without allocating component strings."
+  (when (find #\. name)
+    (loop with component-start-p = t
+          for character across name
+          do (cond ((char= character #\.)
+                    (when component-start-p (return nil))
+                    (setf component-start-p t))
+                   (component-start-p
+                    (unless (or (alpha-char-p character) (char= character #\_))
+                      (return nil))
+                    (setf component-start-p nil))
+                   ((not (or (alphanumericp character) (find character "_$")))
+                    (return nil)))
+          finally (return (not component-start-p)))))
 
 (defparameter *session-setting-specs*
   (list

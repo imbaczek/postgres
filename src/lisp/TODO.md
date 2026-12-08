@@ -3306,6 +3306,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    groups. SELECT current_setting reached 3.45× C CPU and 2.19×
    RSS growth. See
    `/var/tmp/pg-lisp-p12-snapshot-drain-ready-ab.VPQBlq/summary.txt`.
+   The exact revision `5680575c9c8` also passed the full local
+   tmpfs workflow, including both client matrices, strict compile,
+   portal and window checks, scheduler and recovery gates, and
+   six zero-WAL repeat FREEZE passes. See
+   `/var/tmp/pg-lisp-p12-snapshot-drain-local-workflow.326feq/`.
    A disposable direct evaluator preserved the SELECT snapshot and
    called the native setting resolver on the checked literal operands.
    Eighteen trios matched exact results across four setting arguments
@@ -3334,6 +3339,19 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    2.43× C RSS growth. Four typed CALL and three SHOW controls
    remained within both targets. See
    `/var/tmp/pg-lisp-p12-bound-setting-ready-ab.gTCH5E/summary.txt`.
+   A follow-up profile of 200,000 exact TimeZone result rows
+   attributed 934 of 3,435 allocation samples to splitting setting
+   names for custom-setting validation. The validator now rejects
+   names without a dot before scanning component characters, and
+   checks dotted names without allocating substrings. The predicate
+   matched the previous version on 597,871 generated names and on
+   displaced strings and strings with fill pointers. All 2,234 Rove
+   tests passed in a fresh worker. All 14 groups in 42 exact-output
+   trios met both 3× targets. TimeZone CPU was 2.17–2.18× C,
+   client_encoding was 2.14× and the dotted setting was 2.12×.
+   The six SELECT setting cases used 1.85–1.99× C RSS growth.
+   See `/var/tmp/pg-lisp-p12-bound-execution-profile.9rHI8u/` and
+   `/var/tmp/pg-lisp-p12-dotted-scan-ready-ab.Ln7kZ1/summary.txt`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
