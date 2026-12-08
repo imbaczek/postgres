@@ -18344,6 +18344,34 @@ segment. The trial stayed out of production. See
      runs matched first-pass WAL and emitted zero repeat WAL.
      See `/var/tmp/pg-lisp-p14-uppercase-wal-hex-ab.ykxM9K/same-image-summary.txt`
      and `/var/tmp/pg-lisp-p14-uppercase-wal-hex-ab.ykxM9K/allocation-summary.txt`.
+      The exact encoder revision `3234294a6bc` passed the local client
+      and maintenance workflow, including segmented repeat FREEZE
+      with zero WAL, and the dedicated resource-parameter crash test.
+      The checkpoint snapshot fixture passed after committing its
+      inserts before issuing CHECKPOINT. See
+      `/var/tmp/pg-lisp-p14-uppercase-hex-local-workflow.oIL2Z5/`
+      and `/var/tmp/pg-lisp-p14-hex-recovery-targeted.l53Eao/`.
+      The separate follow-anchor suite reached a wire assertion
+      that also failed on the parent revision.
+      A 140-pair recheck of `3234294a6bc` measured 20 workload
+      groups on disk and tmpfs. All groups met the RSS growth
+      target at 0.42–2.16× C, and all 140 Lisp repeat freezes
+      emitted zero WAL. Thirteen groups met the CPU target.
+      Alternating external text used 3.42× C CPU on disk and
+      3.28× on tmpfs, leaving gaps of 35.00 and 18.84 ms.
+      The alternating indexed int4, int8 and ASCII127 disk
+      cases missed by 5.09, 3.73 and 3.94 ms, respectively.
+      See `/var/tmp/pg-lisp-p14-hex-device-recheck.nJy6b9/summary.txt`.
+      A row-count sweep ran 108 more C/Lisp pairs on both devices
+      with indexed int4, int8 and ASCII127 at 20,000, 80,000 and
+      160,000 rows. All 36 groups met the RSS growth target at
+      1.10–2.21× C. At 160,000 rows, alternating disk gaps were
+      4.38 ms for int4, 10.74 ms for int8 and 4.02 ms for ASCII127.
+      The matching middle-delete cases met the CPU target.
+      At those six disk medians Lisp used less CHECKPOINT CPU
+      than C. The remaining gap was in first FREEZE. All 108
+      Lisp repeat freezes emitted zero WAL. See
+      `/var/tmp/pg-lisp-p14-narrow-cpu-scaling.2PxwBE/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
