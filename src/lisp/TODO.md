@@ -2674,6 +2674,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     subqueries still used ordinary planning and matched C results.
     See `/var/tmp/pg-lisp-p12-scalar-subquery-loop-ab.gOK4yP/` and
     `/var/tmp/pg-lisp-p12-scalar-subquery-loop-final-c.Mz7izc/`.
+    The nested and flat bigint-to-smallint casts exposed a diagnostic
+    difference when the value overflows and the declared row type is
+    integer. C custom and auto plans reported `22003`; C generic plans
+    and Lisp reported `42804`. With a matching smallint result type,
+    both engines reported `22003`. The difference is present for flat
+    projections as well as scalar subqueries. See
+    `/var/tmp/pg-lisp-p12-cast-descriptor-custom-generic.3v1PZs/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
@@ -9647,6 +9654,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      102.1–102.7 MiB, up from 97.9–98.1 MiB after population.
      See `/var/tmp/pg-lisp-p13-current-client-rss-census.srdrdg/`.
 
+     An isolated saved-image trial replayed the same pinned FASLs while
+     deferring the full SB-SIMD contrib. Both images started, passed the
+     regex smoke check, and matched exact results in 18 client pairs at
+     50,000 rows. Deferred loading in a separate process also passed.
+     The replay image was 14.0 MiB smaller and reached readiness with
+     3.0 MiB less peak RSS. Client high-water fell 4.2–4.4 MiB in five
+     groups and rose 0.5 MiB for mixed UTF-8. Median client CPU changed
+     by −4.9% to +0.8%. This was an attribution trial using identical
+     FASLs, with no change to the production loader. See
+     `/var/tmp/pg-lisp-p13-simd-client-pairs.HKpCGU/`.
+
      Six current CPU profiles checked 36 operations each at 50,000
      rows and 64 KiB. The indexed ordered-bytea query spent 60 of 79
      samples inside index scanning, including 14 in canonical heap
@@ -14206,6 +14224,17 @@ CHECKPOINT CPU fell 1.4–4.2% in five of six external groups and rose
 controls varied by at most 1.6% in the timed phase. Survivor and payload
 checks passed, first-pass WAL matched, and repeat FREEZE emitted zero
 WAL. See `/var/tmp/pg-lisp-p14-toast-insert-route-source-ab.eapmz5/`.
+
+A same-image maintenance trial extended eligible contiguous WAL home
+write runs from 16 to 32 pages. It kept the 16-entry positional vector
+limit and checked the additional pages against the existing deferral
+rules. The external cases made 27–768 fewer write calls per FREEZE,
+with identical first-pass WAL and zero repeat WAL across all 27 pairs.
+Timed FREEZE plus CHECKPOINT CPU fell 2.1% for alternating text and
+10.8% for alternating repeated bytea. It rose 4.5–10.6% for the other
+four external groups. Indexed int4, int8 and ASCII127 changed by
+−2.1% to +0.5%. The default stays at 16 pages. See
+`/var/tmp/pg-lisp-p14-maintenance-wide-slab-ab.edLvB1/`.
 
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,
