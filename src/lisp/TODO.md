@@ -14811,6 +14811,31 @@ in combined CPU and −5.54 to −0.01 MiB in peak RSS. See
 `/var/tmp/pg-lisp-p14-fresh-heap-ab.5GkmRz/` and
 `/var/tmp/pg-lisp-p14-fresh-heap-indexed.5DIRzs/`.
 
+The exact commit `f0b4bd464a2` passed 30 fresh C/Lisp pairs on
+tmpfs. First-FREEZE CPU ranged from 3.87× to 5.24× C. Combined
+FREEZE and CHECKPOINT cluster CPU ranged from 2.24× to 3.23× C,
+with nine of ten groups within 3×. Alternating external text missed
+by 18.7 ms. Peak RSS was 1.08–1.10× C for external values and
+3.64–4.05× C for the indexed cases. The indexed cases were already
+15.82–26.31 MiB above their peak RSS ceilings before first FREEZE.
+All repeat FREEZE passes wrote zero WAL. See
+`/var/tmp/pg-lisp-p14-fresh-heap-current-c.nSo4LM/`.
+The strict commit hook and the native scheduler, restart, promotion,
+mandatory freeze, paired reloptions and compressed standby checks
+also passed on that exact revision.
+
+The file and offset traces found no spool writes during alternating
+external-text FREEZE. WAL used 87.5 MiB and relation writes used
+192.1 MiB. All 12,000 TOAST heap blocks were written twice,
+accounting for 93.75 MiB of repeat writes. Middle-delete text rewrote
+1,096 of the 12,000 blocks, and alternating random bytea rewrote
+none. The indexed int4 heap also showed both writes on 177 blocks
+for alternating deletes and 89 for middle deletes. All traced
+workloads passed survivor verification and wrote zero WAL on repeat
+FREEZE. Compressed traces, parsers and summaries are under
+`/var/tmp/pg-lisp-p14-write-attribution.96Qhex/` and
+`/var/tmp/pg-lisp-p14-write-offsets.0ZXzhp/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
