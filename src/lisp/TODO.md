@@ -9167,6 +9167,10 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   FREEZE emitted zero Lisp WAL on both segmented cases and the
   unsigned multi-index case. See
   `/var/tmp/pg-lisp-p13-post-crc-toast-local-workflow.CtH1pN/`.
+  The full clean-cache local workflow passed again at `39fea541599`.
+  Both psql matrices retained the same results, and all three Lisp
+  VACUUM holdouts again emitted zero WAL on repeat FREEZE. See
+  `/var/tmp/pg-lisp-p13-settings-index-local-workflow.QrNZeU/`.
   The saved image with the P14 DELETE and visibility-map changes passed
   required local parity again. Each engine passed 189 psql 20devel matrix
   scenarios, and 182 psql 16.15 matrix scenarios plus seven matching
@@ -9711,6 +9715,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      at 8 MiB setup GC, peak changed by −0.85 to +0.09 MiB and the
      ordered bytea client used 27.2% more CPU. The buffer trial stays
      experimental. See `/var/tmp/pg-lisp-p13-leaf-entry-scratch-c.m3106G/`.
+     A current-image census found 50,000 scalar equality probes during
+     mixed UTF-8 population and zero in the other five batched workloads.
+     A successful scalar insert and a rejected duplicate each reached
+     the counter. Reusing scalar probe handles would target the mixed
+     workload and leave the int4 RSS shortfall unaffected. See
+     `/var/tmp/pg-lisp-p13-probe-handle-checked-census.MZj41V/`.
 
      Six current CPU profiles checked 36 operations each at 50,000
      rows and 64 KiB. The indexed ordered-bytea query spent 60 of 79
