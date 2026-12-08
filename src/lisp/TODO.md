@@ -14678,6 +14678,30 @@ int8. Every pair matched FREEZE and CHECKPOINT WAL volume, and
 repeat FREEZE wrote no WAL. The prototype was reverted. Replay and
 results are under `/var/tmp/pg-lisp-p14-posting-item-ab.aUnmBF/`.
 
+The first-FREEZE allocation call graphs attribute 26–40% of samples
+to insertion through `PUTHASH/EQUAL`. All those samples descend
+through hash table growth. The shared dirty-page install and WAL
+contributor update each account for 9–16% of samples across int4,
+int8, ASCII127, external text and random bytea. The remaining
+insertions come from heap and B-tree VACUUM publication. The existing
+presizing and map reuse trials below measured mixed CPU and RSS.
+Profiles are under `/var/tmp/pg-lisp-p14-freeze-sampling-census.ALUBGg/`.
+
+The shared-reference trial stored contributors on the dirty reference
+through pending publication while keeping private staging unchanged.
+Four focused publication checks, three physical replay checks and
+a pressure-accounting probe passed with the feature enabled. Across
+30 tmpfs pairs, external workloads used 1.87–2.49 MiB less first-FREEZE
+allocation. CPU fell 3.4–13.1% for external text and changed −2.7% to
++0.4% for random bytea. Indexed int4, int8 and ASCII127 changed
+allocation by at most 0.20 MiB, and ASCII127 used 1.6–1.9% more CPU
+for both layouts. Peak RSS changed −5.14 to +1.58 MiB across all
+cases. Survivor and index checks passed, paired FREEZE and CHECKPOINT
+WAL volumes matched, and repeat FREEZE wrote no WAL. The test image
+added the reference slot to both arms. The prototype was reverted
+because the gains concentrated in external values. Replay and patches
+are under `/var/tmp/pg-lisp-p14-wal-contributors-ref-ab.9gDYTK/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
