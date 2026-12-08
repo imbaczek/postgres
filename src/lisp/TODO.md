@@ -14526,6 +14526,41 @@ are from one instrumented run per layout. All ten survivor checks
 passed and the repeat freezes wrote zero WAL. See
 `/var/tmp/pg-lisp-p14-wal-subphase-census.aJtSSb/`.
 
+A fresh alternating FREEZE profile at `7e224a6391c` covered
+external text, random external bytea and three indexed controls.
+All ten result checks passed and repeat FREEZE wrote zero WAL.
+Read and write accounted for 20 of 62 external-text CPU samples
+and 28 of 118 random-bytea samples. WAL control encoding appeared
+in six external-text samples and two random-bytea samples, counting
+callers. Each indexed CPU profile collected only 6–12 samples.
+Logs are under `/var/tmp/pg-lisp-p14-freeze-sampling-census.ALUBGg/`.
+
+A control-image formatting trial wrote the PGWAL6 prefix in one
+pass and reused its encoded bytes for both the CRC and final
+image. Seventy-eight generated checks and retained-reference
+fixtures matched the existing bytes. Eight focused Rove checks
+passed, including failure before control publication. All 25
+same-image pairs passed survivor and index checks, matched the
+first-pass Lisp FREEZE WAL volume, and wrote zero WAL on repeat
+FREEZE. Median first-FREEZE allocation fell 0.05–0.79 MiB.
+Combined FREEZE and CHECKPOINT CPU fell 1.7% on external text
+and 22.4% on indexed int4, and rose 3.6–5.8% on the other
+three workloads. The trial stayed out of production. Logs and
+the reversible patch are under
+`/var/tmp/pg-lisp-p14-wal-control-format-ab.oLzz1T/`.
+
+A multiplicative hash for WAL page keys sped up synthetic successful
+lookups by about 56% for ordered keys and 27% for shuffled keys.
+Six focused Rove checks passed with the trial enabled. In 25 paired
+server runs, first-pass FREEZE WAL volume matched and repeat FREEZE
+wrote zero WAL. Median combined FREEZE and CHECKPOINT CPU fell 0.7%
+for random bytea, was flat for indexed int4, and rose 1.4–2.2% for
+external text, indexed int8 and indexed ASCII127. First-FREEZE
+allocation increased by 1.7 MiB for random bytea and 2.2 MiB for
+external text. Peak RSS changes ranged from −0.2 to +2.3 MiB. The
+trial was reverted. Results, replay and patch are under
+`/var/tmp/pg-lisp-p14-wal-mixed-key-hash-ab.Vj0nqc/`.
+
 A local 256-bit VPCLMULQDQ CRC32C prototype matched 199,416 seeded
 slices, including unaligned starts and lengths through 1 MiB. It used
 about 28–32% less CPU for 1 KiB through 1 MiB slices, with zero observed
