@@ -14735,6 +14735,38 @@ The prototype was reverted
 because the gains concentrated in external values. Replay and patches
 are under `/var/tmp/pg-lisp-p14-wal-contributors-ref-ab.9gDYTK/`.
 
+The setup-memory trial used an 8 MiB GC interval during INSERT and
+DELETE and restored 32 MiB before the pre-VACUUM checkpoint. All
+20 C and two-Lisp trios passed. Peak RSS through DELETE fell
+11.77–30.95 MiB in every group. The indexed cases still peaked at
+3.15–3.52× C through first FREEZE, despite saving 13.78–17.30 MiB.
+Middle external text rose 11.23 MiB through FREEZE. Combined FREEZE
+and CHECKPOINT CPU fell 15.2–16.9% for int4 and rose 10.1–16.2% for
+int8 and 6.9–21.1% for ASCII127. Timed GC accounted for 1.42–1.84 ms
+of the int4 decrease and 1.25–1.44 ms of the int8 increase. WAL
+volumes matched between the Lisp arms, and all 40 Lisp repeats wrote
+zero WAL. Defaults stayed in place. Replay and results are under
+`/var/tmp/pg-lisp-p14-setup-gc-ab.JKM3Ih/`.
+
+The indexed FREEZE profile passed twelve 240,000-row runs across
+int4, int8 and ASCII127. Every repeat wrote zero WAL. The two
+alternating int4 profiles attributed six of 34 samples to posting
+survivor packing. The other five workload and layout combinations
+had one or two such samples each. An isolated REPL loop copying
+six million TIDs took 29.6–29.7 ms with slice copies and 4.7 ms
+with pinned x86-64 word copies. The destination bytes matched.
+The profile is under `/var/tmp/pg-lisp-p14-indexed-freeze-profile.MIjKZl/`.
+
+The word-copy trial matched 128 complete rebuilt pages and 120 short
+copy cases, including unaligned TIDs and a TID ending at the source
+boundary. Three focused Rove checks passed. In 30 tmpfs pairs,
+combined FREEZE and CHECKPOINT CPU fell 3.8% for alternating int4
+and rose 3.3–4.9% across int8 layouts. The remaining workloads
+varied in both directions. Peak RSS changed by at most 0.61 MiB
+and allocation by at most 0.016 MiB. All WAL volumes matched and
+repeat FREEZE wrote no WAL. The prototype was reverted. Replay is
+under `/var/tmp/pg-lisp-p14-posting-words-ab.GMxX9d/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
