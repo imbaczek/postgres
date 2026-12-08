@@ -14095,6 +14095,19 @@ restart and promotion passed. See
 `/var/tmp/pg-lisp-p14-wide-crc-macro-startup.93nCFY/` and
 `/var/tmp/pg-lisp-p14-wide-crc-macro-functional.9UUyKS/`.
 
+All 42 paired C/Lisp runs with the production kernel passed survivor,
+payload, and applicable index checks. Every Lisp repeat freeze wrote
+zero WAL. Median FREEZE plus CHECKPOINT cluster CPU ranged from
+1.78× to 3.69× C and cumulative peak RSS from 0.85× to 3.81× C.
+Alternating-delete external text and indexed int4, int8 and ASCII127
+still exceeded the CPU target. The two random-bytea layouts used
+2.10× and 2.32× C CPU. See `/var/tmp/pg-lisp-p14-wide-crc-c-final.VTiyyc/`.
+Another 12 same-image pairs toggled wide dispatch before FREEZE on
+the three alternating indexed workloads. Median FREEZE plus CHECKPOINT
+CPU fell 0.7% on int8 and 5.2% on ASCII127 and rose 2.4% on int4.
+WAL volume matched and every repeat freeze wrote zero WAL. See
+`/var/tmp/pg-lisp-p14-wide-crc-final-indexed-ab.ZEcj30/`.
+
 A full GC between the fixture checkpoint and FREEZE was tested in
 24 same-image tmpfs pairs across external text and indexed int4, int8
 and ASCII127. All pairs passed survivor and index checks, matched WAL
