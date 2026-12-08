@@ -159,6 +159,32 @@
       (rove:ok (every (lambda (octet) (= octet 201)) (subseq arena end)))
       (rove:ok (rove:signals (decode-query-sort-spill-item arena (1- end) nil start) 'error))))
 
+(rove:deftest compact-sort-growth-reuses-the-run-builder-workspace
+    (let* ((budget (* 8 +query-sort-spill-buffer-size+))
+           (buffer (make-query-sort-run-buffer :memory-limit budget))
+           (run (make-compact-sort-run))
+           (first (make-query-sort-item 1 nil (vector (make-string 3000 :initial-element #\x))))
+           (second (make-query-sort-item 2 nil (vector (make-string 2500 :initial-element #\y)))))
+      (unwind-protect
+           (progn
+             (rove:ok (eq :accepted (stage-compact-sort-run-item buffer run first 1 1 budget)))
+             (let ((scratch (query-sort-run-buffer-spill-buffer buffer))
+                   (frames (compact-sort-run-frames run)))
+               (rove:ok scratch)
+               (rove:ok (eq :accepted (stage-compact-sort-run-item buffer run second 2 2 budget)))
+               (rove:ok (not (eq frames (compact-sort-run-frames run))))
+               (rove:ok (eq scratch (query-sort-run-buffer-spill-buffer buffer)))
+               (rove:ok (equalp first (read-compact-sort-run-item run 0)))
+               (rove:ok (equalp second (read-compact-sort-run-item run 1))))
+             (setf (query-sort-run-buffer-compact-run buffer) run)
+             (multiple-value-bind (reader method) (finish-query-sort-run-buffer buffer)
+               (unwind-protect
+                    (progn
+                      (rove:ok (eq :in-memory method))
+                      (rove:ok (null (query-sort-run-buffer-spill-buffer buffer))))
+                 (close-sql-iterator reader))))
+        (close-query-sort-run-buffer buffer))))
+
 (rove:deftest sort-spill-compact-array-and-inet
     (let* ((buffer (make-query-sort-spill-buffer))
            (array (make-sql-array :element-type-id :inet :dimensions '(1 3) :lower-bounds '(-2 0)

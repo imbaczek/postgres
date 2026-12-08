@@ -535,7 +535,12 @@ and the 256-entry histogram in BUCKETS."
         (replace replacement frames :end2 (compact-sort-run-used run))
         (setf (compact-sort-run-frames run) replacement)))))
 
-(defun stage-compact-sort-run-item (run item leading trailing budget)
+(defun query-sort-run-spill-workspace (buffer)
+  "Return the run builder's bounded encoding scratch."
+  (or (query-sort-run-buffer-spill-buffer buffer)
+      (setf (query-sort-run-buffer-spill-buffer buffer) (make-query-sort-spill-buffer))))
+
+(defun stage-compact-sort-run-item (buffer run item leading trailing budget)
   "Copy ITEM into the run and return :ACCEPTED, :FULL, or :UNSUPPORTED."
   (let ((index (compact-sort-run-count run))
         (start (compact-sort-run-used run)))
@@ -547,7 +552,7 @@ and the 256-entry histogram in BUCKETS."
                  (min (+ start +query-sort-spill-buffer-size+)
                       (length (compact-sort-run-frames run))))))
       (unless size
-        (let ((scratch (make-query-sort-spill-buffer)))
+        (let ((scratch (query-sort-run-spill-workspace buffer)))
           (setf size (encode-query-sort-spill-item item scratch))
           (unless size (return-from stage-compact-sort-run-item :unsupported))
           (let ((end (+ start size)))
@@ -651,7 +656,7 @@ and the 256-entry histogram in BUCKETS."
          (run (make-compact-sort-run :key-bytes key-bytes)))
     (dolist (item (reverse (query-sort-run-buffer-items buffer)))
       (multiple-value-bind (leading trailing) (compact-sort-item-keys item slots key-bytes)
-        (unless (and leading (eq :accepted (stage-compact-sort-run-item run item leading trailing budget)))
+        (unless (and leading (eq :accepted (stage-compact-sort-run-item buffer run item leading trailing budget)))
           (setf (query-sort-run-buffer-compact-key-slots buffer) nil)
           (return-from start-compact-sort-run nil))))
     (setf (query-sort-run-buffer-items buffer) nil
@@ -673,10 +678,10 @@ and the 256-entry histogram in BUCKETS."
         (unless run
           (setf run (start-compact-sort-run buffer slots budget))
           (unless run (return-from offer-compact-sort-run-item nil)))
-        (let ((status (stage-compact-sort-run-item run item leading trailing budget)))
+        (let ((status (stage-compact-sort-run-item buffer run item leading trailing budget)))
           (when (and (eq status :full) (plusp (compact-sort-run-count run)) (>= total limit))
             (flush-compact-sort-run buffer)
-            (setf status (stage-compact-sort-run-item run item leading trailing budget)))
+            (setf status (stage-compact-sort-run-item buffer run item leading trailing budget)))
           (when (eq status :accepted)
             (incf (query-sort-run-buffer-bytes buffer) bytes)
             (return-from offer-compact-sort-run-item t))))))
@@ -700,9 +705,7 @@ and the 256-entry histogram in BUCKETS."
 (defun flush-query-sort-run (buffer arena)
   (when (query-sort-run-buffer-items buffer)
     (let ((items (copy-sort-run-into-arena (query-sort-run-buffer-items buffer) arena))
-          (spill-buffer (or (query-sort-run-buffer-spill-buffer buffer)
-                            (setf (query-sort-run-buffer-spill-buffer buffer)
-                                  (make-query-sort-spill-buffer)))))
+          (spill-buffer (query-sort-run-spill-workspace buffer)))
       (setf (query-sort-run-buffer-items buffer) nil
             (query-sort-run-buffer-bytes buffer) 0)
       (sb-sys:without-interrupts
@@ -749,7 +752,8 @@ and the 256-entry histogram in BUCKETS."
           (flush-compact-sort-run buffer)
           (let ((reader (make-compact-sort-run-reader compact order)))
             (setf (query-sort-run-buffer-compact-run buffer) nil
-                  (query-sort-run-buffer-compact-key-slots buffer) nil)
+                  (query-sort-run-buffer-compact-key-slots buffer) nil
+                  (query-sort-run-buffer-spill-buffer buffer) nil)
             (return-from finish-query-sort-run-buffer (values reader :in-memory))))
       (setf (query-sort-run-buffer-compact-run buffer) nil
             (query-sort-run-buffer-compact-key-slots buffer) nil))
@@ -767,7 +771,8 @@ and the 256-entry histogram in BUCKETS."
       (t
        (let ((items (query-sort-run-buffer-items buffer)))
          (unless top-n-p (setf items (copy-sort-run-into-arena items arena)))
-         (setf (query-sort-run-buffer-items buffer) nil)
+         (setf (query-sort-run-buffer-items buffer) nil
+               (query-sort-run-buffer-spill-buffer buffer) nil)
          (setf items (stable-sort (nreverse items)
                                   (lambda (left right) (select-sort-item-less-p left right order))))
          (when arena (setf items (copy-query-sort-value items)))
