@@ -466,7 +466,8 @@ portal owner so a bounded Execute can resume the same plan and snapshot.
 Detach active index scans before a suspended execution releases its leases.
 On completion or error, close the iterators while those leases are still held."
   (let ((count 0)
-        (*borrow-terminal-fetch-row-p* (and row-receiver (eq row-receiver *scalar-fetch-receiver*)))
+        (*terminal-fetch-row* (when (and row-receiver (eq row-receiver *scalar-fetch-receiver*))
+                                (make-array 1)))
         (*select-routine-evaluator-cache* :empty)
         (*select-plpgsql-body-cache* :empty)
         (*select-plpgsql-template-cache* :pending)
@@ -2003,8 +2004,8 @@ so it cannot identify the invalid span in a Bind field."
                    (when length (+ +query-spill-vector-overhead+ (* 4 length))))))))
         (when (and value-bytes
                    (<= count (floor (- (effective-query-work-memory-bytes)
-                                       +query-spill-vector-overhead+)
-                                    ;; Allow both vectors while growing the store.
+                                       ;; Two value vectors can coexist with the scratch row.
+                                       (* 3 +query-spill-vector-overhead+) 8)
                                     (+ 16 (max value-bytes (query-spill-value-size +null+))))))
           count)))))
 

@@ -623,6 +623,17 @@
             (close-query-row-spool ascii)
             (close-query-row-spool unicode))))))
 
+(rove:deftest scalar-fetch-reserves-space-for-concurrent-vectors
+    (let ((*backend* nil)
+          (*query-work-memory-bytes* (* 64 1024))
+          (one '(:direction :forward :count 1)))
+      (rove:ok (eql 512 (in-memory-scalar-fetch-count '(:direction :forward :count 512)
+                                                      '((:type :int8)))))
+      (rove:ok (eql 1 (in-memory-scalar-fetch-count
+                       one (list (list :type :varchar :typmod (sql-varchar-typmod 16310))))))
+      (rove:ok (null (in-memory-scalar-fetch-count
+                      one (list (list :type :varchar :typmod (sql-varchar-typmod 16320))))))))
+
 (rove:deftest compact-spool-retains-narrow-fetch-at-64-kib
     (with-query-temp-files
       (let ((spool (make-compact-query-row-spool (* 64 1024)))

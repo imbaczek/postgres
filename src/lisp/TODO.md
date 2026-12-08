@@ -9689,6 +9689,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      reload, snapshot, shared temp quota, and cleanup.
      See `/var/tmp/pg-lisp-p13-scalar-fetch-production-ab.nP6fyA/`.
 
+     The scalar FETCH budget now accounts for the one-column scratch
+     row and both value vectors during growth. The projection scratch
+     lives only for the matching receiver's slice, so a suspended
+     source cursor does not retain its last value through that scratch.
+     The boundary test covers both sides of the 64 KiB budget and
+     keeps the 512-row int8 case admitted. All 2,223 Rove checks and
+     36 fresh C/Lisp performance pairs passed. Client CPU medians
+     were 1.90–2.74× C and peak RSS was 2.11–3.87× C.
+     See `/var/tmp/pg-lisp-p13-scalar-fetch-boundary-ab.TGnOLC/`.
+
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
      of samples for the int4, int8 and interleaved bytea and text cases.

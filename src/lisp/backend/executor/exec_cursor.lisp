@@ -1514,8 +1514,8 @@ separate projection. Closing the result closes the sort and its source."
                  (null (project-set-projection-node node)))
         (1- (second expression))))))
 
-(defvar *borrow-terminal-fetch-row-p* nil
-  "The current FETCH receiver consumes a single-column projection synchronously.")
+(defvar *terminal-fetch-row* nil
+  "The single-column scratch row owned by the current FETCH receiver.")
 
 (defun make-terminal-wire-column-iterator (node relations slot)
   "Project a terminal column, borrowing the row vector only for a synchronous receiver.
@@ -1539,19 +1539,17 @@ use the ordinary iterator because they may retain input rows."
       (if *datum-origin-capture*
           (make-physical-plan-iterator (third node) relations)
           (build-input (third node) relations)))
-    (let ((borrowed-row nil))
-      (lambda (row)
-        (if (and row (not *datum-origin-capture*))
-            (let ((value (aref row slot)))
-              (values (if *borrow-terminal-fetch-row-p*
-                          (let ((output (or borrowed-row (setf borrowed-row (make-array 1)))))
-                            (setf (svref output 0) value)
-                            output)
-                          (vector value))
-                      t nil))
-            (multiple-value-bind (projected origins)
-                (project-physical-row row (second node) nil nil)
-              (values (car projected) t origins))))))))
+    (lambda (row)
+      (if (and row (not *datum-origin-capture*))
+          (let ((value (aref row slot))
+                (output *terminal-fetch-row*))
+            (values (if output
+                        (progn (setf (svref output 0) value) output)
+                        (vector value))
+                    t nil))
+          (multiple-value-bind (projected origins)
+              (project-physical-row row (second node) nil nil)
+            (values (car projected) t origins)))))))
 
 (defvar *terminal-routine-wire-demand* nil
   "The exact terminal FROM scan node and its wire-only text slots during iterator construction.")
