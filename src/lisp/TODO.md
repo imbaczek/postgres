@@ -3221,6 +3221,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    the benefit available from changes to the timed routine itself.
    See `/var/tmp/pg-lisp-common-gc14.HZaE4D/routine-rss-budgets.txt`.
 
+   At `7aa4b2d1f92`, the 9.5 MiB deferred-SIMD image passed exact
+   results and the CPU target in all 81 tmpfs pairs across 27
+   groups. Median CPU was 1.71–2.49× C and median peak RSS was
+   3.21–4.03× C, or 70.80–76.54 MiB. The 3× C budgets were
+   52.84–71.57 MiB. Twenty-four groups exceeded their budgets
+   at readiness, and all 27 exceeded them by the end of setup.
+   The lower collection interval did not change which groups
+   meet the overall RSS target. See
+   `/var/tmp/pg-lisp-p12-routine-gc9p5.SwIhnL/summary.txt`.
+
    At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
    cases passed the exact binary checks. Median routine CPU was
    1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
@@ -10440,7 +10450,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      passed. See
      `/var/tmp/pg-lisp-p13-fetch-gc9p5-10.cxKUrG/summary.txt`.
      The tmpfs rerun used the same two images across 48
-     trios. The 9.5 MiB pivot met both targets in every
+     trios. The 9.5 MiB interval met both targets in every
      group, with CPU at 1.881–2.761× C and peak RSS at
      1.139–2.946× C. The smallest RSS margin was 1.45 MiB
      for 64 KiB int8. Exact client checks passed.
@@ -15528,6 +15538,39 @@ target in the shared matrix. Survivor and index checks, paired
 first-pass WAL sizes and zero-WAL repeat checks passed. See
 `/var/tmp/pg-lisp-p14-rebuilt-leaf-reuse.gnqlnf/summary.txt` and
 `/var/tmp/pg-lisp-p14-rebuilt-leaf-80k.LiAhjj/summary.txt`.
+All twelve integer failures in the 40,000-row matrix crossed
+the RSS limit during INSERT. All three alternating ASCII127
+failures first crossed it during DELETE. Before FREEZE, the
+median indexed integer peaks were 82.09–84.54 MiB against
+76.82–77.59 MiB budgets. The alternating ASCII127 group was
+already at 94.60 MiB against an 88.01 MiB budget.
+
+Recycling the old leaf alone, with the replacement's existing
+WAL ownership mode, saved 5.89 MiB of INSERT allocations for
+int4, 8.26–8.31 MiB for int8 and 14.26–14.27 MiB for ASCII127
+in 30 trios. The 80,000-row holdouts saved 12.28, 16.48 and
+28.30 MiB respectively. All six indexed RSS groups still missed
+in the shared matrix and five peaked higher than the baseline.
+Survivors, index entries, first-pass WAL parity and zero-WAL
+repeat checks passed. See
+`/var/tmp/pg-lisp-p14-old-leaf-reuse.Kryz0w/summary.txt` and
+`/var/tmp/pg-lisp-p14-old-leaf-80k.FAhki4/summary.txt`.
+A same-image comparison with allocation and GC probes off
+reduced the collection interval from 11 to 9.5 MiB. Across
+15 alternating-layout trios, int4 and int8 peak RSS fell
+2.68 and 2.59 MiB respectively, while both still exceeded
+their budgets by 7.33–7.98 MiB. ASCII127 exceeded its
+budget by 10.69 MiB, and ASCII127 and external text still
+missed combined CPU. Exact survivors, index checks and WAL
+checks passed. The old-leaf trial was reverted. See
+`/var/tmp/pg-lisp-p14-old-leaf-gc9p5-11.BJDAFw/summary.txt`.
+A REPL trial reused a one-value workspace during index-key
+preparation, following C's caller-owned datum workspace in
+`FormIndexDatum`. About 20,000 rows with int4, int8 and
+varchar indexes matched packed keys and uniqueness flags,
+including NULL and multibyte values. The trial saved 0.88 MiB
+of transient allocation with flat CPU, well below the observed
+RSS gap. The source remains unchanged.
 
 The archived syscall trace attributes 215 WAL writes and 217
 WAL seeks to alternating external-text FREEZE while writing
