@@ -1159,7 +1159,9 @@ Weak keys allow replaced descriptors to be collected."
                    (rank-mixed-positional-routines name arguments nil visible-stored visible-native options))))
               (t (analyze-stored-routine-call name arguments nil candidates options)))))
       (if outputs-p
-          (bind-procedure-call-arguments call (find (getf (cdddr call) :routine-oid) stored :key #'pg-routine-oid))
+          (let ((routine (find (getf (cdddr call) :routine-oid) stored :key #'pg-routine-oid)))
+            (multiple-value-bind (call output-variables) (bind-procedure-call-arguments call routine)
+              (values call output-variables routine)))
           call))))
 
 (defun prepare-call-statement (ast &optional static-plpgsql-p)
@@ -1185,15 +1187,15 @@ Weak keys allow replaced descriptors to be collected."
         collect (list :name (or name (format nil "column~d" index))
                       :type type :typmod -1 :table-oid 0 :attnum 0)))
 
-(defun invoke-call-statement (ast &optional caller plpgsql-context)
+(defun invoke-call-statement (ast &optional caller plpgsql-context prepared-call)
   "Invoke a procedure within the caller's transaction and return its optional result row."
   (unless (eq plpgsql-context :return-query)
     (check-procedural-utility-volatility caller "CALL"))
   (multiple-value-bind (call output-variables bound-p)
       (let ((bound-call (getf ast :bound-call)))
-        (if bound-call
-            (values bound-call nil t)
-            (prepare-call-statement ast (eq plpgsql-context :static))))
+        (cond (bound-call (values bound-call nil t))
+              (prepared-call prepared-call)
+              (t (prepare-call-statement ast (eq plpgsql-context :static)))))
     (let* ((routine (if bound-p
                         (let ((oid (getf (cdddr call) :routine-oid)))
                           (or (sql-routine-by-oid oid)

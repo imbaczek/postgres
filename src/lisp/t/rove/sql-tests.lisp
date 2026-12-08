@@ -680,6 +680,59 @@
         (setf (gethash "search_path" settings) "pg_catalog, public")
         (rove:ok (prepare-plpgsql-return-query-setting-targets unqualified t)))))
 
+(rove:deftest return-query-call-cache-rebinds-live-arguments
+    (let* ((*catalog* (make-catalog :next-oid 20000))
+           (*backend* (make-backend))
+           (*plpgsql-execution-p* t)
+           (*plpgsql-argument-values* (vector +null+))
+           (*query-parameter-values* *plpgsql-argument-values*)
+           (*select-plpgsql-return-query-call* :empty)
+           (variable (make-plpgsql-variable :name "seed" :type :int4 :typmod -1
+                                            :value +null+ :argument-slot 0))
+           (*plpgsql-variables* (list variable))
+           (database (current-database))
+           (writer (make-catalog-transaction database))
+           (query (first (parse-statements "CALL p12_rebind(seed, NULL)")))
+           (omitted (first (parse-statements "CALL p12_default(seed)"))))
+      (dolist (routine
+               (list (make-pg-routine :oid 20001 :name "p12_rebind" :schema "public"
+                                      :procedure-p t :result-type :record :result-fields '(("result" :int4))
+                                      :argument-names '("seed") :argument-types '(:int4) :parameter-modes '(:in :out))
+                     (make-pg-routine :oid 20002 :name "p12_rebind" :schema "pg_catalog"
+                                      :procedure-p t :result-type :record :result-fields '(("result" :int4))
+                                      :argument-names '("seed") :argument-types '(:int4) :parameter-modes '(:in :out))
+                     (make-pg-routine :oid 20003 :name "p12_default" :schema "public"
+                                      :procedure-p t :result-type :record :result-fields '(("result" :int4))
+                                      :argument-names '("seed") :argument-types '(:int4) :parameter-modes '(:out :in)
+                                      :argument-defaults (list (list :bound-default
+                                                                     (list :const +null+ :explicit-cast t
+                                                                           :type :int4 :typmod -1))))))
+        (catalog-transaction-stage writer :routine (pg-routine-signature routine) routine))
+      (setf (database-routines database)
+            (database-routines (catalog-transaction-prepare-database writer database))
+            (gethash "search_path" (backend-settings *backend*)) "public, pg_catalog")
+      (let ((default-call (cached-plpgsql-return-query-call omitted)))
+        (rove:ok (eq +null+ (eval-expr (first (third default-call)) nil)))
+        (assign-plpgsql-variable variable 53 :int4)
+        (let ((second-default-call (cached-plpgsql-return-query-call omitted)))
+          (rove:ok (eq :const (caar (third second-default-call))))
+          (rove:ok (eq +null+ (eval-expr (first (third second-default-call)) nil)))))
+      (assign-plpgsql-variable variable +null+ :int4)
+      (let ((first-call (cached-plpgsql-return-query-call query)))
+        (rove:ok (eq :const (caar (third first-call))))
+        (assign-plpgsql-variable variable 53 :int4)
+        (let ((hit (cached-plpgsql-return-query-call query)))
+          (rove:ok (eq :parameter (caar (third hit))))
+          (rove:ok (eq hit (cached-plpgsql-return-query-call query)))
+          (rove:ok (= 53 (eval-expr (first (third hit)) nil)))
+          (rove:ok (= 20001 (getf (cdddr hit) :routine-oid))))
+        (setf (gethash "search_path" (backend-settings *backend*)) "pg_catalog, public")
+        (let ((other (cached-plpgsql-return-query-call query)))
+          (rove:ok (= 20002 (getf (cdddr other) :routine-oid))))
+        (let ((transaction (make-catalog-transaction database)))
+          (setf (backend-catalog-transaction *backend*) transaction)
+          (rove:ok (null (cached-plpgsql-return-query-call query)))))))
+
 (rove:deftest return-query-setting-cache-follows-routine-catalogs
     (let* ((*catalog* (make-catalog :next-oid 20000))
            (*backend* (make-backend))

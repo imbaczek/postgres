@@ -759,40 +759,47 @@ USING values on every execution."
           (error condition))
         nil))))
 
+(defun shared-plpgsql-routine-analysis-context ()
+  "Under the writer lock, identify the catalog view for reusable routine analysis.
+Private catalog changes and pending portal refreshes require ordinary analysis."
+  (unless (or (backend-catalog-transaction *backend*)
+              (and *use-portal-routine-catalog*
+                   (backend-portal-routine-accept-pending-p *backend*)))
+    (let ((database (current-database)))
+      (values database
+              (or (and *use-portal-routine-catalog*
+                       (backend-portal-routine-catalog *backend*))
+                  (database-routines database))
+              (database-native-routine-namespaces database)
+              (session-search-path)))))
+
 (defun cached-plpgsql-return-query-setting-targets (query raw-targets)
   "Reuse analysis while the effective routine catalogs and search path still match.
-The caller holds the catalog writer lock. Private catalog edits can mutate in
-place, and a pending portal snapshot can change during analysis, so both cases
-take the fresh path. Cache only successful native resolution."
-  (when (or (backend-catalog-transaction *backend*)
-            (and *use-portal-routine-catalog*
-                 (backend-portal-routine-accept-pending-p *backend*)))
-    (return-from cached-plpgsql-return-query-setting-targets
-      (plpgsql-return-query-setting-targets-locked raw-targets t)))
-  (let* ((entry (assoc query (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)
-                       :test #'eq))
-         (database (current-database))
-         (routines (or (and *use-portal-routine-catalog*
-                            (backend-portal-routine-catalog *backend*))
-                       (database-routines database)))
-         (native-overrides (database-native-routine-namespaces database))
-         (path (session-search-path)))
-    (destructuring-bind (&optional targets old-database old-routines old-native-overrides old-path)
-        (cdr entry)
-      (when (and targets
-                 (eq database old-database)
-                 (eq routines old-routines)
-                 (eq native-overrides old-native-overrides)
-                 (equal path old-path))
-        (return-from cached-plpgsql-return-query-setting-targets targets)))
-    (let ((targets (plpgsql-return-query-setting-targets-locked raw-targets t)))
-      (cond (targets
-             (let ((value (list targets database routines native-overrides (copy-seq path))))
-               (if entry
-                   (setf (cdr entry) value)
-                   (push (cons query value) (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)))))
-            (entry (setf (cdr entry) nil)))
-      targets)))
+Call under the writer lock so a newly resolved target and its catalog view
+agree. Private catalog edits and pending portal acceptance require fresh analysis."
+  (multiple-value-bind (database routines native-overrides path)
+      (shared-plpgsql-routine-analysis-context)
+    (unless database
+      (return-from cached-plpgsql-return-query-setting-targets
+        (plpgsql-return-query-setting-targets-locked raw-targets t)))
+    (let ((entry (assoc query (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)
+                        :test #'eq)))
+      (destructuring-bind (&optional targets old-database old-routines old-native-overrides old-path)
+          (cdr entry)
+        (when (and targets
+                   (eq database old-database)
+                   (eq routines old-routines)
+                   (eq native-overrides old-native-overrides)
+                   (equal path old-path))
+          (return-from cached-plpgsql-return-query-setting-targets targets)))
+      (let ((targets (plpgsql-return-query-setting-targets-locked raw-targets t)))
+        (cond (targets
+               (let ((value (list targets database routines native-overrides (copy-seq path))))
+                 (if entry
+                     (setf (cdr entry) value)
+                     (push (cons query value) (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)))))
+              (entry (setf (cdr entry) nil)))
+        targets))))
 
 (defun prepare-plpgsql-return-query-setting-targets (query &optional static-p)
   "Analyze literal setting calls without building full SELECT state.
@@ -946,6 +953,90 @@ direct projection."
                         (simple-select-wire-text-demand root relations *plpgsql-result-wire-text-slots*))))
                (map-query-plan-rows plan relations receive-row :borrow-row-values-p t))))))))
 
+(defvar *select-plpgsql-return-query-call* nil
+  "Most recent static CALL analyzed within a SELECT slice.")
+
+(defun plpgsql-return-query-call-inputs (query)
+  "Recognize positional arguments that read routine parameters or supply NULL outputs."
+  (unless (getf query :variadic)
+    (loop for syntax in (getf query :arguments)
+          for variable = (plpgsql-direct-variable-source syntax)
+          when (and variable
+                    (plpgsql-variable-argument-slot variable)
+                    (member (plpgsql-variable-type variable) '(:int2 :int4 :int8 :text :varchar))
+                    (= (plpgsql-variable-typmod variable) -1))
+            collect variable into inputs
+          else unless (equal syntax (list :const +null+))
+                 do (return nil)
+          finally (return inputs))))
+
+(defun prepare-plpgsql-return-query-call (query)
+  "Keep a successful analysis only when every input is an unchanged parameter read."
+  (multiple-value-bind (call output-variables routine)
+      (let ((*plpgsql-call-destinations* nil))
+        (analyze-call-statement (own-plpgsql-syntax query)))
+    (declare (ignore output-variables))
+    (let ((inputs (plpgsql-return-query-call-inputs query))
+          (modes (when routine (pg-routine-parameter-modes routine)))
+          (arguments (getf query :arguments)))
+      (if (and inputs modes
+               (not (pg-routine-variadic-element-type routine))
+               (= (length modes) (length arguments))
+               ;; A default or an OUT operand can equal an input's current value.
+               (every (lambda (mode syntax)
+                        (eq (eq mode :out) (eq (first syntax) :const)))
+                      modes arguments)
+               (equal (third call) (mapcar #'plpgsql-variable-expression inputs)))
+          (values call
+                  (list (list* (first call) (second call)
+                               (loop for variable in inputs
+                                     for expression in (third call)
+                                     collect (list* :parameter (1+ (plpgsql-variable-argument-slot variable))
+                                                    (cddddr expression)))
+                               (cdddr call))
+                        (loop for variable in inputs
+                              collect (list (plpgsql-variable-argument-slot variable)
+                                            (plpgsql-variable-type variable)
+                                            (plpgsql-variable-collation-oid variable)))))
+          call))))
+
+(defun cached-plpgsql-return-query-call (query)
+  "Analyze a static CALL in a SELECT slice and reuse an eligible plan there."
+  (when (and *select-plpgsql-return-query-call*
+             (null (getf query :bound-call))
+             (eq *query-parameter-values* *plpgsql-argument-values*)
+             *plpgsql-argument-values*
+             (not (or *prepared-routine-bindings* *persistent-expression-context*
+                      *validating-sql-routine* *select-analysis-only-p*)))
+    (with-write-lock
+      (multiple-value-bind (database routines native path)
+          (shared-plpgsql-routine-analysis-context)
+        (when database
+          (when (consp *select-plpgsql-return-query-call*)
+            (destructuring-bind (old-query old-database old-routines old-native old-path old-collation
+                                 plan layout)
+                *select-plpgsql-return-query-call*
+              (when (and (eq query old-query) (eq database old-database)
+                         (eq routines old-routines) (eq native old-native) (equal path old-path)
+                         (eql *sql-routine-input-collation* old-collation)
+                         ;; Admission proved that every constant is a bare NULL for an OUT slot.
+                         (loop for syntax in (getf query :arguments)
+                               always (or (eq (first syntax) :const)
+                                          (destructuring-bind (&optional slot type collation) (pop layout)
+                                            (let ((variable (plpgsql-direct-variable-source syntax)))
+                                              (and variable (eql slot (plpgsql-variable-argument-slot variable))
+                                                   (eq type (plpgsql-variable-type variable))
+                                                   (= -1 (plpgsql-variable-typmod variable))
+                                                   (eql collation (plpgsql-variable-collation-oid variable))))))
+                               finally (return (null layout))))
+                (return-from cached-plpgsql-return-query-call plan))))
+          (multiple-value-bind (call cached) (prepare-plpgsql-return-query-call query)
+            (when cached
+              (setf *select-plpgsql-return-query-call*
+                    (list* query database routines native (copy-seq path) *sql-routine-input-collation*
+                           cached)))
+            call))))))
+
 (defun append-plpgsql-return-query-rows (query &optional static-p)
   "Append a checked query's rows and return true if any were added.
 Static syntax is shared with the routine body. Own it when ordinary planning
@@ -953,7 +1044,11 @@ may specialize the syntax instead of using a loop-local projection."
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
          (type (getf query :type))
-         (query (if (and static-p (not (eq type :select))) (own-plpgsql-syntax query) query))
+         (prepared-call (when (and static-p (eq type :call))
+                          (cached-plpgsql-return-query-call query)))
+         (query (if (and static-p (not (eq type :select)) (null prepared-call))
+                    (own-plpgsql-syntax query)
+                    query))
          (routine *plpgsql-routine*)
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
@@ -971,7 +1066,7 @@ may specialize the syntax instead of using a loop-local projection."
       (declare (dynamic-extent #'receive-row))
       (cond
         ((eq type :call)
-         (multiple-value-bind (row targets) (invoke-call-statement query routine :return-query)
+         (multiple-value-bind (row targets) (invoke-call-statement query routine :return-query prepared-call)
            (check-utility-shape targets)
            (receive-row row)))
         ((eq type :show)

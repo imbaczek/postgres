@@ -6402,6 +6402,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    6.1% higher across the separate image runs. The trial stayed out of
    production. The patch and replay are under
    `/var/tmp/pg-lisp-p12-return-query-call-phase-ab.r5oMqo/`.
+   Eligible static CALLs now reuse analyzed arguments within a SELECT
+   slice. Each invocation reads its current parameter slots. A change to
+   the visible routine catalogs, search path, collation, or parameter
+   layout triggers fresh analysis. Private catalog edits and pending
+   portal refreshes take the ordinary path. The admission check
+   requires a complete positional call with direct inputs and bare
+   NULLs in OUT slots. The Rove fixture checks a real cache hit, value
+   rebinding, omitted defaults, search path changes, and private
+   catalog edits.
+   All 12 paired binary results matched. Each profiled 2,000-call run
+   analyzed CALL once. Median CPU fell 33.5–46.5% and allocation fell
+   6.30–6.34 MiB per workload across integer, bigint, ASCII varchar
+   and UTF-8 text. Median CPU was 1.92–2.53× C. Peak RSS fell
+   8.1–10.8% to 75.8–81.5 MiB, or 4.32–4.58× C.
+   The paired client harness passed 189 scenarios on each engine,
+   including static and dynamic CALL result and error handling.
+   Logs and replay are under
+   `/var/tmp/pg-lisp-p12-return-query-call-phase-ab.jU4094/`.
 
 ## P13 — Client protocol and tooling compatibility
 

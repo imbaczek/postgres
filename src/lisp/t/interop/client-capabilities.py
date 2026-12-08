@@ -3022,6 +3022,61 @@ def verify_plpgsql_return_query_call(cursor):
             (argument, None), (-1, "found"), (argument + 1, None), (-2, None),
             (-3, "CALL query does not return tuples"), (-4, "invalid transaction termination"),
         ]
+    cursor.execute("""
+        CREATE FUNCTION p12_return_call_rebind(seed integer)
+        RETURNS TABLE(n integer, label text) LANGUAGE plpgsql AS $$
+        BEGIN
+          seed := seed + 3;
+          RETURN QUERY CALL p12_return_call_output(seed, NULL, NULL);
+        END$$
+    """)
+    assert cursor.execute("""
+        SELECT output.n, output.label
+          FROM (VALUES (1, NULL::integer), (2, 41), (3, 52)) AS source(ord, seed)
+          CROSS JOIN LATERAL p12_return_call_rebind(source.seed) AS output
+          ORDER BY source.ord
+    """, binary=True).fetchall() == [(None, None), (44, None), (55, None)]
+    cursor.execute("""
+        CREATE PROCEDURE p12_return_call_default(OUT result integer, IN seed integer DEFAULT NULL::integer)
+        LANGUAGE plpgsql AS $$BEGIN result := seed; END$$
+    """)
+    cursor.execute("""
+        CREATE FUNCTION p12_return_call_omitted(seed integer)
+        RETURNS SETOF integer LANGUAGE plpgsql AS $$
+        BEGIN
+          RETURN QUERY CALL p12_return_call_default(seed);
+        END$$
+    """)
+    assert cursor.execute("""
+        SELECT output.n
+          FROM (VALUES (1, NULL::integer), (2, 41), (3, 52)) AS source(ord, seed)
+          CROSS JOIN LATERAL p12_return_call_omitted(source.seed) AS output(n)
+          ORDER BY source.ord
+    """, binary=True).fetchall() == [(None,), (None,), (None,)]
+    for schema, offset in (("public", 10), ("pg_catalog", 20)):
+        cursor.execute(f"""
+            CREATE PROCEDURE {schema}.p12_return_call_path(IN seed integer, OUT result integer)
+            LANGUAGE plpgsql AS $$BEGIN result := seed + {offset}; END$$
+        """)
+    cursor.execute("""
+        CREATE FUNCTION p12_return_call_paths(seed integer)
+        RETURNS SETOF integer LANGUAGE plpgsql AS $$
+        DECLARE previous_path text := current_setting('search_path');
+        BEGIN
+          FOR step IN 1..3 LOOP
+            IF step = 2 THEN
+              PERFORM set_config('search_path', 'pg_catalog, public', true);
+            ELSE
+              PERFORM set_config('search_path', 'public, pg_catalog', true);
+            END IF;
+            RETURN QUERY CALL p12_return_call_path(seed, NULL);
+          END LOOP;
+          PERFORM set_config('search_path', previous_path, true);
+        END$$
+    """)
+    assert cursor.execute("SELECT * FROM p12_return_call_paths(5)", binary=True).fetchall() == [
+        (15,), (25,), (15,),
+    ]
     assert cursor.execute("SELECT count(*) FROM p12_return_call_effects").fetchone() == (0,)
 
 
