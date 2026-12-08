@@ -296,9 +296,7 @@ Nonzero END requires its matching snapshot because checkpoint records vary in si
 
 (defun wal-checkpoint-snapshot-hex (snapshot)
   "Encode a supported 88, 96, 104, 112, 136, 144, 152 or 160 byte snapshot."
-  (with-output-to-string (stream)
-    (loop for byte across (wal-encode-checkpoint-snapshot snapshot)
-          do (format stream "~2,'0X" byte))))
+  (wal-uppercase-hex (wal-encode-checkpoint-snapshot snapshot)))
 
 (defun wal-checkpoint-snapshot-from-hex (text)
   "Decode and validate a supported checkpoint snapshot from control metadata."

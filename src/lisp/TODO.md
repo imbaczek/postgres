@@ -18301,6 +18301,14 @@ segment. The trial stayed out of production. See
      promotion consumers still require a persistent-format design.
      See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-bench-summary.txt`
      and `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-startup.jsonl`.
+     A second injected crash after startup rewrote canonical
+     control preserved the recovered frontier. A subsequent
+     startup rejected corruption below it. A hot physical base
+     backup checkpointed beyond the frontier, restored and
+     streamed in standby, and promoted with the expected rows.
+     Its inventory contained only canonical control. See
+     `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-second-crash.jsonl`
+     and `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-backup.jsonl`.
      Thirty further trios combined mapping, checked-page reuse and
      the two-slot writer. Repeated and distinct alternating text
      saved 46.39 and 37.32 ms paired on disk and 15.13 and
@@ -18309,11 +18317,33 @@ segment. The trial stayed out of production. See
      3× RSS growth. The indexed controls still exceeded the
      CPU target in several groups. See
      `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/defer-combined-bench-summary.txt`.
+     Fifty fresh trios loaded the same combined code in a saved
+     image before startup. Repeated and distinct alternating text
+     saved 41.68 and 26.53 ms paired on disk and 24.18 and
+     21.73 ms on tmpfs. The CPU ratios were 2.98× and 3.13×
+     on disk, and 3.01× and 2.91× on tmpfs. Every group met
+     3× RSS growth. On disk, indexed int4, int8 and ASCII127
+     still used 3.14×, 3.46× and 3.34× C CPU. See
+     `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/defer-compiled-bench-summary.txt`.
      An eight-run clean-cache census used 512 and 2,048 slots on
      alternating external text, int4, int8 and indexed ASCII127.
      Every observed clean read supplied a private scratch page,
      hit no cached page and admitted no page at either capacity.
      See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/cache-census.jsonl`.
+     Checkpoint snapshots, WAL resource parameters and logical
+     base anchors now share one fixed-width uppercase hex encoder.
+     The reviewed control images, including all eight checkpoint
+     sizes and CRCs, matched the previous bytes. All 2,234 Rove
+     tests passed. A 5,000-image isolated control serialization
+     comparison used about 34.6 ms and 90.5 MB with the new
+     encoder, compared with about 88 ms and 134.5 MB previously.
+     Ten live allocation pairs saved 58–607 KiB in first FREEZE
+     across external text, random bytea, indexed int4, int8 and
+     ASCII127. Across 50 same-image CPU pairs on disk and tmpfs,
+     group medians changed by −4.0% to +1.6%. All paired Lisp
+     runs matched first-pass WAL and emitted zero repeat WAL.
+     See `/var/tmp/pg-lisp-p14-uppercase-wal-hex-ab.ykxM9K/same-image-summary.txt`
+     and `/var/tmp/pg-lisp-p14-uppercase-wal-hex-ab.ykxM9K/allocation-summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply

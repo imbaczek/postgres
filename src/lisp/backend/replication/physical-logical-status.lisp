@@ -289,13 +289,7 @@ enable end; retain the last OFF boundary across later records."
 
 (defun physical-logical-encode-base-anchor (fact)
   "Encode an 88- or 104-byte source fact as 176 or 208 uppercase hex characters."
-  (let* ((bytes (physical-logical-encode-fact fact))
-         (digits "0123456789ABCDEF")
-         (text (make-string (* 2 (length bytes)) :element-type 'base-char)))
-    (loop for octet across bytes for position from 0 by 2
-          do (setf (char text position) (char digits (ldb (byte 4 4) octet))
-                   (char text (1+ position)) (char digits (ldb (byte 4 0) octet))))
-    text))
+  (wal-uppercase-hex (physical-logical-encode-fact fact)))
 
 (defun physical-logical-decode-base-anchor (text)
   "Decode a canonical uppercase base anchor and validate its source fact."

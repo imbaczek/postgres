@@ -104,11 +104,20 @@ capacity is twice N. The default autovacuum slot count is 16."
     (when (> backends 262143) (error "too many server processes configured"))
     (values objects (* 2 objects))))
 
+(defun wal-uppercase-hex (bytes)
+  "Encode one fixed-width uppercase pair per byte without per-byte FORMAT calls."
+  (declare (type (vector (unsigned-byte 8)) bytes))
+  (let* ((digits "0123456789ABCDEF")
+         (text (make-string (* 2 (length bytes)) :element-type 'base-char)))
+    (loop for byte across bytes
+          for position fixnum from 0 by 2
+          do (setf (schar text position) (char digits (ldb (byte 4 4) byte))
+                   (schar text (1+ position)) (char digits (ldb (byte 4 0) byte))))
+    text))
+
 (defun wal-resource-parameters-hex (parameters)
   "Render the fixed native tuple as hexadecimal for control metadata."
-  (with-output-to-string (stream)
-    (loop for byte across (wal-encode-resource-parameters parameters)
-          do (format stream "~2,'0X" byte))))
+  (wal-uppercase-hex (wal-encode-resource-parameters parameters)))
 
 (defun wal-resource-parameters-from-hex (text)
   "Decode exactly one hexadecimal tuple and validate its reserved word."
