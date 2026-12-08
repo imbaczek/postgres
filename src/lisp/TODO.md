@@ -3256,7 +3256,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      existing routine regressions passed. Logs are under
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
-- [ ] Tune routine execution against the P12 CPU and RSS growth targets.
+- [x] Tune routine execution against the P12 CPU and RSS growth targets.
    A paired RSS assessment subtracts each process's own ready RSS
    immediately before workload setup from its peak through the last
    measured phase. Median ready RSS was 12.29 MiB for C and
@@ -3352,6 +3352,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    The six SELECT setting cases used 1.85–1.99× C RSS growth.
    See `/var/tmp/pg-lisp-p12-bound-execution-profile.9rHI8u/` and
    `/var/tmp/pg-lisp-p12-dotted-scan-ready-ab.Ln7kZ1/summary.txt`.
+   The same source passed 81 fresh tmpfs pairs across 27 routine
+   groups with exact output checks and a 2,000-row fixture.
+   Median CPU was 1.22–2.27× C and median RSS growth was
+   1.30–1.93× C. One individual int4 CALL run used 3.07× C
+   CPU. Median ready RSS was about 13.8 MiB for C and 61.8 MiB
+   for Lisp. Median total peaks were 16.20–18.08 MiB for C
+   and 66.46–69.50 MiB for Lisp. See
+   `/var/tmp/pg-lisp-p12-dotted-routine-matrix.OSmJBt/summary.txt`.
+   The legacy index-lock-order fixture now accepts the executor's
+   projection and row-borrow keywords. Its lock-order assertions
+   passed, and the legacy harness completed 163 cases and 1,177
+   checks without failures.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was

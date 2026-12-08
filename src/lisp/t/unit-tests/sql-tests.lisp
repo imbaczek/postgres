@@ -216,8 +216,8 @@
            (check (equal (query-plan-index-relfilenodes plan relations) '(101 202))
                   "nested IndexScans resolve to sorted, deduplicated relation IDs")
            (setf (symbol-function 'make-resumable-query-plan-iterator)
-                 (lambda (query registered)
-                   (declare (ignore query registered))
+                 (lambda (query registered &key projected-only-p borrow-row-values-p)
+                   (declare (ignore query registered projected-only-p borrow-row-values-p))
                    (setf executor-ran-under-locks-p
                          (and (every #'btree-read-lease-active-p *btree-read-leases*)
                               (equal (mapcar #'btree-read-lease-lock-state *btree-read-leases*)
