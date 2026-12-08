@@ -2725,6 +2725,8 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     UTF-8 and bytea holdouts. Alternating types and both parser modes
     matched C, as did an anonymous block using repeated EXECUTE.
     All 2,221 Rove tests passed, including mutation and ownership checks.
+    PL/pgSQL source compilation bypasses parsed templates so numbered
+    placeholders use its own parser context, still reusing scanner output.
     Some dynamic cases still exceeded 3× C CPU and all exceeded the
     peak RSS target. See `/var/tmp/pg-lisp-p12-dynamic-raw-syntax-cache-ab.4dpWYD/`
     and `/var/tmp/pg-lisp-p12-dynamic-raw-syntax-owned-c.UeuClN/`.

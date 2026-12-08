@@ -492,6 +492,8 @@ Parsing modes have separate entries. Copy any reused template because normal
 planning and execution can specialize syntax. Resolve bindings and evaluate
 USING values on every execution."
   (multiple-value-bind (tokens entry) (plpgsql-execute-query-tokens query)
+    ;; The PL/pgSQL source parser classifies parameter tokens differently.
+    (when *plpgsql-source* (setf entry nil))
     (let ((cached (when entry
                     (if return-query-p
                         (plpgsql-execute-cache-entry-return-query-syntax entry)
