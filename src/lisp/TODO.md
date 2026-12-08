@@ -6451,6 +6451,24 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    Logs are under
    `/var/tmp/pg-lisp-p12-dynamic-call-raw-production.Zyo1yW/`.
 
+   For eligible single CALLs, the SELECT-slice EXECUTE cache now
+   retains analysis as well as raw syntax. Each invocation still
+   evaluates the current USING values under its statement snapshot.
+   The plan requires unchanged typed parameter reads and a full
+   positional argument list with bare NULLs in OUT slots. Catalog,
+   search path, collation, or parameter type changes cause fresh
+   analysis. Coercion, default expansion and private catalog
+   edits use ordinary analysis.
+   All 12 same-image trios matched binary results. In each
+   profiled 2,000-call workload, CALL analysis ran once. CPU fell
+   26.2–40.6% and allocation fell 5.69–5.77 MiB across integer,
+   bigint, ASCII varchar and UTF-8 text. At 20,000 rows, the final
+   dynamic integer workload used 1.99× C CPU and allocated
+   57.03 MiB less than the prior build. Peak RSS was 96.22 MiB
+   (5.39× C). See
+   `/var/tmp/pg-lisp-p12-dynamic-typed-call-ab.MPNbjg/` and
+   `/var/tmp/pg-lisp-p12-dynamic-typed-call-final.K3u0Jy/`.
+
 ## P13 — Client protocol and tooling compatibility
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11

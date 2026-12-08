@@ -437,7 +437,8 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
   query
   tokens
   syntax
-  return-query-syntax)
+  return-query-syntax
+  return-query-call-plan)
 
 (defvar *plpgsql-execute-cache* nil
   "Two recent short SQL strings, scanner output and eligible syntax templates for this invocation.")
@@ -502,8 +503,8 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (defun parse-plpgsql-execute-statements (query return-query-p)
   "Reuse private syntax templates for simple EXECUTE statements.
 Parsing modes have separate entries. Copy any reused template because normal
-planning and execution can specialize syntax. Resolve bindings and evaluate
-USING values on every execution."
+planning and execution can specialize syntax. The second value identifies the
+shared raw template when available."
   (multiple-value-bind (tokens entry) (plpgsql-execute-query-tokens query)
     ;; The PL/pgSQL source parser classifies parameter tokens differently.
     (when *plpgsql-source* (setf entry nil))
@@ -512,7 +513,7 @@ USING values on every execution."
                         (plpgsql-execute-cache-entry-return-query-syntax entry)
                         (plpgsql-execute-cache-entry-syntax entry)))))
       (if (consp cached)
-          (copy-stored-routine-syntax cached)
+          (values (copy-stored-routine-syntax cached) entry)
           (let ((statements (parse-statements query :tokens tokens :return-query-p return-query-p)))
             (when (and entry (null cached))
               (setf cached (if (plpgsql-execute-cacheable-syntax-p statements)
@@ -522,7 +523,9 @@ USING values on every execution."
                   (setf (plpgsql-execute-cache-entry-return-query-syntax entry) cached)
                   (setf (plpgsql-execute-cache-entry-syntax entry) cached)))
             ;; The initial parse can borrow literal strings from the token cache.
-            (if (consp cached) (copy-stored-routine-syntax cached) statements))))))
+            (if (consp cached)
+                (values (copy-stored-routine-syntax cached) entry)
+                statements))))))
 
 (defun call-with-plpgsql-execute-statements (ast function)
   "Evaluate the SQL string and USING values once before entering dynamic SQL scope."
@@ -531,12 +534,13 @@ USING values on every execution."
     (when (eq value +null+) (ereport "22004" "query string argument of EXECUTE is null"))
     (let ((query (value->text value type)))
       (multiple-value-bind (types values) (evaluate-plpgsql-execute-parameters (getf ast :using))
-        (let ((statements (parse-plpgsql-execute-statements query (eq (getf ast :type) :do-return-query)))
-              (*query-parameter-types* types)
-              (*query-parameter-values* values)
-              (*sql-routine-parse-context* nil)
-              (*plpgsql-execution-p* nil))
-          (funcall function statements))))))
+        (multiple-value-bind (statements entry)
+            (parse-plpgsql-execute-statements query (eq (getf ast :type) :do-return-query))
+          (let ((*query-parameter-types* types)
+                (*query-parameter-values* values)
+                (*sql-routine-parse-context* nil)
+                (*plpgsql-execution-p* nil))
+            (funcall function statements entry)))))))
 
 (defun check-procedural-utility-volatility (routine command)
   (when (and routine (not (eq (pg-routine-volatility routine) :volatile)))
@@ -546,7 +550,8 @@ USING values on every execution."
   (let ((variables (mapcar #'plpgsql-target-variable (getf ast :names))))
     (call-with-plpgsql-execute-statements
      ast
-     (lambda (statements)
+     (lambda (statements entry)
+       (declare (ignore entry))
        (unless (and statements (null (rest statements)))
          (ereport "0A000" "EXECUTE requires exactly one SQL statement"))
        (let* ((statement (first statements))
@@ -983,22 +988,27 @@ direct projection."
                  do (return nil)
           finally (return inputs))))
 
+(defun fixed-plpgsql-return-query-call-modes (routine arguments)
+  "Recognize a complete positional CALL with bare NULL only in each OUT slot."
+  (when (and routine (pg-routine-result-fields routine)
+             (not (pg-routine-variadic-element-type routine)))
+    (let ((modes (pg-routine-parameter-modes routine)))
+      ;; A default or an OUT operand can equal an input's current value.
+      (when (and (= (length modes) (length arguments))
+                 (every (lambda (mode syntax)
+                          (eq (eq mode :out) (equal syntax (list :const +null+))))
+                        modes arguments))
+        modes))))
+
 (defun prepare-plpgsql-return-query-call (query)
   "Keep a successful analysis only when every input is an unchanged parameter read."
   (multiple-value-bind (call output-variables routine)
       (let ((*plpgsql-call-destinations* nil))
         (analyze-call-statement (own-plpgsql-syntax query)))
     (declare (ignore output-variables))
-    (let ((inputs (plpgsql-return-query-call-inputs query))
-          (modes (when routine (pg-routine-parameter-modes routine)))
-          (arguments (getf query :arguments)))
-      (if (and inputs modes
-               (not (pg-routine-variadic-element-type routine))
-               (= (length modes) (length arguments))
-               ;; A default or an OUT operand can equal an input's current value.
-               (every (lambda (mode syntax)
-                        (eq (eq mode :out) (eq (first syntax) :const)))
-                      modes arguments)
+    (let ((inputs (plpgsql-return-query-call-inputs query)))
+      (if (and inputs
+               (fixed-plpgsql-return-query-call-modes routine (getf query :arguments))
                (equal (third call) (mapcar #'plpgsql-variable-expression inputs)))
           (values call
                   (list (list* (first call) (second call)
@@ -1050,15 +1060,63 @@ direct projection."
                            cached)))
             call))))))
 
-(defun append-plpgsql-return-query-rows (query &optional static-p)
+(defun dynamic-plpgsql-call-parameter-plan-p (query call routine)
+  "Check that the analyzed inputs read only their original typed USING slots."
+  (let* ((arguments (getf query :arguments))
+         (modes (fixed-plpgsql-return-query-call-modes routine arguments))
+         (inputs (third call)))
+    (when modes
+      (loop for syntax in arguments for mode in modes
+            always (or (eq mode :out)
+                       (and (eq (first syntax) :parameter)
+                            (let* ((position (second syntax))
+                                   (type (query-parameter-slot position *query-parameter-types*)))
+                              (and type (not (eq type :unknown))
+                                   (equal (pop inputs) (make-analyzed-query-parameter position type))))))
+            finally (return (null inputs))))))
+
+(defun cached-dynamic-plpgsql-return-query-call (query entry)
+  "Reuse analysis while the visible catalog and USING types still match."
+  (when (and *select-plpgsql-execute-cache*
+             (not (or *prepared-routine-bindings* *prepared-coercions*
+                      *persistent-expression-context* *validating-sql-routine*
+                      *select-analysis-only-p*)))
+    (with-write-lock
+      (multiple-value-bind (database routines native path)
+          (shared-plpgsql-routine-analysis-context)
+        (when database
+          (let ((plan (plpgsql-execute-cache-entry-return-query-call-plan entry))
+                (types *query-parameter-types*))
+            (destructuring-bind (&optional old-database old-routines old-native old-path
+                                   old-types old-collation call)
+                plan
+              (when (and call (eq database old-database) (eq routines old-routines)
+                         (eq native old-native) (equal path old-path) (equalp types old-types)
+                         (eql *sql-routine-input-collation* old-collation))
+                (return-from cached-dynamic-plpgsql-return-query-call call)))
+            (let* ((original-types (copy-seq types))
+                   (*plpgsql-call-destinations* nil))
+              (multiple-value-bind (call output-variables routine) (analyze-call-statement query)
+                (declare (ignore output-variables))
+                (when (and (equalp original-types types)
+                           (dynamic-plpgsql-call-parameter-plan-p query call routine))
+                  (setf (plpgsql-execute-cache-entry-return-query-call-plan entry)
+                        (list database routines native (copy-seq path) original-types
+                              *sql-routine-input-collation* call)))
+                call))))))))
+
+(defun append-plpgsql-return-query-rows (query &optional static-p dynamic-entry)
   "Append a checked query's rows and return true if any were added.
 Static syntax is shared with the routine body. Own it when ordinary planning
 may specialize the syntax instead of using a loop-local projection."
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
          (type (getf query :type))
-         (prepared-call (when (and static-p (eq type :call))
-                          (cached-plpgsql-return-query-call query)))
+         (prepared-call (when (eq type :call)
+                          (if static-p
+                              (cached-plpgsql-return-query-call query)
+                              (when dynamic-entry
+                                (cached-dynamic-plpgsql-return-query-call query dynamic-entry)))))
          (query (if (and static-p (not (eq type :select)) (null prepared-call))
                     (own-plpgsql-syntax query)
                     query))
@@ -1135,12 +1193,12 @@ may specialize the syntax instead of using a loop-local projection."
         (if (getf ast :expression)
             (call-with-plpgsql-execute-statements
              ast
-             (lambda (statements)
+             (lambda (statements entry)
                (unless statements (ereport "42601" "empty query does not return tuples"))
                (let ((found nil))
                  (dolist (statement statements found)
                    (when (call-with-plpgsql-statement-snapshot
-                          (lambda () (append-plpgsql-return-query-rows statement)))
+                          (lambda () (append-plpgsql-return-query-rows statement nil entry)))
                      (setf found t))))))
             (append-plpgsql-return-query-rows (getf ast :query) t))))
 
