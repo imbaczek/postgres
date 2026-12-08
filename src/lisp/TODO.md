@@ -14634,6 +14634,28 @@ for the indexed inline workloads. First FREEZE added at most
 WAL volume ranged from 0.52–1.27× C. Replay and results are under
 `/var/tmp/pg-lisp-p14-current-c.dc5RJu/`.
 
+During fixture setup, the retired WAL page pool could supply a
+replacement for 26 of 1,119 packed leaf rebuilds on int4, 52 of
+1,609 on int8, and none of 1,814 on indexed ASCII127. This bounds
+the allocation savings from drawing on the existing pool at
+0.20 MiB for int4 and 0.41 MiB for int8. External text did not
+rebuild a packed leaf. All four runs passed their result checks
+and wrote zero WAL on repeat FREEZE.
+See `/var/tmp/pg-lisp-p14-rebuild-pool-census.oMcyON/`.
+
+Rotating the obsolete private leaf into statement scratch saved
+8.41–13.59 MiB of setup allocation on the indexed fixtures.
+Setup peak RSS changed by −1.32 to +0.28 MiB. Combined FREEZE
+and CHECKPOINT CPU fell 14.0–18.6% for int4 and 3.2–13.3%
+for indexed ASCII127, and rose 20.1–20.5% for int8. First
+FREEZE collected for 1.26–1.60 ms in all six int8 trial runs.
+No collection occurred in their baseline freezes. All 30 pairs
+passed survivor and index checks where applicable, matched WAL
+volume and wrote zero WAL on repeat FREEZE. REPL probes covered
+byte parity, ownership rotation and partial-rebuild failure. Three
+focused Rove checks passed. The prototype was reverted.
+See `/var/tmp/pg-lisp-p14-rebuild-page-ab.kKFQ4F/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
