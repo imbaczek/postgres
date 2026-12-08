@@ -3174,6 +3174,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+   At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
+   cases passed the exact binary checks. Median routine CPU was
+   1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
+   The expression-heavy procedural loop still added the most RSS
+   during the routine itself, at 20.91 MiB. The caught-exception
+   workload had the highest CPU ratio at 2.83×. See
+   `/var/tmp/pg-lisp-p12-posting-cell-routine-matrix.3UPVqF/`.
+
    At `b5ae93f7c6f`, 66 fresh tmpfs trios passed exact binary checks
    with C and the same Lisp image at 32 and 8 MiB GC intervals.
    The 8 MiB interval lowered routine peak RSS by 7.39–15.15 MiB
@@ -9602,6 +9610,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     The posting-scratch commit passed 30 fresh pairs across int4,
+     int8 and ASCII127 cursors and two ordered bytea cases at
+     64 KiB and 4 MiB work_mem. Median client CPU was
+     1.91–3.0044× C, with only the 4 MiB int4 cursor just
+     above 3×. Peak RSS was 2.87–3.83× C. Both ASCII127
+     cursor budgets met the RSS target. Most peak RSS was
+     already present before fetching or aggregation.
+     See `/var/tmp/pg-lisp-p13-posting-cell-client-matrix.cVnhXl/`.
+
      A 72-run diagnostic compared maintaining the fixture's primary-key
      index during population with loading the same rows first and
      building an equivalent unique index afterward. Both engines
@@ -14518,6 +14535,57 @@ and wrote zero WAL on repeat FREEZE. Keep the temporary buffer
 and archive the leaf-recycling experiment in
 `/var/tmp/pg-lisp-p14-packed-leaf-recycling-prototype.HcUDer/prototype.patch`.
 See `/var/tmp/pg-lisp-p14-packed-leaf-statement-scratch-ab.ZWsnur/`.
+
+The final lazy posting scratch cell passed 12 fresh paired C
+runs. Indexed int4, int8 and ASCII127 used 5.90×, 5.02× and
+3.58× C cluster CPU during fixture setup, and 3.39×, 3.94× and
+3.21× during FREEZE plus CHECKPOINT. They peaked at about
+111–113 MiB, or 3.85×, 3.89× and 3.11× C backend RSS. Fixture
+setup contributed 95%, 86% and 99% of each Lisp RSS increase
+respectively. All Lisp repeats emitted zero WAL. Both targets
+still need work on the indexed fixtures.
+See `/var/tmp/pg-lisp-p14-posting-cell-c-pair.e5gLBJ/`.
+
+Two paired samples per indexed workload at the final posting
+scratch commit compared the default setup collection interval
+with 8 MiB and 4 MiB, restoring 32 MiB before FREEZE in both
+trials. The 8 MiB arm peaked at 92.01, 94.52 and 101.04 MiB,
+or 3.20×, 3.27× and 2.80× C for int4, int8 and ASCII127.
+The 4 MiB arm reached 89.88, 90.55 and 100.82 MiB, or 3.13×,
+3.13× and 2.79× C. Setup CPU rose by 1.61–5.60% at 8 MiB and
+8.52–14.11% at 4 MiB. All Lisp arms matched first-pass WAL
+and wrote zero WAL on repeat FREEZE. The default stays at
+32 MiB. See `/var/tmp/pg-lisp-p14-posting-cell-setup-gc-floor.Z17RCe/`.
+
+In the updated setup allocation profiles, B-tree insertion
+accounted for 8,097 of 12,000 samples on int4, 7,992 on int8
+and 4,610 on ASCII127. Packed leaf rebuilding accounted for
+726, 914 and 1,276 of those samples. The indexed FREEZE CPU
+profiles collected only 4–10 samples within the vacuum workspace,
+so those profiles cannot reliably apportion costs between phases.
+See `/var/tmp/pg-lisp-p14-posting-cell-residual-profile.CEzkMU/`.
+
+Two instrumented FREEZE runs per layout located the remaining
+indexed CPU differences. B-tree cleanup took 9.70 ms on int4
+and 18.19 ms on int8, while total leaf-rebuild time for those
+two fixtures was 5.03 and 5.46 ms. Total FREEZE GC CPU was
+about 2.00 and 6.16 ms, respectively. Indexed ASCII127 spent
+30.39 ms in the initial heap scan and 26.00 ms in indexed reap.
+External text and random bytea spent 53.04 and 104.92 ms in
+WAL home apply. These are inclusive timings and nested phases
+overlap. All ten runs passed survivor and payload checks and
+emitted zero WAL on repeat FREEZE.
+See `/var/tmp/pg-lisp-p14-posting-cell-phase-census.oaaKBk/`.
+
+Allowing the statement's branch scratch to bypass ordinary clean
+cache admission caused about 136,000 int4, 127,000 int8 and
+90,000 ASCII127 scratch reads during setup. In two pairs per
+indexed case, setup CPU rose 13.49%, 10.05% and 8.37%, and
+allocation rose 14.07, 13.52 and 8.25 MiB. The production path
+retains clean cache admission. The rejected experiment is
+archived in
+`/var/tmp/pg-lisp-p14-clean-branch-scratch-prototype.xXDAQb/prototype.patch`.
+See `/var/tmp/pg-lisp-p14-clean-branch-scratch-ab.XDQ8s1/`.
 
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
