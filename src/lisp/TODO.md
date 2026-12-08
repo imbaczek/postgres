@@ -15021,6 +15021,23 @@ moved in opposite directions. Allocation was effectively flat.
 The trial stayed experimental. See
 `/var/tmp/pg-lisp-p14-pin-once-leaf-tid-ab.emMUAr/`.
 
+A further trial indexed dead-TID offsets by heap block in a bounded
+array for dense batches. The REPL matched 104,720 probes across
+30 admitted and 30 sparse batches. Five existing membership and leaf
+Rove checks passed. In isolation, array lookup used about 64% less
+CPU for shuffled probes and 5% less for heap-ordered probes.
+All 12 C/Lisp trios and 30 additional same-image Lisp pairs passed
+survivor and index checks, matched first-pass Lisp FREEZE WAL, and
+wrote zero WAL on repeat FREEZE. In the confirmation pairs, combined
+FREEZE and CHECKPOINT CPU fell 5.8% for shuffled indexed ASCII127,
+with 3.1 MiB lower peak RSS. The other five workload medians fell
+0.2–2.7% CPU, with negligible allocation changes and mixed peaks.
+Both shuffled integer workloads gained at most 1.1% CPU. The trial
+stayed out of production because the larger gain did not generalize
+across the holdouts. Logs, replay and the reversible patch are under
+`/var/tmp/pg-lisp-p14-dense-tid-lookup-ab.CYlrTA/` and
+`/var/tmp/pg-lisp-p14-dense-tid-lookup-confirm.XdT5zO/`.
+
 The existing positional relation I/O option passed 24 tmpfs and 12 disk
 trios with survivor and index checks, matching first-pass Lisp WAL and
 zero WAL on repeat FREEZE. External-text CPU changed by less than 0.3%
