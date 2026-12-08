@@ -579,25 +579,28 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
   logical-checkpoint logical-bytes binary-required-database maintenance-checkpoint session-setting-bindings
   catalog-checkpoint role-changes)
 
-(defun capture-backend-savepoint (backend name)
-  (make-backend-savepoint
-   :name name
-   :catalog-checkpoint (capture-catalog-savepoint (backend-catalog-transaction backend))
-   :role-changes (copy-tree (backend-role-changes backend))
-   :session-setting-bindings
-   :deferred
-   :portal-checkpoint (when (fboundp 'capture-savepoint-portals)
-                        (funcall 'capture-savepoint-portals))
-   :relation-access-checkpoint (capture-savepoint-relation-access backend)
-   :heap-checkpoint (backend-heap-undo-log backend)
-   :maintenance-checkpoint (backend-maintenance-changes backend)
-   :foreign-key-state (capture-foreign-key-savepoint-state backend)
-   :conflict-row-checkpoint (on-conflict-row-lock-checkpoint (backend-xid backend))
-   :logical-checkpoint (capture-logical-spool-checkpoint (backend-logical-spool backend))
-   :logical-bytes (backend-logical-change-bytes backend)
-   :binary-required-database
-   (sb-thread:with-mutex (*xid-lock*)
-     (gethash (backend-xid backend) *logical-binary-required-xids*))))
+(defun capture-backend-savepoint (backend name &optional (checkpoint (make-backend-savepoint)))
+  "Fill CHECKPOINT with the backend state needed to roll back a savepoint."
+  (setf (backend-savepoint-name checkpoint) name
+        (backend-savepoint-catalog-checkpoint checkpoint)
+        (capture-catalog-savepoint (backend-catalog-transaction backend))
+        (backend-savepoint-role-changes checkpoint) (copy-tree (backend-role-changes backend))
+        (backend-savepoint-session-setting-bindings checkpoint) :deferred
+        (backend-savepoint-portal-checkpoint checkpoint)
+        (when (fboundp 'capture-savepoint-portals)
+          (funcall 'capture-savepoint-portals))
+        (backend-savepoint-relation-access-checkpoint checkpoint) (capture-savepoint-relation-access backend)
+        (backend-savepoint-heap-checkpoint checkpoint) (backend-heap-undo-log backend)
+        (backend-savepoint-maintenance-checkpoint checkpoint) (backend-maintenance-changes backend)
+        (backend-savepoint-foreign-key-state checkpoint) (capture-foreign-key-savepoint-state backend)
+        (backend-savepoint-conflict-row-checkpoint checkpoint) (on-conflict-row-lock-checkpoint (backend-xid backend))
+        (backend-savepoint-logical-checkpoint checkpoint)
+        (capture-logical-spool-checkpoint (backend-logical-spool backend))
+        (backend-savepoint-logical-bytes checkpoint) (backend-logical-change-bytes backend)
+        (backend-savepoint-binary-required-database checkpoint)
+        (sb-thread:with-mutex (*xid-lock*)
+          (gethash (backend-xid backend) *logical-binary-required-xids*)))
+  checkpoint)
 
 (defun restore-backend-savepoint-logical-state (backend savepoint)
   (setf (backend-logical-spool backend)

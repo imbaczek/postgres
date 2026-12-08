@@ -2040,6 +2040,37 @@ DROP VIEW IF EXISTS v, w CASCADE")
       (setf (backend-logical-change-bytes backend) 1)
       (rove:ok (backend-own-wal-effects-p backend))))
 
+(rove:deftest plpgsql-termination-unlinks-internal-savepoints
+    (let* ((backend (make-backend))
+           (outer (list (make-backend-savepoint :name "outer")))
+           (entered (sb-thread:make-semaphore))
+           (finish (sb-thread:make-semaphore))
+           (thread
+             (sb-thread:make-thread
+              (lambda ()
+                (let ((*backend* backend))
+                  (setf (backend-thread backend) sb-thread:*current-thread*
+                        (backend-savepoints backend) outer)
+                  (handler-case
+                      (call-with-plpgsql-subtransaction
+                       (lambda ()
+                         (call-with-plpgsql-subtransaction
+                          (lambda ()
+                            (assert (= 3 (length (backend-savepoints backend))))
+                            (sb-thread:signal-semaphore entered)
+                            (sb-thread:wait-on-semaphore finish :timeout 5)))))
+                    (pg-error (condition)
+                      (list (pg-error-sqlstate condition)
+                            (pg-error-severity condition)
+                            (eq outer (backend-savepoints backend))))))))))
+      (unwind-protect
+           (progn
+             (assert (sb-thread:wait-on-semaphore entered :timeout 5))
+             (terminate-backend backend)
+             (rove:ok (equal '("57P01" "FATAL" t)
+                             (sb-thread:join-thread thread :timeout 10))))
+        (sb-thread:signal-semaphore finish))))
+
 (rove:deftest backend-termination-is-visible-before-interrupt-delivery
     (let* ((backend (make-backend :thread sb-thread:*current-thread*))
            (*backend* nil)

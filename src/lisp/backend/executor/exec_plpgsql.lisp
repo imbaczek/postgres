@@ -1088,25 +1088,33 @@ may specialize the syntax instead of using a loop-local projection."
 
 (defun call-with-plpgsql-subtransaction (function)
   "Run a block under the heap and resource checkpoints used by SAVEPOINT."
-  (declare (dynamic-extent function))
+  (declare (dynamic-extent function)
+           (inline make-backend-savepoint))
   (let* ((backend *backend*)
          (outer (backend-savepoints backend))
-         (checkpoint (capture-backend-savepoint backend nil))
-         (*plpgsql-subtransaction-depth* (1+ *plpgsql-subtransaction-depth*)))
-    (unwind-protect
-         (progn
-           (push checkpoint (backend-savepoints backend))
-           (handler-case (progn (funcall function) nil)
-             (error (condition)
-               (when (or (fatal-error-p condition)
-                         (not (member checkpoint (backend-savepoints backend))))
-                 (error condition))
-               (rollback-backend-savepoint backend checkpoint)
-               condition)))
+         (checkpoint (make-backend-savepoint))
+         (stack (cons checkpoint outer)))
+    ;; Populate the empty checkpoint after declaring its lifetime so that
+    ;; the captured values retain their own lifetimes when restored.
+    (declare (dynamic-extent checkpoint stack))
+    (capture-backend-savepoint backend nil checkpoint)
+    (let ((*plpgsql-subtransaction-depth* (1+ *plpgsql-subtransaction-depth*)))
+      ;; Link and unlink under the mask, while allowing interrupts in the block.
       (sb-sys:without-interrupts
-        (when (member checkpoint (backend-savepoints backend))
-          (setf (backend-savepoints backend) outer)
-          (unless outer (setf (backend-heap-undo-log backend) nil)))))))
+        (unwind-protect
+             (progn
+               (setf (backend-savepoints backend) stack)
+               (sb-sys:with-local-interrupts
+                 (handler-case (progn (funcall function) nil)
+                   (error (condition)
+                     (when (or (fatal-error-p condition)
+                               (not (member checkpoint (backend-savepoints backend))))
+                       (error condition))
+                     (rollback-backend-savepoint backend checkpoint)
+                     condition))))
+          (when (member checkpoint (backend-savepoints backend))
+            (setf (backend-savepoints backend) outer)
+            (unless outer (setf (backend-heap-undo-log backend) nil))))))))
 
 (defun plpgsql-exception-matches-p (state condition)
   (if (eq condition :others)

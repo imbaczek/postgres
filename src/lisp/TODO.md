@@ -3182,6 +3182,37 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    workload had the highest CPU ratio at 2.83×. See
    `/var/tmp/pg-lisp-p12-posting-cell-routine-matrix.3UPVqF/`.
 
+   Forty same-image pairs checked temporary PL/pgSQL exception
+   checkpoints against the ordinary heap allocation path. All eight
+   workloads passed exact binary results. In the first trial, compiler
+   inspection and a direct allocation probe showed that SBCL moved
+   only the savepoint list cell to the stack. Routine allocation fell
+   0.31–0.32 MiB for one checkpoint per invocation and 0.59 MiB for
+   nested checkpoints. Median exception peak RSS changed by −0.31 to
+   +0.02 MiB. The captured structure still used the heap constructor.
+   See `/var/tmp/pg-lisp-p12-stack-subtransaction-ab.q5XENt/`.
+
+   Allocating the empty checkpoint before capturing backend state
+   also put the checkpoint itself on the stack, while captured values
+   retained their ordinary lifetimes for rollback. Forty further
+   same-image pairs passed exact binary results. Routine allocation
+   fell 2.41 MiB for int4, 2.46 MiB for int8 and 4.87 MiB for nested
+   exception blocks. Median peak RSS fell 2.42, 1.57 and 0.07 MiB,
+   respectively. Paired CPU changed by −1.39%, −0.09% and +1.23%.
+   Five non-exception holdouts were within 0.06 MiB of baseline peak
+   RSS. The exception peak RSS still exceeded 3× C.
+   See `/var/tmp/pg-lisp-p12-filled-stack-subtransaction-ab.QG78bY/`.
+
+   The production path passed 2,222 Rove checks and 66 fresh C/Lisp
+   routine pairs. Median CPU was 1.27–2.90× C and median peak RSS
+   was 76.59–96.84 MiB, or 3.46–4.93× C. The termination regression
+   checks that two linked anonymous checkpoints unwind on external
+   FATAL delivery and restore the original named savepoint by
+   identity. The paired live test also verified GUC rollback,
+   discarded writes, a surviving handler write, rollback to the named
+   savepoint, and continued binary fetch from an existing portal.
+   See `/var/tmp/pg-lisp-p12-stack-savepoint-production-ab.DKkUp7/`.
+
    At `b5ae93f7c6f`, 66 fresh tmpfs trios passed exact binary checks
    with C and the same Lisp image at 32 and 8 MiB GC intervals.
    The 8 MiB interval lowered routine peak RSS by 7.39–15.15 MiB
