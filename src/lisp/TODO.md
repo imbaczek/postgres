@@ -10289,6 +10289,64 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      cancellation, transactional catalog, freeze scheduling, reloptions,
      and LZ4 standby restart and promotion also passed. Logs are in
      `/var/tmp/pg-lisp-p13-indexed-route-local-workflow.fhOCgM/`.
+     Phase accounting on the fixed 12 MiB route-cache holdouts
+     found that the int4 cursors at both work-memory budgets and
+     int8 at 64 KiB first crossed the RSS budget during setup in
+     every failed sample. Median final overruns were 0.11–0.66 MiB.
+     The other nine groups passed. See
+     `/var/tmp/pg-lisp-p13-btree-batch-root.fr2P1U/peak-phases.txt`.
+     Current 50,000-row setup profiles at 10 MiB attribute
+     23–49% of allocation samples to B-tree insertion, 8–11%
+     to batch key preparation, and 3–19% to heap-page compaction
+     (inclusive call stacks). All six exact client results passed.
+     The earlier compaction and key-reuse comparisons above
+     measured the end-to-end effects of reducing those allocations.
+     See `/var/tmp/pg-lisp-p13-current-setup-profile.KM2adw/`.
+     At `bd7ba1bfaf5`, 60 fresh C/10 MiB/11 MiB trios paired
+     all twelve client groups, five per group, with deferred
+     SIMD and the selected interval from startup through delivery.
+     The 10 MiB image met both targets in all twelve groups:
+     1.98–2.75× CPU and 1.72–2.99× peak RSS. The smallest
+     RSS margin was 0.40 MiB on the 64 KiB interleaved bytea
+     group. At 11 MiB, all CPU targets passed, and the 64 KiB
+     int8 and interleaved bytea groups were 0.25 and 0.39 MiB
+     over the RSS budget. Exact client results and native runtime
+     checks passed. These were opt-in benchmark images. See
+     `/var/tmp/pg-lisp-p13-steady-gc10-11.INQZun/summary.txt`.
+     A 60-pair backing-filesystem recheck of the same 10 MiB
+     image met both targets in ten of twelve groups. The
+     4 MiB mixed UTF-8 cursor used 3.059× C CPU; the 64 KiB
+     interleaved bytea group peaked at 3.021× C RSS, 0.57 MiB
+     over budget. Both integer widths passed at both work-memory
+     budgets. Exact results passed and the runner cleaned its
+     owned scratch directory. See
+     `/var/tmp/pg-lisp-p13-steady-gc10-disk.TS2nIB/summary.txt`.
+     In the disk client-phase allocation profiles, copying
+     canonical heap fields into owned values accounted for
+     82.6% of mixed UTF-8 samples. In interleaved bytea,
+     the canonical reader accounted for 22.9%, sort-item creation
+     for 18.9%, and compact spill-buffer creation for 13.8%.
+     These are inclusive call-stack shares. The disk interleaved
+     RSS overrun first appeared in client execution. All six
+     profiled exact client checks passed. See
+     `/var/tmp/pg-lisp-p13-disk-client-residual-profile.SqilA8/`.
+     Commit `56d05f9c7cd` reused the compact run's spill buffer and saved
+     0.28 MiB of client allocation, 1.34 MiB of peak RSS and
+     2.30 ms of client CPU for interleaved bytea at 64 KiB in
+     the 60-trio disk comparison. This group remained 0.09 MiB
+     over the RSS target. At 4 MiB client allocation fell
+     0.035 MiB. The unchanged narrow 64 KiB paths still exceeded
+     the target in this run. Exact client results passed. See
+     `/var/tmp/pg-lisp-p13-sort-spill-workspace.V7AYVg/summary.txt`.
+     In 24 additional text and shared-aggregate holdout trios,
+     64 KiB client allocation fell 0.12 MiB for multibyte text,
+     0.28 MiB for bytea and 0.93 MiB for ASCII127. Their paired
+     CPU changes were +0.55, −3.08 and −1.24 ms, respectively.
+     At 4 MiB those three saved 0.035–0.047 MiB. Shared bytea
+     was allocation-neutral. Seven of the eight groups met both
+     targets, with the 64 KiB multibyte text group 0.03 MiB over
+     budget. Exact results passed. See
+     `/var/tmp/pg-lisp-p13-sort-spill-holdouts.KG6y9s/summary.txt`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -15197,6 +15255,18 @@ Repeat Lisp FREEZE wrote no WAL. See
 `/var/tmp/pg-lisp-common-gc14.HZaE4D/routine-client-summary.txt` and
 `/var/tmp/pg-lisp-common-gc14.HZaE4D/vacuum-summary.txt`.
 
+The same deferred-SIMD images used for the 10 and 11 MiB
+client comparison completed 30 VACUUM trios. All six indexed
+layouts exceeded the peak RSS target at both intervals. Median
+overruns ranged from 0.19 to 10.77 MiB and started before
+FREEZE. At 10 MiB, alternating indexed int4, int8 and ASCII127,
+and alternating external text exceeded the combined CPU target
+(3.10–3.34× C). At 11 MiB, only alternating external text
+exceeded the combined CPU target (3.09× C). Survivor and index
+checks passed, first-pass WAL matched, and repeat Lisp FREEZE
+wrote no WAL. See
+`/var/tmp/pg-lisp-p14-steady-gc10-11.D9Kmua/summary.txt`.
+
 A bounded per-slot tuple buffer trial reused exact-size encoded tuples
 across literal INSERT chunks. In 30 fresh tmpfs trios, setup allocation
 fell 5.77–5.78 MiB for indexed ASCII127 and 1.54–1.57 MiB for indexed
@@ -15303,6 +15373,26 @@ outside the mixed-page pass. Middle-delete text and alternating
 random bytea found no mixed pages. The probe preserved all home
 writes and is separate from the performance gate. See
 `/var/tmp/pg-lisp-p14-receipt-shadow.MnitQN/report.jsonl`.
+
+Two scoped repeats identified 32 records containing the 12,000
+mixed pages, totaling 42.53 MiB. Receipt reads and validation took
+22.29–23.15 ms CPU, and restoring those pages took another
+5.72–6.41 ms. Both runs matched the existing home image for
+every mixed page. The CPU cost of the I/O it would displace is
+measured separately from this shadow. See
+`/var/tmp/pg-lisp-p14-receipt-mixed-cost.jpxYXN/report.jsonl`.
+
+The paired instrumentation attributed 39.14–42.31 ms CPU to the
+12,000 intermediate writes and the 12,000 matching reap reads.
+Receipt replay and restoration took 30.80–31.99 ms in the same
+runs. The gross difference was 7.15–11.51 ms before retaining
+WAL, handing off storage ownership, or settling a partially
+written successor. Omitting location validation altogether would
+raise that upper bound to 17.55–21.83 ms. The two holdout cases
+had no mixed pages. This does not cover the 27.26 ms outlier on
+the shared 14 MiB run. The probe preserved all home writes and
+all repeats wrote zero WAL. See
+`/var/tmp/pg-lisp-p14-receipt-displaced-io.9VrJu8/report.jsonl`.
 
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
