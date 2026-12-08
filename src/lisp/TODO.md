@@ -6421,6 +6421,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    Logs and replay are under
    `/var/tmp/pg-lisp-p12-return-query-call-phase-ab.jU4094/`.
 
+   The routine performance harness now includes four static CALL
+   cases and one dynamic CALL holdout. Each case checks every
+   binary result, including NULL inputs. At 20,000 rows, all 81
+   C/Lisp pairs across the 27-case matrix passed. Static CALL
+   CPU was 1.92–2.50× C. The dynamic integer holdout used 3.87× C.
+   The five CALL cases peaked at 96.35–96.68 MiB, or 5.36–5.47× C.
+   Logs are under `/var/tmp/pg-lisp-p12-routine-call-matrix.QHmXC2/`.
+
 ## P13 — Client protocol and tooling compatibility
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11

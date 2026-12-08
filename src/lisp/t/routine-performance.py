@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 import runpy
 import shutil
+import tempfile
 
 import psycopg
 
@@ -88,6 +89,15 @@ CASES = {
         "p12_routine(id)",
     ),
 }
+RETURN_CALL_CASES = {
+    "return_call_int4": ("integer", "id", lambda row: row),
+    "return_call_int8": ("bigint", "id::bigint", lambda row: row),
+    "return_call_ascii127": ("varchar", "('" + "x" * 123 + "' || (id % 10000)::text)::varchar",
+                             lambda row: "x" * 123 + str(row % 10000)),
+    "return_call_utf8": ("text", "('" + "月é" * 61 + "' || id::text)",
+                        lambda row: "月é" * 61 + str(row)),
+    "return_call_dynamic_int4": ("integer", "id", lambda row: row),
+}
 
 
 def run_operation(connection, operation, expected):
@@ -129,19 +139,58 @@ def populate(connection, rows, text_case, bytea_case, payload):
         )
 
 
+def benchmark_return_call(connection, measure, case, rows, measure_setup):
+    kind, argument, value = RETURN_CALL_CASES[case]
+    query = "CALL p12_output(seed, NULL)"
+    if case == "return_call_dynamic_int4":
+        query = "EXECUTE 'CALL p12_output($1, NULL)' USING seed"
+
+    def setup(conn):
+        conn.execute("SET work_mem = '64kB'")
+        conn.execute(f"""
+            CREATE PROCEDURE p12_output(IN seed {kind}, OUT result {kind})
+            LANGUAGE plpgsql AS $$BEGIN result := seed; END$$
+        """)
+        conn.execute(f"""
+            CREATE FUNCTION p12_routine(seed {kind}) RETURNS SETOF {kind}
+            LANGUAGE plpgsql AS $$BEGIN RETURN QUERY {query}; END$$
+        """)
+
+    if measure_setup:
+        measure("setup", setup)
+    else:
+        setup(connection)
+    operation = f"""
+        SELECT result.value
+          FROM generate_series(1, {rows}) AS input(id)
+          CROSS JOIN LATERAL
+               p12_routine(CASE WHEN id % 17 <> 0 THEN {argument} END) AS result(value)
+          ORDER BY id
+    """
+    expected = [(value(row) if row % 17 else None,) for row in range(1, rows + 1)]
+
+    def fetch(conn):
+        assert conn.execute(operation, prepare=True, binary=True).fetchall() == expected, case
+
+    measure("return_query_call", fetch)
+
+
 def benchmark(port, server, case, rows, sample, allocation, direct_set=False, measure_setup=False):
-    arguments, result, language, body, expression = CASES[case]
-    text_case = case in ("sql_text", "sql_set_ascii127")
-    bytea_case = case == "sql_set_bytea127"
-    payload = "x" * 127 + "z" if text_case else None
-    if bytea_case:
-        payload = bytes(range(127))
-    strict = case == "sql_set_strict"
     with psycopg.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres",
                          autocommit=True) as connection:
         pid = server.process.pid if server else connection.info.backend_pid
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
                           capture_allocations=allocation, capture_gc=True)
+        if case in RETURN_CALL_CASES:
+            benchmark_return_call(connection, measure, case, rows, measure_setup)
+            return
+        arguments, result, language, body, expression = CASES[case]
+        text_case = case in ("sql_text", "sql_set_ascii127")
+        bytea_case = case == "sql_set_bytea127"
+        payload = "x" * 127 + "z" if text_case else None
+        if bytea_case:
+            payload = bytes(range(127))
+        strict = case == "sql_set_strict"
         load_rows = partial(populate, rows=rows, text_case=text_case,
                             bytea_case=bytea_case, payload=payload)
         if measure_setup:
@@ -183,7 +232,8 @@ def benchmark(port, server, case, rows, sample, allocation, direct_set=False, me
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=tuple(CASES))
+    cases = tuple(CASES) + tuple(RETURN_CALL_CASES)
+    parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("--rows", type=int, default=20_000)
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--skip-allocation", action="store_true")
@@ -194,8 +244,11 @@ def main():
     args = parser.parse_args()
     if args.rows < 1 or args.samples < 1:
         parser.error("rows and samples must be positive")
-    if args.direct_set and any(CASES[case][0] or CASES[case][-1] for case in args.cases):
+    if args.direct_set and any(
+        case in RETURN_CALL_CASES or CASES[case][0] or CASES[case][-1] for case in args.cases
+    ):
         parser.error("--direct-set requires zero-argument SQL set cases")
+    SUPPORT["require_test_disk_space"](Path(tempfile.gettempdir()))
     for case in args.cases:
         for sample in range(1, args.samples + 1):
             engines = ("c", "lisp") if sample % 2 else ("lisp", "c")
