@@ -9360,6 +9360,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   `/var/tmp/pg-lisp-p13-exact-local-workflow.LuOOoS/`. The remote tip
   still lacks the workflow, so hosted qualification remains open.
 
+  A clean tmpfs checkout at `c0067b00998` reran the local workflow
+  with compact sort scratch reuse. Strict compilation, Lisp regex,
+  the two paired client matrices (189 psql 20 successes and 182
+  psql 16 successes plus seven matched diagnostics), DML restart,
+  portal and window lifecycle, transactional catalog, freeze scheduling,
+  paired reloptions and compressed standby promotion all passed.
+  Segmented text, segmented bytea and unsigned-index repeats wrote
+  zero WAL on both engines. See
+  `/var/tmp/pg-lisp-p13-spill-workspace-local-workflow.bI9oHc/`.
+
   A clean detached tmpfs checkout at `7bcdca655ed` passed strict
   compilation and the local workflow after WAL apply batching and
   compact preflight reuse. Both engines passed 189 psql 20 cases
@@ -10347,6 +10357,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      targets, with the 64 KiB multibyte text group 0.03 MiB over
      budget. Exact results passed. See
      `/var/tmp/pg-lisp-p13-sort-spill-holdouts.KG6y9s/summary.txt`.
+     A 60-trio disk comparison with the same 10 MiB image
+     isolated the effect of the allocation and GC probes.
+     With probes off, all RSS targets passed, with 0.035 MiB
+     of headroom on the 64 KiB int4 cursor. The 4 MiB mixed
+     UTF-8 cursor still missed CPU at 3.083× C. With probes on,
+     all CPU targets passed and the 64 KiB int8 and interleaved
+     bytea RSS cases missed by 0.08 and 0.14 MiB. Exact client
+     checks passed. See
+     `/var/tmp/pg-lisp-p13-measurement-overhead.D1uGOE/summary.txt`.
+     An isolated 50,000-field REPL check kept UTF-8 validation
+     and compared the existing owned subsequence, a speed-declared
+     subsequence, and a typed byte vector filled by REPLACE. The
+     ASCII and two-, three-, and four-byte fields matched exactly.
+     The median copy variants saved at most 0.19 ms including
+     validation, so the existing copy remains in place.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -15393,6 +15418,50 @@ had no mixed pages. This does not cover the 27.26 ms outlier on
 the shared 14 MiB run. The probe preserved all home writes and
 all repeats wrote zero WAL. See
 `/var/tmp/pg-lisp-p14-receipt-displaced-io.9VrJu8/report.jsonl`.
+
+A read-window REPL probe timed 12,000 copies of 8 KiB pages
+from the existing eight-page slab into a reusable destination.
+All eight runs matched the destination bytes and took
+1.09–1.18 ms CPU. Removing that copy alone offers little
+headroom for alternating external text, even before accounting
+for direct-read vector ownership and syscall setup.
+
+The archived syscall trace attributes 215 WAL writes and 217
+WAL seeks to alternating external-text FREEZE while writing
+87.50 MiB of WAL. Only 81 writes were at most 32 bytes. Middle
+text had 96 WAL writes, and alternating random bytea had 133.
+Combining existing split record-header and payload writes would
+remove some small calls while leaving the WAL byte volume in
+place. The trace is split by phase in
+`/var/tmp/pg-lisp-p14-wal-append-syscalls.rz2eSP/result.txt`.
+
+Reusing the installer’s dirty-page map lookup preserved all
+216 private, shared, pending and taint cases in the REPL. The
+five focused Rove checks, paired DML restart and LZ4 standby
+promotion passed. In 30 trios at 11 MiB, combined CPU improved
+7.5% for alternating random bytea and 2.4% for its middle layout,
+but rose 1.5% on alternating text and 1.2–2.5% on the three
+middle indexed layouts. All six indexed RSS groups still missed.
+Survivor and index checks passed, first-pass WAL matched, and
+repeat FREEZE wrote no WAL. The trial was reverted. See
+`/var/tmp/pg-lisp-p14-single-page-map-probe.ax8Wfd/summary.txt`.
+
+A same-image 11 MiB comparison kept the workloads and process
+sampling identical and disabled only the allocation and GC
+control-REPL probes in one arm. Across 30 tmpfs trios, all six
+indexed groups still exceeded peak RSS with the probes off
+(3.23–3.39× C). Probe-off combined CPU missed 3× C on all four
+alternating text and indexed layouts, while the probe-on arm
+missed on alternating text and ASCII127. Exact survivors,
+indexes, first-pass WAL parity and zero-WAL repeat checks
+passed. The probes affect the observed profile, and neither
+mode qualifies the whole matrix. See
+`/var/tmp/pg-lisp-p14-measurement-overhead.vU31GC/summary.txt`.
+The 3× C peak budgets were 77.18–77.58 MiB for the indexed
+integers and 87.95–88.38 MiB for indexed ASCII127. With probes
+off, Lisp had already peaked at 82.30–85.21 MiB and
+91.52–94.41 MiB respectively before FREEZE. See
+`/var/tmp/pg-lisp-p14-measurement-overhead.vU31GC/absolute-budgets.txt`.
 
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
