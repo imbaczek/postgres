@@ -9313,6 +9313,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   success or test failure. A log archive failure leaves the workspace
   available for inspection. Logs are under
   `/var/tmp/pg-lisp-p13-client-workflow-defer.fbNDHe/`.
+  A clean-cache local workflow at `0c47d36675d` passed again after
+  the procedural SQL syntax cache changes. Both engines passed
+  189 psql 20 cases and 182 psql 16 cases with seven matched psql 16
+  diagnostics. The extended, DML restart, portal, window, catalog,
+  freeze, relation-option and standby recovery checks passed.
+  Segmented text, segmented bytea and the unsigned multicolumn
+  index fixtures emitted zero repeat FREEZE WAL on both engines.
+  See `/var/tmp/pg-lisp-p13-procedural-syntax-local-workflow.TbcqRD/`.
   Extended Parse, Bind and Execute support CREATE FUNCTION,
   CREATE OR REPLACE FUNCTION and DROP FUNCTION. The paired wire fixture
   checks NoData and command tags, visibility after Sync, rollback of
