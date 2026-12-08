@@ -1514,8 +1514,11 @@ separate projection. Closing the result closes the sort and its source."
                  (null (project-set-projection-node node)))
         (1- (second expression))))))
 
+(defvar *borrow-terminal-fetch-row-p* nil
+  "The current FETCH receiver consumes a single-column projection synchronously.")
+
 (defun make-terminal-wire-column-iterator (node relations slot)
-  "Project a terminal column into an owned vector suitable for a FETCH spool.
+  "Project a terminal column, borrowing the row vector only for a synchronous receiver.
 Filters consume each borrowed scan row before the next pull. Other operators
 use the ordinary iterator because they may retain input rows."
   (instrument-physical-plan-iterator
@@ -1536,12 +1539,19 @@ use the ordinary iterator because they may retain input rows."
       (if *datum-origin-capture*
           (make-physical-plan-iterator (third node) relations)
           (build-input (third node) relations)))
-    (lambda (row)
-      (if (and row (not *datum-origin-capture*))
-          (values (vector (aref row slot)) t nil)
-          (multiple-value-bind (projected origins)
-              (project-physical-row row (second node) nil nil)
-            (values (car projected) t origins)))))))
+    (let ((borrowed-row nil))
+      (lambda (row)
+        (if (and row (not *datum-origin-capture*))
+            (let ((value (aref row slot)))
+              (values (if *borrow-terminal-fetch-row-p*
+                          (let ((output (or borrowed-row (setf borrowed-row (make-array 1)))))
+                            (setf (svref output 0) value)
+                            output)
+                          (vector value))
+                      t nil))
+            (multiple-value-bind (projected origins)
+                (project-physical-row row (second node) nil nil)
+              (values (car projected) t origins))))))))
 
 (defvar *terminal-routine-wire-demand* nil
   "The exact terminal FROM scan node and its wire-only text slots during iterator construction.")

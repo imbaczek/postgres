@@ -456,6 +456,9 @@ PACKED-ROWS is the SQL row count when the spool also holds encoded runs."
                (incf count)))
     (values count nil)))
 
+(defvar *scalar-fetch-receiver* nil
+  "The exact row receiver that consumes a borrowed terminal projection.")
+
 (defun run-select-portal-slice (stream execution limit &optional row-receiver)
   "Send SELECT rows and return the count and whether the portal reached the end.
 A nonpositive LIMIT requests all remaining rows. Keep the iterator in the
@@ -463,6 +466,7 @@ portal owner so a bounded Execute can resume the same plan and snapshot.
 Detach active index scans before a suspended execution releases its leases.
 On completion or error, close the iterators while those leases are still held."
   (let ((count 0)
+        (*borrow-terminal-fetch-row-p* (and row-receiver (eq row-receiver *scalar-fetch-receiver*)))
         (*select-routine-evaluator-cache* :empty)
         (*select-plpgsql-body-cache* :empty)
         (*select-plpgsql-template-cache* :pending)
@@ -1985,6 +1989,49 @@ so it cannot identify the invalid span in a Bind field."
                          (when pack-p #'flush-frames))
       (when emitted-packet-p rows))))
 
+(defun in-memory-scalar-fetch-count (ast targets)
+  "Return the capacity when a flat scalar result fits within work_mem."
+  (let ((count (getf ast :count))
+        (target (first targets)))
+    (when (and target (null (rest targets))
+               (eq (getf ast :direction) :forward) (typep count '(integer 1 *)))
+      (let ((value-bytes
+              (case (getf target :type)
+                ((:int2 :int4 :int8 :bool :oid :xid) 24)
+                (:varchar
+                 (let ((length (sql-varchar-typmod-length (or (getf target :typmod) -1))))
+                   (when length (+ +query-spill-vector-overhead+ (* 4 length))))))))
+        (when (and value-bytes
+                   (<= count (floor (- (effective-query-work-memory-bytes)
+                                       +query-spill-vector-overhead+)
+                                    ;; Allow both vectors while growing the store.
+                                    (+ 16 (max value-bytes (query-spill-value-size +null+))))))
+          count)))))
+
+(defun materialize-scalar-fetch-iterator (portal ast capacity)
+  "Retain scalar values before replaying them through one borrowed row."
+  (let ((values (make-array (min capacity 512)))
+        (count 0)
+        (*extended-fetch-portal* portal))
+    (flet ((receive (row)
+             ;; A large request can return few rows. Grow only as they arrive.
+             (when (= count (length values))
+               (setf values (replace (make-array (min capacity (* 2 count))) values)))
+             (setf (svref values count) (svref row 0))
+             (incf count)))
+      (let ((*scalar-fetch-receiver* #'receive))
+        (exec-fetch-cursor nil ast *scalar-fetch-receiver*)))
+    (let ((row (make-array 1))
+          (position 0))
+      (make-sql-iterator
+       (lambda ()
+         (when (< position count)
+           (setf (svref row 0) (svref values position))
+           (incf position)
+           (values row t)))
+       (lambda ()
+         (setf values nil (svref row 0) nil))))))
+
 (defun materialize-extended-fetch (portal ast &optional pack-p)
   "Advance the SQL cursor once and retain this FETCH's rows in the wire portal."
   (let ((owner (make-extended-portal-execution-owner portal :suppress-datum-origins t))
@@ -1993,40 +2040,49 @@ so it cannot identify the invalid span in a Bind field."
     (call-with-query-execution-owner
      owner
      (lambda ()
-       (query-execution-owner-add-cleanup
-        owner (lambda () (if store (close-query-replay-store store)
-                             (when spool (close-query-row-spool spool)))))
-       (setf spool (make-compact-query-row-spool))
        (let* ((cursor (find-sql-cursor (getf ast :name)))
               (targets (or (extended-portal-hold-targets cursor)
                            (extended-select-execution-targets (extended-select-execution-for cursor))))
-              (packed-rows
-                (spool-extended-fetch-rows
-                 portal ast cursor spool targets
-                 (and pack-p (null (rest targets))
-                      (member (getf (first targets) :type) '(:int2 :int4 :int8 :text :varchar :bytea))
-                      (equalp (extended-portal-result-formats portal) #(1))))))
-         (query-row-spool-seal spool)
-         (let ((wire-text-slots
-                 (cond (packed-rows
-                        ;; The second slot marks packet records. Keep ordinary
-                        ;; one-column text fields borrowable in the same spool.
-                        (if (member (getf (first targets) :type) '(:text :varchar))
-                            '(#*10 #*1)
-                            #*10))
-                       ((and (query-row-spool-pathname spool)
-                             (some (lambda (target) (member (getf target :type) '(:text :varchar)))
-                                   targets))
-                        (map 'simple-bit-vector
-                             (lambda (target) (if (member (getf target :type) '(:text :varchar)) 1 0))
-                             targets)))))
-           (sb-sys:without-interrupts
-             (setf store (adopt-sealed-query-row-spool spool)
-                   (extended-portal-fetch-iterator portal)
-                   (make-query-replay-reader store :borrow-memory-p t :wire-text-slots wire-text-slots)
-                   (extended-portal-fetch-targets portal) targets
-                   (extended-portal-fetch-ready-p portal) t)))
-         packed-rows)))))
+              (capacity (in-memory-scalar-fetch-count ast targets)))
+         (when capacity
+           (let ((iterator (materialize-scalar-fetch-iterator portal ast capacity)))
+             (sb-sys:without-interrupts
+               (query-execution-owner-add-cleanup owner (lambda () (close-sql-iterator iterator)))
+               (setf (extended-portal-fetch-iterator portal) iterator
+                     (extended-portal-fetch-targets portal) targets
+                     (extended-portal-fetch-ready-p portal) t)))
+           (return-from materialize-extended-fetch nil))
+         (query-execution-owner-add-cleanup
+          owner (lambda () (if store (close-query-replay-store store)
+                               (when spool (close-query-row-spool spool)))))
+         (setf spool (make-compact-query-row-spool))
+         (let ((packed-rows
+                 (spool-extended-fetch-rows
+                  portal ast cursor spool targets
+                  (and pack-p (null (rest targets))
+                       (member (getf (first targets) :type) '(:int2 :int4 :int8 :text :varchar :bytea))
+                       (equalp (extended-portal-result-formats portal) #(1))))))
+           (query-row-spool-seal spool)
+           (let ((wire-text-slots
+                   (cond (packed-rows
+                          ;; The second slot marks packet records. Keep ordinary
+                          ;; one-column text fields borrowable in the same spool.
+                          (if (member (getf (first targets) :type) '(:text :varchar))
+                              '(#*10 #*1)
+                              #*10))
+                         ((and (query-row-spool-pathname spool)
+                               (some (lambda (target) (member (getf target :type) '(:text :varchar)))
+                                     targets))
+                          (map 'simple-bit-vector
+                               (lambda (target) (if (member (getf target :type) '(:text :varchar)) 1 0))
+                               targets)))))
+             (sb-sys:without-interrupts
+               (setf store (adopt-sealed-query-row-spool spool)
+                     (extended-portal-fetch-iterator portal)
+                     (make-query-replay-reader store :borrow-memory-p t :wire-text-slots wire-text-slots)
+                     (extended-portal-fetch-targets portal) targets
+                     (extended-portal-fetch-ready-p portal) t)))
+           packed-rows))))))
 
 (defun execute-extended-fetch (stream portal ast limit)
   "Read bounded protocol slices from the materialized SQL FETCH."

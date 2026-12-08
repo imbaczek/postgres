@@ -9663,6 +9663,32 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      measurements for evaluating an image-size or allocation change.
      See `/var/tmp/pg-lisp-p13-rss-maps.wFyUWw/`.
 
+     A flat in-memory store for bounded scalar FETCH saved
+     2.37–2.40 MiB of client allocation in each admitted group,
+     across 60 same-image pairs at 50,000 rows. Median client CPU
+     fell 5.78–7.88% for the int4 and int8 cursors at both memory
+     budgets, 4.27% for ASCII127 at 4 MiB, and 2.78% for mixed UTF-8
+     at 4 MiB. Peak RSS changed by at most 0.10 MiB in those groups.
+     The narrower memory budget kept both text cursors on the
+     spool path, and the ordered-aggregate controls kept their
+     existing path. The trial passed bounded replay after cursor
+     close, binary int8 endpoints and NULL, failure before the
+     first DataRow, and a checked spill of a wide unbounded result.
+     See `/var/tmp/pg-lisp-p13-scalar-fetch-owner-qualified-ab.j1pejS/`.
+
+     The production build passed 36 fresh C/Lisp pairs. All twelve
+     groups met the CPU target at 1.90–2.70× C. Peak RSS was
+     2.11–3.85× C, with only the ASCII127 and mixed UTF-8 cursors
+     meeting the RSS target at both budgets. The runtime lends a
+     reusable projection row only to the exact scalar receiver.
+     The SCROLL cache retains independent rows, and its forward
+     and backward results match C. The live comparison also covered
+     growth when a large FETCH request returned fewer rows, binary
+     int8 and NULL, and an error before any DataRow. All 2,222
+     Rove checks and the portal lifecycle suite passed, including
+     reload, snapshot, shared temp quota, and cleanup.
+     See `/var/tmp/pg-lisp-p13-scalar-fetch-production-ab.nP6fyA/`.
+
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
      of samples for the int4, int8 and interleaved bytea and text cases.

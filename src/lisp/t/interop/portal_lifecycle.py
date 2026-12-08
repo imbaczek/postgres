@@ -99,6 +99,55 @@ def bounded_sql_fetch(port):
         expect_kinds(last, [b'C', b'Z'])
         assert last[0][1] == b'FETCH 0\0', last
         peer.query('COMMIT')
+
+        peer.query('BEGIN')
+        peer.query("DECLARE binary_cursor NO SCROLL CURSOR FOR SELECT value FROM "
+                   "(VALUES ('-9223372036854775808'::bigint), (NULL::bigint), "
+                   "(9223372036854775807::bigint)) AS v(value)")
+        name = b'bounded_binary_fetch'
+        first = cycle(peer, [parse('FETCH 3 FROM binary_cursor', name=name),
+                             bind((1,), portal=name, statement=name), execute(1, name)])
+        expect_kinds(first, [b'1', b'2', b'D', b's', b'Z'])
+        assert [body for kind, body in first if kind == b'D'] == [
+            struct.pack('!Hiq', 1, 8, -9223372036854775808)]
+        tail = cycle(peer, [execute(0, name)])
+        expect_kinds(tail, [b'D', b'D', b'C', b'Z'])
+        assert [body for kind, body in tail if kind == b'D'] == [
+            struct.pack('!Hi', 1, -1), struct.pack('!Hiq', 1, 8, 9223372036854775807)]
+        peer.query('COMMIT')
+
+        peer.query('BEGIN')
+        peer.query('DECLARE scroll_cursor SCROLL CURSOR FOR '
+                   'SELECT id FROM generate_series(1,5) AS g(id)')
+        name = b'scroll_scalar_fetch'
+        forward = cycle(peer, [parse('FETCH FORWARD 3 FROM scroll_cursor', name=name),
+                               bind((), portal=name, statement=name), execute(0, name)])
+        expect_kinds(forward, [b'1', b'2', b'D', b'D', b'D', b'C', b'Z'])
+        assert [peer.data_row(body) for kind, body in forward if kind == b'D'] == [['1'], ['2'], ['3']]
+        assert peer.query('FETCH BACKWARD 2 FROM scroll_cursor') == [['2'], ['1']]
+        peer.query('COMMIT')
+
+        peer.query('BEGIN')
+        peer.query("SET LOCAL work_mem = '4MB'")
+        peer.query('DECLARE growing_cursor NO SCROLL CURSOR FOR '
+                   'SELECT id FROM generate_series(1,1100) AS g(id)')
+        name = b'growing_scalar_fetch'
+        grown = cycle(peer, [parse('FETCH 60000 FROM growing_cursor', name=name),
+                             bind((), portal=name, statement=name), execute(0, name)])
+        expect_kinds(grown, [b'1', b'2'] + [b'D'] * 1100 + [b'C', b'Z'])
+        assert [peer.data_row(body) for kind, body in grown if kind == b'D'] == [
+            [str(index)] for index in range(1, 1101)]
+        peer.query('COMMIT')
+
+        peer.query('BEGIN')
+        peer.query('DECLARE failing_cursor NO SCROLL CURSOR FOR '
+                   'SELECT 10 / (3 - id) FROM generate_series(1,4) AS g(id)')
+        name = b'failing_scalar_fetch'
+        failed = cycle(peer, [parse('FETCH 4 FROM failing_cursor', name=name),
+                              bind((), portal=name, statement=name), execute(1, name)])
+        expect_kinds(failed, [b'1', b'2', b'E', b'Z'])
+        assert failed[2][1][0] == '22012', failed
+        peer.query('ROLLBACK')
     finally:
         peer.close()
 
