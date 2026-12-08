@@ -2647,6 +2647,23 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     settings and a stored function shadow under an altered search path.
     Result-shape validation still precedes evaluation. See
     `/var/tmp/pg-lisp-p12-setting-targets-reviewed.sPOWdD/`.
+    The loop-local cache reuses typed native setting targets while the
+    effective routine catalogs and search path match. The same-image
+    prototype cut static CPU 52–68% and allocation 69–75% across four
+    overload and qualification cases. The integrated version matched all
+    52 C/Lisp pairs, including int4, int8, ASCII127, UTF-8 and bytea
+    projections and dynamic and nested SELECT controls. The four static
+    setting medians were 2.76–3.66× C CPU and 4.39–4.42× peak RSS at
+    about 73 MiB absolute. A paired loop switched between native and
+    shadowed routines while reading transaction-local TimeZone values.
+    See `/var/tmp/pg-lisp-p12-loop-setting-cache-locked-ab.hQTdC2/`
+    and `/var/tmp/pg-lisp-p12-loop-setting-cache-final-c.uXi3un/`.
+    All 2,219 Rove tests passed, including a cache test that exercises
+    private staging, committed catalog publication, portal refresh, and
+    native routine relocation. Separate CPU and allocation profiles
+    checked 80,000 output rows per case and mode. Repeated SELECT
+    preparation remains visible for the nested SELECT control. See
+    `/var/tmp/pg-lisp-p12-loop-setting-cache-residual-profile.FQazmX/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
@@ -9097,6 +9114,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   The subsequent oversized heap batch fix passed 2,210 Rove tests
   and paired DML, psql smoke and WAL crash recovery. See
   `/var/tmp/pg-lisp-p13-oversized-heap-batch-functional.NkBk1n/`.
+  The clean-cache tmpfs workflow passed with wide CRC32C and the TOAST
+  insertion route. Both engines passed 189 psql 20 cases and 182
+  psql 16 cases with seven matching expected diagnostics. The local
+  extended wire, DML restart, portal, window, transactional catalog,
+  freeze, reloptions and LZ4 promotion checks also passed. Repeat
+  FREEZE emitted zero Lisp WAL on both segmented cases and the
+  unsigned multi-index case. See
+  `/var/tmp/pg-lisp-p13-post-crc-toast-local-workflow.CtH1pN/`.
   The saved image with the P14 DELETE and visibility-map changes passed
   required local parity again. Each engine passed 189 psql 20devel matrix
   scenarios, and 182 psql 16.15 matrix scenarios plus seven matching

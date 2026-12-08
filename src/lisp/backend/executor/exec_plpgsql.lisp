@@ -31,8 +31,22 @@ Stored routines share the validated control-flow tree. Anonymous blocks already
 own their syntax."
   (if *plpgsql-routine* (copy-stored-routine-syntax syntax) syntax))
 
+(defstruct plpgsql-loop-expression-cache
+  variables
+  settings
+  expressions)
+
 (defvar *plpgsql-loop-expressions* nil
-  "Pair of the current loop's lexical bindings and its expression cache.")
+  "The expression cache for the current loop's lexical bindings.")
+
+(declaim (inline current-plpgsql-loop-expression-cache))
+
+(defun current-plpgsql-loop-expression-cache ()
+  "Return the current cache when it owns the active lexical bindings."
+  (when (and *plpgsql-loop-expressions*
+             (eq (plpgsql-loop-expression-cache-variables *plpgsql-loop-expressions*)
+                 *plpgsql-variables*))
+    *plpgsql-loop-expressions*))
 
 (defun analyze-plpgsql-integer-expression (syntax boolean-p)
   "Analyze integer expressions over live local bindings.
@@ -194,13 +208,14 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
              (null (cddr syntax))
              (typep (second syntax) '(signed-byte 32)))
     (return-from eval-plpgsql-expression (values (second syntax) :int4)))
-  (cond ((and *plpgsql-loop-expressions*
-              (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*))
-         (let* ((entry (assoc syntax (cdr *plpgsql-loop-expressions*) :test #'eq))
+  (cond ((current-plpgsql-loop-expression-cache)
+         (let* ((entry (assoc syntax (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*)
+                              :test #'eq))
                 (evaluator (if entry
                                (cdr entry)
                                (let ((evaluator (prepare-plpgsql-integer-expression syntax boolean-p)))
-                                 (push (cons syntax evaluator) (cdr *plpgsql-loop-expressions*))
+                                 (push (cons syntax evaluator)
+                                       (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*))
                                  evaluator))))
            (when evaluator
              (return-from eval-plpgsql-expression (funcall evaluator)))))
@@ -670,11 +685,64 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                   (and (eq (first missing-ok) :bool)
                        (null (cddr missing-ok))))))))
 
-(defun prepare-plpgsql-return-query-setting-targets (query)
+(defun plpgsql-return-query-setting-targets-locked (raw-targets &optional static-p)
+  "Analyze RAW-TARGETS under the catalog writer lock, keeping only native setting calls."
+  (when static-p
+    (setf raw-targets (own-plpgsql-syntax raw-targets)))
+  (let ((*select-aggregate-analysis* nil)
+        (*select-analysis-frame* nil)
+        (scope (make-select-scope)))
+    (handler-case
+        (loop for raw-target in raw-targets
+              for target = (analyze-target raw-target scope)
+              unless (native-plpgsql-setting-call-p (getf target :expr)) do (return nil)
+                collect target)
+      (pg-error (condition)
+        ;; The normal SELECT analyzer supplies query-context diagnostics.
+        (when (or (fatal-error-p condition)
+                  (string= (pg-error-sqlstate condition) "57014"))
+          (error condition))
+        nil))))
+
+(defun cached-plpgsql-return-query-setting-targets (query raw-targets)
+  "Reuse analysis while the effective routine catalogs and search path still match.
+The caller holds the catalog writer lock. Private catalog edits can mutate in
+place, and a pending portal snapshot can change during analysis, so both cases
+take the fresh path. Cache only successful native resolution."
+  (when (or (backend-catalog-transaction *backend*)
+            (and *use-portal-routine-catalog*
+                 (backend-portal-routine-accept-pending-p *backend*)))
+    (return-from cached-plpgsql-return-query-setting-targets
+      (plpgsql-return-query-setting-targets-locked raw-targets t)))
+  (let* ((entry (assoc query (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)
+                       :test #'eq))
+         (database (current-database))
+         (routines (or (and *use-portal-routine-catalog*
+                            (backend-portal-routine-catalog *backend*))
+                       (database-routines database)))
+         (native-overrides (database-native-routine-namespaces database))
+         (path (session-search-path)))
+    (destructuring-bind (&optional targets old-database old-routines old-native-overrides old-path)
+        (cdr entry)
+      (when (and targets
+                 (eq database old-database)
+                 (eq routines old-routines)
+                 (eq native-overrides old-native-overrides)
+                 (equal path old-path))
+        (return-from cached-plpgsql-return-query-setting-targets targets)))
+    (let ((targets (plpgsql-return-query-setting-targets-locked raw-targets t)))
+      (cond (targets
+             (let ((value (list targets database routines native-overrides (copy-seq path))))
+               (if entry
+                   (setf (cdr entry) value)
+                   (push (cons query value) (plpgsql-loop-expression-cache-settings *plpgsql-loop-expressions*)))))
+            (entry (setf (cdr entry) nil)))
+      targets)))
+
+(defun prepare-plpgsql-return-query-setting-targets (query &optional static-p)
   "Analyze literal setting calls without building full SELECT state.
-Resolve each native call under the catalog lock. The row evaluator reads the
-current setting after the lock is released. Other routine selections and
-queries needing recorded bindings use normal SELECT analysis."
+Cache native resolution for eligible static loops. The row evaluator reads
+the current setting after the lock is released."
   (when (and (not *query-plan-instrumentation-p*)
              (not *datum-origin-capture*)
              (not *prepared-routine-bindings*)
@@ -685,20 +753,13 @@ queries needing recorded bindings use normal SELECT analysis."
                  (every (lambda (target) (plpgsql-setting-literal-call-p (getf target :expr)))
                         raw-targets))
         (with-write-lock
-          (let ((*select-aggregate-analysis* nil)
-                (*select-analysis-frame* nil)
-                (scope (make-select-scope)))
-            (handler-case
-                (loop for raw-target in raw-targets
-                      for target = (analyze-target raw-target scope)
-                      unless (native-plpgsql-setting-call-p (getf target :expr)) do (return nil)
-                        collect target)
-              (pg-error (condition)
-                ;; The normal SELECT analyzer supplies query-context diagnostics.
-                (when (or (fatal-error-p condition)
-                          (string= (pg-error-sqlstate condition) "57014"))
-                  (error condition))
-                nil))))))))
+          (if (and static-p (current-plpgsql-loop-expression-cache)
+                   *backend* *catalog*
+                   (not *validating-sql-routine*)
+                   (not *persistent-expression-context*)
+                   (not *view-routine-bindings*))
+              (cached-plpgsql-return-query-setting-targets query raw-targets)
+              (plpgsql-return-query-setting-targets-locked raw-targets static-p)))))))
 
 (defun direct-plpgsql-return-query-targets (prepared &optional allow-bytea-literal-p)
   "Recognize a freshly analyzed SELECT that evaluates one scalar row directly.
@@ -769,15 +830,16 @@ direct projection."
 (defun plpgsql-loop-return-query-projection (query)
   "Reuse the projection within its lexical frame, including a failed admission."
   (when (and (eq (getf query :type) :select)
-             *plpgsql-loop-expressions*
-             (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*)
+             (current-plpgsql-loop-expression-cache)
              (not *query-plan-instrumentation-p*)
              (not *datum-origin-capture*))
-    (let ((entry (assoc query (cdr *plpgsql-loop-expressions*) :test #'eq)))
+    (let ((entry (assoc query (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*)
+                        :test #'eq)))
       (if entry
           (cdr entry)
           (let ((projection (prepare-plpgsql-loop-return-query query)))
-            (push (cons query projection) (cdr *plpgsql-loop-expressions*))
+            (push (cons query projection)
+                  (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*))
             projection)))))
 
 (defun deliver-direct-plpgsql-return-query-row (targets fields receive-row &optional (parameter-values *query-parameter-values*))
@@ -791,14 +853,14 @@ direct projection."
         :stop
         (check-for-interrupts))))
 
-(defun map-plpgsql-return-query-select (query fields receive-row)
+(defun map-plpgsql-return-query-select (query fields receive-row &optional static-p)
   "Check the SELECT descriptor before delivering any of its rows."
   (declare (dynamic-extent receive-row))
-  (let ((settings (prepare-plpgsql-return-query-setting-targets query)))
+  (let ((settings (prepare-plpgsql-return-query-setting-targets query static-p)))
     (when settings
       (return-from map-plpgsql-return-query-select
         (deliver-direct-plpgsql-return-query-row settings fields receive-row))))
-  (let* ((prepared (prepare-select query))
+  (let* ((prepared (prepare-select (if static-p (own-plpgsql-syntax query) query)))
          (direct-targets (direct-plpgsql-return-query-targets prepared)))
     (if direct-targets
         (deliver-direct-plpgsql-return-query-row direct-targets fields receive-row)
@@ -821,8 +883,8 @@ Static syntax is shared with the routine body. Own it when ordinary planning
 may specialize the syntax instead of using a loop-local projection."
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
-         (query (if (and static-p (not projection)) (own-plpgsql-syntax query) query))
          (type (getf query :type))
+         (query (if (and static-p (not (eq type :select))) (own-plpgsql-syntax query) query))
          (routine *plpgsql-routine*)
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
@@ -869,7 +931,7 @@ may specialize the syntax instead of using a loop-local projection."
                (map-into values #'plpgsql-variable-value variables)
                ;; The receiver borrows projection values only for this call.
                (deliver-direct-plpgsql-return-query-row targets fields #'receive-row values))
-             (map-plpgsql-return-query-select query fields #'receive-row)))
+             (map-plpgsql-return-query-select query fields #'receive-row static-p)))
         (executor
          (unless (getf query :returning)
            (ereport "42601" "~a query does not return tuples" (symbol-name type)))
@@ -1042,10 +1104,8 @@ may specialize the syntax instead of using a loop-local projection."
   "Give loop control a fresh target and keep cached expressions in their lexical scope."
   `(let ((*plpgsql-loop-tag* (cons nil nil))
          (*plpgsql-loop-expressions*
-           (if (and *plpgsql-loop-expressions*
-                    (eq (car *plpgsql-loop-expressions*) *plpgsql-variables*))
-               *plpgsql-loop-expressions*
-               (list *plpgsql-variables*))))
+           (or (current-plpgsql-loop-expression-cache)
+               (make-plpgsql-loop-expression-cache :variables *plpgsql-variables*))))
      (let ((*plpgsql-control-labels* (extend-plpgsql-control-labels ,label *plpgsql-loop-tag*)))
        ,@body)))
 
