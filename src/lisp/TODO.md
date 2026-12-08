@@ -14656,6 +14656,17 @@ byte parity, ownership rotation and partial-rebuild failure. Three
 focused Rove checks passed. The prototype was reverted.
 See `/var/tmp/pg-lisp-p14-rebuild-page-ab.kKFQ4F/`.
 
+The 36-pair follow-up compared normal scheduling with a nursery
+collection immediately before FREEZE. With normal scheduling, the
+int4 speedup was 19.6–20.0% and the int8 slowdown was 12.2–19.7%.
+The explicit collection eliminated automatic GC during all timed
+freezes. With its CPU charged to each arm, the int4 difference
+stayed within 1.0% and the int8 slowdown narrowed to 2.2–4.5%.
+The ASCII127 results were 5.6% lower for alternating deletes
+and 0.9% higher for middle deletes. All pairs matched WAL volume
+and repeat FREEZE wrote no WAL. Replay and results are under
+`/var/tmp/pg-lisp-p14-rebuild-gc-control.SOLMyQ/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
