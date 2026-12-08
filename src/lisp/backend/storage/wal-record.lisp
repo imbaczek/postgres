@@ -143,10 +143,12 @@ their scalar recurrence. Inputs are read only."
   (when (and *native-crc32c-sse42-available-p*
              (wal-crc32c-canonical-table-p table))
     (return-from wal-crc32-typed-range
-      (if (and *native-crc32c-pclmul-available-p* (>= (- end start) 64))
-          (%wal-crc32c-pclmul-octets bytes start end table
-                                     *native-crc32c-constants* seed)
-          (%wal-crc32c-sse42-octets bytes start end nil nil seed))))
+      (let ((size (- end start)))
+        (cond ((and *native-crc32c-vpclmul-available-p* (>= size 256))
+               (%wal-crc32c-vpclmul-octets bytes start end seed))
+              ((and *native-crc32c-pclmul-available-p* (>= size 64))
+               (%wal-crc32c-pclmul-octets bytes start end table *native-crc32c-constants* seed))
+              (t (%wal-crc32c-sse42-octets bytes start end nil nil seed))))))
   #+arm64
   (when (and *native-arm-crc32-available-p*
              (equalp table *wal-crc32c-reference-table*))

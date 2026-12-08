@@ -14074,6 +14074,27 @@ first-pass WAL volume. Every repeat freeze wrote zero WAL. See
 `/var/tmp/pg-lisp-p14-wide-crc-ab.TsOPzg/` and
 `/var/tmp/pg-lisp-p14-wide-crc-slice-census.djAwjQ/`.
 
+At 24,000 external rows and 80,000 indexed rows, a 40-pair rerun
+reduced FREEZE plus CHECKPOINT CPU by 1.6–6.0% on both external
+types and layouts. Indexed control medians ranged from 7.9% lower
+to 2.3% higher. Alternating external-text measurements taken on a
+physical core shared with another trial were replaced by four pairs
+on a separate core. All 44 measured pairs matched first-pass WAL
+volume and wrote zero WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-wide-crc-large-ab.nu3cIJ/` and
+`/var/tmp/pg-lisp-p14-wide-crc-large-alt-text-rerun.9JjHX8/`.
+
+Native x86 CRC32C now uses the wide fold for canonical tables and
+slices of at least 256 bytes when both the CPU and OS support it.
+The shared tail expands in each kernel to preserve instruction
+selection on the pinned SBCL build. All 58,082 pinned portability
+checks and 2,218 Rove tests passed, including the hot allocation probes.
+Saved-image startup passed with wide, narrow and scalar dispatch.
+WAL crash recovery, vacuum scheduler and freeze, and LZ4 standby
+restart and promotion passed. See
+`/var/tmp/pg-lisp-p14-wide-crc-macro-startup.93nCFY/` and
+`/var/tmp/pg-lisp-p14-wide-crc-macro-functional.9UUyKS/`.
+
 A full GC between the fixture checkpoint and FREEZE was tested in
 24 same-image tmpfs pairs across external text and indexed int4, int8
 and ASCII127. All pairs passed survivor and index checks, matched WAL
@@ -14094,6 +14115,14 @@ lowered peak RSS by 11.7–17.5 MiB, while middle-delete vacuum plus
 checkpoint CPU rose 19.9% and 19.0% respectively. The server default
 stays at 32 MiB. See `/var/tmp/pg-lisp-p14-gc-interval-ab.i7Um16/`.
 
+Restoring 32 MiB before the first FREEZE was tested in 30 matched
+pairs. The smaller interval lowered setup peak RSS by 8.0–15.3 MiB
+on external text and 5.4–7.9 MiB on random bytea. Cumulative peak RSS
+improved by at most 3.5 MiB in these groups. FREEZE plus CHECKPOINT
+CPU still rose 1.8–4.3%, and the two middle-delete integer groups
+rose 19.4–20.2%. Exact results and WAL checks passed. See
+`/var/tmp/pg-lisp-p14-gc-interval-setup-only-ab.djp0Yf/`.
+
 A TOAST chunk trial passed a displaced octet vector to the existing
 tuple encoder. It matched 11,976 tuple encodings covering every chunk
 length. In 36 live pairs, population allocated about 40 MiB less
@@ -14110,6 +14139,15 @@ copies incurred exactly as many additional fresh allocations as heap
 extensions saved. All eight pairs passed data and index checks and
 matched first-pass WAL. See
 `/var/tmp/pg-lisp-p14-toast-extension-census.wDjrTt/`.
+
+Reusing the existing B-tree insertion route within one TOAST value
+reduced meta-page reads from 16,000 to 8,060 for external text and
+from 32,000 to 8,181 for each bytea case. Across 36 pairs, population
+allocated 2.0–2.1 MiB less for text and 6.3–6.6 MiB less for bytea.
+Population CPU fell 0.7–2.0% across the external groups. Cumulative
+peak RSS and timed vacuum CPU varied by case. Survivor and index
+checks passed, with matching first-pass WAL and zero WAL on repeat
+FREEZE. See `/var/tmp/pg-lisp-p14-toast-insert-route-ab.yJkqDc/`.
 
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,

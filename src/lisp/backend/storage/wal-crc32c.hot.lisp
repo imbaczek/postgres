@@ -57,14 +57,37 @@ Valid calls allocate no heap storage."
     (setf state (%native-ieee-crc32-fold state state2 mult2)
           state1 (%native-ieee-crc32-fold state1 state3 mult2)
           state (%native-ieee-crc32-fold state state1 multipliers))
-    (loop for cursor of-type sb-int:index from index below (- end 15) by 16
-          do (setf state (%native-ieee-crc32-fold
-                          state (%native-ieee-crc32-load bytes cursor) multipliers))
+    (%wal-crc32c-finish-pclmul bytes index end state multipliers)))
+
+#+x86-64
+(defun %wal-crc32c-vpclmul-octets (bytes start end seed)
+  "Return the CRC32C of a validated octet slice using two 256-bit folds.
+Nonempty slices must contain at least 256 bytes and require VPCLMULQDQ,
+AVX2, and SSE4.2 support. The final fold uses the shared 128-bit tail."
+  (declare (optimize (speed 3) (safety 0))
+           (type (simple-array (unsigned-byte 8) (*)) bytes)
+           (type fixnum start end)
+           (type (unsigned-byte 32) seed))
+  (when (= start end)
+    (return-from %wal-crc32c-vpclmul-octets (logxor seed #xffffffff)))
+  (let* ((index (+ start 64))
+         (multipliers (sb-simd-sse2:u64.2-aref
+                       (the (simple-array (unsigned-byte 64) (8)) *native-crc32c-constants*) 0))
+         (factors (the (simple-array (unsigned-byte 64) (8)) *native-crc32c-vpclmul-constants*))
+         (mult4 (sb-simd-avx:u64.4-aref factors 0))
+         (mult2 (sb-simd-avx:u64.4-aref factors 4))
+         (state01 (sb-simd-avx2:u64.4-xor (%native-crc32c-load-256 bytes start)
+                                          (%native-crc32c-seed-256 seed)))
+         (state23 (%native-crc32c-load-256 bytes start 32)))
+    (declare (type fixnum index)
+             (type sb-simd-avx2:u64.4 state01 state23 mult4 mult2)
+             (type sb-simd-sse2:u64.2 multipliers))
+    (loop for cursor of-type sb-int:index from index below (- end 63) by 64
+          do (setf state01 (%native-crc32c-fold-256 state01 (%native-crc32c-load-256 bytes cursor) mult4)
+                   state23 (%native-crc32c-fold-256 state23 (%native-crc32c-load-256 bytes cursor 32) mult4))
           finally (setf index cursor))
-    ;; Hardware CRC32 reduces the last 128 bits and supplies the x^32 factor.
-    (multiple-value-bind (low high) (sb-simd-sse2:u64.2-values state)
-      (let ((crc (%native-crc32c-word (%native-crc32c-word 0 low) high)))
-        (declare (type (unsigned-byte 32) crc))
-        (logxor (the (unsigned-byte 32)
-                     (%native-crc32c-serial-raw bytes index end crc))
-                #xffffffff)))))
+    (multiple-value-bind (lane0 lane1) (%native-crc32c-split-256
+                                        (%native-crc32c-fold-256 state01 state23 mult2))
+      (%wal-crc32c-finish-pclmul bytes index end
+                                 (%native-ieee-crc32-fold lane0 lane1 multipliers)
+                                 multipliers))))
