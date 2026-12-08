@@ -14732,6 +14732,34 @@ reduce decoding, restoration, or storage work as well. All ten
 runs passed their result checks and wrote zero WAL on repeat FREEZE.
 See `/var/tmp/pg-lisp-p14-wal-exclusive-dispatch-census.EDuJKy/`.
 
+A gap-size census on the current indexed workloads counted restores
+done by WAL spool sealing separately from restores needed during
+home-page apply. Alternating external text reconstructed 24,251
+half-page gaps during seal. Alternating int4, int8 and indexed
+ASCII127 reconstructed 438, 529 and 1,634, respectively. Middle
+deletes mostly used the existing near-empty-page checksum path for
+external data. All ten runs passed the survivor and index checks and
+emitted zero repeat FREEZE WAL.
+See `/var/tmp/pg-lisp-p14-wal-compact-gap-current-census.4G4hPe/`.
+
+The half-page encoded checksum trial composed two zero-advance
+tables. It matched 7,133 bit-state transitions, 6,114 complete page
+checksums, and 128 full WAL encodings. Both paths rejected the 128
+corresponding records with falsely certified gaps. A separate trial
+reused decoder scratch across consecutive records. A direct probe
+verified that three records reused the same scratch without
+aliasing visitor bytes in either a resident or a file-backed spool.
+Six focused Rove tests passed with both trial paths enabled.
+Across 20 same-image trios, both variants matched first-pass
+FREEZE and CHECKPOINT WAL volume and emitted zero repeat FREEZE WAL.
+The half-page checksum changed alternating external-text CPU by
+−0.05% and increased middle-delete int4 and int8 CPU by 4.79% and
+9.01%. Decoder scratch changed allocation by at most 0.06 MiB
+and its CPU changes also went in both directions. The original
+checksum threshold and decoder allocation remain in production.
+See the report and patch in
+`/var/tmp/pg-lisp-p14-wal-half-gap-and-scratch-ab.MGyIgS/`.
+
 A fused initial prune trial copied survivors directly from a
 borrowed source into a compact proposal and froze them at their
 final offsets. An instrumented run matched all bytes and all
