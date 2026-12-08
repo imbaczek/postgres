@@ -14386,6 +14386,22 @@ durability guarantee, keep the reconstructed current page until
 the write succeeds. A failed write must leave the owned image
 available for retry even if it partially overwrote the file.
 
+Three opt-in live trials each ran eight same-image pairs. With
+full replay at admission, alternating repeated and high-entropy
+text skipped 93.75 and 97.36 MiB of writes but read the same amount
+again. Median FREEZE plus CHECKPOINT CPU rose 43.15% and 41.04%.
+Certifying the clean source and invalidating the candidate before
+any overwrite removed the extra reads. CPU still rose 49.21% and
+36.63%. Capturing actions during the scan and replaying through one
+compaction pass brought those increases to 28.12% and 23.88%.
+That version still allocated 191 and 199 MiB more during FREEZE and
+raised peak RSS by 7.27 and 5.32 MiB. All 24 pairs matched WAL
+volumes and emitted zero WAL on repeat FREEZE. Random bytea and
+indexed int4 had no admissions. The prototype remains opt-in.
+See `/var/tmp/pg-lisp-p14-live-toast-delta-ab.Rg9TqJ/`,
+`/var/tmp/pg-lisp-p14-certified-toast-delta-ab.bq5vnR/` and
+`/var/tmp/pg-lisp-p14-fast-toast-delta-ab.PFN2Dj/`.
+
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
 population allocation samples on alternating external text and
