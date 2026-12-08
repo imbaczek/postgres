@@ -9875,6 +9875,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       place. The C ratios use the preceding one-sample-per-group
       census. See `/var/tmp/pg-lisp-p13-gc-interval-ab.c3ypzm/`.
 
+      A setup-only sweep used 12, 16, or 32 MiB for population and
+      restored 32 MiB before ANALYZE and the client phase. All 72 runs
+      passed exact result checks. At 12 MiB, peak RSS through the client
+      fell 7.0–18.1 MiB across all twelve groups. The narrow groups
+      still used 3.06–3.28× the earlier C peak RSS. Combined setup and
+      client CPU changed −1.65% to +3.14%, although the short bytea
+      client phase used 27.5% more CPU at 4 MiB work_mem. Defaults
+      stayed in place. See `/var/tmp/pg-lisp-p13-setup-gc-ab.1sYmd4/`.
+
+      A follow-up used 8, 10, 12, and 32 MiB for setup and fresh C
+      controls. All 120 runs passed. At 8 MiB, the peak fell
+      11.0–20.0 MiB across all twelve groups. The four integer cursor
+      groups peaked at 81.9–82.8 MiB, or 3.03–3.07× C. The four
+      short aggregate groups still reached 3.09–3.18× C. Client CPU
+      remained within 3× C in eleven groups. The mixed UTF-8 cursor
+      at 4 MiB work_mem reached 3.14×. The int4 groups already hit
+      their final peak during setup. See
+      `/var/tmp/pg-lisp-p13-setup-gc-qualification.vnLAAZ/`.
+
+      All 120 runs passed in a second comparison with 6 or 7 MiB
+      retained through the client phase. At 6 MiB, both targets
+      held in six of twelve groups. The four integer cursor groups
+      still used 3.05–3.16× C peak RSS. The two short aggregates
+      met both targets at 4 MiB work_mem and missed peak RSS at
+      64 KiB. At 7 MiB, three groups met both targets. The 6 MiB
+      arm also used 21.5% more combined setup and client CPU for
+      the 64 KiB int4 cursor. Defaults stayed in place. See
+      `/var/tmp/pg-lisp-p13-runtime-gc-qualification.gp8TuP/`.
+
       Each of the six 50,000-row fixtures made 135 packed B-tree leaf
       splits during population. The statement's retired WAL page pool
       was active but empty at every split. Reusing the available pool
@@ -14698,7 +14727,11 @@ allocation by at most 0.20 MiB, and ASCII127 used 1.6–1.9% more CPU
 for both layouts. Peak RSS changed −5.14 to +1.58 MiB across all
 cases. Survivor and index checks passed, paired FREEZE and CHECKPOINT
 WAL volumes matched, and repeat FREEZE wrote no WAL. The test image
-added the reference slot to both arms. The prototype was reverted
+added the reference slot to both arms. The experiment set the mode
+once per server before workload writes. Checkpoint review found that
+changing it with dirty pages present or binding it in one backend
+would leave other readers with incomplete contributor maps.
+The prototype was reverted
 because the gains concentrated in external values. Replay and patches
 are under `/var/tmp/pg-lisp-p14-wal-contributors-ref-ab.9gDYTK/`.
 
