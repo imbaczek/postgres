@@ -2,8 +2,13 @@
 ;;;; The scalar instruction sequence follows src/port/pg_crc32c_sse42.c.
 (in-package #:pg)
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
+(eval-when (:compile-toplevel)
   (require :sb-simd))
+
+(eval-when (:load-toplevel :execute)
+  ;; A checked FASL replay supplies the SIMD package and type identities.
+  (unless (member :pg-precompiled-simd-runtime *features*)
+    (require :sb-simd)))
 
 (defvar *native-crc32c-sse42-available-p* nil
   "Cached SSE4.2 support for serial CRC32C instructions.")

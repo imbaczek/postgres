@@ -36,6 +36,11 @@ The builder's `--gc-threshold-kib` option selects another interval, subject
 to the server's 64 MiB ceiling. Keep the image's build directory and
 rebuild after changing SBCL or updating the source tree.
 
+On a supported x86-64 build, add `--defer-simd` to keep the compiled native
+kernels and defer loading the full SB-SIMD compiler contrib until code reload.
+The builder uses the ordinary image path if the compiler cannot produce
+the required AVX2 kernels.
+
 Then, in another shell:
 
 ```sh

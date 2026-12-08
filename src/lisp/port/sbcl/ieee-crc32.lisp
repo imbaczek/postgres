@@ -23,8 +23,13 @@
 ;;;;
 (in-package #:pg)
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
+(eval-when (:compile-toplevel)
   (require :sb-simd))
+
+(eval-when (:load-toplevel :execute)
+  ;; A checked FASL replay supplies the SIMD package and type identities.
+  (unless (member :pg-precompiled-simd-runtime *features*)
+    (require :sb-simd)))
 
 (defvar *native-ieee-crc32-available-p* nil
   "Cached raw CPUID leaf 1 ECX bit 1: whether this CPU supports PCLMUL.")

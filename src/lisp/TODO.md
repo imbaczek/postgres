@@ -3174,6 +3174,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
 - [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+   At `b7d6014241b`, a clean detached tmpfs checkout passed 81
+   fresh pairs across 27 cases, including five RETURN QUERY/CALL
+   workloads. Median CPU was 1.73–2.75× C. Peak RSS was
+   76–96 MiB, or 3.46–5.43× C. Twenty-four groups had already
+   exceeded their 3× peak RSS budgets at readiness, and all 27
+   had exceeded them after setup. See
+   `/var/tmp/pg-lisp-p12-p13-exact-baseline.jSBcuS/summary.txt`.
+
    At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
    cases passed the exact binary checks. Median routine CPU was
    1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
@@ -9775,6 +9783,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   SELECT-list set-returning functions, constant results, and aggregates.
 - [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     At `b7d6014241b`, 30 fresh pairs across five client cases and
+     two work-memory budgets passed exact results after ANALYZE.
+     Median client CPU was 1.97–2.91× C and median peak RSS was
+     2.84–3.84× C. Both ASCII127 cursor groups met both targets.
+     In the other eight groups, setup had already exceeded the
+     peak RSS budget. See
+     `/var/tmp/pg-lisp-p12-p13-exact-baseline.jSBcuS/summary.txt`.
+
      The posting-scratch commit passed 30 fresh pairs across int4,
      int8 and ASCII127 cursors and two ordered bytea cases at
      64 KiB and 4 MiB work_mem. Median client CPU was
@@ -10130,7 +10146,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      vector probes, mixed-width UTF-8 validation and all native WAL CRC
      paths. The current qualified references span seven source files.
      The replay result measures image residency with identical kernels.
-     A production replacement still needs ASDF compile and reload checks.
+     The replay prototype left ASDF compilation and reload unverified.
+     The explicit FASL load mode built a 14.0 MiB smaller image from
+     unchanged compiler outputs without intercepting REQUIRE. Both
+     Lisp arms used an 8 MiB setup collection interval and restored
+     32 MiB before ANALYZE. Across 36 fresh C/Lisp/Lisp trios, the
+     replay image lowered ready peak RSS by 2.68–2.76 MiB and client
+     peak by 3.32–3.71 MiB. Nine of twelve groups met both targets.
+     Mixed UTF-8 CPU was 3.01× and 3.22× C, and interleaved bytea at
+     4 MiB peaked at 3.01× C. The native CRC smoke matched scalar
+     verification, and the regex and exact binary client checks
+     passed. See `/var/tmp/pg-lisp-p13-explicit-simd-client.kkDlRA/`.
+     The supported `--defer-simd` builder passed a fresh ASDF
+     compile, live SQL and code reload, and abrupt restart. The
+     server started with the native kernels available and loaded
+     the full contrib during code reload. See
+     `/var/tmp/pg-lisp-p13-simd-live-reload.qFDsrY/`.
+     An independent 36-trio run using images built by the command-line
+     tool and the same collection intervals lowered ready peak RSS by
+     2.68–2.73 MiB and client peak by 2.94–3.29 MiB across all twelve
+     groups. Ten groups met both targets. Mixed UTF-8 at 4 MiB took
+     3.17× C CPU and interleaved bytea at 4 MiB peaked at 3.002× C.
+     See `/var/tmp/pg-lisp-p13-simd-builder-client.C4F9wo/`.
+     Another 36 trios kept a 12 MiB collection interval from startup
+     through client delivery. Ready peak fell by 3.51–4.16 MiB and
+     client peak by 3.61–6.22 MiB across all twelve groups. All met
+     the CPU target at 1.83–2.86× C. The 64 KiB int4, int8 and
+     interleaved bytea groups still peaked at 3.035×, 3.034× and
+     3.127× C respectively. See
+     `/var/tmp/pg-lisp-p13-simd-builder-steady-gc.bWmLq0/`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.

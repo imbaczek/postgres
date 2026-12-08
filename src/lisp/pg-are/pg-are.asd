@@ -20,7 +20,10 @@
                           (cond
                             ((and (member :x86-64 *features*)
                                   (ignore-errors
-                                   (require :sb-simd)
+                                   ;; Replay exports the compiler's SIMD symbols
+                                   ;; so ASDF selects the same compiled components.
+                                   (unless (member :pg-precompiled-simd-runtime *features*)
+                                     (require :sb-simd))
                                    (and
                                     (every (lambda (name)
                                              (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
