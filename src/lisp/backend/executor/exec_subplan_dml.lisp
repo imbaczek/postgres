@@ -1200,6 +1200,8 @@ Reuse preparation vectors when neither indexes nor the callback need row values.
 After an indexed chunk falls back, leave the rest of the statement to SCALAR."
   (let* ((cid (backend-command-id *backend*))
          (width (length columns))
+         (*btree-posting-scratch-cell*
+           (when indexes (list nil)))
          (keep-values-p (or retain-values-p indexes))
          (values-buffer (unless keep-values-p (make-array width)))
          (branch-scratches (loop repeat (length indexes) collect (make-buf-spill-read-cache :spill-only-p t)))

@@ -14483,6 +14483,42 @@ All pairs matched first-pass WAL and emitted zero WAL on repeat
 FREEZE. The default collection interval was not changed.
 See `/var/tmp/pg-lisp-p14-setup-gc-interval-ab.Ms5Omw/`.
 
+Reusing retired WAL vectors for privately owned home-page reads
+was effective at supplying buffers, including about 4,100 reads
+per indexed integer run. Setup allocation stayed within 0.03 MiB
+of baseline for int4, int8 and ASCII127. Distinct external text
+saved 80.80 MiB of setup allocation, increased setup CPU by
+1.71% and lowered post-CHECKPOINT peak RSS by 3.32 MiB. The
+other two external cases saved less than 2 MiB of setup
+allocation. All 12 pairs matched first-pass WAL and had zero
+repeat FREEZE WAL. The trial stays out of the default read path.
+See `/var/tmp/pg-lisp-p14-recycled-home-read-ab.ZXwKFX/`.
+The reversible source patch is archived in
+`/var/tmp/pg-lisp-p14-recycled-home-read-prototype.Ada41O/prototype.patch`.
+
+A read-only packed-leaf rebuild census measured 40.87 MiB allocated
+over 2,563 int4 attempts, 55.03 MiB over 3,461 int8 attempts, and
+62.09 MiB over 3,632 ASCII127 attempts. Rebuilds returned a new leaf
+in 2,481, 3,461 and 3,632 attempts respectively. A retired WAL page
+was available after only 84 int4, 137 int8 and zero ASCII127 rebuilds,
+so drawing more temporary buffers from that pool would have limited
+reach. The three external controls never called this builder.
+See `/var/tmp/pg-lisp-p14-packed-leaf-setup-census.1SlHSe/`.
+
+In 12 same-image trios, retaining one temporary posting buffer
+per indexed literal INSERT cut setup allocation by 18.77 MiB for
+int4, 25.86 MiB for int8 and 27.29 MiB for ASCII127. Median
+setup CPU changed by −0.61%, −0.03% and +0.01%, respectively.
+Peak RSS after CHECKPOINT changed by −4.19, +1.19 and −10.57 MiB.
+The external controls did not use this path. Also recycling
+the superseded leaf saved more allocated bytes but produced
+slightly higher setup CPU and weaker peak RSS for all three
+indexed workloads. All 24 comparisons matched first-pass WAL
+and wrote zero WAL on repeat FREEZE. Keep the temporary buffer
+and archive the leaf-recycling experiment in
+`/var/tmp/pg-lisp-p14-packed-leaf-recycling-prototype.HcUDer/prototype.patch`.
+See `/var/tmp/pg-lisp-p14-packed-leaf-statement-scratch-ab.ZWsnur/`.
+
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
 population allocation samples on alternating external text and

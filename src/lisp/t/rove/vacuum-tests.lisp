@@ -1035,7 +1035,8 @@
 
 (rove:deftest btree-packed-rebuild-preserves-posting-boundaries
     (dolist (width '(4 8 16 127))
-      (let* ((key (make-array width :element-type '(unsigned-byte 8) :initial-element 71))
+      (let* ((*btree-posting-scratch-cell* (list nil))
+             (key (make-array width :element-type '(unsigned-byte 8) :initial-element 71))
              (posting (make-btree-leaf-posting
                        :key key :count 80
                        :entries (loop for block from 10 below 90
@@ -1045,6 +1046,7 @@
         (page-set-u16 fragmented +pd-upper-off+ (page-lower fragmented))
         (rove:ok (equalp (btree-rebuild-packed-leaf fragmented key 90 1)
                          (btree-page-build (list posting (list key 90 1)) nil)))
+        (rove:ok (null (car *btree-posting-scratch-cell*)))
         (let ((next-block
                 (loop for block from 90
                       while (page-add-item page (encode-leaf-entry key block 1) :allow-reuse nil)
@@ -1055,7 +1057,18 @@
             (let* ((inserted (btree-insert-packed-leaf-entry entries (list key next-block 1)))
                    (expected (btree-page-build (btree-pack-leaf-entries inserted) nil))
                    (rebuilt (btree-rebuild-packed-leaf page key next-block 1)))
-              (rove:ok (and expected rebuilt (equalp rebuilt expected)))))
+              (rove:ok (and expected rebuilt (equalp rebuilt expected)))
+              (let* ((scratch (car *btree-posting-scratch-cell*))
+                     (source (copy-seq page)))
+                (rove:ok (typep scratch '(simple-array (unsigned-byte 8) (#.+blcksz+))))
+                (fill scratch #xff)
+                (let ((reused (btree-rebuild-packed-leaf source key next-block 1)))
+                  (rove:ok (eq scratch (car *btree-posting-scratch-cell*)))
+                  (rove:ok (and reused (equalp reused expected)))
+                  (rove:ok (equalp source page))
+                  (fill scratch 0)
+                  (fill source #xff)
+                  (rove:ok (equalp reused expected))))))
           (rove:ok (null (btree-rebuild-packed-leaf page key 12 2)))
           (rove:ok (equalp page original))))))
 

@@ -1568,6 +1568,9 @@ Return private left and right pages and their separator, or NIL for the decoded 
      relfilenode block old-page new-page
      (if internal-p (caar new-entries) (btree-leaf-entry-key (first new-entries))))))
 
+(defvar *btree-posting-scratch-cell* nil
+  "The statement owns this cell. Its CAR holds a page allocated on the first posting rebuild.")
+
 (defun btree-rebuild-packed-leaf (page key tid-block tid-off)
   "Return a rebuilt plain leaf, or NIL for the decoded insertion path.
 Keep existing postings in packed form so rebuilding a page does not expand
@@ -1627,7 +1630,7 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
         (unless (or (<= total capacity) dedup-possible-p)
           (return-from btree-rebuild-packed-leaf nil))
         (let ((replacement (page-init))
-              (scratch nil)
+              (scratch (car *btree-posting-scratch-cell*))
               (dedup-p (> total capacity)))
           (set-btree-page-type replacement +btree-page-leaf+)
           (loop with index = 1 while (<= index count)
@@ -1643,7 +1646,10 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
                                        1)))
                        (when (> group 1)
                          (let ((key-end (+ 2 field)))
-                           (unless scratch (setf scratch (make-page)))
+                           (unless scratch
+                             (setf scratch (make-page))
+                             (when *btree-posting-scratch-cell*
+                               (setf (car *btree-posting-scratch-cell*) scratch)))
                            (replace scratch source :start2 start :end2 (+ start key-end))
                            (page-set-u16 scratch 0 (logior +btree-posting-flag+ field))
                            (dotimes (i group)
