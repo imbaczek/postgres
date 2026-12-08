@@ -43,7 +43,9 @@ start_target() {
 }
 probe() { python3 "$BASE/t/interop/checkpoint-snapshot.py" "$TMP/source" "$@"; }
 start_source
-sql "$PORT" 'CREATE TABLE cp_data (id integer PRIMARY KEY); INSERT INTO cp_data VALUES (1); CHECKPOINT'
+# The crash fixture needs the checkpoint to follow the data commit.
+sql "$PORT" 'CREATE TABLE cp_data (id integer PRIMARY KEY); INSERT INTO cp_data VALUES (1)'
+sql "$PORT" CHECKPOINT
 probe >"$TMP/initial-copy.json"
 kill -KILL "$SOURCE"; wait "$SOURCE" 2>/dev/null || :; SOURCE=
 # Only change the record version and recompute the checksum on a stopped copy.
@@ -119,7 +121,8 @@ mkdir -m 700 "$TMP/copy"
 checked source "(physical-base-backup \"$TMP/copy/\" \"checkpoint_base\")" backup
 start_target
 checked target "(physical-follow-start \"127.0.0.1\" $PORT \"checkpoint_base\")" follow
-sql "$PORT" 'INSERT INTO cp_data VALUES (4); CHECKPOINT'
+sql "$PORT" 'INSERT INTO cp_data VALUES (4)'
+sql "$PORT" CHECKPOINT
 source_flush=$(sql "$PORT" 'SELECT pg_current_wal_flush_lsn()')
 source_hex=$(probe --hex)
 attempt=0
