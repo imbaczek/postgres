@@ -230,6 +230,9 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
         assert connection.query("SELECT id FROM vacuum_probe ORDER BY id") == [
             [str(number)] for number in survivors
         ]
+        if freeze and server and case in MULTI_INDEX_CASES:
+            for index in ("vacuum_probe_pkey", "vacuum_mod17", "vacuum_mod31"):
+                verify_index_leaf_entries(server, connection, index, len(survivors), 0)
         if case == "ascii127_heap":
             assert connection.query(
                 "SELECT count(*) FROM vacuum_probe "

@@ -14622,6 +14622,25 @@ three workloads. The trial stayed out of production. Logs and
 the reversible patch are under
 `/var/tmp/pg-lisp-p14-wal-control-format-ab.oLzz1T/`.
 
+At `6d71fc386d8`, 30 fresh tmpfs pairs passed against C across
+five workloads and both delete layouts. Every Lisp repeat FREEZE
+wrote zero WAL. First FREEZE CPU was 3.78–5.89× C. Including the
+following CHECKPOINT, cluster CPU was 2.09–3.30× C, with seven
+of ten workload and layout combinations within the 3× target.
+The three above target were alternating external text, int4 and
+int8. Peak RSS was 1.09–1.10× C for external values and 3.66–4.09×
+for the indexed inline workloads. First FREEZE added at most
+2.93 MiB to the inline cases' prior setup peak. Lisp first-pass
+WAL volume ranged from 0.52–1.27× C. Replay and results are under
+`/var/tmp/pg-lisp-p14-current-c.dc5RJu/`.
+
+The indexed int4 and int8 FREEZE benchmark now counts the surviving
+TIDs in all three pg-lisp indexes after the timed phases. Four
+paired smoke runs on 501 rows covered both delete layouts. Each
+physical index contained 251 TIDs, counting every TID in a posting
+list. All Lisp repeat freezes wrote zero WAL.
+See `/var/tmp/pg-lisp-p14-multi-index-verifier.DwQfZY/`.
+
 A multiplicative hash for WAL page keys sped up synthetic successful
 lookups by about 56% for ordered keys and 27% for shuffled keys.
 Six focused Rove checks passed with the trial enabled. In 25 paired
