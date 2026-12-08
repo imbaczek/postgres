@@ -3211,6 +3211,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    were over after setup. See
    `/var/tmp/pg-lisp-p12-routine-current.ucJ6bt/summary.txt`.
 
+   For the 14 MiB deferred-SIMD recheck, the 3× C peak budgets were
+   53.11–71.61 MiB across all 27 routine groups. Median Lisp ready
+   RSS was 64.19–64.25 MiB, and total peak was 72.30–81.63 MiB.
+   Twenty-four groups exceeded the budget at readiness. Every
+   group would require peak RSS below the 80 MiB lower end of
+   the practical residency range. The CPU target passed in all
+   27 groups. The RSS target remains unmet, and these data bound
+   the benefit available from changes to the timed routine itself.
+   See `/var/tmp/pg-lisp-common-gc14.HZaE4D/routine-rss-budgets.txt`.
+
    At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
    cases passed the exact binary checks. Median routine CPU was
    1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
@@ -15209,6 +15219,90 @@ accounted for 28–35% of the external CPU samples. The three indexed CPU
 profiles captured only 6–10 first-FREEZE samples each. All five shapes
 passed survivor checks and wrote no WAL on repeat FREEZE. See
 `/var/tmp/pg-lisp-p14-current-phase-profile.LmGYYQ/`.
+
+Sharing the two immutable WAL marker lists for writes with no prior
+contributors and no XID saved 0.52–0.83 MiB of first-FREEZE allocation
+across the external-value layouts. It saved less than 0.07 MiB in each
+indexed layout. Across 30 tmpfs trios, combined FREEZE and checkpoint
+CPU changed by −6.3% to +6.5% and indexed peak RSS was 3.13–3.46× C.
+The alternating external-text case still used 3.22× C CPU. Survivor,
+index, first-pass WAL parity, zero-WAL repeat, contributor, and standby
+restart and promotion checks passed. The trial was reverted. See
+`/var/tmp/pg-lisp-p14-maintenance-markers.Ps4UE0/summary.txt`.
+
+A read-only census grouped adjacent single-page index writes by
+writer route and leaf block. At 12,000 rows, 26,458 int4, 25,841
+int8 and 10,718 ASCII127 insertions repeated a successful plain
+insertion on the same leaf. That bounds the avoidable full-page
+copies at about 207, 202 and 84 MiB, respectively, before allowing
+for routing and durability constraints. At 6,000 external rows,
+the same upper bounds were 47 MiB for text and 140 MiB for random
+bytea. The instrumentation preserved all writes and verified the
+inserted row counts. See
+`/var/tmp/pg-lisp-p14-private-leaf-census.eC1iK2/report.jsonl`.
+
+The first private-leaf trial batched increasing keys only. At
+12,000 rows, leaf stages fell from 36,066 to 21,209 for int4 and
+from 36,079 to 21,334 for int8. Indexed ASCII127 stages held at
+12,021. The 30 tmpfs VACUUM trios measured about 154–157 MiB more
+setup allocation and 8.4–9.3 MiB more setup peak RSS in the
+integer cases. In a separate client matrix, setup allocation fell
+about 7 MiB per workload but several peak RSS and client CPU
+ratios crossed 3× C. The trial stayed out of production. See
+`/var/tmp/pg-lisp-p14-leaf-stage-counts.XxY0bG/report.jsonl`,
+`/var/tmp/pg-lisp-p14-private-leaf-runs.zgXnqL/summary.txt` and
+`/var/tmp/pg-lisp-p13-private-leaf-runs.CaooEN/summary.txt`.
+
+The normal-descent variant reduced leaf stages by 72–74% for
+int4 and int8 and 94% for indexed ASCII127. In 30 tmpfs trios,
+ASCII127 setup CPU fell 10.7–11.6% and allocation fell 5.60–5.61
+MiB. Integer setup CPU fell 3.0–4.9%, but allocation rose
+148.2–151.3 MiB and setup peak RSS rose 6.1–9.2 MiB.
+Survivor and index checks, first-pass WAL parity, zero-WAL
+repeat, DML restart, unique-index concurrency, and LZ4 standby
+promotion passed. The trial retained one WAL batch across the
+entire index loop. See
+`/var/tmp/pg-lisp-p14-descent-leaf-runs.riKGNa/summary.txt` and
+`/var/tmp/pg-lisp-p14-descent-leaf-runs.riKGNa/count.jsonl`.
+
+The same normal-descent image saved 8.30–8.52 MiB of setup
+allocation and 41–91 ms of setup CPU in every client group
+across 36 fresh trios. Peak RSS changed by −2.37 to +4.38 MiB.
+Three groups exceeded the RSS target and the 4 MiB mixed UTF-8
+cursor exceeded the CPU target at 3.14× C. Exact client results
+passed. See
+`/var/tmp/pg-lisp-p13-descent-leaf-runs.pZNZSc/summary.txt`.
+
+Restoring per-insert WAL batches removed the integer allocation
+regression. Across 30 tmpfs trios, setup CPU fell 5.5–10.1%
+for indexed int4, int8 and ASCII127. Setup allocation fell
+0.96–1.63 MiB for the integers and 6.25–6.41 MiB for
+ASCII127. All six indexed groups still exceeded the peak RSS
+target (3.21–3.40× C), and alternating ASCII127 used 3.31× C
+combined FREEZE and checkpoint CPU. The page parity, savepoint
+rollback, concurrency, restart and standby checks passed.
+Review found a contributor-lineage risk when an unrelated
+transaction drains the dirty-page map before a private leaf is
+staged. The trial retained the leaf bytes without their earlier
+XID contributors, potentially weakening the replay horizon check.
+The prototype was reverted. See
+`/var/tmp/pg-lisp-p14-short-wal-leaf-runs.AfdE3U/summary.txt`.
+In 36 client trios, setup allocation fell 8.36–8.52 MiB and
+setup CPU fell 37–86 ms across all twelve groups. Client CPU
+met the target throughout. The 64 KiB int4, int8 and interleaved
+bytea cases still exceeded the RSS target (3.02–3.11× C).
+Exact client results passed. See
+`/var/tmp/pg-lisp-p13-short-wal-leaf-runs.0lMPTD/summary.txt`.
+
+A read-only primary WAL receipt probe reconstructed 12,000 mixed
+TOAST pages for alternating external text. Each matched the home
+page byte for byte. Across the complete maintenance run, receipt
+reads and validation used 56.4 ms CPU for 86.0 MiB of records,
+and span restoration took 11.0 ms. That total includes records
+outside the mixed-page pass. Middle-delete text and alternating
+random bytea found no mixed pages. The probe preserved all home
+writes and is separate from the performance gate. See
+`/var/tmp/pg-lisp-p14-receipt-shadow.MnitQN/report.jsonl`.
 
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
