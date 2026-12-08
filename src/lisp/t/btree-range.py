@@ -16,6 +16,7 @@ from pathlib import Path
 
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp, Connection = fixture["OwnedLisp"], fixture["Connection"]
+require_test_disk_space = fixture["require_test_disk_space"]
 from parking_wire import explain_text
 
 
@@ -166,6 +167,7 @@ def verify_timestamp_acceptance(connection):
 
 @contextlib.contextmanager
 def reference_server(binary):
+    require_test_disk_space(tempfile.gettempdir())
     with tempfile.TemporaryDirectory(prefix="pg-btree-range-reference-") as directory:
         root = Path(directory)
         data = root / "data"
