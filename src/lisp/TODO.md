@@ -14767,6 +14767,26 @@ and allocation by at most 0.016 MiB. All WAL volumes matched and
 repeat FREEZE wrote no WAL. The prototype was reverted. Replay is
 under `/var/tmp/pg-lisp-p14-posting-words-ab.GMxX9d/`.
 
+The indexed reap visibility walk reused the bounded line-pointer
+iterator. Three focused Rove checks and 240 direct page and status
+comparisons passed. Across 30 tmpfs pairs, combined FREEZE and
+CHECKPOINT CPU rose 2.9–3.1% for int4 and 4.2–8.1% for int8.
+ASCII127 changed −2.3% for alternating deletes and +8.9% for
+middle deletes. Survivor and index checks passed, paired WAL
+volumes matched, and repeat FREEZE wrote no WAL. The prototype was
+reverted. Replay is under `/var/tmp/pg-lisp-p14-visibility-walk-ab.pXoCya/`.
+
+The packed tuple-XID trial read adjacent xmin and xmax fields in one
+bounded x86-64 load. It matched 1,080 XID comparisons through epoch
+wraparound and on displaced pages, and four focused Rove checks
+passed. Across 30 tmpfs pairs, combined FREEZE and CHECKPOINT CPU
+fell 4.2% for alternating int4, 8.8% for middle int8, and 2.6–10.5%
+for ASCII127. Middle int4 rose 2.4% and alternating int8 rose 0.9%.
+Peak RSS changed by at most 1.98 MiB. All survivor and index checks
+passed, paired WAL volumes matched, and repeat FREEZE wrote no WAL.
+The prototype was reverted. Replay is under
+`/var/tmp/pg-lisp-p14-packed-xids-ab.5U9fzq/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
