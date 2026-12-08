@@ -14942,6 +14942,23 @@ Lisp arms matched WAL volume and wrote zero WAL on repeat FREEZE.
 The experimental slab writer stayed outside the tracked sources.
 See `/var/tmp/pg-lisp-p14-direct-slab.gZcDpf/`.
 
+The dense slab variant decoded 24,000 pages directly and skipped
+23,952 zero fills on alternating external text. It decoded 112
+pages directly on each alternating large-bytea fixture. It was
+inactive on middle-delete text, segmented text, and the indexed
+int4, int8 and ASCII127 controls. All 14 census runs passed survivor
+checks and wrote zero WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-dense-slab-census.wYWogu/`.
+
+Checking the relation checksum mode once per page run removed the
+extent lookup and no-op calls on unqualified writes. Qualified
+runs still validate the complete run before cache invalidation or
+I/O. The paired trial saved 0.65 and 5.17 ms of combined CPU on
+repeated and distinct alternating text. Distinct middle-delete
+text changed by +0.31 ms. Exact results, first-pass WAL parity
+and zero-WAL repeat FREEZE passed for all Lisp arms. See
+`/var/tmp/pg-lisp-p14-write-qualification-hoist.CHexQL/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each

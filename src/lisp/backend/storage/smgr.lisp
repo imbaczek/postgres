@@ -460,7 +460,8 @@ The third value is the page key only when the validated read used SCRATCH."
 (defun smgr-write-page-run (relfilenode first-block fork bytes count &optional offsets)
   "Persist a contiguous run after checking each page at its final address.
 OFFSETS selects page images from a shared source vector for positional writes."
-  (declare (ftype function call-with-backend-io-wait))
+  (declare (ftype function call-with-backend-io-wait)
+           (special *wal-control-metadata*))
   (let ((end (* count +blcksz+)))
     (assert (and (typep count '(integer 1 *))
                  (if offsets
@@ -474,14 +475,15 @@ OFFSETS selects page images from a shared source vector for positional writes."
       (assert (and (typep offset '(integer 0 *))
                    (<= (+ offset +blcksz+) (length bytes)))))
     (sb-thread:with-mutex (*smgr-lock*)
-      (let* ((stream (smgr-write-open-locked relfilenode fork))
-             (nblocks (relation-nblocks stream)))
-        (loop for index below count
-              for tail = offsets then (rest tail)
-              for offset = (if tail (first tail) (* index +blcksz+))
-              for block = (+ first-block index)
-              do (wal-check-persisted-page stream relfilenode block bytes fork offset (+ offset +blcksz+)
-                                           (+ nblocks index)))
+      (let ((stream (smgr-write-open-locked relfilenode fork)))
+        (when (getf *wal-control-metadata* :page-checksum-version)
+          (let ((nblocks (relation-nblocks stream)))
+            (loop for index below count
+                  for tail = offsets then (rest tail)
+                  for offset = (if tail (first tail) (* index +blcksz+))
+                  for block = (+ first-block index)
+                  do (wal-check-persisted-page stream relfilenode block bytes fork offset (+ offset +blcksz+)
+                                               (+ nblocks index)))))
         (when (plusp (hash-table-count *smgr-clean-pages*))
           (dotimes (index count)
             (smgr-remove-clean-page-locked (list relfilenode fork (+ first-block index)))))
