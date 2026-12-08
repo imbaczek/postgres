@@ -258,7 +258,7 @@ the locks held here have been released."
                                            index index-position index-count keys uniqueness-checks))))
                 (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid))
                       ;; These hints expire when the writer locks are released.
-                      (routes (loop repeat index-count collect (cons nil nil))))
+                      (routes (loop repeat index-count collect (make-btree-insert-route))))
                   (loop with key-offset = 0 for (block . offset) in tids
                         do (loop for index in indexes for route in routes
                                  for scratches = branch-scratches then (cdr scratches)

@@ -1737,21 +1737,40 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                         (btree-split-entries all t)
                       (btree-stage-split relfilenode block old-entries new-entries t)))))))))
 
+(defstruct btree-insert-route
+  "Insertion hints for one series of writes to an index.
+Hold the writer lock and use this route for every insertion into the index
+during the series. Discard the route if an enclosing WAL batch aborts.
+ROOT-BLOCK is NIL until the first metapage read."
+  rightmost-leaf
+  last-key
+  root-level
+  root-block)
+
 (defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf branch-scratch route)
   "Insert under the caller's writer lock.
 CHECKED-LEAF comes from an equality probe for KEY under the same writer lock.
 BRANCH-SCRATCH belongs to the writer and is reused after each branch read.
-ROUTE is a mutable (LEAF . KEY) pair valid only under that same writer lock.
-A strictly larger key repeats the preceding last-child decisions."
-  (let* ((rightmost (and (car route) (key< (cdr route) key) (car route)))
+ROUTE belongs to this index until the writer lock is released. It caches the
+metapage root block and level and records the last-child route for increasing keys."
+  (let* ((rightmost (and route (btree-insert-route-rightmost-leaf route)
+                         (key< (btree-insert-route-last-key route) key)
+                         (btree-insert-route-rightmost-leaf route)))
          (target (or rightmost checked-leaf))
-         (next-rightmost nil))
+         (next-rightmost nil)
+         (meta-level nil)
+         (meta-root nil))
     (with-wal-page-batch
       (if (and target
                (let ((page (buf-read relfilenode target)))
                  (and page (btree-try-plain-insert relfilenode target page key tid-block tid-off))))
           (setf next-rightmost rightmost)
-          (multiple-value-bind (level root) (btree-read-meta relfilenode)
+          (multiple-value-bind (level root)
+              (if (and route (btree-insert-route-root-block route))
+                  (values (btree-insert-route-root-level route)
+                          (btree-insert-route-root-block route))
+                  (btree-read-meta relfilenode))
+            (setf meta-level level meta-root root)
             (multiple-value-bind (split-p sep new-block leaf)
                 (btree-insert-rec relfilenode level root key tid-block tid-off t branch-scratch)
               (setf next-rightmost leaf)
@@ -1765,12 +1784,16 @@ A strictly larger key repeats the preceding last-child decisions."
                   (unless root-page
                     (ereport "54000" "index root is too large"))
                   (buf-write relfilenode new-root root-page :main :take-ownership)
-                  (btree-write-meta relfilenode (1+ level) new-root))))))
+                  (btree-write-meta relfilenode (1+ level) new-root)
+                  (setf meta-level (1+ level) meta-root new-root))))))
       ;; Count every insertion for scan invalidation, including plain appends.
       (btree-record-mutation relfilenode))
     (when route
-      (setf (car route) next-rightmost
-            (cdr route) (when next-rightmost key))))
+      (setf (btree-insert-route-rightmost-leaf route) next-rightmost
+            (btree-insert-route-last-key route) (when next-rightmost key))
+      (when meta-root
+        (setf (btree-insert-route-root-level route) meta-level
+              (btree-insert-route-root-block route) meta-root))))
   (values))
 
 (defun btree-insert (relfilenode key tid-block tid-off)

@@ -192,7 +192,7 @@ chunks are copied. Abort the transaction after any partial write."
         (error "TOAST value ID is already in use")))
     ;; Consecutive chunk keys increase under the same index writer lock.
     (loop with route = (when (> (length payload) +toast-oid-chunk-size+)
-                         (cons nil nil))
+                         (make-btree-insert-route))
           for start from 0 below (length payload) by +toast-oid-chunk-size+
           for sequence from 0
           for end = (min (length payload) (+ start +toast-oid-chunk-size+))
