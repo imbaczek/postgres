@@ -527,6 +527,19 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
               (if retired-p :retired (current-relation-replacement relfilenode :main)))
         (backend-maintenance-changes *backend*)))
 
+(defun note-maintenance-created-heaps (heap &optional toast-heap)
+  "Mark the recovery survey complete for a newly created table and its TOAST heap.
+Preserve existing tallies. The caller holds the catalog write lock until both
+heaps have been registered."
+  (sb-thread:with-mutex (*maintenance-counters-lock*)
+    (dolist (node (list heap toast-heap))
+      (when node
+        (let ((counters (or (gethash node *maintenance-counters*)
+                            (setf (gethash node *maintenance-counters*)
+                                  (make-maintenance-counters)))))
+          (setf (maintenance-counters-survey-next-block counters) :complete)))))
+  (values))
+
 (defun restore-maintenance-savepoint (backend checkpoint)
   "Treat new physical tuple versions discarded by a savepoint as dead."
   (loop for entries on (backend-maintenance-changes backend)

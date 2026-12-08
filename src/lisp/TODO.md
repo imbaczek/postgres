@@ -14787,6 +14787,30 @@ passed, paired WAL volumes matched, and repeat FREEZE wrote no WAL.
 The prototype was reverted. Replay is under
 `/var/tmp/pg-lisp-p14-packed-xids-ab.5U9fzq/`.
 
+Standalone CREATE TABLE now marks the recovery survey complete for
+the new main and TOAST heaps after the catalog save. Transactional
+CREATE already registered those identities. The marker is in memory,
+so restart still surveys recovered heaps. In the live check, fresh
+VACUUM made no recovery estimator calls, while the same workload
+after immediate restart surveyed six pages and kept all 500 expected
+rows. The TOAST fixture also checked fresh counters before startup
+survey can run, then verified detection and cleanup after restart.
+All 2,229 Rove checks passed. The native scheduler, restart,
+promotion, and mandatory freeze fixture passed, along with paired C
+relation options and spill LZ4 standby restart and promotion. Logs
+are under `/var/tmp/pg-lisp-p14-fresh-heap-indexed.5DIRzs/` and
+`/var/tmp/pg-lisp-p14-fresh-heap-interop.ZfLuHa/`.
+
+All 60 same-image pairs passed survivor and index checks, matched WAL
+volume, and wrote no WAL on repeat FREEZE. The isolated 30-pair
+indexed repeat lowered combined FREEZE and CHECKPOINT CPU across
+all six groups by 1.6–5.7% and peak RSS by 0.58–1.23 MiB. The
+middle-delete int4 CPU spike from the first matrix did not recur.
+In the first matrix, external workloads changed −4.5% to +4.6%
+in combined CPU and −5.54 to −0.01 MiB in peak RSS. See
+`/var/tmp/pg-lisp-p14-fresh-heap-ab.5GkmRz/` and
+`/var/tmp/pg-lisp-p14-fresh-heap-indexed.5DIRzs/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each

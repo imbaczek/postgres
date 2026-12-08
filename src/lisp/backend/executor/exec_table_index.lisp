@@ -345,7 +345,10 @@ before this removal horizon is captured."
               (fsync-index idx))
             (save-catalog :final-ddl-p t :logical-event
                           (logical-catalog-event-for-ast ast)
-                          :on-record-appended (lambda () (setf terminal-appended t))))))
+                          :on-record-appended (lambda () (setf terminal-appended t)))
+            (let ((toast (pg-class-toast class)))
+              (note-maintenance-created-heaps (pg-class-relfilenode class)
+                                              (when toast (pg-toast-relfilenode toast)))))))
       (send-command-complete stream "CREATE TABLE"))))
 
 (defun check-no-dependent-view (relation relations)

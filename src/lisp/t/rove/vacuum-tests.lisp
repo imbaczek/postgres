@@ -140,6 +140,22 @@
                                (if durable-p '(6201 0 2 2 2) old-estimate)))))
         (mapc (lambda (name function) (setf (symbol-function name) function)) names saved))))
 
+(rove:deftest created-heap-counters-start-with-a-complete-survey
+    (let* ((*maintenance-counters* (make-hash-table :test #'eql))
+           (heap (make-maintenance-counters :inserted 4 :dead 1)))
+      (setf (gethash 20001 *maintenance-counters*) heap)
+      (note-maintenance-created-heaps 20001 20002)
+      (rove:ok (eq heap (gethash 20001 *maintenance-counters*)))
+      (rove:ok (= (maintenance-counters-inserted heap) 4))
+      (rove:ok (= (maintenance-counters-dead heap) 1))
+      (rove:ok (eq (maintenance-counters-survey-next-block heap) :complete))
+      (rove:ok (eq (maintenance-counters-survey-next-block
+                    (gethash 20002 *maintenance-counters*)) :complete))
+      (note-maintenance-created-heaps 20003)
+      (rove:ok (eq (maintenance-counters-survey-next-block
+                    (gethash 20003 *maintenance-counters*)) :complete))
+      (rove:ok (not (nth-value 1 (gethash nil *maintenance-counters*))))))
+
 (rove:deftest vacuum-accounting-retains-deaths-published-after-freeze-horizon
     (let* ((*backend* nil)
            (*next-xid* 1000)

@@ -1769,9 +1769,20 @@ def verify_startup_survey_of_disabled_table(fixture):
 
 
 def verify_startup_toast_survey(fixture):
-    server = fixture["OwnedLisp"]()
+    # Keep the startup survey from establishing the counters before the CREATE check.
+    server = fixture["OwnedLisp"](parameters=(("autovacuum", "off"),))
     name = "toast_survey_probe"
     table = table_form(name)
+    observed = f"""
+        (let ((table {table}))
+          (sb-thread:with-mutex (pg::*maintenance-counters-lock*)
+            (loop for node in (list (pg::pg-class-relfilenode table)
+                                    (pg::pg-toast-relfilenode (pg::pg-class-toast table)))
+                  for entry = (gethash node pg::*maintenance-counters*)
+                  collect (when entry
+                            (list (pg::maintenance-counters-survey-next-block entry)
+                                  (pg::maintenance-counters-dead entry))))))
+    """
     try:
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
@@ -1780,25 +1791,21 @@ def verify_startup_toast_survey(fixture):
                 "autovacuum_enabled = false, autovacuum_vacuum_threshold = 0, "
                 "autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_insert_threshold = -1)"
             )
+            result = server.control(observed)
+            assert "((:COMPLETE 0) (:COMPLETE 0))" in result, result
             connection.query(f"ALTER TABLE {name} ALTER COLUMN payload SET STORAGE EXTERNAL")
             connection.query(f"INSERT INTO {name} VALUES (1, '{FROZEN_CATALOG_PAYLOAD}'), (2, 'survivor')")
             connection.query(f"DELETE FROM {name} WHERE id = 1")
         server.stop(immediate=True)
+        server.parameters = ()
         server.start()
         with contextlib.closing(fixture["Connection"](server.port)) as connection:
-            observed = f"""
-                (let* ((node (pg::pg-toast-relfilenode (pg::pg-class-toast {table}))))
-                  (sb-thread:with-mutex (pg::*maintenance-counters-lock*)
-                    (let ((entry (gethash node pg::*maintenance-counters*)))
-                      (when entry (list (pg::maintenance-counters-survey-next-block entry)
-                                        (pg::maintenance-counters-dead entry))))))
-            """
             deadline = time.monotonic() + 15
-            while "(:COMPLETE 3)" not in (result := server.control(observed)):
+            while "(:COMPLETE 3))" not in (result := server.control(observed)):
                 assert time.monotonic() < deadline, result
                 time.sleep(0.25)
             connection.query(f"ALTER TABLE {name} SET (toast.autovacuum_enabled = true)")
-            while "(:COMPLETE 0)" not in (result := server.control(observed)):
+            while "(:COMPLETE 0))" not in (result := server.control(observed)):
                 assert time.monotonic() < deadline, result
                 time.sleep(0.25)
             assert read_dead_counter(server, table) == 1
