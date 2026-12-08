@@ -788,6 +788,19 @@ A native setting lookup reads live session state without opening a query."
                      (not (cdddr node)))
             targets))))))
 
+(defun unwrap-plpgsql-loop-scalar-selects (expression)
+  "Peel plain scalar SELECTs at the target boundary for projection analysis.
+The parameterizer admits only expressions that produce one value. A scalar
+subquery used as an operand keeps its own type resolution in ordinary planning."
+  (loop while (and (consp expression)
+                   (eq (first expression) :sublink)
+                   (eq (second expression) :scalar)
+                   (equal (cdddr expression) '(nil nil)))
+        for targets = (plain-plpgsql-return-query-targets (third expression))
+        while (and targets (not (rest targets)))
+        do (setf expression (getf (first targets) :expr)))
+  expression)
+
 (defun prepare-plpgsql-loop-return-query (query)
   "Prepare a source-free projection whose local variables can be rebound each iteration.
 Local integers, literals, and these built-in casts need no catalog or session
@@ -817,7 +830,8 @@ direct projection."
                       (own-plpgsql-syntax expression))))))
         (let* ((raw-targets
                  (loop for target in source-targets
-                       for expression = (parameterize (getf target :expr))
+                       for syntax = (unwrap-plpgsql-loop-scalar-selects (getf target :expr))
+                       for expression = (parameterize syntax)
                        unless expression do (return-from prepare-plpgsql-loop-return-query nil)
                          collect (list :expr expression :alias (getf target :alias))))
                (variables (coerce (nreverse variables) 'vector))

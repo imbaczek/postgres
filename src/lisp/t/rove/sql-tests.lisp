@@ -612,6 +612,41 @@
         (rove:ok (eq (aref (first rows) 0) +null+))
         (rove:ok (equalp (aref (first rows) 1) #(97 98))))))
 
+(rove:deftest loop-return-query-projects-single-row-scalar-selects
+    (let* ((variable (make-plpgsql-variable :name "i" :type :int4 :typmod -1 :value 4))
+           (*plpgsql-execution-p* t)
+           (*plpgsql-found-variable* (make-plpgsql-variable :name "found" :type :bool))
+           (*plpgsql-variables* (list variable *plpgsql-found-variable*))
+           (*plpgsql-routine*
+             (make-pg-routine :name "loop_projection" :language :plpgsql :result-type :record
+                              :result-fields '(("n" :int8) ("bytes" :bytea)
+                                               ("ascii" :varchar 8) ("unicode" :text))))
+           (*plpgsql-result-receiver-borrows-rows-p* nil)
+           (rows nil)
+           (*plpgsql-result-receiver* (lambda (record) (push (sql-record-values record) rows)))
+           (query (first (parse-statements
+                          "SELECT (SELECT i::bigint), (SELECT (SELECT '\\x6162'::bytea)), (SELECT 'abc'::varchar(4)), (SELECT 'ž漢')")))
+           (statement (list :query query)))
+      (with-plpgsql-loop-context (nil)
+        (execute-plpgsql-return-query statement)
+        (let* ((cache (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*))
+               (projection (cdr (assoc query cache :test #'eq))))
+          (rove:ok projection)
+          (setf (plpgsql-variable-value variable) +null+)
+          (execute-plpgsql-return-query statement)
+          (rove:ok (eq projection
+                       (cdr (assoc query (plpgsql-loop-expression-cache-expressions *plpgsql-loop-expressions*)
+                                   :test #'eq)))))
+        (rove:ok (equalp rows (list (vector +null+ #(97 98) "abc" "ž漢")
+                                    (vector 4 #(97 98) "abc" "ž漢"))))
+        (dolist (sql '("SELECT (SELECT i WHERE false)"
+                       "SELECT (SELECT i LIMIT 1)"
+                       "SELECT (SELECT i UNION ALL SELECT i)"
+                       "SELECT (SELECT i, i)"
+                       "SELECT (SELECT count(*))"
+                       "SELECT (SELECT 'x')::bytea"))
+          (rove:ok (null (plpgsql-loop-return-query-projection (first (parse-statements sql)))))))))
+
 (rove:deftest return-query-setting-targets-read-live-values
     (let* ((*catalog* (make-catalog :next-oid 20000))
            (*backend* (make-backend))

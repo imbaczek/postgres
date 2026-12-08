@@ -2664,6 +2664,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     checked 80,000 output rows per case and mode. Repeated SELECT
     preparation remains visible for the nested SELECT control. See
     `/var/tmp/pg-lisp-p12-loop-setting-cache-residual-profile.FQazmX/`.
+    The loop projection now admits scalar SELECTs that return exactly one
+    projected value and pass the existing literal, variable, and cast
+    checks. An alternating same-image trial on nested int4, int8, UTF-8
+    and bytea cut CPU 89–92% and allocation 95–97%. All 52 integrated
+    C/Lisp pairs matched exact binary results. The six admitted cases,
+    including ASCII127 and varchar(127), used 1.18–1.72× C CPU and
+    4.36–4.42× peak RSS at 72–74 MiB absolute. Empty and aggregate
+    subqueries still used ordinary planning and matched C results.
+    See `/var/tmp/pg-lisp-p12-scalar-subquery-loop-ab.gOK4yP/` and
+    `/var/tmp/pg-lisp-p12-scalar-subquery-loop-final-c.Mz7izc/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
