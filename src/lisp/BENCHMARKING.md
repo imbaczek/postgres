@@ -24,6 +24,9 @@ The target for RSS growth above ready is 3× C PostgreSQL, with 2× as the
 stretch target. For each run, subtract RSS immediately before workload setup
 from the peak RSS through the end of the measured workload. Use each engine's
 own ready measurement and the same readiness and workload boundaries for both.
+The routine, client, and vacuum benchmark JSON includes `ready_rss_kib`
+and `peak_growth_kib` on each measured phase, even when setup timing is off.
+The peak comes from the process lifetime's Linux `VmHWM` at that phase.
 Report ready RSS, whole-process peak RSS, and growth in MiB alongside the
 paired growth ratio. When C's growth is too small for a stable ratio, use the
 absolute growth and repeat the measurement before drawing a conclusion.

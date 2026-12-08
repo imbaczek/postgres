@@ -176,7 +176,8 @@ def allocation_and_gc_cpu(server):
 
 
 def measure(connection, pid, server, sample, name, phase, sql, capture_allocations,
-            *, capture_wal=False, capture_gc=False, capture_io=False, cluster_pid=None):
+            *, capture_wal=False, capture_gc=False, capture_io=False, cluster_pid=None,
+            ready_rss_kib=None):
     def insert_position():
         [[lsn]] = connection.query("SELECT pg_current_wal_insert_lsn()")
         high, low = lsn.split("/")
@@ -204,6 +205,10 @@ def measure(connection, pid, server, sample, name, phase, sql, capture_allocatio
     gc = {"gc_cpu_ns": after_gc - before_gc if capture else None} if capture_gc else {}
     io = {"process_io": {key: value - before_io[key]
                          for key, value in after_io.items()}} if capture_io else {}
+    rss_growth = {}
+    if ready_rss_kib is not None:
+        rss_growth = {"ready_rss_kib": ready_rss_kib,
+                      "peak_growth_kib": after_peak - ready_rss_kib}
     # Backend and WAL writer threads persist across these statements. A control
     # thread can exit between samples, and its earlier CPU must not be subtracted.
     cpu_ns = sum(value - before_cpu.get(tid, 0) for tid, value in after_cpu.items())
@@ -212,7 +217,7 @@ def measure(connection, pid, server, sample, name, phase, sql, capture_allocatio
                             rss_before_kib=before_resident, rss_after_kib=after_resident,
                           peak_before_kib=before_peak, peak_after_kib=after_peak,
                            allocated_bytes=after_bytes - before_bytes if capture else None,
-                          **wal, **gc, **io, **cluster)), flush=True)
+                          **rss_growth, **wal, **gc, **io, **cluster)), flush=True)
 
 
 def run_suite(port, server, workload, samples, capture_allocations=True):

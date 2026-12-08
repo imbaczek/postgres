@@ -171,16 +171,18 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
         raise ValueError(f"unknown deletion layout {delete_layout!r}")
     survivors = [number for number in range(1, rows + 1) if number not in deleted]
     with contextlib.closing(SUPPORT["Connection"](port)) as connection:
-        assert connection.query("SHOW autovacuum") == [["off"]]
+        autovacuum = connection.query("SHOW autovacuum")
+        assert autovacuum == [["off"]]
         pid = server.process.pid if server else int(connection.query("SELECT pg_backend_pid()")[0][0])
         cluster_pid = None
         if measure_cluster:
             cluster_pid = pid if server else int(
                 re.search(r"^PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(), re.M)[1]
             )
+        _, _, ready_rss_kib = SUPPORT["resources"](pid)
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
                           capture_allocations=True, capture_gc=measure_gc, capture_io=measure_io,
-                          cluster_pid=cluster_pid)
+                          cluster_pid=cluster_pid, ready_rss_kib=ready_rss_kib)
         if measure_setup:
             measure("setup_insert", partial(populate, case=case, rows=rows))
         else:

@@ -3364,6 +3364,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    projection and row-borrow keywords. Its lock-order assertions
    passed, and the legacy harness completed 163 cases and 1,177
    checks without failures.
+   The exact runtime revision `2dea1287294` passed the full local
+   tmpfs workflow. It includes both client matrices, strict compile,
+   portal and window checks, scheduler and recovery gates, and
+   six zero-WAL repeat FREEZE phases. See
+   `/var/tmp/pg-lisp-p12-dotted-local-workflow.GwaeaX/`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
@@ -18236,6 +18241,16 @@ segment. The trial stayed out of production. See
      matched first FREEZE WAL and emitted zero repeat FREEZE WAL.
      The trial was reverted. See
      `/var/tmp/pg-lisp-p14-owned-page-release-ab.TsyhN9/summary.txt`.
+     A maintenance WAL trial reused the image size from preflight when
+     a batch had no real XID contributors. It skipped the registration
+     walk for those batches and preserved the ordinary path for mixed
+     contributors. Four focused Rove tests and a 1,027-key chunking
+     probe passed. Thirty fresh trios matched first-FREEZE WAL and
+     wrote zero repeat WAL. Alternating text used 3.56× C CPU,
+     9.41 ms more than the paired baseline. Middle text improved
+     by 22.75 ms, while middle bytea regressed by 29.34 ms. All
+     groups stayed within 3× RSS growth. The trial was reverted.
+     See `/var/tmp/pg-lisp-p14-no-real-xid-sizing-ab.Zhx6Gf/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply

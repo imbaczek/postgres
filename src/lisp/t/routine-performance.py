@@ -179,8 +179,12 @@ def benchmark(port, server, case, rows, sample, allocation, direct_set=False, me
     with psycopg.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres",
                          autocommit=True) as connection:
         pid = server.process.pid if server else connection.info.backend_pid
+        ready = connection.execute("SELECT 1").fetchone()
+        assert ready == (1,)
+        _, _, ready_rss_kib = SUPPORT["resources"](pid)
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
-                          capture_allocations=allocation, capture_gc=True)
+                          capture_allocations=allocation, capture_gc=True,
+                          ready_rss_kib=ready_rss_kib)
         if case in RETURN_CALL_CASES:
             benchmark_return_call(connection, measure, case, rows, measure_setup)
             return
