@@ -190,7 +190,10 @@ chunks are copied. Abort the transaction after any partial write."
         (ereport "XX001" "TOAST index is missing"))
       (when (toast-index-value-id-in-use-p index-node value-id)
         (error "TOAST value ID is already in use")))
-    (loop for start from 0 below (length payload) by +toast-oid-chunk-size+
+    ;; Consecutive chunk keys increase under the same index writer lock.
+    (loop with route = (when (> (length payload) +toast-oid-chunk-size+)
+                         (cons nil nil))
+          for start from 0 below (length payload) by +toast-oid-chunk-size+
           for sequence from 0
           for end = (min (length payload) (+ start +toast-oid-chunk-size+))
           do (multiple-value-bind (block offset)
@@ -198,7 +201,7 @@ chunks are copied. Abort the transaction after any partial write."
                                 (vector value-id sequence (subseq payload start end))
                                 xid cid :maintenance-p t)
                (btree-insert-unlocked index-node (toast-chunk-key value-id sequence)
-                                      block offset)))
+                                      block offset nil nil route)))
     (note-maintenance-changes heap-node (ceiling (length payload) +toast-oid-chunk-size+) 0 0)
     (make-heap-external-varlena :raw-size (+ 4 raw-size)
                                 :external-info (length payload) :value-id value-id

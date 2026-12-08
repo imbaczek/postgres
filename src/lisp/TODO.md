@@ -14162,6 +14162,16 @@ peak RSS and timed vacuum CPU varied by case. Survivor and index
 checks passed, with matching first-pass WAL and zero WAL on repeat
 FREEZE. See `/var/tmp/pg-lisp-p14-toast-insert-route-ab.yJkqDc/`.
 
+TOAST now uses the route only for multi-chunk values. In 27 matched
+pairs on the same Lisp image, population CPU fell 1.0–2.3% across
+external text, random bytea, and repeated bytea. Population allocation
+fell 6.4–6.5 MiB for text and 18.9–19.9 MiB for bytea. FREEZE plus
+CHECKPOINT CPU fell 1.4–4.2% in five of six external groups and rose
+0.8% for alternating random bytea. Indexed int4, int8, and ASCII127
+controls varied by at most 1.6% in the timed phase. Survivor and payload
+checks passed, first-pass WAL matched, and repeat FREEZE emitted zero
+WAL. See `/var/tmp/pg-lisp-p14-toast-insert-route-source-ab.eapmz5/`.
+
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,
 by 1.1–3.3 MiB on indexed ASCII127 and by 1.3–3.6 MiB on network.
