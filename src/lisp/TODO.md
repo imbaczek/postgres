@@ -14561,6 +14561,41 @@ external text. Peak RSS changes ranged from −0.2 to +2.3 MiB. The
 trial was reverted. Results, replay and patch are under
 `/var/tmp/pg-lisp-p14-wal-mixed-key-hash-ab.Vj0nqc/`.
 
+Four fresh CPU profiles per workload on tmpfs passed the normal
+survivor and index checks. All 20 repeat freezes wrote zero WAL.
+External text had 45 read and 51 write self samples out of 306,
+with 76 inclusive samples in WAL append and 26 in batched relation
+writes. Random bytea had 52 read and 60 write self samples out of
+436, with 79 inclusive samples in WAL append and 49 in scalar
+relation writes. The median first FREEZE made 1,863 write calls
+for text and 24,513 for bytea. Indexed int4, int8 and ASCII127
+collected 24, 26 and 51 samples across the four runs respectively.
+Profiles, replay and the summary are under
+`/var/tmp/pg-lisp-p14-freeze-io-attribution.02UWMN/`.
+
+The write-run census identified the TOAST deferral check as the
+reason batching differs between the two external workloads. With
+24,000 rows and alternating deletes, the check accepted all
+24,000 TOAST page spans in runs of at least four on external text
+and vetoed all 24,000 on random bytea. It also vetoed 24,000
+TOAST spans on middle-delete random bytea and accepted a separate
+12,000. The eight census runs passed the survivor and index checks
+and repeat FREEZE wrote no WAL. Replay and results are under
+`/var/tmp/pg-lisp-p14-freeze-write-gates.tvoOfE/`.
+
+A narrower deferral guard checked for dead line pointers before
+vetoing a run with a candidate TOAST prefix. The REPL matched 64
+line-pointer combinations for raw and compact images, and three
+focused Rove checks passed. Across 21 same-image pairs, every
+first-pass WAL volume matched and every repeat wrote zero WAL.
+Both middle-delete external workloads saved 5,624 write calls and
+0.38–0.43 MiB of first-FREEZE allocation. Combined FREEZE plus
+CHECKPOINT CPU fell 6.1% for text and rose 4.8% for random bytea.
+Neither alternating layout saved write calls. The indexed controls
+also showed substantial CPU variation with identical write counts.
+The prototype was reverted. Replay, results and patch are under
+`/var/tmp/pg-lisp-p14-toast-dead-slot-guard-ab.yXvCvV/`.
+
 A local 256-bit VPCLMULQDQ CRC32C prototype matched 199,416 seeded
 slices, including unaligned starts and lengths through 1 MiB. It used
 about 28–32% less CPU for 1 KiB through 1 MiB slices, with zero observed
