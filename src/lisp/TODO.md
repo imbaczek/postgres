@@ -2696,6 +2696,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     reload-only polling deadline. The trial's cold reloads took
     30.6 and 32.9 seconds, beyond the default 15-second deadline.
     See `/var/tmp/pg-lisp-p12-descriptor-async-timeout-controlled.ko8FQQ/`.
+    The fixture now gives the two cold reload checks a separate
+    deadline. The unwrapped fixture passed on pinned SBCL. See
+    `/var/tmp/pg-lisp-p12-async-settings-stock-timeout.8SfCR9/`.
     Scalar RETURN QUERY SHOW now delivers its setting value with the
     one-column text descriptor directly. In 60 same-image pairs,
     static SHOW CPU fell 5.2–9.1% and allocation fell 14.9–16.4%.

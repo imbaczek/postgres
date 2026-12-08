@@ -9,6 +9,9 @@ OwnedLisp, Connection = api['OwnedLisp'], api['Connection']
 pause_writer, resume_writer = api['pause_writer'], api['resume_writer']
 wait_control = api['wait_control']
 
+# A cold config reload can recompile Lisp modules before accepting control requests.
+CONFIG_RELOAD_TIMEOUT = 120
+
 
 def assert_flushed_receipt(server):
     server.control(
@@ -141,7 +144,8 @@ def run():
         assert actor.query('SELECT pg_reload_conf()') == [['t']]
         wait_control(server,
                      '(list :default (let ((*backend* nil)) (session-synchronous-commit-value)))',
-                     ':DEFAULT "local"')
+                     ':DEFAULT "local"', timeout=CONFIG_RELOAD_TIMEOUT,
+                     call_timeout=CONFIG_RELOAD_TIMEOUT)
         assert actor.query('SHOW synchronous_commit') == [['off']]
         actor.query('RESET synchronous_commit')
         assert actor.query('SHOW synchronous_commit') == [['local']]
@@ -154,7 +158,8 @@ def run():
         assert actor.query('SELECT pg_reload_conf()') == [['t']]
         wait_control(server,
                      '(list :default (let ((*backend* nil)) (session-synchronous-commit-value)))',
-                     ':DEFAULT "off"')
+                     ':DEFAULT "off"', timeout=CONFIG_RELOAD_TIMEOUT,
+                     call_timeout=CONFIG_RELOAD_TIMEOUT)
         prove_async_write(server, actor, 5, 'reloaded-default-write')
         print('async-settings: aliases, LOCAL/RESET/abort, pressure/reset/DDL/stopped-writer flush, '
               'SIGKILL recovery, client/cold defaults and reload precedence PASS', flush=True)
