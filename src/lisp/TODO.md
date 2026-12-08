@@ -9882,6 +9882,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       page allocations per fixture. All six client result checks passed.
       See `/var/tmp/pg-lisp-p13-split-pool-census.JxJoLm/`.
 
+      A scratch buffer for directly encoded B-tree leaf entries
+      matched page bytes through 96 mixed-key REPL inserts and passed
+      five focused Rove checks. All 36 same-image pairs returned
+      exact results. Setup allocation fell 1.47–1.56 MiB per 50,000
+      rows on the five workloads using the indexed generated-insert
+      path. The mixed UTF-8 expression remained on the scalar path.
+      Setup peak RSS stayed within 0.16 MiB on the admitted groups,
+      but the two int8 client CPU medians rose 13.4% and 13.8%.
+      The prototype was reverted. Replay and patch are under
+      `/var/tmp/pg-lisp-p13-leaf-entry-scratch-ab.knGaZZ/`.
+
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
      of samples for the int4, int8 and interleaved bytea and text cases.
