@@ -863,6 +863,29 @@
         (rove:ok (eq :uncacheable (plpgsql-execute-cache-entry-return-query-syntax entry)))
         (rove:ok (equalp first (parse-plpgsql-execute-statements nested t))))))
 
+(rove:deftest procedural-call-syntax-cache-shares-templates-across-invocations
+    (let* ((*select-plpgsql-execute-cache* :pending)
+           (sql "CALL public.p12_example($1, NULL)")
+           (statements (let ((*plpgsql-execute-cache* :pending))
+                         (parse-plpgsql-execute-statements sql t)))
+           (entry (car *select-plpgsql-execute-cache*))
+           (template (plpgsql-execute-cache-entry-return-query-syntax entry)))
+      (rove:ok (consp template))
+      (rove:ok (null (plpgsql-execute-cache-entry-syntax entry)))
+      (setf (second (first (getf (first statements) :arguments))) 99)
+      (let* ((*plpgsql-execute-cache* :pending)
+             (next (parse-plpgsql-execute-statements sql t)))
+        (rove:ok (eq entry (car *select-plpgsql-execute-cache*)))
+        (rove:ok (equalp next (parse-statements sql :return-query-p t)))
+        (rove:ok (not (eq (getf (first next) :name) (getf (first template) :name))))
+        (rove:ok (equalp (parse-plpgsql-execute-statements sql nil) (parse-statements sql)))
+        (rove:ok (consp (plpgsql-execute-cache-entry-syntax entry)))
+        (rove:ok (not (eq template (plpgsql-execute-cache-entry-syntax entry))))
+        (parse-plpgsql-execute-statements "CALL public.other($1, NULL)" t)
+        (parse-plpgsql-execute-statements "CALL public.third($1, NULL)" t)
+        (rove:ok (not (or (eq entry (car *select-plpgsql-execute-cache*))
+                          (eq entry (cdr *select-plpgsql-execute-cache*))))))))
+
 (rove:deftest view-ddl-parsing-preserves-query-source
     (destructuring-bind (create replace drop)
         (parse-statements

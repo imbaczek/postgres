@@ -442,12 +442,18 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (defvar *plpgsql-execute-cache* nil
   "Two recent short SQL strings, scanner output and eligible syntax templates for this invocation.")
 
+(defvar *select-plpgsql-execute-cache* nil
+  "Bounded raw EXECUTE syntax cache for the active SELECT slice.")
+
 (defun plpgsql-execute-query-tokens (query)
-  "Return QUERY's scanner output and its invocation-local cache entry."
+  "Return QUERY's scanner output and its bounded raw syntax cache entry."
   (when (and *plpgsql-execute-cache* (<= (length query) 4096))
-    (let* ((cache (if (eq *plpgsql-execute-cache* :pending)
-                      (setf *plpgsql-execute-cache* (cons nil nil))
-                      *plpgsql-execute-cache*))
+    (let* ((cache (cond ((eq *select-plpgsql-execute-cache* :pending)
+                         (setf *select-plpgsql-execute-cache* (cons nil nil)))
+                        (*select-plpgsql-execute-cache*)
+                        ((eq *plpgsql-execute-cache* :pending)
+                         (setf *plpgsql-execute-cache* (cons nil nil)))
+                        (t *plpgsql-execute-cache*)))
            (recent (car cache))
            (older (cdr cache))
            (entry
@@ -476,10 +482,17 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (:func (plpgsql-setting-literal-call-p expression))))
 
 (defun plpgsql-execute-cacheable-syntax-p (statements)
-  "Admit single SHOW statements and source-free SELECTs with stable raw syntax."
+  "Admit a single statement whose cached parse does not resolve catalog objects."
   (when (and statements (not (rest statements)))
     (let ((statement (first statements)))
       (or (eq (getf statement :type) :show)
+          (and *select-plpgsql-execute-cache*
+               (eq (getf statement :type) :call)
+               (not (getf statement :variadic))
+               (every (lambda (argument)
+                        (or (eq (first argument) :parameter)
+                            (equal argument (list :const +null+))))
+                      (getf statement :arguments)))
           (let ((targets (plain-plpgsql-return-query-targets statement)))
             (and targets
                  (every (lambda (target)

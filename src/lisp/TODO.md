@@ -6429,6 +6429,28 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    The five CALL cases peaked at 96.35–96.68 MiB, or 5.36–5.47× C.
    Logs are under `/var/tmp/pg-lisp-p12-routine-call-matrix.QHmXC2/`.
 
+   Profiling 2,000 dynamic CALLs found 9.2–9.4 ms in parsing
+   and 9.6–13.1 ms in CALL preparation across integer, bigint,
+   ASCII varchar and UTF-8 text. The first figure includes
+   tokenization. A bounded SELECT-slice cache of raw EXECUTE
+   syntax cut parsing to 1.7–4.5 ms. Every invocation still
+   evaluates USING and resolves the CALL under its statement
+   snapshot. In 12 same-image trios with C, all binary results
+   matched. Lisp CPU fell 12.5–27.1%, allocation fell 2.30–2.34
+   MiB, and peak RSS fell 1.87–3.60 MiB. CPU still measured
+   3.07–3.78× C. Logs and replay are under
+   `/var/tmp/pg-lisp-p12-dynamic-call-phase.A81coj/` and
+   `/var/tmp/pg-lisp-p12-dynamic-call-raw-cache-ab.FPOFUn/`.
+   The production path passed all 81 pairs in the 20,000-row
+   matrix. The dynamic integer holdout used 3.19× C CPU and
+   peaked at 96.90 MiB (5.47× C). Static CALL used 2.01–2.56×
+   C CPU. The focused cache test covers detached routine names
+   and arguments, mode-specific templates, and two-entry eviction.
+   All 2,225 Rove checks and 189 client scenarios per engine passed,
+   including a search path change between dynamic CALLs.
+   Logs are under
+   `/var/tmp/pg-lisp-p12-dynamic-call-raw-production.Zyo1yW/`.
+
 ## P13 — Client protocol and tooling compatibility
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11

@@ -472,6 +472,7 @@ On completion or error, close the iterators while those leases are still held."
         (*select-plpgsql-body-cache* :empty)
         (*select-plpgsql-template-cache* :pending)
         (*select-plpgsql-return-query-call* :empty)
+        (*select-plpgsql-execute-cache* :pending)
         (*plpgsql-variable-pool* :pending)
         (*plpgsql-variable-pool-position* 0)
         (*select-stored-routine-cache* :empty)

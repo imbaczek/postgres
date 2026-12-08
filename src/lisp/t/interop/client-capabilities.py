@@ -3070,12 +3070,13 @@ def verify_plpgsql_return_query_call(cursor):
               PERFORM set_config('search_path', 'public, pg_catalog', true);
             END IF;
             RETURN QUERY CALL p12_return_call_path(seed, NULL);
+            RETURN QUERY EXECUTE 'CALL p12_return_call_path($1, NULL)' USING seed;
           END LOOP;
           PERFORM set_config('search_path', previous_path, true);
         END$$
     """)
     assert cursor.execute("SELECT * FROM p12_return_call_paths(5)", binary=True).fetchall() == [
-        (15,), (25,), (15,),
+        (15,), (15,), (25,), (25,), (15,), (15,),
     ]
     assert cursor.execute("SELECT count(*) FROM p12_return_call_effects").fetchone() == (0,)
 
