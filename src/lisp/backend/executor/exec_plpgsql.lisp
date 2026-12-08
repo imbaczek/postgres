@@ -446,6 +446,17 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (defvar *select-plpgsql-execute-cache* nil
   "Bounded raw EXECUTE syntax cache for the active SELECT slice.")
 
+(defun find-plpgsql-execute-cache-entry (cache query)
+  "Find QUERY in CACHE and promote the older entry on a hit."
+  (let ((recent (car cache))
+        (older (cdr cache)))
+    (cond
+      ((and recent (equal query (plpgsql-execute-cache-entry-query recent)))
+       recent)
+      ((and older (equal query (plpgsql-execute-cache-entry-query older)))
+       (setf (car cache) older (cdr cache) recent)
+       older))))
+
 (defun plpgsql-execute-query-tokens (query)
   "Return QUERY's scanner output and its bounded raw syntax cache entry."
   (when (and *plpgsql-execute-cache* (<= (length query) 4096))
@@ -455,20 +466,11 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                         ((eq *plpgsql-execute-cache* :pending)
                          (setf *plpgsql-execute-cache* (cons nil nil)))
                         (t *plpgsql-execute-cache*)))
-           (recent (car cache))
-           (older (cdr cache))
-           (entry
-             (cond
-               ((and recent (equal query (plpgsql-execute-cache-entry-query recent)))
-                recent)
-               ((and older (equal query (plpgsql-execute-cache-entry-query older)))
-                (setf (car cache) older (cdr cache) recent)
-                older)
-               (t
-                (let* ((tokens (tokenize query))
-                       (new (make-plpgsql-execute-cache-entry :query (copy-seq query) :tokens tokens)))
-                  (setf (cdr cache) recent (car cache) new)
-                  new)))))
+           (entry (or (find-plpgsql-execute-cache-entry cache query)
+                      (let ((new (make-plpgsql-execute-cache-entry
+                                  :query (copy-seq query) :tokens (tokenize query))))
+                        (setf (cdr cache) (car cache) (car cache) new)
+                        new))))
       (values (plpgsql-execute-cache-entry-tokens entry) entry))))
 
 (defun plpgsql-execute-cacheable-expression-p (expression)
@@ -527,6 +529,13 @@ shared raw template when available."
                 (values (copy-stored-routine-syntax cached) entry)
                 statements))))))
 
+(defmacro with-plpgsql-execute-context ((types values) &body body)
+  `(let ((*query-parameter-types* ,types)
+         (*query-parameter-values* ,values)
+         (*sql-routine-parse-context* nil)
+         (*plpgsql-execution-p* nil))
+     ,@body))
+
 (defun call-with-plpgsql-execute-statements (ast function)
   "Evaluate the SQL string and USING values once before entering dynamic SQL scope."
   (declare (dynamic-extent function))
@@ -536,10 +545,7 @@ shared raw template when available."
       (multiple-value-bind (types values) (evaluate-plpgsql-execute-parameters (getf ast :using))
         (multiple-value-bind (statements entry)
             (parse-plpgsql-execute-statements query (eq (getf ast :type) :do-return-query))
-          (let ((*query-parameter-types* types)
-                (*query-parameter-values* values)
-                (*sql-routine-parse-context* nil)
-                (*plpgsql-execution-p* nil))
+          (with-plpgsql-execute-context (types values)
             (funcall function statements entry)))))))
 
 (defun check-procedural-utility-volatility (routine command)
@@ -1295,6 +1301,19 @@ may specialize the syntax instead of using a loop-local projection."
         (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, EXPLAIN, or DML with RETURNING"))))
     found))
 
+(defun cached-plpgsql-literal-return-show (ast)
+  "Return the read-only cached SHOW after a literal EXECUTE has parsed normally."
+  (let ((expression (getf ast :expression))
+        (cache (or *select-plpgsql-execute-cache* *plpgsql-execute-cache*)))
+    (when (and *plpgsql-execute-cache* (consp cache) (null *plpgsql-source*)
+               (eq (first expression) :const) (null (cddr expression))
+               (stringp (second expression)) (null (getf ast :using)))
+      (let* ((entry (find-plpgsql-execute-cache-entry cache (second expression)))
+             (statements (and entry (plpgsql-execute-cache-entry-return-query-syntax entry))))
+        (when (and (consp statements) (null (rest statements))
+                   (eq (getf (first statements) :type) :show))
+          (first statements))))))
+
 (defun execute-plpgsql-return-query (ast)
   (setf (plpgsql-variable-value *plpgsql-found-variable*)
         (if (getf ast :expression)
@@ -1604,10 +1623,18 @@ may specialize the syntax instead of using a loop-local projection."
       (exec-set-transaction (getf ast :transaction-options)))
     (:do-return-query
         ;; SHOW reads live settings without acquiring a database snapshot.
-        (if (eq (getf (getf ast :query) :type) :show)
-            (execute-plpgsql-return-query ast)
-            (call-with-plpgsql-statement-snapshot
-             (lambda () (execute-plpgsql-return-query ast)))))
+        (let ((query (getf ast :query)))
+          (if (eq (getf query :type) :show)
+              (execute-plpgsql-return-query ast)
+              (let ((show (unless query (cached-plpgsql-literal-return-show ast))))
+                (if show
+                    ;; A bare query literal and no USING leave no inputs to evaluate.
+                    (let ((*subquery-execution-active-p* nil))
+                      (with-plpgsql-execute-context (#() #())
+                        (setf (plpgsql-variable-value *plpgsql-found-variable*)
+                              (append-plpgsql-return-query-rows show))))
+                    (call-with-plpgsql-statement-snapshot
+                     (lambda () (execute-plpgsql-return-query ast))))))))
     (otherwise
      (call-with-plpgsql-statement-snapshot
       (lambda ()

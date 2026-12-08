@@ -3278,6 +3278,21 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    2.23× and 2.27×. Those last two also exceeded the CPU target at
    3.31× and 3.83×. See
    `/var/tmp/pg-lisp-p12-utility-ready-rss.xA5e4d/summary.txt`.
+   A 50,000-row CPU profile at `deb42967470` placed 18 of 25
+   dynamic SHOW samples and 20 of 24 SELECT current_setting
+   samples under `call-with-fresh-routine-snapshot`. These are
+   inclusive counts. They include query execution and do not
+   measure snapshot acquisition in isolation. See
+   `/var/tmp/pg-lisp-p12-utility-cpu-residual.pFLRAX/`.
+   A warm, literal `RETURN QUERY EXECUTE` of a single SHOW without
+   USING reads the same cached syntax without taking the outer
+   statement snapshot. The cold execution and other dynamic SQL
+   retain their existing handling. In the reviewed 24 trios, literal
+   dynamic SHOW used 1.28× C CPU and 1.51× C RSS growth. The paired
+   fixture verified live settings, FOUND, USING side effects, reads
+   after writes, SHOW ALL and error precedence. All 2,234 Rove
+   tests passed. SELECT current_setting still used 3.82× C CPU.
+   See `/var/tmp/pg-lisp-p12-literal-show-final-ab.O54ZHI/summary.txt`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
@@ -18117,6 +18132,29 @@ segment. The trial stayed out of production. See
      2.23 and 0.21 ms. The other six groups met the CPU target. See
      `/var/tmp/pg-lisp-p14-measurement-overhead.vU31GC/vacuum.jsonl`
      and `/var/tmp/pg-lisp-rss-baseline-assessment.fNnCpS/summary.txt`.
+     Setting Lisp CHECKPOINT CPU to zero in those pairs would still
+     leave median excess of 11.26 ms for alternating text, 1.76 ms
+     for int4 and 0.97 ms for int8. Separate displacement probes
+     timed the 12,000 intermediate text writes at 13.47–14.84 ms
+     and their reap reads at 25.67–27.47 ms. Closing the text gap
+     through that read path alone would require a replacement under
+     roughly 0.84–0.99 microseconds per page, including validation.
+     The existing trace already shows 2,999 successful 64 KiB reads.
+     An isolated warm-memory probe widened them to 256 KiB and saved
+     a median 0.99 ms per 12,000-page pass, so transfer width alone
+     provides little headroom. See
+     `/var/tmp/pg-lisp-p14-receipt-displaced-io.9VrJu8/report.jsonl`
+     and `/var/tmp/pg-lisp-p14-write-offsets.0ZXzhp/summary.txt`.
+     Thirty fresh trios held setup at an 11 MiB nursery interval
+     and compared 11 with 24 MiB during FREEZE and CHECKPOINT.
+     Both arms met 3× RSS growth in every group. The larger
+     interval met 3× CPU in all four indexed integer groups, but
+     alternating text used 3.79× C CPU and alternating ASCII127
+     used 3.69×. Their paired median CPU rose 12.83 and 4.45 ms.
+     All survivor and index checks passed, first FREEZE WAL matched
+     between Lisp arms, and every Lisp repeat wrote zero WAL.
+     The collection settings stay unchanged. See
+     `/var/tmp/pg-lisp-p14-freeze-gc24-ready-ab.NOBKFb/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
