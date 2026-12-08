@@ -18372,6 +18372,27 @@ segment. The trial stayed out of production. See
       than C. The remaining gap was in first FREEZE. All 108
       Lisp repeat freezes emitted zero WAL. See
       `/var/tmp/pg-lisp-p14-narrow-cpu-scaling.2PxwBE/summary.txt`.
+      Inlining the line-pointer store in an isolated reap trial
+      matched page bytes, visibility status and source immutability.
+      The microbenchmark took 3–15% less CPU on int4, int8 and
+      two varchar widths. In 60 same-image pairs across both delete
+      layouts and devices, the combined FREEZE and CHECKPOINT
+      change ranged from 10.9% lower to 8.6% higher. Alternating
+      disk int4 and int8 moved in opposite directions, and disk
+      random bytea used more CPU in both layouts. All pairs matched
+      first-pass WAL and emitted zero repeat WAL. The trial stayed
+      out of production. See
+      `/var/tmp/pg-lisp-p14-reap-inline-ab.ssniMA/summary.txt`.
+      A diagnostic census ran 40 instrumented and uninstrumented
+      pairs. On disk, alternating 160,000-row indexed int4, int8
+      and ASCII127 spent 3.60, 3.52 and 4.85 ms building compact
+      reap pages. The respective inclusive B-tree cleanup times
+      were 22.59, 28.41 and 6.80 ms. Maintenance WAL commit took
+      22.23, 20.12 and 47.16 ms, and 163.61 ms for alternating
+      external text. Inclusive timings overlap their callers.
+      All pairs matched first-pass WAL and emitted zero repeat
+      WAL. See
+      `/var/tmp/pg-lisp-p14-narrow-freeze-census.4WkDLI/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
