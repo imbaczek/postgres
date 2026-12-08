@@ -820,7 +820,7 @@
         (rove:ok (null (materialized-from-call (list :project targets source)))))))
 
 (rove:deftest procedural-token-cache-borrows-exact-source-tokens
-    (let* ((*plpgsql-execute-token-cache* :pending)
+    (let* ((*plpgsql-execute-cache* :pending)
            (sql (copy-seq "SELECT 12"))
            (first (plpgsql-execute-query-tokens sql))
            (second (plpgsql-execute-query-tokens "SELECT $1::bigint")))
@@ -834,6 +834,30 @@
         (rove:ok (rove:signals (plpgsql-execute-query-tokens "SELECT '") 'pg-error))
         (rove:ok (eq changed (plpgsql-execute-query-tokens sql)))
         (rove:ok (not (eq first (plpgsql-execute-query-tokens "SELECT 12")))))))
+
+(rove:deftest procedural-execute-syntax-cache-owns-templates
+    (let* ((*plpgsql-execute-cache* :pending)
+           (sql "SELECT 'owned'::text, $1")
+           (statements (parse-plpgsql-execute-statements sql t))
+           (entry (nth-value 1 (plpgsql-execute-query-tokens sql)))
+           (template (plpgsql-execute-cache-entry-return-query-syntax entry))
+           (literal (second (second (getf (first (getf (first statements) :targets)) :expr)))))
+      (rove:ok (consp template))
+      (rove:ok (not (eq template statements)))
+      (rove:ok (null (plpgsql-execute-cache-entry-syntax entry)))
+      (setf (char literal 0) #\x)
+      (let ((next (parse-plpgsql-execute-statements sql t)))
+        (rove:ok (equalp next (parse-statements sql :return-query-p t)))
+        (rove:ok (not (eq next template))))
+      (rove:ok (equalp (parse-plpgsql-execute-statements sql nil)
+                       (parse-statements sql :return-query-p nil)))
+      (rove:ok (consp (plpgsql-execute-cache-entry-syntax entry)))
+      (rove:ok (not (eq template (plpgsql-execute-cache-entry-syntax entry))))
+      (let* ((nested "SELECT (SELECT $1)")
+             (first (parse-plpgsql-execute-statements nested t))
+             (entry (nth-value 1 (plpgsql-execute-query-tokens nested))))
+        (rove:ok (eq :uncacheable (plpgsql-execute-cache-entry-return-query-syntax entry)))
+        (rove:ok (equalp first (parse-plpgsql-execute-statements nested t))))))
 
 (rove:deftest view-ddl-parsing-preserves-query-source
     (destructuring-bind (create replace drop)

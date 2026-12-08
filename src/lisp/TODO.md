@@ -2709,6 +2709,25 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     SHOW cases used 4.01–4.90× C CPU and 4.41–4.55× peak RSS. See
     `/var/tmp/pg-lisp-p12-return-query-show-scalar-ab.LuNlTI/`
     and `/var/tmp/pg-lisp-p12-return-query-show-scalar-checked-c.QLmfRA/`.
+    A follow-up tried reusing the input name when case folding would
+    leave it unchanged. All 80 same-image pairs matched exact results.
+    Several setting and SHOW cases allocated 2.3–7.5% less, while
+    setting CPU medians changed by −2.8% to +3.4% and peak RSS moved
+    by less than 0.3%. The normalization change stays experimental.
+    See `/var/tmp/pg-lisp-p12-setting-normalization-ab.LnNk2w/`.
+    The invocation's two-entry scanner cache now also holds raw
+    templates for single SHOW and source-free SELECT statements with
+    stable syntax. Each execution gets an owned syntax tree, and the
+    two parser modes retain independent templates. USING values and
+    catalog resolution remain live. In 80 same-image pairs, eight
+    admitted dynamic workloads cut CPU 9.7–28.4% and allocation 1.5–9.9%.
+    All 64 fresh C/Lisp pairs matched, including int4, int8, ASCII127,
+    UTF-8 and bytea holdouts. Alternating types and both parser modes
+    matched C, as did an anonymous block using repeated EXECUTE.
+    All 2,221 Rove tests passed, including mutation and ownership checks.
+    Some dynamic cases still exceeded 3× C CPU and all exceeded the
+    peak RSS target. See `/var/tmp/pg-lisp-p12-dynamic-raw-syntax-cache-ab.4dpWYD/`
+    and `/var/tmp/pg-lisp-p12-dynamic-raw-syntax-owned-c.UeuClN/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
@@ -14292,6 +14311,48 @@ Timed FREEZE plus CHECKPOINT CPU fell 2.1% for alternating text and
 four external groups. Indexed int4, int8 and ASCII127 changed by
 −2.1% to +0.5%. The default stays at 16 pages. See
 `/var/tmp/pg-lisp-p14-maintenance-wide-slab-ab.edLvB1/`.
+
+A direct compact-image encoder skipped the scratch page copy for
+resident pages. It matched 1,152 complete payload comparisons,
+including nonzero bytes in the omitted gap. All 18 live pairs
+matched survivor checks and first-pass WAL volume, with zero repeat
+WAL. Alternating external text used the new encoder 24,556 times
+and its median FREEZE plus CHECKPOINT CPU rose 6.8%. Other layouts
+ranged from 4.3% lower to 12.6% higher. The encoder stays experimental.
+See `/var/tmp/pg-lisp-p14-direct-gap-parity-ab.RCfi5Z/`.
+
+A read-only TOAST prune shadow tested whether prior heap blocks and
+the existing vacuum action codec could reconstruct intermediate mixed
+pages. Alternating deletes had 12,000 eligible pages with repeated
+text and 12,462 with distinct high-entropy text. At an estimated
+1 MiB owner budget, every descriptor fit and reached a successor,
+with modeled peak charges of 576 and 604 KiB. At 256 KiB, 7,280
+and 6,938 fit. The codec reconstructed every candidate exactly
+before stamping. Another 765 sampled successors matched full
+reconstructions after adding the actual LSN and checksum. Only
+four high-entropy middle-delete pages qualified. The other middle
+case, random bytea and the inline controls did not use this path.
+All eight runs preserved ordinary physical writes, passed survivor
+checks, and emitted zero WAL on repeat FREEZE. The modeled savings
+are about 94–97 MiB of intermediate writes for alternating text.
+A real owner still needs predecessor authentication, settlement before
+checkpoint, and an independent image before a possibly partial overwrite.
+See `/var/tmp/pg-lisp-p14-toast-stamped-successor-checked.7Jykyv/`.
+Reconstructing and stamping the sampled successors took about
+3.0–3.6 microseconds per page through the current action codec,
+excluding the comparison with the observed page. A direct
+compaction shadow matched all 765 stamped samples again and
+took about 1.2 microseconds per page. This only measures replay;
+predecessor reads, action capture, admission and settlement still
+need an end-to-end comparison. See
+`/var/tmp/pg-lisp-p14-toast-stamped-successor-cost.WdFYeV/` and
+`/var/tmp/pg-lisp-p14-toast-compacted-replay-shadow.AXN57o/`.
+Recording prune and freeze actions during the existing scan matched
+the independent encoder byte for byte on all 24,462 alternating
+candidates. Both runs still made the original physical writes, so
+the result establishes that action capture can share the scan and
+leaves the live overlay's CPU cost open. See
+`/var/tmp/pg-lisp-p14-toast-derived-action-shadow.3VCHAs/`.
 
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000

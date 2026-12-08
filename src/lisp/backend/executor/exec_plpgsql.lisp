@@ -433,27 +433,81 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                      (svref types slot) type)))
     (values types values)))
 
-(defvar *plpgsql-execute-token-cache* nil
-  "Two recent short SQL strings and their read-only tokens, scoped to a procedural invocation.")
+(defstruct plpgsql-execute-cache-entry
+  query
+  tokens
+  syntax
+  return-query-syntax)
+
+(defvar *plpgsql-execute-cache* nil
+  "Two recent short SQL strings, scanner output and eligible syntax templates for this invocation.")
 
 (defun plpgsql-execute-query-tokens (query)
-  "Reuse the scanner output for QUERY while leaving parsing to the caller."
-  (when (and *plpgsql-execute-token-cache* (<= (length query) 4096))
-    (let* ((cache (if (eq *plpgsql-execute-token-cache* :pending)
-                      (setf *plpgsql-execute-token-cache* (cons nil nil))
-                      *plpgsql-execute-token-cache*))
+  "Return QUERY's scanner output and its invocation-local cache entry."
+  (when (and *plpgsql-execute-cache* (<= (length query) 4096))
+    (let* ((cache (if (eq *plpgsql-execute-cache* :pending)
+                      (setf *plpgsql-execute-cache* (cons nil nil))
+                      *plpgsql-execute-cache*))
            (recent (car cache))
-           (older (cdr cache)))
-      (cond
-        ((equal query (car recent)) (cdr recent))
-        ((equal query (car older))
-         (setf (car cache) older (cdr cache) recent)
-         (cdr older))
-        (t
-         (let ((tokens (tokenize query)))
-           (setf (cdr cache) recent
-                 (car cache) (cons (copy-seq query) tokens))
-           tokens))))))
+           (older (cdr cache))
+           (entry
+             (cond
+               ((and recent (equal query (plpgsql-execute-cache-entry-query recent)))
+                recent)
+               ((and older (equal query (plpgsql-execute-cache-entry-query older)))
+                (setf (car cache) older (cdr cache) recent)
+                older)
+               (t
+                (let* ((tokens (tokenize query))
+                       (new (make-plpgsql-execute-cache-entry :query (copy-seq query) :tokens tokens)))
+                  (setf (cdr cache) recent (car cache) new)
+                  new)))))
+      (values (plpgsql-execute-cache-entry-tokens entry) entry))))
+
+(defun plpgsql-execute-cacheable-expression-p (expression)
+  "Recognize raw expressions whose parsing requires no catalog resolution."
+  (case (first expression)
+    (:parameter (and (integerp (second expression)) (null (cddr expression))))
+    (:const (and (null (cddr expression))
+                 (or (stringp (second expression)) (integerp (second expression)))))
+    (:cast (and (member (third expression) '(:int2 :int4 :int8 :text :varchar :bytea))
+                (null (cddddr expression))
+                (plpgsql-execute-cacheable-expression-p (second expression))))
+    (:func (plpgsql-setting-literal-call-p expression))))
+
+(defun plpgsql-execute-cacheable-syntax-p (statements)
+  "Admit single SHOW statements and source-free SELECTs with stable raw syntax."
+  (when (and statements (not (rest statements)))
+    (let ((statement (first statements)))
+      (or (eq (getf statement :type) :show)
+          (let ((targets (plain-plpgsql-return-query-targets statement)))
+            (and targets
+                 (every (lambda (target)
+                          (plpgsql-execute-cacheable-expression-p (getf target :expr)))
+                        targets)))))))
+
+(defun parse-plpgsql-execute-statements (query return-query-p)
+  "Reuse private syntax templates for simple EXECUTE statements.
+Parsing modes have separate entries. Copy any reused template because normal
+planning and execution can specialize syntax. Resolve bindings and evaluate
+USING values on every execution."
+  (multiple-value-bind (tokens entry) (plpgsql-execute-query-tokens query)
+    (let ((cached (when entry
+                    (if return-query-p
+                        (plpgsql-execute-cache-entry-return-query-syntax entry)
+                        (plpgsql-execute-cache-entry-syntax entry)))))
+      (if (consp cached)
+          (copy-stored-routine-syntax cached)
+          (let ((statements (parse-statements query :tokens tokens :return-query-p return-query-p)))
+            (when (and entry (null cached))
+              (setf cached (if (plpgsql-execute-cacheable-syntax-p statements)
+                               (copy-stored-routine-syntax statements)
+                               :uncacheable))
+              (if return-query-p
+                  (setf (plpgsql-execute-cache-entry-return-query-syntax entry) cached)
+                  (setf (plpgsql-execute-cache-entry-syntax entry) cached)))
+            ;; The initial parse can borrow literal strings from the token cache.
+            (if (consp cached) (copy-stored-routine-syntax cached) statements))))))
 
 (defun call-with-plpgsql-execute-statements (ast function)
   "Evaluate the SQL string and USING values once before entering dynamic SQL scope."
@@ -462,8 +516,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
     (when (eq value +null+) (ereport "22004" "query string argument of EXECUTE is null"))
     (let ((query (value->text value type)))
       (multiple-value-bind (types values) (evaluate-plpgsql-execute-parameters (getf ast :using))
-        (let ((statements (parse-statements query :tokens (plpgsql-execute-query-tokens query)
-                                                  :return-query-p (eq (getf ast :type) :do-return-query)))
+        (let ((statements (parse-plpgsql-execute-statements query (eq (getf ast :type) :do-return-query)))
               (*query-parameter-types* types)
               (*query-parameter-values* values)
               (*sql-routine-parse-context* nil)
@@ -1438,7 +1491,7 @@ may specialize the syntax instead of using a loop-local projection."
            (*plpgsql-loop-tag* nil)
            (*plpgsql-control-labels* (list (cons qualifier exit-tag)))
            (*plpgsql-loop-expressions* nil)
-           (*plpgsql-execute-token-cache* :pending)
+           (*plpgsql-execute-cache* :pending)
            ;; CATCH needs distinct object identity for each invocation.
            (*plpgsql-return-tag* (cons nil nil))
            (*sql-routine-parse-context* routine)
