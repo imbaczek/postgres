@@ -9370,6 +9370,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   zero WAL on both engines. See
   `/var/tmp/pg-lisp-p13-spill-workspace-local-workflow.bI9oHc/`.
 
+  A clean tmpfs checkout at `7aa4b2d1f92` passed the local workflow
+  with the binary FETCH arena and its portal regression. Both client
+  matrices, strict compilation, Lisp regex, restart, transactional
+  catalog, portal and window lifecycle, freeze scheduling, reloptions
+  and compressed standby promotion passed. All six segmented text,
+  segmented bytea and unsigned-index repeat runs wrote zero WAL.
+  See `/var/tmp/pg-lisp-p13-fetch-local-workflow.qqmJwN/`.
+
   A clean detached tmpfs checkout at `7bcdca655ed` passed strict
   compilation and the local workflow after WAL apply batching and
   compact preflight reuse. Both engines passed 189 psql 20 cases
@@ -9855,8 +9863,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   Omitting SCROLL defaults according to the plan's backward-scan support.
   Paired cases cover table scans, FROM functions, VALUES, sorted LIMIT,
   SELECT-list set-returning functions, constant results, and aggregates.
-- [ ] Tune binary cursor delivery and ordered aggregates against the 3× CPU
+- [x] Tune binary cursor delivery and ordered aggregates against the 3× CPU
   and peak RSS targets.
+     The `7aa4b2d1f92` benchmark image built with
+     `--server-image --defer-simd --gc-threshold-kib 9728`
+     met both targets in all 16 groups on disk and tmpfs.
+     The matrix covers int4, int8, ASCII127, mixed and dense
+     UTF-8 cursors, and ordered bytea aggregates at 64 KiB
+     and 4 MiB work_mem. This is the qualified benchmark
+     setting.
      At `b7d6014241b`, 30 fresh pairs across five client cases and
      two work-memory budgets passed exact results after ANALYZE.
      Median client CPU was 1.97–2.91× C and median peak RSS was
@@ -10409,6 +10424,27 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      integer holdouts still missed peak RSS by 0.25 and
      0.22 MiB. See
      `/var/tmp/pg-lisp-p13-fetch-qualified.gBwcA0/summary.txt`.
+     An 80-trio disk comparison on `7aa4b2d1f92` tested
+     9 and 10 MiB collection intervals. All CPU groups passed
+     at both settings. At 9 MiB the 64 KiB int4 and int8 groups
+     had 2.02 and 1.62 MiB of RSS headroom, but interleaved
+     bytea missed by 1.42 MiB. At 10 MiB only the 64 KiB int4
+     group missed RSS, by 0.17 MiB. Exact client checks passed.
+     See `/var/tmp/pg-lisp-p13-fetch-gc9-10.DeA4on/summary.txt`.
+     A second set of 80 disk trios on the same revision passed
+     both targets in all 16 groups at 9.5 MiB. The slowest group
+     was dense three-byte UTF-8 at 2.845× C CPU. The smallest
+     peak RSS margin was 1.77 MiB on the 64 KiB int8 cursor.
+     The paired 10 MiB arm missed CPU on 64 KiB mixed UTF-8 at
+     3.031× C, and passed all RSS groups. Exact client checks
+     passed. See
+     `/var/tmp/pg-lisp-p13-fetch-gc9p5-10.cxKUrG/summary.txt`.
+     The tmpfs rerun used the same two images across 48
+     trios. The 9.5 MiB pivot met both targets in every
+     group, with CPU at 1.881–2.761× C and peak RSS at
+     1.139–2.946× C. The smallest RSS margin was 1.45 MiB
+     for 64 KiB int8. Exact client checks passed.
+     See `/var/tmp/pg-lisp-p13-fetch-gc9p5-tmpfs.9W0j3m/summary.txt`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -15470,6 +15506,28 @@ holdout had 318 home reads and no available buffer. None of these
 three alternating workloads used this read entry point during
 FREEZE. Exact survivor, index and repeat checks passed. See
 `/var/tmp/pg-lisp-p14-home-page-pool-census.o4YdDl/report.jsonl`.
+The reuse trial returned the scratch buffer after a missing or
+unstamped page and read both on-disk and deferred images into
+the same owned buffer. The 30-trio matrix left all six indexed
+RSS cases over budget. At 40,000 rows the median INSERT
+allocation changed by less than 0.06 MiB in each indexed
+group, and the 80,000-row follow-up changed it by less than
+0.09 MiB across int4, int8 and ASCII127. Exact survivors,
+indexes, first-pass WAL parity and zero-WAL repeat checks
+passed. The trial was reverted. See
+`/var/tmp/pg-lisp-p14-home-page-reuse.g0tcQM/summary.txt` and
+`/var/tmp/pg-lisp-p14-home-page-reuse-80k.S8cpyj/summary.txt`.
+
+An insertion trial recycled the owned old leaf after a successful
+packed rebuild and made the replacement eligible for later recycling.
+Across 30 trios, setup INSERT allocated 10.56 MiB less for indexed
+int4, 14.93–14.97 MiB less for int8, and 18.70–18.75 MiB less for
+ASCII127. The 80,000-row holdouts saved 22.77, 31.61 and 37.29 MiB
+respectively. Five of six indexed peak RSS groups still missed the
+target in the shared matrix. Survivor and index checks, paired
+first-pass WAL sizes and zero-WAL repeat checks passed. See
+`/var/tmp/pg-lisp-p14-rebuilt-leaf-reuse.gnqlnf/summary.txt` and
+`/var/tmp/pg-lisp-p14-rebuilt-leaf-80k.LiAhjj/summary.txt`.
 
 The archived syscall trace attributes 215 WAL writes and 217
 WAL seeks to alternating external-text FREEZE while writing
