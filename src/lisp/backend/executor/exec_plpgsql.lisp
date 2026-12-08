@@ -1214,7 +1214,7 @@ may specialize the syntax instead of using a loop-local projection."
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
          (type (getf query :type))
-         (query (if (and static-p (not (member type '(:select :call))))
+         (query (if (and static-p (not (member type '(:select :call :show))))
                     (own-plpgsql-syntax query)
                     query))
          (routine *plpgsql-routine*)

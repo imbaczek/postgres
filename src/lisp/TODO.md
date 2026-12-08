@@ -2744,6 +2744,10 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     passed on both engines. See
     `/var/tmp/pg-lisp-p12-loop-call-final.ieFe2z/summary.txt`
     and `/var/tmp/pg-lisp-p12-loop-call-final-interop.GOeEPz/result.log`.
+    The clean tmpfs workflow at `c5128416b60` passed 189 psql20
+    cases and 182 psql16 cases with seven matching diagnostics per
+    engine. All six repeat FREEZE runs inserted zero WAL bytes.
+    See `/var/tmp/pg-lisp-p12-loop-call-local-workflow.Sw2J5q/`.
     Following C's SPI snapshot rules for standalone SHOW, static
     RETURN QUERY SHOW skips statement snapshot acquisition. A single
     SHOW in dynamic RETURN QUERY skips the inner acquisition after
@@ -2756,6 +2760,26 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     settings and for diagnostic precedence. See
     `/var/tmp/pg-lisp-p12-show-snapshot.ls9eYS/summary.txt` and
     `/var/tmp/pg-lisp-p12-show-snapshot-interop.mPQ21M/result.log`.
+    The static SHOW executor can read its shared syntax without
+    copying it. The first 24 trios matched exact results. Static
+    TimeZone and work_mem each saved about 0.19 MiB per 2,000 rows.
+    Their median CPU ratios against C were 2.44× and 2.23×, and
+    their peak RSS ratios remained above 4×. The TimeZone trials
+    avoided collections that cost 1.33–1.48 ms in the baseline.
+    All 2,234 Rove tests passed. An instrumented REPL check reused
+    one static SHOW form across a TimeZone change and matched all
+    27 SHOW ALL rows. It observed zero syntax copies or mutations.
+    Another 24 trios reproduced the allocation savings and put
+    TimeZone at 2.35× C CPU. Work_mem used 2.31× C and was within
+    3% of the Lisp baseline in the repeat. See
+    `/var/tmp/pg-lisp-p12-show-borrowed-ast.nePqS2/summary.txt`
+    and `/var/tmp/pg-lisp-p12-show-borrowed-repeat.JMytLZ/summary.txt`.
+    A REPL probe skipped startup-root capture for names outside the
+    startup descriptor index. Nine built-in, custom and missing
+    names matched with ambient and explicit roots. TimeZone CPU
+    savings were about 0.04 ms per 2,000 lookups. The trial added
+    work for installed startup settings and left allocation flat.
+    The existing lookup stays in place.
     A follow-up tried reusing the input name when case folding would
     leave it unchanged. All 80 same-image pairs matched exact results.
     Several setting and SHOW cases allocated 2.3–7.5% less, while
@@ -15574,6 +15598,32 @@ indexes, first-pass WAL parity and zero-WAL repeat checks
 passed. The trial was reverted. See
 `/var/tmp/pg-lisp-p14-home-page-reuse.g0tcQM/summary.txt` and
 `/var/tmp/pg-lisp-p14-home-page-reuse-80k.S8cpyj/summary.txt`.
+A follow-up checked DELETE in those 40,000-row runs. Despite
+the earlier indexed ASCII127 profile placing 65.6% of DELETE
+allocation samples in the physical page-read path, DELETE
+allocation stayed within 0.03 MiB of baseline across the six
+indexed layouts. External text and random bytea saved
+0.32–1.16 MiB. The profile and paired records are under
+`/var/tmp/pg-lisp-p14-delete-current-profile.tm8S3j/` and
+`/var/tmp/pg-lisp-p14-home-page-reuse.g0tcQM/vacuum.jsonl`.
+
+A five-case alternating-delete census held the nursery at 11 MiB
+and lowered the generation-1 interval from 10.24 MiB to 4 MiB
+before setup. Indexed int4 and int8 peak RSS dropped 5.83 and
+5.48 MiB, reaching 3.18× and 3.16× C. Indexed ASCII127 added
+5.88 MiB and external text added 6.78 MiB. Random bytea changed
+by 0.08 MiB. All survivor checks passed and both Lisp arms wrote
+identical first FREEZE WAL and zero repeat FREEZE WAL. These
+single trios do not establish timing or a general memory gain.
+See `/var/tmp/pg-lisp-p14-generation-one.WsdSnf/summary.txt`.
+Restoring the default interval before DELETE kept the indexed
+integer peak savings of 5.76 and 4.65 MiB across three trios per
+case. Peak RSS still reached 3.11× and 3.13× C. Indexed ASCII127
+added 10.54 MiB and reached 3.57× C. External text and random
+bytea added 5.85 and 2.11 MiB. All 15 pairs of Lisp runs matched
+first FREEZE WAL and produced zero repeat FREEZE WAL. The trial
+leaves the default collection settings in place. See
+`/var/tmp/pg-lisp-p14-generation-one-setup-only.swBVKt/summary.txt`.
 
 An insertion trial recycled the owned old leaf after a successful
 packed rebuild and made the replacement eligible for later recycling.
