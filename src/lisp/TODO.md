@@ -2692,6 +2692,20 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     `/var/tmp/pg-lisp-p12-setting-descriptor-index-ab.QC0qey/`,
     `/var/tmp/pg-lisp-p12-setting-descriptor-index-final-c.zZiNJX/`,
     and `/var/tmp/pg-lisp-p12-descriptor-async-pair.tGcNQ1/`.
+    Both builds passed the async settings fixture with a longer
+    reload-only polling deadline. The trial's cold reloads took
+    30.6 and 32.9 seconds, beyond the default 15-second deadline.
+    See `/var/tmp/pg-lisp-p12-descriptor-async-timeout-controlled.ko8FQQ/`.
+    Scalar RETURN QUERY SHOW now delivers its setting value with the
+    one-column text descriptor directly. In 60 same-image pairs,
+    static SHOW CPU fell 5.2–9.1% and allocation fell 14.9–16.4%.
+    Dynamic SHOW CPU fell 3.5–7.7% and allocation fell 8.6%.
+    The result and datatype holdouts matched across 48 C/Lisp pairs.
+    Both engines agreed on unknown-setting, volatility and descriptor
+    diagnostics and on static and dynamic SHOW ALL. The five timed
+    SHOW cases used 4.01–4.90× C CPU and 4.41–4.55× peak RSS. See
+    `/var/tmp/pg-lisp-p12-return-query-show-scalar-ab.LuNlTI/`
+    and `/var/tmp/pg-lisp-p12-return-query-show-scalar-checked-c.QLmfRA/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
@@ -9686,6 +9700,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      used an isolated replay image and benchmark-only collection
      settings. See `/var/tmp/pg-lisp-p13-simd-setup-gc-c.NKhRgS/`
      and `/var/tmp/pg-lisp-p13-simd-setup-gc-low-c.t1e7Cu/`.
+     Reusing a statement-owned plain B-tree entry buffer removed
+     1.46–1.58 MiB of setup allocation in each of six workloads.
+     The trial reused the buffer for 49,865 leaf insertions per run,
+     and all 30 five-arm comparisons matched C. The ordinary image's
+     client peak changed by −2.31 to +0.08 MiB. On the replay image
+     at 8 MiB setup GC, peak changed by −0.85 to +0.09 MiB and the
+     ordered bytea client used 27.2% more CPU. The buffer trial stays
+     experimental. See `/var/tmp/pg-lisp-p13-leaf-entry-scratch-c.m3106G/`.
 
      Six current CPU profiles checked 36 operations each at 50,000
      rows and 64 KiB. The indexed ordered-bytea query spent 60 of 79
@@ -14267,6 +14289,15 @@ The middle text FREEZE had five write and six read self samples
 out of 49. All 14 profiled runs matched survivor and payload checks
 and emitted zero WAL on repeat FREEZE. See
 `/var/tmp/pg-lisp-p14-current-setup-freeze-profile.f5C2sm/`.
+
+The plain B-tree entry buffer trial also checked 18 fresh VACUUM
+pairs. Population allocation fell 2.5–2.6 MiB for external text,
+3.8–5.2 MiB for external bytea and 7.2–11.5 MiB for indexed int4,
+int8 and ASCII127. Setup peak RSS changed by −1.72 to +0.63 MiB.
+Survivor and index checks passed, first-pass WAL matched, and
+repeat FREEZE emitted zero WAL. The separate P13 client holdouts
+showed mixed CPU results, so the trial stays experimental. See
+`/var/tmp/pg-lisp-p14-leaf-entry-scratch-ab.X6iA1I/`.
 
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,

@@ -921,14 +921,19 @@ may specialize the syntax instead of using a loop-local projection."
            (receive-row row)))
         ((eq type :show)
          (let* ((name (getf query :name))
+                (all-p (string-equal name "all"))
                 ;; SPI resolves a single setting while discovering the result descriptor.
-                (rows (unless (string-equal name "all") (show-result-rows name))))
+                (value (unless all-p (sql-setting-value name))))
            (check-procedural-utility-volatility routine "SHOW")
            (check-utility-shape
-            (make-list (length (show-result-columns name))
-                       :initial-element '(:type :text :typmod -1)))
-           (dolist (row (or rows (show-result-rows name)))
-             (receive-row (coerce row 'vector)))))
+            (if all-p
+                (make-list (length (show-result-columns name))
+                           :initial-element '(:type :text :typmod -1))
+                '((:type :text :typmod -1))))
+           (if all-p
+               (dolist (row (show-result-rows name))
+                 (receive-row (coerce row 'vector)))
+               (receive-row (vector value)))))
         ((eq type :explain)
          ;; A read-only routine still analyzes the query before rejecting EXPLAIN.
          (let* ((*select-analysis-only-p*
