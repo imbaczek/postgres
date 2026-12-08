@@ -284,6 +284,9 @@ The enclosing scan can share terminal transaction statuses across pages."
          (= (aref page (+ start +heap-tuple-hoff-off+)) header)
          (= (page-u16 page (+ start +heap-tuple-natts-off+)) natts))))
 
+(defvar *canonical-fetch-span-writer* nil
+  "Optional synchronous consumer for an inline wire-only FETCH field.")
+
 (defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p)
   "Prepare a reader for canonical fixed rows or a final plain varlena.
 Return NIL on other layouts. The varlena path expects a simple octet vector.
@@ -321,7 +324,9 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                         (setf (aref row slot)
                               (if (eq varlena-type :bytea)
                                   (subseq page begin end)
-                                  (or (and wire-text-p (copy-validated-utf8-span page begin end))
+                                  (or (and wire-text-p
+                                           (copy-validated-utf8-span
+                                            page begin end *canonical-fetch-span-writer*))
                                       (bytes->string page :start begin :end end :compact-ascii-p t))))
                         row)))))))))))
 

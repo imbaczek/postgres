@@ -735,18 +735,22 @@ reject external and compressed datums and lengths outside BYTES."
           do (setf cursor (+ (align-up cursor (column-align column)) size))
         finally (return cursor)))
 
+(defun fixed-heap-column-reader (column)
+  "Return the reader for a column supported by the canonical fixed layout."
+  (case (pg-column-type column)
+    ((:int4 :date) #'heap-read-int4)
+    ((:int8 :time :timestamp :timestamptz) #'heap-read-int8)
+    ((:oid :xid :regcollation) #'page-u32)
+    ((:oid8 :xid8 :pg-lsn) #'page-u64)
+    (:uuid #'sql-uuid-from-octets)))
+
 (defun make-fixed-heap-row-layout (columns)
   "Precompute offsets and readers for fixed-width rows with a canonical header."
   (let ((cursor (maxalign +size-of-heap-tuple-header+))
         (layout (make-array (length columns))))
     (dotimes (slot (length columns))
       (let* ((column (aref columns slot))
-             (reader (case (pg-column-type column)
-                       ((:int4 :date) #'heap-read-int4)
-                       ((:int8 :time :timestamp :timestamptz) #'heap-read-int8)
-                       ((:oid :xid :regcollation) #'page-u32)
-                       ((:oid8 :xid8 :pg-lsn) #'page-u64)
-                       (:uuid #'sql-uuid-from-octets))))
+             (reader (fixed-heap-column-reader column)))
         (unless reader (return-from make-fixed-heap-row-layout nil))
         (setf cursor (align-up cursor (column-align column))
               (aref layout slot) (cons cursor reader))

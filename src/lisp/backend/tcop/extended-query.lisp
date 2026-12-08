@@ -379,7 +379,7 @@ for an extended-protocol portal and validate its result against Parse."
 
 (defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
   "Send an unbounded result, writing runs of complete small frames together.
-PACKED-ROWS is the SQL row count when the spool also holds encoded runs."
+PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
   (let ((buffer nil) (used 0) (count 0)
                      (outer-before-message *before-frontend-message*)
                      (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
@@ -1930,8 +1930,8 @@ so it cannot identify the invalid span in a Bind field."
                (:int8 (typep value '(signed-byte 64)))
                ((:text :varchar :bytea)
                 (and (typep value '(simple-array (unsigned-byte 8) (*)))
-                     ;; A one-column DataRow adds eleven header bytes.
-                     (<= (length value) (- +packed-fetch-run-byte-capacity+ 11)))))))))
+                     (<= (length value)
+                         (- +packed-fetch-run-byte-capacity+ +single-field-data-row-overhead+)))))))))
 
 (defun spool-extended-fetch-rows (portal ast cursor spool targets pack-p)
   "Materialize FETCH under the cursor owner and return the SQL row count for a packed spill."
@@ -2035,7 +2035,99 @@ so it cannot identify the invalid span in a Bind field."
        (lambda ()
          (setf values nil (svref row 0) nil))))))
 
-(defun materialize-extended-fetch (portal ast &optional pack-p)
+(defconstant +fetch-wire-buffer-capacity+ (* 512 1024)
+  "Maximum cached wire buffer size for one backend.")
+
+(defvar *backend-fetch-wire-buffers* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Reusable, capped wire storage for fully drained FETCH commands.")
+(defvar *fetch-wire-buffer-leased-p* nil)
+
+(defun canonical-fetch-wire-column-p (plan owner)
+  "Check that the index iterator can pass the projected inline span to FETCH."
+  (let* ((demand (query-execution-owner-binding owner '*select-wire-text-demand*))
+         (scan (car demand))
+         (slot (terminal-wire-column-slot plan)))
+    (when (and (eq (first scan) :index-scan) (member slot (cdr demand)))
+      (let* ((relations (query-execution-owner-binding owner '*subquery-registered-relations*))
+             (table (getf (physical-scan-relation scan relations) :table))
+             (columns (pg-class-columns table)))
+        (and (= slot (1- (length columns)))
+             (notany #'pg-column-dropped-p columns)
+             (loop for index below slot
+                   always (fixed-heap-column-reader (aref columns index))))))))
+
+(defun extended-fetch-wire-buffer (portal cursor targets capacity)
+  "Lease candidates are binary, direct, nonscrolling varchar FETCH commands."
+  (when (and *backend* capacity
+             (equalp (extended-portal-result-formats portal) #(1))
+             (not (or (extended-portal-scroll-p cursor)
+                      (extended-portal-hold-p cursor)
+                      (extended-portal-scroll-spool cursor)))
+             (eq (getf (first targets) :type) :varchar)
+             (packed-fetch-source-p cursor))
+    (let* ((execution (extended-select-execution-for cursor))
+           (owner (extended-select-execution-owner execution))
+           (plan (query-plan-physical (extended-select-execution-plan execution)))
+           (width (sql-varchar-typmod-length (getf (first targets) :typmod)))
+           (payload (* 4 width))
+           (size (* capacity (+ +single-field-data-row-overhead+ payload)))
+           (buffer (gethash *backend* *backend-fetch-wire-buffers*))
+           (existing-size (if buffer (length buffer) 0))
+           (growth-size (if (< existing-size size) size 0)))
+      (when (and (canonical-fetch-wire-column-p plan owner)
+                 (<= size +fetch-wire-buffer-capacity+)
+                 ;; Allow both the leased bytes and the scalar fallback budget.
+                 (<= (+ existing-size growth-size
+                        (* capacity (+ 16 +query-spill-vector-overhead+ payload)))
+                     (effective-query-work-memory-bytes)))
+        (values (if (and buffer (>= (length buffer) size))
+                    buffer
+                    (setf (gethash *backend* *backend-fetch-wire-buffers*)
+                          (make-array size :element-type '(unsigned-byte 8))))
+                payload)))))
+
+(defun materialize-wire-fetch-iterator (portal ast buffer max-payload)
+  "Stage complete frames under the scan lease and expose them after FETCH succeeds."
+  (let ((rows nil) (count 0) (used 0) (run-start 0) (pending nil)
+                   (*extended-fetch-portal* portal))
+    (labels ((finish-run ()
+               (unless (= run-start used)
+                 (push (vector (make-array (- used run-start)
+                                           :element-type '(unsigned-byte 8)
+                                           :displaced-to buffer :displaced-index-offset run-start)
+                               t)
+                       rows)
+                 (setf run-start used)))
+             (stage (source begin end)
+               (when (and (plusp count) (<= (- end begin) max-payload))
+                 (setf pending (encode-select-data-row-span source begin end buffer used))
+                 (when pending :staged-fetch-wire-field)))
+             (receive (row)
+               (let ((value (svref row 0)))
+                 (if (eq value :staged-fetch-wire-field)
+                     ;; A rejected scan row can overwrite the uncommitted frame.
+                     (setf used pending)
+                     (progn (finish-run) (push value rows))))
+               (incf count)))
+      (let ((*scalar-fetch-receiver* #'receive)
+            (*canonical-fetch-span-writer* #'stage))
+        (exec-fetch-cursor nil ast *scalar-fetch-receiver*))
+      (finish-run))
+    (setf rows (nreverse rows))
+    (let ((row (make-array 1)))
+      (values (make-sql-iterator
+               (lambda ()
+                 (when rows
+                   (let ((entry (pop rows)))
+                     ;; Packet vectors are distinct from varchar's typed octets.
+                     (values (if (simple-vector-p entry)
+                                 entry
+                                 (progn (setf (svref row 0) entry) row))
+                             t))))
+               (lambda () (setf rows nil (svref row 0) nil)))
+              (when (plusp used) count)))))
+
+(defun materialize-extended-fetch (portal ast &optional pack-p wire-lease)
   "Advance the SQL cursor once and retain this FETCH's rows in the wire portal."
   (let ((owner (make-extended-portal-execution-owner portal :suppress-datum-origins t))
         (spool nil) (store nil))
@@ -2048,13 +2140,19 @@ so it cannot identify the invalid span in a Bind field."
                            (extended-select-execution-targets (extended-select-execution-for cursor))))
               (capacity (in-memory-scalar-fetch-count ast targets)))
          (when capacity
-           (let ((iterator (materialize-scalar-fetch-iterator portal ast capacity)))
-             (sb-sys:without-interrupts
-               (query-execution-owner-add-cleanup owner (lambda () (close-sql-iterator iterator)))
-               (setf (extended-portal-fetch-iterator portal) iterator
-                     (extended-portal-fetch-targets portal) targets
-                     (extended-portal-fetch-ready-p portal) t)))
-           (return-from materialize-extended-fetch nil))
+           (multiple-value-bind (buffer max-payload)
+               (when wire-lease (extended-fetch-wire-buffer portal cursor targets capacity))
+             (multiple-value-bind (iterator packed-count)
+                 (if buffer
+                     (materialize-wire-fetch-iterator portal ast buffer max-payload)
+                     (materialize-scalar-fetch-iterator portal ast capacity))
+               (sb-sys:without-interrupts
+                 (when buffer (setf (car wire-lease) iterator))
+                 (query-execution-owner-add-cleanup owner (lambda () (close-sql-iterator iterator)))
+                 (setf (extended-portal-fetch-iterator portal) iterator
+                       (extended-portal-fetch-targets portal) targets
+                       (extended-portal-fetch-ready-p portal) t))
+               (return-from materialize-extended-fetch packed-count))))
          (query-execution-owner-add-cleanup
           owner (lambda () (if store (close-query-replay-store store)
                                (when spool (close-query-row-spool spool)))))
@@ -2093,28 +2191,34 @@ so it cannot identify the invalid span in a Bind field."
       (progn
         (when (extended-portal-fetch-failed-p portal)
           (ereport "55000" "portal cannot be run"))
-        (let* ((packed-rows
-                 (unless (extended-portal-fetch-ready-p portal)
-                   (materialize-extended-fetch portal ast (and stream (zerop limit)))))
-               (owner (extended-portal-fetch-owner portal)))
-          (multiple-value-bind (count at-end)
-              (if owner
-                  (call-with-query-execution-owner
-                   owner
-                   (lambda ()
-                     (let ((iterator (extended-portal-fetch-iterator portal))
-                           (targets (extended-portal-fetch-targets portal)))
-                       (if (and stream (zerop limit))
-                           (extended-send-batched-rows stream iterator targets :packed-rows packed-rows)
-                           (extended-send-portal-rows stream iterator targets limit :values-only-p t)))))
-                  (values 0 t))
-            (if at-end
-                (progn
-                  (unless (extended-close-portal portal)
-                    (ereport "58030" "portal cleanup remains incomplete"))
-                  (send-command-complete stream (format nil "FETCH ~d" count))
-                  t)
-                (suspend-extended-portal stream)))))
+        (let* ((pack-p (and stream (zerop limit)))
+               (wire-lease (when (and pack-p (not *fetch-wire-buffer-leased-p*)) (list nil)))
+               (*fetch-wire-buffer-leased-p* t))
+          (unwind-protect
+               (let* ((packed-rows
+                        (unless (extended-portal-fetch-ready-p portal)
+                          (materialize-extended-fetch portal ast pack-p wire-lease)))
+                      (owner (extended-portal-fetch-owner portal)))
+                 (multiple-value-bind (count at-end)
+                     (if owner
+                         (call-with-query-execution-owner
+                          owner
+                          (lambda ()
+                            (let ((iterator (extended-portal-fetch-iterator portal))
+                                  (targets (extended-portal-fetch-targets portal)))
+                              (if pack-p
+                                  (extended-send-batched-rows stream iterator targets :packed-rows packed-rows)
+                                  (extended-send-portal-rows stream iterator targets limit :values-only-p t)))))
+                         (values 0 t))
+                   (if at-end
+                       (progn
+                         (unless (extended-close-portal portal)
+                           (ereport "58030" "portal cleanup remains incomplete"))
+                         (send-command-complete stream (format nil "FETCH ~d" count))
+                         t)
+                       (suspend-extended-portal stream))))
+            ;; On a socket or cancellation error, discard arena views before release.
+            (when (car wire-lease) (close-sql-iterator (car wire-lease))))))
     (error (condition)
       (setf (extended-portal-fetch-failed-p portal) t)
       (error condition))))

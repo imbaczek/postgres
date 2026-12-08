@@ -698,6 +698,35 @@
       (rove:ok (null (in-memory-scalar-fetch-count
                       one (list (list :type :varchar :typmod (sql-varchar-typmod 16320))))))))
 
+(rove:deftest wire-text-span-encodes-complete-data-rows
+    (let ((targets (list (list :type :varchar)))
+          (*select-result-formats* #(1))
+          (offset 5))
+      (dolist (text '("" "ASCII" "éñ" "猫雨" "🙂🙃" "aé猫🙂"))
+        (let* ((value (string->bytes text))
+               (source (string->bytes (concatenate 'string "prefix" text "suffix")))
+               (expected (make-array (+ offset 11 (length value))
+                                     :element-type '(unsigned-byte 8)))
+               (frame (copy-seq expected))
+               (short (make-array (1- (length frame)) :element-type '(unsigned-byte 8)
+                                                      :initial-element 67)))
+          (rove:ok (= (length frame)
+                      (encode-small-select-data-row (vector value) targets expected offset)
+                      (copy-validated-utf8-span
+                       source 6 (+ 6 (length value))
+                       (lambda (octets begin end)
+                         (encode-select-data-row-span octets begin end frame offset)))))
+          (rove:ok (equalp expected frame))
+          (rove:ok (null (encode-select-data-row-span source 6 (+ 6 (length value))
+                                                      short offset)))
+          (rove:ok (every (lambda (octet) (= octet 67)) short))))
+      (let ((bad (make-array 3 :element-type '(unsigned-byte 8)
+                               :initial-contents '(#xed #xa0 #x80))))
+        (rove:ok (null (copy-validated-utf8-span
+                        bad 0 3 (lambda (&rest ignored)
+                                  (declare (ignore ignored))
+                                  (error "Malformed UTF-8 reached the wire writer"))))))))
+
 (rove:deftest compact-spool-retains-narrow-fetch-at-64-kib
     (with-query-temp-files
       (let ((spool (make-compact-query-row-spool (* 64 1024)))

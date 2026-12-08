@@ -85,12 +85,14 @@ REUSE may supply private storage of the exact size. Return NIL on malformed inpu
        #-x86-64 start
        end nil)))
 
-(defun copy-validated-utf8-span (bytes start end)
-  "Copy a structurally bounded UTF-8 span for terminal output."
+(defun copy-validated-utf8-span (bytes start end &optional receiver)
+  "Return an owned copy of valid UTF-8 or a non-NIL result from RECEIVER.
+The receiver borrows the validated span only for the duration of its call."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end))
   (when (%utf8-span-valid-p bytes start end)
-    (subseq bytes start end)))
+    (or (when receiver (funcall receiver bytes start end))
+        (subseq bytes start end))))
 
 (defun bytes->string (bytes &key (start 0) (end (length bytes)) compact-ascii-p reuse)
   "Decode UTF-8 from the byte span [START, END) to an owned string.

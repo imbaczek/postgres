@@ -10372,6 +10372,43 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      ASCII and two-, three-, and four-byte fields matched exactly.
      The median copy variants saved at most 0.19 ms including
      validation, so the existing copy remains in place.
+     Ten disk profiles each for mixed UTF-8, ASCII127 and int8
+     kept the exact client result checks. Of 457 mixed UTF-8
+     samples, packed prefix validation accounted for 7.2% of
+     self samples and small DataRow encoding accounted for
+     2.4%. See
+     `/var/tmp/pg-lisp-p13-disk-client-cpu-repeat.BaTFHk/summary.txt`.
+     Reusing the validation result for identical UTF-8 words
+     sped up repeated two-, three- and four-byte runs in the
+     REPL, but slowed nonrepeating inputs of the same widths.
+     A single guarded prefix probe also slowed genuinely mixed
+     spans. Keep the existing validator and pursue removing
+     the allocation and copy between the scan and FETCH output.
+     The initial reusable wire-buffer trial passed all exact
+     client checks in 80 disk trios with allocation probes off.
+     At 4 MiB, mixed UTF-8 FETCH fell from 3.064× C CPU to
+     2.245×, ASCII127 from 2.747× to 2.127×, dense three-byte
+     UTF-8 from 2.941× to 2.516× and dense four-byte UTF-8 from
+     2.629× to 2.228×. All 16 trial groups met the CPU target.
+     The 64 KiB int4 and int8 groups bypassed the buffer and
+     exceeded peak RSS by 0.57 and 0.80 MiB respectively.
+     The UTF-8 allocation pilot fell from 17.55 to 2.61 MiB.
+     See `/var/tmp/pg-lisp-p13-fetch-arena-paired.9tZp2Y/summary.txt`
+     and `/var/tmp/pg-lisp-p13-fetch-arena.Vgs72B/report.jsonl`.
+     The reviewed path limits staging to compatible index scans
+     and keeps the first row and fallback values in ordinary wire
+     order. All 2,233 Rove tests passed. A binary portal regression
+     passed on Lisp and C with empty text, NULL, external text and
+     bounded replay after closing the SQL cursor. A targeted Lisp
+     wire probe also verified rejection of a non-final varchar column
+     and an injected error before any DataRow was sent.
+     The reviewed source repeated those 80 trios on disk. At
+     4 MiB, mixed UTF-8 ran at 2.250× C CPU, ASCII127 at
+     2.069×, dense three-byte at 2.430× and dense four-byte
+     at 2.236×. All 16 CPU groups passed. The two 64 KiB
+     integer holdouts still missed peak RSS by 0.25 and
+     0.22 MiB. See
+     `/var/tmp/pg-lisp-p13-fetch-qualified.gBwcA0/summary.txt`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -15425,6 +15462,14 @@ All eight runs matched the destination bytes and took
 1.09–1.18 ms CPU. Removing that copy alone offers little
 headroom for alternating external text, even before accounting
 for direct-read vector ownership and syscall setup.
+
+An owned home-page read census found an existing recycle buffer
+available for 6,064 of 6,993 reads during indexed int4 setup and
+6,137 of 7,076 reads during indexed int8 setup. The indexed ASCII127
+holdout had 318 home reads and no available buffer. None of these
+three alternating workloads used this read entry point during
+FREEZE. Exact survivor, index and repeat checks passed. See
+`/var/tmp/pg-lisp-p14-home-page-pool-census.o4YdDl/report.jsonl`.
 
 The archived syscall trace attributes 215 WAL writes and 217
 WAL seeks to alternating external-text FREEZE while writing

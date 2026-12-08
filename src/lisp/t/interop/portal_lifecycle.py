@@ -152,6 +152,48 @@ def bounded_sql_fetch(port):
         peer.close()
 
 
+def binary_text_fetch(port):
+    peer = QueryConnection(port, 'binary-text-fetch')
+    payloads = ('filtered', '', 'é猫🙂', None, '🙂' * 1600, 'abcd', '終')
+    expected = []
+    for payload in payloads[1:]:
+        octets = None if payload is None else payload.encode('utf-8')
+        expected.append(struct.pack('!Hi', 1, -1 if octets is None else len(octets))
+                        + (octets or b''))
+    try:
+        peer.query('CREATE TABLE portal_wire_text (id integer primary key, payload varchar(2048))')
+        peer.query('ALTER TABLE portal_wire_text ALTER COLUMN payload SET STORAGE EXTERNAL')
+        values = ', '.join(f"({index}, " + ("NULL" if payload is None else f"'{payload}'") + ")"
+                           for index, payload in enumerate(payloads, 1))
+        peer.query('INSERT INTO portal_wire_text VALUES ' + values)
+        peer.query("INSERT INTO portal_wire_text SELECT n, 'later' FROM generate_series(8,4096) AS g(n)")
+        peer.query('ANALYZE portal_wire_text')
+        peer.query('BEGIN')
+        peer.query("SET LOCAL work_mem = '4MB'")
+        query = 'SELECT payload FROM portal_wire_text WHERE id >= 2 AND id < 8 ORDER BY id'
+        peer.query('DECLARE bounded_text NO SCROLL CURSOR FOR ' + query)
+        name = b'bounded_wire_text'
+        first = cycle(peer, [parse('FETCH 3 FROM bounded_text', name=name),
+                             bind((1,), portal=name, statement=name), execute(2, name)])
+        expect_kinds(first, [b'1', b'2', b'D', b'D', b's', b'Z'])
+        peer.query('CLOSE bounded_text')
+        tail = cycle(peer, [execute(0, name)])
+        expect_kinds(tail, [b'D', b'C', b'Z'])
+        assert [body for kind, body in first + tail if kind == b'D'] == expected[:3]
+
+        peer.query('DECLARE full_text NO SCROLL CURSOR FOR ' + query)
+        name = b'full_wire_text'
+        rows = cycle(peer, [parse('FETCH 7 FROM full_text', name=name),
+                            bind((1,), portal=name, statement=name), execute(0, name)])
+        expect_kinds(rows, [b'1', b'2'] + [b'D'] * len(expected) + [b'C', b'Z'])
+        assert [body for kind, body in rows if kind == b'D'] == expected
+        assert rows[-2][1] == b'FETCH 6\x00'
+        peer.query('COMMIT')
+        peer.query('DROP TABLE portal_wire_text')
+    finally:
+        peer.close()
+
+
 def verify_holdable_cursor_tail(peer, base, socket):
     control(base, socket, '(setf pg::*query-work-memory-bytes* 65536 '
             'pg::*query-temp-file-limit-bytes* 0)')
@@ -349,6 +391,7 @@ def main(port, base, root, pid):
         admin.query('TRUNCATE portal_sink')
         snapshot_vacuum(port)
         bounded_sql_fetch(port)
+        binary_text_fetch(port)
         resource_cleanup(port, base, root, pid)
         print('portal-lifecycle: reload, snapshot, shared quota and cleanup PASS', flush=True)
     finally:

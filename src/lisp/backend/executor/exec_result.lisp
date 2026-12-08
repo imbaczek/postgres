@@ -219,6 +219,9 @@ SIZE includes the four-byte length word and excludes the message type byte."
 
 (defconstant +select-data-row-buffer-size+ 4096)
 
+(defconstant +single-field-data-row-overhead+ 11
+  "Bytes for the message type, frame length, field count and single field length.")
+
 (declaim (inline store-select-data-row-u32))
 (defun store-select-data-row-u32 (buffer position value)
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
@@ -228,6 +231,23 @@ SIZE includes the four-byte length word and excludes the message type byte."
         (aref buffer (+ position 1)) (ldb (byte 8 16) value)
         (aref buffer (+ position 2)) (ldb (byte 8 8) value)
         (aref buffer (+ position 3)) (ldb (byte 8 0) value)))
+
+(defun encode-select-data-row-span (bytes begin end buffer start)
+  "Encode a single validated octet span as a DataRow, or return NIL without writing."
+  (declare (type (simple-array (unsigned-byte 8) (*)) bytes buffer)
+           (type fixnum begin end start)
+           (optimize (speed 3)))
+  (let* ((size (- end begin))
+         (payload (+ start +single-field-data-row-overhead+))
+         (next (+ payload size)))
+    (when (<= next (length buffer))
+      (replace buffer bytes :start1 payload :start2 begin :end2 end)
+      (setf (aref buffer start) (char-code #\D)
+            (aref buffer (+ start 5)) 0
+            (aref buffer (+ start 6)) 1)
+      (store-select-data-row-u32 buffer (+ start 1) (+ size 10))
+      (store-select-data-row-u32 buffer (+ start 7) size)
+      next)))
 
 (defun try-encode-small-binary-field (value type buffer position limit)
   "Copy a binary field in chunks, returning its end or NIL if it exceeds LIMIT.
