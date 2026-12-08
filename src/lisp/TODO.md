@@ -9841,6 +9841,30 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      were 1.90–2.74× C and peak RSS was 2.11–3.87× C.
      See `/var/tmp/pg-lisp-p13-scalar-fetch-boundary-ab.TGnOLC/`.
 
+      Twelve fresh C/Lisp pairs measured mappings at each phase
+      boundary. The Lisp server began population at 65.7–65.8 MiB.
+      The two integer cursors and two short ordered aggregates
+      peaked at 97.3–97.6 MiB during setup and 101.4–102.3 MiB by
+      the end of the client phase. Their 3× C ceilings were
+      79.8–85.9 MiB. Full GC after all timed work reduced current
+      RSS to 67.0–70.5 MiB across all cases, reclaiming 32.6–43.3
+      MiB in anonymous mappings. The post-GC reading is current
+      RSS and does not change the recorded peak. All client result
+      checks passed. Replay and maps are under
+      `/var/tmp/pg-lisp-p13-rss-reclaim.feqM0D/`.
+
+      A same-image sweep set the GC interval to 16, 32, or 64 MiB
+      before population. All 72 exact-result runs passed across the
+      six workloads and both work_mem settings. Relative to the
+      32 MiB benchmark-image default, 16 MiB lowered median peak
+      RSS by 6.7–16.1 MiB in every group. The integer cursors and
+      short aggregates still exceeded their measured C ceilings at
+      3.19–3.38× peak RSS. The 64 KiB ASCII127 client used 40.7%
+      more CPU in the two pairs. The 64 MiB arm raised the two wide
+      cursor peaks by 24.2–26.8 MiB. The sweep left the default in
+      place. The C ratios use the preceding one-sample-per-group
+      census. See `/var/tmp/pg-lisp-p13-gc-interval-ab.c3ypzm/`.
+
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
      of samples for the int4, int8 and interleaved bytea and text cases.
