@@ -969,13 +969,14 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
                         (list :main (if (eq owned-p :recycle) :recycle :take-ownership))))
          (visibilitymap-clear ,node ,number)))))
 
-(defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p)
-  "Publish a page and record one offset or a newest-first list of offsets."
+(defun publish-heap-insert-page (relfilenode block page offsets xmin maintenance-p inserted-count)
+  "Publish a page and tally INSERTED-COUNT for maintenance.
+When a savepoint is active, journal one offset or a newest-first list of offsets."
   (flet ((publish ()
            (if (and maintenance-p *maintenance-statement-writes*)
                (sb-sys:without-interrupts
                  (publish-heap-page relfilenode block page :recycle)
-                 (note-maintenance-heap-publish relfilenode (if (integerp offsets) 1 (length offsets))))
+                 (note-maintenance-heap-publish relfilenode inserted-count))
                (publish-heap-page relfilenode block page :recycle))))
     (if (heap-savepoint-recording-p)
         (sb-sys:without-interrupts
@@ -1014,7 +1015,7 @@ OWNED-P transfers PAGE, and :RECYCLE also permits reuse after WAL retires it."
                  (when offnum
                    (let ((capacity (if reused-p (heap-page-insert-capacity page)
                                        (page-free-space page))))
-                     (publish-heap-insert-page relfilenode block page offnum xmin maintenance-p)
+                     (publish-heap-insert-page relfilenode block page offnum xmin maintenance-p 1)
                      (heap-fsm-record-page fsm block capacity)))
                  offnum)))
       (loop for block = (heap-fsm-take-page fsm required)
@@ -1053,9 +1054,11 @@ buffers after this function returns. COMPACTION-SCRATCH-CELL lets the statement
 reuse a private workspace across batches, allocated only when compaction runs."
   (when tuples
     (let ((fsm (heap-fsm-for-relation relfilenode))
+          (record-offsets-p (heap-savepoint-recording-p))
           (tids nil))
       (flet ((fill-page (page block allow-reuse)
                (let ((offsets nil)
+                     (inserted-count 0)
                      (reuse-start-slot 1))
                  (loop while tuples
                        for tuple = (first tuples)
@@ -1067,15 +1070,15 @@ reuse a private workspace across batches, allocated only when compaction runs."
                        ;; No earlier slot becomes unused while filling this private page.
                        do (setf reuse-start-slot (1+ offnum))
                           (pop tuples)
-                          (push offnum offsets)
+                          (incf inserted-count)
+                          (when record-offsets-p (push offnum offsets))
                           (when return-tids-p (push (cons block offnum) tids)))
                  (let ((capacity (if allow-reuse
                                      (heap-page-insert-capacity page reuse-start-slot)
                                      (page-free-space page))))
-                   (when offsets
-                     (publish-heap-insert-page relfilenode block page offsets xmin t))
-                   (heap-fsm-record-page fsm block capacity))
-                 offsets)))
+                   (when (plusp inserted-count)
+                     (publish-heap-insert-page relfilenode block page offsets xmin t inserted-count))
+                   (heap-fsm-record-page fsm block capacity)))))
         (loop while tuples
               for required = (+ +size-of-item-id+ (maxalign (length (first tuples))))
               for block = (heap-fsm-take-page fsm required)
