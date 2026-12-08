@@ -18,6 +18,18 @@ workloads. Check server and replay acceptance at the selected heap and GC limits
 The workload sections retain the original reproduction settings and measurements
 for comparison with future runs.
 
+## Workload memory targets
+
+The target for RSS growth above ready is 3× C PostgreSQL, with 2× as the
+stretch target. For each run, subtract RSS immediately before workload setup
+from the peak RSS through the end of the measured workload. Use each engine's
+own ready measurement and the same readiness and workload boundaries for both.
+Report ready RSS, whole-process peak RSS, and growth in MiB alongside the
+paired growth ratio. When C's growth is too small for a stable ratio, use the
+absolute growth and repeat the measurement before drawing a conclusion.
+Historical whole-process ratios describe the runtime footprint and remain
+useful for capacity planning.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

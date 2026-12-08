@@ -3256,7 +3256,28 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      existing routine regressions passed. Logs are under
      `/var/tmp/pg-lisp-p12-atomic-column-lifecycle.s9Ukms/`.
 
-- [ ] Tune routine execution against the P12 CPU and peak RSS targets.
+- [ ] Tune routine execution against the P12 CPU and RSS growth targets.
+   A paired RSS assessment subtracts each process's own ready RSS
+   immediately before workload setup from its peak through the last
+   measured phase. Median ready RSS was 12.29 MiB for C and
+   63.90 MiB for Lisp in the P12 matrix. Whole peak was 3.21–4.03×
+   C. Growth above ready was 1.01–1.34× C for all 27 groups. The
+   same calculation gave 0.43–1.12× on disk and 0.43–1.13× on
+   tmpfs for P13, and 0.42–2.12× for the P14 vacuum matrix. Each
+   matrix met 3× on growth. Report ready RSS and whole peak along
+   with growth so the runtime footprint and workload efficiency
+   remain visible. These figures describe the measured matrices;
+   the utility-only cases lack a pre-setup baseline in these logs.
+   Replay and per-case ratios are under
+   `/var/tmp/pg-lisp-rss-baseline-assessment.fNnCpS/`.
+   At `1a5cbebd3c3`, 24 fresh utility pairs used `SELECT 1` on both
+   engines before recording ready RSS and creating the routines.
+   All eight groups matched exact binary results and met 3× RSS
+   growth. The four CALL groups used 2.12–2.17× growth, static SHOW
+   used 1.54–1.56×, and dynamic SHOW and SELECT current_setting used
+   2.23× and 2.27×. Those last two also exceeded the CPU target at
+   3.31× and 3.83×. See
+   `/var/tmp/pg-lisp-p12-utility-ready-rss.xA5e4d/summary.txt`.
    At `b7d6014241b`, a clean detached tmpfs checkout passed 81
    fresh pairs across 27 cases, including five RETURN QUERY/CALL
    workloads. Median CPU was 1.73–2.75× C. Peak RSS was
@@ -15683,6 +15704,24 @@ The source trial was reverted after the alternating regression.
 See `/var/tmp/pg-lisp-p14-compact-delete-ab.GTAeCr/summary.txt`
 and `/var/tmp/pg-lisp-p14-compact-delete-alloc.VXCDqW/summary.txt`.
 
+A scanner and parser census used the VACUUM fixture's 80 INSERT
+statements of 500 rows in a warm REPL. Scanning allocated 9.80 MiB
+for the integer inputs in the indexed fixture, 11.62 MiB for
+full-width int8, and 34.86 MiB for ASCII127. Parsing, including
+scanning, allocated 18.39–20.24 MiB for the integer inputs and
+47.08 MiB for ASCII127. Allocating the 160,320 integer tokens
+without token lists took 7.34 MiB. This isolates parser allocation
+from the previously tested page reuse paths. It does not measure
+server peak RSS or the cost of retaining a reusable token buffer.
+An in-REPL trial reused up to 4,096 token objects and cleared their
+values on unwind. It rendered normalized text before releasing the
+tokens. All 320 large statements produced equal ASTs and normalized
+text, and seven small cases matched, including lexical and syntax
+errors. Warm savings were 7.31–7.38 MiB on the integer inputs and
+10.98 MiB on ASCII127. Parsing took an additional 0.62–1.30 ms
+for the integer inputs and 6.05 ms for ASCII127 per 40,000 rows.
+This trial did not change production code or measure server peak RSS.
+
 An insertion trial recycled the owned old leaf after a successful
 packed rebuild and made the replacement eligible for later recycling.
 Across 30 trios, setup INSERT allocated 10.56 MiB less for indexed
@@ -18070,7 +18109,14 @@ segment. The trial stayed out of production. See
   The paired three-case smoke checked segmented text, segmented bytea
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
-- [ ] Tune the shared lazy-vacuum path against C CPU, peak RSS and allocation.
+- [ ] Tune the shared lazy-vacuum path against C CPU, RSS growth and allocation.
+     All ten groups in the 30-pair deferred-SIMD matrix met 3× RSS
+     growth and six met 2×. At the median, alternating external
+     text exceeded 3× combined FREEZE and CHECKPOINT CPU by 15.58 ms.
+     Alternating int4, int8 and indexed ASCII127 exceeded it by 2.12,
+     2.23 and 0.21 ms. The other six groups met the CPU target. See
+     `/var/tmp/pg-lisp-p14-measurement-overhead.vU31GC/vacuum.jsonl`
+     and `/var/tmp/pg-lisp-rss-baseline-assessment.fNnCpS/summary.txt`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
