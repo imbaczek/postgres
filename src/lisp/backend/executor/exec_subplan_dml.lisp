@@ -1256,14 +1256,19 @@ Generated input with no heap scan has no compressed datum origin to reuse."
   (let* ((relations (subquery-registered-relations source))
          (expressions (mapcar (lambda (target) (getf target :expr))
                               (getf prepared :source-assignments)))
+         (physical (query-plan-physical source))
+         (borrow-row-values-p (and (not capture-origins-p) (project-set-projection-node physical)))
          (*datum-origin-capture*
-           (and capture-origins-p (simple-datum-origin-plan-p (query-plan-physical source) relations)))
+           (and capture-origins-p (simple-datum-origin-plan-p physical relations)))
          (*query-row-origins* nil)
          (*btree-equality-probe-pages* (cons nil nil))
          (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
          (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
     (map-query-plan-rows source relations
-                         (lambda (row) (funcall insert-row expressions (car row))))))
+                         (if borrow-row-values-p
+                             (lambda (row) (funcall insert-row expressions row))
+                             (lambda (row) (funcall insert-row expressions (car row))))
+                         :borrow-row-values-p borrow-row-values-p)))
 
 (defun inline-insert-select-plan-p (node)
   "Recognize generated input whose evaluation cannot observe delayed heap writes.

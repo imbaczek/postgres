@@ -1004,9 +1004,10 @@ so scanning a larger relation does not evict an otherwise useful cache."
                  (progn (close-sql-iterator input) (setf input nil)))))))
      (lambda () (close-sql-iterator input)))))
 
-(defun make-project-set-iterator (input calls &key attempt-function)
+(defun make-project-set-iterator (input calls &key attempt-function omit-expanded-row-p)
   "Keep the current input row until all of its sets are exhausted.
-Reuse expansion scratch because each emitted row owns a copy of its slots."
+A fused projection can omit the expanded environment once it has evaluated
+its targets. Other consumers get an owned copy of the input and set slots."
   (let* ((width (length calls))
          (set-values (make-array width))
          (visited (when attempt-function (make-array width :element-type 'bit)))
@@ -1024,9 +1025,12 @@ Reuse expansion scratch because each emitted row owns a copy of its slots."
                 (*query-row-presence* input-presence)
                 (values (project-set-next-values environment sets set-values visited attempt-function)))
            (if values
-               (return (values (concatenate 'vector environment values) t
-                               (project-set-row-origins input-origins (length environment) width)
-                               nil input-presence))
+               (return
+                 (if omit-expanded-row-p
+                     (values nil t nil nil input-presence)
+                     (values (concatenate 'vector environment values) t
+                             (project-set-row-origins input-origins (length environment) width)
+                             nil input-presence)))
                (setf sets nil)))))
      (lambda ()
        (unwind-protect
@@ -1036,17 +1040,22 @@ Reuse expansion scratch because each emitted row owns a copy of its slots."
          (setf sets nil environment nil input-origins nil)
          (close-sql-iterator input))))))
 
-(defun make-project-set-projection-iterator (input calls targets width)
+(defun make-project-set-projection-iterator (input set-node targets &key projected-only-p)
   "Project targets in order on each attempt to expand an input row.
 
 Step each bare set target when reached, creating its iterator and evaluating
 its arguments lazily.  Scalar targets also run on the final attempt, even when
-all sets are empty and no row is emitted.  Closing the result closes INPUT."
-  (let ((attempt-values nil) (attempt-origins nil)
-                             (capture-p *datum-origin-capture*))
+all sets are empty and no row is emitted.  Closing the result closes INPUT.
+A terminal consumer can request just the projected values."
+  (let ((calls (second set-node))
+        (width (fourth set-node))
+        (attempt-values nil)
+        (attempt-origins nil)
+        (capture-p *datum-origin-capture*))
     (let ((expanded
             (make-project-set-iterator
              input calls
+             :omit-expanded-row-p projected-only-p
              :attempt-function
              (lambda (environment set-values step-set)
                (setf attempt-values (make-array (length targets))
@@ -1070,7 +1079,8 @@ all sets are empty and no row is emitted.  Closing the result closes INPUT."
       (make-mapping-sql-iterator
        expanded
        (lambda (environment)
-         (values (cons attempt-values environment) t attempt-origins))))))
+         (values (if projected-only-p attempt-values (cons attempt-values environment))
+                 t attempt-origins))))))
 
 (defun resolve-select-row-count (count &optional offset-p)
   "Evaluate a row count once and treat SQL NULL as an omitted count."
@@ -1580,18 +1590,25 @@ use the ordinary iterator because they may retain input rows."
            (node (query-plan-physical plan))
            (*terminal-routine-wire-demand* (when terminal-wire-p
                                              (terminal-routine-wire-demand node relations)))
-           (identity-input (and borrow-row-values-p
-                                (not terminal-column-slot)
+           (terminal-borrow-p (and borrow-row-values-p
+                                   (not terminal-column-slot)
+                                   (not *query-plan-instrumentation-p*)
+                                   (not *query-sort-project*)))
+           (identity-input (and terminal-borrow-p
                                 (not *datum-origin-capture*)
-                                (not *query-plan-instrumentation-p*)
-                                (not *query-sort-project*)
                                 (identity-projection-input node relations)))
-           (unwrap-p (and borrow-row-values-p (not (or identity-input terminal-column-slot))))
+           (set-projection (and terminal-borrow-p (project-set-projection-node node)))
+           (unwrap-p (and borrow-row-values-p
+                          (not (or identity-input terminal-column-slot set-projection))))
            (input (cond (identity-input
                          (make-reusable-identity-scan-iterator
                           identity-input relations (cons (make-array (length (second node))) nil)))
                         (terminal-column-slot
                          (make-terminal-wire-column-iterator node relations terminal-column-slot))
+                        (set-projection
+                         (make-project-set-projection-iterator
+                          (make-physical-plan-iterator (third set-projection) relations)
+                          set-projection (second node) :projected-only-p t))
                         (t (make-physical-plan-iterator node relations)))))
       (make-sql-iterator
        (lambda ()
@@ -3119,7 +3136,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
      (let ((input (make-physical-plan-iterator (third node) relations)))
        (if (and *query-project-set* (eq node (car *query-project-set*)))
            (make-project-set-projection-iterator
-            input (second node) (cdr *query-project-set*) (fourth node))
+            input node (cdr *query-project-set*))
            (make-project-set-iterator input (second node)))))
     (:limit
      (if (eq (sixth node) :with-ties)

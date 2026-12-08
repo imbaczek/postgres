@@ -290,14 +290,15 @@ Expressions wrapping a set result must remain in a separate projection."
          targets))
 
 (defun project-set-projection-node (project)
-  "Return PROJECT's child when its targets can be evaluated during expansion."
-  (let ((child (third project)))
-    (when (and (eq (first child) :project-set)
-               (integerp (fourth child))
-               (not (minusp (fourth child)))
-               (project-set-projection-targets-p
-                (second project) (fourth child) (length (second child))))
-      child)))
+  "Return the ProjectSet child of a projection that can run during expansion."
+  (when (eq (first project) :project)
+    (let ((child (third project)))
+      (when (and (eq (first child) :project-set)
+                 (integerp (fourth child))
+                 (not (minusp (fourth child)))
+                 (project-set-projection-targets-p
+                  (second project) (fourth child) (length (second child))))
+        child))))
 
 (defun sort-projection-volatile-p (expression)
   "Find calls whose declared volatility requires projection after sorting."
