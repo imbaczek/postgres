@@ -14694,6 +14694,44 @@ remains in use. The trial is archived in
 `/var/tmp/pg-lisp-p14-vacuum-posting-page-recycle-prototype.iptGwY/prototype.patch`.
 See `/var/tmp/pg-lisp-p14-vacuum-posting-page-recycle-ab.45nvt1/`.
 
+Reusing one private buffer for shortened VACUUM posting items
+matched the ordinary page bytes in 144 direct checks, including
+nonzero-offset displaced sources. The checks overwrote the workspace
+after each rebuild and verified that the sources and rebuilt pages
+retained their bytes. The live comparison passed 22 tmpfs pairs
+with matching first-pass FREEZE and CHECKPOINT WAL volume and zero
+repeat FREEZE WAL. For alternating int4, int8 and indexed ASCII127,
+allocation fell 0.55, 0.59 and 0.71 MiB. Middle-delete allocation
+stayed within 0.04 MiB, and indexed CPU changed by −0.81% to +1.36%.
+Peak RSS changed by at most 0.21 MiB on the indexed cases. The
+ordinary item builder remains in use. See the report and patch in
+`/var/tmp/pg-lisp-p14-vacuum-posting-item-scratch-ab.unb4HO/`.
+
+Reusing the existing WAL staging maps only during B-tree cleanup
+passed five focused Rove tests with reuse enabled, including
+publication between page locks and cooperative stop. All 36
+same-image pairs matched first-pass FREEZE and CHECKPOINT WAL volume
+and wrote zero WAL on repeat FREEZE. Indexed allocation fell
+0.04–0.49 MiB across both delete layouts. Median indexed CPU changed
+by −2.33% to +2.80%, with alternating int8 slower, and indexed peak
+RSS changed by at most 0.80 MiB. The two external holdouts used
+0.89–1.45% less CPU. The narrower reuse therefore also stayed out
+of production. See the report and patch in
+`/var/tmp/pg-lisp-p14-vacuum-index-batch-map-scratch-ab.NS3f2S/`.
+
+A ten-run WAL phase census separately measured record decoding,
+retained-record checks, image restoration, and scalar and run storage
+writes. After subtracting those phases from spool seal plus apply,
+the remaining inclusive CPU was about 0.54 ms for int4, 0.61 ms for
+int8, 1.49 ms for indexed ASCII127, 10.42 ms for external text and
+24.30 ms for random bytea. These are differences between instrumented
+phase totals, including wrapper overhead and any uncategorized work.
+The first four leave less than 5% of FREEZE plus CHECKPOINT CPU
+for a dispatch-only change. A shared improvement would need to
+reduce decoding, restoration, or storage work as well. All ten
+runs passed their result checks and wrote zero WAL on repeat FREEZE.
+See `/var/tmp/pg-lisp-p14-wal-exclusive-dispatch-census.EDuJKy/`.
+
 A fused initial prune trial copied survivors directly from a
 borrowed source into a compact proposal and froze them at their
 final offsets. An instrumented run matched all bytes and all
