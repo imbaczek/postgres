@@ -7,8 +7,12 @@ from pathlib import Path
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().with_name("interop")))
+from test_disk_space import require_test_disk_space
 
 
 MODES = (
@@ -30,7 +34,12 @@ def canonical_image(directory):
 
 def main():
     lisp = Path(__file__).resolve().parents[1]
-    logs = Path(os.environ.get('PG_LISP_TEST_LOG_DIR') or tempfile.mkdtemp(prefix='scratch-logs-'))
+    scratch = tempfile.gettempdir()
+    log_directory = os.environ.get('PG_LISP_TEST_LOG_DIR')
+    require_test_disk_space(scratch)
+    if log_directory:
+        require_test_disk_space(log_directory)
+    logs = Path(log_directory or tempfile.mkdtemp(prefix='scratch-logs-', dir=scratch))
     command = [os.environ.get('SBCL', 'sbcl'), '--noinform', '--disable-debugger', '--non-interactive']
     forms = [
         '(require :asdf)',
@@ -43,7 +52,7 @@ def main():
         command += ['--eval', form]
     start = time.monotonic()
     for mode in MODES:
-        root = Path(tempfile.mkdtemp(prefix='cold-wal-scratch-'))
+        root = Path(tempfile.mkdtemp(prefix='cold-wal-scratch-', dir=scratch))
         for name in ('base', 'global', 'pg_wal'):
             (root / name).mkdir(mode=0o700)
         environment = dict(os.environ, PG_LISP_SCRATCH_TEST_ROOT=str(root))
