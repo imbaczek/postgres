@@ -2915,6 +2915,19 @@ def verify_plpgsql_return_query_show(cursor):
             ("UTC",), (marker,), ("64kB",), (marker,),
         ]
     cursor.execute("""
+        CREATE FUNCTION p12_show_live() RETURNS SETOF text LANGUAGE plpgsql AS $$
+        BEGIN
+          FOR i IN 1..3 LOOP
+            PERFORM set_config('work_mem', CASE i WHEN 2 THEN '128kB' ELSE '64kB' END, true);
+            RETURN QUERY SHOW work_mem;
+            RETURN QUERY EXECUTE 'SHOW work_mem';
+          END LOOP;
+        END$$
+    """)
+    assert cursor.execute("SELECT * FROM p12_show_live()", prepare=True, binary=True).fetchall() == [
+        ("64kB",), ("64kB",), ("128kB",), ("128kB",), ("64kB",), ("64kB",),
+    ]
+    cursor.execute("""
         CREATE FUNCTION p12_return_show_unknown() RETURNS SETOF integer STABLE LANGUAGE plpgsql AS $$
         BEGIN RETURN QUERY SHOW p12_nonexistent_setting; END$$
     """)

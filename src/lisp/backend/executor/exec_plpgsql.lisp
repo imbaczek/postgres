@@ -1302,11 +1302,13 @@ may specialize the syntax instead of using a loop-local projection."
              ast
              (lambda (statements entry)
                (unless statements (ereport "42601" "empty query does not return tuples"))
-               (let ((found nil))
-                 (dolist (statement statements found)
-                   (when (call-with-plpgsql-statement-snapshot
-                          (lambda () (append-plpgsql-return-query-rows statement nil entry)))
-                     (setf found t))))))
+               (if (and (null (rest statements)) (eq (getf (first statements) :type) :show))
+                   (append-plpgsql-return-query-rows (first statements) nil entry)
+                   (let ((found nil))
+                     (dolist (statement statements found)
+                       (when (call-with-plpgsql-statement-snapshot
+                              (lambda () (append-plpgsql-return-query-rows statement nil entry)))
+                         (setf found t)))))))
             (append-plpgsql-return-query-rows (getf ast :query) t))))
 
 (defun normalize-plpgsql-record-result (value fields)
@@ -1600,16 +1602,21 @@ may specialize the syntax instead of using a loop-local projection."
         ;; Acquiring a snapshot here would forbid changing isolation in a new segment.
         (check-procedural-utility-volatility *plpgsql-routine* "SET")
       (exec-set-transaction (getf ast :transaction-options)))
+    (:do-return-query
+        ;; SHOW reads live settings without acquiring a database snapshot.
+        (if (eq (getf (getf ast :query) :type) :show)
+            (execute-plpgsql-return-query ast)
+            (call-with-plpgsql-statement-snapshot
+             (lambda () (execute-plpgsql-return-query ast)))))
     (otherwise
      (call-with-plpgsql-statement-snapshot
       (lambda ()
-        (unless (member (getf ast :type) '(:do-execute :do-return-query))
+        (unless (eq (getf ast :type) :do-execute)
           (recovery-check-statement (or (getf ast :query) ast)))
         (case (getf ast :type)
           (:perform
            (setf (plpgsql-variable-value *plpgsql-found-variable*)
                  (exec-perform (own-plpgsql-syntax (getf ast :query)))))
-          (:do-return-query (execute-plpgsql-return-query ast))
           (:do-select-into (execute-plpgsql-select-into ast))
           (:do-execute (execute-plpgsql-dynamic-sql ast))
           (:call (invoke-call-statement (own-plpgsql-syntax ast) *plpgsql-routine* :static))

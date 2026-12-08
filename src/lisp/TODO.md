@@ -2744,6 +2744,18 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     passed on both engines. See
     `/var/tmp/pg-lisp-p12-loop-call-final.ieFe2z/summary.txt`
     and `/var/tmp/pg-lisp-p12-loop-call-final-interop.GOeEPz/result.log`.
+    Following C's SPI snapshot rules for standalone SHOW, static
+    RETURN QUERY SHOW skips statement snapshot acquisition. A single
+    SHOW in dynamic RETURN QUERY skips the inner acquisition after
+    evaluating the SQL string and USING. Multiple commands retain
+    their ordinary snapshot handling. Across 24 trios, static
+    TimeZone and work_mem used 34% and 61% less CPU, and dynamic
+    TimeZone used 24% less. All three allocated 0.50–0.59 MiB less
+    per 2,000 rows. Static TimeZone still used 4.72× C CPU and all
+    three exceeded peak RSS. Paired checks passed for changing
+    settings and for diagnostic precedence. See
+    `/var/tmp/pg-lisp-p12-show-snapshot.ls9eYS/summary.txt` and
+    `/var/tmp/pg-lisp-p12-show-snapshot-interop.mPQ21M/result.log`.
     A follow-up tried reusing the input name when case folding would
     leave it unchanged. All 80 same-image pairs matched exact results.
     Several setting and SHOW cases allocated 2.3–7.5% less, while
