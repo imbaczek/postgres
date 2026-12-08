@@ -2760,6 +2760,10 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     settings and for diagnostic precedence. See
     `/var/tmp/pg-lisp-p12-show-snapshot.ls9eYS/summary.txt` and
     `/var/tmp/pg-lisp-p12-show-snapshot-interop.mPQ21M/result.log`.
+    The clean tmpfs workflow at `2d055dee43d` passed both client
+    matrices, restart and promotion checks, and all six repeat
+    FREEZE runs wrote zero WAL. See
+    `/var/tmp/pg-lisp-p12-show-local-workflow.XHnWht/`.
     The static SHOW executor can read its shared syntax without
     copying it. The first 24 trios matched exact results. Static
     TimeZone and work_mem each saved about 0.19 MiB per 2,000 rows.
@@ -2774,6 +2778,14 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     3% of the Lisp baseline in the repeat. See
     `/var/tmp/pg-lisp-p12-show-borrowed-ast.nePqS2/summary.txt`
     and `/var/tmp/pg-lisp-p12-show-borrowed-repeat.JMytLZ/summary.txt`.
+    The paired SHOW client fixture passed against the exact
+    commit `b2b6e4b2d06`, including prepared binary results, live
+    settings, SHOW ALL and error precedence. See
+    `/var/tmp/pg-lisp-p12-show-committed-interop.SouNtZ/result.log`.
+    The full clean tmpfs workflow at the same commit passed both
+    client matrices, strict compile, portal and window checks,
+    restart and promotion, and all six zero-WAL repeat FREEZE
+    cases. See `/var/tmp/pg-lisp-p12-show-committed-workflow.nYEaYn/`.
     A REPL probe skipped startup-root capture for names outside the
     startup descriptor index. Nine built-in, custom and missing
     names matched with ambient and explicit roots. TimeZone CPU
@@ -15624,6 +15636,52 @@ bytea added 5.85 and 2.11 MiB. All 15 pairs of Lisp runs matched
 first FREEZE WAL and produced zero repeat FREEZE WAL. The trial
 leaves the default collection settings in place. See
 `/var/tmp/pg-lisp-p14-generation-one-setup-only.swBVKt/summary.txt`.
+Across all 18 indexed samples in the deferred-SIMD run with
+allocation probes disabled, both integer widths first exceeded
+3× the corresponding C run's final peak RSS during INSERT.
+Their median excess at that point was 3.20–4.55 MiB. Indexed
+ASCII127 first crossed the same threshold during DELETE in both
+layouts, with a median excess of 3.38 MiB on alternating deletes
+and 6.54 MiB on middle deletes. All 12 external-value samples
+stayed within the RSS threshold. See
+`/var/tmp/pg-lisp-p14-measurement-overhead.vU31GC/vacuum.jsonl`.
+Ten pairs on `b2b6e4b2d06` sampled resident mappings outside the
+timed phases. Indexed ready RSS was about 62 MiB, with about
+28 MiB in saved-core mappings and 31 MiB in anonymous mappings.
+After INSERT, the indexed cases had 47–49 MiB anonymous and
+79–81 MiB total resident. The indexed ASCII127 middle DELETE
+reached 93.32 MiB at its high-water mark, then measured 72.06 MiB
+at the phase boundary. Alternating DELETE reached 90.21 MiB
+and retained 87.03 MiB at the boundary. All ten Lisp runs passed
+survivor checks and wrote zero repeat FREEZE WAL. See
+`/var/tmp/pg-lisp-p14-resident-maps.7F0gTo/summary.txt`.
+An instrumented repeat sampled process RSS every 2 ms and logged
+GC hook completions. Indexed ASCII127 middle DELETE's sampled
+peak was 91.0 MiB and its last sample was 75.2 MiB. A GC hook
+completed 2.4 ms after the peak sample. The alternating run
+stayed near its 97.4 MiB peak through the phase, with the closest
+hook 39.6 ms before the peak. These runs show different lifetimes
+in the two layouts. Sampling and hooks can change GC timing;
+the instrumented RSS figures are diagnostic. All ten runs passed
+survivor checks and wrote zero repeat FREEZE WAL. See
+`/var/tmp/pg-lisp-p14-gc-rss-timeline.tuaHcG/summary.txt`.
+An offset-only DELETE trial reused a qualification row and a
+64-offset array. The writer collected external pointers from the
+current page and rejected batches used scalar requalification.
+All 2,234 Rove tests passed. A live probe forced rejection and
+verified savepoint rollback and indexed survivors.
+
+The allocation diagnostic saved 5.44–5.51 MiB on the six indexed
+layouts and 1.61–3.36 MiB on the four external-value layouts.
+Across 30 trios with allocation probes disabled, indexed ASCII127
+peak RSS fell 4.55 MiB on middle deletes but rose 5.14 MiB on
+alternating deletes. Those cases reached 3.05× and 3.41× C.
+Int8 saved 1.55–2.56 MiB of peak RSS and int4 added 0.55–0.61 MiB.
+Both widths still missed the RSS target. The two Lisp arms
+matched first FREEZE WAL and produced zero repeat FREEZE WAL.
+The source trial was reverted after the alternating regression.
+See `/var/tmp/pg-lisp-p14-compact-delete-ab.GTAeCr/summary.txt`
+and `/var/tmp/pg-lisp-p14-compact-delete-alloc.VXCDqW/summary.txt`.
 
 An insertion trial recycled the owned old leaf after a successful
 packed rebuild and made the replacement eligible for later recycling.
