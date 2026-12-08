@@ -9289,6 +9289,16 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   so hosted continuous qualification remains unverified. See
   `/var/tmp/pg-lisp-p13-wal-current-local-workflow.O1PoUa/`.
 
+   A fresh detached tmpfs checkout at `5b7a94d5adb` passed strict
+   compilation and the Common Lisp regex suite with the pinned SBCL.
+   Both engines passed all 189 psql 20 client scenarios and 182 psql
+   16 scenarios with seven matching diagnostics. Extended protocol,
+   DML restart, portal lifecycle, window spill and cancellation,
+   transactional catalog, autovacuum, relation-option reload, and
+   spill LZ4 promotion passed. Segmented text, segmented bytea and
+   unsigned int8 VACUUM all wrote zero WAL on repeat FREEZE.
+   See `/var/tmp/pg-lisp-p13-latest-local-workflow.YQL8BP/`.
+
   At commit `6d92928e3f3`, the local tmpfs workflow matched both
   engines for 189 psql 20 scenarios and 182 psql 16 scenarios plus
   seven expected diagnostics. Extended wire, DML restart, portal
@@ -9864,6 +9874,13 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       cursor peaks by 24.2–26.8 MiB. The sweep left the default in
       place. The C ratios use the preceding one-sample-per-group
       census. See `/var/tmp/pg-lisp-p13-gc-interval-ab.c3ypzm/`.
+
+      Each of the six 50,000-row fixtures made 135 packed B-tree leaf
+      splits during population. The statement's retired WAL page pool
+      was active but empty at every split. Reusing the available pool
+      at those call sites would have saved none of the 270 sibling
+      page allocations per fixture. All six client result checks passed.
+      See `/var/tmp/pg-lisp-p13-split-pool-census.JxJoLm/`.
 
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
