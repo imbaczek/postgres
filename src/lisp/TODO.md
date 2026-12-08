@@ -14836,6 +14836,51 @@ FREEZE. Compressed traces, parsers and summaries are under
 `/var/tmp/pg-lisp-p14-write-attribution.96Qhex/` and
 `/var/tmp/pg-lisp-p14-write-offsets.0ZXzhp/`.
 
+The alternating text census found mixed LP_NORMAL and LP_DEAD images
+for all 12,000 TOAST blocks in resident WAL events. Those events used
+42.53 MiB in total. A trial held the validated event bytes until the
+reaper replaced them, with storage reads restoring the exact stamped
+page into private scratch. Both crash cuts, after dead-TID publication
+and after index cleanup before reuse, recovered the sampled image
+byte for byte and verified all 600 surviving rows.
+
+On tmpfs, the 16 MiB trial avoided 63.75 MiB of relation writes on both
+repeated and distinct alternating text. Three fresh C/Lisp pairs per
+workload showed combined FREEZE and CHECKPOINT CPU reductions of
+18.5 and 17.9 ms, with 5.3 and 6.9 MiB more peak RSS and roughly
+24 MiB more allocated. Combined CPU was still 3.11× and 3.07× C.
+The 32 MiB trial avoided another 30 MiB of writes and increased both
+CPU and peak RSS relative to 16 MiB. The distinct text middle-delete
+case and the int4, int8, indexed ASCII and random bytea holdouts
+showed no consistent gain. On the backing device, the 16 MiB trial
+had the same write savings, with combined CPU down 31.8 ms for
+distinct text and up 7.0 ms for repeated text. Both remained above
+3× C. The 12 MiB trial avoided 49 MiB of writes per workload.
+
+A separate reaping trial verified 102 packed page cases byte for byte
+against the existing rebuild, including partial reaping, dirty free
+gaps and source immutability. It checked the surviving tuple extents
+and frozen XIDs before preserving their packed layout. The direct
+path alone did not yield a consistent CPU gain. With 16 MiB retention,
+combined CPU still measured 3.07–3.20× C on the two text workloads.
+The experiments preserved first-FREEZE WAL volumes between Lisp
+arms and wrote zero WAL on repeat FREEZE.
+
+Exact-size vector reuse after the last deferred span retired saved
+about 10.9 MiB of allocation versus retention alone on both
+alternating text workloads. It left 13 MiB of excess allocation
+versus baseline, with combined CPU at 3.42× and 3.26× C. The
+production storage and reaping paths are unchanged.
+
+Replay scripts, diffs and reports are under
+`/var/tmp/pg-lisp-p14-toast-event-census.57w7SC/`,
+`/var/tmp/pg-lisp-p14-retained-toast-recheck.fzHJpy/`,
+`/var/tmp/pg-lisp-p14-retained-toast-budget.pH0ykZ/`,
+`/var/tmp/pg-lisp-p14-retained-toast-holdout.tFXnCN/`,
+`/var/tmp/pg-lisp-p14-retained-toast-frontier.ohq6L7/`,
+`/var/tmp/pg-lisp-p14-retained-packed-frozen.EL5Roa/` and
+`/var/tmp/pg-lisp-p14-retired-event-ab.7e5lIt/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
