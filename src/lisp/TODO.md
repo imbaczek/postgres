@@ -14667,6 +14667,17 @@ and 0.9% higher for middle deletes. All pairs matched WAL volume
 and repeat FREEZE wrote no WAL. Replay and results are under
 `/var/tmp/pg-lisp-p14-rebuild-gc-control.SOLMyQ/`.
 
+Reusing one posting-item buffer per index VACUUM scan preserved
+the rebuilt page bytes in 128 generated cases and passed three
+focused Rove checks. Across 30 tmpfs pairs, alternating deletes
+saved 0.29–0.38 MiB of FREEZE allocation for int4, int8 and ASCII127.
+Middle and external-value cases changed allocation by at most
+0.013 MiB. Combined FREEZE and CHECKPOINT CPU fell 3.8% for
+alternating int8 and rose 3.4–5.5% for both int4 layouts and middle
+int8. Every pair matched FREEZE and CHECKPOINT WAL volume, and
+repeat FREEZE wrote no WAL. The prototype was reverted. Replay and
+results are under `/var/tmp/pg-lisp-p14-posting-item-ab.aUnmBF/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
