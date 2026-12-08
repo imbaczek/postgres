@@ -14471,6 +14471,18 @@ was 114–122 MiB after FREEZE and CHECKPOINT. These measurements
 attribute most of the excess to setup, so tuning the timed VACUUM
 alone cannot bring the indexed fixtures under 3× C peak RSS.
 
+An 18-pair setup experiment used SBCL's existing 8 MiB collection
+interval during fixture insertion and deletion and restored the
+32 MiB interval before FREEZE. Indexed int4, int8 and ASCII127
+cut peak RSS after CHECKPOINT by 16.31, 17.54 and 19.37 MiB,
+with setup CPU increases of 5.30%, 5.73% and 7.90%.
+The three external holdouts lowered setup peak by 15.58–26.68 MiB.
+Their peak after CHECKPOINT changed by −6.29 MiB for repeated
+text, +1.59 MiB for distinct text and −10.49 MiB for random bytea.
+All pairs matched first-pass WAL and emitted zero WAL on repeat
+FREEZE. The default collection interval was not changed.
+See `/var/tmp/pg-lisp-p14-setup-gc-interval-ab.Ms5Omw/`.
+
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
 population allocation samples on alternating external text and
