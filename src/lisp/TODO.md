@@ -14189,6 +14189,40 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
            index publication stays in use. See
            `/var/tmp/pg-lisp-p13-indexed-insert-wal-group-ab.Bu0ORQ/`
            and `/var/tmp/pg-lisp-p13-indexed-insert-wal-fault.cEMSg1/`.
+           A four-row follow-up grouped at most two indexes under the
+           existing writer locks and used per-entry staging when the
+           resident WAL store approached its page limit. In the earlier
+           64-row trial, all four ASCII127 groups had about 14,500 extra
+           read calls and 14,100 extra write calls during setup, or
+           113.53 MiB read and 110.09 MiB written. The headroom gate
+           avoided those I/O increases across 36 same-image pairs.
+           Setup CPU usually fell, but setup allocation savings
+           were at most 0.58 MiB and the narrow cursor RSS was
+           essentially unchanged. See
+           `/var/tmp/pg-lisp-p13-indexed-insert-wal-headroom-ab.89RhwI/`.
+           In 28 follow-up pairs, setup WAL volume matched at 512, 64
+           and 32 resident pages. The 32-page arm formed zero groups.
+           At 64 pages the ASCII127 cursor formed about 350 groups and
+           used 6.05% more setup CPU with unchanged I/O counters.
+           At 512 pages the int4 and int8 cursors used 4.87% and 3.81%
+           less setup CPU. A direct stage fault discarded both private
+           writes; a staged write at the headroom boundary completed
+           before the group stopped. The current per-entry path stays
+           in production. See the report and patch in
+           `/var/tmp/pg-lisp-p13-indexed-insert-wal-pressure-confirmation-ab.sRfJiX/`.
+           Passing the generated rows and preformed tuples directly to
+           the indexed publisher avoided rebuilding lists at each
+           batch. Forty direct comparisons matched encoded keys and
+           uniqueness flags, including NULLs and multi-column keys.
+           All 70 same-image pairs passed exact client checks. The
+           six batched cases allocated 3.04–3.08 MiB less during setup
+           at both memory budgets. The scalar mixed-UTF-8 control was
+           unchanged on allocation. Int4 client peak RSS fell about
+           3.4 MiB and CPU fell 7.79–10.09%. Int8 client peak RSS
+           rose 2.14–2.29 MiB and CPU rose 15.31–16.11%, alongside
+           2.43–2.55 ms more client-phase GC. The ordinary publisher
+           input stays in production. See the report and patch in
+           `/var/tmp/pg-lisp-p13-indexed-parallel-input-ab.9MhS9G/`.
            Direct pinned word reads during B-tree insert validate
            the same line pointers and posting shapes as the portable
            reader. The REPL matched 1,828 plain slot checks and 2,000
