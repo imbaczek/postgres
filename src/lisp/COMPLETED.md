@@ -2944,6 +2944,12 @@ plan invalidation. View definitions require stable attribute identities.
   same Lisp image each passed 1,172 checks and left no cached relation
   streams, CLOG or WAL stream, real XIDs, or virtual readers.
 
+- [x] Align the physical running-xacts fixture with CLOG completion in the
+  publication FIFO. The older callback completed CLOG a second time, and
+  Dissect masked the duplicate terminal status error. The callback now checks
+  durable WAL and committed CLOG. The fixture isolates the FIFO, pending CLOG
+  map and physical failure state.
+
 - [x] Preserve ownership revocation across live reloads. The stream and directory
   proof modules retain their weak revocation tables and mutexes for the lifetime
   of the image. The regression releases each flock, observes its loss, reacquires

@@ -4,6 +4,30 @@ Scope: the Common Lisp PostgreSQL-wire server under `src/lisp/`. See the
 `README.md` in this directory for what the server supports and for the
 storage/concurrency rules.
 
+## Milestone essentials
+
+- **Performance targets.** Aim for at most 3× C PostgreSQL CPU and RSS
+  growth, with 2× as the stretch goal for each. Subtract each engine's own
+  ready RSS from its workload peak using matching measurement boundaries.
+  Report ready RSS, absolute peak RSS and growth in MiB. If C's growth is
+  too small for a stable ratio, compare absolute growth and repeat the run.
+  See [BENCHMARKING.md](BENCHMARKING.md#workload-memory-targets).
+- **Qualify optimizations on the workload.** Measure which phase accounts
+  for the gap. Isolate the change with a paired baseline and trial, then
+  qualify the saved revision against pinned C. Include holdouts that share
+  the mechanism and vary data type, layout or device. Use microbenchmarks to
+  test the mechanism and end-to-end measurements to decide whether it helps.
+- **Prove durability at the relevant boundary.** Exercise the normal entry
+  point and check the invariant at the publication, cancellation or crash
+  boundary under test. After restart, check durable state and SQL results
+  against the expected outcome. Record tmpfs process-crash evidence separately
+  from backing-filesystem evidence.
+- **Own the test workspace.** Before a large run, check free space on the
+  filesystem that will hold its data and caches. Use a private workspace and
+  clean it up on exit after preserving the revision, commands, summaries and
+  useful failure logs. Keep disposable PGDATA and compiler caches out of
+  the archive.
+
 ## Private and semi-public information
 
 Get explicit user approval before committing private or semi-public
@@ -194,38 +218,25 @@ appropriate instead of replacing the native C peer or adding a message relay.
   release it during cleanup. Separate native cases verify the running writer.
 - Verify strict compilation in a fresh Lisp process too. A live image can
   already know a special variable defined by a later module and hide a missing
-  forward declaration. A fresh receiver-shutdown test exposed such a warning
-  even though loading the same saved source into cl-mcp succeeded.
+  forward declaration.
 - An FTYPE declaration alone does not avoid SBCL's warning when an earlier ASDF
   module calls a later DEFSTRUCT accessor. Put a helper in the later module and
   return the needed values through it.
 - Dissect can fault while collecting SBCL mutex-frame locals for an ordinary
   missing-root error. A direct `handler-bind` can expose the original condition;
   the TODO tracks this diagnostic issue.
-- After CLOG completion moved into the publication FIFO, an older physical
-  running-xacts fixture still completed CLOG in its callback. The duplicate
-  terminal status error was hidden by a Dissect fault and leaked fixture state.
-  The callback now checks durable WAL and committed CLOG; the fixture isolates
-  the FIFO, pending CLOG map and physical failure state.
-- A warm test worker can retain orphan fixture XIDs and cached relation streams
-  pointing into deleted legacy PGDATA. A direct REPL `macrolet` reproduction
-  without Rove exposed an ordinary promotion error hidden by Dissect's mutex-frame
-  fault; the intended fresh legacy runner passed 1,159 checks. The leak producer
-  and suite-isolation fix remain unknown. Check for backend and test actors before
-  cleaning up owned fixture state.
+- Check for backend and test actors before cleaning up fixture state. Close
+  fixture-owned relation streams before deleting their PGDATA.
 - Catch background test errors inside `with-open-file` to preserve their log,
   and bind error and trace output as well as standard output to that stream.
 - Rove's failure report can recursively print cyclic owner/domain/quota metadata
   and exhaust the control stack, hiding the original assertion. In an isolated
   verification image, use `*print-circle* t` and bounded `*print-level*` and
-  `*print-length*`. This exposed missing WAL-lock assertions in fixtures. A
-  tracked child process with output captured at launch also preserves errors
-  from test actors whose unhandled conditions terminate the whole image.
+  `*print-length*`. Capture output at child process launch to preserve
+  errors from test actors whose unhandled conditions terminate the image.
 - A fixture that replaces `*wal-lock*` must bind a fresh
   `*wal-temp-cleanup-domain*` too: the domain retains its mutex. Fault wrappers
-  must match the original argument list and count actual attempts. A one-argument
-  wrapper for `abort-query-temp-stream`, which takes a stream and pathname,
-  initially passed through an arity error rather than the intended close fault.
+  must match the original argument list and count actual attempts.
 - A replaceable worker-step function can make an older loop exit safely at an
   iteration boundary. Check that the current thread is the registered worker,
   then use SBCL's synchronous `return-from-thread` before taking admission or
