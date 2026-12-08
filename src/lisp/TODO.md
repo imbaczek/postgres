@@ -3182,6 +3182,26 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    had exceeded them after setup. See
    `/var/tmp/pg-lisp-p12-p13-exact-baseline.jSBcuS/summary.txt`.
 
+   At `a7f9aad6a81`, 81 fresh pairs per image across the same
+   27 cases passed with a fixed 12 MiB GC interval. The image
+   built with deferred SIMD reduced peak RSS by 3.69–7.38 MiB
+   across the matrix. Its peak was 72.81–79.40 MiB, or
+   3.22–4.12× C. Twenty-four groups exceeded the RSS target
+   at readiness and all 27 exceeded it after setup. Seventeen
+   groups met the CPU target in each image. At 12 MiB, the
+   scalar SQL int4 and int8 samples spent about 1.6 ms in GC
+   with either image. The earlier baseline's timed samples
+   for those cases did no GC. See
+   `/var/tmp/pg-lisp-p12-simd-routines.IEBVdU/summary.txt`.
+
+   A follow-up used deferred SIMD images with fixed 16, 24 and
+   32 MiB intervals. All nine routine groups met the CPU target
+   at 16 MiB, five did at 24 MiB, and eight did at 32 MiB.
+   The four narrow integer groups did no timed GC at 16 MiB
+   and spent about 1.9–2.1 ms in GC at 24 MiB. Every routine
+   group exceeded its RSS budget at all three intervals. See
+   `/var/tmp/pg-lisp-simd-gc-holdouts.uzaYP7/summary.txt`.
+
    At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
    cases passed the exact binary checks. Median routine CPU was
    1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
@@ -4639,6 +4659,25 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   See `/var/tmp/pg-lisp-p12-no-tids-cold-paired.iRrqur/`,
   `/var/tmp/pg-lisp-p12-no-tids-cold-recheck.4MroRZ/` and
   `/var/tmp/pg-lisp-p12-rss-mappings.UfagFz/`.
+  Commit `7c111b796c0` keeps the savepoint journal and removes the
+  separate list of per-page insert offsets outside savepoints.
+  At 20,000 rows, 15 pairs saved 295,120–327,856 allocated bytes
+  across int4, int8, ASCII127, mixed-width UTF-8 and bytea127.
+  At 50,000 rows, 25 pairs comparing the exact commits saved
+  786,096–821,328 bytes across the same groups. Population peak
+  RSS changed by −244 to +764 KiB. All live savepoint rollbacks
+  restored the original row set. See
+  `/var/tmp/pg-lisp-p12-insert-offsets.vSr0QB/` and
+  `/var/tmp/pg-lisp-p12-insert-offsets-rss.xDpNUG/summary.txt`.
+  Commit `82e67061b25` skips the expanded environment for terminal
+  fused ProjectSet consumers that request projected values. Thirty-five
+  fresh pairs at 50,000 rows saved 2.37–2.46 MB of allocations and
+  2.16–3.26 MiB of population peak RSS across native int4, int8,
+  ASCII127, UTF-8 and bytea. Median setup CPU fell 0.2–5.6% in those
+  groups. The cast-wrapped int8 and ASCII127 holdouts used the existing
+  path, with median CPU changes of +0.06% and +1.55%. All row and
+  savepoint checks and all 2,231 Rove tests passed. See
+  `/var/tmp/pg-lisp-p12-projectset-final.chWsHa/summary.txt`.
   A statement-dispatch trial read the leading type tag
   directly when present and kept property lookup for
   other field orders. All 55 pairs matched at 50,000 rows.
@@ -10175,6 +10214,27 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      interleaved bytea groups still peaked at 3.035×, 3.034× and
      3.127× C respectively. See
      `/var/tmp/pg-lisp-p13-simd-builder-steady-gc.bWmLq0/`.
+     Fixed 16, 24 and 32 MiB intervals met both targets in four,
+     four and two of twelve groups respectively. At 16 MiB, all
+     twelve met the CPU target and four met the RSS target. See
+     `/var/tmp/pg-lisp-simd-gc-holdouts.uzaYP7/summary.txt`.
+     A 36-trio comparison of exact commits `a7f9aad6a81` and
+     `1e62ba56b76` used deferred SIMD and a fixed 12 MiB interval
+     for both Lisp images. The later commit met both targets in
+     eleven of twelve groups. Across all measured phases, its
+     64 KiB int4 cursor peaked at 3.036× C, about 0.96 MiB above
+     budget. Mixed UTF-8 peak RSS
+     grew 2.75–3.93 MiB and remained within budget. Ordered bytea
+     client CPU rose 14.3–17.6% and remained below 2.37× C. The
+     native-kernel and exact result checks passed. See
+     `/var/tmp/pg-lisp-p13-slim-exact.A5S9AI/summary.txt`.
+     Forty follow-up trios measured GC time across four workloads
+     and both work-memory budgets. Ordered bytea client CPU rose
+     1.00 ms at 64 KiB and 0.76 ms at 4 MiB. The median client GC
+     time delta was zero in both groups. The int4 cursor at 64 KiB
+     peaked at 3.014× C, about 0.36 MiB over budget. All other
+     measured groups met both targets. See
+     `/var/tmp/pg-lisp-p13-exact-gc-attribution.gKCrse/summary.txt`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -14879,6 +14939,17 @@ The strict commit hook and the native scheduler, restart, promotion,
 mandatory freeze, paired reloptions and compressed standby checks
 also passed on that exact revision.
 
+At `a7f9aad6a81`, 30 fresh C/Lisp/Lisp trios compared the
+ordinary and deferred-SIMD images at a fixed 12 MiB GC interval.
+The deferred image lowered peak RSS by 1.59–5.10 MiB across all
+ten groups. The four external-value groups peaked at 0.91–0.96× C.
+The six indexed groups peaked at 3.23–3.47× C and had already
+exceeded their RSS ceilings by 2.20–13.73 MiB before first
+FREEZE. Combined FREEZE and CHECKPOINT CPU was 1.95–3.30× C,
+with seven groups within 3×. The Lisp images wrote identical
+first FREEZE WAL volumes and zero repeat FREEZE WAL. See
+`/var/tmp/pg-lisp-p12-simd-routines.IEBVdU/summary.txt`.
+
 The file and offset traces found no spool writes during alternating
 external-text FREEZE. WAL used 87.5 MiB and relation writes used
 192.1 MiB. All 12,000 TOAST heap blocks were written twice,
@@ -14993,6 +15064,31 @@ inactive on middle-delete text, segmented text, and the indexed
 int4, int8 and ASCII127 controls. All 14 census runs passed survivor
 checks and wrote zero WAL on repeat FREEZE. See
 `/var/tmp/pg-lisp-p14-dense-slab-census.wYWogu/`.
+
+The integrated slab reused zero ranges based on each slot's byte
+offsets. The 24,000-row alternating census skipped 23,952 zero fills
+for both 3,584-byte text and bytea, and 7,320 for 4,096-byte bytea.
+It skipped none for 4,608-byte bytea and five for mixed widths.
+In 18 fresh C/Lisp/Lisp trios, 3,584-byte alternating bytea saved
+13.11–17.97 ms in every combined FREEZE and CHECKPOINT pair,
+bringing the median to 2.98× C. The 4,096-byte case saved 5.26 ms
+at the median with one slower pair. Alternating text and middle-delete
+bytea medians changed by +1.33 and +0.34 ms. The two controls with
+little or no reuse showed 8–9 ms of timing variation. The two
+Lisp arms matched first FREEZE WAL volume and wrote zero WAL on
+every repeat. See `/var/tmp/pg-lisp-p14-slab-shapes-corrected.0buaNF/`
+and `/var/tmp/pg-lisp-p14-slab-shapes-paired.swRyTT/summary.txt`.
+Commit `1e62ba56b76` enabled this path. All 2,231 Rove tests
+passed, along with scheduler, restart, promotion, mandatory freeze,
+paired relation options and spill-backed LZ4 standby recovery.
+Thirty fresh C/Lisp pairs on the ordinary server image passed
+survivor and applicable index checks. Every repeat Lisp FREEZE wrote
+zero WAL. Nine of ten groups met 3× combined FREEZE and CHECKPOINT
+CPU. Alternating external text reached 2.98× C. Alternating indexed
+ASCII127 took 3.045× C, or 0.37 ms above its budget. The six indexed
+groups peaked at 3.66–4.10× C, and setup alone exceeded those peak
+budgets by 14.21–25.90 MiB. The four external-value groups met both
+targets. See `/var/tmp/pg-lisp-p14-slabs-default.oPGtOs/summary.txt`.
 
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
