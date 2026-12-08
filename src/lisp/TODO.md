@@ -14356,6 +14356,28 @@ the result establishes that action capture can share the scan and
 leaves the live overlay's CPU cost open. See
 `/var/tmp/pg-lisp-p14-toast-derived-action-shadow.3VCHAs/`.
 
+The clean-source check accepted all 24,462 alternating candidates.
+Under the storage lock, 375 repeated-text and 390 high-entropy
+samples were identical to the page read directly from the relation
+file. Their replayed successors also matched after stamping. A
+separate capture-only A/B matched WAL volumes in all 12 pairs and
+produced zero repeat WAL. Median FREEZE plus CHECKPOINT CPU moved
+−0.44% for repeated text, −4.81% for high-entropy text, −5.48% for
+random bytea and +4.65% for the indexed int4 control. These small
+samples leave the capture cost uncertain. The trial kept all home
+writes. See `/var/tmp/pg-lisp-p14-toast-physical-predecessor-shadow.cFHxRY/`
+and `/var/tmp/pg-lisp-p14-toast-derived-action-cost-ab.R8FI3J/`.
+
+An intermediate write can be skipped only when applying a durable
+WAL spool and the relation file still contains the authenticated
+predecessor. Keep a complete, independently owned page before any
+scalar write, vector write, or checkpoint settlement can overwrite
+that predecessor. For a successor from a verified durable spool,
+retain a copy of the successor. For a direct write without that
+durability guarantee, keep the reconstructed current page until
+the write succeeds. A failed write must leave the owned image
+available for retry even if it partially overwrote the file.
+
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
 population allocation samples on alternating external text and
