@@ -9619,6 +9619,68 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      already present before fetching or aggregation.
      See `/var/tmp/pg-lisp-p13-posting-cell-client-matrix.cVnhXl/`.
 
+     A follow-up `smaps` census ran one C/Lisp pair each for the int4,
+     int8 and ASCII127 cursors and the interleaved bytea aggregate, with
+     50,000 rows, 64 KiB work_mem and ANALYZE. Before setup, the Lisp
+     process had 51.45 MiB of RSS in the core mapping and 11.84–11.96 MiB
+     in unnamed anonymous mappings. Setup raised the core mapping to
+     58.20 MiB and anonymous RSS to 36.90–48.56 MiB. By the end of the
+     client phase, the core mapping was 58.39–58.64 MiB and total peak
+     RSS was 101.96–110.24 MiB. These mapping totals include private
+     pages in the core mapping. The census separates the persistent
+     image footprint from setup growth and gives both independent
+     measurements for evaluating an image-size or allocation change.
+     See `/var/tmp/pg-lisp-p13-rss-maps.wFyUWw/`.
+
+     Allocation sampling during population on a fresh image found
+     `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
+     of samples for the int4, int8 and interleaved bytea and text cases.
+     For the int4 case, list allocation inside the batched heap insert
+     accounted for 6.1% of all samples. This includes the returned TIDs
+     and offsets collected for page publication. The mixed UTF-8 cursor
+     spent a larger share on string concatenation and UTF-8 encoding.
+     The six profile runs also passed exact client result checks.
+     See `/var/tmp/pg-lisp-p13-current-setup-allocation-profile.ucwzJo/`.
+
+     A heap batch trial counted inserted rows directly and retained
+     per-page offsets only for savepoint undo. Both focused Rove tests
+     and 36 paired Lisp client comparisons passed with separate saved
+     images, six workloads, and 64 KiB and 4 MiB work_mem. Setup
+     allocation fell 0.74–0.77 MiB on the five workloads using the
+     batch path. All twelve client peak RSS medians rose by 0.08–5.38
+     MiB. Client CPU rose by 8.81% and 9.35% for int8 at the two
+     budgets. The ordinary heap publisher stays in place. The report
+     and replayable patch are in
+     `/var/tmp/pg-lisp-p13-heap-batch-offsets-ab.cEa0ur/`.
+
+     A second trial reused the unchanged private leaf from a failed
+     insertion probe when the full B-tree descent reached that same
+     block under the writer lock. Four focused Rove tests passed,
+     including byte-for-byte comparison of routed and ordinary trees.
+     In 36 cold pairs with separate images, setup allocated 1.01–1.06
+     MiB less across all six cases. Client peak RSS changed by −4.57
+     to +0.43 MiB. Int8 client CPU rose by 8.45–10.87%, a similar
+     change to the unrelated heap-offset trial. These CPU results
+     need a same-image control to isolate the source change. See
+     `/var/tmp/pg-lisp-p13-btree-failed-probe-reuse-ab.AiaPIn/`.
+
+     A 24-pair control built the same server revision from the main
+     checkout and a detached tmpfs checkout. Int8 client CPU differed
+     by +1.66% at 64 KiB and −0.56% at 4 MiB. Peak RSS differed by
+     0.55–0.69 MiB across all eight groups. The checkout path alone
+     did not reproduce the int8 slowdown.
+     See `/var/tmp/pg-lisp-p13-image-path-control-ab.OOJOw6/`.
+
+     Sixty same-image pairs isolated the failed-probe reuse and
+     recorded GC CPU. Exact client results passed across all six
+     cases and both memory budgets. Setup allocated 1.00–1.09 MiB
+     less and median peak RSS during the client phase changed by
+     −0.30 to +1.00 MiB. Int8 client CPU still rose 4.92% and
+     7.29%, with a median 1.89 and 1.99 ms more client-phase GC.
+     The trial stays out of production. Its report and replayable
+     patch are in
+     `/var/tmp/pg-lisp-p13-btree-failed-probe-same-image-ab.D4JoAX/`.
+
      A 72-run diagnostic compared maintaining the fixture's primary-key
      index during population with loading the same rows first and
      building an equivalent unique index afterward. Both engines
@@ -9742,6 +9804,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      by −4.9% to +0.8%. This was an attribution trial using identical
      FASLs, with no change to the production loader. See
      `/var/tmp/pg-lisp-p13-simd-client-pairs.HKpCGU/`.
+     Removing the contrib from a production image must preserve the ARE
+     vector probes, mixed-width UTF-8 validation and all native WAL CRC
+     paths. The current qualified references span seven source files.
+     The replay result measures image residency with identical kernels.
+     A production replacement still needs ASDF compile and reload checks.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
