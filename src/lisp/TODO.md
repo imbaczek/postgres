@@ -214,6 +214,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 Persistent routine DDL uses P07 object transactions, dependencies and plan
 invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
+Local routine qualification is complete for the implemented scope. At
+`2dea1287294`, all 27 routine groups met the 3× C median CPU and
+ready-RSS growth targets. One individual int4 CALL sample used 3.07× C
+CPU. The remaining selection and qualification depends on the upstream
+workload referenced as P23.
+
 - [x] Unify native and stored callable resolution around persistent signatures,
   dependency generations and routine catalog metadata. Verify overload and
   replacement rules and expose the registry for P22.
@@ -2369,9 +2375,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 - [ ] Use P23's upstream workload to select record returns, RETURN QUERY,
   catalog helpers and bounded CALL support. Treat procedure transaction
   control as a separate capability.
-   The upstream P23 workload is still needed to select and qualify the
-   remaining forms. Existing routine and client fixtures provide
-   regression coverage for the forms implemented here.
+   The upstream workload and a P23 definition are absent from this TODO.
+   Existing routine and client fixtures cover the implemented forms.
+   Keep this item open until the upstream workload is identified and run.
    A paired probe isolated static PL/pgSQL `RETURN QUERY` with fixed
    `RETURNS TABLE` output. C appends successive results in execution
    order, preserves NULL fields, sets FOUND from the rows appended by
@@ -6779,6 +6785,11 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## P13 — Client protocol and tooling compatibility
 
+Local client qualification passed at `3234294a6bc`. Each engine passed
+189 scenarios with psql 20devel and 182 with psql 16, plus seven matching
+diagnostics with psql 16. The local runs deferred the authentication-timeout
+case. The hosted workflow is present on both pushed branches.
+
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11
   and a pinned psycopg 3 release. Compare actual SQL and wire traces with C
   PostgreSQL and classify unsupported workflows by protocol, SQL, catalog or codec.
@@ -9554,6 +9565,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   both engines (94 psql, 62 psycopg, and five psycopg2).
 - [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
+  Hosted runs for `a1098706b96` started on `sbcl` (48121670747) and
+  `wip/sbcl-before-exec-scan` (48121671430). Keep this item open pending
+  a successful hosted run.
   At `5ea78a8962c`, a clean detached tmpfs checkout passed strict
   compilation, the Lisp regex suite, and both paired client matrices.
   Each engine passed 189 psql 20 cases and 182 psql 16 cases, with
@@ -9562,8 +9576,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   autovacuum, paired reloptions and compressed standby promotion all
   passed. The three segmented and unsigned index cases on each engine
   wrote zero WAL on repeat FREEZE. Logs and reports are under
-  `/var/tmp/pg-lisp-p13-exact-local-workflow.LuOOoS/`. The remote tip
-  still lacks the workflow, so hosted qualification remains open.
+  `/var/tmp/pg-lisp-p13-exact-local-workflow.LuOOoS/`.
 
   A clean tmpfs checkout at `c0067b00998` reran the local workflow
   with compact sort scratch reuse. Strict compilation, Lisp regex,
@@ -9591,8 +9604,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   transactional catalog, autovacuum, paired reloptions reload and
   spill LZ4 promotion passed. Segmented text, segmented bytea and
   unsigned int8 VACUUM all wrote zero WAL on repeat FREEZE.
-  The remote branch at `619f32d5155` still lacked the workflow,
-  so hosted continuous qualification remains unverified. See
+  The remote branch at `619f32d5155` lacked the workflow at that time. See
   `/var/tmp/pg-lisp-p13-wal-current-local-workflow.O1PoUa/`.
 
    A fresh detached tmpfs checkout at `5b7a94d5adb` passed strict
@@ -9618,10 +9630,9 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   Reports are under
   `/var/tmp/pg-lisp-p13-post-return-explain-client-parity.7pbucC/`
   and `/var/tmp/pg-lisp-p13-post-return-explain-workflow.jkZJ8j/`.
-  The current image passed required local parity again. Both engines
+  A subsequent local image passed required parity again. Both engines
   passed 189 scenarios with psql 20devel and 182 scenarios with seven
-  expected diagnostics with psql 16. The tracked workflow is absent
-  from the remote tracking branch, and GitHub did not list a run for it.
+  expected diagnostics with psql 16.
   Logs are under `/var/tmp/pg-lisp-p12-p14-current-client-parity.c2KinP/`.
   The local workflow also passed at `c9a7363d733` from a clean
   pinned-SBCL cache. Both engines passed the same 189 psql 20 cases
@@ -9739,7 +9750,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   182 scenarios with seven expected diagnostics on psql 16.15 and 189
   scenarios on psql 20devel. Startup-timeout authentication was deferred.
   Logs are under `/var/tmp/pg-lisp-p13-canonical-seq-client-matrix.uD3DwH/`.
-  Hosted qualification remains open. Actionlint also passed at local
+  Actionlint also passed at local
   checkpoint `67c60788331`. The hosted WIP branch was still at
   `619f32d5155`, and GitHub reported no runs for either SHA.
   The local source-loaded matrix after procedural transaction control
@@ -9760,7 +9771,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   adapters retrieved and recreated a recursive view and queried both views
   with a bound parameter. The workflow checks the devices used for build,
   cache, and disposable test files before starting. It passed actionlint
-  and awaits a hosted run.
+  before the first hosted run.
   The current index-cache build passed the local client matrix with
   189 successful non-auth scenarios per engine under psql 20devel.
   Under psql 16 it passed 182 scenarios and matched seven expected
@@ -9961,7 +9972,7 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   the latest inet signatures passed all 169 scenarios per engine under
   both psql 16.15 and 20devel with the pinned Python clients. On both
   runs, native Lisp regex matched all 206 output lines and 19 diagnostic
-  lines from C. The hosted workflow run is still pending.
+  lines from C.
   The workflow retains the native regex test log and both client matrix
   summaries as artifacts even when a command fails. Actionlint and a
   shell check confirmed the logging pipelines preserve failure status.
@@ -15111,11 +15122,22 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
 ## P14 — Autovacuum
 
-The full tmpfs matrix at `fc4ad08b7ad` passed 42 C/Lisp pairs
+The latest full disk and tmpfs qualification was at `3234294a6bc`.
+All 20 groups met the 3× C RSS-growth target (0.42–2.16×), and all
+140 Lisp repeats wrote zero WAL. Thirteen groups met the CPU target.
+On disk, alternating external text, indexed int4, indexed int8 and
+indexed ASCII127 missed the target, as did middle-delete indexed int8.
+On tmpfs, alternating external text and indexed ASCII127 missed it.
+Alternating external text used
+3.42× C CPU on disk and 3.28× on tmpfs. The tuning item remains open.
+See `/var/tmp/pg-lisp-p14-hex-device-recheck.nJy6b9/summary.txt`.
+
+An earlier tmpfs matrix at `fc4ad08b7ad` passed 42 C/Lisp pairs
 across seven workloads and two delete layouts. Every repeat Lisp
 FREEZE wrote zero WAL. Median FREEZE plus CHECKPOINT CPU was
 1.86–3.55× C and median peak RSS was 0.88–3.90× C. Four of
-fourteen groups met both targets. The CPU misses were alternating
+fourteen groups met both targets under the historical absolute peak RSS
+metric. The CPU misses were alternating
 indexed ASCII127 (3.55×), external text (3.40×), and indexed int8
 (3.17×). The middle-delete variants of those workloads met the
 CPU target. See
