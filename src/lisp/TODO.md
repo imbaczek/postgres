@@ -3202,6 +3202,15 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    group exceeded its RSS budget at all three intervals. See
    `/var/tmp/pg-lisp-simd-gc-holdouts.uzaYP7/summary.txt`.
 
+   At `bc76d2cc4d0`, 81 fresh pairs per interval checked all 27
+   routine groups using deferred SIMD. At 16 MiB, median CPU was
+   1.53–2.66× C and peak RSS was 3.31–4.37× C. At 32 MiB,
+   CPU was 1.70–2.73× C and peak was 3.36–5.26× C. Both
+   intervals met the CPU target in every group. At each interval,
+   24 groups were over the RSS budget at readiness and all 27
+   were over after setup. See
+   `/var/tmp/pg-lisp-p12-routine-current.ucJ6bt/summary.txt`.
+
    At `f563f1700ba`, all 66 fresh tmpfs pairs across 22 routine
    cases passed the exact binary checks. Median routine CPU was
    1.73–2.83× C. Peak RSS was 76.6–96.7 MiB, or 3.48–4.95× C.
@@ -4006,6 +4015,12 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   0.48–0.57 MiB, and peak RSS by 0.59–0.71 MiB. Median routine
   CPU changed by −0.7% to +2.6%, with identical query results.
   Evidence is under `/var/tmp/pg-lisp-p12-swank-resident.W1ulTq/`.
+  A saved-image trial compiled the deferred-SIMD server at debug
+  level zero. The core shrank by 5.84 MiB. Across six fresh pairs,
+  ready peak RSS fell by a median 492 KiB, almost entirely in the
+  core mapping. The basic scalar, UTF-8 and regex results matched.
+  The saved-image compiler policy stayed unchanged. See
+  `/var/tmp/pg-lisp-saved-image-debug-residency.0vxAr3/summary.txt`.
   A population profile isolated INSERT SELECT on 20,000 int4,
   int8, ASCII127, bytea127 and INET rows. It allocated 243–269 MiB
   and raised peak RSS by 29.5–35.5 MiB. WAL-buffer page copies and
@@ -10235,6 +10250,35 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      peaked at 3.014× C, about 0.36 MiB over budget. All other
      measured groups met both targets. See
      `/var/tmp/pg-lisp-p13-exact-gc-attribution.gKCrse/summary.txt`.
+     Commit `bc76d2cc4d0` staged indexed INSERT entries in the
+     publisher's format and saved 1.48–1.54 MiB of setup
+     allocations across 60 fresh trios.
+     Median setup CPU changed by −2.77% to +2.24%, and peak RSS
+     changed by −1.16 to +0.46 MiB. The 64 KiB int4 cursor still
+     peaked at 3.026× C. The other eleven groups met both targets.
+     Native kernel and exact result checks passed. See
+     `/var/tmp/pg-lisp-p13-indexed-batch.w2FT55/summary.txt`.
+     Reusing the terminal output vector for ordinary projections
+     saved 2.24–2.38 MiB of setup allocations across 60 fresh
+     trios. The int4 cursor peak grew 2.04 and 2.46 MiB at 64 KiB
+     and 4 MiB. Ordered bytea client CPU reached 3.26× and 3.20× C,
+     with 3.61 and 4.13 ms more client GC time in the paired medians.
+     Exact results passed and the trial was reverted. See
+     `/var/tmp/pg-lisp-p13-borrow-generated-projection.XjSpjt/summary.txt`.
+     Reusing the indexed publisher's prepared list for tuple storage
+     saved 0.71–0.86 MiB of setup allocation in each of 12 groups
+     (36 fresh trios). The ordered bytea cursor at 64 KiB reached
+     3.17× C client CPU and used 2.84 ms more client GC CPU. Exact
+     results, paired DML restart and TOAST checks passed. The trial
+     was reverted. See
+     `/var/tmp/pg-lisp-p13-indexed-tuple-spine.Rkkgew/summary.txt`.
+     Local workflow qualification with batched B-tree root metadata
+     passed all 189 client scenarios on psql 20 and all 182 scenarios
+     plus seven expected diagnostics on psql 16. Defaults and CHECK
+     constraints, DML restart, portal lifecycle, window spill and
+     cancellation, transactional catalog, freeze scheduling, reloptions,
+     and LZ4 standby restart and promotion also passed. Logs are in
+     `/var/tmp/pg-lisp-p13-indexed-route-local-workflow.fhOCgM/`.
      Two follow-ups paired six 50,000-row workloads with fresh C.
      Replay with a 16 MiB collection interval during population reduced
      peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
@@ -15089,6 +15133,59 @@ ASCII127 took 3.045× C, or 0.37 ms above its budget. The six indexed
 groups peaked at 3.66–4.10× C, and setup alone exceeded those peak
 budgets by 14.21–25.90 MiB. The four external-value groups met both
 targets. See `/var/tmp/pg-lisp-p14-slabs-default.oPGtOs/summary.txt`.
+
+A visibility trial cleared the page's all-visible state as soon as
+an indexed dead slot was recorded. All 50 fresh C/Lisp/Lisp trios
+passed survivor and index checks and matched Lisp first-pass WAL.
+Repeat Lisp FREEZE wrote zero WAL. Combined CPU fell 5.3% on
+alternating indexed ASCII127 and rose 6.9% on middle-delete ASCII127
+and 9.7% on alternating external text. The trial was reverted.
+See `/var/tmp/pg-lisp-p14-visibility-cutoff.saVeiD/summary.txt`.
+
+Commit `29f2bc12597` cached the indexed-insert route's metapage
+root block and level under the writer lock. For 12,000 rows,
+metapage reads from routed inserts fell from 20,331 and 19,882
+to 576 for the int4
+and int8 multi-index cases, and from 12,000 to 192 for indexed
+ASCII127. In 30 fresh C/Lisp/Lisp trios, setup allocation fell
+12.46–12.47 MiB for int4 and int8 and 6.52 MiB for indexed
+ASCII127. Setup CPU fell 8.4–12.1% and setup peak RSS fell
+0.04–0.99 MiB across those six indexed groups. Both int8 layouts
+collected during the trial's FREEZE instead of during setup DELETE.
+Their combined CPU rose 17.7% and 18.5%. Survivor, index,
+first-pass WAL parity and zero-WAL repeat checks passed.
+The physical TOAST fixtures, paired DML restart, and unique-index
+and UPDATE concurrency checks also passed. See
+`/var/tmp/pg-lisp-p14-btree-batch-root-counts.EvIqVp/`,
+`/var/tmp/pg-lisp-p14-btree-batch-root-retry.keOCYi/summary.txt`
+and `/var/tmp/pg-lisp-p14-btree-batch-root-functional.DD7Y70/`.
+In 36 client holdout trios using the 12 MiB deferred-SIMD images,
+setup allocation changed by less than 0.05 MiB across all groups.
+All client CPU medians stayed below 3× C. The baseline and trial
+missed the RSS target in two and three groups respectively. The
+trial misses were 0.11–0.66 MiB. See
+`/var/tmp/pg-lisp-p13-btree-batch-root.fr2P1U/summary.txt`.
+A further 30 VACUUM trios kept the deferred-SIMD images at
+a fixed 12 MiB GC interval. Across the six indexed groups,
+setup allocation fell 6.46–12.43 MiB and setup CPU fell
+8.4–11.9%. Combined CPU fell 14.0% on alternating int8 and
+rose 0.3% on middle-delete int8. Both were within 3× C.
+Alternating external text and indexed ASCII127 exceeded
+the combined CPU target at 3.06× and 3.22×. The indexed
+RSS ratios were 3.09–3.62× C. All correctness and repeat
+WAL checks passed. See
+`/var/tmp/pg-lisp-p14-btree-batch-root-steady.3QzFQB/summary.txt`.
+
+A shared 14 MiB deferred-SIMD image from `29f2bc12597` met the
+CPU target in all 27 routine groups and all 12 client groups. All
+routine groups exceeded the RSS target (3.42–4.23× C) and six
+client groups met both targets. In 30 VACUUM pairs, four external
+groups met the RSS target and all six indexed groups exceeded it
+(3.04–3.40× C). Combined CPU exceeded 3× C for alternating
+indexed ASCII127, indexed int8, and external text (3.25–3.33×).
+Repeat Lisp FREEZE wrote no WAL. See
+`/var/tmp/pg-lisp-common-gc14.HZaE4D/routine-client-summary.txt` and
+`/var/tmp/pg-lisp-common-gc14.HZaE4D/vacuum-summary.txt`.
 
 Checking the relation checksum mode once per page run removed the
 extent lookup and no-op calls on unqualified writes. Qualified
