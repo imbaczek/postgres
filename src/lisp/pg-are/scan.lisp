@@ -1269,7 +1269,19 @@ mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS
                  (or (null max) (and (integerp max) (<= min max 64)))
                  (or (not has-cap)
                      (and (<= min 1)
-                          (or (eql max 1) (null max))
+                          (or (and (eql max 1)
+                                   ;; Lazy optional repeats of an always-empty capturing body
+                                   ;; still participate in PostgreSQL ARE dissection, whereas
+                                   ;; the VM's skip-first branch leaves them unmatched.
+                                   (not (and (zerop min)
+                                             (eq pref :shorter)
+                                             (eql (are-nfa-fixed-width body) 0))))
+                              ;; Multi-iteration repeats containing captures must have a
+                              ;; positive fixed body width; otherwise local DFS can pick a
+                              ;; different iteration partition than ARE dissection.
+                              (and (null max)
+                                   (let ((w (are-nfa-fixed-width body)))
+                                     (and w (plusp w)))))
                           (direct-vm-unconditional-captures-p body)))
                  (direct-vm-eligible-p body)))))
        (otherwise nil)))))

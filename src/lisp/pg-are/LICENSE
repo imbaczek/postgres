@@ -1,5 +1,8 @@
-PostgreSQL Database Management System
-(also known as Postgres, formerly known as Postgres95)
+cl-pg-are
+
+This standalone library is distributed under the PostgreSQL License below.
+Portions adapted from PostgreSQL's regular expression engine also carry
+the Henry Spencer and Tcl notices and terms reproduced in are.lisp.
 
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 

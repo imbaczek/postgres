@@ -972,7 +972,8 @@ The second value is true when the rewrite removes every reference."
                                              target source width shorter existence-only budget poll depth)
   "Explore the accepting endpoints of each variable-width unit."
   (declare (type are-backref program) (type simple-string text)
-           (type fixnum capture-start capture-end target source width)
+           (type fixnum capture-start capture-end target source width depth)
+           (type (simple-array fixnum (1)) budget)
            (optimize (speed 3)))
   (let* ((stage (first stages))
          (prefix (are-backref-stage-unit-prefix stage))
@@ -1028,6 +1029,7 @@ The second value is true when the rewrite removes every reference."
                  (let ((end (are-backref-follow-stages program (rest stages) text
                                                        capture-start capture-end position
                                                        shorter existence-only budget poll depth)))
+                   (declare (type (or null fixnum) end))
                    (when end
                      ;; No other partition of these units can improve this endpoint.
                      (when (or existence-only (= end (if shorter target text-end)))
@@ -1043,6 +1045,7 @@ The second value is true when the rewrite removes every reference."
                                                               fold budget poll))
                             (let ((reference-end (the fixnum (+ reference-start width))))
                               (flet ((next-unit (unit-end)
+                                       (declare (type fixnum unit-end))
                                        (when (> unit-end position)
                                          ;; Bound stack use across all variable stages.
                                          (when (> (+ depth unit-depth) 128)
@@ -2542,6 +2545,7 @@ The second value is true when the rewrite removes every reference."
                                 shorter fold existence budget poll &optional required-end ordered-splits)
   "Return the best final endpoint and first-capture offsets for this suffix."
   (declare (type simple-string text) (type fixnum position)
+           (type (or null fixnum) required-end)
            (type (simple-array fixnum (*)) starts ends split-starts split-ends)
            (type (simple-array fixnum (1)) budget) (type (or null function) poll)
            (optimize (speed 3)))
@@ -2561,7 +2565,9 @@ The second value is true when the rewrite removes every reference."
          (best nil)
          (best-start 0)
          (best-end 0))
+    (declare (type (or null fixnum) best) (type fixnum best-start best-end))
     (flet ((try (end &optional (participates t) preserve-tie)
+             (declare (type fixnum end))
              (when (and required-end (> end required-end)) (return-from try nil))
              (when (or capture nested)
                (let* ((width (are-capture-sequence-step-last-width step))
@@ -2591,12 +2597,13 @@ The second value is true when the rewrite removes every reference."
              (multiple-value-bind (final start finish)
                  (are-capture-sequence-at remaining text end starts ends split-starts split-ends
                                           shorter fold existence budget poll required-end ordered-splits)
+               (declare (type (or null fixnum) final start finish))
                (when final
                  (when existence
                    (return-from are-capture-sequence-at (values final start finish)))
                  (when (or (are-backref-better-end-p final best shorter)
                            (and (= final best) (not local-shorter) (not preserve-tie)))
-                   (setf best final best-start start best-end finish))))))
+                   (setf best final best-start (the fixnum start) best-end (the fixnum finish)))))))
       (declare (dynamic-extent #'try))
       (cond
         ((and (are-capture-sequence-step-repeat-steps step)
@@ -2678,7 +2685,7 @@ The second value is true when the rewrite removes every reference."
              (when final
                (when existence (return-from are-capture-sequence-at (values final first last)))
                (when (are-backref-better-end-p final best shorter)
-                 (setf best final best-start first best-end last))))))
+                 (setf best final best-start (the fixnum first) best-end (the fixnum last)))))))
         ((eq (are-capture-sequence-step-optional step) :group)
          (flet ((match-branch (branch)
                   (are-backref-tick budget poll)
@@ -2738,7 +2745,7 @@ The second value is true when the rewrite removes every reference."
                           for target of-type fixnum downfrom end by width
                           do (try target))))
                  (t
-                  (loop for copies from 0
+                  (loop for copies of-type fixnum from 0
                         for target of-type fixnum = position then (+ target width)
                         do (when (>= copies minimum) (try target))
                         until (or (eql copies maximum)
@@ -2753,6 +2760,7 @@ The second value is true when the rewrite removes every reference."
          (let ((program (are-capture-sequence-step-program step))
                (width (are-capture-sequence-step-width step)))
            (flet ((try-iteration (end)
+                    (declare (type fixnum end))
                     (try end (or (> end position)
                                  (and (are-capture-sequence-step-iteration-suffixes step)
                                       (not (are-capture-sequence-step-iteration-shorter step))
@@ -2804,6 +2812,7 @@ The second value is true when the rewrite removes every reference."
                 (are-backref-scan-context
                  program (are-capture-sequence-step-width step) text position budget poll
                  (lambda (end)
+                   (declare (type fixnum end))
                    (when (or (not optional) prefer-empty (> end position))
                      (try end)))
                  limit))))

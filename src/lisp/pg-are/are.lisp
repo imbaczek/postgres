@@ -956,6 +956,18 @@ The third value is a diagnostic if the prefix is invalid."
 (defconstant +are-non-space+ #x80000005)
 (defconstant +are-word+ #x80000006)
 (defconstant +are-non-word+ #x80000007)
+(defconstant +are-never+ #x80000008)
+
+(declaim (inline are-escape-atom))
+(defun are-escape-atom (code)
+  "Convert a decoded character escape CODE to an atom value.
+Literal codes outside SBCL's character range (>= CHAR-CODE-LIMIT) can never
+match any character and would collide with packed atom tag bits (bits 28-30),
+so map them to the consuming non-matching atom +ARE-NEVER+."
+  (declare (type (unsigned-byte 32) code))
+  (if (and (>= code char-code-limit) (< code +are-dot+))
+      +are-never+
+      code))
 
 (defun are-hex-escape (pattern start minimum maximum)
   "Read the hexadecimal form of an ARE character escape."
@@ -1510,7 +1522,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
                                                (are-character-escape pattern index syntax capture-count)
                                              (unless code (return-from are-fixed-compile nil))
                                              (setf index end)
-                                             code))
+                                             (are-escape-atom code)))
                                           (#\$
                                            (unless (and (not in-group)
                                                         (= (are-skip-regex-comments pattern index syntax expanded) last))
@@ -1583,6 +1595,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
     ((#.+are-word+ #.+are-non-word+)
      (let ((word (or (<= 48 code 57) (<= 65 code 90) (<= 97 code 122) (= code 95))))
        (if (= atom +are-word+) word (not word))))
+    (#.+are-never+ nil)
     (otherwise
      (cond ((logbitp 30 atom) (are-fixed-bracket-p atom code))
            ((logbitp 29 atom) (are-fixed-posix-class-p atom code))
