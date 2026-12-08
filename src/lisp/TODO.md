@@ -14094,6 +14094,23 @@ lowered peak RSS by 11.7–17.5 MiB, while middle-delete vacuum plus
 checkpoint CPU rose 19.9% and 19.0% respectively. The server default
 stays at 32 MiB. See `/var/tmp/pg-lisp-p14-gc-interval-ab.i7Um16/`.
 
+A TOAST chunk trial passed a displaced octet vector to the existing
+tuple encoder. It matched 11,976 tuple encodings covering every chunk
+length. In 36 live pairs, population allocated about 40 MiB less
+for external text and 80 MiB less for both bytea workloads. Setup peak
+RSS rose 7.0–22.3 MiB in all six external groups, and cumulative peak
+RSS rose in five. The trials matched first-pass WAL volume and wrote
+zero WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-toast-chunk-view-ab.xAVzn7/`.
+
+A separate census tried giving single-row TOAST heap extensions first
+use of retired WAL buffers. At 6,000 input rows it reused 2,796 buffers
+for external text and 5,231 for random bytea in each layout. WAL page
+copies incurred exactly as many additional fresh allocations as heap
+extensions saved. All eight pairs passed data and index checks and
+matched first-pass WAL. See
+`/var/tmp/pg-lisp-p14-toast-extension-census.wDjrTt/`.
+
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,
 by 1.1–3.3 MiB on indexed ASCII127 and by 1.3–3.6 MiB on network.
