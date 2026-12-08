@@ -9277,6 +9277,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
   both engines (94 psql, 62 psycopg, and five psycopg2).
 - [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
+  At `5ea78a8962c`, a clean detached tmpfs checkout passed strict
+  compilation, the Lisp regex suite, and both paired client matrices.
+  Each engine passed 189 psql 20 cases and 182 psql 16 cases, with
+  seven matching psql 16 diagnostics. Extended protocol, DML restart,
+  portal lifecycle, 325 window differential cases, catalog recovery,
+  autovacuum, paired reloptions and compressed standby promotion all
+  passed. The three segmented and unsigned index cases on each engine
+  wrote zero WAL on repeat FREEZE. Logs and reports are under
+  `/var/tmp/pg-lisp-p13-exact-local-workflow.LuOOoS/`. The remote tip
+  still lacks the workflow, so hosted qualification remains open.
+
   A clean detached tmpfs checkout at `7bcdca655ed` passed strict
   compilation and the local workflow after WAL apply batching and
   compact preflight reuse. Both engines passed 189 psql 20 cases
