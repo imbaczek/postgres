@@ -24,20 +24,32 @@
   (and (plusp count)
        (<= +size-of-page-header+ lower (+ lower count) +blcksz+)))
 
-(defun wal-restore-heap-image-gap (page payload start end lower count)
-  "Restore an omitted gap into PAGE from a disjoint, bounded payload span."
-  (declare (type (simple-array (unsigned-byte 8) (*)) page payload))
+(declaim (inline wal-restore-heap-image-gap-at))
+
+(defun wal-restore-heap-image-gap-at (page destination payload start end lower count zero-gap-p)
+  "Restore an encoded gap image at DESTINATION in a private page buffer or slab.
+ZERO-GAP-P asserts that the destination range already contains only zeros."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page payload)
+           (type fixnum destination start end lower count))
   (let ((upper (+ lower count)))
-    (unless (and (= (length page) +blcksz+)
+    (unless (and (<= 0 destination (+ destination +blcksz+) (length page))
                  (not (eq page payload))
                  (<= 0 start end (length payload))
                  (wal-compact-gap-fits-page-p lower count)
                  (= (- end start) (- +blcksz+ count)))
       (error "invalid WAL heap image gap"))
-    (replace page payload :end1 lower :start2 start :end2 (+ start lower))
-    (fill page 0 :start lower :end upper)
-    (replace page payload :start1 upper :start2 (+ start lower) :end2 end)
+    (replace page payload :start1 destination :start2 start :end2 (+ start lower))
+    (unless zero-gap-p
+      (fill page 0 :start (+ destination lower) :end (+ destination upper)))
+    (replace page payload :start1 (+ destination upper) :start2 (+ start lower) :end2 end)
     page))
+
+(defun wal-restore-heap-image-gap (page payload start end lower count)
+  "Restore an omitted gap into PAGE from a disjoint, bounded payload span."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page payload))
+  (unless (= (length page) +blcksz+)
+    (error "invalid WAL heap image gap"))
+  (wal-restore-heap-image-gap-at page 0 payload start end lower count nil))
 
 (defun wal-page-identity-crc-seed (table relfilenode block fork include-fork-p)
   "Apply the little-endian location prefix and return the uninverted CRC."
@@ -122,10 +134,15 @@ replace the recurrence over each omitted zero byte."
 
 (declaim (inline wal-split-encoded-gap-p))
 
-(defun wal-split-encoded-gap-p (gap)
-  (and *wal-split-gap-transitions*
-       (<= 1024 gap (1- +wal-encoded-gap-crc-minimum+))
+(declaim (inline wal-medium-encoded-gap-p))
+
+(defun wal-medium-encoded-gap-p (gap)
+  "Recognize aligned compact gaps in the medium-size range."
+  (and (<= 1024 gap (1- +wal-encoded-gap-crc-minimum+))
        (zerop (logand gap 3))))
+
+(defun wal-split-encoded-gap-p (gap)
+  (and *wal-split-gap-transitions* (wal-medium-encoded-gap-p gap)))
 
 (declaim (inline wal-apply-gap-transition))
 (defun wal-apply-gap-transition (transform crc)

@@ -2196,14 +2196,60 @@ VISITOR must consume the record bytes before returning because storage can be re
           while (and (= node next-node) (eq fork next-fork) (= next-block (+ block index)))
           count t)))
 
-(defun wal-write-primary-page-span-run (slab page event spans count)
+(defun wal-medium-gap-run-p (spans count)
+  "Use matching endpoint gaps to select full runs likely to reuse ranges.
+Each slot's actual range still determines whether it can skip zeroing."
+  (when (= count +wal-page-write-run-limit+)
+    (let* ((first (first spans))
+           (last (nth (1- count) spans))
+           (gap (sixth first)))
+      (and gap (wal-medium-encoded-gap-p gap)
+           (eql gap (sixth last))
+           (eql (fifth first) (fifth last))))))
+
+(defun wal-maintenance-run-gap-ranges (scratch spans count)
+  "Use zero-range facts only within the scan that owns the write slab."
+  (when scratch
+    (let ((ranges (cdr scratch)))
+      (cond ((and *smgr-deferred-write-owner* (wal-medium-gap-run-p spans count))
+             (or ranges
+                 (setf (cdr scratch)
+                       (make-array +wal-page-write-run-limit+ :element-type '(unsigned-byte 32)
+                                                              :initial-element 0))))
+            (ranges (fill ranges 0) nil)))))
+
+(declaim (inline wal-fill-primary-page-span-run))
+
+(defun wal-fill-primary-page-span-run (slab page event spans count gap-ranges)
+  "Fill the private write slab and track its known zero ranges when supplied.
+Zero means unknown. Other entries pack the lower and upper byte offsets."
+  (declare (type (or null (simple-array (unsigned-byte 32) (*))) gap-ranges))
   (loop for span in spans
+        for (nil nil nil offset lower gap compressed-end) = span
         for index below count
         for destination = (* index +blcksz+)
-        do (if (or (sixth span) (seventh span))
-               (replace slab (wal-restore-primary-page-span page event span) :start1 destination)
-               (let ((offset (fourth span)))
-                 (replace slab event :start1 destination :start2 offset :end2 (+ offset +blcksz+)))))
+        for previous = (when gap-ranges (aref gap-ranges index))
+        do (when gap-ranges
+             ;; Invalidate before any operation that could partially change the slot.
+             (setf (aref gap-ranges index) 0))
+           (cond ((and gap-ranges gap (wal-medium-encoded-gap-p gap))
+                  (let* ((upper (+ lower gap))
+                         (range (logior lower (ash upper (integer-length +blcksz+)))))
+                    (wal-restore-heap-image-gap-at slab destination event offset
+                                                   (+ offset (- +blcksz+ gap)) lower gap
+                                                   (= previous range))
+                    (setf (aref gap-ranges index) range)))
+                 ((or gap compressed-end)
+                  (replace slab (wal-restore-primary-page-span page event span) :start1 destination))
+                 (t
+                  (replace slab event :start1 destination :start2 offset
+                                      :end2 (+ offset +blcksz+))))))
+
+(defun wal-write-primary-page-span-run (slab page event spans count &optional gap-ranges)
+  ;; The literal NIL lets the ordinary fill specialize away range tracking.
+  (if gap-ranges
+      (wal-fill-primary-page-span-run slab page event spans count gap-ranges)
+      (wal-fill-primary-page-span-run slab page event spans count nil))
   (destructuring-bind (node block fork &rest fields) (first spans)
     (declare (ignore fields))
     (smgr-write-page-run node block fork slab count)))
@@ -2255,7 +2301,7 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
             (setf (wal-dirty-reference-recyclable-p reference) nil)))))))
 
 (defvar *wal-maintenance-page-write-scratch* nil
-  "Optional scan-owned slot for lazily allocating a reusable page-write slab.")
+  "Optional scan-owned (SLAB . ZERO-RANGES) pair, allocated lazily.")
 
 (defvar *wal-maintenance-batched-page-spool* nil
   "Exact maintenance spool allowed to use the scan's page-write slab.")
@@ -2321,8 +2367,11 @@ The explicit batching flag retains its existing short-run and deferral policy."
                                       (setf slab (make-array (* +wal-page-write-run-limit+ +blcksz+)
                                                              :element-type '(unsigned-byte 8)))
                                       (when maintenance-scratch
-                                        (setf (car maintenance-scratch) slab)))
-                                    (wal-write-primary-page-span-run slab page event pending count))))
+                                        (setf (car maintenance-scratch) slab
+                                              (cdr maintenance-scratch) nil)))
+                                    (wal-write-primary-page-span-run
+                                     slab page event pending count
+                                     (wal-maintenance-run-gap-ranges maintenance-scratch pending count)))))
                             (destructuring-bind (relfilenode block fork &rest fields) (first pending)
                               (declare (ignore fields))
                               (smgr-write relfilenode block
