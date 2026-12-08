@@ -68,16 +68,15 @@
   (let ((checksum (logand crc #xffff)))
     (if (<= checksum 3) (+ checksum 4) checksum)))
 
-(defun make-wal-encoded-gap-crc-transforms (table)
-  "Expand zero-byte CRC transitions for large, word-aligned gaps.
+(defun make-wal-gap-transitions (table first-gap step count)
+  "Build CRC transitions for FIRST-GAP + INDEX * STEP omitted zero bytes.
 A transition is linear in its raw CRC state, so four byte lookups and XORs
 replace the recurrence over each omitted zero byte."
   (let ((basis (make-array 32 :element-type '(unsigned-byte 32)))
-        (transforms (make-array (1+ (floor (- +blcksz+ +size-of-page-header+
-                                              +wal-encoded-gap-crc-minimum+) 4)))))
+        (transforms (make-array count)))
     (dotimes (bit 32)
       (setf (aref basis bit)
-            (wal-crc32-advance-zeros (ash 1 bit) table +wal-encoded-gap-crc-minimum+)))
+            (wal-crc32-advance-zeros (ash 1 bit) table first-gap)))
     (dotimes (index (length transforms) transforms)
       (let ((transform (make-array 1024 :element-type '(unsigned-byte 32) :initial-element 0)))
         (dotimes (byte 4)
@@ -90,11 +89,14 @@ replace the recurrence over each omitted zero byte."
                         (logxor state (aref transform (+ base value)))))))))
         (setf (svref transforms index) transform))
       (dotimes (bit 32)
-        (setf (aref basis bit) (wal-crc32-advance-zeros (aref basis bit) table 4))))))
+        (setf (aref basis bit) (wal-crc32-advance-zeros (aref basis bit) table step))))))
 
 (defparameter *wal-encoded-gap-crc*
   (let ((table (make-wal-crc32-table)))
-    (cons table (make-wal-encoded-gap-crc-transforms table)))
+    (cons table (make-wal-gap-transitions
+                 table +wal-encoded-gap-crc-minimum+ 4
+                 (1+ (floor (- +blcksz+ +size-of-page-header+
+                               +wal-encoded-gap-crc-minimum+) 4)))))
   "The captured canonical CRC table and the zero-gap transforms derived from it.")
 
 (defun wal-encoded-gap-crc-table ()
@@ -110,29 +112,66 @@ replace the recurrence over each omitted zero byte."
   (and (<= +wal-encoded-gap-crc-minimum+ gap (- +blcksz+ +size-of-page-header+))
        (zerop (logand gap 3))))
 
+(defun make-wal-split-gap-transitions ()
+  (let ((table (car *wal-encoded-gap-crc*)))
+    (cons (make-wal-gap-transitions table 0 4 64)
+          (make-wal-gap-transitions table 0 256 (ceiling +wal-encoded-gap-crc-minimum+ 256)))))
+
+(defparameter *wal-split-gap-transitions* (make-wal-split-gap-transitions)
+  "Canonical CRC32C zero-byte transitions for medium WAL page gaps.")
+
+(declaim (inline wal-split-encoded-gap-p))
+
+(defun wal-split-encoded-gap-p (gap)
+  (and *wal-split-gap-transitions*
+       (<= 1024 gap (1- +wal-encoded-gap-crc-minimum+))
+       (zerop (logand gap 3))))
+
+(declaim (inline wal-apply-gap-transition))
+(defun wal-apply-gap-transition (transform crc)
+  (declare (type (simple-array (unsigned-byte 32) (1024)) transform)
+           (type (unsigned-byte 32) crc))
+  (logxor (aref transform (ldb (byte 8 0) crc))
+          (aref transform (+ 256 (ldb (byte 8 8) crc)))
+          (aref transform (+ 512 (ldb (byte 8 16) crc)))
+          (aref transform (+ 768 (ldb (byte 8 24) crc)))))
+
+(defun wal-advance-split-gap (crc gap)
+  "Compose the zero-byte transitions for 256*q + 4*r using two small tables."
+  (declare (type (unsigned-byte 32) crc)
+           (type fixnum gap)
+           (optimize (speed 3)))
+  (wal-apply-gap-transition
+   (svref (cdr *wal-split-gap-transitions*) (ash gap -8))
+   (wal-apply-gap-transition (svref (car *wal-split-gap-transitions*) (ldb (byte 6 2) gap)) crc)))
+
 (defun wal-encoded-gap-checksum (payload start end lower gap relfilenode block table)
-  "Checksum a compact main-fork image without restoring its long zero gap."
+  "Checksum a compact main-fork image with its omitted bytes treated as zeros.
+TABLE must match the canonical CRC32C table and GAP must be eligible for encoded validation."
   (declare (type (simple-array (unsigned-byte 8) (*)) payload)
            (type (simple-array (unsigned-byte 32) (256)) table)
            (type fixnum start end lower gap))
   (let* ((seed (wal-page-identity-crc-seed table relfilenode block :main nil))
          (checksum-start (+ start +pd-checksum-off+))
+         (after-checksum (+ checksum-start 2))
          (suffix (+ start lower))
          (crc (logxor #xffffffff (%wal-crc32-octets payload start checksum-start table seed)))
+         (prefix-seed (wal-crc32-advance-zeros crc table 2))
+         ;; Wider headers retain more item identifiers. Use the same native
+         ;; range checksum as the suffix once it amortizes dispatch.
          (prefix-crc (logxor #xffffffff
-                             (%wal-crc32-octets payload (+ checksum-start 2) suffix table
-                                                (wal-crc32-advance-zeros crc table 2))))
-         (transform (svref (cdr *wal-encoded-gap-crc*)
-                           (ash (- gap +wal-encoded-gap-crc-minimum+) -2))))
-    (declare (type (unsigned-byte 32) prefix-crc)
-             (type (simple-array (unsigned-byte 32) (1024)) transform))
+                             (if (>= (- suffix after-checksum) 32)
+                                 (wal-crc32-typed-range payload after-checksum suffix table prefix-seed)
+                                 (%wal-crc32-octets payload after-checksum suffix table prefix-seed))))
+         (advanced
+           (if (< gap +wal-encoded-gap-crc-minimum+)
+               (wal-advance-split-gap prefix-crc gap)
+               (wal-apply-gap-transition
+                (svref (cdr *wal-encoded-gap-crc*)
+                       (ash (- gap +wal-encoded-gap-crc-minimum+) -2))
+                prefix-crc))))
     (wal-crc32-checksum-field
-     (wal-crc32-typed-range
-      payload suffix end table
-      (logxor (aref transform (ldb (byte 8 0) prefix-crc))
-              (aref transform (+ 256 (ldb (byte 8 8) prefix-crc)))
-              (aref transform (+ 512 (ldb (byte 8 16) prefix-crc)))
-              (aref transform (+ 768 (ldb (byte 8 24) prefix-crc))))))))
+     (wal-crc32-typed-range payload suffix end table advanced))))
 
 (defun wal-page-crc32 (page relfilenode block fork table start end)
   "Checksum the page at [START, END), treating its stored checksum as zero."
@@ -395,7 +434,9 @@ The second return value is reusable scratch whose contents are unspecified."
                         (page-start page-offset)
                         (verify-end page-end)
                         (encoded-crc-p
-                          (and encoded-crc-table compact-p (wal-large-encoded-gap-p gap)
+                          (and encoded-crc-table compact-p
+                               (or (wal-large-encoded-gap-p gap)
+                                   (wal-split-encoded-gap-p gap))
                                (or (null scratch)
                                    (and (typep scratch '(simple-array (unsigned-byte 8) (*)))
                                         (= (length scratch) +blcksz+)

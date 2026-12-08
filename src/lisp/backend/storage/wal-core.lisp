@@ -1802,7 +1802,7 @@ repairs or truncates a segment."
 
 (defun wal-encode-certified-page-gap (payload offset key reference xids lsn gap scratch)
   "Stamp a compact image without changing the resident dirty page.
-A large verified zero gap can be checksummed directly in the encoded payload."
+Eligible gaps that consist entirely of zeros can be checksummed in the encoded payload."
   (destructuring-bind (relfilenode fork block) key
     (unless (and lsn (eq fork :main) (> gap 4))
       (error "invalid certified WAL page gap"))
@@ -1810,7 +1810,9 @@ A large verified zero gap can be checksummed directly in the encoded payload."
       (error 'wal-dirty-store-error :cause "scratch page key mismatch"))
     (let* ((resident (wal-dirty-reference-page reference))
            (encoded-crc-table
-             (when (and (wal-large-encoded-gap-p gap)
+             (when (and (or (wal-large-encoded-gap-p gap)
+                            #+linux
+                            (wal-split-encoded-gap-p gap))
                         (typep resident '(simple-array (unsigned-byte 8) (*)))
                         (= (length resident) +blcksz+)
                         (typep payload '(simple-array (unsigned-byte 8) (*))))

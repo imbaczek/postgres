@@ -14892,6 +14892,56 @@ Replay scripts, diffs and reports are under
 `/var/tmp/pg-lisp-p14-retained-packed-frozen.EL5Roa/` and
 `/var/tmp/pg-lisp-p14-retired-event-ab.7e5lIt/`.
 
+The medium-gap CRC candidate computes the checksum over the encoded
+prefix and suffix using two composed zero-byte transitions. The
+Linux writer also uses it after confirming that the omitted gap is
+zero. The canonical-table guard, reconstructed checksum for custom
+tables, and compact record bytes are preserved. Direct checks covered
+2,042 aligned zero lengths, 39 valid and corrupt medium-gap records,
+and 78 exact writer comparisons with clean and bad gap certificates.
+The Rove fixture checks that the Linux writer leaves its scratch
+untouched and that the reader validates without allocating scratch.
+All 2,230 Rove tests passed.
+
+The refactored image finished nine fresh tmpfs trios. Combined
+FREEZE and CHECKPOINT CPU fell by 12.8 ms for repeated alternating
+text, 4.7 ms for distinct alternating text, and 13.4 ms for distinct
+middle-delete text. The alternating cases still measured 3.14× and
+3.18× C CPU. First-FREEZE allocation fell about 0.5 MiB for both
+alternating cases, and paired peak RSS changed by +3.07 and −0.26 MiB.
+All runs passed survivor and payload checks, matched first-pass
+Lisp WAL volumes, and emitted zero WAL on repeat FREEZE.
+
+The pre-refactor holdouts found up to 4.9 ms lower combined CPU on
+random bytea. A six-sample exact-image repeat showed 1.85 and 1.53 ms
+more combined CPU on alternating int4 and int8. Indexed ASCII127
+was within 0.21 ms in both layouts. The alternating integer
+regressions prompted a native CRC trial for retained header spans
+of at least 32 bytes. The isolated checks matched checksums across
+nine header widths. At 1,024 retained header bytes, 15,000 operations
+took about 28 ms with the scalar prefix and 2.4 ms with the native
+prefix. Replay scripts, diffs and reports are under
+`/var/tmp/pg-lisp-p14-split-gap-crc.1sGXRw/`,
+`/var/tmp/pg-lisp-p14-split-gap-roundtrip.hriMH7/`,
+`/var/tmp/pg-lisp-p14-split-gap-holdout.ebWmlo/`,
+`/var/tmp/pg-lisp-p14-split-gap-qualification.14lno7/` and
+`/var/tmp/pg-lisp-p14-split-gap-indexed-recheck.4BcFWj/`.
+
+The native-prefix image passed all 2,230 Rove tests and 36 fresh
+indexed trios. In the six paired layout groups, combined CPU fell
+by 0.04–1.27 ms. The alternating int4 and int8 regressions no longer
+reproduced. Indexed peak RSS still measured 3.65–4.08× C. The first
+Lisp FREEZE matched its paired WAL volume and every Lisp repeat
+wrote zero WAL. See `/var/tmp/pg-lisp-p14-native-prefix.hx1MWG/`.
+
+The runtime slab experiment reused already-zero ranges while writing
+dense medium-gap images. It saved 15.9–19.2 ms of combined CPU on
+alternating text and added 10.3 ms on distinct middle-delete text.
+Direct slab reconstruction without reuse had mixed results. All
+Lisp arms matched WAL volume and wrote zero WAL on repeat FREEZE.
+The experimental slab writer stayed outside the tracked sources.
+See `/var/tmp/pg-lisp-p14-direct-slab.gZcDpf/`.
+
 The indexed int4 and int8 FREEZE benchmark now counts the surviving
 TIDs in all three pg-lisp indexes after the timed phases. Four
 paired smoke runs on 501 rows covered both delete layouts. Each
