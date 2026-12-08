@@ -14577,6 +14577,112 @@ overlap. All ten runs passed survivor and payload checks and
 emitted zero WAL on repeat FREEZE.
 See `/var/tmp/pg-lisp-p14-posting-cell-phase-census.oaaKBk/`.
 
+The allocation and GC census located int8's additional CPU
+outside the leaf scan. Int8 B-tree cleanup used 19.69 ms total,
+including 7.00 ms of GC and 8.33 ms in the scan. Int4 used
+9.84 ms total and 7.06 ms in the scan, with no B-tree GC.
+Most of the remaining difference therefore occurred during
+publication between the scan and return. Int8 posting leaf
+copies accounted for 2.43 MiB of allocation. All eight
+instrumented runs passed their survivor and repeat-WAL checks.
+See `/var/tmp/pg-lisp-p14-btree-gc-phase-census.XlWcNU/`.
+
+Recycling the replacement page for VACUUM posting leaves saved
+1.79 MiB of allocation on int4, 1.88 MiB on int8 and 1.05 MiB
+on ASCII127. FREEZE plus CHECKPOINT CPU moved by −2.28%,
+−0.67% and +8.86%, respectively. All 12 pairs matched WAL
+and emitted zero WAL on repeat FREEZE. The default allocator
+remains in use. The trial is archived in
+`/var/tmp/pg-lisp-p14-vacuum-posting-page-recycle-prototype.iptGwY/prototype.patch`.
+See `/var/tmp/pg-lisp-p14-vacuum-posting-page-recycle-ab.45nvt1/`.
+
+A fused initial prune trial copied survivors directly from a
+borrowed source into a compact proposal and froze them at their
+final offsets. An instrumented run matched all bytes and all
+returned accounting values for 24,058 eligible proposals against
+the existing builder. Across 12 live pairs, first-pass WAL
+matched and all repeats emitted zero WAL. Median FREEZE plus
+CHECKPOINT CPU fell 7.34% for int4, 3.71% for int8, 5.24% for
+indexed ASCII127, 2.00% for repeated text and 4.75% for random
+bytea. Distinct external text rose 5.37%. The trial is opt-in
+while a cheaper eligibility check and middle-delete controls are
+measured. See `/var/tmp/pg-lisp-p14-fused-initial-compaction-ab.4R6kOK/`
+and `/var/tmp/pg-lisp-p14-fused-initial-compaction-oracle.yhJ91k/`.
+
+The cheaper eligibility check passed 24 additional pairs with
+matching first-pass WAL and zero WAL on repeat FREEZE. CPU
+changes for indexed int4, int8 and ASCII127 were +5.63%,
+−3.45% and −2.47%. Distinct external text moved +0.50% on
+alternating deletes and +4.60% on middle deletes. Repeated
+text, random bytea and the unindexed ASCII127 control improved
+5.42–6.66%. The production code keeps the established prune
+path. See `/var/tmp/pg-lisp-p14-gated-initial-compaction-ab.ywbUXM/`.
+The tested source patch is archived in
+`/var/tmp/pg-lisp-p14-fused-initial-compaction-prototype.VGj7b1/prototype.patch`.
+
+The maintenance event buffer census found no exact-size reuse
+on alternating int4, int8 or distinct external text. Larger
+buffers were available for individual allocation requests
+totaling 1.32, 1.67 and 70.64 MiB respectively. The census
+kept the pool unchanged, so these totals count opportunities
+independently and can include the same buffer more than once.
+See `/var/tmp/pg-lisp-p14-maintenance-event-pool-census.k1LUXE/`.
+
+The bounded WAL event view preserves the record's logical length
+and lets CRC and page restore use the backing octet vector.
+Tests check matching encoded bytes, rejection of a truncated
+view, full-record preflight and pool accounting. In 12 live
+pairs, every first-pass WAL volume matched and repeat FREEZE
+emitted zero WAL. Indexed int4, int8 and ASCII127 used about
+1% less FREEZE plus CHECKPOINT CPU and allocated 1.34–1.63 MiB
+less. Distinct text allocated 96.24 MiB less, used 6.89% less
+CPU and reduced peak RSS by 1.66 MiB. Random bytea used 3.14%
+less CPU. Repeated text used 4.60% more CPU despite allocating
+6.99 MiB less.
+See `/var/tmp/pg-lisp-p14-bounded-wal-event-reuse-ab.o7gbUi/`.
+
+Two immediate-stop tests paused before applying a durable spool
+record held in a shorter view of a recycled WAL buffer. The
+unrestricted int4 case recovered 40,000 survivors and 40,000
+entries in each of its three indexes. The slack-capped distinct
+text case recovered 12,000 survivors, matched sampled external
+payloads, and recovered 12,000 primary-index entries. After
+maintenance finished, both cases emitted zero repeat FREEZE WAL.
+See `/var/tmp/pg-lisp-p14-bounded-wal-event-crash.NdKx3W/`
+and `/var/tmp/pg-lisp-p14-slack-capped-wal-event-crash.MfVJnj/`.
+
+The 12-trio slack screen compared exact-size reuse, unrestricted
+larger-buffer reuse and a 12.5% cap on unused backing bytes.
+Both larger-buffer arms saved about 94–96 MiB of allocation
+on distinct text. The cap reduced random-bytea reuse from 39
+records to two and raised median FREEZE plus CHECKPOINT CPU
+9.09%, versus +3.13% without the cap. Indexed and repeated-text
+CPU changes were mixed. Every first-pass WAL volume matched
+and every repeat FREEZE emitted zero WAL.
+See `/var/tmp/pg-lisp-p14-wal-event-slack-ab.8P9RGT/`.
+
+The unrestricted phase probe attributed distinct text's CPU
+savings to WAL append (63.09 to 47.83 ms) and spool sealing
+(27.35 to 13.99 ms). Repeated text moved from 47.21 to
+50.14 ms in append, with relatively steady sealing and apply.
+These are inclusive timings from two pairs per text case.
+The trial also writes only the logical event span when spilling
+a bounded view, using the underlying octet vector for its CRC.
+See `/var/tmp/pg-lisp-p14-wal-event-reuse-phase-census.gdPl7K/`.
+
+The final same-image comparison ran 22 pairs after the spill change.
+Median FREEZE plus CHECKPOINT CPU changed by +1.08% for repeated text,
+−7.83% for distinct text, −0.88% for random bytea, −4.74% for indexed
+int4, +2.30% for indexed int8 and −0.86% for indexed ASCII127.
+Distinct text allocated 96.25 MiB less and its peak RSS fell 4.81 MiB.
+All first-pass WAL volumes matched and all repeat FREEZE passes wrote
+zero WAL. Three focused Rove tests passed, including a forced spill that
+preserved the event bytes after overwriting the caller's backing buffer.
+Production keeps exact-size reuse because the CPU improvement did not
+hold across the text and narrow integer comparisons. The report and
+replayable patch are in
+`/var/tmp/pg-lisp-p14-wal-event-spill-qualified-ab.bL6vty/`.
+
 Allowing the statement's branch scratch to bypass ordinary clean
 cache admission caused about 136,000 int4, 127,000 int8 and
 90,000 ASCII127 scratch reads during setup. In two pairs per
