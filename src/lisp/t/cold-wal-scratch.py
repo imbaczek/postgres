@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,35 +51,35 @@ def main():
         command += ['--eval', form]
     start = time.monotonic()
     for mode in MODES:
-        root = Path(tempfile.mkdtemp(prefix='cold-wal-scratch-', dir=scratch))
-        for name in ('base', 'global', 'pg_wal'):
-            (root / name).mkdir(mode=0o700)
-        environment = dict(os.environ, PG_LISP_SCRATCH_TEST_ROOT=str(root))
-        stage_log = logs / f'{mode}-stage.log'
-        before_stage = time.monotonic()
-        with stage_log.open('w') as output:
-            stage = subprocess.run(command, env=dict(environment, PG_LISP_SCRATCH_TEST_MODE=mode),
-                                   stdout=output, stderr=subprocess.STDOUT, timeout=120)
-        assert stage.returncode == -signal.SIGKILL, (mode, stage.returncode, root, stage_log)
-        assert f'COLD-SCRATCH-SIGKILL {mode}' in stage_log.read_text(), (mode, stage_log)
-        before = canonical_image(root / 'pg_wal')
-        if mode.endswith('before-install'):
-            assert not before, (mode, before)
-        else:
-            assert len(before) == 1, (mode, before)
-        if mode == 'history-after-install':
-            assert (root / 'pg_wal/00000002.history').stat().st_nlink == 2
-        recovery_log = logs / f'{mode}-recover.log'
-        with recovery_log.open('w') as output:
-            recovery = subprocess.run(command, env=dict(environment, PG_LISP_SCRATCH_TEST_MODE='recover'),
-                                      stdout=output, stderr=subprocess.STDOUT, timeout=120)
-        assert recovery.returncode == 0, (mode, recovery.returncode, root, recovery_log)
-        assert 'COLD-SCRATCH-RECOVER-PASS' in recovery_log.read_text(), (mode, recovery_log)
-        assert before == canonical_image(root / 'pg_wal'), (mode, 'canonical inode/bytes changed', root)
-        assert all(not path.name.startswith(('.timeline-', '.history-'))
-                   and path.stat().st_nlink == 1 for path in (root / 'pg_wal').iterdir()), (mode, root)
-        print(f'COLD-SCRATCH-CASE-PASS {mode} seconds={time.monotonic()-before_stage:.6f}', flush=True)
-        shutil.rmtree(root)
+        with tempfile.TemporaryDirectory(prefix='cold-wal-scratch-', dir=scratch) as directory:
+            root = Path(directory)
+            for name in ('base', 'global', 'pg_wal'):
+                (root / name).mkdir(mode=0o700)
+            environment = dict(os.environ, PG_LISP_SCRATCH_TEST_ROOT=str(root))
+            stage_log = logs / f'{mode}-stage.log'
+            before_stage = time.monotonic()
+            with stage_log.open('w') as output:
+                stage = subprocess.run(command, env=dict(environment, PG_LISP_SCRATCH_TEST_MODE=mode),
+                                       stdout=output, stderr=subprocess.STDOUT, timeout=120)
+            assert stage.returncode == -signal.SIGKILL, (mode, stage.returncode, root, stage_log)
+            assert f'COLD-SCRATCH-SIGKILL {mode}' in stage_log.read_text(), (mode, stage_log)
+            before = canonical_image(root / 'pg_wal')
+            if mode.endswith('before-install'):
+                assert not before, (mode, before)
+            else:
+                assert len(before) == 1, (mode, before)
+            if mode == 'history-after-install':
+                assert (root / 'pg_wal/00000002.history').stat().st_nlink == 2
+            recovery_log = logs / f'{mode}-recover.log'
+            with recovery_log.open('w') as output:
+                recovery = subprocess.run(command, env=dict(environment, PG_LISP_SCRATCH_TEST_MODE='recover'),
+                                          stdout=output, stderr=subprocess.STDOUT, timeout=120)
+            assert recovery.returncode == 0, (mode, recovery.returncode, root, recovery_log)
+            assert 'COLD-SCRATCH-RECOVER-PASS' in recovery_log.read_text(), (mode, recovery_log)
+            assert before == canonical_image(root / 'pg_wal'), (mode, 'canonical inode/bytes changed', root)
+            assert all(not path.name.startswith(('.timeline-', '.history-'))
+                       and path.stat().st_nlink == 1 for path in (root / 'pg_wal').iterdir()), (mode, root)
+            print(f'COLD-SCRATCH-CASE-PASS {mode} seconds={time.monotonic()-before_stage:.6f}', flush=True)
     print(f'COLD-SCRATCH-CASES {len(MODES)} wall_seconds={time.monotonic()-start:.6f}', flush=True)
 
 
