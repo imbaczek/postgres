@@ -293,8 +293,19 @@ synchronous configuration plan against the same source and generation."
    (make-startup-setting-descriptor "wal_keep_size" :sighup :integer "0" 0 2147483647 :megabytes)
    (make-startup-setting-descriptor "max_slot_wal_keep_size" :sighup :integer "-1" -1 2147483647 :megabytes)))
 
+(defun index-setting-descriptors (specs)
+  "Index the first descriptor for each name, preserving the ordered specification list."
+  (let ((by-name (make-hash-table :test 'equal :size (length specs))))
+    (dolist (spec specs by-name)
+      (let ((name (startup-setting-descriptor-name spec)))
+        (unless (gethash name by-name)
+          (setf (gethash name by-name) spec))))))
+
+(defparameter *startup-setting-specs-by-name*
+  (index-setting-descriptors *startup-setting-specs*))
+
 (defun find-startup-setting (name)
-  (find name *startup-setting-specs* :key #'startup-setting-descriptor-name :test #'string=))
+  (values (gethash (string name) *startup-setting-specs-by-name*)))
 
 (defun startup-parse-recovery-timeline (text)
   "Parse exact current or latest, or a complete nonzero 32-bit timeline ID."

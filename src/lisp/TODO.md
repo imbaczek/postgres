@@ -2681,6 +2681,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     both engines reported `22003`. The difference is present for flat
     projections as well as scalar subqueries. See
     `/var/tmp/pg-lisp-p12-cast-descriptor-custom-generic.3v1PZs/`.
+    Startup and session descriptor lookup use name indexes built from
+    the ordered descriptor lists. In 56 same-image pairs, static
+    setting CPU fell 2.4–8.8%, and dynamic SHOW CPU fell 7.9%.
+    Allocation was effectively unchanged. The production version
+    matched all 56 C/Lisp pairs, passed all 2,220 Rove tests, and
+    passed config output, numeric settings and settings rollback.
+    The async settings fixture timed out at its reload control
+    request in the baseline and both trial reruns. See
+    `/var/tmp/pg-lisp-p12-setting-descriptor-index-ab.QC0qey/`,
+    `/var/tmp/pg-lisp-p12-setting-descriptor-index-final-c.zZiNJX/`,
+    and `/var/tmp/pg-lisp-p12-descriptor-async-pair.tGcNQ1/`.
     Allocation profiles at 20,000 result rows attributed 65.9% of
     RETURN QUERY SELECT current_setting samples to SELECT planning,
     and 33.1% of dynamic SHOW samples to parsing the command.
@@ -9664,6 +9675,17 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
      by −4.9% to +0.8%. This was an attribution trial using identical
      FASLs, with no change to the production loader. See
      `/var/tmp/pg-lisp-p13-simd-client-pairs.HKpCGU/`.
+     Two follow-ups paired six 50,000-row workloads with fresh C.
+     Replay with a 16 MiB collection interval during population reduced
+     peak RSS by 12.8–15.8 MiB relative to the ordinary Lisp image.
+     At 8 MiB, the reduction was 16.8–24.4 MiB. The ordinary 32 MiB
+     interval was restored before ANALYZE. All six client CPU medians
+     met 3× C in both follow-ups. Five of six client peak RSS medians
+     met 3× C with the 8 MiB interval, and int4 remained at 3.10×.
+     Setup CPU changed by −1.6% to +7.0% at 8 MiB. These experiments
+     used an isolated replay image and benchmark-only collection
+     settings. See `/var/tmp/pg-lisp-p13-simd-setup-gc-c.NKhRgS/`
+     and `/var/tmp/pg-lisp-p13-simd-setup-gc-low-c.t1e7Cu/`.
 
      Six current CPU profiles checked 36 operations each at 50,000
      rows and 64 KiB. The indexed ordered-bytea query spent 60 of 79
@@ -14235,6 +14257,16 @@ Timed FREEZE plus CHECKPOINT CPU fell 2.1% for alternating text and
 four external groups. Indexed int4, int8 and ASCII127 changed by
 −2.1% to +0.5%. The default stays at 16 pages. See
 `/var/tmp/pg-lisp-p14-maintenance-wide-slab-ab.edLvB1/`.
+
+A current CPU and allocation profile separated fixture population
+from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
+population allocation samples on alternating external text and
+4,502 of 12,000 on random bytea. The alternating text FREEZE had
+11 write, six read and five wide CRC32C self samples out of 71.
+The middle text FREEZE had five write and six read self samples
+out of 49. All 14 profiled runs matched survivor and payload checks
+and emitted zero WAL on repeat FREEZE. See
+`/var/tmp/pg-lisp-p14-current-setup-freeze-profile.f5C2sm/`.
 
 Reducing the dirty resident limit from 512 to 128 pages during
 fixture setup lowered setup peak RSS by 3.8–7.3 MiB on random bytea,

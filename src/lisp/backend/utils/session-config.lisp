@@ -32,9 +32,12 @@
    (make-startup-setting-descriptor "pg_stat_statements.track_planning" :superuser :boolean "off")
    (make-startup-setting-descriptor "application_name" :user :string "")))
 
+(defparameter *session-setting-specs-by-name*
+  (index-setting-descriptors *session-setting-specs*))
+
 (defun find-session-setting (name)
   "Resolve session-only descriptors and server defaults with a session override."
-  (or (find name *session-setting-specs* :key #'startup-setting-descriptor-name :test #'string=)
+  (or (gethash (string name) *session-setting-specs-by-name*)
       (when (member name '("synchronous_commit" "deadlock_timeout") :test #'string=)
         (find-startup-setting name))))
 
