@@ -3078,6 +3078,29 @@ def verify_plpgsql_return_query_call(cursor):
     assert cursor.execute("SELECT * FROM p12_return_call_paths(5)", binary=True).fetchall() == [
         (15,), (15,), (25,), (25,), (15,), (15,),
     ]
+    cursor.execute("""
+        CREATE PROCEDURE p12_return_call_loop_output(
+            IN seed bigint, IN label text, INOUT carried bigint, OUT note text
+        ) LANGUAGE plpgsql AS $$BEGIN carried := carried + seed; note := label; END$$
+    """)
+    cursor.execute("""
+        CREATE FUNCTION p12_return_call_loop(base bigint)
+        RETURNS TABLE(n bigint, label text) LANGUAGE plpgsql AS $$
+        DECLARE carried bigint := base;
+        BEGIN
+          FOR step IN 1..3 LOOP
+            RETURN QUERY CALL p12_return_call_loop_output(step::bigint, 'é猫🙂'::text, carried, NULL);
+            IF FOUND THEN carried := carried + 10; END IF;
+          END LOOP;
+          RETURN QUERY SELECT carried, 'final'::text;
+        END$$
+    """)
+    sql = "SELECT * FROM p12_return_call_loop(%s::bigint)"
+    for base in (41, -7, None):
+        assert cursor.execute(sql, (base,), prepare=True, binary=True).fetchall() == [
+            (None if base is None else base + offset, label)
+            for offset, label in ((1, "é猫🙂"), (12, "é猫🙂"), (23, "é猫🙂"), (30, "final"))
+        ]
     assert cursor.execute("SELECT count(*) FROM p12_return_call_effects").fetchone() == (0,)
 
 

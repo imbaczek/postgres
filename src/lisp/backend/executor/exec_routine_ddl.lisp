@@ -1187,7 +1187,7 @@ Weak keys allow replaced descriptors to be collected."
         collect (list :name (or name (format nil "column~d" index))
                       :type type :typmod -1 :table-oid 0 :attnum 0)))
 
-(defun invoke-call-statement (ast &optional caller plpgsql-context prepared-call)
+(defun invoke-call-statement (ast &optional caller plpgsql-context prepared-call call-parameter-values)
   "Invoke a procedure within the caller's transaction and return its optional result row."
   (unless (eq plpgsql-context :return-query)
     (check-procedural-utility-volatility caller "CALL"))
@@ -1218,6 +1218,7 @@ Weak keys allow replaced descriptors to be collected."
              (*call-result-column-check* nil)
              (*call-result-format-codes* nil)
              (arguments (let ((*bound-call-operand-p* bound-p)
+                              (*query-parameter-values* (or call-parameter-values *query-parameter-values*))
                               (*nonatomic-plpgsql-p* nil))
                           (mapcar (lambda (argument) (eval-expr argument nil)) (third call))))
              (*nonatomic-plpgsql-p*

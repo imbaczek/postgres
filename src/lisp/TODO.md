@@ -2709,6 +2709,41 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
     SHOW cases used 4.01–4.90× C CPU and 4.41–4.55× peak RSS. See
     `/var/tmp/pg-lisp-p12-return-query-show-scalar-ab.LuNlTI/`
     and `/var/tmp/pg-lisp-p12-return-query-show-scalar-checked-c.QLmfRA/`.
+    The `d8034ef378f` 9.5 MiB deferred-SIMD image passed 21
+    fresh pairs of exact utility results at 64 KiB work_mem.
+    Output-bearing CALL used 3.02–5.59× C CPU across int4, int8,
+    ASCII127 and UTF-8. Static and dynamic SHOW used 4.88× and
+    3.85× C, and SELECT current_setting used 2.77× C. Peak RSS
+    was 6.06–6.18× C in these source-free cases. These utility
+    workloads have a lower C peak than the relation-backed
+    routine matrix. See
+    `/var/tmp/pg-lisp-p12-utility-routines-current.uPaPGP/summary.txt`.
+    Separate 50,000-row CPU and allocation profiles passed exact
+    results for all seven utility cases. Across the four CALL cases,
+    repeated preparation accounted for 41–50% of CPU samples and
+    69–78% of allocation samples. The static CALL cache admits
+    direct routine-argument reads. These fixtures use loop-local
+    reads, a widening cast or typed literals, so they prepare on
+    each iteration. See
+    `/var/tmp/pg-lisp-p12-utility-routine-profile.9V235d/`.
+    The loop-local CALL cache retains normally resolved plans while
+    the lexical frame, routine catalogs, search path and collation
+    match. Direct local values are read on every invocation, and
+    only checked widening integer casts and typed literals are
+    admitted. Across 21 trios, int4, int8, ASCII127 and UTF-8 CALL
+    used 0.95–1.71× C CPU and saved 6.34–6.70 MiB of allocation
+    each. Peak RSS still used 4.13–4.16× C. The paired client
+    also verified changing local values, NULL, a Unicode literal
+    and INOUT in repeated prepared binary execution. See
+    `/var/tmp/pg-lisp-p12-loop-call-ab.1HITeO/summary.txt` and
+    `/var/tmp/pg-lisp-p12-loop-call-interop.xeVPQV/result.log`.
+    The reviewed source repeated those 21 trios. CALL used
+    0.94–1.73× C CPU and 4.17–4.20× peak RSS. The other
+    utility cases returned exact results and allocated the same
+    amount within 0.001 MiB. The paired procedure regression
+    passed on both engines. See
+    `/var/tmp/pg-lisp-p12-loop-call-final.ieFe2z/summary.txt`
+    and `/var/tmp/pg-lisp-p12-loop-call-final-interop.GOeEPz/result.log`.
     A follow-up tried reusing the input name when case folding would
     leave it unchanged. All 80 same-image pairs matched exact results.
     Several setting and SHOW cases allocated 2.3–7.5% less, while
@@ -15564,6 +15599,13 @@ budget by 10.69 MiB, and ASCII127 and external text still
 missed combined CPU. Exact survivors, index checks and WAL
 checks passed. The old-leaf trial was reverted. See
 `/var/tmp/pg-lisp-p14-old-leaf-gc9p5-11.BJDAFw/summary.txt`.
+A production-image comparison used a 6 MiB interval only during
+fixture setup and restored 9.5 MiB before FREEZE. Across 15
+alternating-layout trios, int4 and int8 peak RSS fell 5.79 and
+2.45 MiB. They still missed by 2.90 and 6.55 MiB, and ASCII127
+peaked 3.14 MiB higher. Combined CPU missed on int8, ASCII127
+and external text. Exact survivor, index and WAL checks passed.
+See `/var/tmp/pg-lisp-p14-setup-gc6-9p5.1YRwXa/summary.txt`.
 A REPL trial reused a one-value workspace during index-key
 preparation, following C's caller-owned datum workspace in
 `FormIndexDatum`. About 20,000 rows with int4, int8 and

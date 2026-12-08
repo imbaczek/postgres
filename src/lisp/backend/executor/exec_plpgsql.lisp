@@ -1060,6 +1060,108 @@ direct projection."
                            cached)))
             call))))))
 
+(defun plpgsql-loop-call-literal-p (syntax)
+  "Recognize explicit built-in casts of literal integer or text CALL inputs."
+  (and (eq (first syntax) :cast)
+       (member (third syntax) '(:int2 :int4 :int8 :text :varchar))
+       (eql (fourth syntax) -1)
+       (null (cddddr syntax))
+       (let ((literal (second syntax)))
+         (and (eq (first literal) :const) (null (cddr literal))
+              (if (member (third syntax) '(:text :varchar))
+                  (stringp (second literal))
+                  (integerp (second literal)))))))
+
+(defun plpgsql-loop-call-variable (syntax)
+  "Recognize a direct read or a widening integer cast of a live local."
+  (let* ((cast-p (eq (first syntax) :cast))
+         (variable (plpgsql-direct-variable-source (if cast-p (second syntax) syntax))))
+    (when (and variable (= (plpgsql-variable-typmod variable) -1)
+               (member (plpgsql-variable-type variable) '(:int2 :int4 :int8 :text :varchar))
+               (or (not cast-p)
+                   (and (eql (fourth syntax) -1) (null (cddddr syntax))
+                        (case (plpgsql-variable-type variable)
+                          (:int2 (member (third syntax) '(:int4 :int8)))
+                          (:int4 (eq (third syntax) :int8))))))
+      variable)))
+
+(defun prepare-plpgsql-loop-return-query-call (query)
+  "Derive a reusable CALL from the normal analysis of its original arguments."
+  (multiple-value-bind (call output-variables routine)
+      (let ((*plpgsql-call-destinations* nil))
+        (analyze-call-statement (own-plpgsql-syntax query)))
+    (declare (ignore output-variables))
+    (let ((modes (fixed-plpgsql-return-query-call-modes routine (getf query :arguments)))
+          (arguments (third call))
+          (variables nil))
+      (unless modes (return-from prepare-plpgsql-loop-return-query-call (values call nil)))
+      (let ((inputs
+              (loop for syntax in (getf query :arguments) for mode in modes
+                    unless (eq mode :out)
+                      collect
+                      (let ((argument (pop arguments))
+                            (variable (plpgsql-loop-call-variable syntax)))
+                        (cond
+                          (variable
+                           (let* ((cast-p (eq (first syntax) :cast))
+                                  (leaf (if cast-p (second argument) argument)))
+                             (unless (and (equal leaf (plpgsql-variable-expression variable))
+                                          (or (not cast-p)
+                                              (and (eq (first argument) :cast)
+                                                   (eq (expr-type argument) (third syntax))
+                                                   (= (expr-typmod argument) -1))))
+                               (return-from prepare-plpgsql-loop-return-query-call (values call nil)))
+                             (push variable variables)
+                             (let ((parameter (list* :parameter (length variables) (cddddr leaf))))
+                               (if cast-p (list* :cast parameter (cddr argument)) parameter))))
+                          ((and (plpgsql-loop-call-literal-p syntax)
+                                (eq (first argument) :const)
+                                (eq (expr-type argument) (third syntax)))
+                           argument)
+                          (t (return-from prepare-plpgsql-loop-return-query-call (values call nil))))))))
+        (when arguments (return-from prepare-plpgsql-loop-return-query-call (values call nil)))
+        (values call (list (list* (first call) (second call) inputs (cdddr call))
+                           (coerce (nreverse variables) 'vector)
+                           (make-array (length variables))))))))
+
+(defun cached-plpgsql-loop-return-query-call (query)
+  "Cache loop CALL analysis under the lexical frame and effective routine catalog."
+  (let ((cache (current-plpgsql-loop-expression-cache))
+        (arguments (getf query :arguments)))
+    (when (and cache *backend* *catalog* *select-plpgsql-return-query-call*
+               (null (getf query :bound-call)) (null (getf query :variadic))
+               (not (or *prepared-routine-bindings* *persistent-expression-context*
+                        *validating-sql-routine* *select-analysis-only-p*))
+               ;; Let the existing slice cache handle direct routine-argument reads.
+               (some (lambda (syntax)
+                       (or (plpgsql-loop-call-literal-p syntax)
+                           (let ((variable (plpgsql-loop-call-variable syntax)))
+                             (and variable (or (eq (first syntax) :cast)
+                                               (null (plpgsql-variable-argument-slot variable)))))))
+                     arguments))
+      (with-write-lock
+        (multiple-value-bind (database routines native path)
+            (shared-plpgsql-routine-analysis-context)
+          (when database
+            (let* ((entry (assoc query (plpgsql-loop-expression-cache-expressions cache) :test #'eq))
+                   (cached (cdr entry)))
+              (destructuring-bind (&optional old-database old-routines old-native old-path collation plan)
+                  cached
+                (when (and plan (eq database old-database) (eq routines old-routines)
+                           (eq native old-native) (equal path old-path)
+                           (eql collation *sql-routine-input-collation*))
+                  (destructuring-bind (call variables input-values) plan
+                    (map-into input-values #'plpgsql-variable-value variables)
+                    (return-from cached-plpgsql-loop-return-query-call (values call input-values)))))
+              (multiple-value-bind (call plan) (prepare-plpgsql-loop-return-query-call query)
+                (when plan
+                  (let ((snapshot (list database routines native (copy-seq path)
+                                        *sql-routine-input-collation* plan)))
+                    (if entry
+                        (setf (cdr entry) snapshot)
+                        (push (cons query snapshot) (plpgsql-loop-expression-cache-expressions cache)))))
+                call))))))))
+
 (defun dynamic-plpgsql-call-parameter-plan-p (query call routine)
   "Check that the analyzed inputs read only their original typed USING slots."
   (let* ((arguments (getf query :arguments))
@@ -1112,12 +1214,7 @@ may specialize the syntax instead of using a loop-local projection."
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
          (type (getf query :type))
-         (prepared-call (when (eq type :call)
-                          (if static-p
-                              (cached-plpgsql-return-query-call query)
-                              (when dynamic-entry
-                                (cached-dynamic-plpgsql-return-query-call query dynamic-entry)))))
-         (query (if (and static-p (not (eq type :select)) (null prepared-call))
+         (query (if (and static-p (not (member type '(:select :call))))
                     (own-plpgsql-syntax query)
                     query))
          (routine *plpgsql-routine*)
@@ -1137,9 +1234,19 @@ may specialize the syntax instead of using a loop-local projection."
       (declare (dynamic-extent #'receive-row))
       (cond
         ((eq type :call)
-         (multiple-value-bind (row targets) (invoke-call-statement query routine :return-query prepared-call)
-           (check-utility-shape targets)
-           (receive-row row)))
+         (multiple-value-bind (loop-call input-values)
+             (when static-p (cached-plpgsql-loop-return-query-call query))
+           (let* ((prepared-call
+                    (or loop-call
+                        (if static-p
+                            (cached-plpgsql-return-query-call query)
+                            (when dynamic-entry
+                              (cached-dynamic-plpgsql-return-query-call query dynamic-entry)))))
+                  (statement (if (and static-p (null prepared-call)) (own-plpgsql-syntax query) query)))
+             (multiple-value-bind (row targets)
+                 (invoke-call-statement statement routine :return-query prepared-call input-values)
+               (check-utility-shape targets)
+               (receive-row row)))))
         ((eq type :show)
          (let* ((name (getf query :name))
                 (all-p (string-equal name "all"))
