@@ -18251,6 +18251,69 @@ segment. The trial stayed out of production. See
      by 22.75 ms, while middle bytea regressed by 29.34 ms. All
      groups stayed within 3× RSS growth. The trial was reverted.
      See `/var/tmp/pg-lisp-p14-no-real-xid-sizing-ab.Zhx6Gf/summary.txt`.
+     A 140-pair exact-source recheck used seven pairs per workload
+     and device. All 20 groups met the RSS growth target at
+     0.42–2.20× C, and all 140 Lisp repeat FREEZE passes wrote
+     zero WAL. Alternating external text used 3.47× C CPU on the
+     backing filesystem and 3.37× on tmpfs, leaving median gaps
+     of 39.88 and 26.24 ms. Indexed integer and ASCII127 medians
+     varied by device. See
+     `/var/tmp/pg-lisp-p14-storage-device-qualification.wWAA60/summary.txt`.
+     An offline mapping shadow checked 12,000 intermediate TOAST
+     pages from 32 real WAL records byte for byte. Mapping the
+     records, recomputing record CRCs, reconstructing the pages
+     and verifying their checksums took about 14 ms in the warmed
+     probe. A write-through live shadow found the same 12,000
+     pages. A disposable deferral prototype kept the mappings
+     through reap. CHECKPOINT, early WAL recycling and cancellation
+     materialized any outstanding page, and both crash cuts recovered
+     the sampled mapped page byte for byte. Across 60 same-image
+     trios, alternating text was 3.35× C CPU on disk and 3.11×
+     on tmpfs. Paired CPU saved 0.97 and 11.18 ms respectively
+     and RSS growth increased by 26.88 and 14.73 MiB. All Lisp
+     pairs matched first FREEZE WAL and emitted zero repeat WAL.
+     See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/defer-bench-summary.txt`.
+     A follow-up used the validated mapping for the ordinary
+     buffer verifier, with the read still checking the stored layout
+     and LSN. In 24 trios, repeated and distinct alternating text
+     used 2.95× and 2.89× C CPU on tmpfs, and 3.36× and 3.41× on
+     disk. The proof did not improve both text variants on disk.
+     See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/defer-proof-bench-summary.txt`.
+     A thread CPU census on the backing filesystem measured
+     1.71 ms for int4, 1.45 ms for int8, 2.05 ms for indexed
+     ASCII127, and 17.83 ms for alternating text inside atomic
+     durable-position control replacement during FREEZE. These
+     bounds exclude the following CHECKPOINT and overlap the
+     surrounding save timings. A 72-update fixed-slot probe
+     reduced disk CPU from a median 16.33 to 1.93 ms, excluding
+     real control serialization and WAL sync. The probe verified
+     both slot generations and rejected a corrupt newer checksum.
+     See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-census-summary.txt`.
+     A disposable two-slot writer ran the existing serialization,
+     synced WAL before syncing its slot, and left checkpoint
+     publication unchanged. Across 24 trios, disk alternating text
+     moved from 3.62× to 2.95× C CPU. Disk int4, int8 and indexed
+     ASCII127 saved 2.11, 2.67 and 1.77 ms paired at 3.04×,
+     3.34× and 3.08× C. Tmpfs alternating text still used 3.23×.
+     The prototype reader selected the latest valid slot on immediate
+     restart, recovered with a torn newer slot, and rejected corrupt
+     WAL below the recorded durable frontier. Cold backup, copy and
+     promotion consumers still require a persistent-format design.
+     See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-bench-summary.txt`
+     and `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/control-frontier-startup.jsonl`.
+     Thirty further trios combined mapping, checked-page reuse and
+     the two-slot writer. Repeated and distinct alternating text
+     saved 46.39 and 37.32 ms paired on disk and 15.13 and
+     17.77 ms on tmpfs. The CPU ratios were 3.05× and 2.92×
+     on disk, and 3.09× and 3.03× on tmpfs. All groups met
+     3× RSS growth. The indexed controls still exceeded the
+     CPU target in several groups. See
+     `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/defer-combined-bench-summary.txt`.
+     An eight-run clean-cache census used 512 and 2,048 slots on
+     alternating external text, int4, int8 and indexed ASCII127.
+     Every observed clean read supplied a private scratch page,
+     hit no cached page and admitted no page at either capacity.
+     See `/var/tmp/pg-lisp-p14-mapped-wal-shadow.m3JQj8/cache-census.jsonl`.
     In the current alternating external-value profiles, maintenance WAL
     commit accounted for 34 of 62 backend CPU samples for text and
     54 of 104 for random bytea during first FREEZE. WAL home apply
