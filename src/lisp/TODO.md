@@ -14402,6 +14402,75 @@ See `/var/tmp/pg-lisp-p14-live-toast-delta-ab.Rg9TqJ/`,
 `/var/tmp/pg-lisp-p14-certified-toast-delta-ab.bq5vnR/` and
 `/var/tmp/pg-lisp-p14-fast-toast-delta-ab.PFN2Dj/`.
 
+The next live trial used the encoder's dirty reference for admission,
+kept a full successor copy only on write failure, and let predecessor
+reads use the reaper's existing read-ahead buffer. Both text cases kept
+their write savings with identical read bytes and syscall counts.
+Median FREEZE plus CHECKPOINT CPU rose 7.47% for repeated text and
+3.72% for high-entropy text. Extra FREEZE allocation fell to 3.91
+and 4.21 MiB. Peak RSS moved by −4.23 and +4.51 MiB. Random bytea
+and indexed int4 admitted no pages. All eight pairs matched WAL
+volumes, and repeat FREEZE emitted zero WAL. See
+`/var/tmp/pg-lisp-p14-bounded-toast-delta-ab.XFcoSh/`.
+
+The shared proposal/replay compactor and admission from validated
+WAL spans reduced median FREEZE plus CHECKPOINT CPU by 4.11% for
+repeated text and 8.71% for high-entropy text in alternating
+deletes. Reads and write savings matched the preceding trial.
+Extra FREEZE allocation was 3.56 and 3.79 MiB, and peak RSS rose
+1.00 and 0.78 MiB. All 14 same-image pairs matched WAL volumes
+and emitted zero WAL on repeat FREEZE. Random bytea, indexed
+int4 and int8, and indexed ASCII127 admitted no pages. The
+high-entropy middle-delete fixture admitted four pages per trial.
+The low-admission controls had CPU changes from −3.43% to +5.52%.
+In 14 paired C runs the two alternating text cases were 3.51× and
+3.14× C cluster CPU across FREEZE plus CHECKPOINT and 1.09× and
+0.92× peak backend RSS. Inline indexed controls reached 2.54–3.19×
+cluster CPU and 3.39–3.97× peak RSS. The remaining CPU or RSS
+targets are still open. See
+`/var/tmp/pg-lisp-p14-span-toast-delta-ab.nUiuYd/` and
+`/var/tmp/pg-lisp-p14-span-toast-delta-c-pair.Y8a2rg/`.
+
+Two immediate-stop tests killed an owned server after the first
+durable mixed-page admission and after a successor home write
+before retirement. Each restart recovered all 1,200 survivors,
+matched sampled external payloads and primary index contents, and
+emitted zero WAL on repeat FREEZE after completing maintenance.
+See `/var/tmp/pg-lisp-p14-mixed-toast-crash.PZIg7Y/`.
+
+The replay now charges the predecessor read and checks its full
+page checksum. The regression fixture rejects a changed predecessor
+even when its stored checksum field is intact. With the proposal
+and replay sharing the compactor, replay can reuse the stamp of the
+exact validated WAL reference. An instrumented live run compared
+every reconstructed byte with its independently decoded WAL span.
+All 24,466 pages matched, including repeated text, distinct text,
+and the four high-entropy middle-delete pages. The oracle reads
+each page at admission, so it is kept out of the performance runs.
+See `/var/tmp/pg-lisp-p14-stamped-toast-replay-oracle.w7umBc/`.
+
+The final checksum-validating prototype did not meet the CPU gate.
+On tmpfs, median FREEZE plus CHECKPOINT CPU rose 4.23% and 4.30%
+for repeated and distinct text across two pairs each. In three
+disk pairs per text case it rose 3.95% and 5.89%. The 93.75 and
+97.36 MiB application write reductions did not lower median
+Linux process writeback bytes. Disk wall time moved by −5.23%
+for repeated text and +45.50% for distinct text, with high
+run-to-run variance. All 20 pairs matched WAL volumes and
+emitted zero WAL on repeat FREEZE. The production tree keeps
+prefix deferral. The tested mixed-page changes and Rove cases
+are archived in `/var/tmp/pg-lisp-p14-toast-deferral-prototype.yJ5Xio/prototype.patch`.
+See `/var/tmp/pg-lisp-p14-stamped-toast-delta-ab.abKqoy/` and
+`/var/tmp/pg-lisp-p14-stamped-toast-delta-disk-ab.B70RvR/`.
+
+In the preceding paired C run, fixture setup accounted for
+95.96% of the Lisp peak RSS increase on indexed int4, 95.72%
+on indexed int8 and 92.98% on indexed ASCII127. Peak RSS before
+inserts was about 68 MiB, was 112–119 MiB after deletion, and
+was 114–122 MiB after FREEZE and CHECKPOINT. These measurements
+attribute most of the excess to setup, so tuning the timed VACUUM
+alone cannot bring the indexed fixtures under 3× C peak RSS.
+
 A current CPU and allocation profile separated fixture population
 from first FREEZE. TOAST insertion accounted for 6,357 of 12,000
 population allocation samples on alternating external text and
