@@ -1266,7 +1266,9 @@ Generated input with no heap scan has no compressed datum origin to reuse."
                          (lambda (row) (funcall insert-row expressions (car row))))))
 
 (defun inline-insert-select-plan-p (node)
-  "Recognize generated input whose evaluation cannot observe delayed heap writes."
+  "Recognize generated input whose evaluation cannot observe delayed heap writes.
+Text concatenation and integer-to-text conversion use built-in evaluation and
+can batch with generated rows without invoking a routine or reading a table."
   (labels ((value-p (expression)
              (case (first expression)
                ((:col :const :parameter) t)
@@ -1276,8 +1278,14 @@ Generated input with no heap scan has no compressed datum origin to reuse."
                                       (value-p (second clause))))
                                (second expression))
                         (or (null (third expression)) (value-p (third expression)))))
+               (:concat
+                (and (eq (expr-type expression) :text)
+                     (eq (expr-type (second expression)) :text)
+                     (eq (expr-type (third expression)) :text)
+                     (value-p (second expression))
+                     (value-p (third expression))))
                (:cast
-                (and (member (expr-type expression) '(:int2 :int4 :int8))
+                (and (member (expr-type expression) '(:int2 :int4 :int8 :text))
                      (member (expr-type (second expression)) '(:int2 :int4 :int8))
                      (value-p (second expression))))))
            (series-p (call)

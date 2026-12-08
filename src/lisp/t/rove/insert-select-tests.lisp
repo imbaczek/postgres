@@ -52,6 +52,49 @@
             (rove:ok (eq expected (not (null (inline-insert-select-plan-p (query-plan-physical source)))))
                      sql))))))
 
+(rove:deftest inline-insert-select-batches-generated-text
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (columns (vector (make-pg-column :name "id" :type :int8 :typmod -1 :attnum 1)
+                            (make-pg-column :name "payload" :type :varchar :typmod 131 :attnum 2)))
+           (table (make-pg-class :oid 9001 :name "dst" :relfilenode 9001 :columns columns))
+           (publish (symbol-function 'publish-indexed-insert-batch))
+           (sizes nil)
+           (stored nil))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "dst" (database-tables database)) table)
+      (flet ((prepare (sql)
+               (prepare-dml-subqueries (first (parse-statements sql)))))
+        (let* ((prepared
+                 (prepare "INSERT INTO dst SELECT id,
+                         (CASE WHEN id % 2 = 0 THEN 'café' ELSE '世界' END) || id::text
+                         FROM generate_series('-1'::bigint,128::bigint) AS input(id)"))
+               (source (getf prepared :insert-source-plan))
+               (volatile (prepare "INSERT INTO dst SELECT id, 'x' || length(random()::text)::text
+                                 FROM generate_series(1::bigint,2::bigint) AS input(id)")))
+          (rove:ok (inline-insert-select-plan-p (query-plan-physical source)))
+          (rove:ok (not (inline-insert-select-plan-p
+                         (query-plan-physical (getf volatile :insert-source-plan)))))
+          (unwind-protect
+               (progn
+                 (setf (symbol-function 'publish-indexed-insert-batch)
+                       (lambda (target relation xid indexes batch &key branch-scratch inline-toast-p)
+                         (declare (ignore target relation xid indexes branch-scratch inline-toast-p))
+                         (push (length batch) sizes)
+                         (dolist (entry batch)
+                           (push (coerce (deform-heap-tuple (second entry) columns) 'list) stored))
+                         t))
+                 (let ((*subquery-registered-relations* (getf (query-plan-prepared source) :relations)))
+                   (rove:ok (= 130 (insert-inline-select-batches source prepared table 9001 1 '(:index)))))
+                 (rove:ok (equal (nreverse sizes) '(64 64 2)))
+                 (rove:ok (equal (nreverse stored)
+                                 (loop for i from -1 to 128
+                                       collect (list i (format nil "~A~D"
+                                                               (if (evenp i) "café" "世界")
+                                                               i))))))
+            (setf (symbol-function 'publish-indexed-insert-batch) publish))))))
+
 (rove:deftest inline-insert-select-flushes-bounded-batches-before-scalar-fallback
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))

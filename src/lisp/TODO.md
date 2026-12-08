@@ -9893,6 +9893,27 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
       The prototype was reverted. Replay and patch are under
       `/var/tmp/pg-lisp-p13-leaf-entry-scratch-ab.knGaZZ/`.
 
+      Generated INSERT SELECT can batch built-in text concatenation
+      with integer-to-text conversion. The plan still rejects table
+      sources and routine calls inside those expressions. In 36
+      same-image pairs the mixed UTF-8 cursor setup allocated about
+      133 MiB less and used about 60% less CPU at both memory settings.
+      In 24 corrected C/Lisp/Lisp holdout trios covering int4 and int8
+      indexes and an unindexed heap, setup allocation fell 58–111 MiB
+      and total CPU including setup fell 51–60%. Client peak RSS
+      changed by −4.7 to +4.9 MiB. All result checks passed.
+      The first holdout run used an arithmetic series bound that
+      kept both Lisp arms on the scalar path.
+      See `/var/tmp/pg-lisp-p13-inline-text-expressions-ab.hhbNKt/` and
+      `/var/tmp/pg-lisp-p13-inline-text-holdout-ab.3aPFTS/`.
+
+      The enabled code passed 24 fresh C/Lisp pairs, all 2,228
+      Rove tests and paired DML recovery. Client CPU medians were
+      1.86–3.99× C and peak RSS was 2.47–3.90× C. The wide ASCII
+      and wide UTF-8 cases met both targets at both work_mem settings.
+      The two short UTF-8 cases still exceeded the RSS target.
+      See `/var/tmp/pg-lisp-p13-inline-text-production-c.b1rCHi/`.
+
      Allocation sampling during population on a fresh image found
      `make-page` in 12.6–13.8% and `buf-read` page copies in about 11%
      of samples for the int4, int8 and interleaved bytea and text cases.
