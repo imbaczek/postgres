@@ -2179,6 +2179,12 @@ both before writing can be interrupted."
           (query-row-spool-memory-bytes spool) 0))
   spool)
 
+(declaim (inline compact-query-row-charge))
+
+(defun compact-query-row-charge (row wire-text-slots)
+  "Charge the retained row and the list cell and index slot that coexist during adoption."
+  (+ 32 (query-spill-value-size row wire-text-slots)))
+
 (defun query-row-spool-append (spool row &optional (spill #'query-row-spool-spill) temp-owner copy-row)
   "Retain ROW, using SPILL when the spool first needs a file.
 TEMP-OWNER lets a producer under a different scope append in memory
@@ -2191,8 +2197,7 @@ Spill writers finish encoding borrowed rows before returning."
   (let* ((output (query-row-spool-output-stream spool))
          (row-bytes (unless (or output (query-row-spool-hash-spill-p spool))
                       (if (query-row-spool-compact-p spool)
-                          ;; The list cell and index slot coexist during adoption.
-                          (+ 32 (query-spill-value-size row (query-row-spool-wire-text-slots spool)))
+                          (compact-query-row-charge row (query-row-spool-wire-text-slots spool))
                           (query-spill-record-size row))))
          (spill-p (and (not output)
                        (or (query-row-spool-hash-spill-p spool)

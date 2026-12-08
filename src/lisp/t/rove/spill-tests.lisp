@@ -386,6 +386,44 @@
              (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
         (close-sql-iterator reader))))
 
+(rove:deftest singleton-routine-result-uses-the-same-memory-budget-as-the-spool
+    (let* ((*backend* nil)
+           (*query-temp-directory* (uiop:temporary-directory))
+           (fields '(("payload" :varchar)))
+           (charge (compact-query-row-charge (vector "東京") nil)))
+      (dolist (budget (list (1- charge) charge))
+        (let ((*query-work-memory-bytes* budget)
+              (*statement-resource-usage* (make-statement-resource-usage)))
+          (with-query-temp-files
+            (let* ((borrowed (vector (copy-seq "東京")))
+                   (reader (materialize-routine-set
+                            (lambda (emit)
+                              (funcall emit borrowed t)
+                              (setf (char (aref borrowed 0) 0) #\x))
+                            :record-fields fields)))
+              (unwind-protect
+                   (multiple-value-bind (row present-p) (sql-iterator-next reader)
+                     (rove:ok present-p)
+                     (rove:ok (eq fields (sql-record-fields row)))
+                     (rove:ok (equalp #("東京") (sql-record-values row)))
+                     (rove:ok (not (nth-value 1 (sql-iterator-next reader))))
+                     (rove:ok (eql (< budget charge)
+                                   (plusp (statement-resource-usage-spill-read-bytes
+                                           *statement-resource-usage*)))))
+                (close-sql-iterator reader))))))
+      (let ((reader (materialize-routine-set (lambda (emit) (funcall emit nil)))))
+        (unwind-protect
+             (progn
+               (rove:ok (equal '(nil t) (multiple-value-list (sql-iterator-next reader))))
+               (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+          (close-sql-iterator reader)))
+      (rove:ok (rove:signals
+                (materialize-routine-set
+                 (lambda (emit)
+                   (funcall emit 1)
+                   (ereport "22012" "division by zero")))
+                'pg-error))))
+
 (rove:deftest materialized-routine-set-replays-fixed-record-fields
     (let ((*backend* nil)
           (*query-temp-directory* (uiop:temporary-directory))
@@ -424,7 +462,7 @@
            (fields '(("id" :int4) ("payload" :varchar 2)))
            (payload (copy-seq "東京"))
            (scratch (vector 0 payload))
-           (one-row-budget (+ 32 (query-spill-value-size scratch))))
+           (one-row-budget (compact-query-row-charge scratch nil)))
       (dolist (budget (list 1 one-row-budget 4096))
         (let ((*query-work-memory-bytes* budget)
               (*statement-resource-usage* (make-statement-resource-usage)))

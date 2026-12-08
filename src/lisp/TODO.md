@@ -6469,6 +6469,37 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
    `/var/tmp/pg-lisp-p12-dynamic-typed-call-ab.MPNbjg/` and
    `/var/tmp/pg-lisp-p12-dynamic-typed-call-final.K3u0Jy/`.
 
+   A phase census at `22570e463fa` passed 18 C/Lisp trios at
+   20,000 rows across the five CALL cases and the exception
+   workload. Median CALL peaks were 95.9–96.3 MiB at the default
+   32 MiB collection interval. A diagnostic full collection
+   after result verification left 63.3–63.4 MiB current RSS
+   and released 32.5–32.9 MiB of anonymous residency. A steady
+   16 MiB interval lowered CALL peaks to 80.9–81.2 MiB.
+   The UTF-8 CALL used 16% more CPU with that interval while
+   the other workloads improved. Every CALL remained above the
+   3× peak RSS target, with C peaking below 19 MiB. The server
+   collection interval stays at its current setting. Logs
+   are under `/var/tmp/pg-lisp-p12-call-rss-census.8n1JZz/`.
+
+   A lazy singleton result trial retained the first fitting row
+   directly and opened the usual compact spool only for an
+   oversized first row or a second row. All 21 same-image pairs
+   matched exact results. The five CALL workloads saved
+   3.60–3.67 MiB allocation and used 3.0–8.0% less CPU.
+   Integer and ASCII127 SQL set holdouts had flat allocation.
+   Median paired peak RSS shifted by at most 0.13 MiB.
+   Logs and replay are under
+   `/var/tmp/pg-lisp-p12-lazy-routine-spool-ab.pct20c/`.
+   The production path passed the 81-pair routine matrix,
+   2,227 Rove checks and 189 client scenarios per engine.
+   The final 21 paired CALL and SQL set runs all met the CPU
+   target at 1.82–2.83× C. The focused spill checks cover the
+   exact memory boundary, borrowed-row copying, NIL results,
+   and a producer error after a row. Logs are under
+   `/var/tmp/pg-lisp-p12-lazy-routine-spool-production.9BvzBj/`
+   and `/var/tmp/pg-lisp-p12-singleton-result-final.N2XLEg/`.
+
 ## P13 — Client protocol and tooling compatibility
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11

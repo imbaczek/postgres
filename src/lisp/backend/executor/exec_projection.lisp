@@ -4,23 +4,24 @@
 
 (defun materialize-routine-set (produce &key record-fields record-values-only-p wire-text-slots)
   "Finish a FROM routine's body before exposing its first row.
+A single result that fits the memory budget can be held without a spool.
 PRODUCE normally transfers an independently owned SQL value to its receiver.
 With RECORD-FIELDS, every value is a record with that validated descriptor.
 Store only the row values. Restore the shared descriptor when reading unless
 RECORD-VALUES-ONLY-P requests the owned vectors for a FROM scan.
 WIRE-TEXT-SLOTS may borrow validated UTF-8 bytes for a terminal wire encoder.
 A producer using RECORD-FIELDS can also pass a borrowed fixed row vector
-with a second argument of T. The spool copies it only for in-memory retention."
+with a second argument of T. Only in-memory retention requires copying it."
   ;; EXEC_ITERATOR is loaded after this file.
   (declare (notinline sql-iterator-next-after-poll))
   (let ((spool nil) (store nil) (complete nil)
+                    (first-row nil) (first-row-p nil)
+                    (memory-limit (max 1 (effective-query-work-memory-bytes)))
                     (wrap-record-p (and record-fields (not record-values-only-p)))
                     (output-owner *query-temp-cleanup-owner*)
                     (output-quota *query-temp-quota*))
     (unwind-protect
          (progn
-           (setf spool (make-compact-query-row-spool)
-                 (query-row-spool-wire-text-slots spool) wire-text-slots)
            (flet ((spill (spool)
                     ;; Retain the output file after the routine body owner closes.
                     (unless output-owner
@@ -30,11 +31,34 @@ with a second argument of T. The spool copies it only for in-memory retention."
              (declare (dynamic-extent #'spill))
              (funcall produce
                       (lambda (value &optional borrowed-row-p)
-                        (let ((*query-temp-quota* output-quota))
-                          (if borrowed-row-p
-                              (query-row-spool-append spool value #'spill nil #'copy-subquery-value)
-                              (query-row-spool-append
-                               spool (if record-fields (sql-record-values value) value) #'spill))))))
+                        (let* ((*query-temp-quota* output-quota)
+                               (row (if (and record-fields (not borrowed-row-p))
+                                        (sql-record-values value)
+                                        value)))
+                          (cond
+                            ((and (null spool) (not first-row-p)
+                                  (<= (compact-query-row-charge row wire-text-slots) memory-limit))
+                             (setf first-row (if borrowed-row-p (copy-subquery-value row) row)
+                                   first-row-p t))
+                            (t
+                             (unless spool
+                               (setf spool (make-compact-query-row-spool memory-limit)
+                                     (query-row-spool-wire-text-slots spool) wire-text-slots)
+                               (when first-row-p
+                                 (query-row-spool-append spool first-row #'spill)
+                                 (setf first-row nil first-row-p nil)))
+                             (query-row-spool-append spool row #'spill nil
+                                                     (when borrowed-row-p #'copy-subquery-value))))))))
+           (unless spool
+             (return-from materialize-routine-set
+               (make-sql-iterator
+                (lambda ()
+                  (when first-row-p
+                    (setf first-row-p nil)
+                    (let ((row (shiftf first-row nil)))
+                      (values (if wrap-record-p (make-sql-record :fields record-fields :values row) row)
+                              t))))
+                (lambda () (setf first-row nil first-row-p nil)))))
            (query-row-spool-seal spool)
            (prog1
                (if (query-row-spool-pathname spool)
