@@ -6387,6 +6387,22 @@ invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
                 The trial stayed out of production. Logs are under
                 `/var/tmp/pg-lisp-p12-sum-inline-length.MoLZWn/`.
 
+   A fresh 2,000-call binary comparison at `fd6039414eb` covered
+   `RETURN QUERY CALL` with integer, bigint, ASCII varchar and UTF-8 text
+   procedure outputs. All 12 paired results matched. Median CPU was
+   3.28×, 3.36×, 3.96× and 3.91× C respectively. Separate instrumentation
+   measured 8.7–12.2 ms and 5.2–6.7 MiB allocated in CALL preparation.
+   Argument analysis and overload resolution accounted for nearly all
+   of that phase. Logs and replay are under
+   `/var/tmp/pg-lisp-p12-return-query-call-phase-ab.2qfyYX/`.
+   A trial filtered OUT arguments directly by mode when CALL did not
+   need writable output variables. All 12 paired binary results matched.
+   Compared with the baseline, the four cases allocated 0.28–0.31 MiB
+   less and peaked 0.84–1.21 MiB lower. CPU ranged from 3.9% lower to
+   6.1% higher across the separate image runs. The trial stayed out of
+   production. The patch and replay are under
+   `/var/tmp/pg-lisp-p12-return-query-call-phase-ab.r5oMqo/`.
+
 ## P13 — Client protocol and tooling compatibility
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11
