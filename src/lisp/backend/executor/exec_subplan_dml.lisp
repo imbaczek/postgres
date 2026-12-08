@@ -1343,7 +1343,9 @@ and internal failures propagate immediately."
   "Publish bounded batches from an independent generated SELECT.
 Replay rejected batches in input order. A later source error must allow the
 pending prefix to report an earlier scalar error. The publisher copies tuple
-bytes before releasing the batch, so tuple buffers can be reused."
+bytes before releasing the batch, so tuple buffers can be reused. Pending
+indexed rows are (values tuple) publisher entries. Unindexed batches retain
+value vectors for replay and tuples in a separate list."
   (let* ((columns (pg-class-columns table))
          (branch-scratch (and indexes (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
@@ -1356,8 +1358,8 @@ bytes before releasing the batch, so tuple buffers can be reused."
          (batch-size 64)
          (compaction-scratch-cell (unless indexes (list nil)))
          (tuple-buffers (make-array batch-size :initial-element nil))
-         (tuples nil)
-         (rows nil)
+         (unindexed-tuples nil)
+         (pending-rows nil)
          (pending 0)
          (batching-p t)
          (count 0))
@@ -1365,18 +1367,20 @@ bytes before releasing the batch, so tuple buffers can be reused."
                ;; The admitted writer is already excluded from logical capture.
                (insert-tuple-with-unique table values)
                (incf count))
+             (replay-rows (batch-rows)
+               (dolist (entry batch-rows)
+                 (insert-scalar (if indexes (first entry) entry))))
              (flush ()
-               (when tuples
+               (when pending-rows
                  (check-for-interrupts)
-                 (let ((publish-tuples (nreverse tuples))
-                       (publish-rows (nreverse rows))
+                 (let ((publish-tuples (nreverse unindexed-tuples))
+                       (publish-rows (nreverse pending-rows))
                        (size pending))
                    ;; A publisher error may follow writes. Only unpublished input can replay.
-                   (setf tuples nil rows nil pending 0)
+                   (setf unindexed-tuples nil pending-rows nil pending 0)
                    (if (if indexes
                            (publish-indexed-insert-batch
-                            table relfilenode xid indexes
-                            (mapcar #'list publish-rows publish-tuples)
+                            table relfilenode xid indexes publish-rows
                             :branch-scratch branch-scratch :inline-toast-p t)
                            (progn
                              (detach-select-index-scans)
@@ -1386,7 +1390,7 @@ bytes before releasing the batch, so tuple buffers can be reused."
                        (incf count size)
                        (progn
                          (setf batching-p nil)
-                         (dolist (values publish-rows) (insert-scalar values)))))))
+                         (replay-rows publish-rows))))))
              (append-row (expressions environment)
                (check-for-interrupts)
                (let ((values (map 'vector (lambda (expr) (eval-subquery-assignment expr environment))
@@ -1409,8 +1413,11 @@ bytes before releasing the batch, so tuple buffers can be reused."
                    (if (and tuple (<= (length tuple) +toast-tuple-target+))
                        (progn
                          (setf (svref tuple-buffers pending) tuple)
-                         (push values rows)
-                         (push tuple tuples)
+                         (if indexes
+                             (push (list values tuple) pending-rows)
+                             (progn
+                               (push values pending-rows)
+                               (push tuple unindexed-tuples)))
                          (when (= (incf pending) batch-size) (flush)))
                        (progn
                          (when tuple (fill (cdr layout) nil))
@@ -1421,9 +1428,8 @@ bytes before releasing the batch, so tuple buffers can be reused."
         (if indexes
             (handler-case (produce)
               (pg-error (condition)
-                (when (and tuples (insert-select-replayable-row-error-p condition))
-                  (dolist (values (nreverse rows))
-                    (insert-scalar values)))
+                (when (and pending-rows (insert-select-replayable-row-error-p condition))
+                  (replay-rows (nreverse pending-rows)))
                 (error condition)))
             (produce)))
       (flush))
