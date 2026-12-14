@@ -177,9 +177,9 @@
              (sb-thread:make-thread
               (lambda ()
                 (let ((*query-execution-owner-reload-wait-hook*
-                        (lambda (generation)
-                          (declare (ignore generation))
-                          (sb-thread:signal-semaphore waiting))))
+                        (lambda (owners)
+                          (when (member owner owners)
+                            (sb-thread:signal-semaphore waiting)))))
                   (unwind-protect
                        (call-with-live-operation-reload (lambda () (setf ran t)))
                     (sb-thread:signal-semaphore finished))))
@@ -197,6 +197,31 @@
              (rove:ok ran))
         (close-query-execution-owner owner)
         (sb-thread:join-thread worker :timeout 5))))
+
+(rove:deftest reload-waits-only-for-captured-executable-owners
+    ;; Run an observer between census and wait. The cancellation checkpoint
+    ;; reports whether reload would sleep without relying on thread timing.
+    (flet ((wait-state (owners)
+             (catch 'wait-state
+               (wait-for-query-execution-owners owners (lambda () (throw 'wait-state :waiting)))
+               :retry)))
+      (let* ((*query-execution-owners* (make-hash-table :test #'eq))
+             (first (make-query-execution-owner))
+             (second (make-query-execution-owner))
+             (later nil))
+        (unwind-protect
+             (let ((owners (query-execution-owner-reload-state t)))
+               (close-query-execution-owner (make-query-execution-owner))
+               (rove:ok (eq :waiting (wait-state owners)))
+               (setf later (make-query-execution-owner))
+               (close-query-execution-owner first)
+               (rove:ok (eq :waiting (wait-state owners)))
+               (mark-query-execution-owner-data-only second)
+               (rove:ok (eq :retry (wait-state owners)))
+               (rove:ok (eq :waiting (wait-state (query-execution-owner-reload-state t)))))
+          (when later (close-query-execution-owner later))
+          (close-query-execution-owner second)
+          (close-query-execution-owner first)))))
 
 (rove:deftest query-owner-self-reload-queues-without-waiting
     (let ((owner (make-query-execution-owner)) (*reload-requests* 0) (ran nil))

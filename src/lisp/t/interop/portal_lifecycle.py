@@ -33,7 +33,7 @@ def reload_while_suspended(port, base, root, pid, sql, name):
         expect_kinds(cycle(peer, [parse(sql, name=b'p'), bind((), portal=b'p', statement=b'p'),
                                   execute(1, b'p')]), [b'1', b'2', b'D', b's', b'Z'])
         expression = ('(setf pg::*query-execution-owner-reload-wait-hook* '
-                      f'(lambda (generation) (declare (ignore generation)) '
+                      f'(lambda (owners) (declare (ignore owners)) '
                       f'(with-open-file (s {json.dumps(str(marker))} :direction :output '
                       ':if-exists :supersede :if-does-not-exist :create) (write-line "waiting" s))))')
         control(base, socket, expression)

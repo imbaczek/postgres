@@ -1,6 +1,11 @@
 # P13 client capability baseline
 
-The latest local RAM-disk run required C and Lisp parity with
+The local suspended-portal reload qualification included the startup
+timeout check. Each engine passed 190 scenarios with psql 20devel and
+183 with psql 16.16, with seven matching diagnostics on 16.16.
+The Python clients were psycopg2 2.9.11 and psycopg 3.2.9.
+
+An earlier RAM-disk run required C and Lisp parity with
 `PG_LISP_REGEX_LIBRARY` unset. Each engine passed 185 scenarios with psql
 20devel. With psql 16.15 each passed 178 scenarios and matched seven expected
 diagnostics. After an immediate restart, psycopg2 2.9.11 and psycopg 3.2.9
@@ -9,8 +14,7 @@ it, and queried both views with a bound parameter.
 
 Reports are archived under
 `/var/tmp/pg-lisp-p13-current-client-matrix.RgBffz/ramdisk-logs.sROmKP/run.CwaZN3/`.
-The workflow passed local actionlint validation. Hosted execution remains
-unverified.
+The workflow passed local actionlint validation.
 
 The RAM-disk rerun after the FETCH replay and DataRow scratch changes
 passed all 181 scenarios per engine with both psql 16.15 and 20devel.
@@ -373,10 +377,9 @@ python src/lisp/t/interop/client-capabilities.py \
 The output contains `report.json` and per-server logs. The psql logs include
 the generated SQL from `-E`, the psycopg2 logs contain the executed SQL exposed
 by the cursor, and the psycopg 3 logs contain libpq frontend/backend traces.
-The continuous workflow passes `--defer-startup-timeout` while authentication
-work is deferred. This owned-server option records `startup_packet_timeout`
-under `deferred_scenarios` in the report. Strict parity still applies to every
-executed scenario.
+Both continuous client matrices include `startup_packet_timeout`. Local
+owned-server runs with `--defer-startup-timeout` list that scenario under
+`deferred_scenarios` and provide only partial coverage.
 The role membership run passed 181 scenarios per engine with each of
 psql 16.15 and 20devel. Each run covered 108 psql, 68 psycopg 3.2.9,
 and five psycopg2 2.9.11 scenarios. Both psql versions rendered

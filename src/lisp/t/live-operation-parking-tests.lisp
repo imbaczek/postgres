@@ -878,7 +878,7 @@
       (unwind-protect
            (progn
              (setf pg::*query-execution-owner-reload-wait-hook*
-                   (lambda (generation) (declare (ignore generation))
+                   (lambda (owners) (declare (ignore owners))
                      (sb-thread:signal-semaphore waiting)))
              (call-with-reload-worker-test-state
               (lambda ()

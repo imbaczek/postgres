@@ -822,8 +822,8 @@ and after FUNCTION and preserve its values.  Unwind releases only an acquired ga
             (invoke *live-operation-quiescence-owner*))))))
 
 (defun try-call-with-live-operation-reload (function)
-  ;; Check both censuses while admission is closed. Return their generations
-  ;; instead of waiting here, so the caller can reopen admission first.
+  ;; Check both censuses while admission is closed. Return the parked
+  ;; generation and executable owners so the caller can reopen before waiting.
   (sb-thread:with-mutex (*reload-run-lock*)
     (with-live-operation-quiescence
       (let ((generation
@@ -831,12 +831,10 @@ and after FUNCTION and preserve its values.  Unwind releases only an acquired ga
                (lambda ()
                  (when (plusp (hash-table-count *live-operation-parked*))
                    *live-operation-park-generation*)))))
-        (multiple-value-bind (owners owner-generation)
-            (query-execution-owner-reload-state t)
-          (cond
-            (owners (values nil nil generation owner-generation))
-            (generation (values nil nil generation nil))
-            (t (values t (multiple-value-list (funcall function)) nil nil))))))))
+        (let ((owners (query-execution-owner-reload-state t)))
+          (if (or owners generation)
+              (values nil nil generation owners)
+              (values t (multiple-value-list (funcall function)) nil nil)))))))
 
 (defun call-with-live-operation-reload (function)
   "Run FUNCTION after active, parked, and suspended query owners have drained.
@@ -850,12 +848,11 @@ taken by the code caller only after the active, parked and query-owner drains."
   (loop
     (when *live-operation-drain-cancel-check*
       (funcall *live-operation-drain-cancel-check*))
-    (multiple-value-bind (finished values generation owner-generation)
+    (multiple-value-bind (finished values generation owners)
         (try-call-with-live-operation-reload function)
       (when finished (return (values-list values)))
-      (if owner-generation
-          (wait-for-query-execution-owner-change owner-generation
-                                                 *live-operation-drain-cancel-check*)
+      (if owners
+          (wait-for-query-execution-owners owners *live-operation-drain-cancel-check*)
           (call-with-live-operation-lock
            (lambda ()
              (loop while (and (= generation *live-operation-park-generation*)

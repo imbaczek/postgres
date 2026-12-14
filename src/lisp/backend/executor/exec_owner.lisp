@@ -53,13 +53,10 @@ table.  With no query owner there is no persistent executor to record."
 (defvar *query-execution-owner-cv*
   (sb-thread:make-waitqueue :name "pg persistent query owner change"))
 
-(defvar *query-execution-owner-generation* 0)
-
 (defmacro with-query-execution-owner-registry-update (&body body)
   "Publish a census change and wake reload waiters under the registry lock."
   `(sb-thread:with-mutex (*query-execution-owner-lock*)
      ,@body
-     (incf *query-execution-owner-generation*)
      (sb-thread:condition-broadcast *query-execution-owner-cv*)))
 
 (defvar *query-execution-owner-reload-wait-hook* nil)
@@ -97,10 +94,10 @@ table.  With no query owner there is no persistent executor to record."
                  (progv (mapcar #'car entries) (mapcar #'cdr entries)
                    ,(resume-form
                      '(dolist (entry entries)
-                        (setf (cdr entry) (symbol-value (car entry)))))))))))))
+                       (setf (cdr entry) (symbol-value (car entry)))))))))))))
 
 (define-query-execution-owner-bindings
-  *query-parameter-types* *query-parameter-values*
+    *query-parameter-types* *query-parameter-values*
   *subquery-execution-active-p* *subquery-result-cache* *subquery-registered-relations*
   *subquery-outer-frames* *subquery-output-value*
   *subquery-instrumentation-depth* *cte-execution-context* *cte-open-states*
@@ -138,17 +135,21 @@ table.  With no query owner there is no persistent executor to record."
     (when (gethash owner *query-execution-owners*)
       (setf (gethash owner *query-execution-owners*) :data-only))))
 
+(defun executable-query-owner-mode-p (mode)
+  "A missing registry entry or a fully materialized cursor cannot block reload."
+  (and mode (not (eq mode :data-only))))
+
 (defun query-execution-owner-reload-state (&optional executable-only-p)
-  "Copy the registered owners and their census generation for cleanup or reload."
+  "Copy the registered owners for cleanup or reload."
   (sb-thread:with-mutex (*query-execution-owner-lock*)
-    (values (loop for owner being the hash-keys of *query-execution-owners* using (hash-value mode)
-                  unless (and executable-only-p (eq mode :data-only)) collect owner)
-            *query-execution-owner-generation*)))
+    (loop for owner being the hash-keys of *query-execution-owners* using (hash-value mode)
+          when (or (not executable-only-p) (executable-query-owner-mode-p mode)) collect owner)))
 
 (defun query-execution-owner-thread-retains-state-p (&optional (thread sb-thread:*current-thread*))
   (sb-thread:with-mutex (*query-execution-owner-lock*)
     (loop for owner being the hash-keys of *query-execution-owners* using (hash-value mode)
-            thereis (and (not (eq mode :data-only)) (eq thread (query-execution-owner-thread owner))))))
+            thereis (and (executable-query-owner-mode-p mode)
+                         (eq thread (query-execution-owner-thread owner))))))
 
 (defun wait-for-reload-condition (queue mutex check-cancel)
   "Return with MUTEX owned, including after an SBCL timed wait releases it.
@@ -165,14 +166,16 @@ Without CHECK-CANCEL, use the ordinary untimed condition wait."
   (when check-cancel (funcall check-cancel))
   (values))
 
-(defun wait-for-query-execution-owner-change (generation &optional check-cancel)
-  "Wait after reload admission has reopened, allowing clients to retire owners."
+(defun wait-for-query-execution-owners (owners &optional check-cancel)
+  "Wait with admission reopened until the captured owners retire or become data-only.
+An unrelated query must not trigger another drain during a suspended portal's
+Execute or Close. The next closed census checks later arrivals."
   (when *query-execution-owner-reload-wait-hook*
-    (funcall *query-execution-owner-reload-wait-hook* generation))
+    (funcall *query-execution-owner-reload-wait-hook* owners))
   (sb-thread:with-mutex (*query-execution-owner-lock*)
-    (loop while (and (= generation *query-execution-owner-generation*)
-                     (loop for mode being the hash-values of *query-execution-owners*
-                           thereis (not (eq mode :data-only))))
+    (loop while (loop for owner in owners
+                      for mode = (gethash owner *query-execution-owners*)
+                        thereis (executable-query-owner-mode-p mode))
           do (wait-for-reload-condition *query-execution-owner-cv* *query-execution-owner-lock*
                                         check-cancel)))
   (values))
@@ -203,7 +206,8 @@ Without CHECK-CANCEL, use the ordinary untimed condition wait."
     (setf (cdr (assoc '*subquery-execution-active-p* context)) t
           (cdr (assoc '*subquery-instrumentation-depth* context)) 0)
     (sb-sys:without-interrupts
-      (with-query-execution-owner-registry-update
+      ;; A new owner cannot release a waiter on an earlier census.
+      (sb-thread:with-mutex (*query-execution-owner-lock*)
         (setf (gethash owner *query-execution-owners*) t))
       (let ((complete nil))
         (unwind-protect
