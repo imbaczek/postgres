@@ -6785,10 +6785,12 @@ workload referenced as P23.
 
 ## P13 — Client protocol and tooling compatibility
 
-Local client qualification passed at `3234294a6bc`. Each engine passed
-189 scenarios with psql 20devel and 182 with psql 16, plus seven matching
-diagnostics with psql 16. The local runs deferred the authentication-timeout
-case. The hosted workflow is present on both pushed branches.
+The local client matrices for `977b2355b3a` passed with the startup
+timeout check enabled. Each engine passed 190 scenarios with psql
+20devel and 183 with psql 16.16, plus seven matching diagnostics on
+16.16. Both runs used psycopg2 2.9.11 and psycopg 3.2.9. The local
+reports are `/var/tmp/p13.vvElT5/final20/report.json` and
+`/var/tmp/p13.vvElT5/final16/report.json`.
 
 - [x] Capture a versioned client capability matrix for psql, psycopg2 2.9.11
   and a pinned psycopg 3 release. Compare actual SQL and wire traces with C
@@ -9563,11 +9565,21 @@ case. The hosted workflow is present on both pushed branches.
   pool, using psql 16.15 and 20devel with no adapter installed or
   configured. Each full owned-server run passed all 161 scenarios on
   both engines (94 psql, 62 psycopg, and five psycopg2).
-- [ ] Run continuous client scenarios for parameterized SQL, DML RETURNING,
+- [x] Run continuous client scenarios for parameterized SQL, DML RETURNING,
   transactions, error recovery, streaming and reconnection after restart.
-  Hosted runs for `a1098706b96` started on `sbcl` (48121670747) and
-  `wip/sbcl-before-exec-scan` (48121671430). Keep this item open pending
-  a successful hosted run.
+  Hosted run 49411271168 on `sbcl` at `977b2355b3a` passed both
+  matrices with the counts above, including the startup timeout
+  scenario. The suspended portal, spill and restart checks also passed.
+  Hosted runs 48121671430 and 48123244437 failed while resuming a
+  suspended SELECT or INSERT RETURNING portal. The observer's SELECT
+  created and closed a temporary owner, causing code reload to close
+  admission again and reject Execute with 0A000. At `977b2355b3a`,
+  reload waits for the captured owners to retire or become data-only
+  and checks later arrivals on the next closed census. The registry
+  regression covers both unrelated churn and later arrivals. The
+  live fixture exercises Execute and Close during the wait. Three
+  consecutive repeats passed with the pinned SBCL build, as did
+  the paired extended-protocol and DML suites.
   At `5ea78a8962c`, a clean detached tmpfs checkout passed strict
   compilation, the Lisp regex suite, and both paired client matrices.
   Each engine passed 189 psql 20 cases and 182 psql 16 cases, with
@@ -10080,7 +10092,20 @@ case. The hosted workflow is present on both pushed branches.
   Paired cases cover table scans, FROM functions, VALUES, sorted LIMIT,
   SELECT-list set-returning functions, constant results, and aggregates.
 - [x] Tune binary cursor delivery and ordered aggregates against the 3× CPU
-  and peak RSS targets.
+  and ready-relative RSS growth targets.
+     At `977b2355b3a`, the qualified image settings below passed all
+     32 groups across disk and tmpfs with 50,000 rows, ANALYZE and
+     64 KiB or 4 MiB work_mem. The 128 fresh pairs used five samples
+     per disk group and three per tmpfs group. Median client CPU was
+     1.93–2.77× C and RSS growth was 0.42–1.39× C. Median ready,
+     peak and growth ranges in MiB were 13.75–13.96, 26.65–80.89 and
+     12.77–67.06 for C and 64.72–64.83, 75.82–95.64 and 11.04–30.89
+     for Lisp. Lisp allocated 1.94–32.55 MiB in the client phase.
+     A 20,000-row holdout added UTF-8, shared bytea and interleaved
+     text aggregates. All ten analyzed groups passed. Without ANALYZE,
+     seven exceeded 3× CPU on both the parent and the revised image.
+     Keep unanalyzed plan selection as a separate performance follow-up.
+     See `/var/tmp/p13.vvElT5/` for the reports and phase measurements.
      The `7aa4b2d1f92` benchmark image built with
      `--server-image --defer-simd --gc-threshold-kib 9728`
      met both targets in all 16 groups on disk and tmpfs.

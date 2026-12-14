@@ -116,7 +116,8 @@ def resources(pid):
     for thread in (proc / "task").glob("*/schedstat"):
         try:
             thread_cpu[thread.parent.name] = int(thread.read_text().split()[0])
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A thread can exit before open or between open and read.
             continue
     status = (proc / "status").read_text()
     peak_kib = int(re.search(r"^VmHWM:\s+(\d+)", status, re.M)[1])
