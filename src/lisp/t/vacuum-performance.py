@@ -39,6 +39,7 @@ NETWORK_CASE = "network_multi_index"
 UNSIGNED_INDEX_CASE = "unsigned64_multi_index"
 SEGMENTED_CASES = {"segmented_text": "text", "segmented_bytea": "bytea"}
 RANDOM_BYTEA_CASE = "external_bytea_random"
+INDEXED_ASCII_CASE = "ascii127_index"
 ASCII_PAYLOAD = "a" * 127
 EXTERNAL_PAYLOADS = {
     "external_text": "PgLisp!" * 512,
@@ -116,8 +117,12 @@ def populate(connection, case, rows):
            for case, kind in SEGMENTED_CASES.items()},
     }
     base_case = "external_bytea" if case == RANDOM_BYTEA_CASE else case
+    if case == INDEXED_ASCII_CASE:
+        base_case = "ascii127_heap"
     definition = definitions[SHUFFLED_CASES.get(base_case, MULTI_INDEX_CASES.get(base_case, base_case))]
     connection.query(f"CREATE TABLE vacuum_probe ({definition}) WITH (autovacuum_enabled = false)")
+    if case == INDEXED_ASCII_CASE:
+        connection.query("CREATE INDEX vacuum_ascii_payload ON vacuum_probe(payload)")
     if case in MULTI_INDEX_CASES:
         connection.query("CREATE INDEX vacuum_mod17 ON vacuum_probe ((id % 17))")
         connection.query("CREATE INDEX vacuum_mod31 ON vacuum_probe ((id % 31))")
@@ -130,7 +135,7 @@ def populate(connection, case, rows):
     if case in SEGMENTED_CASES:
         connection.query("CREATE INDEX vacuum_payload ON vacuum_probe(payload, id)")
     payload = ""
-    if case == "ascii127_heap":
+    if base_case == "ascii127_heap":
         payload = f",'{ASCII_PAYLOAD}'"
     elif case in EXTERNAL_CASES:
         connection.query("ALTER TABLE vacuum_probe ALTER COLUMN payload SET STORAGE EXTERNAL")
@@ -159,7 +164,7 @@ def populate(connection, case, rows):
 def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_freeze,
               measure_analyze=False, measure_wal=False, checkpoint_before_vacuum=False,
               measure_gc=False, measure_io=False, measure_cluster=False, measure_checkpoint=False,
-              *, delete_layout):
+              *, delete_layout, measure_allocations=True):
     if delete_layout == "middle":
         start = max(2, rows // 4 + 1)
         deleted = range(start, start + rows // 2)
@@ -181,7 +186,7 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
             )
         _, _, ready_rss_kib = SUPPORT["resources"](pid)
         measure = partial(SUPPORT["measure"], connection, pid, server, sample, case,
-                          capture_allocations=True, capture_gc=measure_gc, capture_io=measure_io,
+                          capture_allocations=measure_allocations, capture_gc=measure_gc, capture_io=measure_io,
                           cluster_pid=cluster_pid, ready_rss_kib=ready_rss_kib)
         if measure_setup:
             measure("setup_insert", partial(populate, case=case, rows=rows))
@@ -235,7 +240,9 @@ def benchmark(port, server, case, rows, sample, measure_setup, freeze, repeat_fr
         if freeze and server and case in MULTI_INDEX_CASES:
             for index in ("vacuum_probe_pkey", "vacuum_mod17", "vacuum_mod31"):
                 verify_index_leaf_entries(server, connection, index, len(survivors), 0)
-        if case == "ascii127_heap":
+        if freeze and server and case == INDEXED_ASCII_CASE:
+            verify_index_leaf_entries(server, connection, "vacuum_ascii_payload", len(survivors), 0)
+        if case in ("ascii127_heap", INDEXED_ASCII_CASE):
             assert connection.query(
                 "SELECT count(*) FROM vacuum_probe "
                 f"WHERE payload IS NULL OR payload <> '{ASCII_PAYLOAD}'"
@@ -316,7 +323,7 @@ def main():
     parser.add_argument("--delete-layout", choices=("alternating", "middle"), default="alternating",
                         help="delete alternating IDs or a contiguous middle range of IDs")
     parser.add_argument("--case", choices=(*CASES, *SHUFFLED_CASES, *MULTI_INDEX_CASES,
-                                          RANDOM_BYTEA_CASE, NETWORK_CASE, UNSIGNED_INDEX_CASE,
+                                          RANDOM_BYTEA_CASE, INDEXED_ASCII_CASE, NETWORK_CASE, UNSIGNED_INDEX_CASE,
                                           *SEGMENTED_CASES),
                         action="append")
     parser.add_argument("--engine", choices=("both", "c", "lisp"), default="both")
@@ -325,8 +332,11 @@ def main():
     parser.add_argument("--freeze", action="store_true", help="measure VACUUM (FREEZE)")
     parser.add_argument("--measure-wal", action="store_true",
                         help="report WAL insert-position advance for each vacuum phase")
-    parser.add_argument("--measure-gc", action="store_true",
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument("--measure-gc", action="store_true",
                         help="report Lisp GC CPU alongside total CPU and allocation")
+    probes.add_argument("--no-allocations", action="store_true",
+                        help="omit Lisp allocation probes for separate CPU timing runs")
     parser.add_argument("--measure-io", action="store_true",
                         help="report per-process Linux I/O counters for each measured phase")
     parser.add_argument("--measure-cluster", action="store_true",
@@ -352,7 +362,7 @@ def main():
                             checkpoint_before_vacuum=args.checkpoint_before_vacuum,
                             measure_gc=args.measure_gc, measure_io=args.measure_io,
                             measure_cluster=args.measure_cluster, measure_checkpoint=args.measure_checkpoint,
-                            delete_layout=args.delete_layout)
+                            delete_layout=args.delete_layout, measure_allocations=not args.no_allocations)
             engines = ("c", "lisp") if sample % 2 else ("lisp", "c")
             for engine in engines:
                 if args.engine not in ("both", engine):

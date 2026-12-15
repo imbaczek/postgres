@@ -28,6 +28,8 @@
   (declare (ignore name page offset width reader))
   #-x86-64 nil)
 
+(declaim (sb-ext:maybe-inline page-u16 page-u32 page-set-u32 page-set-lp))
+
 (defun page-u16 (page off)
   (flet ((load-word (page off)
            (logior (aref page off)
@@ -256,7 +258,7 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
   (flet ((compact (page new)
            (let ((n (page-lp-count page))
                  (upper +blcksz+))
-             (declare (type fixnum n upper))
+             (declare (type fixnum n upper) (inline maxalign page-u32 page-set-u32 page-set-lp))
              (initialize-compacted-page-header page new n)
              (loop for i fixnum from 1 to n
                    do (multiple-value-bind (off flags len) (page-get-lp page i)

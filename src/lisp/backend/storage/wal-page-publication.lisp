@@ -147,8 +147,12 @@ Record the current maps and WAL identity while the caller holds *WAL-LOCK*."
   (call-with-wal-spool-owner
    (wal-page-publication-spool owner)
    (lambda () (logical-spool-seal (wal-page-publication-spool owner))))
-  (let ((replacement-pages (make-hash-table :test #'equal))
-        (replacement-contributors (make-hash-table :test #'equal)))
+  (let* ((size (when (eq kind :maintenance)
+                 (min 512 (hash-table-count *wal-page-cache*))))
+         (replacement-pages (if size (pg::make-wal-maintenance-page-map size)
+                                (make-hash-table :test #'equal)))
+         (replacement-contributors (if size (pg::make-wal-maintenance-page-map size)
+                                       (make-hash-table :test #'equal))))
     (setf (wal-page-publication-pages owner) *wal-page-cache*
           (wal-page-publication-contributors owner) *wal-page-cache-xids*
           (wal-page-publication-resets owner) resets

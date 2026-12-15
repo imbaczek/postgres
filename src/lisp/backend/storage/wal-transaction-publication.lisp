@@ -282,10 +282,10 @@ WAL lock before publishing. Return true only if a batch was published."
         (wal-flush)
         (wal-test-pause :after-wal-flush)
         (let ((events (when reuse-pool (logical-spool-events spool)))
-              (*wal-deferred-page-spool* (when *wal-deferred-toast-owner* spool))
+              (*wal-deferred-page-spool* (when *wal-deferred-heap-owner* spool))
               (*wal-maintenance-batched-page-spool* (when *wal-maintenance-page-write-scratch* spool)))
           (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t)
-          (when events (wal-recycle-page-events reuse-pool events)))
+          (when events (wal-recycle-page-events reuse-pool events (cdr *wal-resident-page-preflights*))))
         (when receipts
           (dolist (receipt (nreverse receipts))
             (apply *wal-maintenance-page-receipt-observer* receipt))))))

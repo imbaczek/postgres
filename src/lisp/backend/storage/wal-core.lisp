@@ -737,6 +737,18 @@ Permit overwrite or append without leaving a storage gap."
 (defun wal-page-key (relfilenode block &optional (fork :main))
   (list relfilenode fork block))
 
+(defun make-wal-maintenance-page-map (size)
+  "Make a private scratch or replacement map for a run of WAL page keys.
+Generic EQUAL hashing recursively walks the three-element keys on every
+probe. Mix their numeric fields directly and retain EQUAL for collisions."
+  (flet ((page-hash (key)
+           (declare (optimize (speed 3)))
+           (let ((node (first key)) (block (third key)))
+             (if (and (typep node '(unsigned-byte 32)) (typep block '(unsigned-byte 32)))
+                 (logand most-positive-fixnum (logxor (ash node 4) block (if (eq (second key) :main) 0 1)))
+                 (sxhash key)))))
+    (make-hash-table :test #'equal :size size :hash-function #'page-hash)))
+
 (defun wal-prepare-dirty-page (page owned-p)
   "Clear persisted metadata on the vector WAL will own.
 OWNED-P transfers the caller's private PAGE. Otherwise copy PAGE first."
@@ -1129,8 +1141,13 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
           block))))
 
 (defmacro with-wal-page-batch (&body body)
-  "Stage related page edits privately and publish them together on success."
-  (let ((scratch (gensym "BATCH-SCRATCH-"))
+  "Stage related page edits privately and publish them together on success.
+Only the outer batch runs :ON-PUBLISH, after installing references and before
+releasing predecessors, under the WAL lock with interrupts masked. The form
+must be non-signalling. Nested callers must stage a complete replacement."
+  (let ((publication (when (eq (first body) :on-publish)
+                       (prog1 (second body) (setf body (cddr body)))))
+        (scratch (gensym "BATCH-SCRATCH-"))
         (pages (gensym "BATCH-PAGES-"))
         (contributors (gensym "BATCH-CONTRIBUTORS-"))
         (published (gensym "BATCH-PUBLISHED-")))
@@ -1169,6 +1186,7 @@ The zero marker remains sticky for uncertified writes; XIDs are full XIDs."
                                                (multiple-value-bind (xids present) (gethash key *wal-page-batch-xids*)
                                                  (when present (setf (gethash key *wal-page-cache-xids*) xids)))))
                                            *wal-page-batch*)
+                                          ,@(when publication (list publication))
                                           (clrhash *wal-page-batch*)
                                           (dolist (old replaced) (wal-dirty-release-reference old))
                                           (when *wal-page-batch-split*
@@ -1984,12 +2002,16 @@ A borrowed result shares the work buffer. The fifth value marks its payload end.
       (decf (car pool) length))
     event))
 
-(defun wal-recycle-page-events (pool events)
+(defstruct wal-resident-page-preflight
+  start end crc locations validated-p retained-p)
+
+(defun wal-recycle-page-events (pool events &optional preflights)
   "Retain recent full-image vectors after their publication has closed."
   (let ((budget (* 4 1024 1024)))
     (dolist (event events)
       (let ((length (length event)))
-        (when (<= +blcksz+ length budget)
+        (when (and (<= +blcksz+ length budget) (let ((proof (when preflights (gethash event preflights))))
+                                                 (not (and proof (wal-resident-page-preflight-retained-p proof)))))
           (loop while (or (> (+ (car pool) length) budget)
                           (>= (length (cdr pool)) 8))
                 do (decf (car pool) (length (car (last (cdr pool)))))
@@ -2003,9 +2025,6 @@ A borrowed result shares the work buffer. The fifth value marks its payload end.
 (defconstant +wal-max-resident-page-preflights+ 8)
 (defconstant +wal-min-resident-page-preflight-bytes+ (* 8 +blcksz+)
   "Minimum resident payload where one bulk CRC offsets keeping the validated locations.")
-
-(defstruct wal-resident-page-preflight
-  start end crc locations validated-p)
 
 (defun wal-note-resident-page-preflight (spool event start end crc)
   (when (eq spool (car *wal-resident-page-preflights*))
@@ -2093,9 +2112,11 @@ A borrowed result shares the work buffer. The fifth value marks its payload end.
              (setf buffer event)))))))
   (values))
 
-(defun wal-primary-map-page-spool (spool visitor)
+(defun wal-primary-map-page-spool (spool visitor &optional defer-resident-p)
   "Validate each staged record before VISITOR receives its page spans and bytes.
-VISITOR must consume the record bytes before returning because storage can be reused."
+VISITOR must consume the record bytes before returning because storage can be reused.
+During maintenance apply, SMGR can instead take ownership of an entire validated
+resident event. Only these immutable events survive the end of the spool."
   (let ((preflights (and (eq spool (car *wal-resident-page-preflights*))
                          (not (logical-spool-stream spool))
                          (cdr *wal-resident-page-preflights*))))
@@ -2114,7 +2135,10 @@ VISITOR must consume the record bytes before returning because storage can be re
               (error "invalid primary WAL page spool version"))
             (cond ((and visitor proof (wal-resident-page-preflight-validated-p proof))
                    (wal-check-resident-page-preflight event proof lsn)
-                   (funcall visitor (wal-resident-page-preflight-locations proof) event))
+                   (let ((spans (wal-resident-page-preflight-locations proof)))
+                     (if (and defer-resident-p (smgr-defer-resident-record event spans))
+                         (setf (wal-resident-page-preflight-retained-p proof) t)
+                         (funcall visitor spans event))))
                   (t
                    (let ((locations (wal-read-page-image-record
                                      event lsn +wal-primary-page-spool-prefix-size+
@@ -2255,28 +2279,28 @@ Zero means unknown. Other entries pack the lower and upper byte offsets."
     (smgr-write-page-run node block fork slab count)))
 
 (defvar *wal-deferred-page-spool* nil
-  "The exact durable maintenance spool allowed to defer home writes during TOAST vacuum.")
+  "The exact durable maintenance spool allowed to defer home writes during heap vacuum.")
 
-(defvar *wal-deferred-toast-owner* nil
-  "The storage reservation scoped to the current TOAST vacuum.")
+(defvar *wal-deferred-heap-owner* nil
+  "The storage reservation scoped to the current heap vacuum.")
 
-(defun call-with-wal-deferred-toast-pages (relfilenode function)
-  "Keep any durable deferred pages owned until this TOAST scan completes or unwinds."
-  (let ((*wal-deferred-toast-owner* nil))
+(defun call-with-wal-deferred-heap-pages (relfilenode function)
+  "Keep any durable deferred pages owned until this heap scan completes or unwinds."
+  (let ((*wal-deferred-heap-owner* nil))
     (unwind-protect
          (progn
            (sb-sys:without-interrupts
              (sb-thread:with-mutex (*wal-lock*)
                (when (and *wal-ready* (not *wal-poisoned*))
-                 (setf *wal-deferred-toast-owner*
+                 (setf *wal-deferred-heap-owner*
                        (smgr-begin-deferred-pages relfilenode *wal-storage-incarnation*)))))
            (funcall function))
-      (when (and *wal-deferred-toast-owner* (not *wal-poisoned*))
+      (when (and *wal-deferred-heap-owner* (not *wal-poisoned*))
         (sb-sys:with-deadline (:seconds nil :override t)
           (sb-sys:without-interrupts
             (with-wal-publication-fence (begin-publication)
               (begin-publication)
-              (smgr-finish-deferred-pages *wal-deferred-toast-owner*))))))))
+              (smgr-finish-deferred-pages *wal-deferred-heap-owner*))))))))
 
 (defun wal-admit-persisted-page-span (pages event span)
   "Transfer an unborrowed resident WAL vector after its complete home write.
@@ -2307,7 +2331,7 @@ The WAL lock excludes new borrows of the dirty reference during transfer."
   "Exact maintenance spool allowed to use the scan's page-write slab.")
 
 (defun wal-maintenance-run-writable-p (spans count event)
-  "Return true if this run cannot contain a page eligible for deferred TOAST write."
+  "Return true if this run cannot contain a page eligible for a deferred heap write."
   (let ((owner *smgr-deferred-write-owner*))
     (or (null owner)
         (not (and (= (caar spans) (smgr-deferred-page-owner-node owner))
@@ -2331,13 +2355,14 @@ The explicit batching flag retains its existing short-run and deferral policy."
          (paused nil)
          (*smgr-deferred-write-owner*
            (when (and *wal-deferred-page-spool* (eq spool *wal-deferred-page-spool*)
-                      (not split-p) *wal-deferred-toast-owner*
+                      (not split-p) *wal-deferred-heap-owner*
                       (eq *wal-storage-incarnation*
-                          (smgr-deferred-page-owner-incarnation *wal-deferred-toast-owner*)))
-             *wal-deferred-toast-owner*))
+                          (smgr-deferred-page-owner-incarnation *wal-deferred-heap-owner*)))
+             *wal-deferred-heap-owner*))
          (batch-p (and (or *wal-batch-page-writes-p* maintenance-scratch)
                        (not (and split-p fault-on-first-write)))))
     (flet ((apply-record (spans event)
+
              (when (and spans (null page))
                (setf page (make-page)))
              (loop with pending = spans
@@ -2388,7 +2413,8 @@ The explicit batching flag retains its existing short-run and deferral policy."
                         (setf pending (nthcdr count pending))))))
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)
-          (wal-primary-map-page-spool spool #'apply-record))))
+          (wal-primary-map-page-spool spool #'apply-record
+                                      (and *smgr-deferred-write-owner* (null cache-pages))))))
   (values))
 
 (defun wal-clear-page-cache (&optional excluded-relfilenodes)

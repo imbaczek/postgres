@@ -15169,14 +15169,108 @@ reports are `/var/tmp/p13.vvElT5/final20/report.json` and
 
 ## P14 — Autovacuum
 
-The latest full disk and tmpfs qualification was at `3234294a6bc`.
+P14 is qualified. All 20 primary groups passed both 3× targets
+in 140 fresh C/Lisp pairs. Median CPU was 1.61–2.93× C and median
+ready-relative RSS growth was 0.45–2.62×. Three CPU and thirteen
+RSS medians met the 2× stretch target. All 140 Lisp repeat FREEZE
+passes emitted zero WAL. The table gives median paired CPU ratios.
+
+| Workload | Disk alternating | Disk middle | tmpfs alternating | tmpfs middle |
+| --- | ---: | ---: | ---: | ---: |
+| Multi-index int4 | 2.37 | 2.29 | 1.69 | 1.88 |
+| Multi-index int8 | 2.67 | 2.15 | 2.16 | 1.61 |
+| Indexed ASCII127 | 2.48 | 2.54 | 2.19 | 2.31 |
+| External text | 2.93 | 2.30 | 2.69 | 2.13 |
+| Random external bytea | 2.38 | 2.32 | 2.17 | 2.18 |
+
+The shared lazy vacuum follows the two-pass order in
+`src/backend/access/heap/vacuumlazy.c`. Pruning makes LP_DEAD durable,
+all indexes finish deletion, then reaping permits heap slot reuse.
+On Linux, an indexed heap or TOAST scan can now retain complete,
+validated resident maintenance WAL records for mixed pages instead
+of writing and rereading their intermediate images. A scan can admit
+64 MiB of backing vectors in total and hold at most 16,384 images.
+Excess records write through. The previous prefix path remains bounded
+at 256 KiB and 4,096 entries. Checkpoint, reset and unwind materialize
+outstanding images. A newer durable write retires its own block.
+
+The visibility map can publish a single byte with the heap edit under
+the WAL lock when the resident map has no borrowers and the contributors
+are unchanged. Borrowed, nested and spilled versions keep copy-on-write.
+The scan reuses batch maps, caches a successful freeze on a page by
+full XID and skips redundant normalization of frozen survivors without
+deleting transactions. The scheduler, vacuum horizons and WAL format
+are unchanged.
+
+To reproduce the paired matrix with `t/vacuum-performance.py`, use
+`--freeze --repeat-freeze --measure-setup --checkpoint-before-vacuum
+--measure-checkpoint --measure-cluster --measure-io --measure-wal
+--no-allocations --samples 7`. Run each deletion layout on disk and tmpfs
+for 40,000 rows of `int4_multi_index`, `int8_multi_index` and
+`ascii127_index`, 24,000 of `external_text` and 12,000 of
+`external_bytea_random`. Measure Lisp allocation separately by replacing
+`--no-allocations` with `--measure-gc`. Allocation probes use the
+control connection and perturb short CPU samples. CPU includes the
+first FREEZE and following CHECKPOINT across the cluster. RSS growth
+is the peak through repeat FREEZE less ready RSS, including setup.
+
+The qualification uses C at `4425a0fb36c`, pinned SBCL
+`2.6.10.334-ab0880140` and `t/build-performance-core.py` with
+`--server-image --defer-simd --gc-threshold-kib 12288` for all cases.
+The GC interval is a saved-image build setting. It does not change
+the default server or SBCL. Local logs and scripts are under
+`/var/tmp/pg-p12-p14.XuwS0w/`. The matrix driver calls the indexed
+ASCII case `ascii127_heap` with `indexed_ascii=true`. The CLI now
+exposes the same payload index and leaf count check as `ascii127_index`.
+See `final14/summary.txt`, `ratios.txt` and `validate14.sh`. A disk
+bytea run timed out during the third sample. The first 42 complete
+pairs were retained. Both engines reran the interrupted pair with
+a longer client timeout, followed by the remaining pairs. Validation
+checks each arm and phase once per sample.
+
+In 36 alternating-order pairs against `a1932260300` on tmpfs with
+the same build settings, median first FREEZE CPU fell 15.9–32.2%
+across all twelve groups, including the network holdout. Allocation
+fell 1.7–44.0% in eleven. On alternating external text, retaining
+intermediate images avoided 94.95 MiB each of reads and writes.
+Allocation rose 17.1% to 71.9 MiB there, with CPU down
+26.7%. All 36 first FREEZE WAL advances matched and all 72 repeats
+wrote zero WAL. See `abmemory/vacuum.jsonl` and `absummary.py`.
+
+Three additional 40,000-row holdouts use shuffled int4 and int8
+primary keys and multiple inet and inet[] indexes. In seven pairs
+per layout on tmpfs, CPU was 1.51–1.88× C and RSS growth was
+1.51–2.999×. Shuffled int8 has little margin. The initial three pairs
+measured 3.03× on alternating deletes, versus 3.05× before the change.
+Most of that peak occurred during INSERT. A 9.5 MiB GC interval cut
+shuffled int8 RSS growth to 2.92× but slowed the disk CPU cases.
+See `hold7/`, `holdout/`, `holdbase/`, `holdsmall/` and `qsmall/`.
+
+The combined revision passed strict compilation, 2,240 Rove tests
+and 1,177 checks in 163 legacy cases. The native autovacuum fixture
+compared full recovered pages across both crash cuts for empty TOAST,
+mixed TOAST and ordinary indexed heap pages. It also passed scheduler
+shutdown, cancellation, mandatory freeze, restart and promotion checks.
+The paired relation options and reload fixture, spill LZ4 promotion,
+WAL crash recovery and the segmented and unsigned index smoke passed.
+See `suite14/` and `unit14review.log`.
+
+The P12 upstream comparison matched on 131 statements. On the same
+12 MiB image, 81 routine pairs across 27 groups measured 1.63–2.86×
+C CPU and 1.69–2.63× RSS growth, with median Lisp allocations of
+0.31–112.43 MiB. Both P13 client matrices and portal lifecycle passed.
+The 20devel client matched on 190 successes and the 16 client matched
+on 183 successes plus seven expected diagnostics. See `combined12/`
+and `suite14/`.
+
+The earlier full disk and tmpfs qualification was at `3234294a6bc`.
 All 20 groups met the 3× C RSS-growth target (0.42–2.16×), and all
 140 Lisp repeats wrote zero WAL. Thirteen groups met the CPU target.
 On disk, alternating external text, indexed int4, indexed int8 and
 indexed ASCII127 missed the target, as did middle-delete indexed int8.
 On tmpfs, alternating external text and indexed ASCII127 missed it.
 Alternating external text used
-3.42× C CPU on disk and 3.28× on tmpfs. The tuning item remains open.
+3.42× C CPU on disk and 3.28× on tmpfs.
 See `/var/tmp/pg-lisp-p14-hex-device-recheck.nJy6b9/summary.txt`.
 
 An earlier tmpfs matrix at `fc4ad08b7ad` passed 42 C/Lisp pairs
@@ -18269,7 +18363,9 @@ segment. The trial stayed out of production. See
   The paired three-case smoke checked segmented text, segmented bytea
   and unsigned scalar indexes. All second FREEZE operations emitted
   zero WAL.
-- [ ] Tune the shared lazy-vacuum path against C CPU, RSS growth and allocation.
+- [x] Tune the shared lazy-vacuum path against C CPU, RSS growth and allocation.
+     The final seven-pair matrix and holdouts are recorded at the start
+     of P14. Earlier measurements follow for comparison.
      All ten groups in the 30-pair deferred-SIMD matrix met 3× RSS
      growth and six met 2×. At the median, alternating external
      text exceeded 3× combined FREEZE and CHECKPOINT CPU by 15.58 ms.

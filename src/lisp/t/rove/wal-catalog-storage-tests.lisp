@@ -438,7 +438,7 @@
                (let ((held (smgr-read-wal-visible node 0 :main incarnation)))
                  (rove:ok (equalp held pruned))
                  (smgr-write-page-run node 0 :main successor 1)
-                 (rove:ok (zerop (smgr-deferred-page-owner-bytes owner)))
+                 (rove:ok (zerop (smgr-deferred-page-owner-prefix-bytes owner)))
                  (rove:ok (equalp held pruned))
                  (rove:ok (equalp (smgr-read-wal-visible node 0 :main incarnation) successor)))
                (let ((expected (make-array 4)))
@@ -447,9 +447,9 @@
                      (wal-stamp-page image (+ 304 block) node block)
                      (setf (aref expected block) image)
                      (smgr-write node block image)))
-                 (rove:ok (= (hash-table-count (smgr-deferred-page-owner-prefixes owner)) 4))
+                 (rove:ok (= (hash-table-count (smgr-deferred-page-owner-images owner)) 4))
                  (smgr-settle-deferred-pages)
-                 (rove:ok (zerop (smgr-deferred-page-owner-bytes owner)))
+                 (rove:ok (zerop (smgr-deferred-page-owner-prefix-bytes owner)))
                  (rove:ok (loop for image across expected
                                 for block from 0
                                 always (equalp (smgr-read node block) image))))

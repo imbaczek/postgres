@@ -169,9 +169,13 @@ requested relations and an ownership callback, published atomically with gates."
                             (installed-autovacuum-freeze-max-age))))
             (node (pg-class-relfilenode table)))
        (multiple-value-bind (unfrozen-fraction frozen-pages visible-pages pages)
-           (vacuum-heap-with-counter-feedback
-            node index-relfilenodes oldest-xmin freeze-cutoff
-            after-page-function after-batch-function)
+           (flet ((scan ()
+                    (vacuum-heap-with-counter-feedback
+                     node index-relfilenodes oldest-xmin freeze-cutoff
+                     after-page-function after-batch-function)))
+             (if index-relfilenodes
+                 (call-with-wal-deferred-heap-pages node #'scan)
+                 (scan)))
          (with-write-catalog-locks
            (when verify-function (funcall verify-function))
            (let ((previous-xid (pg-class-relfrozenxid table))
@@ -252,7 +256,7 @@ to the TOAST pass independently of the main relation."
                                        (catalog-relation-freeze-age table t autovacuum-age)
                                        (installed-autovacuum-freeze-max-age)))))
             (multiple-value-bind (unfrozen frozen visible pages scanned live scanned-new)
-                (call-with-wal-deferred-toast-pages
+                (call-with-wal-deferred-heap-pages
                  heap-node
                  (lambda ()
                    (vacuum-heap-with-counter-feedback

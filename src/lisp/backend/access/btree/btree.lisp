@@ -1917,7 +1917,7 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
 (defun btree-vacuum-leaf-action (page dead)
   "Validate every leaf item and return :COPY for a deletion, plus posting presence."
   (flet ((scan (page standard-page-p)
-           (declare (optimize (speed 3)))
+           (declare (optimize (speed 3)) (inline page-u16))
            (let ((upper (when standard-page-p (page-upper page)))
                  (limit (length page))
                  (delete-p nil)
@@ -1963,7 +1963,8 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
              (let ((lower (page-lower destination))
                    (upper (page-upper destination))
                    (destination-slot 0))
-               (declare (type fixnum lower upper destination-slot))
+               (declare (type fixnum lower upper destination-slot)
+                        (inline maxalign page-u16 page-u32 page-set-lp page-set-u32))
                (do-live-page-items (source slot start size t)
                  (locally (declare (type (unsigned-byte 15) start size))
                    (unless (btree-vacuum-dead-tid-p dead (btree-vacuum-encoded-tid source start size))

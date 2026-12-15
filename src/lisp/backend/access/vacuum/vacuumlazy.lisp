@@ -180,44 +180,50 @@ the compare and publication from concurrent heap writers.
 COMPACTED-P certifies that rebuilding this proposal cleared its free space.
 VM-KNOWN-CLEAR-P means the scan already proved the block's VM bits are clear."
   (unless
-      (with-write-lock
-        (with-wal-page-batch
-          (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
-                                                source-page relfilenode block :main)
-                    (with-buf-read-page
-                        (current-page relfilenode block :main
-                                      *vacuum-compare-page* *vacuum-compare-page-handle*)
-                      (and current-page
-                           (or (eq current-page source-page)
-                               (zerop (compare-octet-vector-to-span
-                                       source-page current-page 0 (length current-page)))))))
-            (when write-page-p
-              (multiple-value-bind (anchor source-crc)
-                  (vacuum-page-committed-anchor block source-page)
-                (let ((redo (when anchor
-                              (destructuring-bind (batch-start start end &rest ownership) anchor
-                                (declare (ignore ownership))
-                                (wal-encode-vacuum-page-redo
-                                 source-page page *vacuum-redo-scratch* relfilenode block
-                                 batch-start start end nil source-crc *vacuum-redo-actions*
-                                 *vacuum-compaction-page* derived-action-bytes)))))
-                  (buf-write relfilenode block page :main nil t
-                             (if (and compacted-p *wal-certified-page-gaps-p*)
-                                 (- (page-upper page) (page-lower page))
-                                 0))
-                  (when *vacuum-redo-candidates*
-                    (if redo
-                        (setf (gethash block *vacuum-redo-candidates*)
-                              (list (sb-ext:make-weak-pointer
-                                     (gethash (wal-page-key relfilenode block) *wal-page-batch*))
-                                    anchor redo))
-                        (remhash block *vacuum-redo-candidates*))))))
-            (if (zerop visibility-status)
-                (unless vm-known-clear-p
-                  (visibilitymap-clear relfilenode block))
-                (visibilitymap-set-status relfilenode block visibility-status
-                                          *vacuum-visibility-page*))
-            t)))
+      (let ((outer (null *wal-page-batch*)) vm-page vm-offset vm-byte)
+        (with-write-lock
+          (with-wal-page-batch
+            :on-publish (when vm-page (setf (aref vm-page vm-offset) vm-byte))
+            (when (or (buf-clean-source-current-p *vacuum-source-page-handle*
+                                                  source-page relfilenode block :main)
+                      (with-buf-read-page
+                          (current-page relfilenode block :main
+                                        *vacuum-compare-page* *vacuum-compare-page-handle*)
+                        (and current-page
+                             (or (eq current-page source-page)
+                                 (zerop (compare-octet-vector-to-span
+                                         source-page current-page 0 (length current-page)))))))
+              (when write-page-p
+                (multiple-value-bind (anchor source-crc)
+                    (vacuum-page-committed-anchor block source-page)
+                  (let ((redo (when anchor
+                                (destructuring-bind (batch-start start end &rest ownership) anchor
+                                  (declare (ignore ownership))
+                                  (wal-encode-vacuum-page-redo
+                                   source-page page *vacuum-redo-scratch* relfilenode block
+                                   batch-start start end nil source-crc *vacuum-redo-actions*
+                                   *vacuum-compaction-page* derived-action-bytes)))))
+                    (buf-write relfilenode block page :main nil t
+                               (if (and compacted-p *wal-certified-page-gaps-p*)
+                                   (- (page-upper page) (page-lower page))
+                                   0))
+                    (when *vacuum-redo-candidates*
+                      (if redo
+                          (setf (gethash block *vacuum-redo-candidates*)
+                                (list (sb-ext:make-weak-pointer
+                                       (gethash (wal-page-key relfilenode block) *wal-page-batch*))
+                                      anchor redo))
+                          (remhash block *vacuum-redo-candidates*))))))
+              (if (zerop visibility-status)
+                  (unless vm-known-clear-p
+                    (visibilitymap-clear relfilenode block))
+                  (progn
+                    (when outer
+                      (multiple-value-setq (vm-page vm-offset vm-byte)
+                        (visibilitymap-prepare-dirty-byte-update relfilenode block visibility-status)))
+                    (unless vm-page
+                      (visibilitymap-set-status relfilenode block visibility-status *vacuum-visibility-page*))))
+              t))))
     (return-from try-vacuum-page-publication nil))
   (when (and write-page-p *vacuum-publication-countdown*
              (zerop (decf *vacuum-publication-countdown*)))
@@ -320,6 +326,7 @@ The first value is the block's packed offsets and the eighth is their count.
 
 Pages with dead index references stay non-visible until the slots are reaped. If a concurrent writer changes
 the page, discard the proposal and rescan. Survey the borrowed source only on the first attempt."
+  (declare (inline page-u32 page-set-u32) (optimize (speed 3)))
   (let ((free-space nil))
     (multiple-value-prog1
         (block scan
@@ -334,6 +341,7 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                   (reclaimed 0)
                   (changed nil)
                   (indexed-pruned-p nil)
+                  (freezable-xmin nil)
                   (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+)))
               (do-page-items (page offnum off flags len)
                 (case flags
@@ -346,31 +354,38 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
                   (#.+lp-normal+
                    (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
                        (vacuum-tuple-xids page off len)
-                     (if (tuple-prunable-p xmin xmax oldest-xmin)
-                         (progn
-                           (if unindexed-fsm
-                               (progn (page-mark-unused page offnum) (incf reclaimed))
-                               (progn
-                                 (page-mark-dead page offnum)
-                                 (setf changed t indexed-pruned-p t)
-                                 (setf dead-offsets
-                                       (btree-vacuum-add-block-offset dead-offsets offnum))
-                                 (incf dead-count))))
-                         (progn
-                           (when (and accounting-xmin
-                                      (or (>= xmin oldest-xmin) (>= xmax oldest-xmin))
-                                      (tuple-prunable-p xmin xmax accounting-xmin))
-                             (incf retained-dead))
-                           (when (and count-live-p (xid-committed-p xmin)
-                                      (or (zerop raw-xmax) (not (xid-committed-p xmax))))
-                             (incf live))
-                           (vacuum-normalize-tuple-xids
-                            page off raw-xmin xmin raw-xmax xmax freeze-cutoff
-                            changed)
-                           (when (and (null dead-offsets) (plusp status))
-                             (setf status
-                                   (logand status (vacuum-tuple-visibility-status
-                                                   raw-xmin xmin raw-xmax xmax oldest-xmin))))))))))
+                     (cond
+                       ;; Reuse only a completed freeze from this page and cutoff.
+                       ;; A surviving tuple with no deleter then contributes both VM bits.
+                       ((and (zerop raw-xmax) (eql xmin freezable-xmin))
+                        (page-set-u32 page (+ off +heap-tuple-xmin-off+) +frozen-xid+)
+                        (setf changed t)
+                        (when count-live-p (incf live)))
+                       ((tuple-prunable-p xmin xmax oldest-xmin)
+                        (if unindexed-fsm
+                            (progn (page-mark-unused page offnum) (incf reclaimed))
+                            (progn
+                              (page-mark-dead page offnum)
+                              (setf changed t indexed-pruned-p t)
+                              (setf dead-offsets
+                                    (btree-vacuum-add-block-offset dead-offsets offnum))
+                              (incf dead-count))))
+                       (t
+                        (when (and accounting-xmin
+                                   (or (>= xmin oldest-xmin) (>= xmax oldest-xmin))
+                                   (tuple-prunable-p xmin xmax accounting-xmin))
+                          (incf retained-dead))
+                        (when (and count-live-p (xid-committed-p xmin)
+                                   (or (zerop raw-xmax) (not (xid-committed-p xmax))))
+                          (incf live))
+                        (let ((original xmin))
+                          (vacuum-normalize-tuple-xids
+                           page off raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
+                          (unless (= original xmin) (setf freezable-xmin original)))
+                        (when (and (null dead-offsets) (plusp status))
+                          (setf status
+                                (logand status (vacuum-tuple-visibility-status
+                                                raw-xmin xmin raw-xmax xmax oldest-xmin))))))))))
               (when dead-offsets (setf status 0))
               ;; Reclaim tuple bytes now, keeping indexed LP_DEAD slots reserved.
               ;; Compact redo uses the existing indexed prune layout.
@@ -401,10 +416,13 @@ the page, discard the proposal and rescan. Survey the borrowed source only on th
   "Normalize one surviving tuple and update the page's cumulative visibility."
   (multiple-value-bind (raw-xmin xmin raw-xmax xmax)
       (vacuum-tuple-xids page offset length)
-    (vacuum-normalize-tuple-xids page offset raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
-    (when (plusp status)
-      (setf status (logand status
-                           (vacuum-tuple-visibility-status raw-xmin xmin raw-xmax xmax oldest-xmin))))
+    ;; The prune pass normally froze these survivors already. Such a tuple
+    ;; contributes both visibility bits and requires no further normalization.
+    (unless (and (= xmin +frozen-xid+) (zerop raw-xmax))
+      (vacuum-normalize-tuple-xids page offset raw-xmin xmin raw-xmax xmax freeze-cutoff changed)
+      (when (plusp status)
+        (setf status (logand status
+                             (vacuum-tuple-visibility-status raw-xmin xmin raw-xmax xmax oldest-xmin)))))
     (values status changed)))
 
 (defun vacuum-freeze-page-visibility (page oldest-xmin freeze-cutoff)
@@ -459,7 +477,7 @@ Publication must still confirm that the predecessor and the proposal are current
   "Build a compact proposal in the private PAGE, keeping SOURCE read-only.
 OFFSETS is this block's entry, so the walk avoids a store lookup for each dead slot."
   (declare (type (simple-array (unsigned-byte 8) (*)) source page)
-           (optimize (speed 3)))
+           (optimize (speed 3)) (inline maxalign page-u32 page-set-u32 page-set-lp))
   (let ((upper +blcksz+)
         (status (logior +vm-all-visible-bit+ +vm-all-frozen-bit+))
         (normalized nil)
@@ -613,6 +631,8 @@ Read ahead only within a consecutive run of affected heap blocks."
            (when (plusp *wal-dirty-resident-limit-pages*)
              (max 1 (floor (* 3 *wal-dirty-resident-limit-pages*) 4))))
          (*vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
+         (*wal-page-batch-scratch*
+           (cons (make-wal-maintenance-page-map 4) (make-wal-maintenance-page-map 4)))
          ;; VM edits replace a shared version while staging its successor.
          ;; Two retired vectors let this vacuum reuse those copies even
          ;; when the dirty count stays below the publication watermark.

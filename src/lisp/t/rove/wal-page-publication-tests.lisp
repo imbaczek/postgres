@@ -105,6 +105,25 @@
   (:trials (:normal 100))
   (page-publication-model-result marker resident-limit (if (zerop fork-choice) :main :visibility)))
 
+(cl-spec:defproperty maintenance-map-preserves-page-identity
+    ((node (range integer 1 4294967295)) (block (range integer 0 4294967295)))
+  (:about make-wal-maintenance-page-map)
+  (:trials (:normal 100))
+  ;; Flipping one relation bit and the corresponding block bit produces
+  ;; a collision. A visibility block must also remain distinct from main.
+  (let ((map (make-wal-maintenance-page-map 1))
+        (keys (list (wal-page-key node block)
+                    (wal-page-key (logxor node 1) (logxor block 16))
+                    (wal-page-key node block :visibility)
+                    (wal-page-key node (logxor block 1)))))
+    (loop for key in keys for marker from 1 do (setf (gethash key map) marker))
+    (and (= 4 (hash-table-count map))
+         (loop for key in keys for marker from 1
+               always (eql marker (gethash (copy-list key) map))))))
+
+(rove:deftest maintenance-map-page-identity-contract
+    (unit-check-property 'maintenance-map-preserves-page-identity))
+
 (rove:deftest maintenance-dirty-page-recycling-preserves-read-leases
     (call-with-queued-clog-test
      (lambda ()
@@ -367,6 +386,103 @@
          (rove:ok (= 22 (aref (smgr-read 7310 512) 100))
                   "maintenance applies the second WAL page record")))))
 
+#+linux
+(rove:deftest maintenance-retains-immutable-mixed-record
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-maintenance-page-event-pool* (cons 0 nil))
+              (*wal-dirty-resident-limit-pages* 128)
+              (*logical-capture-memory-bytes* (* 1024 1024))
+              (*smgr-deferred-page-owner* nil)
+              (node 7315)
+              (live (page-init))
+              (payload (make-array 2048 :element-type '(unsigned-byte 8) :initial-element 17)))
+         (smgr-create node)
+         (dotimes (i 2) (page-add-item live payload))
+         (dotimes (block 80) (wal-buffer-write node block live))
+         (wal-commit-maintenance)
+         (let* ((owner (smgr-begin-deferred-pages node *wal-storage-incarnation*))
+                (*wal-deferred-heap-owner* owner)
+                (pruned (copy-seq live)))
+           (unwind-protect
+                (progn
+                  (page-mark-dead pruned 1)
+                  (page-compact pruned)
+                  (dotimes (block 40)
+                    (wal-buffer-write node block pruned :main nil nil
+                                      (- (page-upper pruned) (page-lower pruned))))
+                  (wal-commit-maintenance)
+                  (let* ((images (smgr-deferred-page-owner-images owner))
+                         (image (gethash 0 images))
+                         (held (buf-read node 0)))
+                    (rove:ok (= 40 (hash-table-count images)))
+                    (rove:ok (and (consp image) (not (member (car image) (cdr *wal-maintenance-page-event-pool*)))))
+                    (rove:ok (= +lp-normal+ (nth-value 1 (page-get-lp (smgr-read node 0) 1))))
+                    (rove:ok (= +lp-dead+ (nth-value 1 (page-get-lp held 1))))
+                    (with-buf-read-page (scratch node 0 :main (make-page))
+                      (rove:ok (equalp scratch held)))
+                    ;; The next same-sized event must write through when its
+                    ;; backing vector would exceed the scan's retention budget.
+                    (rove:ok (= (length (car image)) (smgr-deferred-page-owner-record-budget-used owner)))
+                    (setf (smgr-deferred-page-owner-record-budget-used owner)
+                          (1+ (- +smgr-deferred-record-budget+ (length (car image)))))
+                    (loop for block from 40 below 80
+                          do (wal-buffer-write node block pruned :main nil nil
+                                               (- (page-upper pruned) (page-lower pruned))))
+                    (wal-commit-maintenance)
+                    (rove:ok (= 40 (hash-table-count images)))
+                    (rove:ok (= +lp-dead+ (nth-value 1 (page-get-lp (smgr-read node 40) 1))))
+                    (rove:ok (equalp held (buf-read node 0)))
+                    (wal-buffer-write node 1 live)
+                    (wal-commit-maintenance)
+                    (rove:ok (not (gethash 1 images)))
+                    (rove:ok (equalp held (buf-read node 0)))
+                    (smgr-settle-deferred-pages)
+                    (rove:ok (equalp held (smgr-read node 0)))
+                    (rove:ok (zerop (hash-table-count images)))
+                    (rove:ok (= +lp-normal+ (nth-value 1 (page-get-lp (smgr-read node 1) 1))))))
+             (smgr-finish-deferred-pages owner)))))))
+
+(rove:deftest vacuum-visibility-byte-publishes-with-heap
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((node 7313)
+              (*wal-dirty-resident-limit-pages* 8)
+              (*vacuum-visibility-page* (make-page))
+              (source (page-init))
+              (proposal (copy-seq source))
+              (key (wal-page-key node 0 :visibility)))
+         (smgr-create node)
+         (page-add-item proposal (make-array 24 :element-type '(unsigned-byte 8) :initial-element 0))
+         (buf-write node 0 source)
+         (buf-write node 0 (page-init) :visibility)
+         (visibilitymap-set-status node 1 1 *vacuum-visibility-page*)
+         (let ((reference (gethash key *wal-page-cache*)))
+           (rove:ok (rove:signals (try-vacuum-page-publication
+                                   node 0 source :page proposal :write-page-p t :visibility-status 2)
+                                  'simple-error))
+           (rove:ok (equalp source (buf-read node 0)))
+           (rove:ok (zerop (visibilitymap-status node 0)))
+           (rove:ok (try-vacuum-page-publication node 0 source :page proposal :write-page-p t
+                                                               :visibility-status 3))
+           (rove:ok (equalp proposal (buf-read node 0)))
+           (rove:ok (eq reference (gethash key *wal-page-cache*)))
+           (rove:ok (= 3 (visibilitymap-status node 0)))
+           (rove:ok (= 1 (visibilitymap-status node 1)))
+           (with-buf-read-page (held node 0 :visibility)
+             (rove:ok (try-vacuum-page-publication node 0 proposal :visibility-status 1))
+             (rove:ok (not (eq reference (gethash key *wal-page-cache*))))
+             (rove:ok (= 7 (aref held +size-of-page-header+))))
+           (rove:ok (= 1 (visibilitymap-status node 0)))
+           (rove:ok (eq :discarded
+                        (catch 'abort-batch
+                          (with-wal-page-batch
+                            (try-vacuum-page-publication node 0 proposal :page source :write-page-p t
+                                                                         :visibility-status 3)
+                            (throw 'abort-batch :discarded)))))
+           (rove:ok (equalp proposal (buf-read node 0)))
+           (rove:ok (= 1 (visibilitymap-status node 0))))))))
+
 (rove:deftest maintenance-page-runs-preserve-eligible-toast-deferral
     (call-with-queued-clog-test
      (lambda ()
@@ -383,7 +499,7 @@
            (wal-buffer-write node block live))
          (wal-commit-maintenance)
          (let* ((owner (smgr-begin-deferred-pages node *wal-storage-incarnation*))
-                (*wal-deferred-toast-owner* owner)
+                (*wal-deferred-heap-owner* owner)
                 (*wal-maintenance-page-write-scratch* (list nil))
                 (pruned (copy-seq live)))
            (unwind-protect
@@ -395,7 +511,7 @@
                   (wal-commit-maintenance)
                   (rove:ok (null (car *wal-maintenance-page-write-scratch*))
                            "eligible pages take the scalar deferral path")
-                  (rove:ok (= 3 (hash-table-count (smgr-deferred-page-owner-prefixes owner))))
+                  (rove:ok (= 3 (hash-table-count (smgr-deferred-page-owner-images owner))))
                   (dotimes (block 4)
                     (rove:ok (= +lp-normal+ (nth-value 1 (page-get-lp (smgr-read node block) 1))))
                     (rove:ok (= (if (zerop block) +lp-normal+ +lp-dead+)
@@ -405,7 +521,7 @@
                   (wal-commit-maintenance)
                   (let ((slab (car *wal-maintenance-page-write-scratch*)))
                     (rove:ok slab "ineligible pages use the run writer")
-                    (rove:ok (zerop (hash-table-count (smgr-deferred-page-owner-prefixes owner))))
+                    (rove:ok (zerop (hash-table-count (smgr-deferred-page-owner-images owner))))
                     (dotimes (block 4)
                       (wal-buffer-write node block live))
                     (wal-commit-maintenance)

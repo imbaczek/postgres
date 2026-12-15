@@ -120,13 +120,36 @@ all-frozen range because new XIDs cannot precede its removal horizon."
           (buf-write relfilenode vm-block replacement :visibility :take-ownership)))))
   (values))
 
-(defun visibilitymap-set-status (relfilenode heap-block status &optional workspace)
-  "Set the visibility bits after checking the heap page.
-WORKSPACE is a private page buffer whose contents WAL copies before retaining them."
+(defun visibilitymap-check-status (status)
   (unless (and (<= 0 status #b11)
                (or (zerop (logand status +vm-all-frozen-bit+))
                    (not (zerop (logand status +vm-all-visible-bit+)))))
-    (error "invalid visibility map status ~a" status))
+    (error "invalid visibility map status ~a" status)))
+
+(defun visibilitymap-prepare-dirty-byte-update (node block status)
+  "Prepare a byte edit only for an unborrowed resident dirty map with unchanged contributors.
+Caller holds the WAL lock from this check through outer batch publication. Any
+earlier exit leaves the map untouched. A spill, pending version or reader needs
+the ordinary copy-on-write path."
+  (visibilitymap-check-status status)
+  (when (and *wal-ready* (not *wal-test-pause-at*)
+             (null (current-relation-replacement node :visibility)))
+    (multiple-value-bind (vm-block offset shift) (visibilitymap-location block)
+      (let* ((key (wal-page-key node vm-block :visibility))
+             (reference (gethash key *wal-page-cache*))
+             (page (and (wal-dirty-reference-p reference) (wal-dirty-reference-page reference)))
+             (xids (gethash key *wal-page-cache-xids*))
+             (xid (and *backend* (backend-xid *backend*))))
+        (when (and page (wal-dirty-reference-recyclable-p reference)
+                   (not (gethash key *wal-page-batch*))
+                   (member 0 xids) (member 1 xids) (or (not xid) (member xid xids))
+                   (not (buf-page-borrowed-p page)))
+          (values page offset (dpb status (byte 2 shift) (aref page offset))))))))
+
+(defun visibilitymap-set-status (relfilenode heap-block status &optional workspace)
+  "Set the visibility bits after checking the heap page.
+WORKSPACE is a private page buffer whose contents WAL copies before retaining them."
+  (visibilitymap-check-status status)
   (with-wal-page-batch
     (multiple-value-bind (vm-block byte-offset bit-shift)
         (visibilitymap-location heap-block)
@@ -138,12 +161,11 @@ WORKSPACE is a private page buffer whose contents WAL copies before retaining th
                           workspace))
                       (buf-read relfilenode vm-block :visibility))))
         (if page
-            (let ((mask (ash #b11 bit-shift)))
+            (progn
               (setf (aref page byte-offset)
-                    (logior (logandc2 (aref page byte-offset) mask)
-                            (ash status bit-shift)))
+                    (dpb status (byte 2 bit-shift) (aref page byte-offset)))
               (buf-write relfilenode vm-block page :visibility
-                          (unless workspace :take-ownership) (not (null workspace))))
+                         (unless workspace :take-ownership) (not (null workspace))))
             (let ((nblocks (buf-nblocks relfilenode :visibility)))
               (when (< vm-block nblocks)
                 (error "visibility map page ~a is missing" vm-block))
