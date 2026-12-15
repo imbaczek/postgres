@@ -13,6 +13,11 @@ from subqueries import QueryConnection
 from subqueries_concurrency import assert_no_spill_files, control, spill_counter
 
 
+# A code reload forces a full ASDF build. Hosted runners can spend more
+# than 40 seconds compiling even after all blocking portals have closed.
+RELOAD_TIMEOUT = 120
+
+
 def wait_for(predicate, label, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -48,7 +53,7 @@ def reload_while_suspended(port, base, root, pid, sql, name):
         expect_kinds(cycle(peer, [close_portal(b'p')]), [b'3', b'Z'])
         peer.query('COMMIT')
         wait_for(lambda: log.read_text(errors='replace').count('reload complete') > count,
-                 f'{name} reload completion', timeout=40)
+                 f'{name} reload completion', timeout=RELOAD_TIMEOUT)
     finally:
         try:
             peer.query('ROLLBACK')
@@ -309,7 +314,7 @@ def resource_cleanup(port, base, root, pid):
         subprocess.run([sys.executable, str(base / 't/interop/signal-owned-server.py'),
                         str(pid), str(root / 'native'), 'HUP'], check=True, timeout=10)
         wait_for(lambda: log.read_text(errors='replace').count('reload complete') > before_reload,
-                 'reload with a materialized held cursor', timeout=40)
+                 'reload with a materialized held cursor', timeout=RELOAD_TIMEOUT)
         control(base, socket, '(setf pg::*query-work-memory-bytes* 1024 '
                 'pg::*query-temp-file-limit-bytes* nil)')
         writer = QueryConnection(port, 'held-cursor-truncate')
