@@ -2087,7 +2087,7 @@ Stored routines still resolve their descriptor for every invocation."
                                  (getf options :bootstrap-inline-evaluator)
                                  (getf options :bootstrap-fixed-p))))
                    (let ((collation (getf options :routine-input-collation))
-                         (expected-fields (getf options :expected-record-fields)))
+                         (expected-fields (routine-call-record-fields options)))
                      (lambda (row)
                        (let ((value (aref row slot)))
                          (evaluate-stored-scalar-routine

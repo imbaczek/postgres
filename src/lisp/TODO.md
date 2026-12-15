@@ -214,11 +214,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 Persistent routine DDL uses P07 object transactions, dependencies and plan
 invalidation. PL/pgSQL exception handlers also need P07 subtransactions.
 
-Local routine qualification is complete for the implemented scope. At
-`2dea1287294`, all 27 routine groups met the 3× C median CPU and
-ready-RSS growth targets. One individual int4 CALL sample used 3.07× C
-CPU. The remaining selection and qualification depends on the upstream
-workload referenced as P23.
+P12 is qualified for the routine workload below. The earlier reference
+to P23 had no corresponding milestone or fixture. The checked-in upstream
+SQL files now define the selection directly. Procedure transaction control
+remains a separate capability.
 
 - [x] Unify native and stored callable resolution around persistent signatures,
   dependency generations and routine catalog metadata. Verify overload and
@@ -2372,12 +2371,35 @@ workload referenced as P23.
   A stored PL/pgSQL routine uses a local inet variable, reads a bound
   inet[] at a negative subscript, and returns a fallback for NULL or
   out-of-range elements. Paired checks cover repeated binary Bind.
-- [ ] Use P23's upstream workload to select record returns, RETURN QUERY,
-  catalog helpers and bounded CALL support. Treat procedure transaction
-  control as a separate capability.
-   The upstream workload and a P23 definition are absent from this TODO.
-   Existing routine and client fixtures cover the implemented forms.
-   Keep this item open until the upstream workload is identified and run.
+- [x] Qualify record returns, RETURN QUERY, catalog helpers and bounded
+  CALL against upstream PostgreSQL. From the repository root, run
+  `python3 src/lisp/t/interop/upstream-routines.py --postgres-bin "$C_BIN" --output results.json`
+  with the pinned PostgreSQL bin directory. The fixture checks the digest
+  of 118 statements from create_function_sql.sql, create_procedure.sql,
+  plpgsql.sql, plpgsql_record.sql and plpgsql_call.sql. It checks 21
+  expected errors, primary messages, command tags, wire descriptors, rows
+  and notice fields. User-defined result OIDs must match each server's
+  own type lookup. Thirteen local controls and separate DROP checks
+  exercise strict diagnostics, named result replacement, typed NULLs,
+  catalog output, array bounds and dependencies. All passed against
+  `4425a0fb36c`. This is a selection of upstream cases. It does not claim
+  all PL/pgSQL statements, diagnostic items or transaction control.
+
+  Named result signatures retain the row type OID across catalog reloads.
+  Calls derive live fields after DROP COLUMN. OUT parameters remain
+  separate. The combined unit run passed 2,237 Rove tests and 1,177 legacy
+  checks in 163 cases. Strict compilation passed. The unit compiler used
+  an 8 GiB dynamic-space limit after exhausting its default 1 GiB.
+
+  The paired routine run used `routine-performance.py --rows 20000
+  --samples 3 --measure-setup` with the pinned C server and a deferred-SIMD
+  server image at 9,728 KiB GC threshold. Across 81 pairs, the 27 median
+  CPU ratios were 1.65–2.50× C and ready-relative RSS growth was
+  1.36–2.02×. Median ready RSS was 13.70–13.89 MiB C and 64.57–64.72 MiB
+  Lisp. Whole peaks were 17.62–23.80 and 72.15–78.32 MiB respectively.
+  Lisp allocated 0.28–112.26 MiB per workload, highest for UTF-8 CALL.
+  See `/var/tmp/pg-p12-p14.XuwS0w/p12/` for the upstream report,
+  measurements and summary.
    A paired probe isolated static PL/pgSQL `RETURN QUERY` with fixed
    `RETURNS TABLE` output. C appends successive results in execution
    order, preserves NULL fields, sets FOUND from the rows appended by

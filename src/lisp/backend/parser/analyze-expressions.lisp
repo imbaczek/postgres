@@ -191,7 +191,9 @@
                             name inputs :type (pg-routine-result-type routine) :typmod -1
                             :routine-signature (pg-routine-signature routine)
                             :routine-oid (pg-routine-oid routine)
-                            :fields (pg-routine-result-fields routine))))
+                            :fields (routine-result-fields routine))))
+            (when (pg-routine-result-row-type-oid routine)
+              (setf (getf (cdddr call) :row-type-oid) (pg-routine-result-row-type-oid routine)))
             (when (pg-routine-variadic-element-type routine)
               (setf (getf (cdddr call) :variadic) t))
             (when (eq (first call) :set-func)
@@ -737,7 +739,9 @@ A stored descriptor includes the transaction-visible signature and generation."
                    (loop for (name type) in fields
                          collect (sql-routine-argument-declaration name type)))
            (format nil "~a~a" (if (pg-routine-returns-set-p routine) "SETOF " "")
-                   (sql-format-type-name (pg-routine-result-type routine) +null+)))))
+                   (if (pg-routine-result-row-type-oid routine)
+                       (sql-named-row-type-output (pg-routine-result-row-type-oid routine))
+                       (sql-format-type-name (pg-routine-result-type routine) +null+))))))
     (otherwise +null+)))
 
 (defun sql-get-function-result (oid)
@@ -2095,10 +2099,37 @@ Visit present uppers before lowers and preserve omitted bounds."
           (second copy) (funcall function (second expression)))
     copy))
 
+(defun analyze-named-row-cast (raw target scope)
+  "Coerce a RowExpr positionally against the current live columns, as in coerce_record_to_complex."
+  (let* ((oid (resolve-named-row-type target))
+         (fields (named-row-fields oid)))
+    (when *view-literal-bindings*
+      ;; Replace only the type syntax so the row's arguments still acquire their own bindings.
+      (setf (gethash target *view-literal-bindings*)
+            (list :named-row (second target) (third target) oid)))
+    (when (and (eq (first raw) :const) (eq (second raw) +null+))
+      (return-from analyze-named-row-cast
+        (list :const +null+ :explicit-cast t :type :record :typmod -1 :fields fields :row-type-oid oid)))
+    (unless (eq (first raw) :row-constructor)
+      (let ((expression (analyze-expr raw scope)))
+        (if (eql oid (expression-named-row-type-oid expression))
+            (return-from analyze-named-row-cast expression)
+            (ereport "42846" "cannot cast type ~a to ~a"
+                     (sql-type-display-name (expr-type expression)) (sql-named-row-type-output oid)))))
+    (unless (= (length (second raw)) (length fields))
+      (ereport "42846" "cannot cast type record to ~a" (sql-named-row-type-output oid)))
+    (list :row-constructor
+          (loop for element in (second raw)
+                for (nil type typmod) in fields
+                collect (analyze-expr (list :cast element type typmod) scope))
+          :type :record :typmod -1 :fields fields :row-type-oid oid)))
+
 (defun analyze-cast-expression (expression scope)
   (let ((raw (second expression))
         (target (third expression))
         (typmod (fourth expression)))
+    (when (named-row-syntax-p target)
+      (return-from analyze-cast-expression (analyze-named-row-cast raw target scope)))
     (infer-query-parameter-type raw target)
     ;; Untyped strings and NULL have a known source type. They do not need
     ;; an intermediate analyzed constant before the cast can be folded.

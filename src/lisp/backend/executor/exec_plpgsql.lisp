@@ -6,6 +6,9 @@
 
 (defvar *plpgsql-found-variable* nil)
 
+(defvar *plpgsql-row-count* 0
+  "Processed rows for GET DIAGNOSTICS, local to one PL/pgSQL invocation.")
+
 (defvar *plpgsql-return-tag* nil)
 
 (defvar *plpgsql-result-receiver* nil
@@ -247,6 +250,21 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
         ((sql-assignment-coercion-p source target) (sql-cast-value value source target typmod))
         (t (sql-cast-value (value->text value source) :text target typmod))))
 
+(defun plpgsql-assign-record (value oid)
+  "Like exec_move_row, match by position, filling missing fields and ignoring excess ones."
+  (unless (sql-record-p value)
+    (ereport "0A000" "input of anonymous composite types is not implemented"))
+  (if oid
+      (let* ((fields (named-row-fields oid))
+             (row (make-array (length fields) :initial-element +null+)))
+        (loop for (nil type typmod) in fields
+              for (nil source) in (sql-record-fields value)
+              for item across (sql-record-values value)
+              for position from 0
+              do (setf (aref row position) (plpgsql-cast-value item source type typmod)))
+        (make-sql-record :fields fields :values row))
+      value))
+
 (defun plpgsql-target-name (reference)
   (if (consp reference)
       (format nil "~a.~a" (car reference) (cdr reference))
@@ -274,8 +292,10 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                                  (:int4 (typep value '(signed-byte 32)))
                                  (:int8 (typep value '(signed-byte 64))))))
                       value
-                      (plpgsql-cast-value (copy-subquery-value value) source target
-                                          (plpgsql-variable-typmod variable))))
+                      (if (eq target :record)
+                          (plpgsql-assign-record (copy-subquery-value value) (plpgsql-variable-row-type-oid variable))
+                          (plpgsql-cast-value (copy-subquery-value value) source target
+                                              (plpgsql-variable-typmod variable)))))
          (slot (plpgsql-variable-argument-slot variable)))
     (setf (plpgsql-variable-value variable) coerced)
     (when slot (setf (svref *plpgsql-argument-values* slot) coerced))))
@@ -304,7 +324,7 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
 (declaim (inline borrow-plpgsql-variable))
 
 (defun borrow-plpgsql-variable (&key name qualifier type typmod value collation-oid
-                                  argument-slot positional-name)
+                                  argument-slot positional-name constant-p row-type-oid)
   (let ((pool *plpgsql-variable-pool*)
         (position *plpgsql-variable-pool-position*))
     (if (and pool (< position (length (the simple-vector pool))))
@@ -318,23 +338,26 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
                 (plpgsql-variable-collation-oid cell) collation-oid
                 (plpgsql-variable-argument-slot cell) argument-slot
                 (plpgsql-variable-positional-name cell) positional-name
-                (plpgsql-variable-constant-p cell) nil)
+                (plpgsql-variable-row-type-oid cell) row-type-oid
+                (plpgsql-variable-constant-p cell) constant-p)
           (incf *plpgsql-variable-pool-position*)
           cell)
         (make-plpgsql-variable :name name :qualifier qualifier :type type
                                :typmod typmod :value value :collation-oid collation-oid
+                               :constant-p constant-p :row-type-oid row-type-oid
                                :argument-slot argument-slot :positional-name positional-name))))
 
 (defun initialize-plpgsql-block-variables (declarations qualifier)
   (let ((names nil))
     (dolist (declaration declarations)
-      (destructuring-bind (name type typmod default &optional collation) declaration
+      (destructuring-bind (name type typmod default &optional collation constant-p) declaration
         (when (member name names :test #'equal)
           (ereport "42601" "duplicate declaration of variable \"~a\"" name))
         (push name names)
         (let ((variable (borrow-plpgsql-variable :name name :qualifier qualifier
-                                                 :type type :typmod typmod :value +null+
-                                                 :collation-oid collation)))
+                                                 :type (if (named-row-syntax-p type) :record type) :typmod typmod :value +null+
+                                                 :collation-oid collation :constant-p constant-p
+                                                 :row-type-oid (when (named-row-syntax-p type) (resolve-named-row-type type)))))
           (when default
             (multiple-value-bind (value source) (eval-plpgsql-expression default)
               (assign-plpgsql-variable variable value source)))
@@ -382,32 +405,41 @@ Calls, casts, and expressions with SQL parameters retain normal SQL analysis."
             (:message (setf message text))
             (:detail (setf detail text))
             (:hint (setf hint text))))))
-    ;; The condition retains the code, which can come from cached syntax or the condition table.
-    (let ((sqlstate (copy-seq (or state "P0001"))))
-      (ereport sqlstate "~a" (or message name sqlstate) :detail detail :hint hint))))
+    (let ((severity (getf ast :severity)))
+      (if severity
+          (when *output-stream*
+            (send-notice *output-stream* (or message name "00000") severity
+                         (or state (if (string= severity "WARNING") "01000" "00000"))
+                         detail hint))
+          ;; An exception can retain a code from cached syntax or the condition table.
+          (let ((sqlstate (copy-seq (or state "P0001"))))
+            (ereport sqlstate "~a" (or message name sqlstate) :detail detail :hint hint))))))
 
 (defun read-plpgsql-select-row (query strict-p &key drain-p found-variable)
   "Copy the first result and check cardinality; dynamic EXECUTE drains all rows."
   (let* ((plan (plan-select-query query))
          (targets (getf (query-plan-prepared plan) :targets))
          (row nil)
-         (additional-row-p nil))
+         (count 0))
     (call-with-admitted-select-plan
      plan (lambda (relations)
             (map-query-plan-rows
              plan relations
              (lambda (result)
+               (incf count)
                (cond (row
-                      (setf additional-row-p t)
                       (unless drain-p :stop))
                      (t
                       (setf row (copy-subquery-value (car result)))
                       (unless (or strict-p drain-p) :stop)))))))
+    ;; SPI publishes the count before STRICT can transfer to an exception handler.
+    ;; Scalar expression subqueries must leave the preceding statement's count alone.
+    (when (or found-variable drain-p) (setf *plpgsql-row-count* count))
     (when found-variable
       (setf (plpgsql-variable-value found-variable) (not (null row))))
     (when strict-p
       (cond ((null row) (ereport "P0002" "query returned no rows"))
-            (additional-row-p (ereport "P0003" "query returned more than one row"))))
+            ((> count 1) (ereport "P0003" "query returned more than one row"))))
     (values row targets)))
 
 (defun assign-plpgsql-select-row (variables row targets)
@@ -572,16 +604,18 @@ shared raw template when available."
                 (multiple-value-bind (row targets)
                     (read-plpgsql-select-row statement (getf ast :strict) :drain-p t)
                   (assign-plpgsql-select-row variables row targets))
-                (progn (exec-perform statement) nil)))
+                (setf *plpgsql-row-count* (nth-value 1 (exec-perform statement)))))
            ((eq (getf statement :type) :call)
             (multiple-value-bind (row targets)
                 (invoke-call-statement statement *plpgsql-routine* :dynamic)
+              (setf *plpgsql-row-count* (if targets 1 0))
               (when variables
                 (unless targets
                   (ereport "42601" "INTO used with a command that cannot return data"))
                 (assign-plpgsql-select-row variables row targets))))
            ((eq (getf statement :type) :do)
             (execute-inline-plpgsql nil statement t)
+            (setf *plpgsql-row-count* 0)
             (when variables
               (ereport "42601" "INTO used with a command that cannot return data")))
            (executor
@@ -597,7 +631,9 @@ shared raw template when available."
                    (assign-plpgsql-dml-returning spool targets count variables (getf ast :strict) :dynamic-p t))
                  :retained-rows 1)
                 (progn
-                  (execute-scalar-routine-dml executor statement nil)
+                  (setf *plpgsql-row-count*
+                        (nth-value 1 (call-with-routine-dml-returning
+                                      executor statement :receiver (constantly nil) :retained-rows 0)))
                   (when variables
                     (ereport "42601" "INTO used with a command that cannot return data"))))
             nil)
@@ -668,6 +704,8 @@ shared raw template when available."
 
 (defun assign-plpgsql-dml-returning (spool targets count variables strict-p &key dynamic-p)
   "Assign the first returned row under static or dynamic cardinality rules."
+  ;; Static SPI asks for at most two RETURNING rows when checking INTO.
+  (setf *plpgsql-row-count* (if (and variables (not dynamic-p)) (min count 2) count))
   (let ((row nil))
     (unless dynamic-p
       (setf (plpgsql-variable-value *plpgsql-found-variable*) (plusp count))
@@ -703,6 +741,7 @@ shared raw template when available."
                                 (call-with-routine-dml-returning
                                  (scalar-routine-dml-executor statement) statement
                                  :receiver receiver :retained-rows (if variables 1 0)))))))
+      (setf *plpgsql-row-count* count)
       (unless variables
         (setf (plpgsql-variable-value *plpgsql-found-variable*) (plusp count))))))
 
@@ -1229,9 +1268,11 @@ direct projection."
                 call))))))))
 
 (defun append-plpgsql-return-query-rows (query &optional static-p dynamic-entry)
-  "Append a checked query's rows and return true if any were added.
+  "Append a checked query's rows and return the number appended.
 Static syntax is shared with the routine body. Own it when ordinary planning
 may specialize the syntax instead of using a loop-local projection."
+  (when (getf query :plpgsql-into)
+    (ereport "42601" "SELECT INTO query does not return tuples"))
   (recovery-check-statement query)
   (let* ((projection (when static-p (plpgsql-loop-return-query-projection query)))
          (type (getf query :type))
@@ -1242,10 +1283,10 @@ may specialize the syntax instead of using a loop-local projection."
          (fields (or *plpgsql-expected-record-fields* (pg-routine-result-fields routine)
                      (list (list (pg-routine-name routine) (pg-routine-result-type routine)))))
          (executor (scalar-routine-dml-executor query))
-         (found nil))
+         (count 0))
     (flet ((receive-row (row)
              (append-plpgsql-fixed-row row fields)
-             (setf found t)
+             (incf count)
              nil)
            (check-utility-shape (targets)
              (check-plpgsql-return-query-shape
@@ -1314,7 +1355,7 @@ may specialize the syntax instead of using a loop-local projection."
                 (receive-row row)
                 (check-plpgsql-return-query-shape targets fields)))))
         (t (ereport "0A000" "RETURN QUERY requires SELECT, CALL, SHOW, EXPLAIN, or DML with RETURNING"))))
-    found))
+    count))
 
 (defun cached-plpgsql-literal-return-show (ast)
   "Return the read-only cached SHOW after a literal EXECUTE has parsed normally."
@@ -1329,21 +1370,24 @@ may specialize the syntax instead of using a loop-local projection."
                    (eq (getf (first statements) :type) :show))
           (first statements))))))
 
+(defun record-plpgsql-row-count (count)
+  "Publish the statement's processed count and FOUND together."
+  (setf *plpgsql-row-count* count
+        (plpgsql-variable-value *plpgsql-found-variable*) (plusp count)))
+
 (defun execute-plpgsql-return-query (ast)
-  (setf (plpgsql-variable-value *plpgsql-found-variable*)
-        (if (getf ast :expression)
-            (call-with-plpgsql-execute-statements
-             ast
-             (lambda (statements entry)
-               (unless statements (ereport "42601" "empty query does not return tuples"))
-               (if (and (null (rest statements)) (eq (getf (first statements) :type) :show))
-                   (append-plpgsql-return-query-rows (first statements) nil entry)
-                   (let ((found nil))
-                     (dolist (statement statements found)
-                       (when (call-with-plpgsql-statement-snapshot
-                              (lambda () (append-plpgsql-return-query-rows statement nil entry)))
-                         (setf found t)))))))
-            (append-plpgsql-return-query-rows (getf ast :query) t))))
+  (record-plpgsql-row-count
+   (if (getf ast :expression)
+       (call-with-plpgsql-execute-statements
+        ast
+        (lambda (statements entry)
+          (unless statements (ereport "42601" "empty query does not return tuples"))
+          (if (and (null (rest statements)) (eq (getf (first statements) :type) :show))
+              (append-plpgsql-return-query-rows (first statements) nil entry)
+              (loop for statement in statements
+                    sum (call-with-plpgsql-statement-snapshot
+                         (lambda () (append-plpgsql-return-query-rows statement nil entry)))))))
+       (append-plpgsql-return-query-rows (getf ast :query) t))))
 
 (defun normalize-plpgsql-record-result (value fields)
   "Validate a procedural record against the caller's descriptor and detach it."
@@ -1364,18 +1408,30 @@ may specialize the syntax instead of using a loop-local projection."
        (map 'vector #'plpgsql-variable-value *plpgsql-result-variables*)
        (pg-routine-result-fields *plpgsql-routine*))
       (multiple-value-bind (value source) (eval-plpgsql-expression (getf ast :expression))
+        (when (and (eq value +null+) (eq source :record))
+          (let* ((raw (getf ast :expression))
+                 (variable (and (eq (first raw) :column)
+                                (find-plpgsql-variable (second raw) (third raw)))))
+            (when (and variable (null (plpgsql-variable-row-type-oid variable)))
+              (ereport "55000" "record \"~a\" is not assigned yet" (plpgsql-variable-name variable)))))
         (funcall *plpgsql-result-receiver*
                  (if *plpgsql-expected-record-fields*
                      (normalize-plpgsql-record-result value *plpgsql-expected-record-fields*)
                      (copy-subquery-value
                       (plpgsql-cast-value value source (pg-routine-result-type *plpgsql-routine*) -1)))))))
 
+(defun reject-plpgsql-procedure-return-value (routine)
+  "Match make_return_stmt's distinction between void and OUT procedures."
+  (if (pg-routine-declared-outputs-p routine)
+      (ereport "42804" "RETURN cannot have a parameter in function with OUT parameters")
+      (ereport "42601" "RETURN cannot have a parameter in a procedure")))
+
 (defun execute-plpgsql-return (ast)
   (let ((expression (getf ast :expression)))
     (cond
       (*plpgsql-result-receiver* (throw *plpgsql-return-tag* nil))
       ((and *plpgsql-routine* (pg-routine-procedure-p *plpgsql-routine*))
-       (when expression (ereport "42804" "RETURN cannot have a parameter in a procedure"))
+       (when expression (reject-plpgsql-procedure-return-value *plpgsql-routine*))
        (throw *plpgsql-return-tag* nil))
       ((and *plpgsql-routine* (pg-routine-declared-outputs-p *plpgsql-routine*))
        (when expression (ereport "42804" "RETURN cannot have a parameter in function with OUT parameters"))
@@ -1460,6 +1516,17 @@ may specialize the syntax instead of using a loop-local projection."
           (let ((condition (call-with-plpgsql-subtransaction #'body)))
             (when condition (execute-plpgsql-exception-handler stream condition handlers (getf ast :label))))
           (body)))))
+
+(defun execute-plpgsql-current-diagnostics (assignments)
+  (loop for (name item) in assignments
+        for variable = (plpgsql-target-variable name)
+        do (cond ((string= item "row_count")
+                  (assign-plpgsql-variable variable *plpgsql-row-count* :int8))
+                 ((string= item "pg_routine_oid")
+                  (assign-plpgsql-variable variable
+                                           (if *plpgsql-routine* (pg-routine-oid *plpgsql-routine*) 0)
+                                           :oid))
+                 (t (ereport "0A000" "unsupported diagnostics item ~a" item)))))
 
 (defun execute-plpgsql-stacked-diagnostics (assignments)
   (let ((condition *plpgsql-exception*))
@@ -1630,6 +1697,7 @@ may specialize the syntax instead of using a loop-local projection."
         (if *plpgsql-exception*
             (error *plpgsql-exception*)
             (ereport "0Z002" "RAISE without parameters cannot be used outside an exception handler")))
+    (:do-current-diagnostics (execute-plpgsql-current-diagnostics (getf ast :assignments)))
     (:do-stacked-diagnostics (execute-plpgsql-stacked-diagnostics (getf ast :assignments)))
     ((:do-commit :do-rollback) (execute-plpgsql-transaction-end ast))
     (:do-set-transaction
@@ -1646,8 +1714,7 @@ may specialize the syntax instead of using a loop-local projection."
                     ;; A bare query literal and no USING leave no inputs to evaluate.
                     (let ((*subquery-execution-active-p* nil))
                       (with-plpgsql-execute-context (#() #())
-                        (setf (plpgsql-variable-value *plpgsql-found-variable*)
-                              (append-plpgsql-return-query-rows show))))
+                        (record-plpgsql-row-count (append-plpgsql-return-query-rows show))))
                     (call-with-plpgsql-statement-snapshot
                      (lambda () (execute-plpgsql-return-query ast))))))))
     (otherwise
@@ -1657,8 +1724,7 @@ may specialize the syntax instead of using a loop-local projection."
           (recovery-check-statement (or (getf ast :query) ast)))
         (case (getf ast :type)
           (:perform
-           (setf (plpgsql-variable-value *plpgsql-found-variable*)
-                 (exec-perform (own-plpgsql-syntax (getf ast :query)))))
+           (record-plpgsql-row-count (nth-value 1 (exec-perform (own-plpgsql-syntax (getf ast :query))))))
           (:do-select-into (execute-plpgsql-select-into ast))
           (:do-execute (execute-plpgsql-dynamic-sql ast))
           (:call (invoke-call-statement (own-plpgsql-syntax ast) *plpgsql-routine* :static))
@@ -1712,12 +1778,13 @@ may specialize the syntax instead of using a loop-local projection."
                    (let ((locals nil)
                          (label (getf ast :label)))
                      (dolist (declaration (getf ast :declarations))
+                       (when (named-row-syntax-p (second declaration)) (resolve-named-row-type (second declaration)))
                        (let ((name (first declaration)))
                          (when (assoc name locals :test #'equal)
                            (ereport "42601" "duplicate declaration of variable \"~a\"" name))
-                         (push (cons name nil) locals)))
+                         (push (cons name (sixth declaration)) locals)))
                      (let ((nested (reduce (lambda (bindings local)
-                                             (bind-target (car local) label nil bindings))
+                                             (bind-target (car local) label (cdr local) bindings))
                                            locals :initial-value scope))
                            (controls (if label (acons label :block controls) controls)))
                        (visit-list (getf ast :statements) nested controls)
@@ -1739,9 +1806,9 @@ may specialize the syntax instead of using a loop-local projection."
                (:do-assign (require-target (getf ast :name) scope))
                ((:do-select-into :do-execute :do-dml)
                 (dolist (name (getf ast :names)) (require-target name scope)))
-               (:do-stacked-diagnostics
-                   (dolist (assignment (getf ast :assignments))
-                     (require-target (first assignment) scope)))
+               ((:do-current-diagnostics :do-stacked-diagnostics)
+                (dolist (assignment (getf ast :assignments))
+                  (require-target (first assignment) scope)))
                (:do-return-next
                    (unless (and routine (pg-routine-returns-set-p routine))
                      (ereport "42804" "cannot use RETURN NEXT in a non-SETOF function"))
@@ -1756,7 +1823,7 @@ may specialize the syntax instead of using a loop-local projection."
                (:do-return
                    (cond ((and routine (pg-routine-procedure-p routine))
                           (when (getf ast :expression)
-                            (ereport "42804" "RETURN cannot have a parameter in a procedure")))
+                            (reject-plpgsql-procedure-return-value routine)))
                          ((and routine (pg-routine-returns-set-p routine))
                           (when (getf ast :expression)
                             (ereport "42804" "RETURN cannot have a parameter in function returning set")))
@@ -1810,6 +1877,7 @@ may specialize the syntax instead of using a loop-local projection."
     (let* ((qualifier (plpgsql-invocation-label routine))
            (exit-tag (cons nil nil))
            (*plpgsql-routine* routine)
+           (*plpgsql-row-count* 0)
            (*plpgsql-result-receiver* receive)
            (*plpgsql-result-receiver-borrows-rows-p* borrow-result-rows-p)
            (*plpgsql-result-wire-text-slots* result-wire-text-slots)

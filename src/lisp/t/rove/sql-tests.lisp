@@ -562,6 +562,19 @@
                         (evaluate "SELECT current_setting('application_name')"))
                  "ordinary calls use the existing function evaluator"))))
 
+(rove:deftest named-routine-result-catalog-roundtrip
+    (let* ((routine (make-pg-routine :oid 17001 :schema "public" :name "named"
+                                     :result-type :record :result-row-type-oid 17002
+                                     :returns-set-p t :language :plpgsql :owner 10))
+           (restored (routine-from-sexp (routine-to-sexp routine))))
+      (rove:ok (eql 17002 (pg-routine-result-row-type-oid restored)))
+      (rove:ok (null (pg-routine-result-fields restored)))
+      (rove:ok (not (pg-routine-declared-outputs-p restored)))
+      (setf (pg-routine-result-row-type-oid routine) nil)
+      (let ((legacy (routine-to-sexp routine)))
+        (rove:ok (not (member :result-row-type-oid legacy)))
+        (rove:ok (null (pg-routine-result-row-type-oid (routine-from-sexp legacy)))))))
+
 (rove:deftest direct-return-query-select-preserves-shape-and-fallback
     (flet ((statement (sql)
              (first (parse-statements sql))))

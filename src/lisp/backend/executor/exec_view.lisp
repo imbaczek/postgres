@@ -65,6 +65,8 @@
          (prepared (clear-query-analysis-contexts (funcall prepare syntax))))
     (maphash (lambda (syntax binding)
                (declare (ignore syntax))
+               (when (named-row-syntax-p binding)
+                 (push (pg-class-oid (sql-composite-row-type-by-oid (fourth binding))) relation-literals))
                (when (eq (first binding) :view-bound-constant)
                  (let* ((constant (second binding))
                         (routine-oid (catalog-routine-dependency-oid constant))
@@ -1078,7 +1080,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
          (unless sql (ereport "0A000" "cannot deparse stored INSERT source"))
          (format stream " ~a" sql)))
       (t
-       (format stream " VALUES ~{(~{~a~^, ~})~^, ~}"
+       (format stream (if (rest rows) " VALUES ~{(~{~a~^,~})~^, ~}" "~%   VALUES ~{(~{~a~^, ~})~}")
                (mapcar (lambda (row) (mapcar render row)) rows))))))
 
 (defun stored-routine-assignment-parts (expression render)

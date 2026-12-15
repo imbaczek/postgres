@@ -431,30 +431,34 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
     (validate-catalog-sequence-dependencies
      database name (catalog-transaction-entry-sequence-dependencies entry))))
 
-(defun catalog-transaction-sql-body-routines (transaction)
-  "Collect surviving bound routines without copying the map for AS-only catalogs."
-  (when (or (loop for routine being the hash-values of
-                                                    (database-routines (catalog-transaction-database transaction))
-                    thereis (pg-routine-sql-body routine))
-            (loop for key being the hash-keys of (catalog-transaction-names transaction)
-                    using (hash-value entry)
-                  for object = (catalog-transaction-entry-object entry)
-                    thereis (and (eq (car key) :routine) object (pg-routine-sql-body object))))
-    (loop for routine being the hash-values of (catalog-transaction-merged-name-map transaction :routine)
-          when (pg-routine-sql-body routine) collect routine)))
+(defun catalog-transaction-bound-routines (transaction)
+  "Avoid copying the routine map when no body or return type can depend on a relation."
+  (flet ((bound-p (routine)
+           (or (pg-routine-sql-body routine) (pg-routine-result-row-type-oid routine))))
+    (when (or (loop for routine being the hash-values of
+                                                      (database-routines (catalog-transaction-database transaction))
+                      thereis (bound-p routine))
+              (loop for key being the hash-keys of (catalog-transaction-names transaction)
+                      using (hash-value entry)
+                    for object = (catalog-transaction-entry-object entry)
+                      thereis (and (eq (car key) :routine) object (bound-p object))))
+      (loop for routine being the hash-values of (catalog-transaction-merged-name-map transaction :routine)
+            when (bound-p routine) collect routine))))
 
 (defun validate-catalog-bound-query-dependencies (transaction)
   "Ensure the commit image retains the relation and column identities of bound queries."
   (let* ((tables (catalog-transaction-merged-name-map transaction :table))
          (views (loop for table being the hash-values of tables
                       when (pg-class-view-definition table) collect table))
-         (routines (catalog-transaction-sql-body-routines transaction)))
+         (routines (catalog-transaction-bound-routines transaction)))
     (when (or views routines)
-      (let ((table-oids (make-hash-table :test #'eql))
+      (let ((row-types (when (some #'pg-routine-result-row-type-oid routines) (make-hash-table :test #'eql)))
+            (table-oids (make-hash-table :test #'eql))
             (index-oids (make-hash-table :test #'eql))
             (sequence-oids nil))
         (loop for table being the hash-values of tables
-              do (setf (gethash (pg-class-oid table) table-oids) table))
+              do (setf (gethash (pg-class-oid table) table-oids) table)
+                 (when row-types (setf (gethash (pg-class-row-type-oid table) row-types) t)))
         (loop for index being the hash-values of (catalog-transaction-merged-name-map transaction :index)
               when (and (pg-index-logical-visible-p index)
                         (gethash (pg-index-table-oid index) table-oids))
@@ -496,10 +500,14 @@ Return OBJECT and its sequence dependency snapshot for logical capture."
           (dolist (routine routines)
             (let ((body (pg-routine-sql-body routine))
                   (name (pg-routine-name routine)))
-              (check-relations name "function"
-                               (pg-sql-routine-body-relation-dependencies body)
-                               (pg-sql-routine-body-attribute-dependencies body))
-              (check-sequences name (pg-sql-routine-body-sequence-dependencies body)))))))))
+              (let ((oid (pg-routine-result-row-type-oid routine)))
+                (when (and oid (not (gethash oid row-types)))
+                  (ereport "40001" "return type of function ~a changed during transaction" name)))
+              (when body
+                (check-relations name "function"
+                                 (pg-sql-routine-body-relation-dependencies body)
+                                 (pg-sql-routine-body-attribute-dependencies body))
+                (check-sequences name (pg-sql-routine-body-sequence-dependencies body))))))))))
 
 (defun validate-catalog-routine-dependencies (transaction)
   "Ensure the commit image retains the callees of stored scalar expressions."

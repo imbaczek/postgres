@@ -171,7 +171,7 @@ with a second argument of T. Only in-memory retention requires copying it."
             (lookup-stored-routine-for-call call signature) arguments
             (getf properties :materialize-routine-set-p)
             (getf properties :routine-input-collation)
-            (getf properties :expected-record-fields) record-values-only-p wire-text-slots))
+            (routine-call-record-fields properties) record-values-only-p wire-text-slots))
           (t (ereport "0A000" "unsupported set-returning function ~a" (second call))))))
 
 (defun project-set-row-origins (origins input-width output-width)

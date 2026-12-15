@@ -62,13 +62,14 @@
                 thereis (and old (null (third parameter))))
     (ereport "42P13" "cannot remove parameter defaults from existing function")))
 
-(defun check-scalar-routine-replacement (prior ast parameters)
+(defun check-scalar-routine-replacement (prior ast parameters result-type row-oid)
   (unless (getf ast :replace)
     (ereport "42723" "function \"~a\" already exists with same argument types" (pg-routine-name prior)))
   (check-routine-owner prior)
   (unless (eq (pg-routine-procedure-p prior) (getf ast :procedure-p))
     (ereport "42809" "cannot change routine kind"))
-  (unless (and (eq (pg-routine-result-type prior) (getf ast :result-type))
+  (unless (and (eq (pg-routine-result-type prior) result-type)
+               (eql (pg-routine-result-row-type-oid prior) row-oid)
                (eq (pg-routine-returns-set-p prior) (getf ast :returns-set-p))
                (or (not (eq :record (pg-routine-result-type prior)))
                    (equal (pg-routine-result-fields prior) (getf ast :result-fields))))
@@ -279,7 +280,10 @@ Observed bodies retain nested statement text."
 
 (defun prepare-scalar-sql-routine-ddl (transaction ast &optional (check-body-p t))
   "Build a detached routine descriptor and parse its body when requested."
-  (let* ((reference (getf ast :name))
+  (let* ((result (getf ast :result-type))
+         (row-oid (when (named-row-syntax-p result) (resolve-named-row-type result)))
+         (result-type (if row-oid :record result))
+         (reference (getf ast :name))
          (schema (routine-ddl-schema reference))
          (name (sql-relation-base-name reference))
          (modes (getf ast :parameter-modes))
@@ -329,7 +333,7 @@ Observed bodies retain nested statement text."
                   (member :variadic-any (scalar-builtin-canonical-signature native)))
           (ereport "0A000" "replacing this native signature is not supported"))
         (setf native-oid oid)))
-    (when prior (check-scalar-routine-replacement prior ast parameters))
+    (when prior (check-scalar-routine-replacement prior ast parameters result-type row-oid))
     (when (and (member :variadic modes)
                (member (car (last types)) '(:anyarray :anycompatiblearray)))
       (ereport "0A000" "this VARIADIC declaration is not supported"))
@@ -341,7 +345,8 @@ Observed bodies retain nested statement text."
                                       :schema schema :name name :argument-types types
                                       :argument-names (mapcar #'first parameters)
                                       :argument-defaults defaults
-                                      :result-type (getf ast :result-type)
+                                      :result-type result-type
+                                      :result-row-type-oid row-oid
                                       :procedure-p (getf ast :procedure-p)
                                       :parameter-modes modes
                                       :result-fields (getf ast :result-fields)
@@ -1079,9 +1084,11 @@ Weak keys allow replaced descriptors to be collected."
      (when (and (pg-routine-strict-p routine) (find +null+ arguments))
        (return-from evaluate-stored-scalar-routine +null+))
      (let ((value (run-stored-plpgsql-routine routine arguments input-collation)))
-       (if expected-record-fields
-           (normalize-plpgsql-record-result value expected-record-fields)
-           value)))))
+       (cond ((and (eq value +null+) (pg-routine-result-row-type-oid routine)) +null+)
+             (expected-record-fields (normalize-plpgsql-record-result value expected-record-fields))
+             ((pg-routine-result-row-type-oid routine)
+              (normalize-plpgsql-record-result value (routine-result-fields routine)))
+             (t value))))))
 
 (defun procedure-call-candidate (routine)
   "Present all formal slots to CALL lookup while leaving catalog identity input-only."
@@ -1259,7 +1266,10 @@ Weak keys allow replaced descriptors to be collected."
         (types (mapcar (lambda (target) (getf target :type)) targets)))
     (cond
       (expected-record-fields
-       (let ((message "return type mismatch in function declared to return record"))
+       (let ((message (if (pg-routine-result-row-type-oid routine)
+                          (format nil "return type mismatch in function declared to return ~a"
+                                  (sql-named-row-type-output (pg-routine-result-row-type-oid routine)))
+                          "return type mismatch in function declared to return record")))
          (loop for source in types
                for (nil type) in expected-record-fields
                for position from 1
@@ -1313,12 +1323,20 @@ Weak keys allow replaced descriptors to be collected."
                                            position (sql-type-display-name type))))
        (make-sql-record :fields fields :values (copy-subquery-value (sql-record-values value)))))))
 
+(defun packed-routine-result-p (routine targets)
+  "Recognize a single already-composite result before matching individual attributes."
+  (and targets (null (rest targets)) (eq (getf (first targets) :type) :record)
+       (let ((oid (pg-routine-result-row-type-oid routine)))
+         (if oid
+             (eql oid (expression-named-row-type-oid (getf (first targets) :expr)))
+             (and (eq (pg-routine-result-type routine) :record)
+                  (null (pg-routine-result-fields routine)))))))
+
 (defun make-routine-set-projector (targets routine expected-record-fields)
   "Prepare a projector for the final SQL statement's result descriptor."
   (let* ((result-type (pg-routine-result-type routine))
-         (declared (pg-routine-result-fields routine))
-         (anonymous-record-p (and (eq result-type :record) (null declared))))
-    (when (and anonymous-record-p (null (rest targets)) (eq (getf (first targets) :type) :record))
+         (declared (pg-routine-result-fields routine)))
+    (when (packed-routine-result-p routine targets)
       (return-from make-routine-set-projector
         (lambda (row) (coerce-sql-routine-packed-record (aref row 0) expected-record-fields))))
     (let ((types (routine-set-source-types targets routine expected-record-fields)))
@@ -1486,6 +1504,8 @@ The second value is true when a FROM scan receives fixed row vectors."
   (when (and (pg-routine-strict-p routine) (find +null+ arguments))
     (return-from make-stored-routine-set-iterator
       (make-sql-iterator (lambda () (values nil nil)))))
+  (when (and (null expected-record-fields) (pg-routine-result-row-type-oid routine))
+    (setf expected-record-fields (routine-result-fields routine)))
   (when (eq (pg-routine-language routine) :plpgsql)
     (when (and (eq (pg-routine-result-type routine) :record)
                (null (pg-routine-result-fields routine))
@@ -1578,9 +1598,10 @@ The second value is true when a FROM scan receives fixed row vectors."
 
 (defun validate-sql-routine-result (routine targets &optional result-query-p)
   (cond
-    ((pg-routine-declared-outputs-p routine)
+    ((or (pg-routine-declared-outputs-p routine) (pg-routine-result-row-type-oid routine))
      (unless result-query-p (missing-sql-record-result))
-     (routine-set-source-types targets routine (pg-routine-result-fields routine)))
+     (unless (packed-routine-result-p routine targets)
+       (routine-set-source-types targets routine (routine-result-fields routine))))
     ((not (pg-routine-procedure-p routine))
      (if (or (pg-routine-returns-set-p routine) (eq (pg-routine-result-type routine) :record))
          (routine-set-source-types targets routine)
@@ -1911,10 +1932,17 @@ The second value is true when a FROM scan receives fixed row vectors."
      database :table)
     dependencies))
 
+(defun dropped-relation-row-types (roots)
+  "Collect nominal types once per drop pass, skipping index-only drops."
+  (loop for root in roots
+        when (and (pg-class-p root) (pg-class-row-type-oid root))
+          collect (pg-class-row-type-oid root)))
+
 (defun check-stored-regclass-drop-dependencies (database roots)
   "Reject a relation drop while persistent scalar expressions retain its identity."
   (unless roots (return-from check-stored-regclass-drop-dependencies))
-  (let ((oids (mapcar (lambda (root)
+  (let ((row-types (dropped-relation-row-types roots))
+        (oids (mapcar (lambda (root)
                         (etypecase root
                           (pg-class (pg-class-oid root))
                           (pg-index (pg-index-oid root))))
@@ -1923,7 +1951,8 @@ The second value is true when a FROM scan receives fixed row vectors."
       (catalog-map-visible-relations
        (lambda (key routine)
          (declare (ignore key))
-         (when (catalog-sql-routine-body-relation-matches-p routine #'matches-oid)
+         (when (or (member (pg-routine-result-row-type-oid routine) row-types)
+                   (catalog-sql-routine-body-relation-matches-p routine #'matches-oid))
            (ereport "2BP01" "function ~s depends on the relation" (pg-routine-name routine)))
          (when (catalog-routine-relation-matches-p routine #'matches-oid)
            (ereport "2BP01" "an argument default of function ~s depends on the relation"
@@ -2055,7 +2084,8 @@ The second value is true when a FROM scan receives fixed row vectors."
          (views (copy-list view-roots))
          (indexes nil))
     (loop
-      (let ((previous-count (+ (length oids) (length routines))))
+      (let ((row-types (append (dropped-relation-row-types roots) (dropped-relation-row-types views)))
+            (previous-count (+ (length oids) (length routines))))
         (dolist (oid oids)
           (dolist (view (dependent-views relations oid))
             (unless (member (pg-class-oid view) oids)
@@ -2064,7 +2094,8 @@ The second value is true when a FROM scan receives fixed row vectors."
         (catalog-map-visible-relations
          (lambda (key routine)
            (declare (ignore key))
-           (when (or (catalog-sql-routine-body-relation-matches-p routine (lambda (oid) (member oid oids)))
+           (when (or (member (pg-routine-result-row-type-oid routine) row-types)
+                     (catalog-sql-routine-body-relation-matches-p routine (lambda (oid) (member oid oids)))
                      (catalog-routine-relation-matches-p routine (lambda (oid) (member oid oids))))
              (pushnew routine routines)))
          database :routine)

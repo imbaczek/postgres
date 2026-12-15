@@ -343,6 +343,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:argument-defaults pg-routine-argument-defaults :argument-defaults :omit-default t
                                                                       :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
   (:result-type pg-routine-result-type :result-type)
+  (:result-row-type-oid pg-routine-result-row-type-oid :result-row-type-oid :omit-default t)
   (:result-fields pg-routine-result-fields :result-fields :omit-default t)
   (:language pg-routine-language :language)
   (:source pg-routine-source :source)

@@ -25,7 +25,7 @@
 (defvar *sql-routine-parse-context* nil
   "Routine whose named arguments are in scope during SQL body analysis.")
 
-(defstruct plpgsql-variable name type typmod value argument-slot constant-p qualifier positional-name collation-oid)
+(defstruct plpgsql-variable name type typmod value argument-slot constant-p qualifier positional-name collation-oid row-type-oid)
 
 (defvar *plpgsql-execution-p* nil)
 
@@ -669,15 +669,17 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
      (ereport "XX000" "cannot analyze expression ~a" expr))))
 
 (defun cast-target-default-name (ast)
-  ;; Preserve a stronger inner expression label before falling back to the type.
-  "A cast supplies a weak type label; a column/function label takes precedence."
-  (let ((argument (second ast)))
+  "A cast supplies a weak type label. Stronger inner labels take precedence."
+  (let ((argument (second ast))
+        (type (third ast)))
     (loop while (eq (first argument) :cast) do (setf argument (second argument)))
     (case (first argument)
       (:func (second argument))
-      ((:column :count-star :coalesce :nullif :window :array-literal) (target-default-name argument))
-      (t (if (eq (third ast) :pg-lsn) "pg_lsn"
-             (string-downcase (symbol-name (or (sql-array-element-type (third ast)) (third ast)))))))))
+      ((:column :count-star :coalesce :nullif :window :array-literal :row-constructor)
+       (target-default-name argument))
+      (t (cond ((named-row-syntax-p type) (second type))
+               ((eq type :pg-lsn) "pg_lsn")
+               (t (string-downcase (symbol-name (or (sql-array-element-type type) type)))))))))
 
 (defun target-default-name (ast)
   (case (first ast)
@@ -751,6 +753,11 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
           do (setf (getf target :expr) (select-outer-reference (getf target :expr) depth))
           collect target)))
 
+(defun routine-call-record-fields (options)
+  "Reuse the analyzed named descriptor without advertising it as a caller column list."
+  (or (getf options :expected-record-fields)
+      (and (getf options :row-type-oid) (getf options :fields))))
+
 (defun analyze-from-function-target (target scope)
   "Analyze a top-level FROM call and attach any caller-supplied record descriptor."
   (let* ((analyzed (analyze-target (list :expr (second (getf target :expr))
@@ -770,6 +777,8 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
     (when definitions
       (cond ((not (eq (expr-type call) :record))
              (ereport "42601" "a column definition list is only allowed for functions returning \"record\""))
+            ((getf properties :row-type-oid)
+             (ereport "42601" "a column definition list is redundant for a function returning a named composite type"))
             (declared-fields
              (ereport "42601" "a column definition list is redundant for a function with OUT parameters"))
             ((null signature)
@@ -787,9 +796,10 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
           (loop for (name type modifier) in fields for position from 0
                 for typmod = (or modifier -1)
                 collect (list :expr (list :record-field record position :type type :typmod typmod)
-                              :name name :type type :typmod typmod :table-oid 0 :attnum 0)))
+                              :name (or name (format nil "column~d" (1+ position)))
+                              :type type :typmod typmod :table-oid 0 :attnum 0)))
         (progn
-          (when (and stored-set-p declared-fields)
+          (when (and stored-set-p (caar declared-fields))
             (setf (getf analyzed :name) (caar declared-fields)))
           (setf (getf analyzed :scalar-function-p) t
                 (getf analyzed :table-oid) 0
@@ -967,7 +977,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                       (setf position (length calls))
                       (vector-push-extend form calls))
                     (list :col (+ input-width position 1) :type (expr-type form)
-                          :typmod -1 :table-oid 0 :attnum 0 :set-function-expression form)))
+                          :typmod -1 :table-oid 0 :attnum 0 :set-function-expression form :row-type-oid (expression-named-row-type-oid form))))
                  ((member (first form) '(:subplan :outer-ref)) form)
                  (t (map-local-expression-operands
                      (lambda (operand) (lift operand reuse-p)) form)))))

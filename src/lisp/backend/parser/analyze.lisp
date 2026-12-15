@@ -108,8 +108,8 @@
   "Return the nominal type independently of the expression's wire column origin."
   (loop while (eq (first expression) :outer-ref) do (setf expression (third expression)))
   (case (first expression)
-    (:whole-row (getf (cdddr expression) :row-type-oid))
-    ((:subplan :col) (getf (cddr expression) :row-type-oid))))
+    ((:whole-row :func :set-func :single-record) (getf (cdddr expression) :row-type-oid))
+    ((:subplan :col :const :row-constructor) (getf (cddr expression) :row-type-oid))))
 
 (defun select-catalog-tableoid (relation scope)
   "Build the system attribute for a projected catalog base relation."

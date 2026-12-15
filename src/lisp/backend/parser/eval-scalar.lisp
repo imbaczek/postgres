@@ -452,7 +452,7 @@ to find the first differing character."
   "Apply a numeric byte offset and round the combined result to a valid LSN."
   (when (eq amount :numeric-nan)
     (ereport "0A000" "~a" (if (string= operator "+") "cannot add NaN to pg_lsn"
-                             "cannot subtract NaN from pg_lsn")))
+                              "cannot subtract NaN from pg_lsn")))
   (sql-numeric-to-pg-lsn (sql-numeric-arithmetic operator (sql-numeric-result lsn 0) amount)))
 
 (defun sql-arith (op a b &optional arithmetic)
@@ -930,7 +930,7 @@ the full 64-bit ID as a signed value."
         (evaluate-stored-scalar-routine (lookup-stored-routine-for-call call signature) args
                                         (getf (cdddr call) :routine-input-collation)
                                         (getf (cdddr call) :portal-inline-routine)
-                                        (getf (cdddr call) :expected-record-fields)))))
+                                        (routine-call-record-fields (cdddr call))))))
   (let ((builtin (executable-native-builtin name args first-argument call)))
     (if builtin
         (eval-scalar-builtin builtin args first-argument call)

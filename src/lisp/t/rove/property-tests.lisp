@@ -93,7 +93,7 @@
                  (concatenate 'string "[" spaces value "]")))))
 
 (rove:deftest generated-unit-sql-format
-  (unit-check-property 'unit-sql-format-width))
+    (unit-check-property 'unit-sql-format-width))
 
 (cl-spec:defgenerator unit-short-text ()
   ;; At most 120 UTF8 bytes, inside the tuple codec's 126-byte short-varlena limit.
@@ -186,7 +186,7 @@
 
 (cl-spec:defproperty unit-page-compaction-reuses-dirty-scratch
     ((count (range integer 1 48)) (size (range integer 1 96))
-     (dead-mask (range integer 0 255)))
+                                  (dead-mask (range integer 0 255)))
   (:about page-compact)
   (:trials (:normal 200))
   (let ((scratch (fill (make-page) 255)))
@@ -205,7 +205,7 @@
 
 (cl-spec:defproperty unit-bit-shifts-keep-width
     ((width (range integer 1 40)) (value (range integer 0 #xffffffffff))
-     (count (range integer -80 80)) (direction (range integer 0 1)))
+                                  (count (range integer -80 80)) (direction (range integer 0 1)))
   (:about sql-bit-shift)
   (:trials (:normal 200))
   (let* ((unsigned (ldb (byte width 0) value))
@@ -218,7 +218,7 @@
 
 (cl-spec:defproperty unit-plpgsql-integer-for-values
     ((start (range integer -5 5)) (end (range integer -5 5))
-     (step (range integer 1 5)) (reverse (range integer 0 1)))
+                                  (step (range integer 1 5)) (reverse (range integer 0 1)))
   (:about run-plpgsql-block)
   (:trials (:normal 200))
   (let* ((reverse-p (= reverse 1))
@@ -334,34 +334,34 @@
     (unit-check-property 'unit-page-compaction-reuses-dirty-scratch))
 
 (rove:deftest unit-page-compaction-copy-widths
-  (dolist (size '(24 32 156 255 256 257 512 2000))
-    (let ((page (page-init (make-page))))
-      (dotimes (index 3)
-        (page-add-item page (make-array size :element-type '(unsigned-byte 8)
-                                            :initial-element (1+ index))))
-      (page-mark-dead page 2)
-      (let ((generic (make-array +blcksz+ :element-type '(unsigned-byte 8)
-                                          :adjustable t :initial-contents page)))
-        (page-compact generic (fill (make-page) 255))
-        (page-compact page (fill (make-page) 170))
-        (rove:ok (equalp generic page))))))
+    (dolist (size '(24 32 156 255 256 257 512 2000))
+      (let ((page (page-init (make-page))))
+        (dotimes (index 3)
+          (page-add-item page (make-array size :element-type '(unsigned-byte 8)
+                                               :initial-element (1+ index))))
+        (page-mark-dead page 2)
+        (let ((generic (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                            :adjustable t :initial-contents page)))
+          (page-compact generic (fill (make-page) 255))
+          (page-compact page (fill (make-page) 170))
+          (rove:ok (equalp generic page))))))
 
 (rove:deftest unit-page-compaction-keeps-indexed-dead-slots-reserved
-  (let* ((page (page-init (make-page)))
-         (payload (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7))
-         (scratch (fill (make-page) 255)))
-    (dotimes (index 3)
-      (page-add-item page payload))
-    (page-mark-dead page 1)
-    (page-mark-unused page 2)
-    (let ((upper (page-upper page)))
-      (page-compact page scratch)
-      (rove:ok (= (page-upper page) (+ upper (* 2 (maxalign (length payload)))))))
-    (rove:ok (= +lp-dead+ (nth-value 1 (page-get-lp page 1))))
-    (rove:ok (equalp payload (page-item-data page 3)))
-    (multiple-value-bind (slot reused-p) (page-add-item page payload :allow-reuse t)
-      (rove:ok reused-p)
-      (rove:ok (eql slot 2)))))
+    (let* ((page (page-init (make-page)))
+           (payload (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7))
+           (scratch (fill (make-page) 255)))
+      (dotimes (index 3)
+        (page-add-item page payload))
+      (page-mark-dead page 1)
+      (page-mark-unused page 2)
+      (let ((upper (page-upper page)))
+        (page-compact page scratch)
+        (rove:ok (= (page-upper page) (+ upper (* 2 (maxalign (length payload)))))))
+      (rove:ok (= +lp-dead+ (nth-value 1 (page-get-lp page 1))))
+      (rove:ok (equalp payload (page-item-data page 3)))
+      (multiple-value-bind (slot reused-p) (page-add-item page payload :allow-reuse t)
+        (rove:ok reused-p)
+        (rove:ok (eql slot 2)))))
 
 (cl-spec:defproperty unit-heap-tuple-keeps-layout-header-size
     ((column-count (range integer 1 64))
@@ -373,7 +373,7 @@
          (columns (make-array column-count :initial-element column))
          (values (make-array column-count :initial-element 7))
          (expected (maxalign (+ +size-of-heap-tuple-header+
-                               (if has-null-p (ceiling column-count 8) 0)))))
+                                (if has-null-p (ceiling column-count 8) 0)))))
     (when has-null-p
       (setf (aref values (mod null-position column-count)) +null+))
     (multiple-value-bind (size offsets varlena-data infomask header)
@@ -385,13 +385,13 @@
              (equalp values (deform-heap-tuple tuple columns :metadata :none)))))))
 
 (rove:deftest generated-unit-heap-tuple-header-matches-layout
-  (unit-check-property 'unit-heap-tuple-keeps-layout-header-size))
+    (unit-check-property 'unit-heap-tuple-keeps-layout-header-size))
 
 (rove:deftest generated-bit-shifts
-  (unit-check-property 'unit-bit-shifts-keep-width))
+    (unit-check-property 'unit-bit-shifts-keep-width))
 
 (rove:deftest bit-result-length-limit
-  (rove:ok (null (check-sql-bit-result-length +sql-bit-max-input-length+)))
+    (rove:ok (null (check-sql-bit-result-length +sql-bit-max-input-length+)))
   (rove:ok
    (equal (list "54000" (format nil "bit string length exceeds the maximum allowed (~d)"
                                 +sql-bit-max-input-length+))
@@ -520,6 +520,18 @@
 (rove:deftest generated-unit-toast-planner-policy-and-payload
     (unit-check-property 'unit-toast-planner-preserves-policy-and-payload))
 
+(cl-spec:defproperty unit-oidvector-regtype-cast
+    ((first (range integer 0 4294967295))
+     (second (range integer 0 4294967295)))
+  (:about sql-cast-value)
+  (:trials (:normal 200))
+  (let* ((input (make-sql-oidvector (vector first second)))
+         (array (sql-cast-value input :oidvector :regtype-array -1)))
+    (and (eq (sql-array-element-type-id array) :regtype)
+         (equal (sql-array-lower-bounds array) '(0))
+         (equal (sql-array-dimensions array) '(2))
+         (equalp (sql-array-elements array) (vector first second)))))
+
 (cl-spec:defproperty unit-toast-oid-preserves-value
     ((value (range integer 0 4294967295)))
   (:about form-heap-tuple deform-heap-tuple encode-index-key)
@@ -527,6 +539,12 @@
   (let* ((columns (vector (make-pg-column :name "id" :type :oid :typmod -1 :attnum 1)))
          (bytes (form-heap-tuple (vector value) columns 3 0 0 0 0)))
     (= value (aref (deform-heap-tuple bytes columns) 0))))
+
+(rove:deftest generated-unit-oidvector-regtype-cast
+    (unit-check-property 'unit-oidvector-regtype-cast)
+  (let ((empty (make-sql-oidvector #())))
+    (rove:ok (equal '(0) (sql-array-dimensions (sql-cast-value empty :oidvector :regtype-array -1))))
+    (rove:ok (null (sql-array-dimensions (sql-cast-value empty :oidvector :text-array -1))))))
 
 (rove:deftest generated-unit-toast-oid
     (unit-check-property 'unit-toast-oid-preserves-value))

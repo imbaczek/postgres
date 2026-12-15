@@ -28,7 +28,8 @@
       (and (member source '(:json :jsonb)) (member target '(:json :jsonb)))
       (and (eq source :bytea) (member target '(:int2 :int4 :int8 :uuid)))
       (and (eq target :bytea) (member source '(:int2 :int4 :int8 :uuid)))
-      (and (eq source :oidvector) (eq target :oid-array))
+      (and (eq source :oidvector) (sql-array-element-type target)
+           (sql-cast-allowed-p :oid (sql-array-element-type target)))
       (and (eq source :int2vector) (sql-array-element-type target)
            (sql-cast-allowed-p :int2 (sql-array-element-type target)))
       (and (sql-array-element-type source) (sql-array-element-type target)
@@ -155,7 +156,7 @@ syntax is checked before the final signed-width range check for TYPE."
         for end = (position separator text :start start)
         for count from 1
         when (and end (= count limit)) do (throw 'invalid-inet nil)
-        collect (subseq text start end)
+          collect (subseq text start end)
         while end))
 
 (defun sql-inet-number (text radix limit)
@@ -166,8 +167,8 @@ syntax is checked before the final signed-width range check for TYPE."
         for digit = (and (< (char-code character) 128)
                          (digit-char-p character radix))
         unless digit do (throw 'invalid-inet nil)
-        do (setf value (+ (* value radix) digit))
-           (when (> value limit) (throw 'invalid-inet nil))
+          do (setf value (+ (* value radix) digit))
+             (when (> value limit) (throw 'invalid-inet nil))
         finally (return value)))
 
 (defun sql-inet-v4-address (text prefix)
@@ -181,7 +182,7 @@ syntax is checked before the final signed-width range check for TYPE."
     (unless (<= (floor prefix 8) count 4)
       (throw 'invalid-inet nil))
     (let ((address (make-array 4 :element-type '(unsigned-byte 8)
-                                :initial-element 0)))
+                                 :initial-element 0)))
       (loop for group in groups for index from 0
             do (setf (aref address index) (sql-inet-number group 10 255)))
       address)))
@@ -218,7 +219,7 @@ syntax is checked before the final signed-width range check for TYPE."
     (unless (if gap (plusp missing) (zerop missing))
       (throw 'invalid-inet nil))
     (let ((address (make-array 16 :element-type '(unsigned-byte 8)
-                                 :initial-element 0)))
+                                  :initial-element 0)))
       (loop for word in left for i from 0 by 2
             do (setf (aref address i) (ldb (byte 8 8) word)
                      (aref address (1+ i)) (ldb (byte 8 0) word)))
@@ -619,6 +620,29 @@ are supported."
                         finally (return (or n 0)))))
       (if (logbitp (1- bits) number) (- number (ash 1 bits)) number))))
 
+(defun sql-cast-array-elements (value source element-type typmod)
+  "Preserve catalog vectors' zero lower bound, including empty binary relabels.
+Element-wise conversion of an empty array instead produces zero dimensions."
+  (let* ((array-p (sql-array-p value))
+         (elements (if array-p (sql-array-elements value) value))
+         (source-type (case source
+                        (:oidvector :oid)
+                        (:int2vector :int2)
+                        (otherwise (sql-array-element-type source))))
+         (relabel-p (and (eq source :oidvector)
+                         (or (eq element-type :oid)
+                             (pg.sql-types::sql-oid-alias-type-p element-type))))
+         (keep-shape (or relabel-p (eq source-type element-type)
+                         (and (eq source :oidvector) (eq element-type :int4))
+                         (plusp (length elements)))))
+    (make-sql-array
+     :element-type-id element-type
+     :elements (if relabel-p elements
+                   (map 'vector (lambda (item) (sql-cast-value item source-type element-type typmod))
+                        elements))
+     :dimensions (when keep-shape (if array-p (sql-array-dimensions value) (list (length elements))))
+     :lower-bounds (when keep-shape (if array-p (sql-array-lower-bounds value) '(0))))))
+
 (defun sql-cast-container-value (value source target typmod)
   "Handle supported JSON, bytea, and array casts and report whether one applied.
 The second value distinguishes a valid NIL result from an unhandled cast."
@@ -659,58 +683,15 @@ The second value distinguishes a valid NIL result from an unhandled cast."
      (when (and (eq source :bytea) (member target '(:text :varchar :name)))
        (return-from cast-result
          (sql-cast-value (value->text value :bytea) :text target typmod)))
-     (when (and (eq source :oidvector) (eq target :oid-array))
-       (return-from cast-result
-         (make-sql-array :element-type-id :oid :elements (sql-array-elements value)
-                         :dimensions (sql-array-dimensions value)
-                         :lower-bounds (sql-array-lower-bounds value))))
-     ;; A directly cast ARRAY constructor has already been analyzed as int2[].
-     ;; Keep its shape and nulls; a general array-to-int2vector cast is rejected
-     ;; by analysis before this function is reached.
-     (when (and (eq target :int2vector) (sql-array-p value))
+     ;; Direct ARRAY constructors targeting int2vector were analyzed as int2[].
+     (when (and (sql-array-p value)
+                (or (eq target :int2vector) (and (eq source target) (minusp typmod))))
        (return-from cast-result value))
-     ;; A binary-compatible int2[] cast retains even a zero-length dimension.
-     ;; Element conversion uses array mapping, which normalizes an empty result
-     ;; to zero dimensions, as in the C array coercion path.
-     (when (and (eq source :int2vector) (sql-array-p value) (sql-array-element-type target))
-       (return-from cast-result
-         (make-sql-array :element-type-id (sql-array-element-type target)
-                         :elements (map 'vector (lambda (element)
-                                                  (sql-cast-value element :int2 (sql-array-element-type target) typmod))
-                                        (sql-array-elements value))
-                         :dimensions (unless (and (zerop (length (sql-array-elements value)))
-                                                  (not (eq (sql-array-element-type target) :int2)))
-                                       (sql-array-dimensions value))
-                         :lower-bounds (unless (and (zerop (length (sql-array-elements value)))
-                                                    (not (eq (sql-array-element-type target) :int2)))
-                                         (sql-array-lower-bounds value)))))
-     (when (and (eq source :int2vector) (sql-array-element-type target))
-       (return-from cast-result
-         (make-sql-array :element-type-id (sql-array-element-type target)
-                         :elements (map 'vector (lambda (element)
-                                                  (sql-cast-value element :int2 (sql-array-element-type target) typmod)) value)
-                         :dimensions (unless (and (zerop (length value))
-                                                  (not (eq (sql-array-element-type target) :int2)))
-                                       (list (length value)))
-                         :lower-bounds (unless (and (zerop (length value))
-                                                    (not (eq (sql-array-element-type target) :int2)))
-                                         (list 0)))))
-     (when (and (sql-array-p value) (eq source target) (minusp typmod))
-       (return-from cast-result value))
-     (when (sql-array-element-type target)
-       (let ((element-type (sql-array-element-type target)))
+     (let ((element-type (sql-array-element-type target)))
+       (when element-type
          (return-from cast-result
-           (if (sql-array-p value)
-               (make-sql-array :element-type-id element-type
-                               :elements (map 'vector (lambda (element)
-                                                        (sql-cast-value element (sql-array-element-type source) element-type typmod))
-                                              (sql-array-elements value))
-                               :dimensions (unless (and (zerop (length (sql-array-elements value)))
-                                                        (not (eq (sql-array-element-type source) element-type)))
-                                             (sql-array-dimensions value))
-                               :lower-bounds (unless (and (zerop (length (sql-array-elements value)))
-                                                          (not (eq (sql-array-element-type source) element-type)))
-                                               (sql-array-lower-bounds value)))
+           (if (or (sql-array-p value) (eq source :int2vector))
+               (sql-cast-array-elements value source element-type typmod)
                (sql-array-input value element-type typmod)))))
      (return-from sql-cast-container-value (values nil nil)))
    t))
@@ -779,11 +760,11 @@ The second value distinguishes a valid NIL result from an unhandled cast."
                   (return-from cast-result +null+))
                 (sql-time-adjust-typmod (mod value +sql-microseconds-per-day+) typmod))
                ((eq source :interval)
-                 (when (pg::sql-interval-infinity-sign value)
-                   (ereport "22008" "cannot convert infinite interval to time"))
-                 (sql-time-adjust-typmod (mod (pg::sql-interval-microseconds value) +sql-microseconds-per-day+)
-                                         typmod))
-                (t (sql-time-adjust-typmod value typmod)))))
+                (when (pg::sql-interval-infinity-sign value)
+                  (ereport "22008" "cannot convert infinite interval to time"))
+                (sql-time-adjust-typmod (mod (pg::sql-interval-microseconds value) +sql-microseconds-per-day+)
+                                        typmod))
+               (t (sql-time-adjust-typmod value typmod)))))
      (return-from sql-cast-temporal-value (values nil nil)))
    t))
 

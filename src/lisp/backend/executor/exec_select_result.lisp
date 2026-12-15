@@ -22,7 +22,7 @@ Compare the advertised column shape, independently of result format codes."
     (values plan targets (mapcar #'target->result-column targets))))
 
 (defun exec-perform (ast)
-  "Execute a SELECT for effects and return the PL/pgSQL FOUND value."
+  "Execute a SELECT for effects and return FOUND and the processed row count."
   (multiple-value-bind (store toplevel) (statement-tracking-store)
     (multiple-value-bind (plan observation)
         (if store
@@ -48,7 +48,7 @@ Compare the advertised column shape, independently of result format codes."
         (when observation
           (setf (statement-observation-rows observation) rows)
           (finish-statement-observation observation :success))
-        (plusp rows)))))
+        (values (plusp rows) rows)))))
 
 (defun copy-write-frame (stream type payload)
   "A partially transmitted COPY frame must close rather than interleave an error."

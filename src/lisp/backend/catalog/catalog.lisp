@@ -146,7 +146,7 @@ Older catalogs have no CONSTRAINT field, but did persist PRIMARY."
   oid schema name argument-types argument-names argument-defaults result-type result-fields language source owner
   (generation 0) (volatility :volatile) (parallel :unsafe) strict-p returns-set-p sql-body description cost rows leakproof-p procedure-p
   ;; Optional declaration-order modes for procedures with OUT or INOUT slots.
-  parameter-modes)
+  parameter-modes result-row-type-oid)
 
 (defun pg-routine-variadic-element-type (routine)
   "Return the element type of a stored routine's final variadic input."

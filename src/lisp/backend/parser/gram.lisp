@@ -276,12 +276,16 @@
         (values (pident p) first)
         (values first nil))))
 
+(defun named-row-syntax-p (type)
+  (and (consp type) (eq (first type) :named-row)))
+
 (defun parse-do-declarations (p)
   (when (match-kw p "declare")
     (loop until (kw-p p "begin")
           collect
-          (let ((variable (pident p)))
-            (multiple-value-bind (type typmod) (parse-type p)
+          (let* ((variable (pident p))
+                 (constant-p (match-kw p "constant")))
+            (multiple-value-bind (type typmod) (parse-cast-type p t)
               (let* ((collation
                        (when (match-kw p "collate")
                          (multiple-value-bind (name schema) (parse-collation-name p)
@@ -294,9 +298,9 @@
                                         (match-plpgsql-assignment p))
                                 (parse-expr p))))
                 (expect-punct p #\;)
-                (if collation
-                    (list variable type typmod default collation)
-                    (list variable type typmod default))))))))
+                (cond (constant-p (list variable type typmod default collation t))
+                      (collation (list variable type typmod default collation))
+                      (t (list variable type typmod default)))))))))
 
 (defun parse-do-if-branch (p)
   (let ((condition (parse-expr p)))
@@ -494,20 +498,24 @@
 (defun parse-do-raise (p)
   (when (punct-p p #\;)
     (return-from parse-do-raise (list :type :do-reraise)))
-  (match-kw p "exception")
-  (let ((ast
-          (cond
-            ((eq (pkind p) :string)
-             (list :type :do-raise :format (parse-string-literal p)
-                   :arguments (loop while (match-punct p #\,) collect (parse-expr p))))
-            ((kw-p p "using") (list :type :do-raise))
-            (t
-             (let* ((explicit-p (match-kw p "sqlstate"))
-                    (name (unless explicit-p (pident p)))
-                    (state (if explicit-p (parse-plpgsql-sqlstate p)
-                               (or (cdr (assoc name *plpgsql-condition-sqlstates* :test #'string=))
-                                   (ereport "42704" "unrecognized exception condition ~s" name)))))
-               (list :type :do-raise :state state :condition-name name))))))
+  (let* ((severity (cond ((match-kw p "info") "INFO")
+                         ((match-kw p "notice") "NOTICE")
+                         ((match-kw p "warning") "WARNING")
+                         (t (match-kw p "exception") nil)))
+         (ast
+           (cond
+             ((eq (pkind p) :string)
+              (list :type :do-raise :format (parse-string-literal p)
+                    :arguments (loop while (match-punct p #\,) collect (parse-expr p))))
+             ((kw-p p "using") (list :type :do-raise))
+             (t
+              (let* ((explicit-p (match-kw p "sqlstate"))
+                     (name (unless explicit-p (pident p)))
+                     (state (if explicit-p (parse-plpgsql-sqlstate p)
+                                (or (cdr (assoc name *plpgsql-condition-sqlstates* :test #'string=))
+                                    (ereport "42704" "unrecognized exception condition ~s" name)))))
+                (list :type :do-raise :state state :condition-name name))))))
+    (when severity (setf (getf ast :severity) severity))
     (when (match-kw p "using")
       (setf (getf ast :options)
             (loop for option = (cond ((match-kw p "errcode") :errcode)
@@ -590,15 +598,29 @@
         (t (return))))
     (list :type :do-execute :expression query :names into :strict strict-p :using using)))
 
-(defun parse-plpgsql-stacked-diagnostics (p)
-  (expect-kw p "stacked")
-  (expect-kw p "diagnostics")
-  (list :type :do-stacked-diagnostics
-        :assignments (loop collect (let ((name (parse-plpgsql-target p)))
-                                     (unless (match-plpgsql-assignment p)
-                                       (syntax-error p "expected ="))
-                                     (list name (pident p)))
-                           while (match-punct p #\,))))
+(defun parse-plpgsql-diagnostics (p)
+  (let ((stacked (match-kw p "stacked")))
+    (unless stacked (match-kw p "current"))
+    (expect-kw p "diagnostics")
+    (list :type (if stacked :do-stacked-diagnostics :do-current-diagnostics)
+          :assignments
+          (loop collect
+                (let ((name (parse-plpgsql-target p)))
+                  (unless (match-plpgsql-assignment p) (syntax-error p "expected ="))
+                  (let ((item (pident p)))
+                    (cond
+                      ((member item '("row_count" "pg_routine_oid") :test #'equal)
+                       (when stacked
+                         (ereport "42601" "diagnostics item ~a is not allowed in GET STACKED DIAGNOSTICS"
+                                  (string-upcase item))))
+                      ((member item '("message_text" "returned_sqlstate" "pg_exception_detail"
+                                      "pg_exception_hint") :test #'equal)
+                       (unless stacked
+                         (ereport "42601" "diagnostics item ~a is not allowed in GET CURRENT DIAGNOSTICS"
+                                  (string-upcase item))))
+                      (t (ereport "0A000" "unsupported diagnostics item ~a" item)))
+                    (list name item)))
+                while (match-punct p #\,)))))
 
 (defun parse-do-dml (p statement)
   "Attach procedural INTO targets after a DML RETURNING list."
@@ -644,7 +666,7 @@
       ((at-eof-p p) (syntax-error p "expected END"))
       ((match-kw p "if") (parse-do-if p))
       ((match-kw p "raise") (parse-do-raise p))
-      ((match-kw p "get") (parse-plpgsql-stacked-diagnostics p))
+      ((match-kw p "get") (parse-plpgsql-diagnostics p))
       ((match-kw p "return")
        (cond ((match-kw p "query") (parse-do-return-query p))
              ((match-kw p "next")
@@ -775,7 +797,7 @@
     ((match-kw p "do") (parse-do p))
     ((match-kw p "call") (parse-call-statement p))
     ((kw-p p "with") (parse-with-select p))
-    ((match-kw p "select") (parse-select p))
+    ((match-kw p "select") (parse-select p return-query-p))
     ((or (kw-p p "values") (kw-p p "table")) (parse-select-expression p))
     ((punct-p p #\() (parse-select-expression p))
     ((match-kw p "declare") (parse-declare-cursor p))
@@ -1138,8 +1160,8 @@ A true fourth value marks a result-descriptor error that precedes volatility che
               :with (getf left :with) :with-recursive (getf left :with-recursive)))
       left))
 
-(defun parse-select (p)
-  (parse-select-tail p (parse-select-core p)))
+(defun parse-select (p &optional return-query-p)
+  (parse-select-tail p (parse-select-core p return-query-p)))
 
 (defun parse-qualified-target-star (p)
   (when (eq (pkind p) :ident)
@@ -1915,7 +1937,7 @@ A true fourth value marks a result-descriptor error that precedes volatility che
              (inferred (cond (procedure-p (if fields :record :void))
                              ((rest fields) :record)
                              (fields (second (first fields)))))
-             (declared (when (and returns-p (not table-p)) (parse-routine-type p)))
+             (declared (when (and returns-p (not table-p)) (parse-cast-type p t)))
              (options nil))
         (unless (or inferred declared) (expect-kw p "returns"))
         (when (and declared inferred (not (eq inferred declared)))
@@ -3528,13 +3550,15 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
         (sql-reg-routine-name (parse-reg-routine-name parser))
         (setf (sql-parser-pos parser) (+ start 2))))))
 
-(defun parse-scalar-cast-type (p)
+(defun parse-scalar-cast-type (p &optional named-row-p)
   "Resolve supported expression types independently of table storage aliases."
   (skip-type-database-qualifier p)
   (let* ((quoted (token-quoted-p (pcur p)))
          (name (pident p))
          (qualified (match-punct p #\.)))
     (when qualified
+      (when (and named-row-p (not (string= name "pg_catalog")))
+        (return-from parse-scalar-cast-type (values (list :named-row (pident p) name) -1)))
       (unless (string= name "pg_catalog")
         (unless (find name (sql-namespace-rows) :key (lambda (row) (aref row 1))
                                                 :test #'string=)
@@ -3610,11 +3634,12 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
          (if varying
              (values :varchar typmod)
              (ereport "0A000" "unsupported expression type \"~a\"" name))))
+      ((and named-row-p (not qualified)) (values (list :named-row name nil) -1))
       (t (ereport "0A000" "unsupported expression type \"~a\"" name)))))
 
-(defun parse-cast-type (p)
+(defun parse-cast-type (p &optional named-row-p)
   (let ((start (when *statement-structural-tokens* (sql-parser-pos p))))
-    (multiple-value-bind (type typmod) (parse-scalar-cast-type p)
+    (multiple-value-bind (type typmod) (parse-scalar-cast-type p named-row-p)
       (setf type (parse-array-type-suffix p type))
       (when start
         (loop for token in (nthcdr start (sql-parser-tokens p))
@@ -3849,7 +3874,7 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
          (multiple-value-bind (name schema) (parse-collation-name p)
            (setf expression (list :collate expression name schema))))
         ((match-op p "::")
-         (multiple-value-bind (type typmod) (parse-cast-type p)
+         (multiple-value-bind (type typmod) (parse-cast-type p t)
            (setf expression (list :cast expression type typmod))))
         ((punct-p p #\[)
          ;; A bare ARRAY constructor has no indirection in gram.y, including
@@ -4170,7 +4195,7 @@ WINDOWLESS-P excludes OVER where the FROM grammar requires a plain call."
      (with-parens (p)
        (let ((argument (parse-expr p)))
          (expect-kw p "as")
-         (multiple-value-bind (type typmod) (parse-cast-type p)
+         (multiple-value-bind (type typmod) (parse-cast-type p t)
            (list :cast argument type typmod)))))
     ((and (not (token-quoted-p (pcur p))) (match-kw p "coalesce"))
      (with-parens (p)
