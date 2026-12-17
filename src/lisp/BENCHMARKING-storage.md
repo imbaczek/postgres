@@ -1,0 +1,1602 @@
+# Planner statistics, catalogs, stored types, rewrites, foreign keys and views
+
+[Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
+
+## Planner statistics and costing
+
+The same harness accepts `--analyze-memory` and an optional
+`--engine-root /path/to/baseline`. For batches of 15 ANALYZE calls
+on 36,000 rows, allocation fell from 45.65 to 44.56 MB, median CPU
+from 390 to 380 ms, and peak whole-server RSS from 148.7 to 143.6 MiB
+relative to `153c1ed0f5d`.
+
+Run the same harness with `--range-planning-memory` or
+`--join-planning-memory` for batches of 600 EXPLAIN calls. Against
+`153c1ed0f5d`, range allocation rose from 15.59 to 18.36 MB, peak
+RSS from 114.2 to 116.8 MiB, and median CPU stayed at 90 ms. The
+allocation profile was dominated by JSON rendering and plan
+bookkeeping. Range interpolation counts full buckets as integers
+and only computes a fraction for the bin containing the constant.
+Typed join allocation rose from 26.09 to 26.41 MB, peak RSS from
+124.3 to 124.7 MiB, and median CPU from 100 to 110 ms.
+
+Standalone scan selection and EXPLAIN now charge filter CPU per input
+row using the same function. EXPLAIN uses the fractional candidate
+estimate for index recheck cost and caps residual filter output at
+the index input estimate. Filter selectivity groups predicates by
+column. NULL tests on a range column share the same non-NULL mass,
+and predicates on separate columns assume independence. A sequential
+filter can estimate a comparable literal outside the indexed key
+width. The differential checks a three-conjunct mixed filter, an
+out-of-range bigint bound on int4, and a displayed 0.75 cost increment
+for rechecking 300 rows against one predicate.
+
+For ANALYZE allocation holdouts, use `--analyze-memory --sample-kind float`
+or `--analyze-memory --sample-kind numeric`. In the 15-call float
+batch, allocation fell from 50.47 to 49.14 MB, CPU stayed at 390 ms,
+and peak RSS rose from 149.8 to 152.0 MiB. The numeric batch went from
+48.92 to 47.41 MB and 148.2 to 147.0 MiB, with CPU at 400 ms. The
+current 600-call range-planning batch used 18.46 MB, 117.0 MiB peak
+RSS, and 100 ms CPU.
+
+Run the same harness with `--execution-memory` to reproduce the
+end-to-end holdouts below. Use `--engine-root` for the baseline
+`153c1ed0f5d`. Each batch checks every result, records selected plan
+nodes, and reports elapsed time, CPU, allocation, and whole-server RSS.
+
+| Holdout | Calls per batch | CPU ms, before → after | Allocation MB, before → after | Peak RSS MiB, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Narrow integer range | 200 | 550 → 50 | 110.01 → 10.34 | 204.27 → 109.49 |
+| Integer range with residual expression | 200 | 560 → 50 | 110.39 → 10.73 | 204.52 → 109.29 |
+| Numeric equality hash join | 30 | 50 → 50 | 16.21 → 16.21 | 114.46 → 114.56 |
+
+## Transactional catalogs
+
+Run `python3 src/lisp/t/storage-performance.py --postgres-bin "$C_BIN" --case implicit`
+and repeat for `explicit`, `autocommit`, `rollback` and `constraints`.
+Each sample starts fresh C and Lisp servers. The default is three samples
+of 100 cycles, alternating the engine that runs first. Prime the Lisp
+compilation cache before collecting RSS. For allocation and GC, run a
+separate pass with `--allocation --samples 1`.
+
+Each cycle creates a table, inserts a row and builds an index. The implicit
+case sends these commands in one Simple Query message. The explicit and
+rollback cases send separate messages inside a transaction. Autocommit
+commits each command separately. The constraints holdout creates a primary
+key and a unique index with the table in an explicit transaction. Committed
+cycles read the row back and drop the table. The driver checks every
+command tag, result and ReadyForQuery status, then checks the catalog for
+leftover table and index names outside the timed interval.
+
+The CPU series compares the C backend and the Lisp server process.
+`cluster_cpu_ns` also counts persistent auxiliary processes, including
+the C WAL writer. It includes only threads present at both boundaries.
+
+On CPU 6, three fresh pairs per case measured the following results.
+Times are medians in ms for 100 cycles, C / Lisp. Memory columns report
+the largest readings in MiB for C / Lisp. Ratios show the median and
+maximum across individual pairs.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 102.2 / 419.9 | 422.5 / 3824.7 | 4.068 / 4.139 | 14.3 / 155.2 | 21.8 / 156.1 | 7.5 / 0.9 | 0.105 / 0.124 |
+| constraints | 113.0 / 290.3 | 335.0 / 2144.3 | 2.512 / 2.568 | 14.4 / 155.2 | 25.6 / 162.0 | 11.2 / 7.0 | 0.616 / 0.624 |
+| explicit | 97.3 / 282.7 | 333.6 / 2067.6 | 2.914 / 2.945 | 14.4 / 155.2 | 21.8 / 156.3 | 7.5 / 1.1 | 0.124 / 0.154 |
+| implicit | 80.9 / 241.5 | 259.9 / 1991.4 | 2.990 / 2.991 | 14.4 / 155.2 | 21.9 / 156.1 | 7.5 / 1.0 | 0.125 / 0.133 |
+| rollback | 56.6 / 43.7 | 137.0 / 256.3 | 0.749 / 0.825 | 14.4 / 155.2 | 20.2 / 155.2 | 5.9 / 0.008 | 0.001 / 0.001 |
+
+Autocommit exceeded the CPU limit in every pair. Including persistent
+auxiliary processes, its ratio of median CPU times was 4.083×. Rollback
+grew by only 8 KiB in each Lisp server. The implicit workload passed
+with less than 1% CPU headroom. Keep it alongside autocommit when
+profiling publication, WAL flush and storage synchronization.
+
+A separate allocation pass measured 442 kB per cycle for autocommit,
+495 kB for constraints, 388 kB for explicit commit, 386 kB for implicit
+commit and 100 kB for rollback. GC took 9.1–9.9 ms of CPU per 100
+committed cycles and no measurable CPU in the rollback run.
+
+### Catalog publication profile
+
+Before the temporary-file cleanup change, 300 autocommit cycles on CPU 6
+gave these median Lisp server CPU times per statement. CREATE TABLE took
+832 µs, INSERT 634 µs, CREATE INDEX 1,522 µs, SELECT 266 µs and DROP
+TABLE 803 µs. In an explicit transaction, CREATE INDEX took 144 µs and
+COMMIT took 1,137 µs. These are instrumented statement boundaries.
+Use the fresh server pairs for qualification.
+
+Of 287 autocommit CPU samples, 35% included `atomic-replace-file` and
+25% included `wal-save-control-fields`. These stacks overlap. Each
+replacement now probes the parent once and walks its ancestors only if
+the parent is missing. It still syncs the file before rename and the
+directory afterward, as in [durable_rename](../backend/storage/file/fd.c).
+Cleanup relinquishes the temporary name at rename, before a pending
+interrupt or a failed directory sync can cause it to delete a reused name.
+
+An ordinary index build [reserves the relfilenode](backend/executor/exec_table_index.lisp)
+before creating its file and publishes the completed index separately.
+PostgreSQL [logs OIDs in batches](../backend/access/transam/varsup.c).
+Any attempt to combine reservations must still prevent reuse of a file
+left by a crash between the reservation and final publication.
+
+### Catalog results after the file replacement change
+
+On one warm server per case, I alternated the old and new functions for
+eight trials of 24 cycles per version. Median autocommit CPU fell from
+3,901 to 3,660 µs per cycle (6.2%), while elapsed time barely changed
+(37.21 to 37.19 ms). The constraints holdout used 3.9% less CPU.
+Explicit commit used 0.34% more. Allocation fell by 23.0, 10.7 and
+9.3 kB per cycle respectively.
+
+Fresh pairs used the same CPU, cycle counts and units as the first
+[transactional catalog measurements](#transactional-catalogs). Repeat
+rows include three more fresh pairs each for the two cases that missed
+the CPU target.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 105.9 / 392.0 | 439.2 / 3775.4 | 3.701 / 3.801 | 14.4 / 154.9 | 21.7 / 156.6 | 7.3 / 1.7 | 0.240 / 0.241 |
+| constraints | 116.9 / 282.9 | 344.7 / 2177.6 | 2.356 / 2.533 | 14.4 / 154.9 | 25.5 / 161.4 | 11.1 / 6.5 | 0.590 / 0.594 |
+| explicit | 93.0 / 258.4 | 339.2 / 2059.8 | 2.776 / 2.840 | 14.4 / 155.0 | 21.4 / 156.4 | 7.3 / 1.6 | 0.187 / 0.222 |
+| implicit | 84.3 / 253.4 | 272.8 / 1950.7 | 3.007 / 3.106 | 14.4 / 155.1 | 21.9 / 156.6 | 7.5 / 1.8 | 0.227 / 0.238 |
+| rollback | 53.1 / 43.6 | 122.4 / 251.9 | 0.805 / 0.926 | 14.4 / 155.0 | 20.3 / 155.0 | 5.9 / 0.008 | 0.001 / 0.001 |
+| autocommit repeat | 101.1 / 369.6 | 423.5 / 3636.5 | 3.620 / 3.799 | 14.4 / 154.9 | 21.8 / 156.7 | 7.5 / 1.8 | 0.227 / 0.246 |
+| implicit repeat | 81.5 / 240.2 | 254.3 / 1925.2 | 2.949 / 3.125 | 14.4 / 155.0 | 21.9 / 156.6 | 7.5 / 1.7 | 0.223 / 0.237 |
+
+Across six pairs each, autocommit used a median 3.661× C CPU and
+exceeded 3× in five pairs. Implicit commit used a median 2.978× and
+exceeded 3× in three. The other nine pairs met both targets. All 21
+pairs used less than 0.6× C RSS growth above ready.
+
+A separate allocation pass measured 419 kB per cycle for autocommit,
+487 kB for constraints, 379 kB for explicit commit, 376 kB for implicit
+commit and 100 kB for rollback. GC used 8.6–9.3 ms of CPU per 100
+committed cycles and no measurable CPU on rollback.
+
+### Detached index reservations and compact catalog images
+
+A detached index build used to save a complete catalog to reserve each
+relfilenode and save another to publish the index. Ordinary and concurrent
+builds now share [one range of 64 OIDs](backend/catalog/catalog-storage.lisp).
+The writer persists the exclusive end before the first file is created.
+Other object types allocate above the range. Restart discards the unused
+suffix, and a new catalog or WAL storage incarnation cannot reuse it.
+Transactional builds still stage their files privately.
+
+This follows [GetNewObjectId8](../backend/access/transam/varsup.c) with a
+smaller range to limit gaps on frequent development restarts. PostgreSQL
+[checks for file collisions](../backend/catalog/catalog.c). The Lisp B-tree
+initializer can open an existing file, so a refill must finish its durable
+catalog save before issuing any OID. Reuse retains the WAL checks for pending
+page and CLOG work. Index publication still needs its own durable record.
+
+Catalog serialization now uses the standard readable printer without
+pretty printing. Start these tests with fresh data on both peers. On a
+warm server, eight alternating 24-cycle trials per version showed the
+following median costs per cycle. The first pair compares reservation
+alone with the previous code. The remaining pairs include compact output.
+
+| Case | CPU µs before / after | Wall ms before / after | Allocated kB before / after |
+|---|---|---|---|
+| Autocommit, reservation only | 3,476 / 3,015 | 36.95 / 30.79 | 413 / 377 |
+| Autocommit, both changes | 3,595 / 2,969 | 36.12 / 29.70 | 414 / 345 |
+| Implicit | 2,083 / 2,084 | 18.57 / 18.60 | 371 / 350 |
+| Explicit | 2,332 / 2,227 | 20.08 / 19.92 | 372 / 351 |
+| Constraints | 2,476 / 2,352 | 20.62 / 20.52 | 482 / 460 |
+
+Two earlier sweeps on the same catalog path passed 24 of 30 CPU comparisons
+and all 30 RSS comparisons. Autocommit missed four of six times, with a
+median of 3.138× C. Explicit commit and constraints each missed once
+(3.828× and 3.080×). Implicit commit peaked at 2.804×. Those runs preceded
+the view binding and replication admission fixes.
+
+The following fresh pairs use the [catalog protocol](#transactional-catalogs)
+on CPU 6 after those fixes. Each row covers six pairs of 100 cycles.
+Engine columns list C / Lisp. Times are medians, memory columns are maxima, and each ratio compares
+the two engines within a single pair.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 96.5 / 303.6 | 420.3 / 2971.8 | 3.107 / 4.138 | 14.4 / 154.8 | 21.8 / 156.7 | 7.5 / 1.9 | 0.247 / 0.261 |
+| constraints | 115.4 / 247.8 | 338.7 / 2100.9 | 2.096 / 2.393 | 14.4 / 155.0 | 25.6 / 158.3 | 11.2 / 3.5 | 0.312 / 0.318 |
+| explicit | 87.2 / 232.3 | 314.9 / 1978.3 | 2.674 / 3.979 | 14.4 / 154.9 | 21.7 / 156.2 | 7.4 / 1.4 | 0.165 / 0.189 |
+| implicit | 79.4 / 220.1 | 258.7 / 1881.7 | 2.906 / 4.007 | 14.4 / 155.0 | 21.9 / 156.4 | 7.5 / 1.6 | 0.175 / 0.211 |
+| rollback | 51.7 / 43.2 | 120.1 / 248.9 | 0.848 / 0.901 | 14.4 / 155.0 | 20.3 / 155.0 | 5.9 / 0.008 | 0.001 / 0.001 |
+
+CPU passed 21 of 30 comparisons. Five autocommit pairs, three implicit
+pairs and one explicit pair exceeded 3×. All 30 growth ratios were below
+0.32×. Autocommit improved from 3.66× median CPU to 3.107×, though its
+worst pair still reached 4.138×. The wall time gap remains large.
+
+Separate allocation runs measured 351 kB per autocommit cycle, 466 kB
+with constraints, 358 kB for explicit commit, 355 kB for implicit commit
+and 100 kB for rollback. GC used 8.53–9.45 ms of CPU per 100 committed
+cycles and no measurable CPU on rollback.
+
+### WAL commit timestamps and word access
+
+Ordinary commits require an eight-byte timestamp, including when a
+logical reader skips the transaction. Catalog commits use the same signed
+integer codec in place. Both formats use the page accessors for unaligned
+little-endian words. See [XactLogCommitRecord](../backend/access/transam/xact.c)
+and [the native record codec](backend/storage/wal-record.lisp).
+
+In six alternating warm trials, one iteration encoded and decoded both an
+ordinary commit and a catalog commit for a 64-byte image. Median CPU per
+200,000 iterations fell from 30.85 to 14.71 ms, and allocation fell from
+144 to 80 bytes per iteration. These local compiled functions isolate the
+codec. The server measurements include durable writes and syncs.
+
+The next P07 sweep used three fresh pairs per case, each running 100 cycles
+on CPU 6. Engine columns list C / Lisp. Times are medians, memory columns
+are maxima and ratios compare the engines in the same pair.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 95.6 / 296.9 | 419.2 / 2986.7 | 3.056 / 3.105 | 14.4 / 155.2 | 21.8 / 156.7 | 7.5 / 1.5 | 0.200 / 0.206 |
+| constraints | 114.5 / 259.2 | 338.1 / 2101.6 | 2.259 / 2.319 | 14.4 / 155.1 | 25.6 / 158.4 | 11.1 / 3.7 | 0.292 / 0.333 |
+| explicit | 95.5 / 231.0 | 336.7 / 1947.2 | 2.419 / 2.523 | 14.4 / 154.9 | 21.7 / 155.9 | 7.3 / 1.0 | 0.137 / 0.141 |
+| implicit | 77.5 / 228.8 | 259.8 / 1888.6 | 2.893 / 3.014 | 14.4 / 176.1 | 21.7 / 186.6 | 7.3 / 10.5 | 0.136 / 1.476 |
+| rollback | 52.8 / 42.1 | 131.2 / 251.3 | 0.777 / 0.873 | 14.4 / 154.9 | 20.3 / 154.9 | 5.9 / 0.008 | 0.001 / 0.001 |
+
+Twelve of 15 CPU pairs passed. Two autocommit pairs and one implicit
+pair exceeded 3×. All 15 RSS growth ratios were below 1.5×. The first
+implicit server reached 186.6 MiB after starting at 176.1 MiB. The
+other two started near 155 MiB. All samples are included.
+
+Separate allocation runs measured 351 kB per cycle for autocommit, 465 kB
+with constraints, 358 kB for explicit commit, 355 kB for implicit commit and
+100 kB for rollback. GC used 8.16–9.83 ms of CPU per 100 committed cycles.
+The codec change saves little of the total allocation for DDL.
+
+### Direct staging for WAL and catalog images
+
+The [file port](port/sbcl/files.lisp) writes complete images directly to
+the staging descriptor, as [update_controlfile](../common/controldata_utils.c)
+writes its buffer. Both stream callbacks and byte images sync the file,
+rename it and sync the directory. See [durable_rename](../backend/storage/file/fd.c).
+
+Eight alternating warm trials per version ran 24 cycles each. With the
+direct-write prototype, median autocommit CPU fell from 3.092 to 2.921 ms
+per cycle and allocation fell from 346 to 324 kB. Elapsed time barely
+changed at 31.24 and 30.97 ms. Implicit, explicit and constraints CPU
+fell from 2.138, 2.285 and 2.456 to 2.057, 2.230 and 2.291 ms respectively.
+
+The final version shares interrupt-safe descriptor cleanup with stream
+writers. Two sweeps on CPU 6 each used three fresh pairs of 100 cycles
+per case. Some verification ran concurrently on other cores sharing the
+filesystem. Columns show C / Lisp median times and maximum memory.
+Ratios use matched pairs.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 100.8 / 304.9 | 436.7 / 3073.8 | 2.985 / 3.330 | 14.4 / 155.3 | 21.9 / 156.3 | 7.5 / 1.1 | 0.135 / 0.144 |
+| constraints | 114.1 / 249.0 | 348.8 / 2087.5 | 2.214 / 2.397 | 14.4 / 155.3 | 25.4 / 158.5 | 11.2 / 3.2 | 0.291 / 0.291 |
+| explicit | 92.5 / 237.7 | 328.3 / 2158.8 | 2.618 / 2.908 | 14.4 / 155.4 | 21.9 / 156.6 | 7.5 / 1.2 | 0.150 / 0.167 |
+| implicit | 79.2 / 222.2 | 262.3 / 1987.9 | 2.807 / 3.068 | 14.4 / 155.3 | 21.8 / 156.6 | 7.5 / 1.3 | 0.175 / 0.181 |
+| rollback | 51.8 / 42.7 | 127.4 / 250.7 | 0.823 / 0.879 | 14.4 / 155.4 | 20.2 / 155.4 | 6.0 / 0.008 | 0.001 / 0.001 |
+
+All RSS growth pairs passed. Three autocommit and two implicit pairs
+exceeded 3× CPU. Separate allocation runs measured 328, 454, 346, 343 and
+100 kB per cycle in table order. GC consumed 8.33–8.85 ms of CPU per 100
+committed cycles. The warm savings alone did not close the fresh-server gap.
+
+### Encoding DDL only when a reader needs it
+
+The default replica configuration discarded all 18 catalog events in a
+12-cycle probe after paying to encode them. PostgreSQL checks
+[RelationIsLogicallyLogged](../backend/access/heap/heapam.c) before adding
+logical row data. Native DDL replication also has to account for provisional
+snapshots. The [publisher](backend/storage/wal-catalog-publication.lisp)
+checks interest under the WAL lock. If encoding is needed, it releases
+the lock before encoding and checks interest again before publication.
+The writer still captures both schema contracts and checks subscriber drift.
+
+Eight alternating 24-cycle trials per version measured median autocommit
+CPU of 2.793 and 2.596 ms per cycle, with allocation falling from 325 to
+256 kB. Implicit and explicit CPU fell from 1.945 and 2.118 ms to 1.885
+and 2.071 ms. Constraints rose from 2.292 to 2.329 ms while allocation
+fell from 448 to 428 kB.
+
+Two fresh sweeps on CPU 6 each used three pairs of 100 cycles per case.
+Verification shared the filesystem on separate cores. Engine columns
+give C / Lisp median times and maximum memory. Ratios compare matched
+pairs.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 106.7 / 318.6 | 442.0 / 3104.7 | 2.986 / 3.236 | 14.3 / 155.4 | 21.7 / 156.5 | 7.5 / 1.2 | 0.154 / 0.156 |
+| constraints | 123.4 / 266.9 | 370.6 / 2216.6 | 2.177 / 2.436 | 14.4 / 155.3 | 25.5 / 157.0 | 11.2 / 2.2 | 0.150 / 0.197 |
+| explicit | 99.8 / 263.2 | 354.5 / 2110.0 | 2.589 / 2.701 | 14.4 / 155.3 | 21.8 / 156.3 | 7.5 / 1.4 | 0.118 / 0.190 |
+| implicit | 82.8 / 233.7 | 270.4 / 2012.8 | 2.700 / 3.260 | 14.4 / 155.3 | 21.9 / 156.2 | 7.5 / 0.9 | 0.121 / 0.122 |
+| rollback | 56.8 / 46.4 | 134.8 / 263.9 | 0.817 / 0.882 | 14.4 / 155.4 | 20.1 / 155.4 | 5.8 / 0.008 | 0.001 / 0.001 |
+
+Three autocommit pairs and one implicit pair exceeded 3× CPU. All 30 pairs
+met the RSS goal. Separate runs measured 254, 426, 317, 315 and 100 kB
+allocated per cycle in table order. GC used 8.70–9.32 ms of CPU per 100
+committed cycles.
+
+Separate 600-cycle CPU profiles attributed 138 of 463 autocommit samples
+and 65 of 297 implicit samples to atomic replacement, including callees.
+Control publication accounted for 95 and 36 samples respectively, with
+only five and two in control encoding. These counts overlap. In the
+autocommit profile, fsync, open and rename together accounted for 150
+samples across all callers. File publication remains a larger opportunity
+than formatting the control fields.
+
+### Synchronous staging writes
+
+The [SBCL file port](port/sbcl/files.lisp) uses `O_SYNC` for
+nonempty byte images up to one 8 KiB block. PostgreSQL uses this flag for
+[open_sync WAL writes](../backend/access/transam/xlog.c). Streams, empty
+images, slot failpoints and caller-supplied sync functions retain explicit
+sync. The directory sync follows rename in both paths. A syscall trace
+confirmed the ordering. An injected write failure closed the descriptor,
+removed the staging file and left the old target intact.
+
+The prototype applied synchronous writes to all image sizes.
+In eight alternating warm trials of 24 cycles per version, median CPU
+per cycle fell from 2.726 to 2.571 ms for autocommit, 1.972 to 1.863 ms for
+implicit, 2.079 to 2.003 ms for explicit and 2.182 to 2.129 ms for constraints.
+Elapsed time moved by less than 0.4 ms per cycle in each case.
+
+With concurrent verification the prototype missed five of 30 CPU
+comparisons. Autocommit reached 3.738× and implicit commit 3.082×.
+All RSS ratios were below 0.25×. An isolated comparison alternated two
+pairs per version in baseline, prototype, prototype, baseline order. Each
+fresh server ran 100 cycles. CPU times are medians, memory is the maximum
+in MiB and each engine column gives C / Lisp.
+
+| Case | CPU ms | CPU ratio median / max | Ready | Peak | Growth | Growth ratio max |
+|---|---|---|---|---|---|---|
+| Autocommit baseline | 103.5 / 332.2 | 3.301 / 3.530 | 14.4 / 155.3 | 21.9 / 156.8 | 7.5 / 1.5 | 0.207 |
+| Autocommit prototype | 106.9 / 310.1 | 2.798 / 3.600 | 14.4 / 155.3 | 21.7 / 157.0 | 7.3 / 1.7 | 0.225 |
+| Implicit baseline | 81.8 / 214.9 | 2.666 / 2.823 | 14.4 / 155.4 | 21.9 / 156.8 | 7.5 / 1.4 | 0.201 |
+| Implicit prototype | 80.1 / 221.1 | 2.662 / 3.053 | 14.3 / 155.2 | 21.7 / 156.7 | 7.4 / 1.5 | 0.207 |
+| Constraints baseline | 109.6 / 223.2 | 2.021 / 2.042 | 14.4 / 155.3 | 25.5 / 157.5 | 11.1 / 2.1 | 0.194 |
+| Constraints prototype | 109.6 / 224.4 | 2.071 / 2.297 | 14.4 / 155.2 | 25.5 / 157.4 | 11.1 / 2.1 | 0.194 |
+
+Separate file trials checked every byte after publication. Across 28
+adjacent pairs, synchronous writes took 0.963× the CPU of explicit sync
+at 8 KiB, 1.012× at 256 KiB and 1.034× at 16 MiB by median paired ratio.
+This led to the one-block cutoff. The boundary test reads back 8,192
+and 8,193 bytes. Tracing the larger case showed a single file sync after
+the full transfer, followed by rename and directory sync.
+
+After verification stopped, two isolated sweeps on CPU 6 ran three pairs
+per case each, with 100 cycles per fresh server. Times are medians, RSS
+figures are maxima in MiB and values for the two engines appear as C / Lisp.
+Ratios use measurements from the same pair.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| autocommit | 94.8 / 273.3 | 419.6 / 2923.7 | 2.851 / 2.922 | 14.4 / 155.4 | 21.9 / 156.7 | 7.5 / 1.4 | 0.172 / 0.202 |
+| constraints | 108.7 / 228.7 | 331.4 / 2041.3 | 2.108 / 2.228 | 14.4 / 155.4 | 25.5 / 157.0 | 11.2 / 1.6 | 0.146 / 0.148 |
+| explicit | 91.5 / 219.4 | 327.9 / 1971.0 | 2.360 / 2.563 | 14.4 / 155.3 | 21.9 / 156.4 | 7.5 / 1.3 | 0.138 / 0.172 |
+| implicit | 77.6 / 197.1 | 255.8 / 1813.2 | 2.600 / 2.802 | 14.4 / 155.4 | 21.8 / 156.7 | 7.5 / 1.4 | 0.145 / 0.192 |
+| rollback | 52.9 / 43.2 | 123.7 / 250.0 | 0.808 / 0.859 | 14.4 / 155.3 | 20.2 / 155.3 | 5.9 / 0.008 | 0.001 / 0.001 |
+
+All 30 pairs met both 3× targets. All met the RSS stretch goal, while
+only rollback met the 2× CPU goal. Wall time remains substantially higher
+for commits. Lisp allocated approximately 254, 426, 317, 314 and 100 kB
+per cycle in table order. GC used 8.37–9.48 ms of CPU per 100 committed
+cycles. Earlier runs shared the filesystem with builds and tests, so the
+cutoff alone cannot explain the difference between sweeps.
+
+### Earlier catalog measurements
+
+Catalog object addresses include the database, relation OID and column
+attribute number. Staged indexes validate their owner and key columns on
+insertion and again before publication, without allocating an address per
+key. The 100-cycle implicit catalog workload allocated 78.7 MB with these
+checks versus 78.8 MB in the prior run.
+
+Retaining those identities reuses the dependency records from staging
+and allocates no history for tables without sequence references. The
+20-cycle SQL benchmark stayed at 85.4 MB with capture disabled and
+89.6 MB with capture enabled, with about 48 MB live after full GC.
+In a separate 20-cycle workload that created and dropped a table with
+a sequence default in each transaction, allocation was 0.79 MB locally
+and 1.67 MB with logical capture, with about 48 MB live in both cases.
+
+The native protocol can create a `pg_lisp_transactional` slot and
+requires `transactional_ddl 'true'` before streaming it. The slot
+retains its plugin and confirmed position across restart, using the
+existing slot file format. Standard publication streams reject the
+private option. The capability requires modern slot provenance.
+The wire fixture confirms initial copy with the binary bytea profile,
+rejects mismatched START options in both directions, and resumes the
+confirmed slot after an immediate restart. In a 10,000-round-trip
+PGSLOT6 codec benchmark, the legacy and transactional images allocated
+95.7 MB and 90.3 MB and took 112 ms and 116 ms, respectively. The sample
+slot image grew by 14 bytes.
+
+Across three runs of 20 create/insert/index/update transactions, with
+50 rows per transaction, ordinary publication allocated 85.4 MB and
+opt-in capture allocated 89.2 MB. Peak RSS was 194 MB and 199 MB, with
+about 48 MB of live heap after full GC in both cases. Median elapsed
+time was 484 ms and 520 ms. The local-only path skips replay AST
+construction and avoids an extra catalog lock acquisition.
+
+For a separate 200-row subscriber workload with 20 alternating index
+creates/drops and row updates, issuing DDL as standalone commands
+allocated 77.6 MB on the source and 79.0 MB on the target. Combining
+each pair into one transaction allocated 118.1 MB and 112.7 MB,
+with median end-to-end time of 587 ms versus 1,050 ms. Post-GC live
+heap was about 48 MB on both servers. Streaming the SQL frame for
+large apply payloads reduced sender allocation from 171.7 MB to
+25.6 MB over twelve 1 MiB payloads in a REPL sink benchmark. It
+increased CPU time for those large messages, so smaller payloads
+keep the inline query path.
+
+With the commit-wide check enabled, the same mixed workload allocated
+120.3 MB on the source and 113.6 MB on the subscriber and took a median
+605 ms. The schema footer transmits unchanged sections once. In a
+1,000-table serialization benchmark with one added index, this reduced
+each footer from 294 KB to 147 KB and allocation over 30 encodes from
+97.7 MB to 52.2 MB.
+
+After enabling durable slot negotiation, the live mixed workload
+allocated 120.3 MB on the publisher and 113.6 MB on the subscriber,
+took 601 ms, and retained about 48 MB of Lisp heap on both after GC.
+
+Wire tests cover cross-backend visibility, rollback, committed uniqueness,
+and immediate restart. Crash tests cover the interval before the terminal
+record and the interval after WAL flush but before primary fork creation.
+On a disposable server, 100 create/insert/create-index transactions
+allocated 12.1 MB when rolled back and 77.4 MB when committed and followed
+by an autocommit drop. After full GC, live Lisp data changed by +124 KB and
+−22 KB respectively. RSS grew by 12.2 MB and 82.5 MB before the final GC.
+In a separate cold-server comparison with identical SQL operations, the
+explicit transaction reduced allocation from 84.8 MB to 77.4 MB and elapsed
+time from 4.30 s to 2.20 s versus committing each statement separately.
+
+Transactional CREATE TABLE stages the empty indexes for column and table
+PRIMARY KEY and UNIQUE constraints. They enforce writes in the owning
+transaction and recover with the table. In 100 create/insert/drop cycles
+with two constraints, the explicit transaction allocated 105.1 MB and
+took 2.42 s, compared with 122.5 MB and 3.41 s for autocommit. Post-GC live
+Lisp data changed by −77 KB and −4 KB respectively.
+
+Eligible multi-statement Simple Query messages stage table and ordinary
+index DDL alongside row writes and TRUNCATE. A later statement error rolls
+back the block. The commit and rollback cases also pass against PostgreSQL C.
+Messages containing utilities outside the implicit-block allowlist, such
+as CREATE SEQUENCE, still use the existing per-statement path.
+In 100 create/insert/index/drop cycles, the implicit
+message allocated 78.8 MB and took 1.95 s, compared with 79.0 MB and
+2.01 s for the corresponding explicit transaction. Post-GC live Lisp
+data changed by −43 KB and −47 KB respectively.
+
+Mixed logical DDL uses the transactional native slot and its schema
+contract. Admission checks slots when staging a catalog command and
+again under the WAL lock before commit. The commit check remembers
+effective staging even when create and drop cancel out in the final
+catalog. A wire regression starts a standard slot during such a
+transaction and verifies that commit fails and the original table's
+rows stay unchanged. Without slot interest, the same local sequence
+commits on the existing row-only path. In three warmed samples of 20
+such transactions, median allocation was 3.75 MB, peak RSS was
+107 MB, and elapsed time was 132 ms. The workload verified all
+durable row inserts and the same catalog generation after the run.
+With a standard slot present, four conditional DDL no-ops can commit
+alongside an INSERT. The corresponding effective commands still fail
+admission. Across 20 warmed transactions, adding the four no-ops raised
+allocation from 5.63 MB to 5.99 MB. Both workloads took about 99 ms,
+peaked at about 109 MB RSS, and preserved the catalog generation.
+
+## Common stored types
+
+The tuning pass measured 3,200 indexed probes per scalar type and 400
+containment scans per integer array type. Shared array decoding and
+comparison changes reduced CPU on both array holdouts from 1.15 and 1.11 s
+to about 1 s each. The workloads still exceeded the 3× C targets. Native
+CPU was about 3.5–4× for indexed probes and 11× for array scans. Peak
+process RSS was about 9–11× the C session backend's RSS. The native runs
+allocated about 90–102 MB per indexed workload and 537 MB per array workload.
+
+### Paired storage workloads
+
+Run from the repository root with a free CPU and a C installation. Repeat
+with `--allocation --samples 1` for allocation and GC counters separately.
+
+```sh
+for workload in int4 int8 int2_nullable int4_int8 text_int4 shuffled_int4_int8
+do
+  taskset -c 6 python3 src/lisp/t/storage-performance.py \
+    --postgres-bin "$PG_BIN" --case "$workload" --samples 3
+done
+```
+
+Each pair starts fresh servers and alternates measurement order. C parallel
+workers are disabled because CPU covers the session backend. The Lisp counter
+covers the server process. Each array case checks a sequential plan and every
+count across 400 warmup and 400 measured singleton containment scans of 2,048
+rows. The bigint values exceed the int4 range. The smallint holdout varies
+array length and includes NULL elements.
+
+2026-12-15 array results and pre-tuning rewrite baselines below give medians
+in C / Lisp order. Ratios show the
+median and maximum of three paired ratios. RSS growth includes setup from
+each server's ready reading. Each column has its own median.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| int4 | 92 / 262 | 154 / 363 | 2.85 / 2.97 | 14.3 / 155.0 | 18.7 / 155.6 | 4.4 / 0.6 | 0.14 / 0.15 |
+| int8 | 93 / 229 | 153 / 309 | 2.47 / 2.47 | 14.2 / 155.1 | 18.8 / 164.0 | 4.5 / 9.0 | 1.97 / 1.99 |
+| nullable int2 | 88 / 228 | 147 / 298 | 2.59 / 2.67 | 14.4 / 155.1 | 18.7 / 155.6 | 4.4 / 0.6 | 0.13 / 0.14 |
+| int4 → int8 | 13 / 549 | 18 / 561 | 40.64 / 42.02 | 14.3 / 155.1 | 29.4 / 212.9 | 15.0 / 57.7 | 3.84 / 4.06 |
+| text → int4 | 15 / 561 | 18 / 573 | 38.48 / 39.02 | 14.2 / 155.1 | 29.5 / 215.0 | 15.5 / 59.9 | 3.88 / 3.96 |
+
+Before comparing inline array elements directly on heap pages, median CPU
+ratios on these fixtures were 9.43, 11.28 and 8.18 respectively. Lisp
+allocation fell from 210, 552 and 190 MB to 14.0, 15.3 and 13.6 MB
+(35, 38 and 34 kB per scan). The separate allocation runs recorded zero
+GC CPU. All nine measured pairs met both 3× targets. The narrow int4 CPU
+margin warrants another sweep with the broader regression workloads.
+
+## Column schema evolution
+
+In three 36,000-row runs, reusing the current heap page during index builds
+saved about 300 MB of allocation for both rewrite conversions. The integer
+and text rewrites still used about 2.7 and 2.6 GB of allocations respectively.
+Peak RSS was about 411 MiB for the Lisp server and 29 MiB for the C session
+backend. Both rewrites remained above the 3× CPU and RSS targets.
+
+The [paired storage workloads](#paired-storage-workloads) time ALTER TYPE
+on a 36,000-row primary key and check row count, sums, index plan and a point
+lookup afterward. Before tuning, both conversions allocated about 2.19 GB
+each (61 kB per row). In a sampled int4 → int8 rewrite, index construction
+accounted for 62% of CPU samples.
+
+The replacement heap now batches formed tuples and reuses row buffers.
+Following [nbtsort.c](../backend/access/nbtree/nbtsort.c), the private
+index builder packs sorted leaves, builds successive levels and installs
+the root last. It skips sorting strictly increasing input. The first
+implementation handles distinct plain keys within the session's work memory.
+Duplicates, compressed keys, expressions, predicates and larger runs use
+ordinary insertion. The latter preserves visibility checks for retained
+versions and posting lists for duplicate keys.
+
+### Rewrite results after batching and private index builds
+
+The 2026-12-15 sweep used three fresh pairs per case with the same units
+and aggregation as the [storage baselines](#paired-storage-workloads).
+The holdout shuffles the integer input with seed 37. Its separate baseline
+on revision `28374ad66ee` used 42.96× C CPU and 4.77× C RSS growth.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| int4 → int8 | 13.6 / 33.1 | 16.9 / 44.0 | 2.47 / 2.49 | 14.4 / 155.2 | 29.2 / 189.2 | 14.9 / 34.0 | 2.29 / 2.29 |
+| text → int4 | 14.6 / 34.9 | 17.3 / 45.7 | 2.39 / 2.41 | 14.3 / 155.2 | 29.8 / 189.6 | 15.5 / 34.4 | 2.21 / 2.25 |
+| shuffled int4 → int8 | 14.3 / 41.8 | 18.0 / 52.5 | 3.01 / 4.33 | 14.2 / 155.1 | 29.5 / 201.4 | 15.3 / 46.3 | 3.03 / 3.05 |
+
+Separate allocation runs measured 415, 362 and 415 bytes per row, respectively.
+The shuffled case spent 4.3 ms of CPU in GC. The other two recorded zero.
+Both original workloads passed all six pairs in this sweep. The holdout
+missed both limits in two of three pairs. Lisp RSS had already grown by
+38–41 MiB before the shuffled rewrite started. Include setup when evaluating
+further reductions. An experiment sharing equality probes across unordered
+literal INSERT batches did not reliably lower the peak and was removed.
+
+### Rewrite results after WAL publication changes
+
+Replacement pages already have their LSN and checksum cleared. Publication
+now reads spilled pages into one reusable buffer. WAL makes its own copy
+for resident pages and writes spills directly from the supplied bytes.
+In an isolated 144-page publication with no resident slots, allocation fell
+from 2.48 MB to 0.12 MB. With enough slots for both maps it stayed near
+1.25 MB.
+
+On 2026-12-15 two sweeps of three and five fresh pairs per case used the
+same 36,000 rows and CPU 6. The second sweep reversed the case order.
+Values are medians across eight pairs, C / Lisp, except for ratio columns
+which show the median and maximum of the individual Lisp / C ratios.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| int4 → int8 | 14.2 / 33.1 | 18.0 / 44.4 | 2.35 / 2.47 | 14.3 / 155.1 | 29.4 / 189.2 | 15.0 / 34.0 | 2.26 / 2.31 |
+| text → int4 | 14.4 / 34.7 | 17.4 / 46.3 | 2.43 / 2.52 | 14.3 / 155.2 | 29.7 / 189.4 | 15.5 / 34.4 | 2.22 / 2.25 |
+| shuffled int4 → int8 | 14.1 / 35.9 | 17.7 / 50.0 | 2.56 / 2.93 | 14.3 / 155.1 | 29.8 / 197.8 | 15.5 / 42.7 | 2.76 / 2.97 |
+
+All 24 pairs passed both 3× limits. The largest absolute peaks were
+30.1 MiB for C and 200.2 MiB for Lisp. Separate allocation runs measured
+379, 359 and 379 bytes per row respectively. Only the shuffled run recorded
+GC CPU (4.1 ms). Keep the shuffled case in future sweeps given the small
+RSS margin. In an allocation profile of its setup, READ-PAGE and MAKE-PAGE
+accounted for about 29% of samples together. Investigate clean-page reads
+when working on the 2× stretch target.
+
+### Storage regression after the Sync and iterator changes
+
+All 18 additional fresh pairs passed both limits. Each case used three
+samples on CPU 6 with the same rows, scan counts, result and plan checks
+as above. Times are medians in ms for C / Lisp. Memory columns give
+maxima in MiB for C / Lisp. Each ratio comes from a single pair before
+computing the median and maximum. The int4, int8 and nullable int2 cases
+use containment. Names with two integer types or text denote rewrites.
+
+| Case | CPU ms | Wall ms | CPU ratio median / max | Ready MiB | Peak MiB | Growth MiB | Growth ratio median / max |
+|---|---|---|---|---|---|---|---|
+| int2_nullable | 87.5 / 219.6 | 146.7 / 297.3 | 2.481 / 2.564 | 14.4 / 155.2 | 18.7 / 155.7 | 4.5 / 0.5 | 0.108 / 0.120 |
+| int4 | 90.0 / 208.9 | 150.5 / 296.5 | 2.327 / 2.406 | 14.4 / 155.3 | 18.8 / 155.7 | 4.4 / 0.7 | 0.108 / 0.158 |
+| int4_int8 | 13.5 / 34.4 | 16.5 / 46.3 | 2.542 / 2.569 | 14.4 / 155.2 | 29.4 / 189.4 | 15.1 / 34.3 | 2.277 / 2.284 |
+| int8 | 95.7 / 210.5 | 167.8 / 280.3 | 2.190 / 2.223 | 14.4 / 155.2 | 19.0 / 159.9 | 4.7 / 4.8 | 1.045 / 1.083 |
+| shuffled_int4_int8 | 14.6 / 36.5 | 18.0 / 48.5 | 2.439 / 2.545 | 14.4 / 155.3 | 29.8 / 195.0 | 15.5 / 39.7 | 2.513 / 2.575 |
+| text_int4 | 14.8 / 36.4 | 18.6 / 48.1 | 2.461 / 2.496 | 14.2 / 155.2 | 29.7 / 190.4 | 15.5 / 35.2 | 2.268 / 2.293 |
+
+## Foreign keys
+
+  The tuning pass shares a registered visibility snapshot across immediate
+  checks within each statement. Median allocations for 1,000 child inserts
+  fell from about 16.7 to 16.4 MB for integer keys and from 18.4 to 18.2 MB
+  for text keys. Median server CPU was 97 and 99 ms versus 2.1 and 2.2 ms for
+  C PostgreSQL. Deleting one referenced row with CASCADE took 1.8 and 2.3 ms
+  versus 0.41 and 0.32 ms. Peak RSS was about 411 MiB for the Lisp server
+  process and 18–21 MiB for a C backend. These workloads missed the 3× targets.
+
+### P10 performance follow-up
+
+Use [the FK performance harness](t/foreign-key-performance.py) to measure
+server CPU, peak RSS and allocations against C PostgreSQL. Target at most 3×
+C server CPU, with 2× as a stretch goal. For the compact SBCL runtime, use
+provisional fresh-server RSS ceilings of 75 MiB for fixed-width keys and
+85 MiB for `varchar(127)` keys with 60–127 ASCII characters.
+
+The compact profile was tested with SBCL revision `ab0880140`, built from its
+checkout with `sh make.sh --dynamic-space-size=512Mb --prefix="$prefix"` and
+installed with `sh install.sh`. Build the pg-lisp core from the PostgreSQL
+checkout and use its launcher for the benchmark.
+
+```sh
+export SBCL_HOME="$prefix/lib/sbcl"
+profile_dir="$(mktemp -d)"
+python3 src/lisp/t/build-performance-core.py "$profile_dir/runtime" --sbcl "$prefix/bin/sbcl"
+export SBCL="$profile_dir/runtime/sbcl"
+for suite in primary width work holdout
+do
+  python3 src/lisp/t/foreign-key-performance.py --postgres-bin "$c_postgres_bin" \
+    --suite "$suite" --isolate-cases --samples 9 --skip-allocation > "$profile_dir/$suite.jsonl"
+done
+```
+
+Set `c_postgres_bin` to the directory containing the reference PostgreSQL
+binaries. Each isolated case starts a fresh server per engine and reports
+per-statement CPU samples and process high-water RSS in JSONL. Compare the
+median CPU for each engine and phase. Repeat without
+`--skip-allocation` to collect Lisp allocations through the control socket.
+For the controlled CPU comparison, run both engines on the same CPU using
+`taskset -c "$cpu"` before the harness command.
+The compact profile preloads pg-lisp with reduced debug metadata and uses a
+72 MiB dynamic space and a 7 MiB nursery. It is optional for regular
+development.
+
+#### Foreign key checks after relation admission changes
+
+The standard SBCL runtime passed all 66 CPU comparisons. Eight of 22 cases
+exceeded 3× C RSS growth, including the last three rows, which are independent
+holdouts. The largest growth ratio was 4.93× for mixed intervals. Absolute
+peaks reached 20.5 MiB for C and 190.3 MiB for Lisp. OID now runs through
+all three phases and passes both limits.
+
+The four suites above ran on CPU 6 with nine samples per isolated case,
+without the compact core or allocation instrumentation. Each sample checked
+the child count after the cascade. CPU columns divide the Lisp median by
+the C median. Memory columns show independent maxima in MiB for C / Lisp.
+Each new C connection accounts for its own backend's ready RSS. Lisp keeps
+one process and its high-water mark across all nine connections in a case.
+Compute growth before taking maxima, so the ready and peak columns need
+not subtract to the displayed growth.
+
+| Key | Plain CPU | FK insert CPU | Cascade CPU | Ready MiB | Peak MiB | Growth MiB | Growth ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int2 | 1.50 | 1.48 | 2.18 | 14.1 / 155.1 | 19.3 / 156.1 | 6.6 / 0.9 | 0.14 |
+| int4 | 2.15 | 1.71 | 1.95 | 14.2 / 155.2 | 19.3 / 155.6 | 6.5 / 0.4 | 0.06 |
+| int8 | 1.42 | 1.55 | 2.02 | 14.1 / 155.1 | 19.5 / 157.2 | 6.8 / 2.0 | 0.30 |
+| uuid | 2.52 | 2.17 | 2.25 | 14.1 / 155.3 | 19.2 / 166.6 | 6.5 / 11.3 | 1.74 |
+| varchar127 | 1.61 | 2.13 | 1.64 | 14.0 / 155.2 | 20.1 / 189.6 | 7.5 / 34.4 | 4.57 |
+| oid | 2.36 | 1.82 | 2.65 | 14.1 / 155.2 | 19.2 / 159.3 | 6.5 / 4.2 | 0.64 |
+| float4 | 2.50 | 1.95 | 2.32 | 14.1 / 155.3 | 19.2 / 163.7 | 6.6 / 8.4 | 1.27 |
+| float8 | 2.48 | 2.12 | 2.15 | 14.2 / 155.1 | 19.3 / 168.3 | 6.6 / 13.2 | 2.00 |
+| time | 1.96 | 1.78 | 2.03 | 14.0 / 155.3 | 18.9 / 159.7 | 6.4 / 4.4 | 0.69 |
+| timetz | 1.93 | 1.88 | 1.85 | 14.3 / 155.1 | 19.3 / 166.4 | 6.5 / 11.3 | 1.74 |
+| timestamp | 2.19 | 1.91 | 2.13 | 14.2 / 155.3 | 19.4 / 162.4 | 6.6 / 7.1 | 1.07 |
+| timestamptz | 2.30 | 1.94 | 2.06 | 14.2 / 155.1 | 19.3 / 163.2 | 6.6 / 8.1 | 1.24 |
+| interval | 2.20 | 1.96 | 1.90 | 14.1 / 155.1 | 19.2 / 166.9 | 6.6 / 11.8 | 1.78 |
+| numeric18 | 1.69 | 1.73 | 2.11 | 13.9 / 155.3 | 19.5 / 172.4 | 7.0 / 17.1 | 2.44 |
+| bool_reuse | 2.79 | 1.48 | 2.09 | 14.3 / 155.1 | 18.9 / 155.5 | 6.2 / 0.4 | 0.07 |
+| varchar_prefix_reverse | 1.61 | 2.12 | 1.61 | 14.2 / 155.2 | 20.5 / 187.1 | 7.7 / 31.9 | 4.14 |
+| interval_mixed_reverse | 2.54 | 2.09 | 2.00 | 14.1 / 155.3 | 19.4 / 188.6 | 6.8 / 33.3 | 4.93 |
+| date_reverse | 2.73 | 2.24 | 1.76 | 14.2 / 155.1 | 20.2 / 184.0 | 7.5 / 28.9 | 3.87 |
+| composite_reverse | 1.79 | 1.66 | 1.74 | 14.3 / 155.2 | 19.6 / 177.1 | 6.9 / 21.9 | 3.14 |
+| composite_nullable | 1.92 | 2.04 | 1.92 | 14.0 / 155.2 | 19.3 / 183.3 | 6.9 / 28.0 | 4.06 |
+| varchar_alternating_lengths | 1.70 | 2.39 | 1.51 | 14.1 / 155.3 | 20.3 / 190.3 | 7.7 / 35.1 | 4.56 |
+| timestamp_fractional | 2.48 | 2.33 | 1.27 | 14.3 / 155.1 | 19.9 / 187.9 | 7.0 / 32.8 | 4.71 |
+
+The three holdouts grew by 0.0, 2.3 and 0.1 MiB respectively through the
+first cascade, then by 28.0, 35.1 and 32.8 MiB cumulatively through the
+ninth. A single connection would miss the problem. A high-water mark alone
+cannot distinguish retained objects from space awaiting garbage collection.
+
+A separate two-sample pass measured median Lisp allocation in decimal MB
+per statement. Each insert had 1,000 rows. The cascades removed 30, 1 and
+21 child rows respectively.
+
+| Holdout | Plain | FK insert | Cascade |
+|---|---:|---:|---:|
+| Nullable composite | 1.951 | 2.763 | 1.159 |
+| Alternating varchar lengths | 2.184 | 3.476 | 0.202 |
+| Fractional timestamp | 2.993 | 3.919 | 0.651 |
+
+#### Foreign keys with a 32 MiB collection interval
+
+Three standard-runtime sweeps repeated all four suites with the settings
+above after [bounding transient server allocations](BENCHMARKING-portals.md#bounding-transient-server-allocations).
+Each row shows the maximum per column across 22 isolated cases. CPU and
+growth ratios use Lisp / C within the same case. Memory columns show
+C / Lisp in MiB.
+
+| Sweep | Plain CPU | FK insert CPU | Cascade CPU | Ready | Peak | Growth | Growth ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3.799 | 2.374 | 2.798 | 14.3 / 155.3 | 20.3 / 159.3 | 7.8 / 4.2 | 0.541 |
+| 2 | 2.625 | 2.284 | 2.538 | 14.3 / 155.2 | 20.5 / 159.2 | 7.7 / 4.2 | 0.547 |
+| 3 | 2.606 | 2.333 | 2.232 | 14.3 / 155.3 | 20.3 / 160.4 | 7.7 / 5.5 | 0.715 |
+
+All 66 growth ratios were below 2× and 196 of 198 CPU comparisons met 3×.
+The two misses occurred during plain insertion in sweep 1. Float4 measured
+3.648×, 2.394× and 2.462× across sweeps. Nullable composite measured 3.799×,
+1.947× and 2.147×. Both remained below 3× for FK inserts and cascades.
+
+The separate two-sample allocation pass gave 2.748, 3.476 and 3.908 MB
+per 1,000 FK inserts for nullable composite, alternating varchar and
+fractional timestamp respectively. These values are close to the preceding
+measurements even though the RSS growth fell substantially.
+
+#### Earlier compact runtime results
+
+- [x] Reduce sparse CASCADE CPU across fixed-width keys. Test isolated point
+  deletes on integers, UUID and temporal types and range deletes on
+  `date_reverse` and `composite_reverse`. Preserve snapshot visibility and
+  concurrent rechecks.
+- [x] Bring long ASCII `varchar(127)` inserts and cascades within the CPU target.
+  Exercise both short distinguishing prefixes and the long shared prefixes in
+  `varchar_prefix_reverse`.
+- [x] Bring mixed interval inserts and cascades within the CPU target in
+  `interval_mixed_reverse`. Check fractional input, mixed signs and calendar
+  units alongside the existing single-unit interval workload.
+- [x] Verify the Boolean `bool_reuse` cascade reaches the CPU target consistently
+  and retains its allocation reduction across repeated runs. Verify savepoint
+  rollback, concurrent child updates, and recovery for page-batched cascades.
+- [x] Verify CPU and RSS across the supported key types up to 16 bytes and long
+  ASCII `varchar(127)` keys. Run the promoted cases with `--suite work` and
+  validate generalization separately with `--suite holdout`, which covers
+  permuted nullable composite rows, alternating varchar lengths, and
+  fractional timestamp expressions.
+
+The final Linux x86-64 sweep used 11 samples per case, pinned both engines to
+one CPU, and repeated the holdout suite three times in fresh server processes.
+Across the 21 supported cases and nine additional holdout runs, the maximum
+median was 2.89× C CPU for inserts and 2.49× for CASCADE. Fixed-width cases
+peaked at 74.93 MiB RSS and long varchar cases at 74.90 MiB. The harness
+reported OID separately because that revision lacked stored OID support.
+
+In the separate allocation pass, the median for 1,000 FK inserts was 2.69 MB
+for integers and 5.30 MB for varchar. The 500-row Boolean cascade allocated
+0.99 MB. The live fixture also verifies blocked parent changes, savepoint
+rollback, concurrent child updates, and crash recovery.
+
+## Views
+
+The first P11 performance pass used 12,000 rows per type, seven CPU samples,
+and the preloaded 72 MiB dynamic-space runtime. Run
+`python3 src/lisp/t/view-performance.py --postgres-bin "$c_postgres_bin" --suite primary`
+for direct, ordinary-view and nested-view scans. Use `--suite holdout` for
+the join and ordered LIMIT cases. Both suites cover int4, int8, UUID and
+127-byte ASCII varchar. Use `--skip-allocation` for the pinned CPU and RSS pass.
+
+Moving an entirely pushed predicate out of a single-source caller reduced
+nested-view median CPU from 12.2–15.7 ms to 9.8–13.0 ms across the four types.
+The resulting ordinary and nested scans still used 26.9–32.9× C CPU, while
+the direct scans used 24.0–26.3×. The holdout used 5.9–11.3× for ordered LIMIT
+and 20.9–25.2× for joins. Peak RSS was 87.1 MiB against 25.7 MiB for C.
+Nested scans allocated 2.78–3.37 MB for fixed-width types and 9.15 MB for
+varchar. The view and underlying scan costs both need further work.
+
+Reusing the input row for identity projections reduced nested-view CPU by
+10–18% and allocations by 8–28% across the four types versus the predicate
+pushdown pass. The join holdout improved by 11–14% and ordered LIMIT by
+4–11%. The ordinary UUID view was flat in this run.
+The ordinary and nested scans used 21.3–27.6× C CPU, and peak RSS across
+both suites was 87.2 MiB.
+
+CPU profiling attributed 15–16% of samples to generic SQL comparison
+dispatch in direct and nested integer scans. Resolving the comparison
+operator and column slot once per iterator reduced ordinary-view median CPU
+by 21–29%, nested-view CPU by 18–28%, and join holdout CPU by 11–21% across all
+four types. Ordered LIMIT did not improve. Ordinary and nested view scans
+still used 17.8–21.2× C CPU.
+
+Choosing the integer datum comparator at scan initialization saved another
+6–7% on int4 and int8 view scans. Text and UUID kept the generic comparator
+after direct dispatch failed to produce a consistent improvement. The
+integer join holdout split, with int8 10.5% faster and int4 2.2% slower in
+the measured run.
+
+Sequential scans that need neither TOAST fetches nor datum provenance can
+return decoded values directly, avoiding heap tuple objects and redundant
+header reads. The compact-runtime comparison improved ordinary views by
+7–32%, nested views by 12–22%, the join holdout by 7–31%, and ordered LIMIT
+by 6–13%. Direct scans were mixed, including roughly 10% increases in the
+UUID and varchar cases. Relative to the previous allocation sweep, view
+and nested-view allocations fell 43–58% for fixed-width values and roughly
+14% for varchar. Ordinary and nested views still used 13.9–16.7× C CPU,
+with peak RSS of 87.0 MiB for Lisp and 25.7 MiB for C.
+
+Removing the redundant outer-loop interrupt check while a heap page reader
+is active reduced ordinary-view CPU by 2–8%, nested-view CPU by 1.5–4.3%,
+and ordered LIMIT by 1–4%. Join CPU improved in three holdouts and increased
+4% for int8. Per-line-pointer checks and checks at page transitions remain
+in place. Ordinary and nested view scans still used 13.3–16.4× C CPU.
+
+Precomputing fixed-width tuple offsets and readers saved 18–20% on both
+ordinary and nested int4, int8, and UUID views. The fixed-width join and
+ordered LIMIT holdouts improved 11–21% and 8–9% respectively. The varchar
+view scans were flat. With this change fixed-width views used 10.9–11.9×
+C CPU, compared with 15.4–15.7× for varchar.
+
+Decoding verified inline ASCII heap text into base strings dropped varchar
+view allocations from roughly 7.25 MB to 2.65–2.68 MB per scan. Varchar CPU
+fell about 13% for ordinary and nested views and 10% for ordered LIMIT.
+The varchar join improved about 2%, and fixed-width results were mixed.
+Mixed-width layout caching alone did not produce a consistent benefit.
+
+SELECT scans that retain compressed-datum provenance now skip tuple identity
+fields after the visibility check. Direct-scan median CPU fell 6–11% across
+the four types. View and holdout timings were mixed. The initially slower
+int8 join did not repeat in a pinned fifteen-sample run, which measured
+5.60 ms versus 5.78 ms before the change.
+
+Passing decoded values and compression provenance directly through the
+sequential SELECT iterator removed the temporary heap tuple object.
+Direct-scan allocation fell to 0.85 MB for either integer width, 1.41 MB
+for UUID, and 2.64 MB for varchar. Direct CPU improved for the fixed-width
+types, while varchar and view/holdout CPU results were mixed.
+
+Sequential page scans now reuse a committed insertion's visibility for
+undeleted rows with the same insertion XID, snapshot, and XID reference.
+Fixed-width nested views improved 4–8%, and the join holdouts improved
+4–17% across all four types. Varchar direct and ordinary-view CPU improved
+about 4–5% in a pinned repeat, but varchar nested-view CPU increased 7%
+in that repeat after falling 6% in the first sweep.
+
+The sequential scan now uses a page-local row reader. The outer scan
+iterator owns the page handle and visibility snapshot. Median ordinary
+and nested view CPU fell 4–8% for integers, while UUID changed by up to
+3% and varchar results varied by query. The bounded and join holdouts
+changed by at most 5%. The compact run measured 4.7–15.2× C CPU and
+3.4–4.0× C peak RSS.
+
+The allocation sweep on the same runtime measured 0.85–1.47 MB per
+fixed-width primary query and 2.64–2.65 MB per varchar primary query.
+Join holdouts allocated 2.44–4.22 MB, and ordered LIMIT holdouts allocated
+3.86–5.63 MB.
+
+Executions that omit plan instrumentation now use the underlying iterators
+directly. In a pinned seven-sample comparison, nested views used 10–16% less
+CPU, join holdouts 10–17% less, and ordered LIMIT holdouts 2–18% less.
+Ordinary integer views improved 12–13%, UUID was flat, and varchar rose 3%.
+Across both suites, Lisp used 4.6–13.5× C CPU and 3.4–4.0× C peak RSS.
+
+The cooperative interrupt check now reads the backend once and calls the
+delivery handlers only when their flags are set. A pinned seven-sample pass
+used 7–24% less CPU for ordinary views and 8–17% less for nested views.
+Integer and UUID joins used 9–19% less CPU, varchar joins were flat, and
+ordered LIMIT results moved by at most 4%. The pass measured 4.4–12.9× C
+CPU and 3.4–4.0× C peak RSS across both suites. Repeating the allocation
+sweep put each workload family within 0.02 MB of its previous range.
+
+Sequential and index scans now resolve reordered-join row placement when
+opening the scan. Direct CPU fell 6–7% for fixed-width inputs, nested integer
+views improved 7–16%, and joins improved 1–7% across all four types. The
+ordinary UUID and varchar views were approximately flat, and ordered LIMIT
+results were mixed. The pinned pass measured 4.4–12.7× C CPU.
+
+Ungrouped COUNT(*) now reduces the input iterator to a single count without
+hash-group state. Ordinary views improved 5–23%, nested views 1–11%, and
+ordered LIMIT and join holdouts were mixed. The initially slower int4 join
+measured 3.47 ms versus 3.62 ms in a pinned 21-sample repeat. The full
+benchmark pass measured 4.3–11.8× C CPU and 3.4–4.0× C peak RSS. After
+the placement and count changes, primary queries allocated 0.75–2.55 MB,
+joins 2.42–4.19 MB, and ordered LIMIT queries 3.86–5.66 MB.
+
+Eligible fixed-width sequential scans now test the predicate column before
+allocating a full row. NULL-bearing and older tuple layouts use the general
+decoder. In a pinned seven-sample run, ordinary and nested integer views
+used 12–14% less CPU. UUID and varchar view timings changed by about 1%,
+and holdouts changed by at most 4%. Integer view allocations dropped 35–37%
+to 0.49–0.51 MB per query. The run measured 4.4–12.2× C CPU.
+
+Matching fixed-width rows now reuse the decoded predicate datum. UUID
+ordinary and nested view allocations fell 22–24% to about 1.05 MB.
+Ordinary UUID view CPU improved 14–17%, and nested UUID view CPU improved
+24–27% across two runs. A pinned alternating repeat measured the UUID join
+at 4.17 ms versus 4.61 ms and varchar view timings within 3%.
+
+Specializing vector accesses and offset arithmetic in the fixed-width
+decoder was tested and reverted. The alternating sweep improved integer
+views by 3–5%, but the UUID join shifted from 18% faster in that sweep
+to 12% slower in a focused repeat. The apparent slowdowns for ordered UUID
+and nested varchar views were within 1% in that repeat.
+
+Text three-way comparison now uses a single mismatch search. A pinned
+alternating repeat reduced varchar ordered LIMIT CPU from 17.97 to 16.99
+ms and ordinary views from 6.16 to 5.63 ms. The varchar join improved
+about 2%. Nested varchar view results differed across runs, with the
+alternating repeat rising from 5.36 to 5.79 ms.
+
+Bounded sorts now recycle a candidate item and its key vector, releasing
+references when a row is rejected or evicted. Ordered LIMIT allocated
+20–29% less across all four types. A pinned alternating run measured
+4–12% lower ordered LIMIT CPU. The join control also ran faster in that
+repeat despite using no bounded sort, so the CPU delta includes run
+variation. The varchar ordered LIMIT case measured 4.0× C CPU.
+
+Bounded heap replacement now moves each displaced child once, following
+PostgreSQL's tuplesort implementation. The pinned alternating benchmark
+reduced ordered LIMIT CPU by 7–14% across all four types, with varchar
+at 3.74× C CPU. The reverse-input checks changed by at most 5%, and
+shuffled results were mixed, from 4% faster to 9% slower. These inputs
+replace the heap root much less frequently than the original workload.
+
+Single-key bounded sorts now resolve sort direction and NULL placement once
+and use one comparator for heap maintenance and final output. The pinned
+alternating comparison reduced ordered LIMIT CPU by 6–8% across all four
+types, with varchar at 3.58× C CPU. In a focused repeat, int8 ordered LIMIT
+fell from 7.53 to 6.99 ms while the int8 join control moved from 3.44
+to 3.50 ms.
+
+TOAST demand no longer disables fixed-width sequential decoding. Direct
+int4, int8 and UUID queries used 45–54% less CPU and allocated 22–39%
+less in the alternating comparison and allocation sweep. CPU measured
+4.46–6.32× C for those direct queries. Varchar direct CPU rose 3%, and
+the join and ordered LIMIT holdouts changed by at most 7%.
+
+Ungrouped counts over eligible fixed-width filters now receive a match
+marker from the scan. They skip decoding the other attributes of a
+matching canonical tuple. Direct fixed-width CPU fell 4–12%, to
+4.07–5.87× C CPU, and allocations fell 28–64%. Ordinary and nested views
+and both holdouts changed by at most 4%.
+
+Ungrouped counts now use the match markers through row-preserving identity
+views. Fixed-width ordinary and nested views used 7–13% less CPU and
+allocated 26–62% less, with CPU at 4.24–5.65× C. Direct scans changed by
+at most 2%. Varchar view timing was mixed and allocation was flat.
+
+Count markers also cover inline variable-width rows on tables without
+TOAST storage. The decoder still materializes the predicate value.
+The focused alternating varchar run reduced direct CPU by 5% and nested
+view CPU by 14%. Ordinary views rose 4%, and the bounded and join
+holdouts moved by less than 2%. Direct and nested counts measured
+9.57× C CPU.
+
+The scalar scan chooses the text comparison function when planning its
+predicate. Direct, ordinary and nested varchar counts used 4–5% less
+CPU in an alternating run, and varchar holdouts improved by about 1%.
+Fixed-width primary cases changed by at most 4%. The varchar primary
+cases used 9.15–10.57× C CPU.
+
+Count-only ASCII text predicates with fixed-width prefixes can compare
+the inline bytes on the page. Unicode, NULL-bearing and older tuple
+layouts, and compressed or external datums use the general decoder.
+The pinned alternating run reduced varchar count CPU by 36–47% and
+allocations by 88–91%. Direct, ordinary and nested counts used
+5.92–6.18× C CPU. The varchar join control was approximately flat.
+
+A typed octet comparison loop replaced the generic sequence operation.
+The pinned alternating run reduced varchar count CPU by another 21–23%,
+to 4.63–4.85× C. Both varchar holdouts stayed within 4%, and the fixed-width
+primary queries also stayed within 4%.
+
+On x86-64, ASCII validation tests the high bits eight bytes at a time for
+long spans, with a byte loop for the tail. Varchar count CPU fell another
+27–29% to 3.29–3.47× C, with about 0.26 MB allocated per query.
+The varchar ordered LIMIT and join holdouts used 4% and 8% less CPU,
+respectively.
+
+Combining four word checks into a 32-byte block was tested and reverted.
+The pinned alternating run increased varchar count CPU by 2–8%. The
+word-boundary regression now also checks that a high bit immediately
+after the span does not affect validation.
+
+Reading the backend XID once per page-reader pull was tested and reverted.
+Direct integer counts improved about 2%, while ordinary and nested UUID
+views and direct varchar counts slowed 3–4% in the alternating run.
+
+Eligible text filters now reject ASCII rows on the page even when the
+caller needs full rows. Matching rows retain their normal decoder. The
+varchar join used 30% less CPU and allocated 28% less, at 6.67× C CPU.
+The int8 join was slower in both runs, with the difference falling to
+9% in the focused repeat. That plan does not use the text predicate path.
+
+Nested loops now rewind their reader when the inner replay is fully
+cached in memory. Disk replay and unmatched-right output retain their
+separate reader lifetimes. The alternating join run used 21–28% less
+CPU and allocated 47–66% less across all four types. Join CPU measured
+5.26–6.01× C, and the ordered LIMIT control changed by at most 4%.
+
+Nested-loop replay now reuses a successful integer equality check when
+it proves the entire join predicate. The alternating join run used
+1–6% less CPU, with ordered LIMIT controls within 4%. Join CPU measured
+4.97–5.93× C. Mixed-width keys, NULLs, duplicate matches, full joins and
+residual qualifications were checked over the wire.
+
+When all WHERE conjuncts move into one view below inner or cross joins,
+the planner drops the redundant filter above the join. The ungrouped
+count can then consume markers for matches already proven by replay.
+The alternating join run used 4–7% less CPU and allocated 4–10% less,
+at 4.51–5.58× C CPU. Ordered LIMIT controls changed by at most 5%.
+
+Replay readers now return the count marker before copying a proven
+matching inner row. This reduced join allocations by 6–16% across
+the four holdouts. CPU improved 0–4%, leaving the joins at 4.54–5.38× C.
+
+Replay readers now resolve the spool's immutable origin and source-presence
+flags when they open. The alternating holdout run changed join CPU by at
+most 3%, and varied from 4.49–5.66× C.
+
+Ungrouped counts use the interrupt check in each iterator pull. Removing
+the extra check between pulls reduced direct fixed-width count CPU by
+1–8% and fixed-width view CPU by up to 4%. Varchar and join results
+were mixed. A 160,000-row view count raised the expected statement
+timeout and succeeded on the same connection after resetting it.
+
+Subquery iterators now forward the pull after the caller's interrupt
+check. Nested view CPU improved 2–5% across all four types. Direct and
+join controls stayed within 4%. A timed-out nested view count completed
+correctly after the same connection reset its timeout.
+
+Reusing the caller's check for the first pull of a mapping iterator was
+tested and reverted. Cancellation after a rejected row worked, but the
+alternating run slowed ordinary and nested varchar views by 4–6% and
+nested UUID views by 5%. Join controls changed by at most 4%.
+
+Ungrouped counts over a bare integer inner join can count matches from a
+small in-memory replay in one pull. The alternating join run used 7–12%
+less CPU, at 3.91–5.41× C. Direct and view controls changed by at most 5%.
+Wire checks covered empty inner stores, NULL and duplicate keys, and the
+32-row batch boundary.
+
+The small inner replay now builds an integer-key frequency table once.
+The alternating join holdout used 6–13% less CPU, at 3.38–4.50× C,
+and the ordered LIMIT control changed by at most 6%. Additional wire
+checks covered bigint extrema and the fallback beyond 32 cached rows.
+
+Count-only UUID filters can compare the field directly on a canonical
+fixed-width tuple. UUID count CPU fell 25–28%, to 3.70–4.01× C, and all
+three UUID count shapes allocated about 0.20 MB per query. The UUID join
+and ordered LIMIT controls changed by less than 3%. Seventy-two wire
+queries matched C across all comparison operators, reversed operands,
+NULLs and pre-ALTER tuple layouts.
+
+UUID filters can also reject canonical rows on the page when the caller
+needs full row output. The alternating run reduced UUID join CPU by 7%
+and allocation by 27%, at 3.93× C CPU. The initial slower int4 ordered
+LIMIT control did not repeat. Thirty-six UUID output and join queries
+agreed with C PostgreSQL.
+
+Signed integer predicates now select the two-argument comparison
+operator directly. Primary integer queries used 1–5% less CPU, and
+integer join controls improved 1–4%. The C int4 samples varied between
+legs, so the comparison uses the pooled C medians, giving 3.56–4.09× C
+CPU across int4 and int8 primary queries. One hundred twenty wire
+queries matched C across reversed operators, NULLs and bigint extrema.
+
+Compiling a closure around each selected integer operator was tested and
+reverted. It improved int4 view CPU by up to 4%, but the int8 cases
+were flat or slower in the alternating sweep.
+
+Eligible count-only scans now accumulate a tally per heap page. The
+alternating run used 5–13% less CPU for direct and view counts, at
+3.02–3.63× pooled C CPU. Join controls moved by at most 5%. Peak RSS
+across the suites measured 3.35–4.02× pooled C. Wire checks matched
+full-row filtering across pages with zero, some, and all rows qualifying.
+
+The pre-tally profiles found most nested-view samples under the subquery
+iterator, with heap visibility and tuple access consuming substantial CPU.
+The varchar join still spends time decoding matched rows. The int8 ordered
+LIMIT holdout spends about 29% in bounded heap replacement (inclusive)
+and 14% in spill-size estimation (inclusive).
+
+Bounded sort memory accounting now sizes the retained fields without
+constructing a spill item for each candidate. Ordered LIMIT allocations
+fell 17–29% and CPU fell 2–6% across all four types. The varchar case
+measured 3.17× pooled C CPU. A regression checks that the direct charge
+matches the charge for a constructed spill item.
+
+Bounded heap replacement now uses the collector's backing vector and
+computes the last parent position before descending the heap. Ordered
+LIMIT CPU fell 7–14% across all four types in the alternating run, with
+varchar at 3.09× pooled C CPU. Join controls changed by at most 5%.
+
+Single-key bounded sorts now select the text or UUID comparator at
+startup. UUID ordered LIMIT used 8% less CPU. Varchar used 1–3% less
+and reached 2.93× pooled C CPU in both the broad sweep and a focused
+38-sample repeat. Twenty-four wire queries matched C for text and UUID
+ordering, NULL placement and varying limits.
+
+The bounded-sort memory estimator now sizes a projected row and its
+environment directly when both are vectors. Integer and UUID ordered
+LIMIT CPU fell 2–4%. The initial varchar slowdown did not repeat in
+the focused alternating run, which measured 11.81 ms versus 11.94 ms
+and 2.87× pooled C CPU. The charge regression covers both row layouts.
+
+Spill-memory accounting now rounds integer bit lengths to whole bytes
+with a shift. Fixed-width ordered LIMIT CPU fell 1–3%. Varchar changed
+by about 1%, and join controls stayed within 3%. The old and new memory
+charges matched for 16,388 signed values near bit-length boundaries.
+
+On x86-64, in-bounds 32-bit reads from simple octet vectors now use one
+pinned load. Direct and view count CPU generally improved by up to 5%,
+and integer joins by 4–9%. The initial int8 ordered LIMIT and varchar join
+slowdowns did not recur in a focused alternating repeat. Unaligned loads
+and invalid offsets were verified against byte-wise reads.
+
+On x86-64, 64-bit page reads now share the bounds check and use one
+pinned load. Direct and view int8 counts used 9–10% less CPU. The UUID
+primary control was 4–5% slower in a focused repeat. In that repeat the
+varchar ordered LIMIT case improved 2%, while the varchar join rose 4%.
+The page-load regression covers unaligned and invalid offsets for both
+word sizes.
+
+A single pinned 16-bit load was tested and reverted. It helped the
+varchar join but slowed both int4 view counts and int8 ordered LIMIT
+by up to 5% in the alternating run. The new 16-bit unaligned and
+invalid-offset regression remains useful for the retained byte reader.
+
+Heap int4 and int8 readers now use signed pinned loads on x86-64. On a
+mixed-sign view workload int8 CPU fell 15% and allocation fell from
+0.59 to 0.20 MB. Int4 CPU fell 3% in the same workload. The ordinary
+benchmark improved integer joins 3–5%, and direct and view integer
+counts ranged from 7% faster to 1% slower. Signed extrema and unaligned
+offsets were verified directly.
+
+Count-only inner integer equality joins now pass the probe key through
+identity view projections to eligible heap filters. The page predicate
+checks the payload before the scan skips its SQL value conversion. In the
+alternating holdout run, UUID join CPU fell 21% and varchar join CPU fell
+17%. Median allocations fell from 819 to 491 KB for UUID and from 1,441 to
+557 KB for varchar. Integer join CPU rose 1–4% and allocations stayed
+flat. The holdout joins remain at 3.11–4.10× pooled C CPU. The Rove checks
+cover key decoding for fixed and inline tuples, and wire checks cover
+duplicate keys, NULLs, non-ASCII text, outer joins and computed projections.
+
+Two octet-span comparison experiments were reverted after alternating
+primary and holdout runs. Calling libc's memcmp slowed the varchar join
+by 6% and the UUID join by 5%. Skipping equal 64-bit words helped the
+UUID join by 4% but slowed varchar counts by 5–9% and its join by 5%.
+An idle Linux process had 50 MiB resident from the saved Lisp core and
+23 MiB in anonymous mappings before the benchmark fixture was installed.
+
+The heap visibility reader now loads adjacent xmin and xmax fields as
+one word on x86-64 and returns the two raw IDs separately. This keeps
+the snapshot checks and avoids allocating a boxed 64-bit value for
+large delete XIDs. A REPL check measured zero allocation in 100,000
+high-XID visibility checks, compared with 3.2 MB when the combined word
+was returned to the caller. The alternating run improved int4, UUID
+and varchar primary queries by 1–7% and int8 by up to 3%. A focused
+repeat put the int8 join and ordered LIMIT within 2% of baseline.
+
+Single-key top-N comparisons now order fixnums directly. The integer
+ordered LIMIT holdouts used about 10% less CPU and measured 3.55× C for
+int4 and 3.80× C for int8. UUID and varchar ordered LIMIT changed by
+about 2%. A regression compares the fast and general orderings for both
+directions, explicit NULL placement, signed extremes and stable ties.
+An alternating holdout with shuffled signed keys, duplicates and NULLs
+used 5% less int4 CPU and 2% less int8 CPU. Allocation stayed flat
+across the standard ordered LIMIT cases.
+Fresh profiles attribute 16% of int8 and 25% of UUID time to replacing
+the top-N heap root. Spill-item memory accounting takes about 11% of
+the int8 profile.
+
+Top-N root replacement now uses a bottom-up sift after the previous
+replacement reached a leaf. The standard ordered LIMIT holdout used
+7% less int4 CPU, 10% less UUID CPU and 9% less varchar CPU in the
+alternating run. Int8 was flat in that run and improved 3% in a focused
+repeat. Shuffled inputs ranged from flat to 4% slower. Workloads that
+repeatedly replaced at the root or its child stayed within 2% of
+baseline. Unconditional bottom-up replacement was rejected after
+shallow placements regressed. A REPL stress check validated the
+heap after 66,240 offers across 69 bounds and all four order modes,
+including 6,197 changes between replacement strategies.
+
+An eligible identity projection below a top-N sort now shares a
+read-only vector between its projected values and its source environment.
+This removed about 0.6 MB of allocation per ordered LIMIT query across
+int4, int8, UUID and varchar. CPU fell 20–24% for fixed-width values and
+7% for varchar in the alternating run. Memory accounting now measures
+the shared vector once and charges for both serialized copies. That
+saved a further 1–6% of CPU. Ordered LIMIT measured 2.58× C for int4,
+2.89× for int8, 3.11× for UUID and 2.48× for varchar. Ten wire queries
+matched C at 64 kB and 4 MB work memory, including aliases, computed
+targets, reordered projections and NULL placement. A missing descriptor
+width takes the ordinary projection path.
+Shuffled and shallow-placement holdouts improved 23–27% for integers,
+19–20% for UUID and 12% for varchar after both changes.
+
+The resumable heap reader now reuses the immutable page's line-pointer
+count for bounds checks. Count-only joins on canonical inline text
+tuples read the demanded int4 or int8 key directly when the columns
+between the key and text are fixed-width. Other layouts use the
+ordinary decoder. The alternating suite improved primary CPU by
+3–9% and the varchar join by 25%, to 3.04× C. Joins for int4, int8
+and UUID measured 2.95–2.96× C. Separate layouts with the key before
+text or after a fixed-width suffix improved about 25% with the key
+decoder alone. The extra-varlena layout, NULL keys, non-ASCII text
+and rows written before a column addition matched C results.
+
+Inlining the line-pointer decoder at the resumable heap scan call site
+cut primary CPU 6–17% across all four types. Those counts used
+2.48–2.83× pooled C CPU, and all four joins used 2.55–2.79× in that sweep.
+Pre-resolving sort columns was reverted after slowing the integer
+ordered LIMIT cases. Charging UUID spill memory from its fixed byte
+width improved UUID ordered LIMIT CPU by 6% in an alternating run.
+Separate pinned sweeps still place UUID sort CPU on either side of 3×.
+
+Reusing the existing compact SBCL build from P10 brought full-server
+peak RSS to 68–72 MiB from 84–88 MiB with the same application code.
+With a 2 MiB allocation threshold between GCs the compact server
+peaked at 63–66 MiB, or 2.58–3.03× pooled C peak RSS. The smaller
+threshold raised ordered LIMIT CPU to 3.07× for int4 and 3.42× for
+UUID, so it does not meet both targets together.
+
+A fresh compact-runtime sweep after the catalog and deparser fixes
+measured 2.36–2.99× C CPU across all primary and holdout cases at 7 MiB
+between GCs. Fixed-width peak RSS was 67–68 MiB, or 3.12–3.21× C.
+At 2 MiB, peak RSS was 63–66 MiB, but UUID's ordered LIMIT and join
+medians exceeded the CPU target. The joint target remains open.
+
+Keeping the identity projection's vector in the top-N heap removes a
+per-input cons. The sorter forms the projected/source pair when it
+emits or spills the row and charges for both serialized copies. Median
+allocation per ordered LIMIT fell by 181–225 kB across the four types.
+In a fresh pinned sweep at 7 MiB between GCs, all eight holdout CPU medians
+were 2.29–2.93× C. UUID primary scans were 3.18–3.21× C, and fixed-width
+peak RSS was 3.13–3.25× C. At 3 MiB, UUID ordered LIMIT was 3.23× C
+CPU and the largest peak RSS ratio was 3.08×. At 2 MiB, the largest
+peak RSS ratio was 3.04× and UUID ordered LIMIT was 3.44× C CPU.
+
+The top-N collector now retains the scan's immutable source identities
+with bare rows and takes the direct key path for single-key ordering.
+UUID comparison skips equal native words on 64-bit SBCL and compares
+the first differing octet in unsigned order. Alternating runs at 2 MiB
+between GCs lowered shared-prefix UUID ordered LIMIT CPU from 5.50–5.52 ms
+to 5.19–5.27 ms. A shuffled, dispersed UUID holdout used 2.84–2.94 ms,
+compared with 2.96–3.03 ms before the comparator change and 0.68–0.70 ms
+for C. At 3 MiB, the standard shared-prefix UUID sort used 2.48× C CPU,
+with peak RSS still reaching 3.07× C on int4.
+Process high-water sampling at the 3 MiB threshold put the int4 peak at
+63.7 MiB during fixture ANALYZE and the UUID peak at 64.7 MiB at the
+same stage. The varchar fixture reached 69.5 MiB during ordered LIMIT.
+
+Fixture profiling found avoidable copying in integer tokenization and
+ANALYZE. The lexer now parses validated integer spans in the original
+statement, with a temporary string only for embedded separators.
+ANALYZE copies a tuple slice only when it admits or replaces a
+reservoir entry, while it still counts every visible tuple. Across the
+four types, measured allocation fell by 67–107 kB per 500-row INSERT
+and by 0.68–2.31 MB per ANALYZE. The compact-runtime sweep at 3 MiB
+measured 2.17–2.78× C CPU on the eight holdouts. Fixed-width process
+peak RSS reached 3.09× C, and the highest primary CPU median was
+3.04× C for the direct UUID count.
+
+The 72 MiB benchmark heap cap exhausted SBCL during the physical-reader
+suite's large INSERT. The same application core passed the full suite
+with a 1 GiB heap cap. At that cap and a 3 MiB GC threshold, the P11
+benchmarks peaked at 89–97 MiB (3.74–4.31× C), and CPU medians ranged
+from 2.22× to 3.06× C. Treat the 72 MiB results as constrained benchmark
+measurements.
+
+Simple query frames now use compact strings for validated ASCII input.
+Decoding and parsing a 1 MiB ASCII INSERT allocated 2.9 MB in the REPL,
+down from 9.1 MB. ASCII, UTF-8 and multi-statement wire cases matched C.
+The physical-reader suite passed with a 128 MiB heap cap. At 96 MiB it
+passed the large INSERT and both replay crash/restart checks, then
+exhausted the heap during standby shutdown. At 128 MiB with a 3 MiB GC
+threshold, all 20 primary and holdout CPU medians were 2.23–2.82× C.
+The largest peak RSS ratio was 3.09× C, on the UUID primary case.
+Lowering the threshold to 2.25 MiB brought the largest RSS ratio to
+3.03× C, with UUID primary CPU reaching 3.10× C. At 2.5 MiB the maxima
+were 3.08× C RSS and 3.07× C CPU. These sweeps leave the joint target open.
+
+The lexer now reuses the fixed punctuation spellings. In the REPL, this
+saved about 80 kB per 500-row INSERT tokenization. The regression test
+checks token text and positions around a leading-dot numeric literal.
+
+`view-performance.py --suite holdout --shuffled` permutes the insertion
+order for every type and spreads UUIDs across their range. It checks the
+same result counts before timing. A direct sort-key slot experiment was
+reverted after shuffled UUID CPU regressed in the alternating run. With
+the retained implementation, shuffled ordered LIMIT used 4.41× C CPU for
+UUID and 4.81× for varchar(127). Allocation profiles attributed about 84%
+of UUID samples to row and UUID decoding, and 89% of varchar samples to
+tuple deformation and string decoding.
+
+UUID decoding now copies simple octet vectors directly with SUBSEQ.
+The copied UUID owns its bytes. At a 2.25 MiB GC threshold, alternating
+runs reduced UUID ordered LIMIT CPU from 5.20–5.22 ms to 5.01–5.11 ms
+on ascending input and from 2.84–2.90 ms to 2.71 ms on shuffled input.
+The shuffled case still used 3.93–3.94× C CPU. Eight UUID wire sorts
+matched C across 64 kB and 4 MB work memory.
+
+Eligible identity scans now deform into a reusable row vector. The top-N
+heap takes ownership on admission and returns the evicted vector to
+the scan. After a spill transition, external-run buffering copies the
+borrowed vector before the next pull. This cut median allocation by
+0.56–0.59 MB per bounded query across int4, int8, UUID, and varchar(127)
+in both insertion orders. The alternating runs improved UUID CPU by
+17–20% on ascending input and 28–30% on shuffled input. The integer
+and varchar CPU medians varied by up to 5% in either direction.
+
+At the 128 MiB heap cap and 2.25 MiB GC threshold, the primary suite
+used 2.48–2.94× C CPU and up to 2.98× C peak RSS.
+The ordered holdout used 2.16–3.00× C CPU and up to 2.98× C
+peak RSS. Shuffled UUID ordered LIMIT used 2.90–2.91× C CPU, while
+shuffled varchar ordered LIMIT used 4.87–5.02×. The physical-reader and
+transactional catalog suites passed at this configuration.
+
+An exact identity scan can now reject canonical ASCII text or fixed
+UUID rows at the page reader once a single-key top-N heap fills. The
+cutoff uses the worst retained key and the arrival-order tie rule.
+NULLs, unsupported tuple layouts, and non-ASCII text still use the
+ordinary decoder. A spill transition clears the cutoff before the
+next scan pull. The wire fixture fills the heap with short rows before
+introducing wider rows and Unicode, and checks the results with 64 kB
+and 4 MB work memory.
+
+The compact benchmark core was built with `--heap-mib 128
+--gc-threshold-kib 2048`. Two pinned sweeps over all 28 primary,
+ordered holdout, and shuffled holdout cases reached at most 2.92× C
+median CPU. Shuffled bounded UUID used 1.55–1.57× C CPU at 0.26 MB
+allocated per query. Shuffled varchar used 1.70–1.73× C CPU at 0.43 MB.
+Peak RSS still reached 3.10× C on int4. A separate int4 trace put the
+high-water mark at 64,536 KiB during the fixture INSERTs, before ANALYZE
+and the view queries. The joint target remains open on RSS.
+
+An indexed lexer buffer reduced allocation in a REPL INSERT probe, but
+raised process peak RSS in alternating server runs and was reverted.
+Literal INSERT batches now reuse value and tuple-layout vectors when
+there are no foreign-key probes. The encoded tuples own their bytes,
+and foreign-key batches still retain per-row values and varlena data.
+Median allocation fell by 90–113 kB per 500-row INSERT across all four
+types. A 120 MiB heap with a 2.125 MiB GC threshold passed the physical
+reader suite and peaked at 3.06× C RSS. The same sweep reached 3.18× C
+CPU. A 112 MiB heap completed both crash/restart checks, then exhausted
+the heap while verifying a retained WAL extent during standby shutdown.
+
+Retained WAL checksum verification now continues the CRC over four
+zero bytes after hashing the prefix, avoiding a full-size temporary
+extent copy. The retained payload still has independent storage.
+At a 2 MiB GC threshold both builds passed physical replay with a
+112 MiB heap. At 104 MiB the earlier build exhausted the heap during
+standby shutdown and the new build passed. With the latter configuration,
+peak RSS reached 3.05× C and ordered UUID LIMIT reached 3.50× C CPU.
+The shuffled holdout medians all stayed at or below 2.63× C CPU.
+
+The page cutoff now pauses for 64 rows after eight comparable rows
+in a row pass it, then checks again. Paused comparisons use the
+ordinary decoder and the heap still decides whether each row qualifies.
+At a 104 MiB heap cap and 2 MiB GC threshold, alternating runs lowered
+ordered UUID LIMIT from 3.30–3.41× C CPU to 3.09–3.19×.
+Shuffled UUID and varchar LIMIT medians stayed below 1.79× C, and
+int4 peak RSS reached 3.07× C. Physical replay passed at this setting.
+Replay exhausted the heap during standby shutdown at the same cap
+with a 2.125 MiB GC threshold. The joint target remains open.
+
+Retained-WAL publication can validate a borrowed extent payload from
+its fresh file image. Hashing that displaced slice uses the existing
+span kernel. A 1 MiB slice matched the direct span checksum with zero
+reported allocation in the REPL probe. Restartpoint reconstruction
+reuses an exact anchor when the checked spool records agree, and builds
+a fresh prefix at the first mismatch.
+
+Physical replay passed with a 104 MiB heap cap at both 2 and 2.125 MiB
+GC thresholds. At 2.125 MiB, the 28-case sweep reached 3.01× C peak RSS
+and 3.19× C median CPU. At 2 MiB the ordered holdout stayed below 2.91×
+CPU, while the direct UUID count reached 3.33×. Specializing the UUID
+heap comparator was reverted after the gain failed to repeat. The
+104 MiB replay run at 2.1875 MiB between collections failed, and the
+joint 3× target remains open.
+
+On x86-64, canonical UUID filters now compare the first octet before
+loading the two words of a validated heap span. The word comparison
+preserves unsigned byte order and avoids decoding a SQL UUID.
+The bytewise comparator handles other architectures. The direct filter
+matched C for 216 queries spanning all six operators, both operand
+orders, NULLs, and rows written before a column addition.
+
+At a 104 MiB heap cap with a 2 MiB GC threshold, two complete sweeps
+reached exactly 3.00× C peak RSS. Every CPU median was within the
+target except ordered UUID LIMIT, at 3.05–3.10× C. Both attempts to
+change the heap comparator were reverted after their end-to-end runs
+failed to improve that case consistently. Physical replay passed at
+the selected setting. A 2.0625 MiB threshold at the same heap cap
+exhausted the heap during standby shutdown. The joint target remains
+open on ordered UUID CPU.
+
+For eligible fixed-width identity scans with a single sort key, the
+top-N heap now uses a conservative upper bound for the retained rows'
+spill charge. The bound includes NULLs and the serialized row metadata.
+If the bound reaches work_mem, per-item charging determines when to spill.
+At the same 104 MiB cap and 2 MiB GC threshold, ordered UUID LIMIT used
+at most 2.78× C CPU across two sweeps. Occasional varchar CPU and int4
+peak RSS misses remained.
+
+At 1,856 KiB between collections, three sweeps of 28 comparisons reached
+2.984× C peak RSS. All CPU medians were within 3× except the ascending
+varchar join, which ranged from 2.98× to 3.55× C. The same join ran at
+2.78× C in isolation. In the interleaved allocation run, the preceding
+ordered LIMIT allocated 2.06 MB per query and the join allocated 0.56 MB.
+Physical replay, including both crash points and standby shutdown,
+passed at this heap cap and threshold.
+
+The benchmark now alternates which engine runs first in each sample
+while preserving the query order within each engine. At 104 MiB and
+1,856 KiB between collections, all paired CPU medians stayed below
+2.78× C. Int4 peak RSS reached 3.07× C. The allocation pass is measured
+separately and reports 2.03 MB for varchar LIMIT and 0.59 MB for the join.
+
+Validation-only retained WAL scans can borrow each record's payload
+from the private raw record buffer. Scans that pass records to an
+observer retain independent payload storage. The physical replay suite
+passed with a 102 MiB heap cap and a 1,856 KiB GC threshold after this
+change. At that setting, one complete paired sweep stayed within 3×
+for both CPU and peak RSS. Another reached 3.69× CPU on the ascending
+varchar join and 3.02× peak RSS on the shuffled int4 holdout.
+
+Final retained WAL publication skips copying a prefix when the scan
+has no group left to start. This allowed the physical replay suite to
+finish with a 100 MiB heap cap at the same threshold. Two paired sweeps
+at that setting reached 2.72× C CPU and 3.021× C peak RSS. The int4
+RSS high-water mark was established during data and view setup.
+
+The 100 MiB preloaded core at a 1,664 KiB GC threshold passed physical
+replay, including standby shutdown. Three paired sweeps each covered
+28 comparisons at 31 samples per engine. All CPU medians were at most
+2.655× C. Two sweeps were within the 3× RSS target in every case, with
+maxima of 2.9965× and 2.9951×. In the remaining sweep seven int4 or
+int8 comparisons exceeded the target, reaching 3.014×. Absolute Lisp
+peak RSS was at most 66.9 MiB across these runs.
+In a separate allocation sweep, per-query medians ranged from 164 to
+262 kB in the primary suite, 229 kB to 2.03 MB in the ordered holdout,
+and 249 to 557 kB in the shuffled holdout.
+
+To reproduce the setting, use `t/build-performance-core.py` with a
+matching compact SBCL executable and core directory, `--heap-mib 100`,
+and `--gc-threshold-kib 1664`. Set `SBCL` to the generated launcher
+and run the primary, ordered holdout, and shuffled holdout suites with
+`--samples 31 --skip-allocation` on a single pinned CPU. Save each suite
+to a separate log so the ordered and shuffled comparisons stay distinct.
+
+#### View costs after ready
+
+Three sweeps used the standard pinned SBCL runtime, C PostgreSQL 20devel
+and CPU 6. Run `t/view-performance.py --postgres-bin "$bin" --rows 12000
+--samples 31 --skip-allocation` for the primary suite, then add
+`--suite holdout` and finally `--suite holdout --shuffled`. Each type
+starts a fresh server pair. Ready RSS comes from each connected server
+before the first CREATE TABLE. The peak covers setup, warmup and queries.
+
+Each column reports its maximum across the three sweeps. Ratios were
+computed within each pair before taking maxima. Primary CPU ratios of
+medians follow direct / view / nested order. Holdouts show bounded
+ORDER BY / join. Memory columns show MiB for C / Lisp.
+
+| Suite and key | CPU | Ready | Peak | Growth | Growth ratio |
+|---|---|---|---|---|---|
+| primary int4 | 2.14 / 2.20 / 2.30 | 14.1 / 155.2 | 20.4 / 156.7 | 6.3 / 1.6 | 0.26 |
+| primary int8 | 2.11 / 2.22 / 2.36 | 14.1 / 155.0 | 21.1 / 156.5 | 7.0 / 1.5 | 0.22 |
+| primary UUID | 2.31 / 2.35 / 2.47 | 14.0 / 155.1 | 20.9 / 156.6 | 6.9 / 1.6 | 0.23 |
+| primary varchar(127) | 2.80 / 2.99 / 3.33 | 14.1 / 155.2 | 25.1 / 168.8 | 11.1 / 13.8 | 1.26 |
+| ordered int4 | 1.83 / 2.34 | 14.2 / 155.1 | 20.3 / 156.6 | 6.3 / 1.5 | 0.25 |
+| ordered int8 | 1.92 / 2.39 | 14.2 / 155.2 | 21.0 / 156.7 | 6.9 / 1.5 | 0.22 |
+| ordered UUID | 2.37 / 2.63 | 14.1 / 155.2 | 21.2 / 177.7 | 7.1 / 22.5 | 3.31 |
+| ordered varchar(127) | 4.32 / 3.07 | 14.2 / 155.2 | 25.2 / 190.8 | 11.1 / 35.6 | 3.29 |
+| shuffled int4 | 2.00 / 2.18 | 14.1 / 155.1 | 20.3 / 156.6 | 6.2 / 1.5 | 0.25 |
+| shuffled int8 | 2.27 / 2.25 | 14.1 / 155.0 | 21.1 / 156.6 | 6.9 / 1.6 | 0.23 |
+| shuffled UUID | 1.51 / 2.26 | 14.2 / 155.1 | 21.0 / 160.9 | 7.0 / 5.9 | 0.86 |
+| shuffled varchar(127) | 2.12 / 3.18 | 14.1 / 155.2 | 25.2 / 177.6 | 11.3 / 22.5 | 2.05 |
+
+All 63 non-varchar CPU comparisons passed. Varchar missed on all
+three nested counts, all three ordered LIMITs, one ordered join and
+all three shuffled joins. Ordered UUID and varchar exceeded the RSS
+growth limit in every sweep. Lisp peaks after warmup were at most
+156.9 and 157.2 MiB respectively. The excess came during the 31
+measured repetitions. All other pairs met the growth target.
+
+Separate EXPLAIN runs found sequential scans on both engines. C pulled
+up the simple views. Lisp retained Subquery Scan nodes and pushed the
+payload filter down to the scan. Both applied the bucket filter above
+the limit. C used merge joins and Lisp used nested loops against the
+three selected buckets. In three allocation samples per phase, median
+Lisp bytes per bounded query fell from 823,648 to 294,784 for UUID
+and from 2,070,528 to 431,216 for varchar when insertion order was
+shuffled. Join allocations stayed near 524 and 589 kB respectively.
+
+Repeating only the ordered LIMIT on fresh servers reproduced the
+varchar gap at 4.02× CPU and 3.30× growth. The isolated join measured
+2.96× CPU and 1.22× growth. UUID reached 1.53× growth for LIMIT and
+0.22× for the join in isolation. Keep both phases in the same process
+for qualification. Ascending input replaces every retained minimum
+after the first 128 rows of this descending sort. Profile reuse of
+evicted row payloads and check that a spill cannot retain a buffer
+the scan will overwrite.
+
+#### Bounded sort and ASCII validation
+
+The identity scan can reuse the string or UUID in a rejected or evicted
+row once the top-N heap is full. A non-NULL catalog missing value makes
+that column ineligible. A spill clears the cutoff before subsequent
+shallow row copies enter run buffers. For bounded varchar columns the
+spill estimate allows four bytes per character and covers the actual
+catalog missing value. The sorter still charges individual items when
+the bound could reach work_mem. Compact strings skip equal whole words
+and compare the remaining characters in order.
+
+An initial per-row eligibility check saved allocation but slowed ordered
+UUID by 11%. Preparing a private fixed-layout reader and specializing
+the UUID copy brought the alternating median from 4.02 to 3.91 ms.
+Eight alternating batches of ten ordered varchar queries per version
+measured 9.54 ms before and 6.33 ms after the combined changes. The
+corresponding shuffled pair went from 1.87 to 1.72 ms.
+
+The first three paired sweeps then met all memory limits. Five of 84
+CPU comparisons remained above 3×. On x86-64 the ASCII test now checks
+four words per iteration, overlapping the final group so that it ends
+exactly at the span boundary. Like PostgreSQL's `pg_utf8_verifystr`,
+it checks a complete chunk before falling back. This predicate checks
+the high bits only. Zero-byte policy stays with each caller. In separate
+alternating trials the ordered varchar nested count fell 7%, the shuffled
+join fell 5.5%, and nested counts on 32- and 250-byte strings fell 1.6%
+and 4.1%. The eight-byte holdout continued to use the scalar loop.
+
+Repeating the [same three sweeps](#view-costs-after-ready) gave the
+following maxima. Primary CPU order is direct / view / nested. Holdouts
+show bounded ORDER BY / join. Memory columns show MiB for C / Lisp.
+
+| Suite and key | CPU | Ready | Peak | Growth | Growth ratio |
+|---|---|---|---|---|---|
+| primary int4 | 2.164 / 2.206 / 2.324 | 14.2 / 155.2 | 20.4 / 157.2 | 6.4 / 2.0 | 0.32 |
+| primary int8 | 2.388 / 2.581 / 2.472 | 14.0 / 155.1 | 21.0 / 156.9 | 7.1 / 2.0 | 0.29 |
+| primary UUID | 2.252 / 2.306 / 2.383 | 14.2 / 155.3 | 21.2 / 157.0 | 7.1 / 1.8 | 0.25 |
+| primary varchar(127) | 2.622 / 2.860 / 3.053 | 14.2 / 155.2 | 25.1 / 169.0 | 11.0 / 14.0 | 1.29 |
+| ordered int4 | 1.895 / 2.387 | 14.0 / 155.1 | 20.3 / 156.8 | 6.4 / 1.6 | 0.26 |
+| ordered int8 | 2.009 / 2.324 | 14.1 / 155.1 | 21.2 / 156.8 | 7.1 / 2.0 | 0.28 |
+| ordered UUID | 2.228 / 2.369 | 14.0 / 155.3 | 21.3 / 160.2 | 7.2 / 5.0 | 0.71 |
+| ordered varchar(127) | 2.682 / 2.984 | 14.2 / 154.9 | 25.3 / 175.1 | 11.2 / 20.2 | 1.80 |
+| shuffled int4 | 2.114 / 2.224 | 14.0 / 155.1 | 20.4 / 156.6 | 6.3 / 1.6 | 0.25 |
+| shuffled int8 | 2.358 / 2.195 | 14.0 / 154.9 | 21.1 / 156.9 | 7.1 / 2.0 | 0.29 |
+| shuffled UUID | 1.529 / 2.117 | 14.0 / 155.1 | 21.1 / 159.9 | 7.2 / 5.0 | 0.70 |
+| shuffled varchar(127) | 1.758 / 2.844 | 14.2 / 155.2 | 25.3 / 174.8 | 11.1 / 19.8 | 1.81 |
+
+All 36 paired growth ratios were below 2×. Of 84 CPU comparisons,
+83 passed. In the third sweep the nested varchar count took 1.443 ms
+against 0.473 ms in C. The first two sweeps passed. Keep the three
+sweeps together when deciding whether the CPU gap has closed.
+
+Allocation measurements on separate fresh servers showed 229,280
+bytes per ordered UUID LIMIT and 360,288 for varchar, down from
+823,648 and 2,070,528. All 56 wire comparisons matched C for ascending
+and descending sorts at 64 kB and 4 MB, with and without OFFSET. The
+no-offset queries selected top-N. At 64 kB the variable-width tests
+confirmed actual external runs, including mixed UTF-8. At 4 MB no
+bounded query wrote a run. A separate ADD COLUMN check verified that
+subsequent replacements preserved the original missing value.
+
+After the [Sync and iterator changes](BENCHMARKING-probes.md#sync-and-resumable-plans), three
+more 31-sample sweeps on 12,000 rows again passed 83 of 84 CPU comparisons.
+The ordered varchar join measured 2.936×, 3.078× and 2.950× C. The shuffled
+join stayed within 2.737×. The nested varchar count reached 2.981×.
+All 36 growth ratios stayed below 2×, with a maximum of 1.823×.
+Across the fresh server pairs C started at 13.8–14.2 MiB and peaked at
+20.1–25.3 MiB. Lisp started at 154.6–155.2 MiB and peaked at 155.8–174.6
+MiB. Growth ranged from 5.9 to 11.2 MiB for C and 1.2 to 19.7 MiB for Lisp.

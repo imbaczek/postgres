@@ -1,0 +1,929 @@
+[Development TODO](TODO.md) · [Benchmarking](BENCHMARKING.md)
+
+## Fixed qualification baseline
+
+Use the [frozen P01–P11 suite](BENCHMARKING.md#fixed-p01p11-qualification)
+for every milestone. The [first run](BENCHMARKING.md#december-18-2026-baseline)
+passed 112/167 CPU phases, 167/167 RSS growth phases and 29/29 diagnostics.
+All 1,285 paired observations count. The historical pass counts below
+describe different selections. Keep the v1 denominator fixed and report
+both full-suite scores before accepting an optimization.
+
+## Shared page cache for pg-lisp workers
+
+SQL workers run as SBCL threads in one process and can share immutable page
+vectors. The owned buffer API copies visible WAL pages and reads clean pages
+from storage. Use a bounded cache of page versions so read-only workers can
+reuse those vectors. Keep owned reads for callers that edit pages.
+
+### 1. Borrow resident WAL pages in heap scans
+
+- Add scoped read-only access in [bufmgr.lisp](backend/storage/bufmgr.lisp)
+  and an explicit handle for cursors that suspend mid-page. Keep the same
+  page version across cursor pulls and keep returned tuple data and TOAST
+  state independent of the handle. Register and release handles without an
+  interrupt window. Release on exhaustion, close, cancellation, and error.
+  Make release idempotent and effectively infallible, or give it an owner
+  that can retry independently of iterator close.
+- Preserve exact-fork lookup precedence. A transaction-private replacement
+  shadows the whole fork, including missing blocks. Otherwise look in the
+  current WAL batch, shared dirty map, and newest pending publication before
+  falling back to storage. Borrow only resident WAL dirty references whose
+  keys match. Keep the owned read path for scratch, compatibility entries,
+  and other ineligible reads. Preserve layout and checksum checks, scratch
+  validation, and WAL fail-stop behavior.
+- Bound borrowed memory separately from WAL dirty-store ownership. Account
+  for each distinct version still held after WAL retires it and fall back to
+  an owned read under pressure. Reader handles must allow WAL to retire its
+  references and close scratch normally. Capture the handle under the WAL
+  page-state lock and release the lock before tuple visibility checks, TOAST
+  reads, or scan callbacks.
+- Existing handles keep their page and release against their original
+  accounting owner through online promotion. New lookups use the current
+  storage domain. Use the suspended cursor in
+  [promotion-readers.py](t/interop/promotion-readers.py) to exercise this.
+
+### 2. Cache validated clean pages
+
+- Key entries by storage incarnation, relfilenode, fork, and block. Admit
+  complete pages after layout and checksum validation. Use bounded eviction
+  that accounts for versions held by readers and allow uncached reads when
+  the cache is full of borrowed pages. Follow the existing WAL-before-smgr
+  lock order.
+- Serialize clean fills and invalidation at the physical mutation boundary.
+  Cover direct and WAL page-image writes, extension, fork reset, relation
+  drop, stream close or reopen, and storage domain changes. Invalidate before
+  a write that could fail partway. A reader holding a retired version can
+  finish with it, and later lookups must resolve the current version. Keep
+  physical verification reads independent of the cache.
+- Audit read-only B-tree, visibility-map, and maintenance callers for page
+  mutation and escaping references before migrating them.
+
+### 3. Transfer write ownership where callers permit it
+
+Let audited writers edit a private version and give up its vector when they
+call WAL staging. Keep the copy-taking API for callers that reuse their
+input. Audit LSN and checksum stamping and page-image construction for
+in-place writes to published vectors. Preserve atomic batch publication,
+contributor tracking, dirty spill ownership, and WAL-before-data ordering.
+
+### Verification
+
+- For the first patch, hold a page in a suspended cursor while a writer
+  publishes its replacement. Verify the cursor keeps its version, a later
+  acquisition gets the new version, and close or cancellation releases the
+  handle. Cover borrow-budget exhaustion, dirty spill, and online promotion.
+- For the clean cache, exercise concurrent scans, tiny-cache eviction,
+  partial write failure, TRUNCATE and DROP, checkpoint, and replay. Compare
+  heap scan pinning and invalidation with
+  [heapam.c](../backend/access/heap/heapam.c) and
+  [bufmgr.c](../backend/storage/buffer/bufmgr.c).
+- Qualify page-copy and writer-latency behavior with the
+  [shared-page benchmarks](BENCHMARKING-diagnostics.md#shared-page-cache). Require zero
+  full-page copies on eligible resident dirty hits and warm clean-cache hits.
+
+## Performance and coverage follow-ups
+
+- [ ] Extend P02/P06 estimates to more join shapes, buffered-window costs,
+  and additional selectivity and row-width cases.
+- [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
+  growth. Keep tracking absolute peaks separately. All 18 additional
+  [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
+  met both limits after the iterator changes.
+- [x] Reduce P10 memory growth across repeated connections. The
+  [standard runtime sweep](BENCHMARKING-storage.md#foreign-key-checks-after-relation-admission-changes)
+  passed all 66 CPU comparisons. Eight of 22 cases exceeded 3× C RSS
+  growth, including all three holdouts. With a
+  [32 MiB interval](BENCHMARKING-storage.md#foreign-keys-with-a-32-mib-collection-interval)
+  all 66 growth ratios in three sweeps stayed below 0.72×.
+- [x] Recheck P10 plain inserts for float4 and nullable composite keys.
+  The first sweep with the shorter interval exceeded 3× CPU for both.
+  Two further sweeps passed all 132 CPU comparisons. Three more
+  [nine-connection sweeps](BENCHMARKING-joins.md#storage-view-and-foreign-key-regression-sweeps)
+  passed 198/198 CPU medians and 66/66 growth comparisons. Float4
+  and nullable composite plain insert medians peaked at 2.277× and
+  1.667× respectively.
+- [ ] Reduce individual P10 CPU spikes. Across the three new sweeps
+  81/1,782 samples exceeded 3×. All eight misses in a separate
+  six-case instrumented repeat coincided with GC.
+- [ ] Confirm P07 autocommit consistently meets the CPU target.
+  The latest [regression checks](BENCHMARKING-portals.md#regression-checks-with-a-32-mib-interval)
+  passed 29 of 30 CPU pairs and all RSS comparisons. One autocommit
+  pair reached 3.008×. With
+  [synchronous staging writes](BENCHMARKING-storage.md#synchronous-staging-writes),
+  all 30 pairs across two isolated sweeps passed. CPU reached 2.922× C
+  and RSS growth reached 0.202× C. Earlier measurements after
+  [reserving index OIDs in batches](BENCHMARKING-storage.md#detached-index-reservations-and-compact-catalog-images)
+  showed five of six autocommit pairs exceeded 3×, reaching 4.138×. Three implicit
+  pairs and one explicit pair also missed. All 30 RSS comparisons passed.
+  The [WAL codec follow-up](BENCHMARKING-storage.md#wal-commit-timestamps-and-word-access)
+  passed 12 of 15 CPU pairs and all RSS comparisons. Autocommit reached
+  3.105× and implicit commit reached 3.014×.
+  [Direct staging](BENCHMARKING-storage.md#direct-staging-for-wal-and-catalog-images)
+  passed 25 of 30 CPU pairs and all RSS comparisons. Autocommit reached
+  3.330× and implicit commit reached 3.068×.
+  [Deferring DDL encoding](BENCHMARKING-storage.md#encoding-ddl-only-when-a-reader-needs-it)
+  reduced autocommit allocation by 21% in alternating trials. Fresh servers
+  passed 26 of 30 CPU pairs and all RSS comparisons. Autocommit reached
+  3.236× and implicit commit reached 3.260×.
+  Two [RAM disk storage sweeps](BENCHMARKING-writes.md#storage-regression)
+  passed 30/30 catalog comparisons at 2×, including all six
+  autocommit pairs (maximum 1.712× CPU). Keep backing-filesystem
+  measurements separate when judging consistency.
+  The latest RAM disk check passed all 15 catalog pairs at 2×,
+  with autocommit CPU reaching 1.797×.
+- [ ] Pursue the P07 2× CPU stretch goal for all four commit workloads.
+  Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
+  rollback and constraints as independent checks.
+- [ ] Repeat the P11 primary, ordered and shuffled holdout sweeps until all
+  cases consistently meet the 3× C CPU and RSS targets. Across three
+  [paired sweeps](BENCHMARKING-storage.md#bounded-sort-and-ascii-validation),
+  83 of 84 CPU comparisons passed. One nested varchar count reached
+  3.053× C. A second set of three passed 83 of 84 again, with one ordered
+  varchar join at 3.078×. All 72 RSS growth ratios were below 2×.
+  A [further sweep](BENCHMARKING-portals.md#regression-checks-with-a-32-mib-interval)
+  passed all 28 CPU and 12 RSS growth comparisons.
+  Three [31-sample sweeps](BENCHMARKING-joins.md#storage-view-and-foreign-key-regression-sweeps)
+  passed 84/84 CPU medians and 36/36 growth comparisons. Individual
+  samples still exceeded 3× in 101/2,604 pairs. Isolate varchar
+  comparison costs and view join allocations from GC time.
+
+### Prioritized performance investigation
+
+The measurements below are historical observations. Suspected causes are
+hypotheses until profiles and controlled comparisons establish them. Use the
+[benchmarking guide](BENCHMARKING.md) and its workload-specific commands to
+reproduce and compare results.
+
+1. [ ] Investigate shared indexed reads first. P08 scalar probes historically
+   used 3.5–4× C CPU. In [varchar point reads](t/varchar-point-read.py),
+   prepared hits and misses used 6.50× and 7.46× C CPU while elapsed time was
+   about 2.16× C, with roughly 40 kB allocated per miss. Profile setup,
+   binding, cursor creation, visibility checks and result handling. Compare
+   prepared and unprepared hits and misses across key lengths and validate
+   results and plans before selecting changes.
+   [Buffering SELECT output](BENCHMARKING-probes.md#extended-select-output) cut
+   prepared int4 CPU by about 9% in alternating trials. Compact
+   [portal bindings](BENCHMARKING-probes.md#portal-binding-storage) saved about
+   773 bytes per lookup with little CPU change.
+   [Direct plan traversal and XID admission](BENCHMARKING-probes.md#plan-traversal-and-xid-wraparound)
+   saved another 500 bytes per prepared lookup and cut unprepared int4
+   CPU by 7–11% in alternating trials.
+   [Reusing probe buffers for multirow VALUES](BENCHMARKING-probes.md#multirow-values-and-unique-indexes)
+   brought RSS growth within 3× in ten pairs. Keep UUID under observation
+   with just 16 KiB of margin in one pair. Repeated text reads still cost
+   up to 4.62× C CPU in that sweep.
+   [Direct catalog comparisons at Bind](BENCHMARKING-probes.md#prepared-relation-checks-at-bind)
+   saved about 1,300 bytes per prepared int4 lookup. CPU still reached
+   5.13× C on int8 misses. UUID growth exceeded 3× in two of three fresh
+   pairs. The first 3,000 warmup reads added 4.1–4.6 MiB to the UUID
+   peak and 3.4 MiB to int4. Cache occupancy leveled off before the
+   UUID peak rose during GC. Track allocation and page lifetime through
+   setup and warmup.
+   [Skipping unnecessary reload notifications](BENCHMARKING-probes.md#reload-and-shutdown-notifications)
+   removed 11 futex calls per lookup. Int4 CPU fell 2–5% in alternating
+   trials. UUID hits improved 2% and misses slowed 1%.
+   [Deferring settings snapshots and capturing portal values directly](BENCHMARKING-probes.md#session-settings-and-portal-creation)
+   saved about 820 bytes per int4 lookup and 8.5 kB with 32 extra
+   settings on UUID. [Skipping the subquery walk on a reused scan](BENCHMARKING-probes.md#rebinding-a-single-table-scan)
+   and simplifying format handling saved 120–140 bytes per lookup.
+   All eight pairs met the RSS target, but only int4 met both CPU targets.
+   [Exact equality probes](BENCHMARKING-probes.md#exact-equality-probes) now
+   skip the redundant filter iterator and sequential scan setup, saving
+   445–515 bytes per prepared lookup. In the next sweep all eight pairs
+   missed at least one CPU target. UUID growth reached 3.02× and 2.89×
+   on repeat. [Reader cleanup and wakeups](BENCHMARKING-probes.md#reader-cleanup-and-wakeups)
+   saved about 64 bytes per int4 and UUID lookup. Neither serial sweep
+   qualified all keys, and UUID growth was just over 3× both times.
+   [Storing execution state on the portal](BENCHMARKING-probes.md#portal-execution-state)
+   removed two shared tables. Serial growth passed all six keys, but
+   UUID reached 3.08× at depth 32. No serial pair passed both CPU limits.
+   [Admission and sender callbacks](BENCHMARKING-probes.md#admission-and-sender-callbacks)
+   now save about 768 bytes per int4 and UUID lookup. All serial growth
+   ratios passed again. UUID reached 3.18× at depth 32. Every key still
+   missed at least one CPU limit.
+   [Empty temporary file scopes](BENCHMARKING-probes.md#empty-temporary-file-scopes)
+   now skip cleanup publication. Median int4 hit and miss CPU fell by
+   3.4% and 5.2% in alternating trials. No serial key passed both CPU
+   limits. UUID growth reached 3.08× and 2.94× on repeat.
+   [Sync and resumable plans](BENCHMARKING-probes.md#sync-and-resumable-plans)
+   now avoid two cleanup scans, a catalog list walk and one registered
+   iterator. Alternating trials saved 4–7% CPU and about 80 bytes per
+   prepared lookup. All six serial cases passed RSS, but hit CPU ranged
+   from 3.04× to 4.07×. [Index metapage probes](BENCHMARKING-portals.md#index-metapage-probes)
+   saved 1.7–5.3% CPU in a clean-cache prototype. The
+   [implemented reader](BENCHMARKING-portals.md#reading-cached-index-metadata)
+   saved 175–187 bytes per probe in alternating trials. Serial RSS passed
+   for all six cases. Serial CPU reached 4.36× C for varchar hits and
+   depth 32 UUID growth reached 3.01×.
+   [Immediate relation grants](BENCHMARKING-portals.md#granting-relation-access-without-a-wait)
+   saved about 320 bytes per probe. Prepared serial CPU still reached
+   4.76× and UUID growth reached 3.36×. After
+   [bounding transient allocations](BENCHMARKING-portals.md#bounding-transient-server-allocations),
+   UUID growth fell to 1.94× and 1.95×. All six serial cases passed RSS.
+   Varchar hit CPU still reached 4.71×.
+   [Cursor descent](BENCHMARKING-portals.md#equality-cursor-descent) saved
+   62–260 bytes per probe in alternating trials. Serial text hits
+   reached 4.90× C.
+   [Positional transaction status reads](BENCHMARKING-portals.md#positional-transaction-status-reads)
+   halved raw lookup CPU but had mixed effects on SQL hits.
+   Serial CPU still ranged from 3.19× to 4.66× C across hits and misses.
+   RSS growth reached 2.70×.
+   [Portal bindings and query caches](BENCHMARKING-portals.md#portal-bindings-and-query-caches)
+   saved 250–262 bytes per probe. All 36 serial pairs passed RSS growth
+   with a maximum of 2.70×. Only three met the CPU limit. Serial CPU
+   ratios of medians ranged from 2.95× to 3.88×.
+   [Positional reads and temporary page handles](BENCHMARKING-portals.md#positional-relation-reads-and-temporary-page-handles)
+   saved 283–517 bytes per probe across five key types. All 72 point-read
+   pairs met the RSS limit. Eleven of 36 serial pairs met the CPU limit,
+   including all six prepared varchar pairs. The worst serial pair used
+   4.56× C CPU.
+   [Extended query dispatch and admission](BENCHMARKING-portals.md#extended-query-dispatch-and-admission)
+   saved 364–372 bytes per lookup and 2.4–16.1% CPU in alternating
+   trials. All 72 samples passed RSS growth. Only two of 36 serial
+   samples met the CPU limit and none at depth 32 did. Worst CPU was
+   4.05× serial and 5.39× pipelined.
+   [Open iterator tracking](BENCHMARKING-portals.md#open-iterator-tracking)
+   saved 183–192 bytes per lookup. CPU effects varied by key. Eight
+   of 36 serial pairs and no pipelined pairs met the CPU target.
+   All 72 met the RSS target.
+   [B-tree bounds](BENCHMARKING-portals.md#index-page-search-bounds)
+   cut isolated search CPU by 27–34%. SQL results varied by startup
+   order. All 72 pairs met the RSS target, 12 of 36 serial pairs
+   and no pipelined pairs met the CPU target. Bind accounted for
+   21–28% of CPU samples.
+   [Prepared scan result metadata](BENCHMARKING-portals.md#prepared-scan-result-metadata)
+   reuse saved 174–179 bytes per single-column lookup and about 1.23 kB
+   for eight columns. All 78 pairs met the RSS target. Only four serial
+   pairs met the CPU target.
+   [Execution owner callbacks](BENCHMARKING-portals.md#execution-owner-callbacks)
+   saved 316–323 bytes per lookup. All 78 pairs met the RSS target.
+   Ten of 36 serial pairs and no pipelined or wide pairs met the CPU
+   target.
+   [Mapping on the producer](BENCHMARKING-portals.md#mapping-rows-on-the-producer-iterator)
+   saved 77–83 bytes per point probe. All 81 pairs met the RSS target
+   and none met CPU. The duplicate-key holdout with a residual filter
+   took 9.42× C CPU. All 3,000 warm Binds repeated planning.
+   [Reusing plans with integer filters](BENCHMARKING-portals.md#prepared-index-scans-with-integer-filters)
+   eliminated those repeated planning calls. Filtered lookup CPU fell
+   46–56% across four key types, still 4.06–4.66× C by median.
+   All 84 pairs met RSS. Only 11 ordinary serial pairs met CPU.
+   [Exact equality rechecks and mixed integer widths](BENCHMARKING-portals.md#index-equality-rechecks-and-mixed-integer-widths)
+   cut mixed-width CPU from 384–503 to 5.75–6.53 ms per 300 probes.
+   The existing page reader already reused neighboring tuples' pages.
+   Omitting the exact equality saved 9.4% CPU for dense duplicates and
+   was flat for scattered ones. All 108 pairs passed RSS. Only 13
+    ordinary serial pairs passed CPU.
+    [Snapshot drain notifications](BENCHMARKING-portals.md#snapshot-drain-notifications)
+    removed one unused broadcast per probe. SQL CPU changed by −0.9%
+    to +1.1%. All 72 fresh pairs passed RSS and only the six serial
+    int4 pairs passed CPU.
+    [Compact Bind decoding](BENCHMARKING-portals.md#compact-bind-text-decoding)
+    cut CPU 1.0–8.6% and saved 224–1,632 bytes per prepared probe,
+    including multibyte varchar. All 84 pairs passed RSS. Only 11
+    serial pairs passed CPU. Portal initialization accounted for
+    13–19% of samples.
+    [Read-only cached relation validation](BENCHMARKING-portals.md#read-only-cached-relation-validation)
+    saved 399–481 bytes per probe and reduced CPU in 13 of 14 cases.
+    All 96 pairs passed RSS. Only 15 serial pairs passed CPU. Serial
+    int4 miss CPU varied substantially on C.
+    [Clean pages for demand reads](BENCHMARKING-cache.md#clean-pages-for-demand-reads)
+    cut wide-key CPU by 5–13% at 50,000 rows but only 0.6–3.2% in
+    alternating million-row trials. All 106 fresh pairs passed RSS.
+    CPU passed in 23 of 48 small serial pairs, none at depth 32 and
+    two of ten million-row pairs.
+    [Million-row index working sets](BENCHMARKING-cache.md#million-row-index-working-sets)
+    showed 24–27% of CPU samples in B-tree node loading and 17–18% in
+    Bind. With 16,384 demand slots all 116 saved-build pairs passed RSS.
+    Million-row int8 and varchar hits met CPU. All five varchar misses
+    exceeded it. Only 14 small serial pairs met CPU and none at depth 32.
+    [Frontend frame allocation](BENCHMARKING-cache.md#frontend-frame-allocation)
+    fell by 236–242 bytes per prepared lookup. CPU varied by startup
+    order. All 106 pairs passed RSS. Only 21 small serial pairs, one
+    pipelined pair and seven million-row pairs passed CPU.
+    [Prepared query activity text](BENCHMARKING-cache.md#prepared-query-activity-text)
+    sharing saved 446–450 bytes per ordinary lookup. All 106 pairs
+    passed RSS growth. CPU passed in 13 small serial pairs, none
+    at depth 32 and four million-row pairs. Iterator construction
+    accounted for 15.5% of hit and 22.8% of miss allocation samples
+    but only 1.6% and 1.7% of CPU samples.
+    [B-tree branch and leaf search bounds](BENCHMARKING-cache.md#b-tree-branch-and-leaf-search-bounds)
+    reduced CPU for nine of ten alternating read cases. All 106 pairs
+    met RSS growth. CPU passed in 23 of 48 small serial pairs, none
+    at depth 32 and all ten million-row pairs.
+    [Query owner reload wakeups](BENCHMARKING-cache.md#query-owner-reload-wakeups)
+    shed one wake per lookup. All 96 small pairs met RSS. Only
+    22 serial pairs and none at depth 32 met CPU. Moving the client
+    to a separate core did not improve the overall pass rate.
+    All 20 million-row pairs met CPU, but the second run reached
+    3.26× RSS growth during setup.
+    [Bounded ANALYZE scans](BENCHMARKING-cache.md#bounded-analyze-scans)
+    brought all 40 million-row pairs within the RSS limit, including
+    two varchar runs. CPU passed in 29 pairs, including only two of
+    ten int4 pairs. All 96 small pairs met RSS growth. CPU passed in
+    27 serial pairs and one at depth 32.
+    [Counting visible heap tuples](BENCHMARKING-cache.md#counting-visible-heap-tuples)
+    cut the million-row varchar count from 150 to 7 MiB allocated.
+    On 100,000 rows, 31 of 35 count pairs met CPU. All three UUID
+    runs exceeded RSS growth during setup.
+    [Reusing WAL pages and transaction records](BENCHMARKING-cache.md#reusing-wal-pages-and-transaction-records)
+    cut shuffled insert allocation by 43–60%. Both UUID runs met
+    the growth target through reads. On 100,000 rows, 48 of 54
+    read pairs met growth and 27 met CPU. Shuffled int8 went from
+    2.71× growth at setup to 3.86× during reads.
+    [Smaller transaction WAL records](BENCHMARKING-cache.md#smaller-transaction-wal-records)
+    brought that read peak to 2.63× with the same cache occupancy.
+    All 54 pairs passed growth and 26 passed CPU. Trace repeated
+    index page reads, validation and home writes on shuffled loads.
+    Setup CPU still reached 8.55× C. Both million-row varchar runs
+    passed growth, but growth rose from 1.39× to 2.11–2.23×.
+    Separate setup and read peaks at this scale. Three of twenty
+    CPU pairs missed the target, all on absent keys.
+    [Backend transaction state and decimal wire output](BENCHMARKING-cache.md#backend-transaction-state-and-decimal-wire-output)
+    brought the 100,000-row CPU pass count to 42 of 54. Ordered
+    int8 and multibyte varchar each missed four pairs. Nine of
+    ten million-row CPU pairs passed. Signed payload holdouts
+    passed CPU in 11 of 18 pairs. Growth passed throughout, but
+    million-row Lisp RSS peaked at 489 MiB. Keep setup separate
+    when profiling the remaining 3.30–8.45× insert CPU ratios.
+    [Batch uniqueness checks for unordered inserts](BENCHMARKING-cache.md#batch-uniqueness-checks-for-unordered-inserts)
+    cut shuffled insert allocation by 27–31%. Setup still took
+    3.36–6.44× C CPU. All 82 read pairs met RSS growth. CPU passed
+    in 42/54 small pairs, 10/10 million-row pairs and 15/18 signed
+    holdouts. Repeat shuffled integer reads and UUID hits returning
+    int2. Profile commit and page I/O separately on large inserts,
+    where a 13% allocation reduction saved only 2% CPU.
+    [Transaction WAL page maps and XID lists](BENCHMARKING-cache.md#transaction-wal-page-maps-and-xid-lists)
+    reduced shuffled allocation by 1.9–2.6% without a consistent
+    CPU improvement. Setup took 3.43–5.76× C and the new eight-table
+    write holdouts took 4.45×. Keep those holdouts for commit work.
+    The read sweep passed CPU in 42/54 small, 10/10 million-row
+    and 15/18 signed pairs. All 82 passed growth. Compare repeated
+    UUID and text probes against integer controls. The failing key
+    types changed between runs.
+    [Terminal projection on indexed reads](BENCHMARKING-cache.md#terminal-projection-on-indexed-reads)
+    saved 60–267 bytes per hit and 144–232 per miss in pipelined
+    reads. Serial CPU passed 37/54 small and 10/10 million-row pairs.
+    Signed holdouts passed 7/18, then 17/18 on repeat. All passed
+    RSS growth. Profile depth-one protocol and executor CPU separately
+    and alternate baseline and candidate runs to control for drift.
+    [Small protocol frames and normalized setting text](BENCHMARKING-cache.md#small-protocol-frames-and-normalized-setting-text)
+    saved 154–167 bytes per serial read. CPU passed 29/54 small
+    and 10/10 million-row pairs. Alternating signed holdouts passed
+    25/36 on the baseline and 21/36 with the change. All passed
+    growth. Inspect cached plan dependency checks at Bind and
+    transaction-end portal cleanup, which remain visible on misses.
+    [Backend protocol state and empty owner cleanup](BENCHMARKING-cache.md#backend-protocol-state-and-empty-owner-cleanup)
+    cut 50,000 empty cleanups from 69 to 2.9 ms with a peer holding
+    1,024 portals. CPU passed 48/54 small, 10/10 million-row and
+    28/36 signed pairs. All passed growth. UUID, text and shuffled
+    int8 still missed individual CPU pairs. Profile Bind registration
+    and catalog revalidation separately before changing either.
+    [Catalog expression comparison at Bind](BENCHMARKING-cache.md#catalog-expression-comparison-at-bind)
+    saved 6.5 KiB per read with 16 expression defaults. Serial CPU
+    passed 38/54 small, 10/10 million-row, 31/36 signed and 13/36
+    wide or constrained pairs. All passed growth. The
+    [same-server comparison](BENCHMARKING-cache.md#same-server-comparison-of-expression-defaults)
+    isolated a 5.8–10.7% CPU saving with defaults despite the loss
+    of paired passes across fresh servers.
+    [Byte searches](BENCHMARKING-cache.md#simple-query-terminators-and-index-octet-scans)
+    cut ordered varchar setup CPU 25% and shuffled varchar 9.4%.
+    CPU passed 41/54 small, 10/10 million-row and 19/36 signed
+    pairs. All passed growth. Isolate the signed int8 slowdown and
+    trace shuffled relation and WAL traffic separately. Shuffled
+    setup still took 4.09–5.54× C CPU.
+    [Reusing unique probe leaves](BENCHMARKING-writes.md#reusing-leaves-from-batch-uniqueness-checks)
+    cut shuffled setup CPU 2–5% on int8, UUID and varchar. Shuffled
+    int4 was flat. The three-index holdout improved 4.5% and still
+    took 5.07–5.35× C CPU. Reads passed 44/54 small, 10/10 million-row
+    and 36/36 signed CPU pairs. All passed growth. Investigate how
+    to reduce repeated index page writes and full WAL images across
+    commits while preserving crash recovery and physical replay.
+    [Reusing clean pages](BENCHMARKING-writes.md#reusing-clean-pages-for-owned-reads)
+    cut shuffled setup CPU 3.3–7.3% across four key types. The mixed
+    holdout stayed near 5.4× C. Setup passed 5/18 CPU pairs, serial
+    reads 30/54 small, 12/20 million-row and 19/36 signed pairs.
+    All passed growth. Isolate signed int8 read cost with comparable
+    cache occupancy, and track the million-row peak (466–502 MiB).
+    WAL and home write volume barely changed. Measure those writes
+    independently of cache misses before changing publication.
+    [Signed integer Bind](BENCHMARKING-writes.md#signed-integer-bind-fields)
+    saved 47–48 bytes per int8 read at matched cache occupancy.
+    CPU passed 35/36 signed, 53/54 small and 3/10 million-row pairs.
+    All passed growth. Only 1/9 small setups met the CPU target.
+    Profile million-row hits and misses separately from setup and
+    track WAL volume during loading. Allow 12 GiB of RAM disk space
+    for this fixture (8.19 GiB observed across the mount).
+    [Clean cache tags](BENCHMARKING-writes.md#clean-cache-tags-and-repeated-index-writes)
+    saved 52 bytes per million-row hit and 14 per miss. The final
+    revision passed 10/10 million-row, 43/54 small and 32/36 signed
+    CPU pairs and all growth pairs. Setup still took 4.84× C at 1M.
+    Investigate bounded WAL records for repeated B-tree leaf changes.
+    The loader logged 978,754 full index images for 20,311 blocks.
+    Check split handling, torn-page recovery, replay, shutdown and
+    RSS on unordered keys. Recheck 127-byte text reads (0/6 CPU).
+    [Retaining transaction pages](BENCHMARKING-writes.md#retaining-transaction-pages-during-spills)
+    cut million-row varchar setup CPU 9% and allocation 44%. All 20
+    reads met both targets, but setup still took 4.02–4.22× C CPU
+    and WAL occupied 8.20 GB. Only 2/10 million-row int8 reads met
+    CPU. Shuffled reads passed 29/40 CPU and 24/40 growth pairs.
+    Profile integer cache growth and repeated leaf images separately.
+    [Index iterator state](BENCHMARKING-writes.md#index-iterator-state-and-lease-coverage)
+    saved 158–163 bytes per lookup across five types. Both million-row
+    runs passed all 20 read pairs. Shuffled reads passed 22/30 CPU and
+    18/30 growth pairs. Retest int4 and 127-byte text CPU. Int4 and
+    int8 had already grown 84 and 75 MiB by the end of loading, with
+    only about 17 MiB of clean pages each after warmup. Profile the
+    temporary allocations of large shuffled inserts before changing
+    cache capacity again. All seven setup CPU ratios exceeded 3×.
+    [Shuffled insert page reuse](BENCHMARKING-writes.md#shuffled-insert-page-reuse)
+    cut int4 and int8 setup allocation by 19–20%. All 110 read pairs
+    passed growth (worst 2.964×), up from 81. All 17 setups passed
+    2× growth. CPU passed 84/110 reads, down from 90, and no setups
+    (3.28–5.67×).
+    [Increasing inserts](BENCHMARKING-writes.md#increasing-inserts-on-the-rightmost-leaf)
+    passed both targets on all ten sorted setups. Shuffled loads
+    repeated the same leaf consecutively under 1% of the time and
+    still took 3.75–6.23× C CPU. Profile validation and page copies
+    across nonconsecutive visits under the writer lock. Recheck
+    serial lookup CPU separately (86/120 passed versus 94 before,
+    all 120 passed growth).
+    [Borrowing the cached index root](BENCHMARKING-writes.md#borrowing-the-cached-index-root)
+    saved 5–11% cursor CPU and 2.6% prepared SQL CPU in alternating
+    trials. Literal CPU was flat. At 1M rows int8 passed 3/10 read
+    CPU pairs and varchar 10/10. Across all fresh servers 81/110
+    passed CPU versus 94/110 before. All passed growth. Separate
+    Bind, Execute and client wait costs on one connection across
+    key lengths, including multibyte varchar. Retest int8 misses,
+    literal SQL and shuffled setup on the same CPUs.
+    [CPU placement and shuffled writes](BENCHMARKING-writes.md#prepared-lookup-placement-and-shuffled-writes)
+    showed UUID exceeding 3× on both client placements and at depths
+    1 and 32. Faster UUID decoding alone did not help SQL consistently.
+    Within each index batch 87–94% of writes already targeted distinct
+    blocks. Tripling the dirty-page budget raised allocation in all
+    five cases. Keep 512 pages and separate WAL, spill and home writes
+    by destination before changing how distinct pages are logged.
+    [Grouped transaction writes](BENCHMARKING-writes.md#grouped-transaction-writes)
+    cut shuffled write calls 31–62%. Setup still took 3.82–5.28× C CPU
+    on average by key. Shuffled reads passed 48/60 CPU and 60/60 growth
+    pairs. All 30 million-row reads passed both. At 1M varchar, setup
+    wrote 16.74 GB and took 4.13–6.10× C CPU. Profile the read phase
+    separately to explain why peak growth rose from 326 to 414–416 MiB
+    despite similar setup growth. Measure bytes saved by bounded leaf
+    records against the cost of restoring a damaged home page.
+    [Vectored write allocation and cache warmup](BENCHMARKING-writes.md#vectored-write-allocation-and-cache-warmup)
+    traced the varchar peak to warmup. Keep 112 MiB while investigating
+    collection timing. Removing temporary vector entries cut setup
+    allocation across seven cases. Shuffled setup still took 3.90–5.25×
+    C CPU and million-row varchar took 4.18×. Reads passed 44/50 CPU
+    and 50/50 growth. Repeat shuffled int8 and text hits and misses
+    separately before attributing changes to the writer.
+    [Repeated leaf images](BENCHMARKING-writes.md#repeated-leaf-images-and-write-destinations)
+    accounted for most of the modeled WAL savings. With 32 MiB of
+    references, the million-row varchar estimate fell from 69% to 39%.
+    Test carrying the last full image address and tuple boundary through
+    ordinary inserts. Discard that evidence on splits, rewrites and
+    checkpoint changes. Check replay with a damaged home page and no
+    warm cache before measuring setup and restart costs against C.
+    [WAL address probes](BENCHMARKING-writes.md#locating-leaf-references-in-wal)
+    reconstructed 919,450 of 959,270 million-row leaf images using
+    2 MiB of metadata. Preserve the old LSN before dirty staging clears
+    it and invalidate on every other write to that block. Bind evidence
+    to the dirty version so rollback restores it. The offline decoder
+    passed across a checkpoint. Production recovery still uses full
+    WAL. Keep primary publication independent of WAL rereads and test
+    loss of the reference segment before enabling compact records.
+    [Dirty leaf history](BENCHMARKING-writes.md#preserving-the-leaf-insertion-history)
+    now survives private batch rollback and spills on a 64-byte dirty
+    reference. The saved code supplied 313,084 exact reconstructions
+    across five shuffled setups. Next resolve candidate LSNs only
+    against completed full images for the same key and WAL lineage.
+    Keep the stamped image available for publication while testing
+    compact output and fallback on expired evidence. Shuffled setup
+    still costs 3.97–5.31× C and only 3/12 int8 reads passed CPU.
+    The [leaf codec](BENCHMARKING-writes.md#reconstructing-leaf-inserts-from-completed-wal)
+    matched 313,137 pages from completed full-image batches. Buffer
+    reuse reduced reconstruction allocation from 35.23 to 14.27 GB,
+    but sparse lookups still allocated 2.91 MB each. A
+    [forward index](BENCHMARKING-writes.md#when-to-retain-a-full-leaf-image)
+    removed sparse rescans. Only collect addresses during existing
+    replay. A separate indexing pass lost time. A 16 MiB page cache
+    raised text RSS growth by 25.9 MiB. Check the replay budget first.
+    Trial a full batch every fourth batch containing leaf writes,
+    using only completed full batches as bases. This preserved 55.7%
+    projected WAL savings and 56.1% on the million-row holdout.
+    Keep the primary spool independent of the compact payload and
+    verify both against the exact append. Recheck actual bytes,
+    startup, physical replay and C ratios after enabling emission.
+    [Packed B-tree searches](BENCHMARKING-writes.md#packed-b-tree-page-searches)
+    cut integer search CPU 21–33%. Shuffled reads passed 42/60 CPU
+    and 60/60 growth, up from 34 and 54. Int4 and UUID lost CPU
+    passes. Sorted holdouts passed 13/24 CPU and all 24 at 2× growth.
+    Trace backend wakeup, frame reads and wait-state publication at
+    depth one. Separate the extra read on hits from shared costs
+    on misses. Recheck UUID hits and sorted int4 across run orders.
+    [Frontend frame reuse](BENCHMARKING-writes.md#frontend-frame-buffers-and-wait-state)
+    saved 126–259 bytes per read at depth 32. Shuffled serial CPU
+    passed 48 → 47 of 60 and growth 60 → 54. Int8 growth passed on
+    repeat. Sorted holdouts passed 16/24 CPU and all growth pairs.
+    Bind, Execute and Sync all cost more at depth one. Isolate
+    prepared portal initialization and execution-owner binding costs
+    on hits and misses. Keep serial samples and separate wakeup time
+    from SQL work. Check UUID, int8 and multibyte varchar on repeat.
+    [Owner controls](BENCHMARKING-writes.md#prepared-reader-registration-and-execution-owners)
+    measured under 0.1 µs per empty resume. Retaining reader nodes
+    saved allocations but slowed shuffled int4 hits and text misses
+    in the serial trial. Keep fresh reader registration. Next measure
+    snapshot acquisition and transaction cleanup separately from the
+    time spent waiting for client input.
+    [Deferred cleanup callbacks](BENCHMARKING-writes.md#deferring-cleanup-callbacks-until-a-failure)
+    saved 58–71 bytes per lookup. Shuffled CPU passed 47 → 52 of 60,
+    including an int8 drop from 10 → 7 of 12. Ordered CPU passed
+    20/24 with all misses of the target on UUID. All 84 growth pairs
+    passed. Measured statement start and transaction cleanup were
+    both slower at depth one. Compare absolute CPU at equal scheduling
+    conditions across engines before attributing changes to SQL code.
+    [Quota and scheduling controls](BENCHMARKING-writes.md#quota-lookup-and-client-placement)
+    measured 0.07–0.13 µs for all five lookups combined. Both client
+    placements passed 19/20 CPU pairs. Preserve the existing checks.
+    Keep the six integer width pairs, multibyte
+    keys, external TOAST projection and many-index fixture as holdouts.
+   Use the driver's
+   `--pipeline-depth 32` for diagnosis and its serial default for
+   qualification. Run the pairs separately from compilation and reload.
+2. [x] Investigate P08 integer array containment. Inline comparisons avoided
+   decoding each array. All nine [paired scans](BENCHMARKING-storage.md#paired-storage-workloads)
+   across int4, int8 and nullable int2 met both 3× targets. The worst CPU
+   ratio was 2.97×. Keep this case in the regression sweep.
+3. [x] Qualify P09 ALTER TYPE. Batching, private index builds and reuse of
+   WAL publication buffers brought both conversions and the shuffled holdout
+   within both limits in [24 fresh pairs](BENCHMARKING-storage.md#rewrite-results-after-wal-publication-changes).
+   Worst CPU was 2.93× and worst RSS growth was 2.97×. Keep plan, replay
+   and rollback checks in the regression sweep.
+4. [ ] Measure page copies in real scans and the `wide_left` join alongside
+   the shared page cache work above. The historical join allocated 22.63 MB per
+   query and peaked at 553 MiB. Obtain a matching C baseline before drawing
+   conclusions. Preserve replay and shutdown safety while changing ownership.
+   [Compact replay](BENCHMARKING-joins.md#nested-loop-replay-and-spill-formats)
+   cut cross join CPU from 330.61 to 83.77 ms for five queries, still
+   11.12× C. All 120 original join pairs met the RSS growth target.
+   [Wider frames](BENCHMARKING-joins.md#wider-sequential-replay-frames)
+   fixed the short-first CPU regression, but five of 180 pairs exceeded
+   the growth limit. Check repeated wide-row allocations, late wide rows
+   and text fallback. Keep both row orders as holdouts.
+   [Compact window replay](BENCHMARKING-joins.md#compact-replay-for-window-aggregates)
+   cut integer window sum CPU from 55.14 to 12.05 ms for three queries,
+   still 6.29× C. All 120 window pairs met the RSS growth target.
+   Profile transition, key and projection costs on the resident and
+   spilling variants. Profile row binding and aggregation on the
+   memory-resident cross join (9.65× C). Check why
+   C preferred a hash right join on the indexed left join.
+    [Scalar aggregate input binding](BENCHMARKING-joins.md#binding-scalar-aggregate-arguments)
+    cut cross join CPU 31–34% across int4, int8 and nullable int2.
+    All 48 join pairs passed 2× growth, none passed 3× CPU. The wide
+    left join still allocates 17.33 MB per query and cost 1.2% more
+    CPU. Isolate join qualification and replay copying next. Preserve
+    row ownership, origin tracking, interrupt checks and spill bounds.
+    Track the pre-existing planning-time overflow difference for a
+    constant FILTER input and SQL PREPARE syntax separately.
+    [Join qualification and replay](BENCHMARKING-joins.md#nested-loop-qualification-and-replay-ownership)
+    reduced int4 cross join CPU by 35–43% and the larger spilling
+    int8 holdout by 20%. All 63 pairs passed 3× RSS growth. Only
+    the six Unicode pairs passed 3× CPU. The resident int4 case
+    still takes 4.41× C CPU and the spilling holdout takes 6.07×.
+    Profile aggregate transition dispatch and joined row construction.
+    Investigate wide hash join allocation separately (17.33 MB/query).
+    [Binding scalar transitions](BENCHMARKING-joins.md#binding-scalar-aggregate-transitions)
+    cut another 22–28% from int4, int8 and nullable int2 cross join CPU.
+    All 63 growth pairs passed 3×. Only 10 CPU pairs passed, including
+    four of six inequality joins. The int4 cases still cost 3.23–3.34×
+    C and the larger spilling int8 case costs 5.51×. Check consecutive
+    interrupt polls and joined row construction before changing either.
+    [Reusing nested-loop rows](BENCHMARKING-joins.md#reusing-nested-loop-rows-for-scalar-aggregates)
+    cut cross join allocation about 93%. All 96 RSS pairs passed 3×,
+    as did 18 CPU pairs. The inequality left join now passed all six
+    CPU pairs. Filtered int4, int8 and varchar aggregate workloads
+    saved 28–35% CPU but still cost 4.91–6.50× C and allocate over
+    3 MB/query. Profile replay decoding and retained text. Check the
+    int8 and nullable int2 CPU increases of 1% and 3.5% and the 7.1%
+    Unicode-first increase on independent repeats.
+    [Replay borrowing and compact frame sizing](BENCHMARKING-joins.md#borrowing-replay-values-and-sizing-compact-frames)
+    cut filtered allocation from 3.13 to 0.16–0.18 MB/query. The
+    wide-first Unicode holdout used 62% less CPU. Both wide orders
+    still exceed 6× C. All 126 RSS pairs passed 3×. CPU passes rose
+    from 17 to 38. Both int4 cross joins are still near 3.09× and
+    filtered integer joins near 4×. Profile LATERAL, parameterized
+    index probes and the Unicode IS NOT NULL filter after CPU rose
+    8.1%, 4.9% and 9.7% respectively.
+    [Reusing B-tree pages](BENCHMARKING-joins.md#reusing-b-tree-pages-during-equality-rescans)
+    saved 24% on parameterized joins and 17% on LATERAL. All seven
+    indexed cases improved but remain at 3.64–5.43× C. All 114 RSS
+    pairs passed 3× and 30 CPU pairs passed. Investigate repeated
+    iterator construction, key comparisons and heap reads. The new
+    86-row LATERAL holdout costs 36.24× C. Compare PostgreSQL Memoize
+    for repeated parameters, including incomplete and oversized results.
+    Prepared point CPU passes at depth 32 fell from 33 to 17 of 60,
+    especially UUID and text, despite small same-server changes.
+    Repeat with separate CPU placement. All 60 RSS pairs passed 2×.
+    [Separate client and server CPUs](BENCHMARKING-joins.md#sharing-one-iterator-for-tid-and-heap-reads)
+    gave 25 → 29 CPU passes with page reuse. Sharing one iterator
+    then saved 70–91 bytes per prepared read and 63–70 kB per indexed
+    join. All 168 growth pairs passed 2×. CPU passed 48/60 serial,
+    20/60 pipelined and 0/48 join pairs. Both lookup pass counts fell.
+    Profile serial int4 and text and count mutex acquisitions across
+    portal setup, snapshot handling and cleanup. The same-server swaps
+    show a small serial CPU increase even with lower allocation.
+    [Backend-local replacements](BENCHMARKING-joins.md#backend-local-relation-replacements)
+    removed six mutex acquisitions per int4 hit. Serial CPU passes rose
+    from 50 to 55 of 60 and pipelined passes fell from 31 to 30. Check
+    pipelined int4 and serial text regressions. All 168 growth pairs met
+    2× and all 48 join CPU pairs still missed 3×. C Memoize estimated
+    107 keys for 864 outer rows on the 38.76× LATERAL case. Measure
+    repeated and distinct keys, volatile expressions and eviction under
+    work_mem before enabling reuse of completed inner results.
+    [Reusing completed parameterized scans](BENCHMARKING-joins.md#reusing-completed-parameterized-scans)
+    cut tiny LATERAL CPU from 13.308 to 0.945 ms (2.73× C, four of
+    six pairs passing). Repeated indexed probes saved 56–63% across
+    int4, bigint, UUID and varchar. All 144 growth pairs met 2× and
+    only 27 CPU pairs met 3×. Investigate the 25.36× Unicode text
+    case, including UTF-8 comparison and retained key sizes. Reduce
+    cache setup and probe overhead for mostly distinct indexed keys.
+    Six of seven original indexed controls regressed by up to 7.2%.
+    [Validated UTF-8 heap spans](BENCHMARKING-joins.md#comparing-validated-utf-8-heap-spans)
+    cut repeated Unicode text from 13.167 to 4.476 ms (8.11× C)
+    and repeated varchar from 2.121 to 1.488 ms (3.51×). All 12
+    standalone scans improved, but none met 3×. Across 28 controls
+    CPU passed 23/168 pairs, down from 25, and all growth pairs met
+    2×. Investigate long shared prefixes, retained multibyte keys and
+    the 5.4% slowdown on indexed UUID repeats.
+    [Packed join keys and longer text comparisons](BENCHMARKING-joins.md#packed-join-keys-and-longer-text-comparisons)
+    brought CJK repeats to 2.281 ms (4.29× C) with 756/864 cache
+    hits. Latin and mixed repeats improved on both access paths.
+    All 240 growth ratios met 2×. CPU passed 29/240, down from 32.
+    Reduce outer text decoding and indexed probe overhead. Include
+    supplementary characters (7.61× indexed), early differences and
+    mostly distinct keys when checking the next change.
+    [Scalar LATERAL replay and indexed admission](BENCHMARKING-joins.md#scalar-lateral-replay-and-indexed-admission)
+    cut indexed repeat CPU by 27–39% for int4, bigint, UUID and
+    varchar. Median ratios are still 3.07–3.47×. Of 216 join pairs,
+    31 met 3× CPU and all met 2× growth. Keep the late hot-key
+    holdouts to catch premature cache exhaustion. Check clustered
+    varchar (+5.1%) and LATERAL index (+3.1%) alongside repeated
+    keys, short UTF-8 decoding and aggregate costs.
+    [Binding index rescans](BENCHMARKING-joins.md#binding-index-rescans-for-parameterized-joins)
+    raised join CPU passes from 23 to 66 of 132. Indexed repeats
+    passed 22/24. LATERAL fell to 3.40× and direct parameterized
+    scans to 4.26× C. Profile B-tree lower bounds and heap reads.
+    Pipelined point CPU passes fell from 69 to 41 of 120. Check
+    text and UUID hits in fresh servers and isolate client scheduling
+    from backend work. All 252 growth pairs met 2×.
+    Reusing B-tree match offsets and transferring TID ownership saved
+    14–17 bytes per prepared hit and 32.6 kB per duplicate join.
+    Same-server swaps showed mixed CPU changes. Fresh-server CPU passes
+    stayed at 56/96 for joins and fell from 38 to 14/60 for point reads.
+    All 156 growth pairs met 2×. Trace the repeated page header reads
+    and execution owner setup before changing further scan state.
+    Prepared terminal index projections now reuse their validated layout.
+    Direct toggles saved 1.16–5.71% CPU. Pipeline CPU passes improved
+    from 18 to 33/60, serial controls fell from 47 to 43/60, and joins
+    fell from 55 to 46/96. All 216 growth pairs met 2×. Focus next on
+    int4 and UUID serial hits, pipeline misses and nonrepeating join
+    probes. Track both engines' CPU alongside pass counts.
+    Backend query generations saved 44–51 bytes per prepared lookup.
+    Pipeline CPU passes stayed at 33/60, serial fell from 55 to 49/60
+    and joins rose from 53 to 55/96. All 216 growth pairs met 2×.
+    Profile nonrepeating parameterized probes (4.54×) and LATERAL
+    probes (3.45×) alongside pipelined integer misses.
+    Reusing B-tree page counts and declaring the comparison range
+    raised pipeline passes from 30 to 43/60 and serial from 49 to
+    56/60. Joins fell from 53 to 47/96 despite same-server gains of
+    2.13–6.93% across seven indexed joins. All 216 growth pairs met
+    2×. Check the per-page visibility reader allocation on scattered
+    probes and retain clustered and duplicate runs as controls.
+    Lazy heap visibility state saved 60–68 bytes per hit and about
+    35 kB per direct or LATERAL join. CPU passes stayed at 133/216
+    and all growth pairs met 2×. All nine fixed-width spill types
+    used 7.4–14.2% less CPU. All 54 met 2× CPU and 3× growth, with
+    51 meeting 2× growth. Investigate the 18–36 kB per-join allocation
+    increase in fixed-width batches and the remaining TID iterator
+    setup cost on direct (4.43×) and LATERAL (3.44×) probes.
+    [Inlining the visibility constructor](BENCHMARKING-joins.md#stack-allocation-for-fixed-width-visibility-state)
+    removed 32 bytes per page and saved 19–42 kB per fixed-width
+    spill join. All 54 pairs met 2× CPU and 3× growth. Pipelined
+    points passed 41/60 CPU pairs and the eight original join cases
+    passed 20/48. Direct and LATERAL probes remain at 4.25× and 3.28×.
+    [Reusing closed index probes](BENCHMARKING-joins.md#reusing-closed-index-probes-within-a-join)
+    cut direct and LATERAL allocation by 53% and 56%. CPU still measured
+    3.92× and 3.10×. Across joins and point reads, 171/216 pairs met 3×
+    CPU and all met 2× growth. Profile parameter evaluation and key
+    encoding on each rescan. Recover the extra 30–36 bytes per ordinary
+    point lookup and recheck repeated text and UUID joins.
+    [Binding keys and sharing terminal transaction statuses](BENCHMARKING-joins.md#runtime-keys-and-transaction-status-across-index-probes)
+    brought LATERAL to 2.55× (6/6) and direct to 3.43× (0/6).
+    Indexed smallint, bigint, clustered and scattered varchar and duplicate
+    holdouts passed 30/30. All 216 growth pairs met 2×. CPU passed 147/216,
+    including only 69/120 point reads. Investigate B-tree lower-bound
+    search (9.5–16.8% of indexed samples), int4 misses and text reads.
+    Repeated text remains at 4.31× and UUID at 2.98× with three misses.
+    [Reusing the inner row](BENCHMARKING-joins.md#reusing-the-inner-row-across-index-probes)
+    saved 18–100 kB per indexed join and 22–97 kB on irregular keys.
+    Discarded search hints after independent tests. Direct joins remain
+    at 3.26×, LATERAL at 2.62×. CPU passed 132/216 and RSS growth met
+    2× on all pairs. Isolate point-read overhead, especially the serial
+    pass-count drop from 56 to 32/60 and pipelined UUID hits at 3.55×.
+    [Binding prepared equality keys](BENCHMARKING-joins.md#prepared-equality-keys-across-portal-executions)
+    saved 11–22 bytes per read. CPU passed 158/216 pairs, including
+    29/60 pipelined and 51/60 serial. All met 2× growth. Pipelined UUID
+    passed 12/12 but bigint passed 0/12 and text 1/12. Profile shared
+    Bind and Execute costs on misses, which still take 3.31× for bigint
+    and 3.71× for text without a heap fetch. Direct joins remain at 3.31×
+    and repeated text joins at 4.16×.
+    [Direct B-tree text encoding](BENCHMARKING-joins.md#encoding-text-directly-into-single-column-b-tree-keys)
+    saved 102–145 bytes per lookup. CPU passed 171/216, including all
+    60 serial pairs but only 37/60 pipelined. All growth pairs met 2×.
+    Direct joins still take 3.56×. Repeated text takes 4.31× with one
+    memo miss per distinct key. Investigate short UTF-8 decoding (19.8%
+    inclusive) with mixed scripts, ASCII and UUID controls. Recheck
+    pipelined varchar, which passed 6/12 despite medians below 3×.
+    [Reusing validated prefixes](BENCHMARKING-joins.md#reusing-validated-utf-8-prefixes-in-sequential-scans)
+    cut shared-prefix CPU by 6–14% in one process. Early differences
+    cost 2.3% more. CPU held at 170/216 in the regular set, and the
+    extra text and UUID set passed 10/48. All met 2× RSS growth.
+    Supplementary text is still at 6.79×. Measure memo admission under
+    pressure and the cost of retaining wide keys. Direct joins remain
+    at 3.34× and serial text misses at 3.63×.
+    [Shared memo prefixes](BENCHMARKING-joins.md#sharing-long-text-prefixes-in-join-memo-keys)
+    reduced supplementary misses from 282 to 108 and halved CPU in
+    the same server. Fresh CPU pairs passed 171/216 regular, 11/48
+    text and UUID, and 6/48 wide. All met 3× RSS growth. Profile
+    early differences (9.94×), unrelated keys and multiple prefixes
+    before extending the encoding. Recheck pipelined int4 and int8
+    misses (3.34× and 3.43×) independently of join memoization.
+    [Sharing both ends](BENCHMARKING-joins.md#sharing-both-ends-of-join-memo-keys)
+    cut early and interior edit CPU by 47–50%. Early edits still took
+    5.09× and random repeats 10.10×. Join CPU passes fell from 104 to
+    102/240 with all 240 meeting 3× growth. Profile wide-key decoding
+    and capacity for unrelated values. For pipelined points, measure
+    mutex trips by frame and preserve the ReadyForQuery flush.
+    [Publishing on first admission](BENCHMARKING-portals.md#publishing-a-query-on-the-first-admission-attempt)
+    removed three lock acquisitions per prepared read. Isolated Sync
+    fell from 293 to 274 ns. Warm CPU pairs rose from 162 to 166/216
+    overall but pipeline passes fell from 43 to 32/60. All 216 met 2×
+    growth. Profile Bind and Execute separately for fixed-width keys.
+    Pipelined int4 and int8 misses passed 0/12. Compare against UUID,
+    varchar and text, including the serial mixed-script holdout.
+    [Reusing the reader list at Bind](BENCHMARKING-probes.md#reusing-the-reader-list-at-bind)
+    saved 62–65 bytes per fixed-width or varchar read and 272–273
+    for text. CPU passes fell from 178 to 171/216, all seven losses
+    on serial reads. All 216 met 2× growth. Serial int8 hits reached
+    3.08× despite a small same-server improvement. Measure per-row
+    Execute overhead on hits, including heap fetch, projection and
+    wire encoding. Preserve UUID and mixed-script controls.
+    [Reusing the first portal row buffer](BENCHMARKING-probes.md#reusing-the-first-portal-row-buffer)
+    saved 239–242 bytes per hit. CPU passes rose from 163 to 169/216
+    and from 18 to 22/60 on the two-column holdout. All met 2× RSS
+    growth. Profile work shared by hits and misses before projection.
+    Two-column int4 and int8 misses still take 3.18× and 3.32× CPU.
+    Retain the small composite batch and large single-row render probes.
+    [Dispatching validated extended frames](BENCHMARKING-probes.md#dispatching-validated-extended-frames)
+    saved 143–146 bytes per hit or miss. CPU passes rose from 168 to
+    183/216 but fell from 26 to 20/60 on the two-column holdout.
+    All 276 met 2× growth. Compare statement snapshot acquisition and
+    owner cleanup on both projections. Preserve reader registration,
+    dependency checks, cancellation and reload admission.
+    [Checking wraparound once at snapshot capture](BENCHMARKING-probes.md#checking-wraparound-once-at-snapshot-capture)
+    cut isolated snapshot CPU from 465 to 375 ns and saved 63–66 bytes
+    per read. Warm CPU passes rose from 162 to 163/216 and from 19 to
+    31/60 on the two-column holdout. All 276 met 2× growth. All 33
+    array, rewrite and catalog pairs passed both 3× limits on tmpfs.
+    Profile repeated text joins (3.62×) and parameterized index joins
+    (3.39×) alongside two-column int8 hits and misses (3.31× / 3.35×).
+    [Repeated LATERAL equality probes](BENCHMARKING-probes.md#repeated-lateral-equality-probes)
+    raised CPU passes from 108 to 169/192 across four join suites.
+    All 192 met 3× growth. Profile unique emoji keys (4.33×), the
+    direct parameterized join (3.33×) and remaining UUID outliers.
+    Recheck two-column int8 hits and misses (3.46× / 3.59×) with
+    unchanged point plans. Only 20/60 two-column pairs met 3× CPU.
+    [Reusing a prepared reader for multiple columns](BENCHMARKING-probes.md#reusing-a-prepared-reader-for-multiple-columns)
+    saved 143–146 bytes per miss and 175–256 per hit. CPU passes
+    rose from 32 to 36/60 on two columns and 56 to 58/60 on the
+    reordered three-column holdout. All 336 pairs met 2× growth.
+    Trace shared Bind and Execute costs for int8 and UUID, including
+    GETF calls and mutex acquisition. Keep Sync flush boundaries.
+    Two-column int8 hits and misses reached 3.26× and 3.32×.
+    The direct parameterized join still takes 3.40×.
+    [Reporting settings after changes](BENCHMARKING-probes.md#reporting-settings-after-changes)
+    cut same-server CPU by 0.9–3.6%. CPU passes rose from 274 to
+    293/336. All met 2× growth. Serial and three-column controls lost
+    two and one passes respectively. Trace B-tree metadata and page
+    acquisition on int8 misses (3.15× payload, 3.08× two columns)
+    and the direct parameterized join (3.38×). Preserve page identity,
+    writer ordering and cancellation across suspension.
+    [Closed equality probes](BENCHMARKING-probes.md#reuse-closed-equality-probes)
+    saved 128–134 kB per full indexed join. The direct join reached
+    3.24× and missed all six pairs. CPU passes rose from 288 to
+    296/336 with all growth ratios within 2×. Depth-32 payload reads
+    lost six passes. Separate int8 process variation from probe cost
+    by interleaving fresh servers in both orders and profiling slow
+    and fast runs separately.
+    [Private root validation](BENCHMARKING-probes.md#checking-a-private-b-tree-root-once-per-lease)
+    cut same-server join CPU by 3.1–6.8%. Direct joins reached 3.08×
+    with one of six CPU passes. C's hash right join beat its indexed
+    loop for one match per key and lost with three. Compare Lisp
+    alternatives across both distributions before changing costs.
+    Interleaved warm int8 misses still failed three of eight CPU pairs.
+    Track per-connection segments and kernel CPU alongside the next
+    profile of Bind, Execute and Sync. Keep the two- and three-column
+    controls, which lost eight and five passes respectively.
+    [Packed equality TIDs](BENCHMARKING-probes.md#packed-tids-for-equality-scans)
+    saved 30–33 bytes per point hit and 17–33 kB per full indexed
+    join. The Lisp hash alternative lost with both one and three
+    matches per key, even at 4 MiB. Keep the current indexed plan.
+    CPU passes fell from 308 to 302/336 with all growth within 2×.
+    All 33 storage pairs passed both limits. Profile heap page
+    acquisition on direct joins (3.21×) and the per-frame cost of
+    pipelined int8 misses (3.25× payload and 3.05× two columns).
+    [Indexed join memo admission](BENCHMARKING-probes.md#indexed-join-memo-admission)
+    saved 18 kB per direct join and 5.8–6.6% CPU on strided integer
+    holdouts. Only 88/96 established and 19/48 additional join pairs
+    met 3× CPU. All met 2× growth. Compare a bounded ordered scan
+    with C's merge right join on dense keys (4.71×). Profile repeated
+    varchar (3.17×) separately. Keep the strided, dense, mixed and
+    repeated probes in subsequent join measurements.
+    [Private runtime keys](BENCHMARKING-probes.md#private-runtime-keys-for-index-rescans)
+    saved 25–28 kB on direct and strided joins and 133 kB on long
+    varchar scans. 335/384 CPU pairs and all RSS growth pairs passed.
+    Direct probes passed 6/6, dense and strided joins 0/24. Investigate
+    ordered scans for dense keys, repeated varchar hashing and the
+    two-column int8 protocol path. Storage passed 33/33 on both metrics.
+    [String hashing for join memoization](BENCHMARKING-probes.md#string-hashing-for-join-memoization)
+    cut repeated ASCII join CPU by 5–8% for contiguous varying digits.
+    138/192 warmed join pairs passed CPU and all passed growth. Keep
+    the eight extra string holdouts. Greek padding still costs 6.51×
+    C with 331/864 hits at 64 KiB versus 651 at 128 KiB.
+    [Sharing wide text in memoized join rows](BENCHMARKING-probes.md#sharing-wide-text-in-memoized-join-rows)
+    raised 64 KiB hits to 610/864 and cut Greek CPU by 30% to 4.35× C.
+    Fresh join pairs passed 133/192 CPU and 192/192 growth.
+    [Sharing both ends of a wide memo key](BENCHMARKING-probes.md#sharing-both-ends-of-a-wide-memo-key)
+    closed the cache hit gap (652 at 64 KiB, 651 at 128 KiB). Six new
+    Unicode cases improved 6–9.5% in alternating trials. All eight new
+    cases still missed CPU. Original CPU passes fell from 135 to 119/192
+    in fresh pairs. All 240 passed growth.
+    [Borrowed text for scalar index joins](BENCHMARKING-probes.md#borrowed-text-for-scalar-index-joins)
+    cut Greek allocation 42% and CPU from 4.19× to 3.92× C. All eight
+    wide controls improved in alternating trials. Overall 132/240 CPU
+    and 240/240 growth pairs passed. Investigate sharing encoded input
+    across hashing and index probes. Keep both Unicode sets and check
+    dense integers (4.53×), ASCII end digits and distinct varchar probes.
+    [Predicting the first equal leaf slot](BENCHMARKING-probes.md#predicting-the-first-equal-leaf-slot)
+    cut dense int4 CPU 8.4% and parameterized and LATERAL CPU 6% each.
+    The original eight cases passed 48/48 CPU. Overall 132/288 passed
+    CPU and 288/288 passed growth. Keep the eight new ordered and
+    shuffled controls. Profile page acquisition and visibility on random
+    int2 (6.18×) and ordered UUID (5.69×) alongside dense int4 (4.61×).
+    [Reusing a heap page across index probes](BENCHMARKING-probes.md#reusing-a-heap-page-across-index-probes)
+    cut dense int4 CPU 18.5% and ordered UUID CPU 14.7%. CPU passes
+    rose from 136 to 140 of 288 in the paired rerun. All 288 passed
+    growth. Address scattered reads (random int2 5.94×, zigzag int4
+    5.65×) and wide text (+0.5–3.3% CPU and about 8 KiB per query).
+    [Sharing fixed heap readers](BENCHMARKING-probes.md#sharing-fixed-heap-readers)
+    cut int2 CPU 9.9–12.3%. Later page admission saved about 8 KiB on
+    seven wide-text cases. With eight new scalar holdouts, 156/336 CPU
+    and 336/336 growth pairs passed. Keep the payload checks (2/48 CPU)
+    and profile scattered page acquisition and lower bounds on random
+    int2 (5.38×) and zigzag int4 (5.24×).
+    [Checking a predicted leaf before descent](BENCHMARKING-probes.md#checking-a-predicted-leaf-before-descent)
+    cut ordered varchar CPU 27%, UUID 12.7% and scalar payloads 7.5–10.8%.
+    CPU passes rose from 149 to 168 of 336. All growth pairs passed.
+    Target missed probes next. The eight ASCII cases regressed 1–3.1%
+    and scattered int2 still spent 18.5% of samples acquiring pages and
+    9.2% finding the lower bound. Keep the scalar holdouts (1/48 CPU).
+    [Admitting repeated probes and replaying UUIDs](BENCHMARKING-probes.md#admitting-repeated-probes-and-replaying-uuids)
+    cut shuffled UUID CPU 56% and wide-text CPU 6.8–10.6%. With 16
+    additional distribution and UUID controls, CPU passes rose from
+    192 to 213 of 432. All 432 passed growth. Focus on scattered
+    misses and unused fills. Twice-only UUID keys still cost 6.59×
+    C CPU and added 8,316 bytes/query. Keep the hot and late repeats.
+5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
+   now reuses evicted payloads and bounds memory for constrained varchar.
+   Profile nested varchar counts, including filter evaluation and view
+   planning. Profile the ordered varchar join alongside its shuffled
+   holdout and repeat all three suites together.
+
+### Common performance acceptance and regression coverage
+
+- [ ] Compare paired runs against C PostgreSQL with CPU at most 3× C and
+  record elapsed time. Track ready RSS, peak RSS and growth from ready to peak,
+  with growth at most 3× C and a stretch goal of 2× C. Retain the explicit
+  legacy peak RSS targets above. Report allocation per row or operation
+  separately, along with GC CPU and spill behavior.
+- [ ] Validate results and plans. Pin CPUs, use fresh servers and include
+  holdouts. Use the ready-memory readings now available in the
+  [view](t/view-performance.py) and [foreign key](t/foreign-key-performance.py)
+  harnesses alongside routine, client and vacuum workloads.
+- [ ] Run [workload memory](t/workload-memory.py) including concurrent and
+  composite cases, P01 diagnostics, P03 ranges, P04 external expression
+  indexes, P05 wide and skewed joins and spill, P07 catalogs with a C baseline,
+  P08 and P09 workloads, P10 foreign key work and holdouts, and P11 primary,
+  ordered and shuffled sweeps. See the [benchmarking guide](BENCHMARKING.md)
+  for workload details and commands.

@@ -1,0 +1,914 @@
+# Query diagnostics, range scans, expression indexes and hash joins
+
+[Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
+
+## Shared page cache
+
+Compare resident dirty hits, spilled dirty reads, warm clean hits, and large
+streaming scans separately. Measure copies, physical reads, allocation,
+retained page versions, WAL-lock wait and writer latency.
+
+A local SBCL microbenchmark compared the existing owned buffer API with
+scoped reads over the same relation. The warm working set was 32 pages and
+the streaming working set was 2,048 pages. The clean cache held 512 pages.
+The warm clean and resident dirty samples returned the shared vector on
+every scoped read. The suspended scan test separately verifies retirement
+and release of old page versions.
+
+| Workload | Reads | Physical reads, owned → scoped | Bytes allocated per read, owned → scoped |
+| --- | ---: | ---: | ---: |
+| Warm clean | 64,000 | 64,000 → 0 | 16,495 → 96 |
+| Streaming clean | 16,384 | 16,384 → 16,352 | 16,493 → 8,339 |
+| Resident dirty | 16,000 | 0 → 0 | 8,256 → 49 |
+| Spilled dirty | 16,000 | 0 → 0 | 24,767 → 16,560 |
+
+The physical-read column counts relation reads. Each spilled dirty read
+still reads its WAL scratch slot. In a separate run with two clean readers
+and one staging writer, mean WAL mutex wait per acquisition fell from
+6.88 to 0.90 microseconds for readers and from 7.71 to 2.13 microseconds for
+the writer. Writer median staging latency was 2 microseconds in both
+samples, and the 95th percentile fell from 53 to 23 microseconds.
+
+## Query observability
+
+### P01 — Statement statistics
+
+Initial memory comparison used SBCL 2.6.10.334-ab0880140 and
+`t/workload-memory.py --rows 2048 --repeat 3 --runs 3 --case point_reads --case scan --case sort --case mixed`,
+once with `--statement-statistics` and once without it. Medians across fresh
+servers are below. The short-query optimization target is under 5%
+throughput loss with collection enabled.
+
+| Workload | Tracked calls | Allocated bytes off → on | Peak RSS bytes off → on | Post-GC heap bytes off → on |
+| --- | ---: | ---: | ---: | ---: |
+| Indexed point reads | 192 | 12272576 → 12894688 | 114667520 → 115367936 | 47524656 → 47562016 |
+| Aggregate scan | 0 | 4230640 → 4231232 | 106733568 → 106688512 | 47496416 → 47533616 |
+| Sort | 0 | 6218112 → 6218032 | 108695552 → 108695552 | 47520560 → 47550320 |
+| Four-client mixed read/write | 384 | 375916656 → 381088256 | 479100928 → 484274176 | 47846768 → 47853024 |
+
+The initial aggregate scan and sort rows had no identity coverage.
+Point reads took
+68.5 → 75.8 ms per sample and mixed took 1.076 → 1.094 s.
+Fixed-width hashing preserved the version-one query ID. In the REPL,
+hashing a prebuilt point-read shape 10000 times reduced measured
+allocation from 21917424 bytes to zero for that fixnum-valued query ID.
+Five fresh-server point-read samples per mode measured 12272560 bytes
+off and 12471552 bytes on, with 192 calls tracked per enabled sample.
+The enabled allocation premium fell from 622112 to 198992 bytes.
+Median elapsed time was 69.9 → 73.1 ms, about 4.5% lower throughput.
+After adding ordered SELECT fingerprints, the three-sort sample
+tracked all three calls. Across three fresh servers per mode, elapsed
+time was 30.9 → 31.3 ms and allocated bytes were 6217952 → 6207408.
+Peak RSS and post-GC heap each differed by less than 5 KiB in this run.
+After aggregate fingerprints were added, the plain aggregate scan and
+grouped aggregate each tracked all three calls. Median allocation was
+4230480 → 4254784 bytes for the scan and 5938592 → 5939792 bytes for
+the grouped aggregate. Peak RSS differed by less than 80 KiB for each.
+The benchmark also reports process CPU time and client SQL throughput,
+median latency, and p95 latency. CPU time has Linux scheduler-tick
+resolution. Client latency spans each simple-query protocol round trip,
+including transaction commands in the mixed workload. Peak RSS is
+sampled every 5 ms. GC time covers the server workload window, with
+forced heap snapshots outside that window.
+
+A fresh off/on comparison after adding join, builtin, and set-operation
+identities used three fresh servers per mode and the same workload
+sizes as the initial run. Each cell shows the sample median, off → on.
+
+| Workload | Tracked calls | SQL queries/s | Median / p95 latency (ms) | Server CPU (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Indexed point reads | 192 | 2558 → 2695 | 0.374 / 0.577 → 0.360 / 0.459 | 0.04 → 0.04 |
+| Aggregate scan | 3 | 458 → 461 | 2.006 / 2.555 → 2.042 / 2.518 | 0 → 0 |
+| Sort | 3 | 98.9 → 93.4 | 9.997 / 10.510 → 10.660 / 10.880 | 0.01 → 0.01 |
+| Four-client mixed read/write | 384 | 702 → 704 | 4.510 / 16.230 → 4.470 / 16.280 | 0.89 → 0.88 |
+
+| Workload | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| --- | ---: | ---: | ---: |
+| Indexed point reads | 12268192 → 12466560 | 114651136 → 115003392 | 47518976 → 47590160 |
+| Aggregate scan | 4230480 → 4254784 | 106704896 → 106647552 | 47514736 → 47522832 |
+| Sort | 6217952 → 6207424 | 108605440 → 108556288 | 47484640 → 47523424 |
+| Four-client mixed read/write | 380327456 → 378746672 | 483598336 → 482037760 | 47848176 → 47932000 |
+
+All samples reported 0 ms median process GC time. The point-read
+allocation premium was 198368 bytes (1.6%). Sort throughput moved
+in opposite directions across runs of similar size, so the three-query
+samples do not establish a steady-state throughput difference.
+A later warm point-read run after the portal and statistics-store
+fixes measured 46486176 → 47252944 allocated bytes, 149389312 →
+150274048 bytes peak RSS, and 47658752 → 47701600 bytes post-GC
+heap. It used three fresh servers per mode, 2048 rows, and 768
+tracked calls per enabled sample, with planning tracking off.
+The allocation premium was 1.65%. A concurrent unit-suite run
+makes the elapsed-time comparison unsuitable for a throughput claim.
+A separate warm run without the unit suite used four fresh servers
+per mode in alternating two-server groups, with 1024 lookups per
+sample. Median throughput was 2741 → 2597 queries/s (5.3% lower
+with tracking), median client latency 0.351 → 0.372 ms, and p95
+0.454 → 0.488 ms. Allocation was 61872456 → 62937392 bytes (1.7%),
+peak RSS 164784128 → 165941248 bytes, and post-GC heap
+47696136 → 47721968 bytes. This run is slightly above the 5%
+short-query throughput budget.
+In an isolated renderer check with prebuilt point-read tokens,
+writing single-digit placeholders directly reduced median CPU time
+per 100000 renders from 41.4 to 38.3 ms. Allocation stayed near
+32 MB. This measures only the renderer.
+A subsequent alternating off/on run after the renderer change used four
+fresh servers per mode and 1536 warmed lookups per sample. The medians
+were 2861 → 2580 queries/s (9.8% lower with tracking), 0.339 → 0.380 ms
+client latency, 0.428 → 0.461 ms p95, and 0.295 → 0.320 s server CPU.
+Allocation was 92796128 → 94402856 bytes (1.7%), peak RSS was
+195796992 → 197328896 bytes, and post-GC heap was 47693168 → 47689416
+bytes. Each enabled sample counted 1536 calls. Enabled throughput
+ranged from 2058 to 2862 queries/s. The rerun still exceeds the
+throughput budget and does not isolate the cost of the renderer change.
+A separate SB-SPROF CPU run sampled 8000 warmed lookups per mode at
+2 ms intervals. It collected 393 samples with tracking off and 416
+with tracking on. The enabled profile attributed three inclusive
+samples to query fingerprinting, two to representative text, and
+one to the statistics store update. The sample counts do not isolate
+a single hot tracking function. Server CPU time was 1.57 → 1.66 s.
+A follow-up ran four fresh servers per mode with 1536 warmed point
+reads per sample. In disposable servers only, the control REPL
+substituted either the template's representative string or a fixed
+query ID after setup. Both substitutions kept the statement store
+active, and every sample counted 1536 calls with zero evictions.
+Normal tracking, fixed text, and fixed fingerprint used median
+allocations of 94402856, 93930160, and 93746552 bytes. Median
+throughput was 2633, 2723, and 2778 queries/s, and server CPU was
+0.310, 0.315, and 0.305 s. Peak RSS differed by under 0.3 MB and
+post-GC heap by under 18 KB. These substitutions estimate the
+individual costs on a single query shape. They do not qualify a
+general-purpose replacement, and the elapsed-time effect is larger
+than the CPU-clock difference in these short samples.
+Short simple-query messages now defer normalization until a statistics
+entry is missing. The renderer runs outside the shard lock, then
+publication rechecks the key. Extended Parse and simple messages over
+4096 characters render eagerly, bounding how much scanner input a
+deferred renderer can retain. The store retains only bounded strings.
+A Rove fixture checks that a repeat hit skips rendering and that a
+reset during rendering permits publication into the current entry.
+In the first four-sample rerun with 1536 lookups per sample, enabled
+median allocation fell from 94402856 to 94003488 bytes after deferring
+text. Every enabled sample still recorded all calls with zero evictions.
+A second, balanced-order run used four fresh servers per mode and
+2048 lookups per sample. Tracking off → on, median throughput was
+2679 → 2691 queries/s, median latency 0.357 → 0.361 ms, p95
+0.447 → 0.454 ms, and server CPU 0.405 → 0.415 s. Measured
+allocation was 123634896 → 125209416 bytes (1.27%), peak RSS
+226750464 → 228210688 bytes, and post-GC heap 47734712 → 47707840
+bytes. The enabled samples all recorded 2048 calls and zero evictions.
+The median met the 5% throughput budget in this run. Dropping the
+first pair, which contained the slowest disabled sample, yields a
+3.3% throughput loss with tracking enabled.
+To exercise same-entry contention, `t/workload-memory.py --rows 2048
+--repeat 24 --runs 3 --case concurrent_point_reads --warmup` ran the
+same 1536 lookups across four connections. With tracking off → on,
+median throughput was 3747 → 3691 queries/s, client median latency
+0.877 → 0.907 ms, p95 2.049 → 2.039 ms, and server CPU 0.44 s in
+both modes. Allocation was 93177088 → 94836784 bytes, peak RSS
+196460544 → 198004736 bytes, and post-GC heap 47819376 → 47826496
+bytes. The enabled runs recorded all 1536 calls and zero evictions.
+In a separate probe run, a temporary nonblocking attempt counted 18
+failed immediate acquisitions of the statement-update shard mutex
+across 8000 measured and 64 warmup lookups (0.22%). The probe retried
+through the blocking lock path and was omitted from timing samples.
+A warmed 16384-row aggregate scan exercised 32 queries in three
+fresh servers per mode. The serial case used `--case scan --repeat 32`
+and the four-client case used `--case concurrent_scan --repeat 8`.
+Tracking counted 32 calls with zero evictions in every enabled sample.
+The medians below compare tracking off → on. Median process GC time
+was zero throughout.
+
+| Clients | Queries/s | Median / p95 (ms) | Server CPU (s) | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 81.4 → 81.2 | 12.234 / 12.791 → 12.142 / 12.955 | 0.39 → 0.39 | 297240416 → 297305136 | 405155840 → 405200896 | 49483520 → 49452720 |
+| 4 | 269.5 → 282.7 | 13.356 / 18.732 → 13.162 / 13.861 | 0.43 → 0.41 | 297670768 → 297683728 | 405913600 → 405893120 | 49574336 → 49669680 |
+
+Warmed mixed read/write samples used `--rows 4096 --repeat 6 --runs 3
+--warmup` with `--case mixed_serial` (one connection) or
+`--case mixed` (four). Each sample ran 384 transactions with a point
+SELECT and UPDATE in each, plus the transaction commands. Every enabled
+sample recorded 768 calls and zero evictions. The fixture checked the
+selected keys and verified the resulting group sum. The table reports
+medians, tracking off → on.
+
+| Clients | Queries/s | Median / p95 (ms) | Server CPU (s) | GC (ms) | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 393.7 → 390.1 | 2.372 / 5.083 → 2.403 / 5.076 | 2.10 → 2.09 | 2 → 2 | 1454584240 → 1455514736 | 982302720 → 982401024 | 47909936 → 47935728 |
+| 4 | 587.1 → 591.4 | 4.492 / 20.858 → 4.442 / 20.460 | 3.09 → 3.06 | 2 → 3 | 1388598128 → 1387877616 | 965054464 → 965181440 | 48210240 → 48212960 |
+
+A separate enabled serial mixed run hit the 20000-sample cap of
+SB-SPROF's allocation profiler. Among the captured replenishments,
+the direct caller of the allocator was tuple construction in 24.5%,
+heap tuple deformation in 23.9%, and byte-to-string decoding in
+25.0%. The UPDATE candidate heap scan accounted for 86.8% of the
+sampled stacks. The profile covers only part of the run. It identifies
+candidate scanning and tuple decoding as the main opportunities in
+the roughly 1.45 GB allocated by either serial mixed mode.
+Source-free UPDATE and DELETE with a sole integer column equality
+on a table with variable-length columns now screen visible tuples
+before full deformation. The screen uses
+the heap's existing single-column demand to skip unrelated varlena
+decoding. Matching rows still run the normal predicate, and a changed
+target version still runs the concurrent-update recheck. The narrow
+deformation still walks the row and allocates a values vector, so
+the benefit is greatest when many rows with variable-length data fail
+the predicate.
+Repeating the serial mixed benchmark on three fresh servers per mode
+gave the following medians before → after the change.
+
+| Tracking | Queries/s | Server CPU (s) | GC (ms) | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 393.7 → 559.2 | 2.10 → 1.00 | 2 → 0 | 1454584240 → 297242624 | 982302720 → 416665600 | 47909936 → 48029008 |
+| On | 390.1 → 517.3 | 2.09 → 1.11 | 2 → 0 | 1455514736 → 298299824 | 982401024 → 417460224 | 47935728 → 47998304 |
+| Off, four clients | 587.1 → 638.0 | 3.09 → 2.04 | 2 → 0 | 1388598128 → 231306768 | 965054464 → 335204352 | 48210240 → 48195776 |
+| On, four clients | 591.4 → 643.5 | 3.06 → 2.01 | 3 → 0 | 1387877616 → 233101232 | 965181440 → 337272832 | 48212960 → 48201440 |
+
+The four-client rerun used the same fixture and sample count with
+the variable-length-column guard in place. Each enabled sample still
+recorded 768 calls with zero evictions. Rove checks visibility before
+screening and full values on matches. The SQL wire fixture changes
+a matching row's key in another transaction and verifies that the
+blocked UPDATE leaves that newer version alone.
+
+### P02 — Execution and activity diagnostics
+
+A point-read rerun after adding sort metadata used three fresh
+servers per tracking mode and 2048 warmed lookups per sample.
+Tracking off → on, median throughput was 2686 → 2658 queries/s,
+allocation 123649168 → 125196048 bytes, peak RSS 226631680 →
+228241408 bytes, and post-GC heap 47722912 → 47731936 bytes.
+Every enabled sample counted 2048 calls and zero evictions.
+
+The memory benchmark's `--warmup` and `--explain-mode` options run the
+same read-only queries through plain SQL or JSON EXPLAIN ANALYZE. The
+EXPLAIN modes are `rows` (BUFFERS OFF, TIMING OFF), `counters`
+(BUFFERS ON, TIMING OFF), and `timing` (BUFFERS ON, TIMING ON).
+All use statement tracking off and suppress plan estimates. Compare EXPLAIN modes directly to
+see the incremental instrumentation and reporting costs. Plain SQL
+can send more data, particularly when returning the full sorted result.
+
+With `--rows 2048 --repeat 12 --runs 3 --warmup`, the medians below
+compare plain SQL, rows-only EXPLAIN, counters, and counters with timing
+in that order. Each point-read sample ran 768 queries. The other samples
+ran 12 queries each.
+
+| Workload | Queries/s | Client p95 (ms) | Server CPU (s) |
+| --- | --- | --- | --- |
+| Indexed point reads | 2837 / 2332 / 2391 / 2508 | 0.433 / 0.512 / 0.501 / 0.463 | 0.16 / 0.16 / 0.18 / 0.17 |
+| Aggregate scan | 535 / 458 / 490 / 471 | 2.143 / 2.631 / 2.367 / 2.424 | 0.02 / 0.02 / 0.02 / 0.02 |
+| Sort | 102 / 335 / 332 / 319 | 10.464 / 3.346 / 3.444 / 3.350 | 0.04 / 0.03 / 0.04 / 0.03 |
+| Join | 121 / 116 / 117 / 114 | 8.584 / 9.159 / 9.069 / 9.376 | 0.10 / 0.10 / 0.10 / 0.11 |
+
+| Workload | Allocated bytes | Peak RSS bytes |
+| --- | --- | --- |
+| Indexed point reads | 46572512 / 50843552 / 60022560 / 62583296 | 149426176 / 153718784 / 162930688 / 165478400 |
+| Aggregate scan | 14396864 / 14462464 / 14586832 / 14656192 | 117219328 / 117334016 / 117493760 / 117563392 |
+| Sort | 22321280 / 18374448 / 18526464 / 18562432 | 125173760 / 121114624 / 121225216 / 121303040 |
+| Join | 39373616 / 39542352 / 39750064 / 39812144 | 142282752 / 142462976 / 142684160 / 142761984 |
+
+Median post-GC heaps differed by less than 40 KiB across modes for each
+workload. Median process GC time was 0 ms. Counters added 9179008
+allocated bytes over rows-only EXPLAIN for the point-read sample.
+SB-SPROF attributed 16.8% of sampled allocation to JSON plan
+formatting. Writing the seven fixed resource labels as JSON syntax
+reduced the counters sample from 60022560 to 59907248 allocated
+bytes. This recovered 115312 bytes of the measured premium.
+Reserving capacity once for each encoded frontend field and then
+copying it in bulk reduced the same sample to 57464288 allocated
+bytes and 160432128 bytes peak RSS. This recovered another 2442960
+allocated bytes and 2412544 bytes peak RSS. Median elapsed time was
+331 → 330 ms for the two runs after the JSON label change.
+A later warmed 12-sort rerun on the projected-row path measured
+18390144 allocated bytes with rows only, 18488448 with counters, and
+18521024 with timing. Peak RSS ranged from 121262080 to 121372672
+bytes, and post-GC heap from 47592592 to 47656672 bytes. These samples
+used the default work-memory budget and overlapped the unit suite.
+
+The same four-client point-read workload compared the EXPLAIN modes
+with tracking off. Rows only, counters, and node timing respectively
+used 101799968, 116449200, and 121961824 allocated bytes. Peak RSS was
+205160448, 219783168, and 225198080 bytes, and post-GC heap ranged
+from 47755360 to 47797392 bytes with 0 ms median GC time. Throughput
+was 3947, 4118, and 4072 queries/s, median latency was 0.726, 0.669,
+and 0.702 ms, and p95 was 2.106, 2.064, and 2.050 ms. Server CPU
+time was 0.43, 0.42, and 0.44 s. These three samples per mode show
+stepped memory costs with throughput varying across the modes.
+
+The warmed 16384-row scans also ran all three EXPLAIN modes with
+tracking off. Each series is rows only / counters / counters with
+node timing, with 32 queries per sample and three fresh servers per mode.
+Median process GC time was zero in all six cases.
+
+| Clients | Queries/s | Median client latency (ms) | Client p95 (ms) | Server CPU (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 80.0 / 78.0 / 76.6 | 12.442 / 12.766 / 13.021 | 13.113 / 13.284 / 13.769 | 0.39 / 0.40 / 0.40 |
+| 4 | 281.9 / 268.6 / 269.9 | 13.312 / 13.564 / 13.875 | 14.395 / 14.690 / 15.744 | 0.41 / 0.43 / 0.44 |
+
+| Clients | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| ---: | ---: | ---: | ---: |
+| 1 | 297374576 / 297689728 / 297880528 | 405303296 / 405659648 / 405811200 | 49459920 / 49521088 / 49451760 |
+| 4 | 297751664 / 298189360 / 298330304 | 406110208 / 406462464 / 406593536 | 49629472 / 49729072 / 49760608 |
+
+The activity polling benchmark used 30 admitted connections on one
+server, with four clients doing 1024 warmed indexed reads each. The
+poller selected PID, state, wait type, wait name, query ID, and query
+text at a 10 ms interval. A control returned six comparable fields
+from a 30-row table. The regular Python wire client reads type, length,
+and body separately from the socket. With that client, both polling
+queries reduced measured throughput from about 3692 to about 1610
+lookups/s. The buffered rerun received up to 64 KiB at a time and
+parsed complete frames from those bytes. Both polls then ran at the
+target cadence without the large throughput drop.
+
+| Poll source | Lookups/s | Lookup median / p95 (ms) | Poll median / p95 (ms) | Server CPU (s) | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | 6617 | 0.553 / 0.890 | — | 1.24 | 249727392 | 358100992 | 48655536 |
+| Activity | 6494 | 0.575 / 0.927 | 0.725 / 1.053 | 1.29 | 253619504 | 362053632 | 48712800 |
+| Control table | 6402 | 0.581 / 0.939 | 0.746 / 1.172 | 1.29 | 253367856 | 361701376 | 48679888 |
+
+Each mode used three fresh servers in rotated order. Median activity
+and control poll counts were 62 and 63. Every sample tracked exactly
+4096 lookups, and median process GC time was zero in all modes.
+
+The final cross-mode run used the same buffered 30-connection
+workload with activity polling at 100 Hz in every mode. Statement
+collection was disabled, all four workers checked 1024 indexed
+lookups each, and each mode ran on three fresh servers in rotated
+order. Mode medians follow. Rows only, counters, and timing used
+JSON EXPLAIN ANALYZE with COSTS OFF and progressively enabled
+BUFFERS and TIMING.
+
+| Mode | Lookups/s | Lookup median / p95 (ms) | Poll median / p95 (ms) | Server CPU (s) | Allocated bytes | Peak RSS bytes | Post-GC heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain SQL | 6613 | 0.556 / 0.905 | 0.665 / 1.040 | 1.24 | 250443568 | 358772736 | 48744112 |
+| Rows only | 6612 | 0.529 / 0.881 | 0.621 / 1.011 | 1.15 | 273504416 | 382078976 | 48740960 |
+| Counters | 6393 | 0.529 / 0.923 | 0.642 / 0.992 | 1.18 | 313242032 | 421699584 | 48674880 |
+| Counters and timing | 6397 | 0.541 / 0.932 | 0.645 / 0.989 | 1.20 | 327919232 | 436260864 | 48741168 |
+
+Median process GC time was zero in all modes. The three EXPLAIN
+variants all checked the same actual row count and presence of
+the requested fields. A separate disposable-server probe replaced
+the blocking activity mutex acquisition at frontend begin and
+end with one immediate try before falling back to the blocking
+path. With 4096 lookups and 59–62 polls per sample, misses in the
+four modes were 152, 133, 137, and 137, respectively, across
+roughly 8310 acquisitions per mode (1.6–1.8%). These counts
+cover the two frontend activity publication sites and exclude
+timing samples. They do not measure lock hold durations.
+
+## Composite range and ordered B-tree scans
+
+The localhost wire smoke test is `python3 src/lisp/t/btree-range.py`.
+It covers composite bounds, empty results, ordered LIMIT, NULL placement,
+portal suspension, and rebinding. The allocation comparison used three warm
+runs with 16,384 rows and 100 ordered LIMIT queries per run.
+
+```sh
+python3 src/lisp/t/workload-memory.py --case composite_range --case composite_range_seq \
+    --rows 16384 --repeat 100 --runs 3 --warmup
+```
+
+| Path | Allocated bytes | Peak RSS bytes | Median SQL latency |
+| --- | ---: | ---: | ---: |
+| Index with eager leaf decoding | 8,642,240 | 114,536,448 | 0.486 ms |
+| Index with leaf images and on-demand decoding | 7,155,280 | 113,049,600 | 0.451 ms |
+| Sequential reference | 799,807,840 | 909,606,912 | 12.577 ms |
+
+Three warm runs at 131,072 rows with 20 ordered LIMIT queries each measured
+1,841,696 bytes allocated and 0.500 ms median query latency with the index.
+The sequential reference allocated 1,937,763,056 bytes at 89.358 ms median
+latency. Peak RSS was 111,001,600 and 1,004,949,504 bytes respectively.
+
+One warm run at 1,000,000 rows with three ordered LIMIT queries allocated
+353,280 bytes with the index and 2,216,342,848 bytes for the sequential
+reference. Median query latency was 0.680 ms and 676.746 ms, respectively.
+Peak RSS was 110,612,480 bytes and 1,002,242,048 bytes, respectively.
+
+The skewed range benchmark gives one tenant half the rows and spreads
+the remainder over 63 smaller tenants. It checks the same sorted query
+at 0.01%, 0.1%, 1%, 10%, and 50% selectivity and LIMIT 10, 100, and
+10,000. The sequential, tenant-equality, and composite-index cases use
+one data set. The benchmark records the unforced plan before measuring
+each controlled path, so a cost-based sequential choice remains visible.
+The diagnostic pass counts candidate TIDs and distinct heap blocks in
+the index stream. The sequential case visits all heap blocks. The
+warm-cache allocation and time samples follow the diagnostic pass
+and run with diagnostic counting disabled.
+
+```sh
+python3 src/lisp/t/btree-range-memory.py
+python3 src/lisp/t/btree-range-memory.py --writer-only
+```
+
+| Selectivity and limit | Path | Candidate TIDs | Heap blocks | Rows removed | Allocation MB | Time ms |
+|---|---|---:|---:|---:|---:|---:|
+| 0.01%, 10 | Sequential | — | 4,425 | 999,900 | 202.58 | 625 |
+| 0.01%, 10 | Tenant equality | 500,000 | 4,425 | 499,900 | 358.72 | 1,010 |
+| 0.01%, 10 | Composite | 10 | 1 | 0 | 0.16 | 0.8 |
+| 0.01%, 10,000 | Composite | 100 | 2 | 0 | 0.23 | 1.4 |
+| 50%, 10,000 | Sequential | — | 4,425 | 500,000 | 288.46 | 963 |
+| 50%, 10,000 | Tenant equality | 500,000 | 4,425 | 0 | 444.58 | 1,548 |
+| 50%, 10,000 | Composite | 10,000 | 89 | 0 | 6.17 | 38 |
+
+The equality allocation check used three warm samples of 64,000
+single-column point lookups over 16,384 rows. The pre-roadmap
+baseline at `280ecd87618` allocated 4,325,832,832 bytes at the
+median. The roadmap worktree allocated 4,340,205,632 bytes before
+the planner skipped redundant range comparisons and 4,329,950,688
+bytes afterward. The change saves about 160 bytes per lookup and
+leaves the measured worktree allocation 0.10% above the baseline.
+Range terms and composite equality prefixes still produce range
+candidates.
+
+## Partial and expression indexes
+
+In a warmed SBCL REPL, 10,000 parses allocated 20.9 MB for a two-column
+definition and 34.0 MB for a two-key definition with a qualified function
+and predicate. Neither workload increased live Lisp data after full GC.
+
+The definition analyzer resolves result types and typmods, requires a
+Boolean predicate, and collects key and predicate column dependencies.
+The initial volatility checks reuse the scalar builtin registry.
+PostgreSQL C and the analyzer agree on the mixed timestamp-to-date
+definition and six invalid definitions, including a session-dependent
+timestamptz-to-date cast. After keeping the per-expression visitor
+stack-local, three warmed runs of 10,000 analyses each allocated 16.9 MB
+with no increase in post-GC live Lisp data.
+
+The catalog codec persists ordered expression keys, the predicate and
+referenced attribute numbers. Ordinary definitions retain the legacy
+encoding. The shared row evaluator admits only SQL TRUE and evaluates
+keys in definition order. In 10,000 operations, plain and expression
+catalog round trips allocated 5.4 MB and 22.2 MB respectively. Plain and
+expression row evaluations allocated 0.29 MB and 0.75 MB respectively.
+
+On a 1,200-row table, 100 composite expression lookups allocated 6.1 MB
+and took 38 ms with the index, versus 34.1 MB and 121 ms after dropping it.
+Planning the same statements allocated 2.6 MB and 2.2 MB respectively.
+
+Typed parameters can supply probe values for composite expression
+indexes once independent query conjuncts prove the partial predicate.
+The wire test holds a scan open, verifies DROP INDEX waits, then
+replaces the index with a different predicate and rebinds the same
+prepared statement. Over 100 prepared lookups, the indexed path
+allocated 5.6 MB and took 39 ms. Dropping the index raised this to
+34.8 MB and 122 ms.
+
+On a 1,200-row table with 1% predicate selectivity, 100 descending
+LIMIT queries allocated 5.4 MB and took 38 ms through the partial
+index. After dropping it, they allocated 19.3 MB and took 92 ms.
+The wire suite also checks that an excluded predicate falls back and
+returns the non-indexed rows.
+
+Across three 2,000-row builds at 10% selectivity, ordinary and concurrent
+creation allocated a median of 6.24 MB and 6.21 MB and took 27 ms and
+39 ms, respectively. Peak RSS was about 109 MB for both and post-GC
+Lisp heap was about 48 MB. Moving the standalone build onto the shared
+catalog publication path reduced ordinary build allocation from 11.0 MB
+to 6.24 MB. The concurrent index still enforced uniqueness after
+immediate restart.
+
+With a live native subscriber, three 200-row builds at 10% selectivity
+allocated a median of 1.38 MB for ordinary creation and 1.89 MB for
+concurrent creation on the source. The subscriber allocated 1.49 MB and
+1.52 MB respectively. Source and subscriber peak RSS was about 105 MB
+in both cases. Median time to observe the valid index on the subscriber
+was 124 ms and 160 ms, including polling.
+
+The 2,000-row logical benchmark initially waited over 90 seconds for
+bootstrap. The native client now sets `TCP_NODELAY` as libpq does.
+Bootstrap completed in 1.96 seconds and allocated 5.86 MB on the
+source and 192.93 MB on the subscriber. Sampled peak RSS was 105 MB
+and 295 MB, with about 48 MB of live Lisp heap on each server after GC.
+In three runs after bootstrap, ordinary and concurrent index creation
+allocated 7.28 MB and 7.57 MB on the source and 7.43 MB and 7.66 MB on
+the subscriber. The logical wire fixture now copies all 2,000 rows
+before exercising ordinary and concurrent index DDL.
+
+The expression-index benchmark seeds 10,000 rows, verifies 20 warm
+point lookups, then inserts 1,000 more rows. It uses the same
+`abs(key)` expression and lookup SQL across sequential, full,
+and partial builds. Build allocation and time include the ordinary
+catalog and WAL publication. Insert WAL numbers are the change
+in durable WAL position.
+
+```sh
+python3 src/lisp/t/expression-index-memory.py
+```
+
+| Index | Index KiB | Build ms | Build allocation MB | Insert WAL KiB | Insert allocation MB |
+|---|---:|---:|---:|---:|---:|
+| Sequential baseline | 0 | — | — | 56.6 | 16.1 |
+| Full expression | 408 | 362 | 224.6 | 120.8 | 46.5 |
+| Partial, 1% | 16 | 38 | 6.3 | 72.6 | 16.5 |
+| Partial, 10% | 48 | 64 | 21.6 | 88.7 | 19.9 |
+| Partial, 90% | 368 | 331 | 200.2 | 120.8 | 43.8 |
+| Partial, 100% control | 408 | 363 | 224.7 | 120.8 | 46.5 |
+
+The indexed lookup reported one native clean-cache hit and removed
+no rows. The sequential plan reported 55 hits and removed 9,999
+rows. Twenty lookups allocated 32.9 MB sequentially,
+1.34 MB with the full index, and 0.95–1.34 MB with the partial
+indexes. Times were 129–136 ms sequentially and 7–9 ms indexed.
+The all-qualifying control holds key count and size fixed. Its build
+allocated about 24 kB more than the corresponding full index build,
+and its insert WAL and allocation matched the full index in this
+sample. The integer predicate added little allocation at equal
+coverage.
+
+At 1% coverage over 1,000 rows with external 6,400-byte payloads,
+TOAST fetches fell from 1,000 to 10 per build. Median ordinary build
+allocation fell from 89.0 MB to 2.23 MB and time from 91 ms to
+19 ms. Concurrent build allocation fell from 89.2 MB to 2.37 MB
+and time from 104 ms to 32 ms. Peak RSS fell from about 202 MB to
+112 MB in both modes. Each build produced a 16 KiB index. The
+10,000-row inline control at full coverage still allocated about
+225 MB and produced a 408 KiB index for both full and partial indexes.
+
+```sh
+python3 src/lisp/t/expression-index-memory.py --external
+```
+
+## Spilling hash joins
+
+Three warmed 10,000-row inner joins allocated 4.7–4.9 MB and produced
+10,000 matches each. Hashing reads key components directly from row
+vectors, avoiding a temporary composite key per row. Both inputs must
+present keys in the same resolved equality domain.
+
+At the memory boundary the iterator partitions both inputs into eight
+initial batches. An oversized batch that cannot split streams bounded
+build blocks and replays its probe spool for each block. This retains
+all duplicate matches under skew. An oversized build row gets its own
+replay block.
+One decoded row can coexist with a charged block, and a single row can
+exceed the workspace target. Temporary files remain subject to the
+query's temp-file quota.
+Replay releases the initial hash table and sizes a new table for its
+build blocks. The peak build counter covers retained rows and their
+estimated table overhead. Hash spill now uses 512-byte executor buffers
+for each input, writer, and on-disk match map. This replaces SBCL's
+32 KiB per direction, plus its character input cache. The initial build
+reserves space for eight writers. Repartitioning runs without a retained
+build block and opens at most eight writers and one reader. Replay
+reserves two readers and, for probe-preserving joins, a disk match map.
+The reservations include an allowance for stream metadata. Tiny
+internal test budgets exercise the requested row cap with a separate
+fixed buffer allowance.
+Sealed replay now reads records sequentially. In three 100,000-row-per-side
+runs at 64 KiB, removing the redundant seeks reduced median runtime from
+3.22 s to 2.15 s. Median allocation stayed near 428 MB and peak RSS near
+538 MB. All runs returned 100,000 matches.
+The first executor-buffer implementation took a median 5.76 s with
+1 KiB buffers. Reducing these to 512 bytes preserved an existing
+in-memory build case, and the ASCII fast path cut median spill time
+to 4.46 s. The latter runs allocated 430 MB with peak RSS of 539 MB.
+Using typed byte-buffer state reduced the median to 3.06 s. Writing
+disk-only partitions without copying their input rows, and returning
+the rows already owned by the decoder, reduced median allocation to
+324 MB and peak RSS to 434 MB. Median runtime was 3.03 s. The native
+streams reached 2.15 s with their buffers outside the workspace charge.
+With skewed keys and external text, 100,000 probes against 96 build
+rows returned 140,325 matches in every sample. The copy and buffer
+changes reduced the 64 KiB median from 0.93 s to 0.64 s, allocation
+from 142 MB to 114 MB, and peak RSS from 252 MB to 222 MB.
+On a 10,000-by-10,000 integer join, the 4 MiB, 256 KiB and 64 KiB budgets
+all produced 10,000 matches. Allocations were 5.0 MB, 24.6 MB and
+21.1 MB. The two spill runs took 92 ms and 152 ms respectively.
+
+Ten 1,200-row-per-side SQL joins allocated 11.5 MB and took 41 ms in
+memory, and allocated 28.3 MB and took 155 ms at a 64 KiB budget. Writing
+one equality operand as `l.a + 0` kept the equivalent query on the
+nested-loop path, where ten runs allocated 2.09 GB and took 7.93 s.
+
+SQL work_mem now supplies executor workspace budgets and supports SET,
+SET LOCAL, RESET, and pg_settings reporting. Unadorned values use
+kilobytes. The wire tests verify session isolation and transaction restore.
+At SQL settings of 4 MiB and 64 KiB, ten joins allocated 11.5 MB and
+28.3 MB respectively. Peak temporary space was zero and 183,660 bytes.
+
+With a 100,000-byte TOAST payload at a 64 KiB workspace target, the
+join returns the same count and payload length as PostgreSQL C. Ten
+runs allocated 57.4 MB after reusing owned replay rows, down from
+58.5 MB. Peak temporary space was 293,253 bytes.
+
+LEFT hash joins retain unmatched and NULL-key probe rows. A spilled
+partition tracks probe matches by spool ordinal and emits each unmatched
+row after the final build block. Match tracking can spill independently.
+The fit and spill wire workloads both matched PostgreSQL C, including
+an ON residual and a post-join WHERE filter. Ten runs allocated 15.3 MB
+at 4 MiB and 37.0 MB at 64 KiB, with peak temporary space of zero and
+195,744 bytes respectively.
+
+RIGHT and FULL hash joins mark build rows only after the key and ON
+checks pass. An unmatched build row is emitted after its block has
+scanned the full probe partition. NULL keys and disjoint partitions
+receive the same null-extension and source-presence treatment.
+PostgreSQL C agreed on the RIGHT and FULL wire results in memory and
+during spill. Ten FULL joins allocated 21.0 MB at 4 MiB and 42.9 MB at
+64 KiB, with peak temporary space of zero and 196,004 bytes respectively.
+
+The wire suite checks early close of a suspended spill portal, DDL
+admission after close, quota failure cleanup, and startup cleanup after
+an immediate stop with live spill files. The iterator now unlinks each
+finished partition pair before opening the next one. At 64 KiB, a
+1,200-row-per-side workload used 193,260 bytes of peak temporary space.
+After the first one-row portal pull, 170,220 bytes remained on disk,
+and closing the portal removed them. Ten runs allocated 29.9 MB.
+
+The wire suite also sends CancelRequest after observing spill files,
+checks SQLSTATE 57014 and verifies that rollback leaves the session
+usable. Disconnecting a suspended portal releases its spill files.
+A suspended join continues to return its captured rows after another
+session updates and deletes build-side tuples. The initial hash-table
+flush checks for interrupts between rows. Repeating the ten-run spill
+workload preserved the 29.9 MB allocation and 193,260-byte temp peak.
+
+With 10,000 probe rows, 512 build rows and 64 KiB of work_mem,
+uniform keys used 8 batches and 8 blocks (65,454 peak build bytes,
+765,644 temp bytes, 8.2 MB allocated, 112 MB peak RSS, 52 ms).
+Skewed keys used 8 batches and 8 blocks (65,518 peak build bytes,
+760,216 temp bytes, 13.5 MB allocated, 118 MB RSS, 72 ms). One key
+used one batch and three blocks (65,455 peak build bytes, 746,352
+temp bytes, 425.3 MB allocated, 530 MB RSS, 1.48 s). Candidate and
+result counts agreed between the 64 KiB and 4 MiB runs at 512,
+67,698 and 5,120,000 respectively. The single-key case also
+allocated 411.2 MB without spill. SBCL allocation profiling attributed
+99.6% of samples to vector concatenation in hash join row assembly.
+Reusing the last immutable source-presence vector reduced single-key
+allocation to 247.3 MB in memory and 261.4 MB during spill. Peak RSS
+fell from 516 MB to 355 MB in memory and from 530 MB to 369 MB
+during spill. The candidate count, peak charged build bytes and
+temporary bytes agreed with the baseline. The join still allocates
+an independently owned value vector for each emitted row.
+
+At 100,000 probe rows and 512 build rows, uniform keys returned 512
+matches and skewed keys returned 675,901 at both budgets. At 64 KiB
+the respective spill peaks were 7.43 MB and 7.27 MB, allocation was
+74.5 MB and 107.0 MB, and peak RSS was 183 MB and 216 MB. At 4 MiB
+neither spilled and allocation was 13.2 MB and 45.7 MB. The uniform
+case shows the cost of writing probe rows whose keys have no build
+match when their partition contains at least one build row.
+
+Spilling joins with a non-preserved probe side use a fixed 8,192-bit
+build-hash filter during partitioning. Equal join keys must share a
+hash, so a clear bit rules out a match. A set bit sends the row
+through the existing batch and equality checks. The initial build
+reserves space for the filter, and replay restores the full build
+budget. Small budgets and joins that emit unmatched probe rows
+skip the filter. The wire regression checks matched rows and
+temporary writes for both INNER and LEFT joins.
+In the same 100,000-probe-row benchmark at 64 KiB, the filter cut
+uniform temp use from 7.43 MB to 0.53 MB, allocation from 74.5 MB
+to 17.8 MB, peak RSS from 183 MB to 129 MB and time from 506 ms to
+69 ms. Skewed temp use fell from 7.27 MB to 5.36 MB, allocation
+from 107.0 MB to 91.0 MB, peak RSS from 216 MB to 203 MB and time
+from 686 ms to 564 ms. Both distributions retained their candidate
+and result counts.
+
+Run the hash-join memory workload from the checkout root. It starts
+a disposable pg-lisp instance, verifies query results against counts
+computed independently of the executor, and prints JSON lines with
+the plan counters, spill reads and writes, peak temp bytes, elapsed
+time, allocations, and RSS. The external case checks that the payload
+was stored out of line. The comparison option selects the loop
+paths in the disposable instance so it can use the same SQL and
+memory budgets; index creation is outside the measured window.
+
+```sh
+python3 src/lisp/t/hash-join-memory.py --probe-rows 1000000
+python3 src/lisp/t/hash-join-memory.py --probe-rows 1000000 --build-rows 1000000 --work-mem 4MB
+python3 src/lisp/t/hash-join-memory.py --distribution skew --payload external
+python3 src/lisp/t/hash-join-memory.py --build-rows 256 --compare-loops
+```
+
+The one-million-row narrow uniform run used 512 build rows and
+returned 512 matches at both budgets. At 4 MiB it took 384 ms and
+allocated 202.8 MB, with 319 MB peak RSS and no spill. At 64 KiB it
+took 667 ms and allocated 241.6 MB, with 356 MB peak RSS, 4.75 MB
+of temporary data, eight batches and blocks, and a 64,394-byte
+peak build block.
+
+With 100,000 uniform rows on each side, the fixed-partition
+executor returned 100,000 matches at both budgets and wrote
+14.78 MB of temp. At 4 MiB it used eight build blocks and
+allocated 177 MB in 1.07 s. At 64 KiB it used 408 blocks and
+allocated 2.09 GB in 14.65 s, with 980 MB peak RSS. This isolates
+the cost of repeatedly reading probe partitions for large
+splittable build batches.
+The balanced one-million-row baseline at 4 MiB returned a million
+matches, with eight spill batches and 64 build blocks. It peaked at
+4,194,303 charged build bytes, 149.8 MB of temp and 992 MB RSS,
+and allocated 4.42 GB in 29.23 s.
+
+At 100,000 rows per side and 64 KiB, repartitioning kept all
+100,000 matches. Allocation fell from 2.09 GB to 428 MB, peak RSS
+from 980 MB to 539 MB, and elapsed time from 14.65 s to 2.90 s.
+Peak temp rose from 14.78 MB to 15.70 MB while a parent and its
+children coexisted. Spill batch counts now include populated parent
+and child partitions, while build blocks count leaf replay work.
+In this run, the 584 partitions produced 512 blocks. The temporary
+I/O counters recorded 44.33 MB of spill reads and writes each.
+The balanced million-row run still returned one million matches.
+At 4 MiB it allocated 2.95 GB in 19.70 s, versus 4.42 GB in
+29.23 s before repartitioning. At 64 KiB it completed in 37.89 s
+and allocated 5.48 GB, with 4,096 build blocks and a 65,399-byte
+peak build block. Peak temp was 159.1 MB at both budgets. Spill
+reads and writes were 299.6 MB each at 4 MiB and 599.1 MB each
+at 64 KiB. Peak RSS was about 991 MB, with about 53 MB live
+after forced collection.
+
+With the serialization buffers included in the 64 KiB workspace,
+the million-row run returned all one million matches in 43.06 s.
+Sizing repartition fanout reduced build blocks from 32,768 to 8,192
+and allocation from 5.56 GB to 5.12 GB compared with the fixed
+eight-way split at the same budget. Peak charged build bytes were
+59,094, with 986 MB peak RSS and 53 MB live after collection.
+Peak temp was 159.1 MB, with 748.9 MB of spill reads and writes each.
+
+The compact spill format stores a signed 32-bit key and one source identity
+in nine bytes. Other rows use the general codec. At 64 KiB the million-row
+join returned one million matches in a median 4.40 s across three runs,
+with 2.68 GB allocated and 955 MiB peak RSS. Spill I/O fell to 90 MB in each
+direction, and peak temp fell to 19.1 MB. In isolation, one million-row
+`count(*)` heap scan took a median 0.41 s and allocated 219 MB.
+Decoding single-column integer tuples directly into SQL rows cut the
+scan to 0.26 s and 123 MB. Computing the page checksum without copying
+the page cut scan allocation further to 86 MB, with a 0.25 s median
+and 190 MiB peak RSS. At the same settings the full join still took
+4.11 s and allocated 2.41 GB, with 934 MiB peak RSS.
+Reading non-NULL keys into reusable 256-element integer batches took
+0.088 s per million-row input and allocated 37 MB in an isolated
+scan. The scan verified the key count and sum in four samples under a
+registered snapshot.
+
+On the same one-million-row-per-side query, five warmed samples at
+`work_mem = '64kB'` verified one million matches each. PostgreSQL C
+20devel ran serially with JIT disabled and its default
+`hash_mem_multiplier = 2`. The median elapsed time and largest sampled
+RSS were:
+
+| Engine | Median elapsed | Peak RSS | Spill read | Spill written |
+| --- | ---: | ---: | ---: | ---: |
+| PostgreSQL C | 0.198 s | 96.2 MiB, query backend | 47.7 MB | 47.7 MB |
+| pg-lisp | 0.273 s | 110.7 MiB, whole server | 16.0 MB | 16.0 MB |
+
+The Lisp run allocated 12.2 MB per warmed query, used 8.1 MB peak
+temporary space, and probed one million keys across 512 build blocks.
+To reproduce the Lisp case, run `python3 src/lisp/t/hash-join-memory.py
+--probe-rows 1000000 --build-rows 1000000 --work-mem 64kB --samples 5`.
+
+### Performance holdouts
+
+`python3 src/lisp/t/hash-join-holdout.py` verifies every result and reports
+CPU time, cumulative allocations, and sampled whole-server RSS. It runs
+each fixture in a fresh server, warms the query once, and collects three
+samples. CPU time and allocations below are the sample medians divided by
+the number of executions. Peak RSS is the largest sampled process RSS
+across the three samples. Each scan sample contains seven executions and
+each join sample contains three.
+
+The controlled comparison runs the same roadmap checkout with the typed
+scan and count path disabled, the copy-based page checksums restored,
+and hash spill records restored to text serialization with a quota
+writer per record. This keeps spilling hash joins available on both
+sides of the comparison. The pre-roadmap commit `280ecd87618` is a
+separate reference and runs nested loops for these joins.
+Run the controlled baseline with
+`--control-prelude src/lisp/t/hash-join-holdout-ablation.lisp`.
+Pass `typed_skew typed_sparse` to select the two large typed holdouts
+outside the six default cases.
+
+| Holdout | Allocation, MB | Peak RSS, MiB | CPU, ms |
+| --- | ---: | ---: | ---: |
+| 100k nullable int4 scan | 20.97 → 11.37 | 244.4 → 179.9 | 45.7 → 31.4 |
+| 40k mixed int/text filtered scan | 8.75 → 8.75 | 160.3 → 160.2 | 28.6 → 27.1 |
+| int4 join with sum of projected keys | 2.20 → 1.45 | 106.0 → 103.4 | 16.7 → 3.3 |
+| two-column int4 join with a residual | 1.94 → 1.80 | 105.1 → 104.5 | 13.3 → 13.3 |
+| text join with length aggregation | 2.49 → 2.35 | 106.7 → 105.9 | 13.3 → 16.7 |
+| LEFT JOIN with 6,400-byte external text | 23.85 → 23.79 | 172.0 → 171.8 | 43.3 → 40.0 |
+| 5,200 by 4,400 nullable, skewed int4 count | 15.80 → 0.70 | 145.3 → 101.6 | 113.3 → 3.3 |
+| 14k by 12k nullable, sparse signed int4 count | 38.00 → 0.72 | 209.6 → 102.6 | 336.7 → 6.7 |
+
+Against the committed baseline, the text join dropped from 207 MB and
+383 ms CPU per query to 2.35 MB and about 15 ms. The wide LEFT JOIN
+dropped from 8.40 GB and 2.70 s CPU per query to 23.79 MB and 43 ms.
+These larger differences include the change from nested loops to hash
+joins. Pass `--engine-root /path/to/baseline/worktree` to rerun that
+comparison. The large typed holdouts use the controlled comparison.
+
+CPU samples for the smaller joins were coarse because Linux exposes
+process CPU in ticks. A separate 30-execution comparison isolated a
+planner change that skips a hash join's ON evaluation when the hash keys
+cover every conjunct. It reduced median elapsed time from 4.15 to 3.50 ms
+for the int4 projection and from 14.45 to 13.75 ms for the text join,
+with allocations and peak RSS within one percent. Residual conditions
+keep their ordinary evaluation path. The TOAST-heavy join stayed around
+43 ms. A 30-execution rerun against the full controlled baseline also
+put the text join at 13.7 ms CPU versus 14.3 ms. The residual join
+stayed within one CPU tick per batch, and the TOAST-heavy join fell
+from 44.7 to 43.0 ms. The exact million-row workload retained both
+2× stretch thresholds on rerun.
+
+### Fixed-width join keys
+
+The heap layout registry has ten scalar types in the 4-, 8-, and
+16-byte scope. The current key contracts are:
+
+| Width | Type | Equality key requirements |
+| --- | --- | --- |
+| 4 | `int4`, `date` | Signed scalar. Generic hash equality is available. |
+| 4 | `oid` | Unsigned catalog scalar. SQL table DDL rejects `oid`, so it has no user-table benchmark. |
+| 4 | `float4` | Canonicalize signed zero and NaNs before hashing. |
+| 8 | `int8`, `time`, `timestamp`, `timestamptz` | Signed scalar. Generic hash equality is available. |
+| 8 | `float8` | Canonicalize signed zero and NaNs before hashing. |
+| 16 | `interval` | Canonicalize the duration used for SQL comparison, including month/day equivalents. |
+
+The heap stores `timetz` in 12 bytes, and UUID has no registered heap
+layout. Both fall outside this inventory. The fused count path handles
+the signed integer and temporal domains, including interval, plus both
+float widths. Float keys normalize signed zero and NaN representations
+before partitioning. Integer, date, time, and both timestamp types retain
+their exact heap bits.
+
+The generic spill codec now stores wide signed integer keys with a
+single source identity in 13 bytes. The existing 9-byte frame continues
+to cover values in signed int32 range. With 100,000 distinct `int8`
+keys per side starting at 2^40 and 64 KiB of work memory, median time
+fell from 2.862 s to 0.315 s, allocation from 279 MB to 171 MB, peak RSS
+from 371 MiB to 268 MiB, and spill bytes from 49.8 MB to 7.8 MB in each
+direction. The comparable PostgreSQL C result was 0.020 s. The generic
+path still materializes rows, so this codec change alone falls short
+of the runtime and RSS targets.
+
+The fused eight-byte path reads each key as two signed 32-bit words,
+preserving the full range without boxing a SQL value. It spills eight
+bytes per key and uses the same partition lifecycle as the four-byte
+path. Its frequency table has 4,096 slots at 10 bytes per slot. Mixed
+leaves split before they reach 2,731 build rows, so a 16-bit frequency
+is sufficient. Single-key leaves multiply their full input counts.
+
+Interval comparison uses whole days and a nonnegative subday remainder.
+This represents the exact PostgreSQL comparison span even when adding
+the month, day, and time fields in microseconds would exceed signed
+64 bits. The private spill record uses ten bytes. The 48 KiB frequency
+table, up to sixteen 672-byte split writers, and a reusable 4 KiB reader
+fit within the 64 KiB workspace target for the table and buffers.
+Temporary file metadata is additional. If a split sends every build
+key to the same child, its next split starts at the highest bit that
+varies across the build keys. This bounds redundant rewrites for skewed
+keys that share the mixed 64-bit hash.
+
+Run `python3 src/lisp/t/hash-join-fixed-width.py --reference-bin /path/to/pg/bin`
+to reproduce the one-million-row-per-side comparisons. Pass type names
+to select cases. The harness warms each query, checks the input and
+result counts, and emits timings, CPU, memory, and the hash plan as JSON.
+The runs use 64 KiB work memory and serial execution. C uses its default
+hash memory multiplier and JIT is disabled. The reference build was
+PostgreSQL C 20devel. Times are medians of three
+Lisp and five C executions. RSS is the largest whole-server sample for
+Lisp and the largest query-backend sample for C.
+
+| Key | Lisp s | C s | Time ratio | Lisp MiB | C MiB | RSS ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `int4` | 0.271 | 0.292 | 0.93× | 117.4 | 93.1 | 1.26× |
+| `int8` starting at 2^62 | 0.338 | 0.202 | 1.67× | 111.8 | 93.2 | 1.20× |
+| `float4` | 0.286 | 0.205 | 1.40× | 117.0 | 93.3 | 1.25× |
+| `float8` | 0.380 | 0.207 | 1.84× | 118.0 | 93.5 | 1.26× |
+| `date` | 0.268 | 0.194 | 1.38× | 110.7 | 93.4 | 1.19× |
+| `time` | 0.343 | 0.204 | 1.68× | 118.0 | 93.4 | 1.26× |
+| `timestamp` | 0.355 | 0.205 | 1.73× | 118.1 | 93.2 | 1.27× |
+| `timestamptz` | 0.356 | 0.205 | 1.74× | 118.1 | 93.1 | 1.27× |
+| `interval` | 0.420 | 0.221 | 1.90× | 112.2 | 109.1 | 1.03× |
+
+The float fixtures vary the significand across both signs. The time
+fixture spans almost 24 hours, and both timestamp fixtures start in
+year 280000, beyond SBCL's signed fixnum range in epoch microseconds.
+The interval fixture uses two billion base months and represents each
+additional 32 days as one month plus two days on one side. All million
+keys match despite the different stored fields. Packing the key and
+reusing the reader reduced allocations from 24.2 MB to 13.6 MB and
+spill traffic from 48 MB to 40 MB in each direction.
+
+The holdout comparison used `a06eadacd44` as the baseline. Run
+`python3 src/lisp/t/hash-join-holdout.py --repeats 20 int4_projection int4_residual text_join wide_left typed_skew typed_sparse int8_rows int8_residual`
+and add `--engine-root` for a baseline checkout. Allocation and CPU are
+medians per query across three batches. RSS is the highest sample over
+the three batches and includes the whole Lisp server.
+
+| Holdout | Allocation MB, before → after | Peak RSS MiB, before → after | CPU ms, before → after |
+| --- | ---: | ---: | ---: |
+| `int4_projection` | 1.43 → 1.43 | 126.45 → 126.48 | 3.5 → 3.5 |
+| `int4_residual` | 1.77 → 1.77 | 133.04 → 133.27 | 14.5 → 14.0 |
+| `text_join` | 2.33 → 2.33 | 143.79 → 143.84 | 14.0 → 14.0 |
+| `wide_left` | 22.63 → 22.63 | 553.38 → 553.39 | 43.5 → 44.5 |
+| `typed_skew` | 0.69 → 0.69 | 112.39 → 112.59 | 3.0 → 3.0 |
+| `typed_sparse` | 0.70 → 0.70 | 113.63 → 113.83 | 4.5 → 4.5 |
+| `int8_rows` | 3.13 → 2.74 | 159.10 → 151.52 | 17.5 → 7.0 |
+| `int8_residual` | 1.98 → 1.98 | 137.13 → 137.36 | 16.0 → 16.0 |
+
+The spill codec improvement carries over to row-producing joins on
+single-column wide integer tables. The residual fixture spills wider
+rows and continues to use the general frame. The other holdouts show
+small variations and keep their prior execution paths.

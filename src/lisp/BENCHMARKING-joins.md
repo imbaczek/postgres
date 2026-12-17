@@ -1,0 +1,2342 @@
+# Join execution, replay and spill
+
+[Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
+
+## Binding scalar aggregate arguments
+
+In a 120-query cross join profile, GETF accounted for 23% of resident
+samples and 19% with spill. Following the argument preparation in C's
+[ExecBuildAggTrans](../backend/executor/execExpr.c), bind the inputs of
+ungrouped COUNT, SUM, MIN, MAX and AVG once per iterator. Reuse checked
+integer callbacks. Evaluate the remaining arguments in descriptor order
+and fill the scratch row before stepping transitions. The ordinary path
+handles FILTER, sorting, origin capture, TOAST context and statistics.
+
+Four fresh-server rounds ran baseline, change, change, baseline on CPU 6,
+reversing case and engine order each round. The two changed snapshots had
+identical backend sources. Each server ran EXPLAIN, checked warmup, three
+checked timing samples and one separate allocation sample. Each sample
+ran five queries for nested loops, seven for the parameterized index and
+three for hash joins. Use 64 kB work memory except for the 4 MB resident
+case. The int8 and nullable smallint cross joins add COUNT(column), MAX
+and MIN to the count and sum. The inequality LEFT JOIN uses the 121-row
+inputs of the FULL JOIN fixture because C rejects that FULL JOIN with
+SQLSTATE 0A000. Both engines used nested loops for cross and inequality
+joins, and hash joins for wide and text inputs. On the indexed fixture,
+C used a hash right join and Lisp used an indexed nested loop.
+
+Times are medians in ms per query. Allocation is decimal MB per query
+and GC is ms per query for the changed build. RSS entries are independent
+maxima of ready, peak and growth in MiB across changed runs and their C
+references.
+
+| Case | CPU C | CPU Lisp before → after | After / C | Wall C / Lisp | Alloc / GC | C RSS | Lisp RSS |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| int4 cross | 1.52 | 16.50 → 11.45 | 7.55 | 1.71 / 11.81 | 7.09 / 0.53 | 14.18 / 17.26 / 3.20 | 153.99 / 154.93 / 0.93 |
+| resident | 1.50 | 14.42 → 9.96 | 6.64 | 1.70 / 10.26 | 4.72 / 0 | 14.19 / 17.21 / 3.08 | 153.99 / 155.20 / 1.37 |
+| int8 | 2.06 | 26.81 → 18.07 | 8.77 | 2.32 / 18.47 | 7.09 / 0.51 | 14.12 / 17.50 / 3.43 | 153.93 / 155.32 / 1.39 |
+| nullable int2 | 2.07 | 25.36 → 16.74 | 8.10 | 2.25 / 17.13 | 7.10 / 0.55 | 14.13 / 17.25 / 3.13 | 153.93 / 155.06 / 1.13 |
+| inequality left | 0.51 | 5.22 → 4.47 | 8.75 | 0.67 / 4.81 | 1.49 / 0 | 14.18 / 17.18 / 3.12 | 153.73 / 154.00 / 0.29 |
+| wide left | 5.07 | 31.74 → 32.13 | 6.34 | 5.30 / 32.66 | 17.33 / 1.22 | 14.13 / 23.73 / 9.74 | 153.89 / 168.67 / 14.91 |
+| text join | 0.49 | 3.29 → 3.17 | 6.53 | 0.66 / 3.46 | 1.17 / 0 | 14.13 / 18.53 / 4.40 | 153.80 / 154.20 / 0.41 |
+| indexed | 0.37 | 2.32 → 2.32 | 6.33 | 0.56 / 2.60 | 1.10 / 0 | 14.19 / 19.56 / 5.37 | 153.66 / 155.29 / 1.63 |
+
+Neither build met the CPU goal on any of the 48 pairs. All 48 in each
+build met 2× growth. The wide left join used 1.2% more CPU. Its 17.33 MB
+allocation and 1.13 MB of process writes per query barely moved. The
+int4 cross join wrote 5,621 bytes per query versus 101 resident, including
+wire traffic. These counts include writes outside the spool.
+
+All 31 differential checks matched, including parameter rebinding, NULLs,
+error order and a rejected overflowing argument in a two-row FILTER case.
+Two earlier probes exposed existing differences on the unchanged build.
+C reports 22003 even during EXPLAIN for the single constant row
+`SELECT count(*),sum(x+1) FILTER(WHERE x<10) FROM (SELECT 2147483647 AS x) d`.
+Lisp evaluates the filter at runtime and returns one and NULL. SQL
+`PREPARE ag(int) AS SELECT count(*),sum(x+$1),avg(y*$1)::text FROM nums`
+returned 42601 on Lisp. The protocol Parse and Bind version matched C.
+
+A 360-query follow-up found GETF at 12.8% resident and 13.7% spilling.
+Join qualification appeared in 24.8% and 22.1% of samples respectively,
+including callees. Copying replay values appeared in 17.2% resident and
+decoding spilled values in 27.8% with spill. The next comparison should
+isolate borrowing immutable replay values and binding join metadata once.
+
+Strict compilation, 967 selected test heads, 1,177 legacy checks,
+60 malformed SQL comparisons, the 6,206-row crash replay, the 31
+aggregate comparisons and 12 integration suites took 402.4 s combined.
+The 23 jobs took 981.8 s combined including the three failed probes
+described above. The archive at `pg-ha-artifacts/pg-quota.XzQ4hd`
+contains the scripts, raw plans, logs and summary tables.
+
+## Nested-loop qualification and replay ownership
+
+PostgreSQL's `nodeNestloop.c` pulls the next inner slot and
+`nodeMaterial.c` can read tuplestore slots without copying them.
+The Lisp executor binds the join layout and condition once. A matched
+candidate can borrow an in-memory scalar row while constructing a fresh
+output vector. Mutable values still need copies. Outer unmatched rows
+keep the ordinary reader. A replay item with presence and no captured
+origins stores just the row and presence. Hash spill keeps its own layout.
+
+The live control REPL trials separated the effects. Binding and borrowing
+reduced resident int4 cross join CPU from 10.18 to 6.06 ms and saved
+3.07 MB per query. At 64 kB, CPU fell from 11.68 to 9.74 ms with little
+allocation change. Testing the smaller replay layout separately reduced
+64 kB CPU from 10.01 to 6.61 ms and saved 5.44 MB. The resident
+five-aggregate case cost 3.7% more CPU in that isolated trial.
+
+Each of the first eight cases has six paired samples per revision,
+reversing engine and workload order. The last five are independent
+holdouts with three pairs each. CPU and elapsed times are medians in
+ms/query. Ratios divide candidate medians. RSS columns show independent
+maximum ready, absolute peak and growth in MiB. Separate instrumented
+samples report Lisp allocation in decimal MB/query and GC ms/query.
+
+| Case | C CPU | Lisp CPU before → after | × C | Elapsed C / Lisp | C RSS | Lisp RSS | Allocated before → after | GC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parameterized index | 0.368 | 2.41 → 2.128 | 5.78 | 0.562 / 2.346 | 14.07 / 19.37 / 5.43 | 153.93 / 155.73 / 1.81 | 1.11 → 1.11 | 0.0 |
+| text join | 0.494 | 3.069 → 3.001 | 6.07 | 0.659 / 3.322 | 14.13 / 18.4 / 4.34 | 153.76 / 154.15 / 0.39 | 1.17 → 1.17 | 0.0 |
+| wide left | 5.056 | 32.553 → 32.45 | 6.42 | 5.336 / 32.789 | 14.13 / 23.59 / 9.45 | 153.81 / 168.83 / 15.02 | 17.33 → 17.33 | 1.28 |
+| left | 0.483 | 4.392 → 1.905 | 3.94 | 0.669 / 2.145 | 14.13 / 17.25 / 3.12 | 153.65 / 153.93 / 0.28 | 1.49 → 0.55 | 0.0 |
+| nullable | 2.072 | 17.434 → 11.733 | 5.66 | 2.285 / 12.135 | 14.13 / 17.39 / 3.26 | 154.06 / 154.34 / 0.29 | 7.10 → 1.65 | 0.0 |
+| int8 | 2.055 | 19.105 → 12.948 | 6.30 | 2.268 / 13.317 | 14.2 / 17.5 / 3.3 | 153.68 / 154.02 / 0.36 | 7.10 → 1.65 | 0.0 |
+| memory | 1.501 | 10.162 → 6.618 | 4.41 | 1.688 / 6.928 | 14.06 / 17.08 / 3.08 | 153.72 / 154.08 / 0.36 | 4.72 → 1.64 | 0.0 |
+| nested cross | 1.516 | 11.929 → 6.847 | 4.52 | 1.737 / 7.144 | 14.19 / 17.08 / 3.0 | 154.1 / 154.39 / 0.3 | 7.09 → 1.64 | 0.0 |
+| window | 0.535 | 3.533 → 3.522 | 6.58 | 0.729 / 3.789 | 14.18 / 17.39 / 3.21 | 153.55 / 153.91 / 0.36 | 2.58 → 2.33 | 0.0 |
+| lateral index | 0.456 | 3.091 → 3.033 | 6.65 | 0.619 / 3.281 | 13.99 / 19.52 / 5.53 | 153.76 / 155.61 / 1.84 | 2.03 → 2.02 | 0.494 |
+| unicode last | 2.208 | 10.556 → 4.383 | 1.99 | 2.518 / 4.653 | 13.93 / 18.28 / 4.35 | 153.57 / 163.38 / 9.81 | 8.39 → 3.82 | 0.0 |
+| unicode first | 2.287 | 4.614 → 4.599 | 2.01 | 2.548 / 4.887 | 13.99 / 18.15 / 4.16 | 153.67 / 163.71 / 10.04 | 4.03 → 3.87 | 0.0 |
+| spill | 5.106 | 38.561 → 31.001 | 6.07 | 5.379 / 31.397 | 13.86 / 17.34 / 3.48 | 153.96 / 155.27 / 1.31 | 22.74 → 17.73 | 0.873 |
+
+The reordered nested loop now keeps the 240 × 200 int4 fixture in
+memory at 64 kB. Process writes fell from 5,621 to 101 bytes/query,
+matching the 4 MB run. The 440 × 355 int8 holdout still spilled
+(10,222 → 8,462 bytes written) and CPU fell 20%. Both Unicode
+orders passed 3× CPU. The wide hash left join, LATERAL and window
+controls saw little CPU change. Window allocation fell 10%.
+
+Of 63 pairs, 63 met 3× RSS growth, 61 met 2× and the worst was 2.41×.
+Six met 3× CPU and one met 2×. All six CPU passes were Unicode cases.
+The resident cross join profiles at 4 MB and 64 kB had 605 and 620
+samples. Aggregate transitions accounted for 22.1% and 23.9% inclusive,
+and nested-loop iteration for 33.1% and 34.5%. Investigate per-row
+transition dispatch and row construction while preserving interrupt
+checks, row ownership and SQL overflow behavior.
+
+Three earlier verification attempts exposed a stale reordered join
+helper call, a missing guard for atomic predicates, and a legacy
+assertion counting evaluation of constant TRUE. The stop check now
+counts pulls on both inputs. The mixed spill property checks presence
+and mutates decoded Unicode text against an independent expected value.
+The first integration attempt found a similar counter in the SQL
+LIMIT suite. It now checks 20,201 constructed pairs, 20,100 top-N
+offers and a maximum heap size of one.
+
+Strict compilation, 969 selected test heads, 1,177 legacy checks,
+60 malformed SQL comparisons against C, the 6,206-row crash replay
+and 16 integration suites including physical replay and shutdown passed
+in 408.8 s combined. All 20 jobs including failed attempts took 849.4 s
+combined. The scripts, plans, raw logs and tables are archived in
+`pg-ha-artifacts/pg-replay-join.pQJ2wl`.
+
+## Binding scalar aggregate transitions
+
+PostgreSQL prepares transition steps in `ExecBuildAggTrans` and runs
+the expression in `nodeAgg.c:advance_aggregates`. The ungrouped Lisp
+iterator now records the scalar transition kinds once, using the same
+eligibility check as argument binding. SUM takes its result type from
+its state. The general and bound loops share transition logic. Input
+evaluation still finishes before any state advances, including when
+row metadata requires the general evaluator. Ordered and filtered
+inputs keep the general transition loop.
+
+In alternating live REPL trials, binding both kinds and result types
+saved 8–15% CPU for two aggregates and 20–21% for five. Keeping only
+kinds saved 12–16% and 21–22% respectively. Fresh paired runs below
+reverse workload and engine order across six samples per revision
+for the first eight cases, with three pairs each for the last five
+holdouts. CPU and elapsed times are median ms/query. Ratios divide
+candidate medians. RSS is maximum ready / absolute peak / growth
+in MiB, each measured independently. Separate instrumented samples
+give Lisp allocation in MB/query and GC ms/query.
+
+| Case | C CPU | Lisp CPU before → after | × C | Elapsed C / Lisp | C RSS | Lisp RSS | Allocated | GC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parameterized index | 0.348 | 2.384 → 2.129 | 6.12 | 0.508 / 2.412 | 14.13 / 19.43 / 5.3 | 153.8 / 155.67 / 1.87 | 1.11 | 0.0 |
+| text join | 0.475 | 3.097 → 2.909 | 6.12 | 0.656 / 3.167 | 14.0 / 18.34 / 4.4 | 153.75 / 154.16 / 0.41 | 1.17 | 0.0 |
+| wide left | 5.04 | 32.405 → 31.014 | 6.15 | 5.314 / 31.445 | 14.13 / 23.84 / 9.7 | 153.61 / 169.03 / 15.42 | 17.33 | 1.237 |
+| left | 0.493 | 1.697 → 1.426 | 2.89 | 0.683 / 1.653 | 14.12 / 17.24 / 3.12 | 154.0 / 154.29 / 0.28 | 0.54 | 0.0 |
+| nullable | 2.068 | 11.876 → 8.843 | 4.28 | 2.238 / 9.147 | 14.19 / 17.44 / 3.32 | 153.9 / 154.18 / 0.29 | 1.65 | 0.0 |
+| int8 | 2.066 | 13.272 → 9.531 | 4.61 | 2.303 / 9.861 | 14.13 / 17.24 / 3.18 | 153.64 / 153.93 / 0.29 | 1.65 | 0.0 |
+| memory | 1.522 | 6.501 → 5.079 | 3.34 | 1.71 / 5.385 | 14.19 / 17.14 / 2.95 | 153.91 / 154.19 / 0.3 | 1.64 | 0.0 |
+| nested cross | 1.533 | 6.517 → 4.942 | 3.23 | 1.726 / 5.196 | 14.0 / 17.0 / 3.06 | 153.89 / 154.17 / 0.3 | 1.64 | 0.0 |
+| window | 0.52 | 3.411 → 3.222 | 6.19 | 0.675 / 3.534 | 14.18 / 17.7 / 3.52 | 153.8 / 154.17 / 0.37 | 2.34 | 0.0 |
+| lateral index | 0.501 | 3.034 → 3.066 | 6.12 | 0.808 / 3.347 | 13.87 / 19.39 / 5.53 | 153.56 / 155.32 / 1.76 | 2.03 | 0.425 |
+| unicode last | 2.272 | 4.53 → 4.482 | 1.97 | 2.476 / 4.883 | 13.98 / 18.08 / 4.1 | 153.59 / 163.38 / 9.79 | 3.82 | 0.0 |
+| unicode first | 2.234 | 4.644 → 4.653 | 2.08 | 2.495 / 4.923 | 14.0 / 18.03 / 4.04 | 153.65 / 163.72 / 10.07 | 3.88 | 0.0 |
+| spill | 4.945 | 31.442 → 27.255 | 5.51 | 5.23 / 27.595 | 13.93 / 17.36 / 3.42 | 153.59 / 155.27 / 1.68 | 17.73 | 0.946 |
+
+The int4, int8 and nullable int2 cross joins used 22–28% less CPU.
+The larger int8 spill improved 13% with the same 8,462 bytes written
+per query. The wide hash join still allocated 17.33 MB. LATERAL
+and Unicode-first CPU rose 1.1% and 0.2%. All 63 pairs passed 3×
+RSS growth, 61 passed 2× and the worst was 2.50×. Ten pairs met 3×
+CPU, including four of six inequality joins. Only three met 2× CPU.
+The worst CPU ratio was 7.78×.
+
+The 4 MB and 64 kB int4 profiles had 470 and 460 samples. Scalar
+transitions accounted for 12.1% and 11.1% inclusive, down from
+22.1% and 23.9%. Interrupt checks alone accounted for 8.5% and
+7.2%. Check where consecutive iterator pulls poll twice before
+the same work. Preserve cancellation during rejected rows and spill
+reads. The 4 MB nested loop still accounted for 43% inclusive.
+
+Strict compilation, 969 selected test heads, 1,177 legacy checks,
+60 malformed SQL comparisons, 40 aggregate comparisons with C, the
+6,206-row crash replay and all 16 integration suites passed. The
+selected tests passed again after extending randomized slot coverage
+and float and interval cases. Verification took 471.3 s including
+the repeat. All 14 jobs took 594.1 s combined. The 3.3 MiB archive
+at `pg-ha-artifacts/pg-transition.keazLZ` contains scripts, plans,
+snapshots of changes, logs and summary tables.
+
+## Reusing nested-loop rows for scalar aggregates
+
+PostgreSQL checks interrupts on entry to `ExecNestLoop` in
+`nodeNestloop.c`. A resumed Lisp loop can forward its caller's poll to
+the first inner pull. New outer rows, rejected pairs and unmatched right
+rows still take the ordinary polling path. The cancellation test interrupts
+a replay after the first rejection and before the next candidate.
+
+A plain ungrouped scalar aggregate may borrow one joined vector until
+the next pull. Each pair overwrites both inputs. Ordinary consumers
+retain owned rows. The SQL test observed no reuse for LIMIT and verified
+reuse for COUNT, SUM, MIN and MAX. The first attempt failed because the
+planner moved the inequality into a Filter above a reordered inner join.
+Passing the borrowing contract through a simple scalar filter kept both
+instrumentation wrappers. The observed 3 × 3 join then reused the row
+eight times. A shared checked evaluator handles integer comparisons
+between columns in both nodes, with SQL NULL rejecting the candidate.
+
+The 16 cases each have six paired samples per revision with reversed
+workload and engine orders. Each cell reports median server CPU or
+elapsed ms/query, ratios of CPU medians, or maximum ready, peak and
+growth RSS in MiB. Allocation in MB/query and GC ms/query come from
+separate instrumented samples. The last three cases compare 140 × 120
+nullable keys with 9,609 matches. The text variant takes MIN and MAX
+over 127-byte ASCII varchar values. An initial setup run inserted
+unquoted digits, which lost their leading zeros. The corrected runs
+quote the strings and verify the full output on both engines.
+
+| Case | C CPU | Lisp CPU before → after | × C | Elapsed C / Lisp | C RSS | Lisp RSS | Allocated before → after | GC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parameterized index | 0.347 | 2.175 → 2.206 | 6.36 | 0.517 / 2.45 | 14.01 / 19.38 / 5.37 | 153.89 / 155.84 / 1.95 | 1.104 → 1.109 | 0.0 |
+| text join | 0.513 | 2.888 → 2.846 | 5.55 | 0.749 / 3.101 | 14.12 / 18.4 / 4.46 | 153.62 / 154.02 / 0.4 | 1.174 → 1.179 | 0.0 |
+| wide left | 5.08 | 32.362 → 31.816 | 6.26 | 5.312 / 32.351 | 14.19 / 23.83 / 9.7 | 153.92 / 169.1 / 15.18 | 17.329 → 17.329 | 1.255 |
+| left | 0.489 | 1.418 → 1.342 | 2.74 | 0.664 / 1.527 | 14.18 / 17.18 / 3.0 | 153.68 / 153.89 / 0.2 | 0.544 → 0.083 | 0.0 |
+| nullable | 2.086 | 8.592 → 8.889 | 4.26 | 2.28 / 9.314 | 13.93 / 17.19 / 3.26 | 153.75 / 153.95 / 0.21 | 1.651 → 0.117 | 0.0 |
+| int8 | 2.083 | 9.454 → 9.548 | 4.58 | 2.284 / 9.827 | 14.13 / 17.37 / 3.3 | 153.89 / 154.09 / 0.2 | 1.651 → 0.117 | 0.0 |
+| memory | 1.498 | 5.266 → 4.971 | 3.32 | 1.69 / 5.18 | 14.0 / 17.07 / 3.2 | 153.87 / 154.08 / 0.21 | 1.638 → 0.111 | 0.0 |
+| nested cross | 1.492 | 4.964 → 4.977 | 3.34 | 1.668 / 5.252 | 14.12 / 17.14 / 3.02 | 153.89 / 154.09 / 0.21 | 1.641 → 0.111 | 0.0 |
+| spill | 4.907 | 26.669 → 25.062 | 5.11 | 5.121 / 25.43 | 14.12 / 17.48 / 3.36 | 153.77 / 154.97 / 1.24 | 17.715 → 12.716 | 0.833 |
+| unicode first | 2.215 | 4.551 → 4.873 | 2.20 | 2.406 / 5.217 | 14.19 / 18.48 / 4.29 | 153.65 / 163.54 / 9.89 | 3.875 → 3.875 | 0.0 |
+| unicode last | 2.241 | 4.375 → 4.341 | 1.94 | 2.422 / 4.721 | 14.18 / 18.28 / 4.16 | 153.58 / 163.28 / 9.7 | 3.823 → 3.823 | 0.0 |
+| lateral index | 0.446 | 3.089 → 3.076 | 6.89 | 0.63 / 3.334 | 14.19 / 19.59 / 5.4 | 153.87 / 155.77 / 1.9 | 2.031 → 2.027 | 0.391 |
+| window | 0.542 | 3.26 → 3.257 | 6.00 | 0.72 / 3.527 | 14.19 / 17.59 / 3.39 | 153.83 / 155.54 / 1.71 | 2.324 → 2.337 | 0.0 |
+| filter text | 0.835 | 6.312 → 4.099 | 4.91 | 1.018 / 4.37 | 14.12 / 18.11 / 3.98 | 153.83 / 154.83 / 1.0 | 3.933 → 3.126 | 0.0 |
+| filter8 | 0.663 | 5.97 → 4.301 | 6.48 | 0.831 / 4.591 | 14.06 / 17.8 / 3.74 | 153.7 / 154.61 / 0.91 | 3.933 → 3.130 | 0.0 |
+| filter4 | 0.663 | 6.045 → 4.308 | 6.50 | 0.847 / 4.583 | 14.19 / 18.09 / 4.02 | 153.63 / 154.64 / 1.0 | 3.933 → 3.138 | 0.0 |
+
+All 96 RSS pairs met 3× and 92 met 2×. The worst was 2.40×. Only
+18 CPU pairs met 3×, including all six inequality left joins and
+both Unicode orders. Five met 2×. The worst was 9.82×. An intermediate
+spill run saw C take 12–13 ms for two samples. Repeating in both
+orders gave a final median of 4.91 ms on C and 25.06 ms on Lisp.
+
+The cross joins allocated about 93% less. The 4 MB case used 5.6%
+less CPU, while int8 and nullable int2 took 1.0% and 3.5% more.
+Unicode-first CPU increased 7.1% and parameterized index CPU rose
+1.4%. Row reuse alone left the filtered cases at 6.36–6.39 ms.
+Binding their comparisons cut CPU 28–35% relative to the original
+baseline. These cases still allocate over 3 MB each. Profile retained
+varchar fields and replay decoding before extending the optimization.
+The 4 MB and 64 kB profiles had 439 and 440 samples. Interrupt checks
+fell to 5.7% and 4.8% of samples, while the join pair function
+accounted for 20.0% and 18.6% inclusive.
+
+The final strict compile, 971 selected tests, 1,177 legacy checks,
+60 malformed SQL comparisons, 40 aggregate comparisons, 33 mixed join
+comparisons, 6,206-row crash replay and 16 integration suites passed.
+The suites include physical replay and shutdown. Final verification
+took 407.8 s combined. The 47 jobs including the two failed attempts
+above took 1,298.8 s combined. Find raw plans, scripts, logs, patches
+and summaries in `pg-ha-artifacts/pg-loop-poll.vCcStS`.
+
+## Borrowing replay values and sizing compact frames
+
+Following the noncopying tuplestore read in `nodeMaterial.c`, the
+nested loop can now read the replay store's own row directly for a
+synchronous scalar consumer. The pair binder grants read-only access
+only if it can also reuse the joined vector. A simple filter can pass
+that vector to the aggregate. The vector expires on the next pull.
+MIN and MAX retain individual values, which the producer detached
+when filling the store. Disk replay decodes fresh values. Ordinary
+join consumers still get private mutable values, including unmatched
+right rows. The direct pair reader skips candidate and origin handling
+only when both are absent.
+
+The 140 × 120 filtered joins copied 16,940 strings per query even when
+only the integer columns were selected. In alternating live trials,
+borrowing reduced CPU 32–36% and saved about 2.95 MB/query. The
+additional direct pair path reduced integer cross join CPU 9–12%
+relative to the original build.
+
+Five new left-join holdouts use 48 smallint outer keys and 90 bigint
+inner keys with nullable text. The short variants use 16-byte ASCII
+or variable-length Unicode. A separate IS NOT NULL filter tests the
+ordinary path. Two more variants put six wide Unicode strings before
+or after the short rows. In the first order a narrow incoming row
+triggered spill after wide rows had accumulated. Selecting a 4 KiB
+frame forced text escapes for the retained rows. Trying 16 KiB in
+the REPL cut CPU from 10.85 to 4.35 ms. The final implementation uses
+the existing memory estimate at append time to select the larger
+capacity without rescanning the retained rows. Expansion is capped
+at a quarter of the spool budget and the compact frame limit. The
+regression checks the first frame tag and replays its contents.
+
+Each of the 21 cases has six samples per revision with reversed engine
+and workload order. CPU and elapsed times are median ms/query. Ratios
+divide candidate medians. RSS shows independent maxima for ready,
+absolute peak and growth in MiB. Allocation in decimal MB/query and
+GC ms/query come from separate instrumented samples.
+
+| Case | C CPU | Lisp CPU before → after | × C | Elapsed C / Lisp | C RSS | Lisp RSS | Allocated before → after | GC |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parameterized index | 0.345 | 2.143 → 2.248 | 6.52 | 0.546 / 2.473 | 14.2 / 19.62 / 5.43 | 153.98 / 155.52 / 1.68 | 1.104 → 1.109 | 0.0 |
+| text join | 0.475 | 3.045 → 2.859 | 6.01 | 0.683 / 3.107 | 14.18 / 18.41 / 4.28 | 153.97 / 154.38 / 0.41 | 1.174 → 1.168 | 0.0 |
+| wide left | 5.123 | 32.856 → 30.686 | 5.99 | 5.433 / 31.143 | 13.98 / 23.73 / 9.8 | 153.98 / 168.85 / 14.88 | 17.329 → 17.329 | 1.343 |
+| left | 0.474 | 1.381 → 1.203 | 2.54 | 0.652 / 1.416 | 14.07 / 17.07 / 3.0 | 153.97 / 154.18 / 0.2 | 0.083 → 0.084 | 0.0 |
+| nullable | 2.085 | 8.871 → 8.488 | 4.07 | 2.294 / 8.728 | 14.18 / 17.2 / 3.2 | 153.75 / 153.96 / 0.21 | 0.117 → 0.117 | 0.0 |
+| int8 | 2.073 | 9.476 → 9.164 | 4.42 | 2.267 / 9.451 | 14.19 / 17.37 / 3.24 | 153.66 / 153.87 / 0.2 | 0.117 → 0.117 | 0.0 |
+| memory | 1.511 | 4.937 → 4.661 | 3.08 | 1.714 / 4.922 | 13.99 / 17.01 / 3.14 | 153.67 / 153.88 / 0.21 | 0.111 → 0.111 | 0.0 |
+| nested cross | 1.504 | 4.972 → 4.649 | 3.09 | 1.707 / 4.885 | 14.19 / 17.15 / 3.02 | 153.67 / 153.88 / 0.21 | 0.111 → 0.111 | 0.0 |
+| window | 0.548 | 3.316 → 3.333 | 6.08 | 0.73 / 3.584 | 14.12 / 17.64 / 3.52 | 153.99 / 154.36 / 0.37 | 2.324 → 2.325 | 0.0 |
+| lateral index | 0.461 | 2.913 → 3.15 | 6.83 | 0.638 / 3.368 | 14.06 / 19.45 / 5.53 | 153.91 / 155.43 / 1.52 | 2.026 → 2.026 | 0.427 |
+| unicode last | 2.223 | 4.514 → 4.692 | 2.11 | 2.43 / 5.097 | 14.07 / 18.48 / 4.41 | 153.65 / 163.43 / 9.78 | 3.823 → 3.819 | 0.0 |
+| unicode first | 2.213 | 4.939 → 4.554 | 2.06 | 2.405 / 4.851 | 14.12 / 18.34 / 4.22 | 153.93 / 164.09 / 10.18 | 3.875 → 3.871 | 0.0 |
+| spill | 4.895 | 25.449 → 23.812 | 4.87 | 5.138 / 24.219 | 14.19 / 17.55 / 3.42 | 153.84 / 155.36 / 1.52 | 12.715 → 12.716 | 0.787 |
+| filter text | 0.846 | 3.968 → 2.389 | 2.82 | 1.029 / 2.599 | 14.13 / 17.91 / 3.79 | 153.91 / 154.12 / 0.21 | 3.130 → 0.164 | 0.0 |
+| filter8 | 0.673 | 4.308 → 2.687 | 3.99 | 0.856 / 2.927 | 14.2 / 18.18 / 3.98 | 153.91 / 154.12 / 0.21 | 3.130 → 0.180 | 0.0 |
+| filter4 | 0.654 | 4.086 → 2.604 | 3.98 | 0.832 / 2.829 | 14.18 / 17.9 / 3.83 | 153.89 / 154.11 / 0.21 | 3.130 → 0.171 | 0.0 |
+| utf filter | 0.274 | 1.03 → 1.13 | 4.13 | 0.483 / 1.399 | 14.13 / 18.13 / 4.0 | 153.76 / 154.12 / 0.36 | 0.663 → 0.663 | 0.0 |
+| ascii16 | 0.249 | 0.892 → 0.601 | 2.42 | 0.395 / 0.817 | 14.13 / 17.95 / 3.82 | 153.91 / 154.12 / 0.21 | 0.418 → 0.098 | 0.0 |
+| utf first | 0.644 | 10.997 → 4.15 | 6.44 | 0.88 / 4.458 | 14.0 / 18.09 / 4.16 | 153.81 / 162.46 / 8.65 | 8.355 → 3.809 | 0.0 |
+| utf late | 0.574 | 4.393 → 4.407 | 7.67 | 0.78 / 4.706 | 13.92 / 18.14 / 4.22 | 153.89 / 162.44 / 8.67 | 3.847 → 3.814 | 0.0 |
+| utf memory | 0.258 | 0.987 → 0.69 | 2.67 | 0.441 / 0.91 | 13.99 / 17.99 / 4.06 | 153.66 / 153.93 / 0.27 | 0.454 → 0.098 | 0.0 |
+
+CPU passes rose from 17 to 38 of 126 at 3×. Three samples reached 2×.
+All 126 passed 3× RSS growth, 114 reached 2× and the worst was 2.44×.
+The worst CPU sample was 13.66×. All six filtered varchar pairs passed
+3× CPU, as did all 12 short ASCII and Unicode pairs. Wide-first CPU
+fell 62% while wide-last stayed within 1%. Both wide orders still
+exceed 6× C. The filtered integer cases still cost about 4× C.
+
+The two int4 cross joins finished around 3.09×, with only two of
+12 samples meeting 3×. The earlier candidate using an extra sizing
+pass had ten passes. Both int4 cases stay resident, so the spill
+buffer itself cannot explain that variation. LATERAL CPU rose 8.1%,
+the parameterized index case rose 4.9%, and the separate Unicode
+IS NOT NULL filter rose 9.7%. A longer LATERAL control with the
+borrowing change alone rose 4.3%. Profile these separately. The
+4 MB and 64 kB int4 profiles had 409 and 404 samples. The pair
+function accounted for 16.4% and 14.4% inclusive, the replay reader
+12.5% and 9.9%, and scalar transitions 11.7% and 17.1%.
+
+The final strict compile, 974 selected tests, 1,177 legacy checks,
+60 malformed SQL comparisons, 40 aggregate comparisons, 33 mixed join
+comparisons, 6,206-row crash replay and all 16 integration suites
+including physical replay and shutdown passed in 408.0 s combined.
+All 58 jobs took 1,713.7 s combined. The 5.7 MiB archive at
+`pg-ha-artifacts/pg-borrow.3H3fbH` contains raw plans, logs, scripts,
+patches and tables.
+
+## Reusing B-tree pages during equality rescans
+
+PostgreSQL's `ExecReScanIndexScan` evaluates new keys and calls
+`index_rescan` on the existing descriptor. pg-lisp keeps each equality
+cursor's positions and duplicate TIDs separate. From the second probe on
+the same read lease it copies the root and retains at most one private
+leaf. Two successive leaf-cache misses must target the same block before
+it is copied. Scattered reads retain ordinary clean-cache admission.
+The cache holds no shared pins between pulls. Lease release drops it.
+Writer-reentrant leases and private replacements bypass it. Heap reads
+still check tuple visibility.
+
+The initial live trial alternated original and trial code in ABBA order
+for 250 checked queries per interval. CPU fell from 2.14 to 1.64 ms for
+parameterized joins and from 3.09 to 2.59 ms for LATERAL. In separate
+1,300-query profiles, B-tree key lower bounds accounted for 10.1% self
+time after the change on the parameterized plan. LATERAL still spent
+9.8% in GETF and 30% inclusive building physical iterators.
+
+The table uses fresh paired servers, two engine orders and three timed
+samples per order. A fourth pass measures Lisp allocation and GC.
+CPU and elapsed times are median ms/query. RSS columns give independent
+maxima for ready, absolute peak and growth above each server's own ready
+measurement in MiB. The last six cases use 864 probes including NULLs
+and misses at 64 kB. Their inner relations have 4,992 keys, except for
+86 in the tiny case. The duplicate case has three rows per key.
+The two varchar orders use the same 127-byte ASCII keys. The bigint
+keys start at five billion.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Elapsed C / Lisp | C RSS | Lisp RSS | Lisp MB/query before → after | GC ms/query |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parameterized index | 0.343 | 2.246 → 1.715 | 5.00 | 0.529 / 1.979 | 13.99 / 19.43 / 5.49 | 153.74 / 155.19 / 1.45 | 1.107 → 1.121 | 0.0 |
+| text join | 0.486 | 2.866 → 2.833 | 5.83 | 0.667 / 3.087 | 14.19 / 18.34 / 4.4 | 153.91 / 154.32 / 0.41 | 1.179 → 1.173 | 0.0 |
+| wide left | 5.095 | 32.113 → 31.042 | 6.09 | 5.381 / 31.512 | 14.07 / 23.64 / 9.64 | 153.89 / 168.82 / 15.17 | 17.329 → 17.329 | 1.252 |
+| left | 0.491 | 1.194 → 1.217 | 2.48 | 0.673 / 1.445 | 14.12 / 17.13 / 3.06 | 153.91 / 154.11 / 0.2 | 0.083 → 0.083 | 0.0 |
+| nullable | 2.086 | 8.203 → 8.236 | 3.95 | 2.339 / 8.488 | 14.13 / 17.26 / 3.32 | 153.85 / 154.05 / 0.21 | 0.117 → 0.117 | 0.0 |
+| int8 | 2.094 | 9.024 → 9.084 | 4.34 | 2.43 / 9.36 | 14.18 / 17.41 / 3.24 | 153.9 / 154.1 / 0.2 | 0.117 → 0.117 | 0.0 |
+| memory | 1.508 | 4.596 → 4.157 | 2.76 | 1.793 / 4.428 | 14.13 / 17.09 / 2.95 | 153.63 / 153.84 / 0.21 | 0.111 → 0.111 | 0.0 |
+| nested cross | 1.482 | 4.659 → 4.159 | 2.81 | 1.675 / 4.415 | 14.18 / 17.26 / 3.14 | 153.67 / 153.88 / 0.21 | 0.111 → 0.111 | 0.0 |
+| window | 0.544 | 3.271 → 3.176 | 5.84 | 0.732 / 3.412 | 14.12 / 17.52 / 3.39 | 153.82 / 154.19 / 0.37 | 2.331 → 2.320 | 0.0 |
+| lateral index | 0.463 | 3.02 → 2.515 | 5.43 | 0.619 / 2.776 | 14.12 / 19.59 / 5.65 | 153.88 / 155.18 / 1.3 | 2.030 → 2.047 | 0.402 |
+| unicode last | 2.198 | 4.48 → 4.33 | 1.97 | 2.384 / 4.588 | 14.05 / 18.28 / 4.35 | 153.74 / 163.52 / 9.77 | 3.819 → 3.819 | 0.0 |
+| unicode first | 2.249 | 4.652 → 4.459 | 1.98 | 2.52 / 4.776 | 14.13 / 18.48 / 4.35 | 153.84 / 163.73 / 9.89 | 3.871 → 3.871 | 0.0 |
+| spill | 4.9 | 23.971 → 23.173 | 4.73 | 5.135 / 23.525 | 14.13 / 17.43 / 3.3 | 153.61 / 154.79 / 1.18 | 12.716 → 12.719 | 0.885 |
+| int tiny | 0.358 | 13.048 → 12.991 | 36.24 | 0.535 / 13.353 | 13.99 / 17.91 / 3.98 | 153.64 / 155.82 / 2.18 | 3.322 → 3.320 | 0.152 |
+| int duplicate | 0.628 | 2.787 → 2.287 | 3.64 | 0.818 / 2.518 | 14.19 / 21.48 / 7.29 | 153.61 / 156.82 / 3.25 | 1.382 → 1.399 | 0.049 |
+| varchar cluster | 0.896 | 4.562 → 3.985 | 4.45 | 1.08 / 4.202 | 14.06 / 23.34 / 9.29 | 153.89 / 159.87 / 5.97 | 2.680 → 2.697 | 0.154 |
+| varchar scatter | 0.968 | 4.591 → 4.271 | 4.42 | 1.206 / 4.505 | 14.06 / 23.34 / 9.29 | 153.64 / 159.35 / 5.71 | 2.677 → 2.696 | 0.151 |
+| bigint scatter | 0.67 | 3.531 → 3.235 | 4.83 | 0.849 / 3.479 | 14.13 / 19.18 / 5.06 | 153.63 / 155.96 / 2.34 | 2.225 → 2.243 | 0.102 |
+| smallint reverse | 0.584 | 3.431 → 2.914 | 4.99 | 0.751 / 3.155 | 14.06 / 19.12 / 5.06 | 153.91 / 156.18 / 2.31 | 2.142 → 2.159 | 0.157 |
+
+All 114 growth pairs passed 3× and 110 passed 2×. CPU passes rose from
+21 to 30 at 3× and from two to five at 2×. No indexed join met 3×.
+Parameterized and LATERAL probes saved 24% and 17% CPU, with an extra
+14–17 kB allocated per query. Reverse smallint, clustered varchar
+and duplicate int4 saved 13–18%. Shuffled bigint and varchar saved
+8% and 7%. Both int4 cross joins passed all six pairs in this run.
+Neither reads an index. Earlier 54-query controls on the version with
+unconditional leaf copies passed just three of six at 64 kB. Repeat
+before treating those passes as consistent.
+
+Copying every visited leaf initially raised shuffled varchar CPU 2%.
+Interleaving four 72-query batches per mode showed that root-only reuse
+beat unconditional copying for shuffled bigint and varchar by 5% and
+4%. A follow-up with 108 queries per batch confirmed that waiting for
+a repeat miss recovered those gains with a 2% cost on clustered varchar.
+The table reports the final version against the original baseline.
+
+The tiny case cost 36.24× C. Both plans scan the inner table sequentially.
+PostgreSQL adds Memoize with an estimated 87.62% hit rate. pg-lisp
+reopens the scan for each row. See `nodeMemoize.c` for completeness
+tracking, eviction and bypass when a result exceeds the memory budget.
+For the duplicate case PostgreSQL uses a hash right join while pg-lisp
+uses a parameterized nested loop.
+
+### Prepared point lookup controls
+
+Load 50,000 rows for each type. Both string types use 127 ASCII bytes.
+Run three samples of 8,192 checked hits and misses per engine order
+at depth 32. Verify literal plans and the warmed prepared index path.
+Each request has its own Sync. The table shows median CPU in µs/read,
+RSS as above through the final misses, then same-server measurements.
+The latter alternate the previous and current cursor open, advance
+and page load functions on the revised structures. Each mode gets
+eight 12,000-read batches per type and outcome. Report mean CPU change
+and current bytes allocated per read. Each pair of values lists hits
+first and misses second.
+
+| Type | CPU passes / 12 before → after | C CPU | Lisp CPU | CPU × | C RSS | Lisp RSS | Same-server CPU change | Bytes/read |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| int4 | 1 → 2 | 5.444 / 4.283 | 17.206 / 13.621 | 3.161 / 3.18 | 14.43 / 27.57 / 13.19 | 154.05 / 160.68 / 6.68 | +1.3% / +1.2% | 4298 / 3705 |
+| int8 | 0 → 1 | 5.023 / 3.65 | 16.275 / 12.986 | 3.24 / 3.558 | 14.44 / 28.17 / 13.79 | 154.07 / 163.29 / 9.48 | +0.1% / +0.7% | 4394 / 3785 |
+| uuid | 10 → 3 | 5.269 / 4.483 | 18.005 / 14.763 | 3.417 / 3.294 | 14.44 / 31.62 / 17.25 | 153.99 / 169.29 / 15.3 | +0.9% / -0.8% | 4474 / 3832 |
+| varchar(127) | 11 → 11 | 6.126 / 5.231 | 17.418 / 14.008 | 2.844 / 2.678 | 14.32 / 49.62 / 35.31 | 153.98 / 206.64 / 52.89 | -2.3% / +0.4% | 4642 / 4122 |
+| text | 11 → 0 | 5.627 / 4.834 | 20.951 / 17.121 | 3.723 / 3.542 | 14.32 / 49.61 / 35.3 | 154.04 / 206.18 / 52.36 | +1.4% / +1.5% | 5260 / 4744 |
+
+All 60 growth pairs passed 2×. CPU passes fell from 33 to 17 at 3×,
+with none at 2×. UUID and text lost seven and eleven passes. On text
+the fresh-server C hit median fell from 6.94 to 5.63 µs while Lisp
+rose from 18.52 to 20.95 µs. The same-server function swap changed
+text by only 1.4–1.5% and allocation by at most four bytes across
+types. It does not isolate structure layout or explain the fresh-server
+regression. Repeat the serial and pipelined comparisons with separate
+client and server CPU placement before assigning a cause.
+
+The final strict compile, 975 selected tests, 1,177 legacy checks,
+60 malformed SQL comparisons, 40 aggregate comparisons, 33 mixed join
+comparisons, 6,206-row crash replay and 17 integration suites passed
+in 437.4 s combined. The parking suite exercised spilled cursor tails,
+replay, promotion, splits, exactly-once effects and reload. The first
+build caught an accessor name collision. The next run caught an
+unquoted condition type in the new test. An intermediate parking run
+failed a spool location assertion because the wrapper used a symlink.
+The rerun and final suite used the canonical tmpfs path. The full
+campaign took 1,539.5 s of job time. Scripts, source deltas, raw plans,
+profiles, logs and summary tables occupy 4.5 MiB in
+`pg-ha-artifacts/pg-rescan.lzWlTh`. Only docstring wording changed in
+the Lisp sources after the final snapshot.
+
+## Sharing one iterator for TID and heap reads
+
+PostgreSQL's `IndexNext` pulls tuples through a scan descriptor using
+`table_index_getnext_slot`. pg-lisp now uses one registered iterator
+for the index and its heap fetches. The heap reader takes exclusive
+ownership of the TID iterator and replaces its pull function. It keeps
+the close callback and releases the heap page even when releasing TID
+resources fails. As with mapping iterators, the caller polls before
+the first pull. A rejected tuple triggers another poll before advancing.
+
+### Separate client and server CPUs
+
+Start each server on CPU 6, move the client to CPU 10 on another core,
+and check every visible server thread's affinity before seeding. Use
+50,000 rows, 127-byte ASCII strings and one Sync per prepared key.
+Run both engine orders with three timed samples each for hits and misses.
+Check index selection for literal and warmed prepared statements. Values
+in pairs give hits then misses. CPU times are medians per lookup. RSS
+gives independent maxima in MiB for ready, absolute peak and growth
+through misses. CPU passes count individual pairs within 3×.
+
+First reverse the previous rescan patch on a private copy and repeat
+the depth 32 comparison. CPU passes changed from 25 to 29 of 60 with
+page reuse. The earlier drop from 33 to 17 did not repeat. Text misses
+still rose from 15.45 to 17.10 µs and int8 misses from 12.31 to 13.32 µs.
+The previous result remains unexplained. The rescan version is the
+baseline for both tables below.
+
+At pipeline depth 32, time 8,192 reads per sample. CPU passed 29 → 20
+of 60 at 3× and 7 → 6 at 2×.
+
+| Key | CPU passes / 12 | C µs | Lisp µs before → after | CPU × | C RSS | Lisp RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 7 → 0 | 4.708 / 3.88 | 15.703 / 12.817 → 15.905 / 13.016 | 3.378 / 3.355 | 14.31 / 27.49 / 13.18 | 153.83 / 160.2 / 6.37 |
+| int8 | 1 → 1 | 4.965 / 3.834 | 17.095 / 13.318 → 16.051 / 12.614 | 3.233 / 3.29 | 14.25 / 28.01 / 13.77 | 153.81 / 163.07 / 9.27 |
+| uuid | 6 → 0 | 5.163 / 4.501 | 17.296 / 14.937 → 18.007 / 15.474 | 3.488 / 3.438 | 14.31 / 31.44 / 17.25 | 154.1 / 169.43 / 15.33 |
+| varchar(127) | 12 → 10 | 5.895 / 5.006 | 16.773 / 13.978 → 16.876 / 14.335 | 2.863 / 2.864 | 14.37 / 49.68 / 35.31 | 153.86 / 206.28 / 52.5 |
+| text | 3 → 9 | 8.177 / 7.677 | 19.463 / 17.1 → 18.737 / 15.518 | 2.291 / 2.021 | 14.44 / 49.61 / 35.17 | 154.2 / 206.47 / 52.66 |
+
+At depth one, time 3,000 reads per sample. CPU passed 56 → 48 of 60 at
+3× and 3 → 1 at 2×. All 120 revised growth pairs passed 2×.
+
+| Key | CPU passes / 12 | C µs | Lisp µs before → after | CPU × | C RSS | Lisp RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 12 → 8 | 20.193 / 18.425 | 59.435 / 48.996 → 61.279 / 51.017 | 3.035 / 2.769 | 14.38 / 27.75 / 13.38 | 153.85 / 160.75 / 6.91 |
+| int8 | 12 → 12 | 21.217 / 19.04 | 56.989 / 47.705 → 53.265 / 45.067 | 2.51 / 2.367 | 14.37 / 28.04 / 13.67 | 153.83 / 163.05 / 9.23 |
+| uuid | 9 → 11 | 24.089 / 22.201 | 61.423 / 53.017 → 63.704 / 54.145 | 2.644 / 2.439 | 14.31 / 31.38 / 17.06 | 153.81 / 168.5 / 14.68 |
+| varchar(127) | 12 → 12 | 23.65 / 21.874 | 67.466 / 57.647 → 58.082 / 48.095 | 2.456 / 2.199 | 14.31 / 49.68 / 35.37 | 153.91 / 206.57 / 52.66 |
+| text | 11 → 5 | 22.021 / 20.977 | 69.893 / 58.527 → 73.079 / 61.705 | 3.319 / 2.942 | 14.32 / 49.49 / 35.18 | 154.05 / 206.09 / 52.32 |
+
+The fresh-server drop needs follow-up. For example, the C varchar
+hit median at depth 32 moved from 8.52 to 5.90 µs while Lisp moved from
+16.77 to 16.88 µs. A second test alternated just the iterator function
+on each loaded Lisp server. Each arm ran four batches of 12,000 requests
+at depth 32 and four of 2,400 at depth one, separately for hits and
+misses. These are changes in median CPU and reductions in allocated
+bytes per request.
+
+| Key | CPU change depth 32 | Bytes saved depth 32 | CPU change depth 1 | Bytes saved depth 1 |
+|---|---:|---:|---:|---:|
+| int4 | −1.3% / −0.4% | 85 / 79 | +2.6% / +1.9% | 77 / 85 |
+| int8 | −1.8% / −1.0% | 78 / 80 | +2.4% / −2.7% | 74 / 70 |
+| UUID | +1.3% / +0.8% | 83 / 81 | −0.2% / +0.5% | 91 / 84 |
+| varchar(127) | −3.0% / −4.3% | 81 / 83 | −0.7% / −3.2% | 89 / 72 |
+| text | −4.4% / +0.8% | 80 / 80 | +2.9% / +3.5% | 73 / 87 |
+
+Allocation fell across all controls. The median CPU change across the
+ten cases was −1.15% at depth 32 and +1.2% at depth one. Investigate
+serial int4 and text as both their live and fresh-server CPU rose.
+At depth 32, the int4 hit profile had 505 samples. Mutex acquisition
+and release accounted for 7.4% combined self time, GETF for 3.6% and
+the write syscall for 5.3%. Measure lock frequency and portal setup
+separately before changing synchronization.
+
+### Join controls
+
+Run the preceding eight parameterized and LATERAL cases on separate
+cores with 45 queries per sample. Repeat in reverse engine and workload
+order. Use three CPU samples per order and measure allocation and GC
+separately on the fourth. Times are ms/query. RSS has the same units
+and ordering as above.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Elapsed C / Lisp | C RSS | Lisp RSS | Lisp MB/query before → after | GC ms/query |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| int tiny | 0.35 | 13.196 → 12.978 | 37.12 | 0.518 / 13.3 | 14.07 / 17.92 / 3.85 | 153.8 / 157.56 / 3.76 | 3.319 → 3.317 | 0.151 |
+| int duplicate | 0.626 | 2.323 → 2.249 | 3.59 | 0.784 / 2.474 | 14.13 / 21.32 / 7.32 | 153.89 / 158.16 / 4.37 | 1.396 → 1.327 | 0.078 |
+| varchar cluster | 0.939 | 4.023 → 3.943 | 4.20 | 1.206 / 4.189 | 14.12 / 23.54 / 9.6 | 153.67 / 159.48 / 5.8 | 2.694 → 2.626 | 0.124 |
+| varchar scatter | 0.958 | 4.348 → 4.262 | 4.45 | 1.137 / 4.47 | 14.07 / 23.6 / 9.54 | 153.68 / 160.37 / 6.69 | 2.693 → 2.625 | 0.132 |
+| bigint scatter | 0.671 | 3.251 → 3.247 | 4.84 | 0.851 / 3.496 | 14.12 / 19.19 / 5.06 | 153.83 / 157.01 / 3.39 | 2.239 → 2.172 | 0.081 |
+| smallint reverse | 0.599 | 2.951 → 2.86 | 4.78 | 0.791 / 3.078 | 14.19 / 19.06 / 4.87 | 153.7 / 156.64 / 2.99 | 2.157 → 2.088 | 0.107 |
+| lateral index | 0.458 | 2.567 → 2.546 | 5.56 | 0.632 / 2.751 | 14.11 / 19.52 / 5.53 | 153.83 / 156.52 / 2.69 | 2.028 → 1.964 | 0.082 |
+| parameterized index | 0.345 | 1.712 → 1.685 | 4.89 | 0.527 / 1.871 | 14.12 / 19.48 / 5.43 | 153.83 / 156.3 / 2.47 | 1.105 → 1.043 | 0.025 |
+
+Each indexed case saved 63–70 kB/query and 0.1–3.2% CPU. Shuffled
+bigint changed by just 0.004 ms. The tiny sequential case remained
+above 37× C. All 48 growth pairs met 2× and no CPU pair met 3×.
+
+The strict build, 977 selected tests, 1,177 legacy checks, 133 SQL
+comparisons, 6,206-row crash replay and all 17 integration suites
+passed. The final test-only revision repeated the selected tests,
+including cancellation before a second TID and heap cleanup after
+a TID release error. Verification took 502.0 s combined. The 26 jobs
+took 1,219.5 s including a 2 s live trial with an undefined Python PID
+variable, corrected before measurements. The 3.6 MiB archive at
+`pg-ha-artifacts/pg-point-cpu.lZ5m7p` contains snapshots as deltas,
+scripts, profiles, timing records, plans and measurements.
+
+## Backend-local relation replacements
+
+A backend now owns its private main and visibility fork replacements.
+It allocates the table on first use and skips the WAL lock at transaction
+reset when there is no table. Private page changes and publication still
+take the lock. Restart existing Lisp images for the new backend layout.
+
+Count mutex acquisitions in the control REPL separately from timed runs.
+Across 50 int4 hits, acquisitions fell from 3,100 to 2,800. The read path
+and reset avoided 250 synchronized hash lookups and 50 WAL acquisitions.
+For 50 misses the total fell from 2,800 to 2,550. Text hits fell from
+3,660 to 3,258 and misses from 3,350 to 3,000.
+
+Repeat the preceding separate-core protocol with fresh pairs in both
+orders. Point times are median server CPU per read for hits / misses.
+Pass counts use individual paired ratios, while CPU × divides medians.
+RSS shows independent maxima in MiB for ready / absolute peak / growth
+over ready, including both hits and misses.
+
+### Depth 32
+
+| Key | CPU passes before → after | C µs | Lisp µs before → after | CPU × | C RSS | Lisp RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 4 → 1 | 5.162 / 4.012 | 15.632 / 12.417 → 16.238 / 13.287 | 3.145 / 3.312 | 14.44 / 27.82 / 13.38 | 154.25 / 161.75 / 7.5 |
+| int8 | 3 → 4 | 5.194 / 4.015 | 15.606 / 12.491 → 15.638 / 12.243 | 3.011 / 3.049 | 14.44 / 27.98 / 13.67 | 153.89 / 163.25 / 9.35 |
+| uuid | 2 → 6 | 5.67 / 4.715 | 17.408 / 15.386 → 16.829 / 14.387 | 2.968 / 3.051 | 14.44 / 31.56 / 17.25 | 154.08 / 170.23 / 16.15 |
+| varchar(127) | 12 → 7 | 6.002 / 5.065 | 17.59 / 14.138 → 17.707 / 14.454 | 2.95 / 2.854 | 14.18 / 49.31 / 35.25 | 154.15 / 205.75 / 51.6 |
+| text | 10 → 12 | 6.896 / 5.597 | 19.181 / 15.756 → 18.398 / 14.832 | 2.668 / 2.65 | 14.32 / 49.62 / 35.3 | 153.9 / 206.38 / 52.48 |
+
+### Depth one
+
+| Key | CPU passes before → after | C µs | Lisp µs before → after | CPU × | C RSS | Lisp RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 12 → 12 | 21.414 / 19.282 | 58.692 / 46.621 → 55.231 / 45.386 | 2.579 / 2.354 | 14.44 / 27.57 / 13.12 | 153.95 / 160.51 / 6.64 |
+| int8 | 7 → 11 | 19.261 / 18.16 | 62.388 / 52.464 → 54.909 / 47.554 | 2.851 / 2.619 | 14.38 / 28.05 / 13.67 | 153.9 / 162.47 / 8.68 |
+| uuid | 12 → 11 | 23.223 / 23.146 | 64.768 / 55.477 → 63.724 / 51.963 | 2.744 / 2.245 | 14.49 / 31.8 / 17.31 | 153.89 / 169.3 / 15.42 |
+| varchar(127) | 12 → 11 | 26.688 / 23.821 | 68.275 / 57.944 → 62.898 / 49.304 | 2.357 / 2.07 | 14.43 / 49.43 / 35.06 | 154.0 / 205.7 / 51.7 |
+| text | 7 → 10 | 25.495 / 22.577 | 69.753 / 60.165 → 70.914 / 61.991 | 2.781 / 2.746 | 14.38 / 49.68 / 35.36 | 154.16 / 205.75 / 51.58 |
+
+Across the ten cases, median Lisp CPU fell 6.1% at depth one and 0.9%
+at depth 32. Small differences varied by key. Serial text cost 1.7–3.0%
+more and pipelined int4 cost 3.9–7.0% more. Serial CPU passes rose from
+50 to 55 of 60 and pipelined passes fell from 31 to 30. The worst paired
+CPU ratios reached 3.56× and 4.01× respectively.
+
+### Repeated inner scans
+
+| Case | C CPU ms | Lisp CPU ms before → after | CPU × | Elapsed ms C / Lisp | C RSS | Lisp RSS | Lisp MB/query before → after | GC ms/query |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| int tiny | 0.34 | 13.21 → 13.161 | 38.76 | 0.488 / 13.478 | 14.13 / 17.98 / 3.91 | 153.89 / 157.09 / 3.26 | 3.318 → 3.318 | 0.155 |
+| int duplicate | 0.631 | 2.25 → 2.201 | 3.49 | 0.827 / 2.415 | 14.18 / 21.37 / 7.2 | 153.62 / 157.33 / 3.71 | 1.326 → 1.326 | 0.077 |
+| varchar cluster | 0.962 | 4.054 → 3.927 | 4.08 | 1.138 / 4.182 | 14.07 / 23.46 / 9.54 | 153.71 / 160.05 / 6.34 | 2.625 → 2.626 | 0.129 |
+| varchar scatter | 0.968 | 4.466 → 4.248 | 4.39 | 1.18 / 4.475 | 14.18 / 23.47 / 9.59 | 153.7 / 159.97 / 6.27 | 2.626 → 2.624 | 0.136 |
+| bigint scatter | 0.667 | 3.168 → 3.116 | 4.67 | 0.859 / 3.346 | 14.06 / 19.0 / 4.94 | 153.89 / 156.99 / 3.09 | 2.171 → 2.171 | 0.078 |
+| smallint reverse | 0.587 | 2.859 → 2.812 | 4.79 | 0.763 / 3.019 | 14.19 / 19.18 / 5.05 | 153.77 / 156.1 / 2.32 | 2.088 → 2.089 | 0.104 |
+| lateral index | 0.45 | 2.589 → 2.541 | 5.64 | 0.621 / 2.798 | 14.13 / 19.53 / 5.4 | 154.05 / 157.01 / 2.96 | 1.963 → 1.964 | 0.081 |
+| parameterized index | 0.344 | 1.655 → 1.575 | 4.58 | 0.503 / 1.762 | 13.94 / 19.37 / 5.43 | 153.68 / 156.01 / 2.33 | 1.043 → 1.043 | 0.025 |
+
+All eight join medians improved by 0.4–4.9%, with little change in
+allocation. No join CPU pair met 3×. All 168 growth pairs met 2×.
+C used Memoize on the tiny LATERAL case, estimating 107 distinct keys
+for 864 probes. Lisp repeated the sequential scan for every probe.
+
+The timed build passed 979 selected tests, 133 SQL comparisons and all
+17 integration suites including physical replay and shutdown. A subsequent
+cleanup change keeps an empty table attached until the spill file closes.
+The first test fixture lost the file on stream abort. The second reached
+the normal WAL fail-stop path. The final fixture finishes the stream and
+injects unlink failure under the caller's WAL lock, then checks that
+another discard releases the file, store and backend slot. This does
+not permit ordinary WAL operations after a fail-stop.
+
+The final build passed 980 selected tests and repeated the strict build,
+1,177 legacy checks, 60 malformed SQL comparisons and 6,206-row crash
+replay. Timings and integration suites above precede the cleanup change.
+Verification took 672.8 s combined including the two fixture failures.
+All 22 jobs took 1,157.8 s. The 3.8 MiB archive at
+`pg-ha-artifacts/pg-read-locks.kK6pxe` contains source deltas, scripts,
+mutex counts, plans, measurements and timing records.
+
+## Reusing completed parameterized scans
+
+PostgreSQL's `get_memoize_path` checks parameter dependencies and
+volatility. Its `nodeMemoize.c` keeps an LRU cache, records completeness
+and bypasses results too large to retain. The Lisp nested loop now
+caches completed inner results within one iterator for a bare indexed
+equality parameter or a LATERAL table projection filtered by a single
+equality with an immediate outer column. A fixed LIMIT is allowed.
+A second dependency, volatile projection, row source, prefix, reordered
+join or datum-origin capture disqualifies reuse. The join condition still
+runs on every pair. A lazy scalar filter binds a bare outer column from
+the active subquery frame when its scan opens.
+
+Charge retained keys and copied rows against work_mem. A probe checks
+at most four slots and compares the full key, including UUID contents.
+A full cluster evicts its home entry. An incomplete or oversized fill
+may leave a hole, so lookups check past empty slots. Only EOF followed
+by a successful close publishes a result, including an empty one.
+Indexed probes wait for a repeated hash before starting a fill. This
+avoids copying every key in a stream of distinct probes. EXPLAIN still
+shows the underlying join and scan nodes. Hit counts below come from
+a separate instrumented control REPL run.
+
+### Paired measurements
+
+Reuse the separate-core protocol with 64 KiB work_mem, one warmup, three
+timed samples and one allocation sample per engine order. Run 45 queries
+per sample for the first eight controls and 16 for the others. Compare
+fresh pairs in both orders. Check count, count of non-null inner values
+and sum against independently computed results. CPU and elapsed times
+are medians in ms/query. RSS shows independent maxima in MiB for ready /
+absolute peak / growth over ready. CPU × divides medians. Pass counts
+use individual server CPU ratios ≤3× out of six.
+
+The added cases use 864 probes. Repeated keys cycle over 107 integers
+plus NULL against 86 rows. Their bigint, UUID, 127-character ASCII
+varchar and multibyte text variants use the same distribution. The
+three-match case uses three copies of each key and LIMIT 3. The miss
+case alternates absent keys and NULL. Indexed repeats spread keys over
+4,992 rows. Other controls use distinct non-null keys, a 701-key cycle,
+seven hot keys among scattered values, four hot keys, or a hot key
+after 480 distinct probes.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Elapsed C / Lisp | C RSS | Lisp RSS | Lisp MB/query before → after | GC ms/query | CPU passes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| int tiny | 0.346 | 13.308 → 0.945 | 2.73 | 0.507 / 1.153 | 14.19 / 18.1 / 3.91 | 153.63 / 154.79 / 1.16 | 3.319 → 0.359 | 0.0 | 4 |
+| int duplicate | 0.633 | 2.201 → 2.263 | 3.57 | 0.805 / 2.468 | 14.18 / 21.43 / 7.25 | 153.95 / 157.3 / 3.42 | 1.327 → 1.327 | 0.079 | 0 |
+| varchar cluster | 0.889 | 3.906 → 4.006 | 4.51 | 1.074 / 4.233 | 13.94 / 23.47 / 9.57 | 153.71 / 159.94 / 6.23 | 2.626 → 2.596 | 0.124 | 0 |
+| varchar scatter | 0.957 | 4.141 → 4.267 | 4.46 | 1.153 / 4.488 | 14.12 / 23.34 / 9.35 | 153.79 / 159.86 / 6.07 | 2.625 → 2.598 | 0.125 | 0 |
+| bigint scatter | 0.669 | 3.193 → 3.103 | 4.64 | 0.879 / 3.332 | 14.07 / 19.19 / 5.31 | 153.69 / 156.68 / 2.99 | 2.171 → 2.140 | 0.108 | 0 |
+| smallint reverse | 0.599 | 2.809 → 2.836 | 4.74 | 0.777 / 3.061 | 14.13 / 19.06 / 4.99 | 153.7 / 156.89 / 3.23 | 2.089 → 2.061 | 0.108 | 0 |
+| lateral index | 0.475 | 2.474 → 2.651 | 5.58 | 0.679 / 2.93 | 14.19 / 19.66 / 5.47 | 153.91 / 156.8 / 2.89 | 1.964 → 1.993 | 0.11 | 0 |
+| parameterized index | 0.347 | 1.579 → 1.664 | 4.79 | 0.526 / 1.882 | 14.13 / 19.62 / 5.49 | 153.78 / 156.42 / 2.74 | 1.042 → 1.071 | 0.093 | 0 |
+| int skew | 0.326 | 3.052 → 1.318 | 4.04 | 0.49 / 1.548 | 14.13 / 19.08 / 4.95 | 153.68 / 155.49 / 1.8 | 2.232 → 0.885 | 0.0 | 0 |
+| int cycle | 0.519 | 3.007 → 3.025 | 5.83 | 0.666 / 3.253 | 14.06 / 18.82 / 4.75 | 153.8 / 155.32 / 1.54 | 2.231 → 2.259 | 0.157 | 0 |
+| int distinct | 0.59 | 2.811 → 2.864 | 4.86 | 0.762 / 3.108 | 14.06 / 19.05 / 5.04 | 153.78 / 156.11 / 2.34 | 2.149 → 2.119 | 0.171 | 0 |
+| int many | 0.547 | 34.216 → 1.581 | 2.89 | 0.721 / 1.78 | 14.19 / 18.04 / 3.85 | 153.79 / 154.14 / 0.35 | 8.258 → 0.702 | 0.076 | 4 |
+| int miss | 0.183 | 19.012 → 0.387 | 2.12 | 0.346 / 0.578 | 14.18 / 18.12 / 3.94 | 153.91 / 154.26 / 0.35 | 4.201 → 0.136 | 0.0 | 4 |
+| varchar repeat | 0.439 | 20.74 → 2.152 | 4.91 | 0.61 / 2.397 | 14.19 / 18.95 / 4.76 | 153.67 / 155.21 / 1.54 | 11.929 → 0.797 | 0.0 | 0 |
+| bigint repeat | 0.346 | 13.18 → 0.935 | 2.70 | 0.536 / 1.107 | 14.05 / 18.03 / 3.98 | 153.69 / 154.04 / 0.35 | 3.322 → 0.364 | 0.0 | 4 |
+| int repeat | 0.358 | 12.891 → 0.925 | 2.59 | 0.532 / 1.125 | 14.19 / 18.04 / 3.86 | 153.75 / 154.09 / 0.35 | 3.323 → 0.364 | 0.0 | 4 |
+| int hot | 0.181 | 2.972 → 0.412 | 2.28 | 0.339 / 0.613 | 14.19 / 19.08 / 4.95 | 153.63 / 153.97 / 0.34 | 2.231 → 0.184 | 0.0 | 6 |
+| int late | 0.415 | 2.949 → 1.858 | 4.47 | 0.573 / 2.077 | 14.19 / 19.13 / 5.0 | 153.64 / 155.35 / 1.71 | 2.229 → 1.322 | 0.0 | 0 |
+| uuid indexed repeat | 0.265 | 3.459 → 1.324 | 4.99 | 0.424 / 1.566 | 13.93 / 19.52 / 5.64 | 153.69 / 155.16 / 1.48 | 2.325 → 0.747 | 0.0 | 0 |
+| bigint indexed repeat | 0.257 | 3.084 → 1.346 | 5.24 | 0.417 / 1.551 | 14.06 / 19.17 / 5.11 | 153.79 / 155.5 / 1.79 | 2.179 → 0.726 | 0.0 | 0 |
+| varchar indexed repeat | 0.345 | 4.272 → 1.685 | 4.89 | 0.539 / 1.872 | 14.07 / 23.45 / 9.44 | 153.82 / 159.75 / 6.11 | 2.637 → 0.903 | 0.0 | 0 |
+| int indexed repeat | 0.271 | 3.008 → 1.117 | 4.13 | 0.442 / 1.331 | 14.19 / 19.3 / 5.11 | 153.84 / 155.68 / 1.97 | 2.152 → 0.682 | 0.0 | 0 |
+| text repeat | 0.515 | 42.799 → 13.056 | 25.36 | 0.701 / 13.383 | 14.0 / 19.11 / 5.19 | 153.7 / 158.63 / 4.93 | 30.327 → 10.380 | 0.627 | 0 |
+| uuid repeat | 0.354 | 13.778 → 1.074 | 3.03 | 0.53 / 1.289 | 14.07 / 18.22 / 4.15 | 153.82 / 154.19 / 0.36 | 5.563 → 0.431 | 0.0 | 1 |
+
+Only 27 of 144 CPU pairs met 3× and none met 2×. All 144 growth
+ratios were below 1×. On the tiny LATERAL case CPU fell 93% and
+allocation fell 89%. The ratio of medians was 2.73× but only four of
+six pairs met 3×. Repeated indexed probes saved 56–63% across all four
+types. Six of the seven original indexed joins cost more CPU, especially
+LATERAL (+7.2%) and parameterized (+5.4%). The non-null distinct and
+701-key cycle controls gained no consistent benefit.
+
+Of 864 probes, repeated integer and bigint keys each hit 756 times.
+Checking four slots instead of one raised repeated UUID hits from 624
+to 756 and ASCII varchar from 688 to 756. Repeated indexed integer
+hits rose from 398 to 646. The cycle never hit. The distinct case hit
+26 times, all from NULL. Repeated multibyte text hit only 582 times.
+Its 25.36× CPU and 10.38 MB/query warrant measuring UTF-8 decoding,
+the ASCII-only inline text filter and retained key sizes separately.
+
+The final build passed strict compilation, 983 selected tests, 1,177
+legacy checks, 60 malformed SQL comparisons, 33 join and 40 aggregate
+comparisons, and 125 additional comparisons covering both operand
+orders, correlated scalar subqueries, LATERAL, NULLs, Unicode and UUID.
+The 18 integration suites included 125 HAVING/LATERAL comparisons,
+cancellation, physical replay and shutdown. Crash restart recovered
+6,206 rows. The first holdout script expected zero for SUM over no
+matches. Correcting it to SQL NULL preceded both measured orders.
+Verification across revisions took 1,394.7 s combined. All 55 jobs
+took 2,077.6 s including the first failed script. The 5.5 MiB archive
+at `pg-ha-artifacts/pg-lateral.iLkTTy` contains source deltas, scripts,
+plans, counters, measurements and timing records.
+
+## Comparing validated UTF-8 heap spans
+
+PostgreSQL's `varstr_cmp` uses byte comparison for the C locale and
+`texteq` can compare bytes under a deterministic collation. pg-lisp's
+`sql-string-compare` orders Unicode scalars. Valid UTF-8 preserves that
+order. Encode the constant once per scan, skip matching whole words,
+then validate the remaining bytes before accepting **or rejecting** a
+row. When the prefix ends inside a character, start validation at that
+character's lead byte. Invalid input falls through to the ordinary
+decoder. Regex programs and Top-N cutoffs still require ASCII.
+
+After visibility checks, the generic scan can now reject canonical
+inline mismatches even when projection or TOAST requires the full
+decoder for matches. It rechecks survivors after materialization.
+The repeated multibyte LATERAL case went from 14,903 tuple decodes
+to 332. A separate 6,000-row emoji equality scan went from 6,000
+decodes to 208, including 207 rows with NULLs. Count these calls
+in the control REPL separately from timings.
+
+### Scalar scan and LATERAL controls
+
+Use the preceding paired separate-core protocol. The new heap scans
+load 6,000 rows with one NULL per 29 rows and compare against key
+5,783 by equality or lower bound. Return count, non-null count and sum.
+The key ends with six decimal digits after a common prefix of 121
+ASCII, Latin, CJK or emoji characters, 14 Greek letters, or 28 groups
+of four mixed-width characters. ASCII, Latin and emoji use varchar(127).
+The rest use text. Repeat 14 queries per sample for scans and 16 for
+the preceding LATERAL controls. Check results independently on each
+engine. CPU and elapsed times are median ms/query. RSS gives independent
+maxima for ready / absolute peak / growth in MiB. CPU × divides medians.
+Pass counts use individual server CPU ratios ≤3× out of six.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Elapsed C / Lisp | C RSS | Lisp RSS | Lisp MB/query before → after | GC ms/query | CPU passes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| mix range | 0.253 | 3.889 → 1.187 | 4.69 | 0.426 / 1.418 | 14.19 / 24.27 / 10.14 | 153.72 / 160.94 / 7.25 | 3.180 → 0.231 | 0.0 | 0 |
+| mix eq | 0.244 | 3.984 → 0.977 | 4.00 | 0.415 / 1.197 | 14.12 / 24.2 / 10.08 | 153.72 / 157.34 / 3.62 | 3.179 → 0.120 | 0.146 | 0 |
+| emoji range | 0.329 | 5.248 → 1.416 | 4.31 | 0.518 / 1.617 | 14.11 / 29.36 / 15.43 | 153.76 / 163.05 / 9.29 | 3.415 → 0.288 | 0.0 | 0 |
+| emoji eq | 0.3 | 5.268 → 1.164 | 3.88 | 0.481 / 1.358 | 14.19 / 29.36 / 15.3 | 153.95 / 163.36 / 9.41 | 3.415 → 0.171 | 0.0 | 0 |
+| cjk range | 0.274 | 4.594 → 1.162 | 4.24 | 0.43 / 1.349 | 14.19 / 25.3 / 11.31 | 153.89 / 163.14 / 9.26 | 3.387 → 0.261 | 0.0 | 0 |
+| cjk eq | 0.26 | 4.539 → 1.026 | 3.95 | 0.401 / 1.214 | 14.12 / 25.49 / 11.37 | 153.89 / 163.13 / 9.25 | 3.386 → 0.143 | 0.0 | 0 |
+| latin range | 0.249 | 3.638 → 1.047 | 4.21 | 0.42 / 1.275 | 14.19 / 23.44 / 9.25 | 153.91 / 154.92 / 1.01 | 3.356 → 0.227 | 0.0 | 0 |
+| latin eq | 0.248 | 3.635 → 0.941 | 3.80 | 0.428 / 1.222 | 14.07 / 23.32 / 9.31 | 153.85 / 154.86 / 1.01 | 3.356 → 0.112 | 0.0 | 0 |
+| short range | 0.199 | 1.893 → 0.813 | 4.09 | 0.361 / 1.023 | 14.19 / 19.37 / 5.24 | 153.73 / 154.08 / 0.35 | 0.802 → 0.087 | 0.0 | 0 |
+| short eq | 0.205 | 1.927 → 0.717 | 3.50 | 0.386 / 0.918 | 14.19 / 19.55 / 5.43 | 153.72 / 154.07 / 0.35 | 0.802 → 0.061 | 0.0 | 0 |
+| ascii range | 0.225 | 1.568 → 0.805 | 3.58 | 0.4 / 1.019 | 14.0 / 20.91 / 6.91 | 153.72 / 154.09 / 0.36 | 1.102 → 0.120 | 0.0 | 0 |
+| ascii eq | 0.219 | 1.574 → 0.734 | 3.36 | 0.375 / 0.955 | 14.13 / 20.95 / 6.82 | 153.8 / 154.16 / 0.36 | 1.101 → 0.082 | 0.0 | 0 |
+| int skew | 0.347 | 1.297 → 1.313 | 3.78 | 0.524 / 1.519 | 14.0 / 19.01 / 5.07 | 153.82 / 155.61 / 1.82 | 0.886 → 0.884 | 0.0 | 0 |
+| int cycle | 0.52 | 3.055 → 3.054 | 5.87 | 0.704 / 3.285 | 14.07 / 19.01 / 5.13 | 153.8 / 155.71 / 2.0 | 2.259 → 2.257 | 0.155 | 0 |
+| int distinct | 0.585 | 2.84 → 2.871 | 4.91 | 0.771 / 3.115 | 14.0 / 18.91 / 4.92 | 153.97 / 156.36 / 2.65 | 2.118 → 2.118 | 0.167 | 0 |
+| int many | 0.543 | 1.561 → 1.59 | 2.93 | 0.704 / 1.81 | 14.12 / 17.98 / 3.98 | 153.73 / 154.09 / 0.35 | 0.701 → 0.700 | 0.077 | 4 |
+| int miss | 0.185 | 0.403 → 0.39 | 2.11 | 0.362 / 0.581 | 14.18 / 17.87 / 3.69 | 153.82 / 154.17 / 0.41 | 0.135 → 0.135 | 0.0 | 4 |
+| varchar repeat | 0.424 | 2.121 → 1.488 | 3.51 | 0.589 / 1.696 | 14.19 / 18.7 / 4.57 | 153.77 / 155.38 / 1.67 | 0.797 → 0.802 | 0.0 | 0 |
+| bigint repeat | 0.352 | 0.976 → 0.944 | 2.69 | 0.529 / 1.181 | 14.19 / 17.92 / 3.73 | 153.96 / 154.31 / 0.35 | 0.364 → 0.364 | 0.0 | 4 |
+| int repeat | 0.353 | 0.904 → 0.924 | 2.62 | 0.531 / 1.163 | 14.13 / 17.95 / 3.91 | 153.8 / 154.15 / 0.35 | 0.364 → 0.364 | 0.0 | 4 |
+| int hot | 0.173 | 0.414 → 0.414 | 2.40 | 0.335 / 0.618 | 14.18 / 19.07 / 4.89 | 153.73 / 154.07 / 0.34 | 0.185 → 0.184 | 0.0 | 6 |
+| int late | 0.408 | 1.927 → 1.913 | 4.69 | 0.557 / 2.132 | 14.13 / 19.07 / 4.94 | 154.02 / 156.25 / 2.24 | 1.321 → 1.320 | 0.0 | 0 |
+| uuid indexed repeat | 0.27 | 1.335 → 1.407 | 5.21 | 0.441 / 1.618 | 14.12 / 19.82 / 5.7 | 154.01 / 155.84 / 2.19 | 0.747 → 0.748 | 0.0 | 0 |
+| bigint indexed repeat | 0.262 | 1.195 → 1.21 | 4.62 | 0.438 / 1.391 | 14.12 / 19.24 / 5.24 | 153.83 / 155.46 / 1.75 | 0.726 → 0.726 | 0.0 | 0 |
+| varchar indexed repeat | 0.342 | 1.712 → 1.709 | 5.00 | 0.514 / 1.957 | 14.19 / 23.64 / 9.45 | 153.71 / 159.96 / 6.25 | 0.902 → 0.902 | 0.0 | 0 |
+| int indexed repeat | 0.274 | 1.069 → 1.077 | 3.94 | 0.45 / 1.274 | 14.0 / 19.1 / 5.09 | 153.7 / 155.66 / 1.96 | 0.682 → 0.681 | 0.0 | 0 |
+| text repeat | 0.552 | 13.167 → 4.476 | 8.11 | 0.758 / 4.799 | 14.11 / 19.11 / 5.0 | 153.85 / 156.6 / 2.78 | 10.382 → 2.384 | 0.166 | 0 |
+| uuid repeat | 0.351 | 1.079 → 1.118 | 3.19 | 0.515 / 1.342 | 14.0 / 18.03 / 4.09 | 153.9 / 154.27 / 0.36 | 0.431 → 0.432 | 0.0 | 1 |
+
+Standalone scan CPU fell 49–78% but all 72 pairs missed 3×. Repeated
+multibyte text CPU fell 66% and allocation fell 77%. Repeated ASCII
+varchar saved 30% CPU with little allocation change. Across all cases
+23 of 168 CPU pairs passed 3×, down from 25. Two passed 2×.
+Indexed UUID repeats were 5.4% slower. All 168 growth ratios were
+below 1×. The largest absolute Lisp peak appears in the table separately
+from its own ready reading and growth.
+
+In separate SB-SPROF runs, EQUAL-PACKED-WORD-PREFIX accounted for
+16.1% of CJK equality self time (286 samples) and 17.6% for emoji
+range (387 samples). On repeated multibyte text it took 10.8% and
+%DECODE-SHORT-UTF8-OCTETS took 9.1% (715 samples). Measure longer
+word comparisons and retained key sizes with mixed-prefix controls.
+
+Strict compilation, 989 selected tests, 1,177 legacy checks, 382 SQL
+comparisons and 6,206-row crash replay passed. The comparisons included
+124 TOAST, regex and Top-N cases. All 19 integration suites passed,
+including physical replay and shutdown. The TOAST suite passed again
+with distinct external payloads and verified a single fetch. Verification
+took 492.4 s combined. The 32 jobs took 851.9 s. The 3.4 MiB archive at
+`pg-ha-artifacts/pg-utf8.rxWUT0` contains source deltas, scripts, plans,
+profiles, measurements and timing records.
+
+## Packed join keys and longer text comparisons
+
+Four-word groups amortize bounds checks on long equal prefixes. On a
+difference, resume one word at a time at the beginning of that group.
+The caller still receives an exact whole-word boundary for UTF-8 validation.
+The join memo stores owned copies of wide strings with only BMP characters
+as 16-bit character codes. Hash the original value and compare probe characters
+directly with stored codes. Keep base strings and strings with supplementary
+characters in their original widths. Charge the copy and each result against
+the same work_mem allowance before admission.
+
+Use the preceding scan and LATERAL protocol in both run orders. Add two
+holdout sets. For **div** scans, move the six decimal digits to character
+offset `i % 37` and use row 5,919 as the comparison key. For **latin**,
+**mixed** and **emoji** repeats, replace the original text prefix with
+121 copies of é, 30 copies of AΩ中à followed by ä, or 121 owl characters
+(U+1F989). Use 86 inner rows for sequential probes and 4,992 for the
+indexed variant. Check all 864 probes at 64 KiB work_mem. Both engines
+retained their respective EXPLAIN plans in the forward run across revisions.
+
+In a separate instrumented run, repeated CJK text rose from 582 to 756
+hits in 864 probes. All 108 distinct keys fit. CPU fell 46% and allocation
+fell 44%. The Latin and mixed sequential holdouts improved 45–47% and
+their indexed variants improved 26–27%. Supplementary keys still face
+cache pressure. Early differences moved between −2% and +3%.
+
+Times are median ms/query. RSS columns give independent maxima in MiB
+for ready / absolute peak / growth. Allocation is mean decimal MB/query
+in separate samples. Pass counts use the six paired CPU ratios per case.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Wall C / Lisp | C RSS | Lisp RSS | Lisp MB before → after | GC ms | Pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| mix range | 0.246 | 1.13 → 1.092 | 4.43 | 0.407 / 1.323 | 14.06 / 24.08 / 10.02 | 153.66 / 160.95 / 7.29 | 0.230 → 0.230 | 0.0 | 0 |
+| mix eq | 0.256 | 0.965 → 0.829 | 3.24 | 0.42 / 1.045 | 14.06 / 24.46 / 10.39 | 153.91 / 157.44 / 3.62 | 0.122 → 0.122 | 0.159 | 0 |
+| emoji range | 0.308 | 1.464 → 1.105 | 3.59 | 0.47 / 1.288 | 13.99 / 29.16 / 15.24 | 153.93 / 163.29 / 9.36 | 0.289 → 0.288 | 0.0 | 0 |
+| emoji eq | 0.281 | 1.286 → 0.963 | 3.42 | 0.444 / 1.175 | 14.13 / 29.18 / 15.05 | 153.79 / 163.29 / 9.57 | 0.171 → 0.171 | 0.0 | 1 |
+| cjk range | 0.279 | 1.285 → 1.064 | 3.81 | 0.442 / 1.257 | 14.19 / 25.5 / 11.31 | 153.89 / 163.13 / 9.24 | 0.261 → 0.261 | 0.0 | 0 |
+| cjk eq | 0.265 | 1.01 → 0.919 | 3.48 | 0.436 / 1.152 | 14.0 / 25.12 / 11.12 | 153.85 / 163.09 / 9.24 | 0.143 → 0.143 | 0.0 | 1 |
+| latin range | 0.245 | 1.047 → 0.934 | 3.81 | 0.403 / 1.113 | 14.06 / 23.31 / 9.25 | 153.77 / 154.78 / 1.01 | 0.228 → 0.228 | 0.0 | 0 |
+| latin eq | 0.244 | 0.889 → 0.831 | 3.41 | 0.414 / 1.052 | 13.93 / 23.5 / 9.56 | 153.88 / 154.89 / 1.01 | 0.112 → 0.113 | 0.0 | 0 |
+| short range | 0.211 | 0.841 → 0.774 | 3.67 | 0.393 / 0.993 | 14.12 / 19.36 / 5.24 | 153.86 / 154.21 / 0.36 | 0.087 → 0.088 | 0.0 | 0 |
+| short eq | 0.21 | 0.725 → 0.732 | 3.48 | 0.38 / 0.925 | 14.0 / 19.24 / 5.25 | 153.77 / 154.12 / 0.35 | 0.061 → 0.061 | 0.0 | 0 |
+| ascii range | 0.232 | 0.807 → 0.761 | 3.28 | 0.425 / 0.94 | 14.12 / 21.09 / 6.97 | 153.72 / 154.08 / 0.36 | 0.121 → 0.120 | 0.0 | 0 |
+| ascii eq | 0.224 | 0.729 → 0.7 | 3.13 | 0.4 / 0.904 | 14.11 / 21.0 / 7.07 | 153.7 / 154.07 / 0.36 | 0.083 → 0.082 | 0.0 | 1 |
+| int skew | 0.339 | 1.346 → 1.329 | 3.92 | 0.507 / 1.547 | 14.07 / 18.89 / 4.82 | 153.66 / 155.6 / 1.94 | 0.885 → 0.884 | 0.0 | 0 |
+| int cycle | 0.536 | 3.111 → 3.088 | 5.76 | 0.729 / 3.331 | 14.12 / 19.0 / 4.88 | 153.85 / 155.67 / 1.94 | 2.258 → 2.258 | 0.161 | 0 |
+| int distinct | 0.59 | 2.91 → 2.796 | 4.74 | 0.757 / 3.022 | 14.13 / 19.36 / 5.23 | 153.68 / 156.34 / 2.66 | 2.119 → 2.120 | 0.153 | 0 |
+| int many | 0.542 | 1.62 → 1.603 | 2.96 | 0.698 / 1.833 | 14.07 / 18.04 / 4.1 | 153.67 / 154.02 / 0.35 | 0.703 → 0.698 | 0.074 | 2 |
+| int miss | 0.18 | 0.415 → 0.395 | 2.20 | 0.349 / 0.581 | 14.12 / 18.12 / 4.0 | 153.92 / 154.27 / 0.35 | 0.135 → 0.135 | 0.0 | 4 |
+| varchar repeat | 0.423 | 1.529 → 1.497 | 3.54 | 0.592 / 1.703 | 14.0 / 18.76 / 4.76 | 153.8 / 155.21 / 1.6 | 0.800 → 0.802 | 0.0 | 0 |
+| bigint repeat | 0.359 | 0.965 → 0.946 | 2.64 | 0.53 / 1.146 | 14.12 / 17.91 / 3.85 | 153.85 / 154.2 / 0.35 | 0.364 → 0.364 | 0.0 | 4 |
+| int repeat | 0.348 | 0.919 → 0.909 | 2.61 | 0.525 / 1.106 | 14.2 / 18.05 / 3.85 | 153.86 / 154.21 / 0.35 | 0.364 → 0.364 | 0.0 | 4 |
+| int hot | 0.172 | 0.426 → 0.426 | 2.48 | 0.328 / 0.629 | 14.13 / 19.13 / 5.02 | 153.85 / 154.2 / 0.35 | 0.184 → 0.184 | 0.0 | 6 |
+| int late | 0.408 | 1.979 → 1.893 | 4.64 | 0.56 / 2.101 | 14.19 / 19.13 / 5.07 | 153.72 / 156.11 / 2.52 | 1.322 → 1.321 | 0.0 | 0 |
+| uuid indexrepeat | 0.267 | 1.393 → 1.324 | 4.96 | 0.454 / 1.517 | 14.19 / 19.96 / 5.77 | 153.89 / 155.72 / 1.96 | 0.748 → 0.748 | 0.0 | 0 |
+| bigint indexrepeat | 0.256 | 1.204 → 1.204 | 4.71 | 0.441 / 1.382 | 14.07 / 19.18 / 5.24 | 154.02 / 155.8 / 1.98 | 0.726 → 0.726 | 0.0 | 0 |
+| varchar indexrepeat | 0.34 | 1.742 → 1.676 | 4.93 | 0.492 / 1.868 | 14.07 / 23.32 / 9.32 | 153.81 / 159.74 / 6.01 | 0.902 → 0.903 | 0.0 | 0 |
+| int indexrepeat | 0.257 | 1.105 → 1.087 | 4.22 | 0.418 / 1.304 | 14.12 / 19.29 / 5.16 | 153.7 / 155.67 / 1.97 | 0.681 → 0.679 | 0.0 | 0 |
+| text repeat | 0.532 | 4.216 → 2.281 | 4.29 | 0.718 / 2.503 | 14.19 / 19.25 / 5.18 | 153.67 / 156.46 / 2.8 | 2.383 → 1.330 | 0.0 | 0 |
+| uuid repeat | 0.353 | 1.15 → 1.064 | 3.01 | 0.53 / 1.301 | 14.19 / 18.21 / 4.15 | 153.73 / 154.08 / 0.36 | 0.432 → 0.433 | 0.0 | 2 |
+| emoji indexrepeat | 0.446 | 3.61 → 3.397 | 7.61 | 0.634 / 3.646 | 14.07 / 29.37 / 15.3 | 153.83 / 170.85 / 17.17 | 2.112 → 2.111 | 0.154 | 0 |
+| mixed indexrepeat | 0.381 | 2.898 → 2.126 | 5.58 | 0.554 / 2.311 | 14.13 / 25.73 / 11.61 | 153.67 / 161.63 / 7.99 | 1.879 → 1.359 | 0.0 | 0 |
+| latin indexrepeat | 0.379 | 2.845 → 2.103 | 5.54 | 0.567 / 2.304 | 13.98 / 25.48 / 11.61 | 153.6 / 161.59 / 7.99 | 1.880 → 1.359 | 0.0 | 0 |
+| emoji repeat | 0.575 | 4.472 → 4.065 | 7.07 | 0.742 / 4.305 | 14.07 / 20.15 / 6.08 | 153.6 / 156.96 / 3.36 | 2.481 → 2.478 | 0.169 | 0 |
+| mixed repeat | 0.467 | 3.846 → 2.056 | 4.40 | 0.621 / 2.311 | 14.05 / 18.93 / 5.0 | 153.75 / 155.52 / 1.87 | 2.272 → 1.281 | 0.182 | 0 |
+| latin repeat | 0.462 | 3.79 → 2.069 | 4.48 | 0.631 / 2.265 | 14.0 / 19.0 / 5.0 | 153.89 / 155.43 / 1.81 | 2.274 → 1.284 | 0.181 | 0 |
+| div emoji range | 0.298 | 1.339 → 1.327 | 4.46 | 0.461 / 1.536 | 14.05 / 28.98 / 14.99 | 153.8 / 163.28 / 9.48 | 0.173 → 0.173 | 0.0 | 0 |
+| div emoji eq | 0.279 | 1.354 → 1.379 | 4.93 | 0.449 / 1.586 | 14.13 / 29.37 / 15.24 | 153.89 / 163.31 / 9.41 | 0.171 → 0.171 | 0.0 | 0 |
+| div cjk range | 0.263 | 1.317 → 1.295 | 4.93 | 0.426 / 1.482 | 14.05 / 25.28 / 11.31 | 153.82 / 163.05 / 9.29 | 0.145 → 0.145 | 0.0 | 0 |
+| div cjk eq | 0.258 | 1.303 → 1.315 | 5.10 | 0.417 / 1.503 | 14.07 / 25.12 / 11.06 | 153.81 / 163.03 / 9.29 | 0.145 → 0.145 | 0.0 | 0 |
+| div ascii range | 0.232 | 0.696 → 0.713 | 3.08 | 0.426 / 0.917 | 13.99 / 21.13 / 7.2 | 153.84 / 154.21 / 0.36 | 0.084 → 0.083 | 0.0 | 3 |
+| div ascii eq | 0.213 | 0.682 → 0.689 | 3.24 | 0.388 / 0.884 | 14.13 / 21.26 / 7.13 | 153.67 / 154.04 / 0.36 | 0.083 → 0.082 | 0.0 | 1 |
+
+All 240 growth ratios met 2×, with a worst ratio of 1.151×. CPU met
+3× in 29 pairs, down from 32, and none met 2×. The 28 original cases
+passed 25 of 168 pairs against 27 before. These remain open. The most
+expensive indexed repeat was supplementary text at 7.61× C.
+
+The control REPL profiler attributed 12.7% of 395 repeated CJK join
+samples to short UTF-8 decoding and 3.0% to prefix comparison. For
+standalone CJK equality the prefix share fell from 16.1% to 6.9%.
+For emoji range it fell from 17.6% to 7.9%.
+
+Strict compilation, 991 selected tests, 1,177 legacy checks, 382
+comparisons against C, crash replay of 6,206 rows and 19 integration
+suites passed on x86-64. The RAM workspace was released after archiving
+the commands, source changes, profiles and logs in
+`../pg-ha-artifacts/pg-prefix.tkywry` (3.6 MiB).
+
+## Scalar LATERAL replay and indexed admission
+
+PostgreSQL's `ExecNestLoop` keeps the outer tuple until the inner scan
+finishes. Apply the same lifetime to a reusable sequential scan row
+when a plain scalar aggregate consumes an eligible parameterized join.
+The join memo owns the copied keys and results. The aggregate can borrow
+the joined row and replayed fields for simple qualifications. Recognize
+typed TRUE by its tag and value, as `eval-expr` does. Ordinary consumers
+still get independent replay values. On the final accepted cached row,
+advance to the next outer row on the next pull.
+
+Direct index probes continue to wait for a repeated hash. Recreating
+a LATERAL frame, filter and projection on a miss costs more. Start
+caching those indexed results on first use while more than a quarter
+of work_mem remains. Then require a repeated hash. Record first sightings
+in both phases and always compare the entire key on lookup. The threshold
+controls admission only. A single fill may cross it, subject to the
+existing overall budget.
+
+Use both orders of the preceding join controls. Add **newhot** runs
+with 480 different integers starting at zero followed by 384 probes
+cycling over 2,000 through 2,006. Apply the same key generators for
+varchar, UUID and text. Also run the distinct-key control for varchar
+and text. Unconditional first-use caching increased newhot CPU by
+roughly half or more. The pressure check brought those medians back
+within 5.2% of baseline. Both orders retained identical EXPLAIN plans
+before and after on each engine.
+
+Times are median ms/query. RSS columns give independent maxima in MiB
+for ready / absolute peak / growth. Allocation is mean decimal MB/query
+in separate samples. Pass counts use the six paired CPU ratios per case.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Wall C / Lisp | C RSS | Lisp RSS | Lisp MB before → after | GC ms | Pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| int skew | 0.331 | 1.346 → 1.305 | 3.94 | 0.499 / 1.526 | 14.07 / 19.01 / 5.07 | 153.95 / 155.56 / 1.85 | 0.885 → 0.839 | 0.0 | 0 |
+| int cycle | 0.53 | 3.016 → 2.629 | 4.96 | 0.713 / 2.857 | 14.13 / 19.01 / 4.94 | 153.85 / 156.09 / 2.38 | 2.256 → 1.848 | 0.075 | 0 |
+| int distinct | 0.581 | 2.841 → 2.828 | 4.87 | 0.735 / 3.048 | 14.14 / 19.06 / 4.98 | 153.72 / 156.47 / 2.75 | 2.121 → 2.115 | 0.156 | 0 |
+| int many | 0.545 | 1.603 → 1.533 | 2.81 | 0.724 / 1.754 | 14.0 / 17.91 / 3.91 | 153.91 / 154.32 / 0.41 | 0.702 → 0.581 | 0.075 | 4 |
+| int miss | 0.192 | 0.42 → 0.394 | 2.05 | 0.366 / 0.565 | 14.19 / 18.07 / 3.94 | 153.82 / 154.16 / 0.35 | 0.136 → 0.135 | 0.0 | 4 |
+| varchar repeat | 0.438 | 1.498 → 1.465 | 3.35 | 0.6 / 1.685 | 14.07 / 18.6 / 4.53 | 154.0 / 155.47 / 1.62 | 0.802 → 0.734 | 0.0 | 0 |
+| bigint repeat | 0.357 | 0.938 → 0.89 | 2.49 | 0.563 / 1.086 | 14.19 / 18.1 / 3.98 | 153.95 / 154.29 / 0.36 | 0.364 → 0.296 | 0.0 | 4 |
+| int repeat | 0.36 | 0.918 → 0.875 | 2.43 | 0.53 / 1.075 | 14.19 / 17.92 / 3.73 | 153.91 / 154.26 / 0.35 | 0.364 → 0.325 | 0.0 | 4 |
+| int hot | 0.185 | 0.407 → 0.371 | 2.01 | 0.353 / 0.542 | 14.06 / 18.95 / 5.02 | 153.92 / 154.26 / 0.34 | 0.184 → 0.119 | 0.0 | 6 |
+| int late | 0.412 | 1.933 → 1.933 | 4.70 | 0.591 / 2.152 | 14.13 / 19.01 / 5.0 | 153.72 / 156.25 / 2.53 | 1.324 → 1.297 | 0.0 | 0 |
+| uuid indexrepeat | 0.27 | 1.35 → 0.937 | 3.47 | 0.426 / 1.162 | 14.06 / 19.7 / 5.64 | 153.85 / 154.2 / 0.35 | 0.749 → 0.412 | 0.096 | 0 |
+| bigint indexrepeat | 0.266 | 1.206 → 0.854 | 3.21 | 0.429 / 1.041 | 14.13 / 19.3 / 5.18 | 153.75 / 154.09 / 0.35 | 0.726 → 0.434 | 0.098 | 0 |
+| varchar indexrepeat | 0.332 | 1.664 → 1.019 | 3.07 | 0.493 / 1.234 | 14.19 / 23.45 / 9.26 | 153.65 / 158.81 / 5.16 | 0.902 → 0.539 | 0.0 | 1 |
+| int indexrepeat | 0.248 | 1.082 → 0.786 | 3.17 | 0.407 / 0.985 | 14.06 / 19.09 / 5.09 | 153.92 / 154.26 / 0.41 | 0.682 → 0.411 | 0.095 | 2 |
+| text repeat | 0.517 | 2.342 → 2.232 | 4.32 | 0.699 / 2.488 | 14.18 / 18.99 / 5.12 | 153.7 / 156.02 / 2.33 | 1.330 → 1.287 | 0.174 | 0 |
+| uuid repeat | 0.359 | 1.096 → 1.097 | 3.06 | 0.523 / 1.314 | 14.07 / 17.96 / 3.96 | 153.89 / 154.31 / 0.42 | 0.431 → 0.364 | 0.0 | 2 |
+| emoji indexrepeat | 0.454 | 3.39 → 3.051 | 6.73 | 0.626 / 3.267 | 14.19 / 29.37 / 15.24 | 153.85 / 167.76 / 13.91 | 2.112 → 1.850 | 0.0 | 0 |
+| mixed indexrepeat | 0.382 | 2.126 → 1.883 | 4.93 | 0.558 / 2.121 | 14.12 / 25.73 / 11.61 | 153.77 / 161.97 / 8.2 | 1.357 → 1.040 | 0.079 | 0 |
+| latin indexrepeat | 0.39 | 2.111 → 1.627 | 4.17 | 0.576 / 1.819 | 14.13 / 25.67 / 11.61 | 154.13 / 161.95 / 8.11 | 1.365 → 1.039 | 0.073 | 0 |
+| emoji repeat | 0.57 | 3.961 → 3.992 | 7.00 | 0.749 / 4.226 | 14.05 / 19.96 / 6.02 | 153.95 / 156.95 / 3.26 | 2.479 → 2.448 | 0.162 | 0 |
+| mixed repeat | 0.469 | 2.003 → 2.022 | 4.31 | 0.653 / 2.233 | 13.94 / 19.19 / 5.25 | 153.75 / 155.62 / 1.87 | 1.283 → 1.242 | 0.168 | 0 |
+| latin repeat | 0.469 | 2.001 → 2.069 | 4.41 | 0.626 / 2.307 | 14.19 / 18.88 / 4.81 | 153.9 / 155.7 / 1.88 | 1.283 → 1.241 | 0.174 | 0 |
+| text distinct | 0.889 | 5.699 → 5.806 | 6.53 | 1.102 / 6.084 | 14.05 / 28.99 / 14.93 | 153.82 / 165.09 / 11.28 | 3.624 → 3.623 | 0.153 | 0 |
+| varchar distinct | 0.893 | 3.926 → 3.981 | 4.46 | 1.09 / 4.188 | 14.19 / 23.41 / 9.41 | 153.67 / 160.25 / 6.57 | 2.603 → 2.577 | 0.074 | 0 |
+| text newhot | 0.781 | 3.631 → 3.784 | 4.84 | 0.973 / 4.018 | 13.99 / 27.01 / 13.14 | 153.72 / 164.92 / 11.2 | 2.474 → 2.463 | 0.15 | 0 |
+| uuid newhot | 0.441 | 2.418 → 2.468 | 5.60 | 0.584 / 2.693 | 14.06 / 19.61 / 5.55 | 153.72 / 156.34 / 2.63 | 1.472 → 1.423 | 0.08 | 0 |
+| varchar newhot | 0.601 | 2.677 → 2.815 | 4.68 | 0.783 / 3.037 | 14.0 / 22.78 / 8.83 | 153.84 / 158.67 / 4.83 | 1.696 → 1.657 | 0.0 | 0 |
+| int newhot | 0.416 | 2.046 → 1.979 | 4.76 | 0.579 / 2.171 | 14.19 / 19.2 / 5.07 | 153.67 / 155.92 / 2.25 | 1.349 → 1.330 | 0.0 | 0 |
+| int tiny | 0.346 | 0.967 → 0.915 | 2.64 | 0.512 / 1.105 | 14.19 / 18.04 / 3.98 | 153.95 / 154.79 / 1.03 | 0.359 → 0.319 | 0.0 | 4 |
+| int duplicate | 0.626 | 2.271 → 2.338 | 3.73 | 0.806 / 2.537 | 14.0 / 21.18 / 7.25 | 153.89 / 157.74 / 4.04 | 1.327 → 1.229 | 0.026 | 0 |
+| varchar cluster | 0.889 | 4.013 → 4.216 | 4.74 | 1.065 / 4.441 | 14.18 / 23.4 / 9.29 | 153.89 / 159.78 / 5.92 | 2.597 → 2.573 | 0.133 | 0 |
+| varchar scatter | 0.954 | 4.205 → 4.257 | 4.46 | 1.148 / 4.481 | 13.87 / 23.4 / 9.53 | 153.8 / 160.2 / 6.55 | 2.599 → 2.575 | 0.127 | 0 |
+| bigint scatter | 0.657 | 3.238 → 3.121 | 4.75 | 0.843 / 3.381 | 14.13 / 19.24 / 5.13 | 153.8 / 157.07 / 3.36 | 2.140 → 2.106 | 0.106 | 0 |
+| smallint reverse | 0.584 | 2.834 → 2.901 | 4.96 | 0.745 / 3.117 | 14.13 / 19.06 / 4.93 | 153.84 / 156.96 / 3.17 | 2.060 → 2.027 | 0.109 | 0 |
+| lateral index | 0.464 | 2.574 → 2.655 | 5.73 | 0.679 / 2.888 | 14.12 / 19.53 / 5.59 | 153.65 / 157.18 / 3.54 | 1.993 → 1.987 | 0.118 | 0 |
+| parameterized index | 0.337 | 1.664 → 1.672 | 4.96 | 0.503 / 1.892 | 14.13 / 19.43 / 5.3 | 153.83 / 156.57 / 2.74 | 1.071 → 1.045 | 0.027 | 0 |
+
+All 216 growth ratios met 2× and the maximum was 0.938×. CPU met 3×
+in 31 pairs, up from 28. Five met 2×. Indexed repeats for int4, bigint,
+UUID and varchar cut CPU by 27–39% and allocation by 40–45%. Their
+median ratios remain above 3×. The original LATERAL index case rose
+3.1%, clustered varchar rose 5.1%, and supplementary text remains
+expensive. Short UTF-8 decoding accounted for 57 of 377 self samples
+on repeated CJK text.
+
+The control REPL checked scratch use before, during and after EXPLAIN
+ANALYZE on four scalar joins. Only ordinary execution reused the outer
+scan vector. An additional 300 comparisons with C covered aggregate
+and materialized results, NULL extension, multiple matches, LIMIT,
+filters and variable join qualifications across five key types.
+
+The final x86-64 run passed strict compilation, 993 selected tests,
+1,177 legacy checks, 682 comparisons with C, crash replay of 6,206
+rows and 19 integration suites including physical replay and shutdown.
+The intermediate run that mishandled symbolic test qualifiers is
+preserved alongside the corrected rerun. Commands, patches and logs
+occupy 5.4 MiB in `../pg-ha-artifacts/pg-probe.ZCNiSS` after teardown.
+
+## Binding index rescans for parameterized joins
+
+PostgreSQL's `ExecReScanIndexScan` refreshes runtime keys on a retained
+scan descriptor. The Lisp join now binds the admitted path, canonical
+row reader, output identity and column placement once. Each probe owns
+a fresh cursor, visibility state, page handle and LIMIT counter. The
+outer row remains current until the scan closes.
+
+For a simple LATERAL projection, require an exact forward equality on
+one plain index column, a single matching runtime term and a bare
+immediate outer column of the same type. The original range resolver
+already reduces this full inclusive range to a point probe. Use the
+direct parameter path and project the requested slots after visibility
+checks. Retain the general plan for instrumented execution, partial or
+expression indexes, prefix ranges, offsets, additional predicates and
+nontrivial projections.
+
+Use the preceding paired protocols. The 22 join cases cover the original
+eight controls, repeated index probes and late arrivals, including
+the switch from 480 distinct keys to seven unseen hot keys. Each engine
+retained identical EXPLAIN plans in both orders across revisions. The
+control REPL confirmed binding for direct, LATERAL and scattered varchar
+probes. In 1,900 LATERAL repetitions the share of samples in GETF fell
+from 10.4% to 2.1%. Page reads and B-tree searches remain visible.
+
+Times are median ms/query. RSS columns give independent maxima in MiB
+for ready / absolute peak / growth. Allocation is mean decimal MB/query
+in separate samples. Pass counts use the six paired CPU ratios per case.
+
+| Case | C CPU | Lisp CPU before → after | CPU × | Wall C / Lisp | C RSS | Lisp RSS | Lisp MB before → after | GC ms | Pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| int hot | 0.176 | 0.388 → 0.348 | 1.98 | 0.341 / 0.53 | 14.19 / 19.14 / 5.02 | 153.86 / 154.2 / 0.34 | 0.119 → 0.115 | 0.0 | 6 |
+| int late | 0.409 | 1.888 → 1.181 | 2.88 | 0.581 / 1.361 | 14.07 / 19.13 / 5.07 | 153.91 / 155.23 / 1.32 | 1.296 → 0.692 | 0.0 | 5 |
+| uuid indexrepeat | 0.259 | 0.91 → 0.736 | 2.84 | 0.413 / 0.971 | 14.12 / 19.88 / 5.77 | 153.86 / 154.28 / 0.41 | 0.414 → 0.270 | 0.0 | 5 |
+| bigint indexrepeat | 0.262 | 0.825 → 0.666 | 2.54 | 0.433 / 0.879 | 14.0 / 19.11 / 5.24 | 153.9 / 154.26 / 0.41 | 0.435 → 0.261 | 0.0 | 6 |
+| varchar indexrepeat | 0.378 | 1.034 → 0.92 | 2.43 | 0.584 / 1.133 | 14.19 / 23.7 / 9.57 | 153.86 / 159.38 / 5.53 | 0.538 → 0.401 | 0.0 | 5 |
+| int indexrepeat | 0.257 | 0.755 → 0.595 | 2.32 | 0.416 / 0.81 | 14.0 / 19.14 / 5.13 | 153.84 / 154.18 / 0.35 | 0.412 → 0.261 | 0.0 | 6 |
+| text repeat | 0.524 | 2.247 → 2.215 | 4.23 | 0.702 / 2.442 | 14.18 / 19.18 / 5.0 | 154.02 / 156.21 / 2.2 | 1.287 → 1.289 | 0.174 | 0 |
+| uuid repeat | 0.347 | 1.057 → 1.068 | 3.07 | 0.521 / 1.27 | 14.0 / 18.01 / 4.15 | 153.86 / 154.21 / 0.36 | 0.364 → 0.364 | 0.0 | 2 |
+| text distinct | 0.887 | 5.698 → 4.105 | 4.63 | 1.073 / 4.308 | 14.12 / 29.12 / 15.0 | 153.98 / 165.72 / 11.87 | 3.623 → 2.559 | 0.149 | 0 |
+| varchar distinct | 0.896 | 4.358 → 2.712 | 3.02 | 1.067 / 2.98 | 13.98 / 23.38 / 9.47 | 153.96 / 159.78 / 5.82 | 2.578 → 1.515 | 0.075 | 3 |
+| text newhot | 0.789 | 3.751 → 2.809 | 3.56 | 0.975 / 3.005 | 14.2 / 27.11 / 12.93 | 153.93 / 165.18 / 11.25 | 2.462 → 1.833 | 0.072 | 0 |
+| uuid newhot | 0.463 | 2.392 → 1.453 | 3.14 | 0.664 / 1.651 | 14.19 / 19.61 / 5.68 | 153.96 / 155.62 / 1.7 | 1.422 → 0.755 | 0.0 | 0 |
+| varchar newhot | 0.601 | 2.716 → 1.886 | 3.14 | 0.775 / 2.088 | 14.13 / 22.84 / 8.83 | 153.85 / 158.65 / 4.82 | 1.656 → 1.025 | 0.0 | 3 |
+| int newhot | 0.414 | 1.945 → 1.185 | 2.86 | 0.57 / 1.376 | 14.2 / 19.07 / 5.01 | 153.9 / 155.66 / 1.76 | 1.330 → 0.709 | 0.0 | 4 |
+| int tiny | 0.351 | 0.903 → 0.925 | 2.64 | 0.502 / 1.108 | 14.19 / 17.91 / 3.73 | 153.73 / 154.77 / 1.05 | 0.318 → 0.319 | 0.0 | 4 |
+| int duplicate | 0.634 | 2.238 → 1.971 | 3.11 | 0.83 / 2.148 | 14.12 / 21.26 / 7.32 | 153.85 / 157.91 / 4.06 | 1.229 → 1.098 | 0.075 | 1 |
+| varchar cluster | 0.908 | 3.993 → 2.557 | 2.81 | 1.122 / 2.769 | 14.07 / 23.54 / 9.47 | 153.88 / 159.97 / 6.21 | 2.574 → 1.510 | 0.077 | 6 |
+| varchar scatter | 0.946 | 4.203 → 2.899 | 3.06 | 1.142 / 3.105 | 14.0 / 23.45 / 9.45 | 153.96 / 159.83 / 5.88 | 2.574 → 1.510 | 0.083 | 3 |
+| bigint scatter | 0.668 | 3.155 → 1.947 | 2.92 | 0.865 / 2.142 | 14.05 / 18.93 / 4.94 | 153.98 / 156.62 / 2.64 | 2.105 → 1.069 | 0.081 | 5 |
+| smallint reverse | 0.585 | 2.847 → 1.783 | 3.05 | 0.76 / 2.004 | 14.19 / 19.06 / 4.99 | 153.89 / 156.46 / 2.57 | 2.027 → 1.046 | 0.029 | 2 |
+| lateral index | 0.452 | 2.591 → 1.535 | 3.40 | 0.621 / 1.749 | 14.13 / 19.47 / 5.53 | 153.88 / 155.96 / 2.13 | 1.988 → 1.011 | 0.028 | 0 |
+| parameterized index | 0.343 | 1.722 → 1.459 | 4.26 | 0.525 / 1.633 | 14.12 / 19.49 / 5.37 | 153.84 / 156.24 / 2.4 | 1.045 → 0.933 | 0.025 | 0 |
+
+Indexed repeats across int4, int8, UUID and varchar met 3× CPU in
+22 of 24 pairs. The original LATERAL case used 41% less CPU and 49%
+less allocation, but still took 3.40× C. The direct parameterized case
+took 4.26× C. Overall 3× CPU passes rose from 23 to 66 of 132 and
+three met 2×. All growth ratios met 2×, with a maximum of 0.871×.
+The tiny sequential case rose 2.4% and repeated UUID rose 1.0%.
+
+### Pipelined point reads after binding rescans
+
+Repeat the 50,000-row prepared controls on separate cores with 8,192
+reads per sample at pipeline depth 32. Use two runs in each order.
+Each row reports median server CPU in µs/read for both revisions,
+the final ratio of medians, final maximum ready / peak / growth in
+MiB and 3× CPU passes out of 12. All warmed index checks passed.
+
+| Case | C CPU before → after | Lisp CPU before → after | CPU × | C RSS | Lisp RSS | Pass before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 5.312 → 5.108 | 15.826 → 15.271 | 2.99 | 14.43 / 27.82 / 13.44 | 154.05 / 160.58 / 6.53 | 6 → 7 |
+| int4 miss | 4.062 → 3.897 | 12.543 → 12.289 | 3.15 | 14.43 / 27.82 / 13.44 | 154.05 / 160.61 / 6.56 | 4 → 4 |
+| int8 hit | 5.004 → 4.872 | 15.656 → 15.864 | 3.26 | 14.51 / 28.23 / 13.73 | 154.05 / 163.38 / 9.39 | 4 → 1 |
+| int8 miss | 3.806 → 3.865 | 12.411 → 12.482 | 3.23 | 14.51 / 28.23 / 13.73 | 154.05 / 163.43 / 9.44 | 0 → 0 |
+| uuid hit | 5.529 → 5.095 | 17.038 → 16.952 | 3.33 | 14.31 / 31.44 / 17.25 | 154.06 / 169.64 / 15.66 | 6 → 1 |
+| uuid miss | 4.933 → 4.422 | 14.072 → 14.303 | 3.23 | 14.31 / 31.44 / 17.25 | 154.06 / 169.64 / 15.66 | 9 → 3 |
+| varchar(127) hit | 6.824 → 6.427 | 16.463 → 16.334 | 2.54 | 14.25 / 49.5 / 35.31 | 154.12 / 205.84 / 51.86 | 12 → 12 |
+| varchar(127) miss | 5.932 → 5.46 | 13.531 → 13.859 | 2.54 | 14.25 / 49.5 / 35.31 | 154.12 / 205.84 / 51.87 | 12 → 12 |
+| text hit | 6.175 → 5.724 | 17.815 → 18.841 | 3.29 | 14.38 / 49.67 / 35.36 | 154.13 / 206.48 / 52.35 | 7 → 0 |
+| text miss | 5.2 → 4.911 | 14.834 → 15.61 | 3.18 | 14.38 / 49.67 / 35.36 | 154.13 / 206.49 / 52.36 | 9 → 1 |
+
+CPU passes fell from 69 to 41 of 120. One pair met 2× CPU. All 120
+growth pairs met 2× with a maximum of 1.486×. Both reference and Lisp
+CPU changed across runs. For example, text hit CPU rose 5.8% in Lisp
+and fell 7.3% in C. Track these regressions separately from join gains.
+
+As a control, switch just `make-select-index-scan-iterator` inside
+each running Lisp server. Alternate four batches per version in balanced
+order with 12,000 reads per batch. A first version captured a LIMIT
+counter even on ordinary point reads, adding 30–37 bytes/read. Giving
+only limited rescans their own pull wrapper brought the final differences
+to −5 through +2 bytes/read. Same-server median CPU changed by −2.76%
+to +2.27%. These swaps do not establish the cause of the fresh-server
+pass decline.
+
+The final x86-64 run passed strict compilation, 994 selected tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206
+rows and 19 integration suites including parking, physical replay and
+shutdown. The indexed comparison fixture runs ANALYZE and asserts an
+index scan for each of five key types. Its first unanalysed trial chose
+a sequential scan. The archived runs also include an early REPL probe
+that misread a direct index node as a subquery, corrected before timing
+the new code. Commands, patches and logs occupy 5.3 MiB in
+`../pg-ha-artifacts/pg-rescan.Zrynw0` after RAM disk teardown.
+
+## Reusing B-tree match offsets and transferring TID ownership
+
+As in PostgreSQL's `_bt_binsrch` in `nbtsearch.c`, the high bound
+identifies the first candidate. Retain the checked value offset and
+count when that candidate compares equal. Start the remaining leaf
+or separator walk one slot later. A hole during the search still
+requires a linear walk. A cursor now hands out its own detached TID
+pairs. Only cloning copies the unread pairs. A disabled statement
+snapshot test hook also skips its mutex.
+
+Repeat the preceding depth-32 prepared reads in both orders, three
+samples each, on CPU 6 with clients on CPU 10. Each sample has 8,192
+reads over 50,000 rows. The table shows final median server CPU in
+µs/read, maximum absolute RSS and maximum growth from ready in MiB,
+and pairs meeting 3× CPU. Peak and growth maxima can differ by run.
+
+| Probe | C CPU | Lisp CPU | Ratio | C peak / growth | Lisp peak / growth | Pass / 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 4.81 | 19.06 | 3.96 | 27.75 / 13.38 | 160.66 / 6.68 | 0 |
+| int4 miss | 3.75 | 12.50 | 3.33 | 27.75 / 13.38 | 160.69 / 6.72 | 0 |
+| int8 hit | 4.85 | 15.41 | 3.18 | 28.03 / 13.79 | 163.41 / 9.42 | 0 |
+| int8 miss | 3.81 | 12.19 | 3.20 | 28.03 / 13.79 | 163.45 / 9.45 | 0 |
+| UUID hit | 4.85 | 17.13 | 3.54 | 31.57 / 17.12 | 168.87 / 14.75 | 0 |
+| UUID miss | 4.22 | 14.31 | 3.39 | 31.57 / 17.12 | 168.89 / 14.76 | 0 |
+| varchar(127) hit | 7.58 | 17.31 | 2.28 | 49.49 / 35.31 | 205.73 / 51.61 | 4 |
+| varchar(127) miss | 5.55 | 13.75 | 2.48 | 49.49 / 35.31 | 205.73 / 51.61 | 6 |
+| text hit | 5.89 | 18.47 | 3.14 | 49.48 / 35.17 | 206.38 / 52.29 | 1 |
+| text miss | 5.02 | 15.17 | 3.02 | 49.48 / 35.17 | 206.39 / 52.29 | 3 |
+
+Point CPU passes fell from 38 to 14 of 60. The eight original join
+cases fell from 21 to 18 of 48, and eight repeat and late-key controls
+rose from 35 to 38 of 48. The parameterized join measured 1.525 ms
+against 0.339 ms and LATERAL 1.511 ms against 0.450 ms. Maximum
+absolute join RSS including allocation samples was 23.47 MiB for C
+and 160.09 MiB for Lisp.
+All 156 final RSS growth pairs met 2×, with a worst ratio of 1.487×.
+Five CPU pairs met 2×.
+
+Both engines varied across fresh starts. UUID hit medians changed
+from 6.38 to 4.85 µs in C and 16.91 to 17.13 µs in Lisp. Alternating
+the six changed functions within each live server gave −2.19% to
++2.60% median CPU change for points and −3.45% to +1.65% for joins.
+Use four 12,000-read batches per version and eight 45-query batches
+per join version. Hits saved 14–17 bytes each, misses changed by at
+most one byte, and the duplicate join saved 32,603 bytes per query.
+The allocation reduction is repeatable. A CPU gain remains unproven.
+
+Strict compilation, 994 selected tests, 32 cursor detachment tests,
+1,177 legacy checks, 1,102 comparisons with C, replay of 6,206 rows,
+concurrent DELETE and VACUUM during the snapshot pause and 19
+integration suites passed. Normal reads no longer took the pause
+mutex. See `../pg-ha-artifacts/pg-point-search.jEnJvo` for the
+3.6 MiB archive including commands, source deltas, compressed logs
+and per-case tables in `point.txt`, `finalorig.txt` and `finalextra.txt`.
+
+## Reusing the terminal projection on prepared index scans
+
+Like PostgreSQL's `PortalStart` and `PortalRunSelect` in `pquery.c`,
+keep the running scan with the portal. A reusable single-table plan
+can now share its canonical row reader, source identity and single
+column projection. Each Execute that opens a scan validates its exact
+equality path and parameter width. The cursor, row scratch, snapshot
+and visibility cache remain private. A residual predicate, unsuitable
+parameter, instrumentation or origin capture uses the ordinary plan.
+
+Start a fresh image for the changed statement cache and execution
+structure layouts. A subsequent code reload replaces the reader builder.
+The next Bind rejects the old entry and plans again. A live reload
+test retained the prepared statement and verified a new reader and
+correct results on the same connection.
+
+Use the preceding five-type point protocol with 50,000 rows, 8,192
+reads per sample and three samples in each order. The pipeline has
+depth 32 with 127-character ASCII string keys. The serial holdout has
+19–127 character keys containing two-, three- and four-byte Unicode
+characters. The table shows final median CPU in µs/read for C and
+Lisp, the ratio of medians and the count meeting 3× in six pairs.
+
+| Probe | Pipeline C / Lisp | Ratio | Pass | Serial C / Lisp | Ratio | Pass |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 5.05 / 15.83 | 3.13 | 0 | 19.96 / 64.39 | 3.23 | 3 |
+| int4 miss | 3.84 / 12.39 | 3.23 | 0 | 18.44 / 50.57 | 2.74 | 3 |
+| int8 hit | 5.28 / 15.55 | 2.94 | 3 | 21.00 / 58.11 | 2.77 | 6 |
+| int8 miss | 3.94 / 12.33 | 3.13 | 3 | 21.57 / 45.30 | 2.10 | 6 |
+| UUID hit | 6.16 / 16.40 | 2.66 | 6 | 19.56 / 65.68 | 3.36 | 2 |
+| UUID miss | 5.56 / 13.67 | 2.46 | 6 | 18.73 / 52.44 | 2.80 | 3 |
+| varchar(127) hit | 5.88 / 17.80 | 3.03 | 3 | 23.33 / 63.94 | 2.74 | 3 |
+| varchar(127) miss | 5.04 / 14.53 | 2.88 | 4 | 21.29 / 52.85 | 2.48 | 6 |
+| text hit | 6.12 / 17.64 | 2.88 | 3 | 24.19 / 67.36 | 2.79 | 5 |
+| text miss | 5.07 / 14.76 | 2.91 | 5 | 20.29 / 56.42 | 2.78 | 6 |
+
+Pipeline passes improved from 18 to 33 of 60. Serial passes fell
+from 47 to 43 of 60. The original eight join cases fell from 21 to
+10 of 48, and repeat and late-key controls rose from 34 to 36 of 48.
+The direct parameterized join measured 4.34× and LATERAL 3.34×.
+Three of 216 CPU pairs met 2×. All 216 RSS growth pairs met 2×
+with a maximum of 1.486×. Across point samples absolute peaks were
+49.68 MiB C and 206.47 MiB Lisp, with maximum growth 35.43 and
+52.43 MiB. Joins including allocation samples peaked at 23.66 and
+160.56 MiB with growth of 9.47 and 6.75 MiB.
+
+A trace confirmed 500 uses of the layout across the five key types.
+Switching just the reader on a single cached plan per type saved
+1.16–5.71% CPU in all ten hit and miss cases. Four 12,000-read batches
+per mode saved 157–240 bytes per hit and 126–129 per miss. The first
+toggle attempt stopped when the catalog generation advanced from 3
+to 4. Disable autovacuum on the disposable table for that control
+and the reload probe only. Paired timings retain ordinary settings.
+
+Strict compilation, 995 selected tests, 32 cursor tests, 1,177 legacy
+checks, 1,102 comparisons with C, crash replay of 6,206 rows and 19
+integration suites passed. The portal test suspends a warm scan across
+a differently keyed probe, a bigint outside the smallint domain and
+a NULL before consuming the exact remaining rows. Commands, patches
+and logs occupy 3.2 MiB in `../pg-ha-artifacts/pg-owner.hO3tke`.
+See `stable.txt`, `point.txt`, `hold.txt`, `finalorig.txt` and
+`finalextra.txt` in the archived run for per-case results.
+
+## Backend query generations for deferred cancellation
+
+PostgreSQL clears idle cancellations in ProcessInterrupts in
+`src/backend/tcop/postgres.c`. In pg-lisp a deferred request can outlive
+the command it targeted. Capture the backend and its active generation
+under the admission lock and check both at delivery. Advancing a local
+integer removes the shared hash lookup and token allocation on every
+command. The backend structure changed, so start a fresh image.
+
+For 1,024 prepared int4 hits, Linux process I/O counters showed 2,048
+reads at depth one and 1,056 at depth 32. Both depths used 1,024 writes
+and zero disk bytes. The kernel denied attaching strace. In a separate
+control with no cancellation traffic, alternate the old and new begin
+and end functions on one server for four 12,000-read batches each.
+Allocation fell 44–51 bytes per lookup. CPU ranged from 5.35% faster
+on int4 misses to 7.17% slower on text misses.
+
+Fresh-server median CPU in microseconds per lookup, C followed by Lisp.
+Pass counts are out of six paired samples at 3×. Serial controls use
+mixed widths and multibyte strings.
+
+| Probe | Pipeline C / Lisp | Ratio | Pass | Serial C / Lisp | Ratio | Pass |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 4.946 / 16.93 | 3.42 | 2 | 26.079 / 56.599 | 2.17 | 5 |
+| int4 miss | 3.72 / 13.369 | 3.59 | 0 | 18.336 / 53.024 | 2.89 | 3 |
+| int8 hit | 5.137 / 16.21 | 3.16 | 2 | 20.391 / 62.292 | 3.05 | 3 |
+| int8 miss | 4.083 / 12.34 | 3.02 | 2 | 19.11 / 51.666 | 2.7 | 5 |
+| uuid hit | 5.541 / 15.569 | 2.81 | 4 | 22.131 / 59.559 | 2.69 | 3 |
+| uuid miss | 4.937 / 13.606 | 2.76 | 5 | 20.682 / 52.123 | 2.52 | 6 |
+| varchar(127) hit | 5.69 / 16.291 | 2.86 | 6 | 22.845 / 58.364 | 2.55 | 6 |
+| varchar(127) miss | 4.987 / 13.95 | 2.8 | 5 | 22.049 / 48.305 | 2.19 | 6 |
+| text hit | 6.577 / 18.73 | 2.85 | 4 | 26.023 / 63.588 | 2.44 | 6 |
+| text miss | 6.342 / 15.804 | 2.49 | 3 | 23.724 / 55.499 | 2.34 | 6 |
+
+Against the starting snapshot, pipeline passes stayed at 33/60,
+serial passes fell from 55 to 49/60 and joins rose from 53 to 55/96.
+Direct parameterized probes used 0.333 / 1.514 ms and LATERAL used
+0.448 / 1.547 ms. Overall CPU passes fell from 141 to 137/216 with
+five at 2×. All growth pairs met 2×, with a maximum ratio of 1.477×.
+The maxima below are independent across runs and include the separate
+join allocation samples.
+
+| Group | Engine | Ready MiB | Peak MiB | Growth MiB |
+|---|---|---:|---:|---:|
+| Points | C | 14.49 | 49.50 | 35.31 |
+| Points | Lisp | 154.20 | 206.09 | 52.04 |
+| Joins | C | 14.19 | 23.60 | 9.47 |
+| Joins | Lisp | 154.08 | 160.38 | 6.61 |
+
+Strict compilation, 996 selected tests, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. The integration harness used Python
+stand-ins for the control and stalled-startup clients. The archived
+commands, patches and logs occupy 3.0 MiB in
+`../pg-ha-artifacts/pg-socket.WVl0eZ`. See `swap.txt`, `point.txt`,
+`hold.txt`, `finalorig.txt` and `finalextra.txt` for the individual runs.
+
+## Reuse B-tree page counts during binary search
+
+Like `_bt_binsrch` in `src/backend/access/nbtree/nbtsearch.c`, use one
+line pointer count for the page. The caller passes the count separately
+from the exclusive upper bound because a search can cover a subrange.
+The comparison yields −1, 0, 1 or NIL for a hole. Declaring that range
+removed three generic numeric calls from the compiled bound update.
+SBCL emitted 2,862 bytes for the function, down from 3,005. Reload the
+whole B-tree file under the admission gate to update all callers together.
+
+On one server per workload, alternate the original and new branch and
+leaf searches in eight batches, four per version. All seven indexed
+joins used 2.13–6.93% less median server CPU. The tiny sequential control
+ran 4.80% slower. Point CPU varied from 6.94% faster to 1.38% slower,
+with allocation differences within four bytes per lookup.
+
+Fresh-server median CPU in microseconds per lookup, C followed by Lisp.
+Pass counts are out of six paired samples at 3×. Serial controls use
+mixed widths and multibyte strings.
+
+| Probe | Pipeline C / Lisp | Ratio | Pass | Serial C / Lisp | Ratio | Pass |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 4.993 / 14.552 | 2.91 | 6 | 23.545 / 53.3 | 2.26 | 6 |
+| int4 miss | 3.883 / 11.849 | 3.05 | 1 | 19.396 / 44.316 | 2.28 | 6 |
+| int8 hit | 4.933 / 15.412 | 3.12 | 2 | 21.284 / 57.344 | 2.69 | 5 |
+| int8 miss | 3.754 / 12.508 | 3.33 | 0 | 18.764 / 46.994 | 2.5 | 6 |
+| uuid hit | 5.259 / 15.587 | 2.96 | 4 | 23.184 / 62.204 | 2.68 | 5 |
+| uuid miss | 4.609 / 12.95 | 2.81 | 6 | 21.255 / 53.443 | 2.51 | 6 |
+| varchar(127) hit | 6.657 / 16.388 | 2.46 | 6 | 22.424 / 65.479 | 2.92 | 4 |
+| varchar(127) miss | 5.562 / 13.593 | 2.44 | 6 | 20.828 / 54.659 | 2.62 | 6 |
+| text hit | 7.329 / 17.965 | 2.45 | 6 | 24.725 / 64.187 | 2.6 | 6 |
+| text miss | 6.118 / 15.044 | 2.46 | 6 | 21.683 / 55.321 | 2.55 | 6 |
+
+Pipeline CPU passes rose from 30 to 43/60 and serial from 49 to 56/60.
+Join passes fell from 53 to 47/96. Direct parameterized probes moved
+from 0.338 / 1.516 ms to 0.343 / 1.498 ms and LATERAL moved from
+0.449 / 1.491 ms to 0.458 / 1.524 ms. The ratios also reflect movement
+in the C baseline. For example, pipelined text hits went from
+6.372 / 17.721 to 7.329 / 17.965 µs. Overall 146/216 CPU pairs met
+3×, up from 132, with five at 2×. All growth pairs met 2×, peaking at
+1.496×. Independent maxima include join allocation samples.
+
+| Group | Engine | Ready MiB | Peak MiB | Growth MiB |
+|---|---|---:|---:|---:|
+| Points | C | 14.49 | 49.68 | 35.31 |
+| Points | Lisp | 154.25 | 206.67 | 52.42 |
+| Joins | C | 14.20 | 23.57 | 9.60 |
+| Joins | Lisp | 154.07 | 160.32 | 6.54 |
+
+Strict compilation, 996 selected tests, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. As in the preceding run, Python handled
+the control and stalled-startup client calls. The archive at
+`../pg-ha-artifacts/pg-search.1gH8HO` holds 3.0 MiB of commands, patches
+and logs. Use `dcdis` for the baseline disassembly after a launcher error
+in `dcdumpbase`. See `swap.txt`, `jswap.txt`, `point.txt`, `hold.txt`,
+`finalorig.txt` and `finalextra.txt` for per-case results.
+
+## Heap visibility state for indexed probes and fixed-width batches
+
+As in `heap_hot_search_buffer` in `src/backend/access/heap/heapam_indexscan.c`,
+test the candidate tuple against the scan snapshot before returning it.
+The previous iterator created a fresh visibility reader per heap page.
+Tracing one direct or LATERAL join counted 546 readers called once.
+Scattered smallint, bigint and varchar joins each had 690. A duplicate
+join instead used 684 readers three times each.
+
+The index iterator now allocates visibility state on its first successful
+page acquisition and resets it before reading each replacement page.
+The common check always tests invalid xmin first and reads the current
+tuple's infomask. Reuse requires the same raw insertion XID and epoch
+reference, no current writer XID and no deleting XID. Sequential readers
+share the check. Fixed-width hash batches use page-local state with
+dynamic extent and retain their existing committed-transaction cell.
+
+Deferring the reader until the second tuple lost the first status lookup
+and cost 9.88% CPU on duplicate joins. Capturing the fields individually
+added 45–51 bytes per miss. Grouping them and using direct slot access
+removed two generic writes in SBCL disassembly. On the final version,
+alternating old and new iterators on the same server saved 60–68 bytes
+per hit, with misses within two bytes. Duplicate CPU changed by +0.36%.
+The direct and LATERAL joins allocated 889 and 966 kB per execution,
+down 35 kB each in fresh-server samples.
+
+Fresh-server median CPU in microseconds per lookup, C followed by Lisp.
+Pass counts are out of six paired samples at 3×.
+
+| Probe | Pipeline C / Lisp | Ratio | Pass | Serial C / Lisp | Ratio | Pass |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 hit | 5.986 / 14.377 | 2.4 | 6 | 20.686 / 55.255 | 2.67 | 6 |
+| int4 miss | 4.469 / 11.532 | 2.58 | 6 | 18.354 / 47.645 | 2.6 | 4 |
+| int8 hit | 5.161 / 15.226 | 2.95 | 4 | 19.469 / 60.629 | 3.11 | 2 |
+| int8 miss | 4.208 / 11.999 | 2.85 | 3 | 16.784 / 51.069 | 3.04 | 3 |
+| uuid hit | 5.091 / 16.851 | 3.31 | 2 | 19.801 / 60.956 | 3.08 | 3 |
+| uuid miss | 4.493 / 13.74 | 3.06 | 3 | 21.035 / 53.406 | 2.54 | 3 |
+| varchar(127) hit | 5.941 / 19.084 | 3.21 | 3 | 25.813 / 57.294 | 2.22 | 6 |
+| varchar(127) miss | 5.085 / 15.961 | 3.14 | 3 | 23.906 / 49.816 | 2.08 | 6 |
+| text hit | 5.806 / 20.768 | 3.58 | 3 | 24.572 / 60.639 | 2.47 | 6 |
+| text miss | 5.012 / 16.849 | 3.36 | 3 | 21.253 / 49.838 | 2.34 | 6 |
+
+Pipeline passes fell from 38 to 36/60, serial rose from 36 to 45/60,
+and indexed joins and controls fell from 59 to 52/96. Direct probes
+moved from 0.341 / 1.448 ms to 0.330 / 1.463 ms and LATERAL from
+0.446 / 1.483 ms to 0.446 / 1.531 ms. Overall CPU passes stayed at
+133/216 with six at 2×. All 216 growth pairs met 2×.
+
+The independent spill sweep uses `t/hash-join-fixed-width.py` fixtures
+with 100,000 rows per side and 64 KiB work memory. Two fresh server
+pairs per type ran in opposite orders on CPU 6 with clients on CPU 10.
+Each checked the hash plan and result, warmed once and timed three
+batches of seven joins. A fourth batch measured allocation and GC.
+Times are medians in ms per join, C followed by Lisp. Spill bytes are
+the Lisp plan's writes per join, equal to bytes read.
+
+| Key | Prior CPU | Final CPU | Ratio | Lisp CPU saved | Final elapsed | Spill bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 18.358 / 21.871 | 18.44 / 18.771 | 1.018 | 14.2% | 18.863 / 19.215 | 1600000 |
+| int8 | 19.731 / 25.912 | 19.676 / 23.499 | 1.194 | 9.3% | 20.075 / 24.003 | 3200000 |
+| float4 | 19.316 / 22.21 | 19.178 / 19.142 | 0.998 | 13.8% | 19.696 / 19.576 | 1600000 |
+| float8 | 20.034 / 27.37 | 20.568 / 24.752 | 1.203 | 9.6% | 21.057 / 25.16 | 3200000 |
+| date | 18.462 / 21.536 | 18.453 / 18.678 | 1.012 | 13.3% | 18.868 / 19.09 | 1600000 |
+| time | 19.716 / 26.368 | 19.681 / 24.419 | 1.241 | 7.4% | 20.105 / 24.848 | 3200000 |
+| timestamp | 19.858 / 26.326 | 20.022 / 23.511 | 1.174 | 10.7% | 20.451 / 23.933 | 3200000 |
+| timestamptz | 19.724 / 26.491 | 19.716 / 23.748 | 1.205 | 10.4% | 20.184 / 24.178 | 3200000 |
+| interval | 20.624 / 27.065 | 20.782 / 24.373 | 1.173 | 9.9% | 21.184 / 24.77 | 2000000 |
+
+All 54 spill pairs met 2× CPU and 3× growth. Growth met 2× on 51/54,
+down from 53/54, with a maximum of 2.031×. The per-type allocation
+means increased by 18–36 kB to 1.58–2.09 MB per join. Mean GC CPU
+ranged from 0 to 0.218 ms. Independent RSS maxima include the separate
+allocation batches.
+
+| Group | Engine | Ready MiB | Peak MiB | Growth MiB |
+|---|---|---:|---:|---:|
+| Points | C | 14.50 | 49.68 | 35.17 |
+| Points | Lisp | 154.16 | 205.84 | 51.95 |
+| Indexed joins and controls | C | 14.19 | 23.68 | 9.54 |
+| Indexed joins and controls | Lisp | 153.95 | 160.38 | 6.57 |
+| Fixed-width spill | C | 14.19 | 32.13 | 18.07 |
+| Fixed-width spill | Lisp | 154.15 | 187.41 | 33.63 |
+
+Strict compilation, 997 selected tests, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. Tests place an invalid tuple after a
+visible tuple with the same xmin on both index and fixed-width paths.
+The integration harness used Python for the control and stalled-startup
+clients. Only the state docstring changed after the final code snapshot.
+The 5.7 MiB archive at `../pg-ha-artifacts/pg-visible.GKk4n3` includes
+the intermediate trials and final DD5 scripts. See `swap.txt`, `jswap.txt`,
+`point.txt`, `hold.txt`, `finalorig.txt`, `finalextra.txt` and `fixed.txt`.
+
+## Stack allocation for fixed-width visibility state
+
+PostgreSQL's `page_collect_tuples` in `src/backend/access/heap/heapam.c`
+keeps its batch MVCC state local to the page walk. The Lisp walkers
+declared dynamic extent, but SBCL still called the out-of-line constructor.
+Proclaiming the constructor inline before its structure definition removed
+that call from all three walkers. Across 25,000, 100,000 and 400,000 empty
+page visits, int4, int8 and interval each went from about 32 bytes per page
+to zero measured allocation. Sequential readers and index iterators retain
+ordinary heap state across calls.
+
+Repeat the preceding 100,000-row spill comparison with the same CPU pins,
+plans, paired counts and separate allocation batches. CPU and elapsed
+columns show median ms per execution for C / Lisp. Allocation columns give
+Lisp bytes per join, rounded independently. All 54 pairs met 2× CPU and
+3× growth. The highest CPU ratio was 1.286×. Growth met 2× in 48/54,
+down from 53/54, with a maximum of 2.087×. The consistent gain was
+allocation. Median CPU moved in both directions.
+
+| Key | Prior CPU | Final CPU | Ratio | Final elapsed | Allocation before → after | Bytes saved |
+|---|---:|---:|---:|---:|---:|---:|
+| int4 | 18.4 / 18.916 | 18.41 / 18.889 | 1.026 | 18.862 / 19.344 | 1988447 → 1955081 | 33366 |
+| int8 | 19.527 / 24.09 | 19.833 / 24.128 | 1.217 | 20.204 / 24.571 | 2089890 → 2070703 | 19187 |
+| float4 | 19.348 / 19.263 | 19.075 / 19.515 | 1.023 | 19.484 / 19.921 | 1995511 → 1953773 | 41738 |
+| float8 | 20.213 / 25.688 | 19.861 / 24.996 | 1.259 | 20.215 / 25.393 | 2093239 → 2068175 | 25064 |
+| date | 18.574 / 19.089 | 18.801 / 19.128 | 1.017 | 19.19 / 19.555 | 1980863 → 1955393 | 25470 |
+| time | 19.931 / 24.375 | 19.97 / 24.381 | 1.221 | 20.348 / 24.844 | 2073861 → 2050637 | 23224 |
+| timestamp | 19.69 / 24.064 | 20.453 / 24.626 | 1.204 | 20.926 / 25.031 | 2080022 → 2047673 | 32349 |
+| timestamptz | 19.897 / 24.252 | 19.802 / 24.34 | 1.229 | 20.195 / 24.79 | 2076200 → 2048213 | 27987 |
+| interval | 20.772 / 24.807 | 24.318 / 24.527 | 1.009 | 25.145 / 24.885 | 1576037 → 1542622 | 33415 |
+
+The pipelined point control rose from 34 to 41/60 CPU passes and the
+eight original join cases fell from 22 to 20/48. Direct indexed joins
+took 0.344 / 1.460 ms and LATERAL 0.465 / 1.525 ms. All 108 growth
+comparisons met 2×. These controls still miss the CPU goal.
+
+## Storage, view and foreign-key regression sweeps
+
+The following fresh-server results use the standard image on CPU 6,
+client on CPU 10 and a 12 GiB noswap RAM disk. Allocation and GC runs
+are separate from timing. RSS columns give independent maximum MiB
+for C / Lisp, including setup above each engine's own ready baseline.
+
+| Workload | Ready | Absolute peak | Growth | Worst growth ratio |
+|---|---:|---:|---:|---:|
+| Fixed-width spill | 14.20 / 183.81 | 32.14 / 205.97 | 18.20 / 34.16 | 2.087 |
+| Pipeline points | 14.43 / 154.21 | 49.67 / 206.38 | 35.36 / 52.48 | 1.484 |
+| Indexed joins and controls | 14.19 / 153.91 | 23.66 / 160.45 | 9.54 / 6.57 | 0.665 |
+| Catalog, containment and rewrites | 14.44 / 154.06 | 29.86 / 162.97 | 15.50 / 9.01 | 0.724 |
+| Views, 31 samples | 14.19 / 153.95 | 25.41 / 159.72 | 11.29 / 5.81 | 0.532 |
+| Foreign keys | 14.27 / 153.98 | 20.68 / 160.00 | 7.89 / 6.11 | 0.813 |
+
+All 33 storage pairs passed. Five catalog cases over 100 cycles each
+met 2× CPU, including three autocommit pairs at 1.682–1.797×. Keep
+backing-filesystem results separate. Maximum CPU for 400 containment
+scans of 2,048 rows was 2.516× on nullable int2. The 36,000-row rewrites
+peaked at 2.486× for text to int4. The shuffled int4 to int8 case
+reached 2.382×. These results cover containment and rewrites independently
+of scalar point probes.
+
+Three sweeps of primary, ordered holdout and shuffled holdout views
+used 12,000 rows and checked counts and plans. All 84 ratios of
+nine-sample CPU medians met 3×. Another three sweeps at 31 samples
+passed 84/84 CPU and 36/36 growth comparisons. Nested varchar counts
+reached 2.938× and ordered varchar joins 2.690×. Individual CPU
+pairs exceeded 3× in 26/756 and 101/2,604 samples respectively.
+The largest 31-sample outlier was a UUID join at 7.04×.
+
+Each of three foreign-key sweeps ran 22 isolated cases with nine
+connections each. All 198 phase medians met 3× CPU, peaking at 2.470×,
+and all 66 growth ratios met 2×. Float4 plain inserts measured
+2.197×, 2.277× and 2.164×. Nullable composite inserts measured
+1.667×, 1.544× and 1.485×. Of 1,782 individual pairs, 81 exceeded 3×,
+including an int4 cascade at 39.35× (0.311 / 12.232 ms).
+
+In separate instrumented repeats, all eight misses in 162 foreign-key
+pairs coincided with GC. Seven of 20 misses in 496 view pairs recorded
+GC. The other 13 were joins. Control reads bracket a slightly wider
+window than statement CPU, so these observations cannot attribute
+every outlier to GC. Preserve the individual samples alongside medians.
+
+Strict compilation, 997 selected tests, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. Python handled control and stalled
+startup client calls in the integration harness. The 3.3 MiB archive at
+`../pg-ha-artifacts/pg-batch.EwWHSj` includes scripts, disassembly, plans
+and logs. See `delta.txt`, `fixed.txt`, `point.txt`, `finalorig.txt`,
+`storage.txt`, `views31.txt`, `raw31.txt`, `fk.txt` and `gc.txt`.
+
+## Reusing closed index probes within a join
+
+Like PostgreSQL's `ExecReScanIndexScan` in `nodeIndexscan.c`, the inner
+scan refreshes its key for each outer row. The join keeps callbacks and
+private scratch while each streaming probe gets a fresh registered SQL
+iterator. Protected release drops the outer row, cursor and replay data
+even on early LIMIT. Buffered or detached probes retire on close. A
+changed snapshot or TOAST demand requires fresh setup. Restart the Lisp
+image for the changed TID state layout.
+
+The direct and LATERAL workloads each opened once and reopened 799 times.
+Alternating old and new functions in the same server reduced median CPU
+2.9–9.3% on all seven indexed joins. The tiny sequential control ran 5.9%
+slower and never called the reopener. Ordinary point reads allocated
+30–36 more bytes per lookup. Their CPU changes ranged from −5.8% to +2.3%.
+The old functions in this comparison used the new structure layout.
+
+Fresh servers ran both engine orders. Times below are median server CPU
+in milliseconds per query. Allocation comes from separate instrumented
+repeats and uses decimal kB per query.
+
+| Join | C | Lisp before | Lisp after | After / C | Lisp kB before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Direct | 0.347 | 1.458 | 1.361 | 3.92× | 889 → 417 |
+| LATERAL | 0.452 | 1.487 | 1.400 | 3.10× | 967 → 429 |
+
+| Paired trials | CPU ≤3× before | CPU ≤3× after | Growth ≤2× after |
+| --- | ---: | ---: | ---: |
+| Original joins | 26/48 | 34/48 | 48/48 |
+| Repeated-key holdouts | 36/48 | 37/48 | 48/48 |
+| Pipelined reads | 24/60 | 46/60 | 60/60 |
+| Serial reads | 51/60 | 54/60 | 60/60 |
+
+No revised CPU pair reached 2×. The repeated text and UUID joins still
+measured 4.13× and 3.01×. The same-server results suggest that run
+variation contributed to the large change in pipelined pass counts.
+Peak RSS growth reached 1.47× C. Independent maxima in MiB for ready,
+absolute peak and growth were 14.49 / 49.48 / 35.42 for C and
+154.17 / 205.53 / 51.58 for Lisp, including allocation repeats.
+
+Strict compilation, 998 selected cases, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. Python handled control and stalled
+startup clients. The initial final-snapshot run omitted a test name
+prefix and stopped during selection. The corrected run is `df3verifyok`.
+The 12 GiB noswap tmpfs held active workloads, caches and logs. See
+`../pg-ha-artifacts/pg-rescan.bPOn8N` for the 3.6 MiB archive including
+`df3.patch`, `jswap.txt`, `swap.txt`, `finalorig.txt`, `finalextra.txt`,
+`point.txt`, `hold.txt` and `maxima.txt`.
+
+## Runtime keys and transaction status across index probes
+
+Bind the admitted outer column and index types once per join. Like
+`ExecIndexEvalRuntimeKeys` in `nodeIndexscan.c`, each probe reads the
+current outer row. Both paths use the same representation and integer
+width checks. The encoder consumes a stack-allocated singleton list and
+returns owned bytes. Start a fresh Lisp image for the TID state and
+rescan layout changes.
+
+The join bound one reader for 800–838 probes with no generic key calls.
+Alternating functions on one server saved 25.6–27.6 kB per indexed join.
+CPU ranged from 2.75% faster to 0.68% slower. Profiling this intermediate
+build found 550 CLOG calls for 28 XIDs in both direct and LATERAL joins.
+Of 546 inner heap acquisitions, 519 repeated the previous block. Scattered
+bigint probes repeated just 28 of 690, yet made 694 calls for 24 XIDs.
+
+The final build counts page acquisitions across same-snapshot reopens.
+After eight acquisitions it keeps the existing full-XID cache until the
+join replaces or retires the probe. As in PostgreSQL's `TransactionLogFetch`
+in `transam.c`, only final statuses qualify. Page-local visibility still
+resets and every tuple must pass the snapshot check. Direct and LATERAL
+calls fell to 35, scattered calls to 31. Alternating the cache change
+alone saved 12.2–16.8% CPU on all seven indexed cases at a cost of
+0.9–2.6 kB per join. The sequential control ran 3.7% slower.
+
+Fresh servers ran both engine orders. Times are median server CPU in
+milliseconds per query. Allocation uses separate instrumented repeats.
+
+| Join | C | Lisp before | Lisp after | After / C | Lisp kB before → after | CPU ≤3× |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 0.348 | 1.363 | 1.193 | 3.430× | 417 → 392 | 0/6 |
+| LATERAL | 0.457 | 1.417 | 1.165 | 2.549× | 429 → 405 | 6/6 |
+| Reverse smallint | 0.579 | 1.599 | 1.357 | 2.341× | 416 → 392 | 6/6 |
+| Scattered bigint | 0.666 | 1.891 | 1.545 | 2.321× | 446 → 421 | 6/6 |
+| Scattered varchar | 0.959 | 2.682 | 2.397 | 2.499× | 888 → 863 | 6/6 |
+
+| Paired trials | CPU ≤3× before | CPU ≤3× after | Growth ≤2× after |
+| --- | ---: | ---: | ---: |
+| Original joins | 34/48 | 40/48 | 48/48 |
+| Repeated-key holdouts | 36/48 | 38/48 | 48/48 |
+| Pipelined reads | 36/60 | 32/60 | 60/60 |
+| Serial reads | 40/60 | 37/60 | 60/60 |
+
+Only 10/216 final CPU pairs met 2×. The point-read regression needs
+further isolation. Alternating the key and scan functions while keeping
+the current TID state showed −4.1% to +6.1% CPU and allocation deltas
+within four bytes per lookup. Int4 misses and text hits and misses
+were slower. Repeated text measured 4.31× C and repeated UUID 2.98×.
+Short UTF-8 decoding led the intermediate text profile at 14.4%.
+B-tree lower-bound search led final indexed profiles at 9.5–16.8%.
+
+Maximum paired RSS growth was 1.48× C. Independent maxima in MiB for
+ready, absolute peak and growth including allocation repeats were
+14.49 / 49.85 / 35.36 for C and 154.11 / 206.28 / 52.21 for Lisp.
+
+Strict compilation, 1,000 selected cases, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. Python handled control and stalled
+startup clients. The 4.6 MiB archive at `../pg-ha-artifacts/pg-key.T6sHLX`
+includes `dg3.patch`, `jswap3.txt`, `pswap3.txt`, `finalorig3.txt`,
+`finalextra3.txt`, `point3.txt`, `hold3.txt`, profiles and counts.
+
+## Reusing the inner row across index probes
+
+Keep one decode vector per bound join scan. Both the canonical and
+general decoders can write into it. The general decoder initializes all
+slots to SQL NULL before reading the tuple. Join assembly copies slots
+and memo admission copies retained rows. Close clears the vector, so a
+later memo hit cannot keep an earlier wide row alive. Reopened probes
+reuse the visibility record and reset page-local fields on acquisition.
+EOF and page switches check the actual handle for a pin. Validation can
+fail after pinning but before recording a block number.
+
+### Search experiments
+
+PostgreSQL's `_bt_binsrch` selects its comparison threshold outside the
+loop. Trying this here reduced generated code from 2,862 to 2,576 bytes
+without a consistent CPU benefit. Splitting by page and key type grew
+the function to 5,479 bytes. A checked slot prediction saved 4.5% and
+6.9% on regular direct and LATERAL inputs but gave little improvement
+on independently sampled keys. A wider neighborhood slowed shuffled
+bigint by 4.9%. All these B-tree experiments were removed.
+
+### Results
+
+On one server per case, alternate the two scan and binder implementations
+for eight batches. The final implementation saved 17.8–99.7 kB per
+indexed join. On six independent cases with irregular gaps, including
+reverse order, duplicates and two shuffled orders, savings were
+21.6–96.9 kB. CPU ranged from −0.72% to +2.49% on the original indexed
+cases and −1.50% to +2.83% with irregular keys. The sequential control
+ran 4.28% slower. Treat this as an allocation improvement.
+
+Fresh servers ran both engine orders. Times are median server CPU in
+milliseconds per query. Allocation uses separate instrumented repeats.
+
+| Join | C before → after | Lisp before → after | Final ratio | Lisp kB before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 0.427 → 0.346 | 1.141 → 1.129 | 3.261× | 393 → 349 |
+| LATERAL | 0.440 → 0.453 | 1.178 → 1.189 | 2.624× | 405 → 388 |
+
+| Paired trials | CPU ≤3× before | CPU ≤3× after | Growth ≤2× after |
+| --- | ---: | ---: | ---: |
+| Original joins | 41/48 | 40/48 | 48/48 |
+| Repeated-key holdouts | 39/48 | 37/48 | 48/48 |
+| Pipelined reads | 25/60 | 23/60 | 60/60 |
+| Serial reads | 56/60 | 32/60 | 60/60 |
+
+Only 12/216 final CPU pairs met 2×. Direct joins missed all six pairs
+despite the lower Lisp median. Repeated text and UUID reached 4.04×
+and 3.03×. Serial text hits went from 23.634 / 68.049 µs to
+19.694 / 69.406 µs (C / Lisp). Alternating functions on one server
+showed −1.01% to +4.08% CPU across serial reads and −2.74% to +2.43%
+at depth 32. Allocation varied by at most eight bytes per read. The
+serial pass-count decrease remains unresolved.
+
+Worst paired RSS growth was 1.49× C. Independent maxima in MiB for
+ready, absolute peak and growth including allocation repeats were
+14.50 / 49.87 / 35.37 for C and 154.20 / 206.35 / 52.32 for Lisp.
+
+Strict compilation, 1,000 selected cases, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, crash replay of 6,206 rows
+and 21 integration suites passed. Python handled control and stalled
+startup clients. Untimed final verification overlapped an earlier
+integration run. Timed runs were serial. The 5.1 MiB archive at
+`../pg-ha-artifacts/pg-search.eUxOS1` includes `dh4.patch`, `jswap4.txt`,
+`irregular4.txt`, `pswap4.txt`, `hswap4.txt`, `finalorig4.txt`,
+`finalextra4.txt`, `point4.txt`, `hold4.txt` and `maxima4.txt`.
+
+## Prepared equality keys across portal executions
+
+Following PostgreSQL's `ExecReScanIndexScan`, bind the invariant part of
+a single-column equality once. A warm portal checks that the table,
+columns and admitted path still match, then checks its parameter against
+the indexed width. The streaming iterator keeps that value until first
+pull. NULL, overflow and changed paths retain the ordinary filter.
+
+With server and client on CPUs 6 and 10, 16,384 serial int4 hits took
+22.55–23.64 µs of server CPU in C and 59.58–59.67 µs in Lisp. Both
+backends switched context about once per request. Neither showed disk
+I/O. At depth 32 the ranges were 5.66–5.93 and 15.13–15.22 µs.
+Alternating the original and revised functions in one Lisp process
+saved 11–22 bytes per read across five types, hits and misses. Median
+CPU changes ranged from −4.04% to flat serially and −3.91% to +1.43%
+at depth 32. Pipelined text hits were the slowest relative change.
+
+Fresh processes with both engine orders gave these server CPU results.
+The last column counts individual pairs meeting 3×. The serial holdout
+varied string lengths from 19 to 127 and included multibyte characters.
+
+| Workload | Median C | Median Lisp | Ratio | Before → after |
+|---|---:|---:|---:|---:|
+| Depth 32, int4 hit | 5.460 µs | 14.193 µs | 2.60× | 5 → 5 of 6 |
+| Depth 32, int8 miss | 3.759 µs | 12.458 µs | 3.31× | 0 → 0 of 6 |
+| Depth 32, text miss | 5.059 µs | 18.747 µs | 3.71× | 4 → 0 of 6 |
+| All depth 32 | | | | 27 → 29 of 60 |
+| Serial varchar miss | 19.314 µs | 59.143 µs | 3.06× | 4 → 4 of 6 |
+| All serial | | | | 51 → 51 of 60 |
+| Direct indexed join | 0.343 ms | 1.135 ms | 3.31× | 0 → 0 of 6 |
+| LATERAL indexed join | 0.456 ms | 1.164 ms | 2.55× | 6 → 6 of 6 |
+| All original joins | | | | 40 → 40 of 48 |
+| Irregular joins | | | | 38 → 38 of 48 |
+
+Overall 158/216 met 3× CPU and 22 met 2×. All met 2× RSS growth,
+with a worst ratio of 1.49×. Independent maxima in MiB for ready,
+absolute peak and growth including allocation repeats were
+14.50 / 49.69 / 35.43 for C and 154.09 / 206.30 / 52.30 for Lisp.
+Repeated text joins still took 4.16× C. The serial baseline itself
+recovered from the prior 32/60, so the change cannot explain that gain.
+Pipelined text fell from 7/12 to 1/12. Lisp hit and miss medians rose
+from 18.190 and 15.087 µs to 21.551 and 18.747 µs. The same-process
+comparison showed +1.43% and −3.58%, so repeat the fresh-process
+comparison with alternating text and varchar before attributing the gap.
+
+Strict compilation, 1,000 selected cases, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, tmpfs process-crash replay
+of 6,206 rows and 21 integration suites passed. Python handled control
+and stalled startup clients. An additional live probe hid the parameter
+vector at first pull and checked 1,280 streaming and 1,280 forced buffered
+lookups. The 3.4 MiB archive at `../pg-ha-artifacts/pg-wire.EEJhUG`
+includes `di2.patch`, `di2capture.sh`, `pswap.txt`, `hswap.txt`,
+`point.txt`, `hold.txt`, `finalorig.txt`, `finalextra.txt` and `maxima.txt`.
+
+## Encoding text directly into single-column B-tree keys
+
+First repeat the [prepared equality](#prepared-equality-keys-across-portal-executions)
+comparison in all six orders of C, the earlier Lisp and the revised Lisp.
+Alternate 127-byte ASCII text and varchar, three samples each for hits and
+misses at depth 32. The prior text regression did not repeat. Text passed
+25 → 26 of 36 pairs and varchar 24 → 34. Median Lisp CPU in µs went
+from 20.023 to 20.300 for text hits and 16.586 to 16.249 for misses.
+Individual process medians ranged from 0.75× to 1.64× the earlier Lisp
+on text. Worst RSS growth was 1.66× C. Independent maxima in MiB for
+ready / peak / growth were 14.50 / 49.85 / 35.36 for C and
+183.73 / 233.46 / 58.58 for the revised Lisp.
+
+Next, size the UTF-8 payload and write directly into the final key between
+its tag and two zero terminators. This preserves byte ordering for the
+C collation (see PostgreSQL's `varstr_cmp`). Embedded NUL still takes
+the escaped composite path. The sizing helper moved beside `string->bytes`
+so the B-tree and parser use the same implementation.
+
+Alternate the whole encoder on one server because the singleton helper
+is inline. Replacing just that helper had no effect and those trials
+are excluded. Across text and varchar hits and misses the direct path
+saved 140–145 bytes per 127-byte ASCII lookup and 102–105 bytes on
+mixed Unicode. CPU changes ranged from −2.88% to +8.39% on ASCII and
+−2.46% to +3.16% on mixed input. Retain the allocation reduction.
+The timings do not establish a consistent CPU improvement.
+
+Fresh-process comparisons with both engine orders gave these server
+CPU medians and counts of individual pairs meeting 3×.
+
+| Workload | C | Lisp | Ratio | Before → after |
+|---|---:|---:|---:|---:|
+| Depth 32, text hit | 7.120 µs | 20.407 µs | 2.87× | 2 → 4 of 6 |
+| Depth 32, text miss | 5.883 µs | 16.902 µs | 2.87× | 6 → 6 of 6 |
+| Depth 32, varchar hit | 6.514 µs | 18.912 µs | 2.90× | 4 → 3 of 6 |
+| Depth 32, varchar miss | 6.246 µs | 16.066 µs | 2.57× | 6 → 3 of 6 |
+| Direct indexed join | 0.354 ms | 1.260 ms | 3.56× | 0 → 0 of 6 |
+| LATERAL indexed join | 0.481 ms | 1.240 ms | 2.58× | 6 → 6 of 6 |
+| Repeated text join | 0.549 ms | 2.365 ms | 4.31× | 0 → 0 of 6 |
+
+CPU passed 37/60 pipelined, 60/60 serial, 40/48 original joins and
+34/48 irregular joins. That is 171/216 at 3× and 13/216 at 2×.
+The previous code passed 156/216 at 3× in this run. All 216 RSS growth
+ratios met 2× with a maximum of 1.43×. Including allocation repeats,
+independent ready / peak / growth maxima in MiB were 14.45 / 49.49 /
+35.30 for C and 154.15 / 204.27 / 50.23 for Lisp.
+
+Both engines used a sequential inner scan in the repeated text case.
+A separate Lisp run counted 864 lookups, 108 misses and 108 entries
+started for 107 non-null keys plus NULL. The short UTF-8 decoder accounted
+for 19.8% inclusive in 334 CPU samples. Investigate the outer row decode
+and compare with UUID and multibyte holdouts.
+
+Strict compilation, 1,001 selected cases, 96 physical and admission tests,
+1,177 legacy checks, 1,102 comparisons with C, tmpfs process-crash replay
+of 6,206 rows and 21 integration suites passed. Python handled control and
+stalled startup clients. The selected cases ran again after adding direct
+checks at the 4,096-character sizing boundary. The 3.4 MiB archive at
+`../pg-ha-artifacts/pg-bind-cycle.OZDrMn` includes `djfinal.patch`,
+`repeat.txt`, `asc.txt`, `mix.txt`, `point.txt`, `hold.txt`,
+`finalorig.txt`, `finalextra.txt`, `maxima.txt` and `dj1memo.log.gz`.
+
+## Reusing validated UTF-8 prefixes in sequential scans
+
+A canonical scan of a final inline text or varchar column can copy
+a decoded prefix from a private sample. Keep the first validated
+64–1,024 byte value containing a multibyte character in the first
+64 bytes. Compare whole words and require at least 64 matching bytes.
+Rewind a split UTF-8 scalar to its lead before decoding the suffix into
+a fresh output. Preserve full-field errors via the ordinary decoder.
+The sample owns both the bytes and decoded characters, independent of
+the source page and any string given to the caller. Wire fields, Top-N
+key reuse and index readers keep their existing paths.
+
+Use the [packed join key controls](#packed-join-keys-and-longer-text-comparisons)
+with 864 probes at 64 KiB. For the early-difference case move all six
+digits before the CJK characters. Alternate old and saved readers on the
+same server in ABBA BAAB order with 52 queries per sample. Count prefix
+matches before timing. The last three columns use separate fresh processes
+in both engine orders, with median server CPU in ms/query.
+
+| Probe | Prefix matches | Same-server CPU change | C | Lisp before → after | CPU × |
+|---|---:|---:|---:|---:|---:|
+| CJK | 835 | −11.14% | 0.524 | 2.473 → 2.206 | 4.21 |
+| Latin | 835 | −6.20% | 0.481 | 2.162 → 2.102 | 4.37 |
+| Mixed | 835 | −6.89% | 0.494 | 2.221 → 2.103 | 4.26 |
+| Supplementary | 835 | −13.72% | 0.614 | 4.272 → 4.174 | 6.79 |
+| Early difference | 8 | +2.30% | 0.515 | 2.824 → 2.915 | 5.66 |
+| Indexed CJK | 835 | −12.67% | 0.440 | 1.820 → 1.339 | 3.05 |
+| Indexed ASCII | 0 | −1.68% | 0.341 | 0.860 → 0.884 | 2.59 |
+| UUID | 0 | +0.43% | 0.370 | 1.093 → 1.138 | 3.08 |
+
+Shared-prefix cases allocated 352–1,905 extra bytes/query in the
+same-server trials. In the separate irregular suite CJK went from
+2.300 to 2.329 ms against 0.551 ms in C. The fresh-process CPU gain
+varies between runs. Across the extra eight cases CPU passed 10/48
+pairs at 3×, up from 7. All 48 met 2× growth. Independent maxima in
+MiB for ready / absolute peak / growth were 14.20 / 27.72 / 13.53
+for C and 153.93 / 164.44 / 10.51 for Lisp.
+
+In the regular set the CPU pass count held at 170/216, with 15 at 2×.
+Pipelined and serial reads passed 47/60 each, original joins 41/48 and
+irregular joins 35/48. Direct indexed joins still cost 3.34× C and
+serial text misses 3.63×. All growth ratios met 2×, worst 1.43×.
+Including allocation repeats, independent maxima in MiB were
+14.51 / 49.50 / 35.25 for C and 154.19 / 204.31 / 50.28 for Lisp.
+
+All 96 join plan comparisons matched between revisions. Strict compilation,
+1,001 selected cases, 96 physical and admission tests, 1,177 legacy
+checks, 1,102 comparisons with C, tmpfs process-crash replay of 6,206
+rows and 21 integration suites passed on x86-64. Python handled control
+and stalled startup clients. After the timed revision only a docstring
+and a split-boundary assertion changed. Strict compilation, selected
+and legacy tests, malformed-input comparisons and replay passed again.
+The 3.4 MiB archive at `../pg-ha-artifacts/pg-memo.SAPZWB` includes
+`dk1.patch`, `dk2.patch`, `reuse.txt`, `finalutf8.txt`, `plans.txt`,
+`point.txt`, `hold.txt`, `finalorig.txt`, `finalextra.txt` and `maxima.txt`.
+
+## Sharing long text prefixes in join memo keys
+
+With 64 KiB of work memory, repeated supplementary characters exposed a
+capacity problem. Of 864 probes, 282 missed even though only 108 distinct
+keys were used. PostgreSQL charges retained tuples to Memoize and frees
+their space on eviction (see `src/backend/executor/nodeMemoize.c`). Here
+we retain one owned text sample after a complete result fits. Subsequent
+entries can store a prefix length and their own suffix when cheaper than
+the existing representation. The sample stays charged even if its first
+entry is evicted. The lookup still checks the entire value.
+
+In a single server alternating old and new probes (ABBA then BAAB, two
+warmups and 52 measured queries per block), misses fell to 108. CPU fell
+from 4.383 to 2.193 ms per query and allocation fell by 1,128,119 bytes.
+CJK, Latin and mixed text saved 10.3%, 7.7% and 6.2% CPU respectively.
+Indexed CJK saved 15.7%. Early differences cost 0.35% more CPU.
+
+Fresh paired runs used both orders over loopback TCP. Each row below
+counts individual pairs at or below 3× C server CPU. The two additional
+sets include repeated controls and are reported separately.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Pipelined indexed reads | 36/60 | 38/60 |
+| Serial indexed reads | 58/60 | 58/60 |
+| Original joins | 40/48 | 39/48 |
+| Additional joins | 31/48 | 36/48 |
+| Text and UUID controls | 9/48 | 11/48 |
+| Wide text holdouts | 4/48 | 6/48 |
+
+The repeated supplementary case improved from 7.46× to 3.88×
+(580 µs C and 2,249 µs Lisp after the change). Changing the first digits
+instead gave 584 µs and 5,808 µs, or 9.94×. The indexed version with
+a common prefix reached 2.99×. Pipelined int8 misses still took
+14.99 µs against 4.37 µs C. Plans matched across revisions.
+
+All pairs met 3× RSS growth and all except three wide pairs met 2×.
+Independent maxima in MiB include the separate allocation samples.
+
+| Set | C ready / peak / growth | Lisp ready / peak / growth |
+| --- | --- | --- |
+| Regular | 14.49 / 49.65 / 35.31 | 154.28 / 209.05 / 55.03 |
+| Text and UUID | 14.19 / 27.47 / 13.41 | 154.00 / 164.36 / 10.43 |
+| Wide | 14.19 / 29.11 / 15.02 | 154.10 / 168.68 / 14.58 |
+
+The `pg-keys.sGX1w2` archive contains the DL3 scripts, patch, timing
+data, plans and paired samples. Forced collisions verified sample
+ownership and accounting for both packed and full-width keys.
+The 1,002 unit tests, 1,177 legacy checks, 96 physical tests and 21
+integration jobs passed, including crash replay of 6,206 rows.
+
+## Sharing both ends of join memo keys
+
+A change near the beginning used to force a full copy of a wide key.
+The memo now checks the matching tail when the leading match alone
+cannot fit or save space. It copies the intervening characters and
+compares all three regions on lookup. Both backward searches stop at
+the shared prefix, including for different lengths. The in-memory key
+layout changed, so start a fresh image for this revision.
+
+The early-edit case went from 282 misses to 108 in 864 probes with
+64 KiB of work memory. In one server, alternating the two versions
+(ABBA then BAAB, 52 queries after two warmups per block) gave these
+median CPU changes. The last three columns use separate fresh servers
+in both orders with six timed pairs per workload.
+
+| LATERAL keys | CPU change | Bytes saved/query | C µs | Lisp µs | Lisp/C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early digits | −48.2% | 1,126,217 | 546 | 2,775 | 5.09× |
+| Interior edit | −46.9% | 1,037,932 | 548 | 2,381 | 4.35× |
+| Variable middle | −49.6% | 1,254,639 | 542 | 2,887 | 5.33× |
+| Indexed domain | −8.6% | 54,214 | 408 | 1,371 | 3.36× |
+| Random repeated | −1.2% | 300 | 554 | 5,598 | 10.10× |
+| Random unique | −0.1% | −72 | 947 | 4,585 | 4.84× |
+
+CPU passes at 3× fell from 104 to 102 of 240. The two lost passes
+were in the additional join set. Original joins passed 40/48,
+additional joins 37/48, text and UUID 12/48, wide 13/48 and the new
+holdouts 0/48. Plans stayed unchanged. All 240 met 3× growth and 234
+met 2×. Maximum ready, peak and growth in MiB across these jobs,
+including allocation samples, were 14.20 / 31.23 / 17.24 for C and
+154.02 / 181.72 / 27.87 for Lisp. These maxima are independent.
+
+Separate depth-32 prepared point profiles used 50,000 rows, 8,192
+reads per batch and 22 batches per CPU profile. The 7,129 samples
+across five types and hits and misses showed 6.3% self time in write,
+6.0% in mutex grab/release and 3.2% in B-tree page lower bound.
+Allocation ranged from 3,443 to 4,340 bytes per miss and 3,843 to
+4,743 per hit. Preserve the end-of-cycle flush in
+`src/backend/tcop/dest.c` when measuring protocol overhead.
+
+Archive `pg-fragments.c5fy6n` contains DM2, paired scripts, profiles
+and timing records. Strict compilation, 1,002 unit tests, 1,177 legacy
+checks, 96 physical tests, crash replay and all 21 integration jobs
+passed.
+
+## Nested-loop replay and spill formats
+
+The [cross join](BENCHMARKING-portals.md#join-holdouts) produced 48,000 pairs from 240 and
+200 rows. With 64 kB of work memory, the replay reader appeared in
+1,563 of 2,059 CPU samples over 120 executions. Reading text spill
+records accounted for 1,446 of those samples. At 4 MB, the same plan
+held its inner input in memory and replay accounted for 76 of 431
+samples. In a disposable Lisp server, switching to the existing compact
+codec lowered CPU from 65.9 to 17.5 ms per query at 64 kB. Both formats
+took about 14 ms at 4 MB.
+
+[ExecNestLoop](../backend/executor/nodeNestloop.c) rescans its inner
+plan for each outer row. [ExecReScanMaterial](../backend/executor/nodeMaterial.c)
+can rewind the same [tuplestore](../backend/utils/sort/tuplestore.c)
+when parameters have not changed. The [Lisp nested loop](backend/executor/exec_cursor.lisp)
+now requests compact records for its unparameterized inner input.
+Once sealed, the [reader](backend/executor/exec_iterator.lisp) can
+reuse the open file and 4 KiB scratch buffer. Rewinding discards
+read-ahead and resets the decoder. Only memory-resident rows qualify
+for the small integer match-count cache.
+
+### Wide records
+
+A holdout with six wide Unicode strings exposed a regression. Three
+joins took 37.05 ms with compact framing and 17.58 ms on the previous
+build. Switching formats within one server confirmed the cost of reading
+fallback records through a stream that supports both bytes and characters.
+
+When a sequential replay first spills, the writer now checks whether
+the incoming row or any retained row fits a compact frame. If none
+fits, it opens a character stream. The format is fixed for the file.
+A compact stream can still contain individual text fallback records.
+This choice also applies to eager sequential window partitions.
+Indexed and wire-text spools keep their existing formats.
+
+### Paired results
+
+Four rounds on CPU 6 alternated engine order in an ABBA sequence.
+Each case used a fresh server for each engine in each round. Each
+server ran EXPLAIN, a checked warmup and three checked samples. CPU
+shows medians in ms per sample over 12 observations. The first four
+cases ran five queries per sample, the three wide cases ran three,
+the memory case ran 25 and the two indexed cases ran 35. A separate
+fifth round measured median Lisp allocation in decimal MB per query.
+Memory columns show maxima in MiB, with growth computed from each
+server's own ready reading before setup. Work memory was 64 kB except
+for the 4 MB memory case.
+
+| Case | CPU C | CPU Lisp before / after | CPU ratio | Allocation before / after | Ready C / Lisp | Peak C / Lisp | Growth C / Lisp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| nested_cross | 7.53 | 330.61 / 83.77 | 11.12× | 17.61 / 7.09 | 14.36 / 155.29 | 17.32 / 155.59 | 2.95 / 0.30 |
+| int8 | 8.84 | 400.45 / 97.31 | 11.01× | 20.03 / 8.10 | 14.38 / 155.21 | 17.27 / 155.61 | 3.14 / 0.40 |
+| varchar | 26.02 | 460.67 / 97.43 | 3.74× | 38.47 / 10.86 | 14.44 / 155.38 | 17.95 / 155.75 | 3.50 / 0.43 |
+| left | 8.25 | 429.69 / 116.25 | 14.09× | 21.86 / 8.81 | 14.37 / 155.41 | 17.53 / 155.51 | 3.16 / 0.30 |
+| wide | 4.61 | 17.30 / 16.96 | 3.68× | 11.96 / 11.87 | 14.38 / 155.30 | 17.99 / 165.47 | 3.68 / 10.31 |
+| wide_first | 5.12 | 34.92 / 34.27 | 6.70× | 13.47 / 13.38 | 14.25 / 155.31 | 17.96 / 162.96 | 3.91 / 7.66 |
+| short_first | 5.07 | 34.95 / 40.96 | 8.09× | 13.41 / 12.37 | 14.44 / 155.40 | 18.28 / 162.98 | 3.84 / 7.57 |
+| memory_cross | 37.32 | 359.67 / 360.18 | 9.65× | 4.70 / 4.70 | 14.25 / 155.34 | 17.07 / 155.94 | 2.89 / 0.75 |
+| lateral_index | 15.66 | 137.46 / 138.62 | 8.85× | 2.22 / 2.22 | 14.38 / 155.44 | 19.59 / 156.62 | 5.21 / 1.36 |
+| parameterized_index | 12.10 | 109.48 / 107.94 | 8.92× | 1.29 / 1.29 | 14.30 / 155.41 | 19.38 / 156.66 | 5.21 / 1.36 |
+
+The first four workloads used 73–79% less CPU and allocated 59–72%
+less per query. All 120 pairs met the RSS growth target. The worst
+growth ratio was 2.80×. None met the CPU target. The largest CPU
+ratio was 15.28× for an inequality left join.
+
+The two mixed tests use the same six 5,100-character strings and
+90 short strings in opposite orders. Starting with short rows selected
+compact framing and made later wide records expensive. Starting with
+wide rows avoided that penalty. The short-first case cost 17–19% more CPU in every round. Test a
+compact representation for long strings against both orders and the
+all-wide case before expanding this approach.
+
+All cases except `parameterized_index` used nested loops on both
+engines. For that case C chose a hash right join and Lisp used an
+indexed nested loop. The memory-resident cross join still spends
+substantial CPU on each pair. Next profile expression evaluation,
+row binding and aggregate updates against the inner and outer slots
+in C's executor.
+
+Strict compilation, 861 unit tests, 1,177 existing checks, 127 physical
+tests and 88 differential join cases passed. Tests also covered streaming,
+windows, index scans, physical replay and crash recovery with 30,000
+rows and spill quotas. Parking and shutdown passed before the final
+change to poll for cancellation while choosing a format. The final
+tests include a narrow resident row followed by a wide incoming row.
+The local evidence directory is
+`../pg-ha-artifacts/pg-loop.NGIMq4`.
+
+## Wider sequential replay frames
+
+[Earlier measurements](#nested-loop-replay-and-spill-formats) found
+a CPU regression when short rows preceded wide Unicode text. The 4 KiB
+writer sent large strings through the text fallback. In a disposable
+server, increasing only the buffer to 16 KiB raised all-wide CPU from
+17.16 to 35.86 ms. The UTF-8 decoder also had a 4 KiB cutoff. Extending
+both paths brought that case down to 10.79 ms and both mixed orders
+to about 14 ms in a second experiment.
+
+The [replay writer](backend/executor/exec_iterator.lisp) first tries
+the row that triggered spilling. If the ordinary buffer cannot hold
+it, a second attempt can use up to one quarter of the spool budget.
+The [codec](backend/executor/exec_spill.lisp) reserves the leading
+byte `ff` for fallback records, so the largest two-byte frame length
+is `feff` (65,279 bytes including the header). The
+[bounded decoder](backend/libpq/pqcomm.lisp) accepts compact UTF-8
+fields through 65,535 bytes. Malformed input still goes through SBCL
+for error reporting.
+
+Like [C tuplestore](../backend/utils/sort/tuplestore.c), the spool
+chooses its format before writing the first record. If the triggering
+row still requires text, any retained row that fits can justify compact
+framing. Later rows can fall back individually. The writer releases
+its buffer at seal. Each active reader owns a buffer of the selected
+size outside the retained-row accounting. Concurrent readers can
+multiply this scratch cost. Restart the Lisp server after this layout
+change.
+
+The paired results use the same CPU, RSS and allocation protocol as
+the preceding table. The previous Lisp build here includes 4 KiB
+compact replay. The five added cases ran three queries per sample.
+`ascii` used nine 9,200-character values and `emoji` used nine
+2,600-character values. `outlier` placed one 8,100-character string
+of three-byte scalars between groups of 90 and 100 short values.
+`late` placed 590 short values before six wide strings. `window`
+computed a partition sum over 4,000 integers.
+
+| Case | CPU C | CPU Lisp before / after | CPU ratio | Allocation before / after | Ready C / Lisp | Peak C / Lisp | Growth C / Lisp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| nested_cross | 7.54 | 83.44 / 85.18 | 11.29× | 7.08 / 7.08 | 14.31 / 179.24 | 17.15 / 180.81 | 2.84 / 1.57 |
+| int8 | 8.84 | 99.88 / 98.20 | 11.10× | 8.10 / 8.10 | 14.25 / 155.41 | 17.27 / 155.60 | 3.08 / 0.31 |
+| varchar | 26.04 | 97.06 / 97.02 | 3.73× | 10.86 / 10.86 | 14.38 / 155.36 | 18.01 / 155.69 | 3.63 / 0.32 |
+| left | 8.31 | 112.50 / 116.01 | 13.96× | 8.81 / 8.81 | 14.38 / 155.30 | 17.54 / 155.53 | 3.16 / 0.25 |
+| wide | 4.67 | 16.78 / 11.65 | 2.50× | 11.87 / 5.16 | 14.32 / 155.35 | 18.11 / 169.30 | 3.86 / 14.04 |
+| wide_first | 5.10 | 34.32 / 15.42 | 3.02× | 13.37 / 5.72 | 14.38 / 155.30 | 18.22 / 166.29 | 3.85 / 11.09 |
+| short_first | 5.10 | 41.00 / 14.91 | 2.93× | 12.38 / 5.67 | 14.38 / 155.58 | 18.15 / 166.40 | 3.90 / 10.91 |
+| ascii | 8.73 | 35.08 / 3.98 | 0.46× | 32.67 / 3.62 | 14.38 / 155.34 | 18.20 / 160.28 | 3.88 / 4.94 |
+| emoji | 8.22 | 19.05 / 15.02 | 1.83× | 9.00 / 4.09 | 14.38 / 155.47 | 18.29 / 160.65 | 3.91 / 5.29 |
+| outlier | 2.54 | 21.81 / 21.91 | 8.61× | 4.88 / 4.91 | 14.36 / 155.33 | 18.20 / 156.80 | 3.96 / 1.48 |
+| late | 7.14 | 63.02 / 62.96 | 8.81× | 15.48 / 15.46 | 14.30 / 155.37 | 18.20 / 162.96 | 3.99 / 7.66 |
+| window | 1.68 | 55.43 / 57.29 | 34.02× | 3.96 / 3.96 | 14.38 / 155.25 | 17.46 / 155.60 | 3.33 / 0.36 |
+| memory_cross | 37.31 | 362.62 / 364.75 | 9.78× | 4.70 / 4.70 | 14.44 / 155.30 | 17.29 / 155.88 | 2.95 / 0.62 |
+| lateral_index | 16.03 | 137.68 / 137.45 | 8.57× | 2.22 / 2.22 | 14.25 / 155.21 | 19.43 / 156.49 | 5.30 / 1.28 |
+| parameterized_index | 11.95 | 107.40 / 107.19 | 8.97× | 1.28 / 1.29 | 14.43 / 155.38 | 19.57 / 156.57 | 5.14 / 1.22 |
+
+The short-first case saved 63–64% CPU across the four rounds. The all-wide case
+saved 29–33%. Both ASCII and emoji met both limits in all 12 pairs
+each. Across 180 pairs, 45 met the CPU limit, 175 met the growth limit
+and 40 met both. Four all-wide pairs and one short-first pair missed
+the growth target on their third sample. The worst ratio was 4.07×.
+The largest ready and peak readings came from the first cross join.
+The inequality join used about 3% more CPU with unchanged allocation.
+Late wide rows and the oversized outlier showed little change.
+
+The window plan used a separate aggregate buffer. At 64 kB, writing
+and reading text records appeared in 279 and 159 of 542 samples over
+120 queries. At 4 MB the query avoided those paths. A disposable
+server used 52.46 ms CPU for three queries with ordinary replay and
+11.29 ms with compact replay. These probe results are separate from
+the paired table.
+
+Strict compilation, 864 unit tests, 1,177 existing checks, 127 physical
+tests and 88 differential joins passed. Coverage included window
+execution, streaming joins, index scans, physical replay, shutdown and
+30,000-row spill crash recovery. The evidence directory is
+`../pg-ha-artifacts/pg-mixed.tZZoqh`.
+
+## Compact replay for window aggregates
+
+The [preceding table](#wider-sequential-replay-frames) measures the
+window aggregate before this change. Like PostgreSQL's
+[WindowAgg](../backend/executor/nodeWindowAgg.c), the
+[Lisp executor](backend/executor/exec_cursor_window.lisp) can compute
+a shared result once for all rows in a frame. It now requests compact
+replay for rows held until the partition or peer group is complete.
+The aggregate transitions, lookahead and cleanup are unchanged.
+
+A disposable server traced the spill decision. The explicit whole
+frame used one compact spill. The default ordered frame used four,
+one for each peer group. The unordered default also used the peer
+path with a single group. The streaming prefix and resident controls
+did not spill. A generated property forces a one-byte budget and
+checks both explicit frame types in every trial.
+
+The [paired protocol](#nested-loop-replay-and-spill-formats) used
+four rounds for CPU and RSS and a separate allocation round. Each
+sample ran three queries except for the resident control (nine) and
+the cross join (five). Work memory was 64 kB except for 4 MB in the
+resident case. The integer cases used 4,000 rows, with large int8
+values and nullable smallints as holdouts. The text cases projected
+the input and a partition count over 2,500 rows. Partition and peer
+keys formed four groups of 1,000. The last two cases are join controls.
+
+| Case | CPU C | CPU Lisp before / after | CPU ratio | Allocation before / after | Ready C / Lisp | Peak C / Lisp | Growth C / Lisp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| window | 1.92 | 55.14 / 12.05 | 6.29× | 4.22 / 2.76 | 14.25 / 178.53 | 17.59 / 178.70 | 3.34 / 0.73 |
+| int8_sum | 2.05 | 56.21 / 12.13 | 5.92× | 4.22 / 2.75 | 14.32 / 155.32 | 17.66 / 156.27 | 3.48 / 1.09 |
+| smallint | 1.90 | 56.41 / 12.75 | 6.71× | 4.22 / 2.76 | 14.38 / 155.36 | 17.82 / 156.18 | 3.51 / 0.95 |
+| varchar127 | 2.34 | 58.29 / 10.34 | 4.41× | 6.37 / 2.31 | 14.30 / 155.40 | 19.15 / 156.46 | 4.91 / 1.14 |
+| unicode | 5.68 | 57.57 / 24.02 | 4.23× | 8.55 / 5.03 | 14.38 / 155.45 | 22.32 / 162.25 | 8.01 / 6.86 |
+| partition | 2.73 | 71.51 / 26.06 | 9.56× | 6.74 / 5.24 | 14.43 / 155.27 | 17.90 / 156.37 | 3.60 / 1.17 |
+| whole | 2.78 | 71.51 / 25.40 | 9.14× | 6.60 / 5.08 | 14.37 / 155.36 | 17.74 / 156.34 | 3.62 / 1.02 |
+| peers | 3.13 | 72.06 / 29.49 | 9.43× | 6.80 / 5.29 | 14.25 / 155.36 | 17.93 / 156.59 | 3.80 / 1.22 |
+| prefix | 2.65 | 20.51 / 21.12 | 7.95× | 4.14 / 4.15 | 14.44 / 155.45 | 17.80 / 156.20 | 3.50 / 0.74 |
+| resident | 4.52 | 34.47 / 37.76 | 8.35× | 3.20 / 3.20 | 14.32 / 155.37 | 17.69 / 157.52 | 3.44 / 2.23 |
+| short_first | 5.10 | 14.43 / 14.74 | 2.89× | 5.66 / 5.66 | 14.38 / 155.34 | 17.96 / 166.25 | 3.84 / 10.92 |
+| nested_cross | 7.57 | 84.34 / 87.60 | 11.58× | 7.08 / 7.08 | 14.37 / 155.32 | 17.08 / 155.63 | 2.95 / 0.44 |
+
+The eight spilling window workloads used 58–82% less median CPU and
+22–64% less allocation per query. All 120 window pairs met the RSS
+growth target, including the two controls. The largest growth ratio
+was 0.86×. No window pair met the CPU target. The two join controls
+contributed another 24 pairs. Six short-first pairs passed both
+limits and two exceeded the growth target.
+
+The resident control allocated 3.20 MB per query on both builds.
+The second round took 79, 63 and 65 ms on the new build. The other
+three rounds took 33–42 ms. The streaming prefix and cross join also
+had higher medians with little change in allocation.
+Four additional ABBA rounds of five samples per engine gave median
+CPU before and after of 34.11 and 34.63 ms for the resident case,
+20.11 and 19.86 ms for the prefix, and 83.20 and 83.74 ms for the
+cross join. The large slowdown did not repeat. All 60 additional
+pairs met the growth target.
+
+Strict compilation, 865 unit cases, 1,177 existing checks, 127 physical
+cases and 88 differential joins passed. Streaming joins, index scans,
+windows, physical replay, shutdown and spill crash recovery also passed.
+After review, the revised property and two related window tests passed
+in a separate run. Only test and documentation changes followed the
+production snapshot. The evidence directory is
+`../pg-ha-artifacts/pg-window.JBRous`.
+
+## Other join paths
+
+Re-run the loop cases with
+`python3 src/lisp/t/hash-join-holdout.py nested_cross nested_full lateral_index parameterized_index`.
+The reference checkout was `976722fac52`. Allocation and CPU are medians
+per execution, and RSS is the largest whole-server sample across three
+batches at 64 KiB.
+
+| Holdout | Allocation, MB | Peak RSS, MiB | CPU, ms |
+| --- | ---: | ---: | ---: |
+| Cross join with 48k projected pairs | 23.01 → 21.48 | 213.3 → 201.6 | 84 → 84 |
+| Full nested loop with inequality | 6.94 → 6.47 | 132.3 → 130.0 | 22 → 24 |
+| Indexed LATERAL with 800 outer rows | 411.27 → 5.95 | 921.1 → 139.6 | 1,430 → 22.9 |
+| Parameterized index join with 800 probes | 30.01 → 4.52 | 300.4 → 130.1 | 28.6 → 20.0 |
+
+With 20 executions per sample, cross-join CPU moved from 87.5 to
+89.5 ms, and inequality full-join CPU moved from 24.5 to 24.0 ms.
+Their allocation reductions persisted.
+
+The correlated subquery uses the bound outer column as a runtime index
+equality. Forward full-key equality ranges use the point cursor, and
+point cursors retain only matching TIDs from each leaf. Heap lookup
+deforms tuple bytes directly from the borrowed page. Nested loops and
+LATERAL reuse their last immutable source-presence vector across pairs.
+The PostgreSQL C differential also checks both predicate orientations
+for a correlated indexed probe with NULL outer keys and an inner filter.
+
+The row-producing hash join holdouts covered integer projection, an
+integer join with a residual, text equality, and LEFT, RIGHT and FULL
+joins. In separate 20-execution samples, the narrow cases stayed within
+1 MiB peak RSS and 1 ms CPU per execution of the baseline. The
+external-text LEFT JOIN allocated 22.63 MB per execution versus 23.75 MB
+and peaked at 553 MiB versus 572 MiB. Its median CPU was 44.0 ms versus
+42.5 ms. The original million-row count still met the stretch thresholds
+at 0.290 s and 111 MiB in five warmed samples.
+
+In the same-SQL comparison with 10,000 probe rows and 256 build
+rows, all three plans returned 256 rows. At 64 KiB, the hash join
+processed 256 candidates in 7 ms and allocated 2.0 MB, with 37 kB
+of temp and 106 MB peak RSS. The parameterized loop used 256
+index probes in 9 ms and allocated 9.3 MB, with no temp and
+113 MB peak RSS. The plain loop rejected 2,559,744 pairs in 6.98 s
+and allocated 823.7 MB, with 739 kB of temp and 928 MB peak RSS.
+At 4 MiB the three times were 4 ms, 10 ms and 6.87 s.
+
+With 10,000 skewed probe rows and 96 build rows carrying external
+6,400-byte text, ANALYZE reported a 46-byte mean physical build
+tuple. Both budgets returned 14,069 matches and the expected
+maximum payload length. At 4 MiB, the hash join used one build
+block, took 18 ms and allocated 11.1 MB, with 117 MB peak RSS.
+At 64 KiB it used eight batches and 51 build blocks, took 102 ms
+and allocated 32.8 MB, with 139 MB peak RSS and 859 kB temp.
+With the same 96 external build rows and 100,000 probes, skewed
+keys returned 140,325 matches at both budgets. At 64 KiB they used
+75 build blocks, 3.46 MB peak temp and 142 MB of allocation in
+0.63 s. A single key returned 9.6 million matches at both budgets.
+At 64 KiB it stayed in one spill batch with 48 build blocks,
+51,810 peak build bytes, 7.62 MB peak temp and 3.29 GB allocated
+in 17.50 s. At 4 MiB the same output allocated 1.41 GB in 4.25 s
+without spill.
+
+The planner chooses the build side using estimated retained bytes.
+ANALYZE records the mean physical width of visible tuples during its
+existing scan. The planner adds entry and row-container overhead and
+uses TOAST heap pages as a proxy for external payloads. Older statistics
+fall back to heap pages and estimated rows. The estimate guides
+orientation. The iterator still charges each decoded row against
+work_mem.
+
+When the estimated build exceeds work_mem, EXPLAIN charges startup
+for scanning and partitioning both inputs. Total cost also includes
+reading the spilled data. The cost uses estimated input bytes as a
+page proxy and models one write and read pass, following the initial
+hash join cost model in PostgreSQL C. For an unordered
+constant LIMIT over a bare integer inner equality, the planner can
+choose a lazy nested loop when ANALYZE statistics predict that the
+requested matches cost less than hash spill startup. ORDER BY,
+post-join filtering and whole-input operators leave the existing
+selection rule in place.
+
+On a 10,000-by-10,000 uniform integer join with LIMIT 1 and 64 KiB,
+the median five-execution sample allocated 0.29 MB and took 2.6 ms.
+Forcing the same query onto a hash join allocated 45.1 MB and took
+291 ms. The hash plan peaked at 1.57 MB of temp and 150 MB RSS.
+The nested loop used no temp and 104 MB peak RSS. Each sampled
+execution verified that the returned keys matched.
+
+The iterator restores SQL column order and source presence before
+evaluating residual ON conditions and emitting rows. Wire cases cover
+all four join types with the left input built, including a spilled
+FULL join. EXPLAIN JSON identifies the build side.
+
+The width regression leaves dead pages in a narrow table, restarts
+after ANALYZE, and verifies that the planner builds the narrow input
+with both inline and external wide payloads on the probe side. Eight
+INNER, LEFT, RIGHT and FULL cases matched PostgreSQL C. On ten joins
+of 100 rows with 1,500-byte text against 400 integer rows at 128 KiB,
+the row-count choice allocated 37.7 MB, took 65 ms and used 186,080
+temporary bytes. Selecting by width allocated 8.4 MB, took 15 ms and
+used no temporary space. Peak RSS fell from 144 MB to 112 MB.
+
+For ten 200-by-1,201-row INNER joins at 64 KiB, the smaller build
+allocated 4.4 MB and took 29 ms. Changing only the estimates to force
+the larger build allocated 16.3 MB and took 107 ms. Peak temporary
+space was zero and 119,010 bytes respectively.
