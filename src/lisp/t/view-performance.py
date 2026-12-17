@@ -102,17 +102,20 @@ def run_case(c_port, lisp_server, name, rows, samples, suite, allocations, shuff
     workload = tuple(queries(suite, literal(start)))
     with contextlib.closing(Connection(c_port)) as c, \
             contextlib.closing(Connection(lisp_server.port)) as lisp:
-        for connection in (c, lisp):
+        engines = ((c, int(c.query("SELECT pg_backend_pid()")[0][0]), None),
+                   (lisp, lisp_server.process.pid, lisp_server))
+        ready = {}
+        for connection, pid, server in engines:
+            _, ready[pid] = support["rss_status"](pid)
             install_workload(connection, kind, literal, rows, shuffled)
             for phase, sql in workload:
                 assert connection.query(sql) == [[str(expected[phase])]], (name, phase)
-        engines = ((c, int(c.query("SELECT pg_backend_pid()")[0][0]), None),
-                   (lisp, lisp_server.process.pid, lisp_server))
         for sample in range(1, samples + 1):
             # Keep each engine's query order while alternating which runs first.
             for connection, pid, server in (engines if sample % 2 else reversed(engines)):
                 for phase, sql in workload:
-                    measure(connection, pid, server, sample, name, phase, sql, allocations)
+                    measure(connection, pid, server, sample, name, phase, sql, allocations,
+                            ready_rss_kib=ready[pid])
 
 
 def main():

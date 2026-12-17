@@ -119,10 +119,21 @@ def resources(pid):
         except (FileNotFoundError, ProcessLookupError):
             # A thread can exit before open or between open and read.
             continue
-    status = (proc / "status").read_text()
+    return thread_cpu, *rss_status(pid)
+
+
+def server_cpu_delta_ns(before, after):
+    """Measure persistent workers and new threads without subtracting exited ones."""
+    if not before or not after:
+        raise RuntimeError("no per-thread server CPU counters available")
+    return sum(value - before.get(tid, 0) for tid, value in after.items())
+
+
+def rss_status(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
     peak_kib = int(re.search(r"^VmHWM:\s+(\d+)", status, re.M)[1])
     resident_kib = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
-    return thread_cpu, peak_kib, resident_kib
+    return peak_kib, resident_kib
 
 
 def process_io(pid):
@@ -178,7 +189,7 @@ def allocation_and_gc_cpu(server):
 
 def measure(connection, pid, server, sample, name, phase, sql, capture_allocations,
             *, capture_wal=False, capture_gc=False, capture_io=False, cluster_pid=None,
-            ready_rss_kib=None):
+            ready_rss_kib=None, workload=None):
     def insert_position():
         [[lsn]] = connection.query("SELECT pg_current_wal_insert_lsn()")
         high, low = lsn.split("/")
@@ -212,19 +223,24 @@ def measure(connection, pid, server, sample, name, phase, sql, capture_allocatio
                       "peak_growth_kib": after_peak - ready_rss_kib}
     # Backend and WAL writer threads persist across these statements. A control
     # thread can exit between samples, and its earlier CPU must not be subtracted.
-    cpu_ns = sum(value - before_cpu.get(tid, 0) for tid, value in after_cpu.items())
+    cpu_ns = server_cpu_delta_ns(before_cpu, after_cpu)
     print(json.dumps(dict(engine="lisp" if server else "c", sample=sample, case=name,
                           phase=phase, cpu_ns=cpu_ns, wall_ns=wall_ns,
                             rss_before_kib=before_resident, rss_after_kib=after_resident,
                           peak_before_kib=before_peak, peak_after_kib=after_peak,
                            allocated_bytes=after_bytes - before_bytes if capture else None,
-                          **rss_growth, **wal, **gc, **io, **cluster)), flush=True)
+                          **rss_growth, **wal, **gc, **io, **cluster,
+                          **({"workload": workload} if workload else {}))), flush=True)
 
 
 def run_suite(port, server, workload, samples, capture_allocations=True):
+    ready_rss_kib = None
     for sample in range(1, samples + 1):
         with contextlib.closing(Connection(port)) as connection:
             pid = server.process.pid if server else int(connection.query("SELECT pg_backend_pid()")[0][0])
+            # C starts a backend per connection. Lisp keeps one process and high-water mark.
+            if server is None or ready_rss_kib is None:
+                _, ready_rss_kib = rss_status(pid)
             for name, definition, columns, parent, child, predicate, remaining in workload:
                 try:
                     connection.query(f"CREATE TABLE p ({definition}, PRIMARY KEY ({columns}))")
@@ -242,7 +258,8 @@ def run_suite(port, server, workload, samples, capture_allocations=True):
                 for phase, sql in (("plain", f"INSERT INTO plain VALUES {child}"),
                                    ("insert", f"INSERT INTO ch VALUES {child}"),
                                    ("cascade", f"DELETE FROM p WHERE {predicate}")):
-                    measure(connection, pid, server, sample, name, phase, sql, capture_allocations)
+                    measure(connection, pid, server, sample, name, phase, sql, capture_allocations,
+                            ready_rss_kib=ready_rss_kib)
                 actual = connection.query("SELECT count(*) FROM ch")
                 if actual != [[str(remaining)]]:
                     raise AssertionError((name, remaining, actual))

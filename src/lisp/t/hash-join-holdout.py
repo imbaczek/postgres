@@ -128,20 +128,40 @@ def prepare_loop_join(connection, case):
             [800, 546, sum(i * 11 + 7 for i in range(546))], 7)
 
 
+def prepare(connection, case):
+    if case.endswith("_scan"):
+        return prepare_scan(connection, case)
+    elif case.startswith("typed_"):
+        return prepare_typed_join(connection, case)
+    elif case in ("nested_cross", "nested_full", "lateral_index", "parameterized_index"):
+        return prepare_loop_join(connection, case)
+    else:
+        return prepare_join(connection, case)
+
+
+def checked_runner(connection, case, query, result):
+    if case == "int8_rows":
+        expected = sorted([str(left), str(right)] for left, right in result)
+    else:
+        expected = [list(map(str, result))]
+
+    def run(count):
+        for _ in range(count):
+            actual = connection.query(query)
+            if case == "int8_rows":
+                actual.sort()
+            assert actual == expected, (case, actual, expected)
+
+    return run
+
+
 def benchmark(case, args):
     server = MEMORY["OwnedLisp"]()
     try:
         server.start()
         with contextlib.closing(MEMORY["connect"](server)) as connection:
             connection.socket.settimeout(600)
-            if case.endswith("_scan"):
-                query, result, default_repeats = prepare_scan(connection, case)
-            elif case.startswith("typed_"):
-                query, result, default_repeats = prepare_typed_join(connection, case)
-            elif case in ("nested_cross", "nested_full", "lateral_index", "parameterized_index"):
-                query, result, default_repeats = prepare_loop_join(connection, case)
-            else:
-                query, result, default_repeats = prepare_join(connection, case)
+            query, result, default_repeats = prepare(connection, case)
             if args.control_prelude:
                 server.control(args.control_prelude.read_text())
             try:
@@ -151,19 +171,8 @@ def benchmark(case, args):
                 if error.sqlstate not in ("42704", "0A000"):
                     raise
                 work_mem = None
-            if case == "int8_rows":
-                expected = sorted([str(left), str(right)] for left, right in result)
-            else:
-                expected = [list(map(str, result))]
+            run = checked_runner(connection, case, query, result)
             repeats = args.repeats or default_repeats
-
-            def run(count):
-                for _ in range(count):
-                    actual = connection.query(query)
-                    if case == "int8_rows":
-                        actual.sort()
-                    assert actual == expected, (case, actual, expected)
-
             run(1)
             plan = connection.query("EXPLAIN " + query)
             for sample in range(args.samples):

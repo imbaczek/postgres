@@ -96,7 +96,7 @@ def measure_c(pid, operation):
     return dict(seconds=elapsed, server_cpu_seconds=cpu_elapsed, peak_rss_bytes=max(peak, rss(pid)))
 
 
-def benchmark(connection, type_name, rows, samples, server=None):
+def benchmark(connection, type_name, rows, samples, server=None, timing=None):
     native = server is not None
     connection.query("SET work_mem = '64kB'")
     if not native:
@@ -104,6 +104,9 @@ def benchmark(connection, type_name, rows, samples, server=None):
         connection.query("SET jit = off")
         assert connection.query("SHOW hash_mem_multiplier") == [["2"]]
         pid = int(connection.query("SELECT pg_backend_pid()")[0][0])
+    if timing:
+        pid = server.process.pid if native else pid
+        _, ready = timing["rss_status"](pid)
     seed(connection, type_name, rows, native)
     plan = explain(connection, rows)
     if rows == 1_000_000:
@@ -120,6 +123,11 @@ def benchmark(connection, type_name, rows, samples, server=None):
 
     check()
     for sample in range(samples):
+        if timing:
+            timing["measure"](connection, pid, server, sample, type_name, "spill",
+                              lambda _: check(), False, ready_rss_kib=ready,
+                              workload={"rows": rows, "plan": plan})
+            continue
         if native:
             measurement = MEMORY["measure"](server, check, None)
         else:
@@ -131,6 +139,7 @@ def benchmark(connection, type_name, rows, samples, server=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-bin", type=Path, required=True)
+    parser.add_argument("--skip-allocation", action="store_true")
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--lisp-samples", type=int, default=3)
     parser.add_argument("--c-samples", type=int, default=5)
@@ -138,13 +147,14 @@ def main():
     args = parser.parse_args()
     if min(args.rows, args.lisp_samples, args.c_samples) <= 0:
         parser.error("row and sample counts must be positive")
+    timing = runpy.run_path(str(HERE / "foreign-key-performance.py")) if args.skip_allocation else None
     for key in args.keys or KEYS:
         if key not in KEYS:
             parser.error(f"unknown key type {key!r}")
         with REFERENCE(args.reference_bin) as connection:
-            benchmark(connection, key, args.rows, args.c_samples)
+            benchmark(connection, key, args.rows, args.c_samples, timing=timing)
         with lisp_connection() as (server, connection):
-            benchmark(connection, key, args.rows, args.lisp_samples, server)
+            benchmark(connection, key, args.rows, args.lisp_samples, server, timing)
 
 
 if __name__ == "__main__":
