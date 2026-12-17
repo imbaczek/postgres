@@ -482,7 +482,6 @@
     (let* ((*active-snapshots* 0) (*active-snapshot-set* (make-hash-table :test #'eq))
                                   (*schema-read-lock-count* 1)
                                   (*transaction-exported-snapshots* (make-hash-table :test #'equal))
-                                  (*transaction-exported-snapshot-owners* (make-hash-table :test #'eq))
                                   (*exported-logical-snapshots* (make-hash-table :test #'equal))
                                   (*catalog* (make-catalog))
                                   (database (make-database :name "postgres" :oid 7))

@@ -64,6 +64,45 @@ Each entry in SEGMENTS contains a segment number followed by its byte vectors."
     (file-position in (clog-byte-index xid))
     (ldb (byte 2 (clog-bit-shift xid)) (read-byte in nil 0))))
 
+(cl-spec:defproperty positional-clog-roundtrip
+    ((position (range integer 1 8193)) (slot (range integer 0 3))
+                                       (status (member 1 2)))
+  (:about clog-get clog-set)
+  (:trials (:normal 100))
+  (call-with-pending-clog-test
+   (lambda ()
+     (let* ((xid (+ (* position 4) slot))
+            (neighbor (+ (* position 4) (mod (1+ slot) 4))))
+       (clog-set xid status)
+       (file-position *clog-stream* 1)
+       (clog-set neighbor +clog-aborted+)
+       (and (= status (clog-get xid) (pending-clog-raw-status xid))
+            (= +clog-aborted+ (clog-get neighbor))
+            (= (1+ position) (clog-file-extent))
+            (= +clog-in-progress+ (clog-get (+ xid 4)))
+            (= 1 (file-position *clog-stream*))
+            (progn
+              (clog-set xid +clog-in-progress+)
+              (clog-set neighbor +clog-in-progress+)
+              (and (= 1 (file-position *clog-stream*))
+                   (= (1+ position) (clog-file-extent))
+                   (zerop (pending-clog-raw-status xid))
+                   (zerop (pending-clog-raw-status neighbor)))))))))
+
+(rove:deftest positional-clog-preserves-offset-and-neighbor-status
+    (unit-check-property 'positional-clog-roundtrip))
+
+(rove:deftest positional-clog-detects-truncation-after-a-hit
+    (call-with-pending-clog-test
+     (lambda ()
+       (clog-set 12 +clog-committed+ :fsync t)
+       (rove:ok (= +clog-committed+ (clog-get 12)))
+       (sb-posix:ftruncate (sb-sys:fd-stream-fd *clog-stream*) 3)
+       (dolist (xid '(12 16))
+         (rove:ok (equal "XX001"
+                         (handler-case (clog-get xid)
+                           (pg-error (e) (pg-error-sqlstate e)))))))))
+
 (defun pending-clog-reservation-result (slot)
   (call-with-pending-clog-test
    (lambda ()
@@ -267,39 +306,51 @@ Each entry in SEGMENTS contains a segment number followed by its byte vectors."
        (rove:ok (= +clog-in-progress+ (pending-clog-raw-status 12))))))
 
 (rove:deftest pending-clog-write-and-fsync-failures-retain-the-owned-tag
-    (dolist (phase '(:before-write :after-write :fsync :finish))
+    (dolist (phase '(:before-write :after-write :fsync :closed))
       (call-with-pending-clog-test
        (lambda ()
          (let ((write (symbol-function 'clog-write-status-under-lock))
-               (sync (symbol-function 'fsync-stream)))
+               (sync (symbol-function 'fsync-stream))
+               (failed nil))
            (unwind-protect
                 (sb-thread:with-mutex (*wal-lock*)
                   (let* ((owner :test-publication)
                          (completion (publish-test-clog-completion 12 240 owner)))
                     (setf *wal-durable-lsn* 240)
-                    (if (eq phase :fsync)
-                        (setf (symbol-function 'fsync-stream)
-                              (lambda (stream) (declare (ignore stream)) (error "CLOG fsync failure")))
-                        (setf (symbol-function 'clog-write-status-under-lock)
-                              (lambda (&rest arguments)
-                                (when (member phase '(:after-write :finish)) (apply write arguments))
-                                (if (eq phase :finish)
-                                    (close *clog-stream*)
-                                    (error "CLOG byte write failure")))))
+                    (case phase
+                      (:fsync
+                       (setf (symbol-function 'fsync-stream)
+                             (lambda (stream)
+                               (declare (ignore stream))
+                               (setf failed t)
+                               (error "CLOG fsync failure"))))
+                      (:closed
+                       (setf (symbol-function 'clog-write-status-under-lock)
+                             (lambda (&rest arguments)
+                               (let ((*clog-stream* (open (clog-path) :element-type '(unsigned-byte 8))))
+                                 (close *clog-stream*)
+                                 (setf failed t)
+                                 (apply write arguments)))))
+                      (otherwise
+                       (setf (symbol-function 'clog-write-status-under-lock)
+                             (lambda (&rest arguments)
+                               (when (eq phase :after-write) (apply write arguments))
+                               (setf failed t)
+                               (error "CLOG byte write failure")))))
                     (rove:ok
                      (handler-case
                          (progn
-                           (clog-complete-reserved-commit-under-wal-lock completion owner :fsync (not (eq phase :finish)))
+                           (clog-complete-reserved-commit-under-wal-lock
+                            completion owner :fsync (eq phase :fsync))
                            nil)
-                       (error (condition)
-                         (if (eq phase :finish) (typep condition 'stream-error) t))))
+                       (error () failed)))
                     (rove:ok (eq completion (gethash 12 *clog-pending-commits*)))
                     (rove:ok (= +clog-committed+ (clog-get 12)))
                     (setf (symbol-function 'clog-write-status-under-lock) write
                           (symbol-function 'fsync-stream) sync)
-                    (unless (eq phase :finish)
-                      (clog-complete-reserved-commit-under-wal-lock completion owner)
-                      (rove:ok (zerop (hash-table-count *clog-pending-commits*))))))
+                    (clog-complete-reserved-commit-under-wal-lock completion owner)
+                    (rove:ok (zerop (hash-table-count *clog-pending-commits*)))
+                    (rove:ok (= +clog-committed+ (pending-clog-raw-status 12)))))
              (setf (symbol-function 'clog-write-status-under-lock) write
                    (symbol-function 'fsync-stream) sync)))))))
 

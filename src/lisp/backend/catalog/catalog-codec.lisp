@@ -4,38 +4,54 @@
 
 (defmacro define-catalog-codec (name constructor &body fields)
   "Define catalog serialization from explicit field mappings.
-When NAME is (NAME SHALLOW-COPY), also generate a mutation snapshot and an
+NAME can be (NAME SHALLOW-COPY MATCHER). SHALLOW-COPY adds a mutation snapshot and an
 in-place restore using the same accessors. Snapshot copying is independent of
 serialization so rollback can preserve live references and catalog identity.
+MATCHER compares an object with a saved encoding without building another plist.
 
-Each FIELD is (SEXP-KEY ACCESSOR CONSTRUCTOR-KEY &key ENCODE DECODE DEFAULT
+Each FIELD is (SEXP-KEY ACCESSOR CONSTRUCTOR-KEY &key ENCODE DECODE MATCH DEFAULT
 OMIT-DEFAULT SNAPSHOT-COPY). DEFAULT applies only to an absent key.
-OMIT-DEFAULT keeps the legacy encoding when a field has its default value.
+MATCH receives the raw field and saved encoding and must agree with EQUAL
+on the field's encoded value.
+OMIT-DEFAULT leaves fields with their default value out of the image.
 SNAPSHOT-COPY supplies a function for a field that needs independent storage."
-  (destructuring-bind (name &optional shallow-copy) (if (consp name) name (list name))
-    (let ((to-sexp (intern (format nil "~a-TO-SEXP" name) *package*))
-          (from-sexp (intern (format nil "~a-FROM-SEXP" name) *package*))
-          (object (gensym "OBJECT"))
-          (saved (gensym "SAVED")))
+  (destructuring-bind (name &optional shallow-copy matcher) (if (consp name) name (list name))
+    (let* ((to-sexp (intern (format nil "~a-TO-SEXP" name) *package*))
+           (from-sexp (intern (format nil "~a-FROM-SEXP" name) *package*))
+           (object (gensym "OBJECT"))
+           (saved (gensym "SAVED"))
+           ;; Required fields precede the optional tail in the on-disk plist.
+           (entries
+             (loop for (key accessor nil . options) in fields
+                   for raw = `(,accessor ,object)
+                   for encode = (getf options :encode)
+                   for value = (if encode `(funcall ,encode ,raw) raw)
+                   for omit = (when (getf options :omit-default)
+                                `(eql ,raw ,(getf options :default)))
+                   for match = (getf options :match)
+                   for comparison = (when matcher
+                                      (if match
+                                          `(funcall ,match ,raw (pop ,saved))
+                                          `(let ((old (pop ,saved)) (new ,value))
+                                             (or (eq old new) (equal old new)))))
+                   collect (list key value omit comparison))))
       `(progn
          (defun ,to-sexp (,object)
            (list*
-            ,@(loop for (key accessor nil . options) in fields
-                    for encode = (getf options :encode)
-                    unless (getf options :omit-default)
-                      append `(,key
-                               ,(if encode
-                                    `(funcall ,encode (,accessor ,object))
-                                    `(,accessor ,object))))
+            ,@(loop for (key value omit) in entries unless omit append (list key value))
             (nconc
-             ,@(loop for (key accessor nil . options) in fields
-                     for encode = (getf options :encode)
-                     when (getf options :omit-default)
-                       collect `(unless (eql (,accessor ,object) ,(getf options :default))
-                                  (list ,key
-                                        ,(if encode
-                                             `(funcall ,encode (,accessor ,object))
-                                             `(,accessor ,object))))))))
+             ,@(loop for (key value omit) in entries when omit
+                     collect `(unless ,omit (list ,key ,value))))))
+         ,@(when matcher
+             `((defun ,matcher (,object ,saved)
+                 (and
+                  ,@(loop for (key nil omit comparison) in entries
+                          for check = `(and (consp ,saved) (eq (pop ,saved) ,key)
+                                            (consp ,saved) ,comparison)
+                          if omit collect `(or ,omit ,check) into optional
+                            else collect check into required
+                          finally (return (append required optional)))
+                  (null ,saved)))))
          (defun ,from-sexp (sexp)
            (,constructor
             ,@(loop for (key nil constructor-key . options) in fields
@@ -102,6 +118,16 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                (catalog-expression-to-sexp (cdr expression))))
         (t expression)))
 
+(defun catalog-expression-matches-sexp-p (expression saved)
+  "Compare an expression with its catalog encoding without rebuilding its list spine.
+Typed leaves use the same encoding as catalog persistence."
+  (cond ((consp expression)
+         (and (consp saved)
+              (catalog-expression-matches-sexp-p (car expression) (car saved))
+              (catalog-expression-matches-sexp-p (cdr expression) (cdr saved))))
+        ((or (symbolp expression) (integerp expression)) (eql expression saved))
+        (t (equal (catalog-expression-to-sexp expression) saved))))
+
 (defun catalog-expression-from-sexp (expression)
   (cond ((and (consp expression) (eq (first expression) :pg-catalog-view-relation))
          (make-view-relation-reference :oid (second expression) :name (third expression)
@@ -117,13 +143,6 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                (make-sql-array :element-type-id (second expression)
                                :dimensions (third expression) :lower-bounds (fourth expression)
                                :elements elements))))
-        ((and (consp expression) (eq (first expression) :const)
-              (consp (second expression)) (eq (caadr expression) :pg-catalog-array)
-              (eq (getf (cddr expression) :type) :oidvector))
-         ;; Older catalogs used an ordinary array payload for typed constants.
-         (list* :const (make-sql-oidvector (map 'vector #'catalog-expression-from-sexp
-                                                (fifth (second expression))))
-                (catalog-expression-from-sexp (cddr expression))))
         ((and (consp expression) (eq (first expression) :pg-catalog-octets))
          (coerce (second expression) '(vector (unsigned-byte 8))))
         ((and (consp expression) (eq (first expression) :pg-catalog-uuid))
@@ -145,7 +164,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
                (catalog-expression-from-sexp (cdr expression))))
         (t expression)))
 
-(define-catalog-codec column make-pg-column
+(define-catalog-codec (column nil column-matches-sexp-p) make-pg-column
   (:name pg-column-name :name)
   (:type pg-column-type :type)
   (:typmod pg-column-typmod :typmod)
@@ -154,12 +173,14 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:not-null-constraint pg-column-not-null-constraint :not-null-constraint :omit-default t)
   (:default-sequence pg-column-default-sequence-name :default-sequence-name)
   (:default-expression pg-column-default-expression :default-expression
-                       :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+                       :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
+                       :match #'catalog-expression-matches-sexp-p)
   (:default-sql pg-column-default-sql :default-sql)
   (:storage pg-column-storage :storage)
   (:collation-oid pg-column-collation-oid :collation-oid :omit-default t)
   (:missing-value pg-column-missing-value :missing-value :default +null+ :omit-default t
-                                                         :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp)
+                                                         :encode #'catalog-expression-to-sexp :decode #'catalog-expression-from-sexp
+                                                         :match #'catalog-expression-matches-sexp-p)
   (:dropped pg-column-dropped-p :dropped-p :omit-default t))
 
 (defun catalog-mutation-copy-columns (columns)
@@ -329,7 +350,7 @@ SNAPSHOT-COPY supplies a function for a field that needs independent storage."
   (:constraint-oid pg-index-constraint-oid :constraint-oid :omit-default t)
   (:nulls-not-distinct pg-index-nulls-not-distinct-p :nulls-not-distinct-p)
   (:valid pg-index-valid-p :valid-p)
-  ;; Catalogs written before these flags existed describe ordinary live indexes.
+  ;; Only nondefault index build states need explicit flags in the image.
   (:ready pg-index-ready-p :ready-p :default t :omit-default t)
   (:live pg-index-live-p :live-p :default t :omit-default t)
   (:logical-visible pg-index-logical-visible-p :logical-visible-p :default t :omit-default t))

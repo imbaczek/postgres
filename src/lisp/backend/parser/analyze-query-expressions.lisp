@@ -485,7 +485,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
              (oid (getf options :routine-oid))
              (routine (when oid (sql-stored-routine-by-oid oid))))
         (when routine
-          (record-view-call-site-binding expr (cons oid (getf options :routine-signature)))
+          (record-view-call-site-binding expr (cons oid (getf options :routine-signature)) options)
           (record-prepared-routine-selection expr routine)))
       (return-from analyze-renamed-aggregate-overload stored))
     (let ((name (second expr))
@@ -508,7 +508,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
                               arguments))
                 (result (analyze-selected-native-call expr scope schema (list descriptor) resolved t))
                 (binding (analyzed-native-call-binding expr result (cdddr result))))
-           (record-view-call-site-binding expr binding)
+           (record-view-call-site-binding expr binding (cdddr result))
            (record-prepared-routine-selection expr binding)
            result))))))
 
@@ -917,17 +917,6 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
   (mapcar (lambda (target) (analyze-expanded-target target table))
           (expand-select-targets targets table)))
 
-(defun legacy-native-call-identical-p (legacy bound signature)
-  "Match an older stored expression only when its fallback would select SIGNATURE."
-  (let* ((name (second legacy))
-         (arguments (third legacy))
-         (builtin (and (not (getf (cdddr legacy) :routine-signature))
-                       (scalar-builtin-for-call name arguments (first arguments)))))
-    (when (and builtin (equal signature (scalar-builtin-argument-types builtin)))
-      (let ((without-signature (copy-list bound)))
-        (remf (cdddr without-signature) :builtin-argument-types)
-        (analyzed-expression-identical-p legacy without-signature)))))
-
 (defun analyzed-expression-identical-p (left right)
   "Compare executable expressions while preserving aggregate transition slots."
   ;; ProjectSet sharing must not merge distinct volatile aggregate transitions.
@@ -939,18 +928,6 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
         ((and (sql-expression-key-p left) (sql-expression-key-p right))
          (equal (sql-expression-key-value left) (sql-expression-key-value right)))
         ((and (consp left) (consp right))
-         (when (and (eq (car left) :func) (eq (car right) :func)
-                    (consp (cdr left)) (consp (cdr right))
-                    (consp (cddr left)) (consp (cddr right))
-                    (stringp (second left)) (equal (second left) (second right)))
-           (let ((left-signature (getf (cdddr left) :builtin-argument-types :unbound))
-                 (right-signature (getf (cdddr right) :builtin-argument-types :unbound)))
-             (unless (equal left-signature right-signature)
-               (return-from analyzed-expression-identical-p
-                 (cond ((eq left-signature :unbound)
-                        (legacy-native-call-identical-p left right right-signature))
-                       ((eq right-signature :unbound)
-                        (legacy-native-call-identical-p right left left-signature)))))))
          (and (analyzed-expression-identical-p (car left) (car right))
               (analyzed-expression-identical-p (cdr left) (cdr right))))
         (t (equal left right))))
@@ -1414,7 +1391,7 @@ Scan unqualified names directly to avoid sequence dispatch during parameter rebi
            (let* ((properties (cdddr result))
                   (oid (getf properties :routine-oid))
                   (signature (getf properties :routine-signature)))
-             (record-view-call-site-binding expr (cons oid signature))
+             (record-view-call-site-binding expr (cons oid signature) properties)
              (record-prepared-routine-selection expr
                                                 (find oid candidates :key #'pg-routine-oid))
              result)))))))
@@ -1434,7 +1411,8 @@ still requires deferred sort projection."
         (:immutable)))))
 
 (defun analyzed-native-call-volatility (call)
-  "Use exact native metadata, with conservative family lookup for older calls."
+  "Use exact native metadata when available. Syntax without a signature
+needs the most restrictive volatility of its possible implementations."
   (let ((name (second call))
         (signature (getf (cdddr call) :builtin-argument-types :unbound)))
     (unless (getf (cdddr call) :routine-signature)

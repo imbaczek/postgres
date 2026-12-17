@@ -699,43 +699,58 @@ For supported strict ordered transitions the aggregate has one input."
     (:sum (member (expr-type (getf descriptor :input)) '(:float4 :float8)))
     (:avg (member (expr-type (getf descriptor :input)) '(:int2 :int4 :float4 :float8)))))
 
+(declaim (inline advance-scalar-aggregate))
+
+(defun advance-scalar-aggregate (states index state value kind)
+  "Share transition semantics between the bound and general aggregate loops."
+  (ecase kind
+    (:count (incf (aref states index)))
+    (:count-expr (unless (eq value +null+) (incf (aref states index))))
+    (:sum (if (interval-aggregate-transition-p state)
+              (unless (eq value +null+) (interval-aggregate-accumulate state value))
+              (setf (sum-transition-value state)
+                    (sum-aggregate-transition (sum-transition-value state) value (sum-transition-type state)))))
+    ((:min :max)
+     (unless (eq value +null+)
+       (when (or (eq state +null+)
+                 (if (eq kind :min)
+                     (not (plusp (compare-3way value state)))
+                     (not (minusp (compare-3way value state)))))
+         (setf (aref states index) value))))
+    (:avg
+     (unless (eq value +null+)
+       (cond ((interval-aggregate-transition-p state) (interval-aggregate-accumulate state value))
+             ((float-average-transition-p state) (float-average-accumulate state value))
+             (t (setf (average-transition-sum state)
+                      (sql-numeric-accumulate (average-transition-sum state) value))
+                (incf (average-transition-count state))))))))
+
+(defun step-scalar-aggregate-states (states kinds inputs)
+  "Advance plain, unfiltered scalar states using prebound kinds and the scratch row."
+  (declare (type simple-vector states kinds inputs))
+  (dotimes (index (length kinds))
+    (advance-scalar-aggregate states index (svref states index)
+                              (svref inputs index) (svref kinds index))))
+
 (defun step-aggregate-transition-states (states descriptors inputs offset)
   (loop for descriptor in descriptors for index from 0
         for state = (aref states index)
         for value = (aref inputs (+ offset index))
         unless (eq value :aggregate-filter-rejected)
-          do (ecase (if (ordered-aggregate-transition-p state) :ordered (getf descriptor :kind))
-               (:ordered
-                (let ((scalar-input-p (getf (getf descriptor :aggregate-sort) :scalar-input-p)))
-                  (unless (and (eq (if scalar-input-p value (aref value 0)) +null+)
-                               (aggregate-transition-strict-input-p descriptor))
-                    (append-ordered-aggregate-row state value scalar-input-p))))
-               (:count (incf (aref states index)))
-               (:count-expr (unless (eq value +null+) (incf (aref states index))))
-               (:sum (if (interval-aggregate-transition-p state)
-                         (unless (eq value +null+) (interval-aggregate-accumulate state value))
-                         (setf (sum-transition-value state)
-                               (sum-aggregate-transition (sum-transition-value state) value (getf descriptor :type)))))
-               ((:min :max)
-                (unless (eq value +null+)
-                  (when (or (eq state +null+)
-                            (if (eq (getf descriptor :kind) :min)
-                                (not (plusp (compare-3way value state)))
-                                (not (minusp (compare-3way value state)))))
-                    (setf (aref states index) value))))
-               (:avg
-                (unless (eq value +null+)
-                  (cond ((interval-aggregate-transition-p state) (interval-aggregate-accumulate state value))
-                        ((float-average-transition-p state) (float-average-accumulate state value))
-                        (t (setf (average-transition-sum state)
-                                 (sql-numeric-accumulate (average-transition-sum state) value))
-                           (incf (average-transition-count state))))))
-               (:array-agg
-                (if (array-input-aggregate-p state)
-                    (append-array-aggregate-input state value)
-                    (query-row-spool-append state value)))
-               (:string-agg (append-string-aggregate-value state value))
-               (:json-agg (append-json-aggregate-value state value)))))
+          do (let ((kind (if (ordered-aggregate-transition-p state) :ordered (getf descriptor :kind))))
+               (case kind
+                 (:ordered
+                  (let ((scalar-input-p (getf (getf descriptor :aggregate-sort) :scalar-input-p)))
+                    (unless (and (eq (if scalar-input-p value (aref value 0)) +null+)
+                                 (aggregate-transition-strict-input-p descriptor))
+                      (append-ordered-aggregate-row state value scalar-input-p))))
+                 (:array-agg
+                  (if (array-input-aggregate-p state)
+                      (append-array-aggregate-input state value)
+                      (query-row-spool-append state value)))
+                 (:string-agg (append-string-aggregate-value state value))
+                 (:json-agg (append-json-aggregate-value state value))
+                 (t (advance-scalar-aggregate states index state value kind))))))
 
 (declaim (ftype function make-select-sort-iterator aggregate-transition-results))
 

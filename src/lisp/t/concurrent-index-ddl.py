@@ -683,7 +683,7 @@ def logical_identity_cutover():
         target.control('(remhash "pg_lisp_transactional_ddl_supported" pg::*scalar-builtin-descriptors*)')
         worker = start_worker("incompatible-target.log")
         assert worker.wait(timeout=15) != 0
-        assert "target cannot apply transactional DDL from the existing source slot" in (
+        assert "pg_lisp_transactional_ddl_supported" in (
             source.root / "incompatible-target.log"
         ).read_text()
         print("concurrent index logical replication: PASS")
@@ -704,50 +704,53 @@ def logical_identity_cutover():
         print(f"logical artifacts: {source.root}, {target.root}")
 
 
-def logical_legacy_slot_fallback(legacy_endpoint):
-    source, target = OwnedLisp(), OwnedLisp()
+def logical_rejects_missing_transactional_ddl(endpoint):
+    source = OwnedLisp()
+    target = None
     worker = None
     try:
         source.start()
+        # Pick the target port after the source owns its listener.
+        target = OwnedLisp()
         target.start()
-        if legacy_endpoint == "source":
+        if endpoint == "source":
             source.control("(setf (symbol-function 'pg::wal-native-slot-plugin-p) "
                            "(lambda (plugin) (equal plugin \"pg_lisp\")))")
         else:
             target.control('(remhash "pg_lisp_transactional_ddl_supported" pg::*scalar-builtin-descriptors*)')
         with contextlib.closing(Connection(source.port)) as writer, contextlib.closing(
             Connection(target.port)
-        ) as subscriber, (source.root / "legacy-worker.log").open("wb") as log:
-            writer.query("CREATE TABLE legacy_rows (id int primary key)")
-            writer.query("INSERT INTO legacy_rows VALUES (1)")
-            command = [str(LISP / "pg-lisp-subscribe"), "--slot", "legacy_worker",
+        ) as subscriber, (source.root / "unsupported-worker.log").open("wb") as log:
+            writer.query("CREATE TABLE copy_rows (id int primary key)")
+            writer.query("SELECT pg_create_logical_replication_slot('copy_worker','pgoutput')")
+            slot_query = ("SELECT plugin, confirmed_flush_lsn FROM pg_replication_slots "
+                          "WHERE slot_name='copy_worker'")
+            original = writer.query(slot_query)
+            assert len(original) == 1 and original[0][0] == "pgoutput"
+            command = [str(LISP / "pg-lisp-subscribe"), "--slot", "copy_worker",
                        "--source-port", str(source.port), "--target-port", str(target.port),
-                       "--table", "legacy_rows"]
+                       "--table", "copy_rows"]
             worker = subprocess.Popen(command, cwd=LISP, stdout=log, stderr=subprocess.STDOUT)
-            wait_for_query(subscriber, "SELECT id FROM legacy_rows", [["1"]])
-            assert writer.query(
-                "SELECT plugin FROM pg_replication_slots WHERE slot_name='legacy_worker'"
-            ) == [["pg_lisp"]]
-            writer.query("INSERT INTO legacy_rows VALUES (2)")
-            wait_for_query(subscriber, "SELECT id FROM legacy_rows ORDER BY id", [["1"], ["2"]])
-            worker.terminate()
-            worker.wait(timeout=10)
-            worker = subprocess.Popen(command, cwd=LISP, stdout=log, stderr=subprocess.STDOUT)
-            writer.query("INSERT INTO legacy_rows VALUES (3)")
-            wait_for_query(subscriber, "SELECT id FROM legacy_rows ORDER BY id", [["1"], ["2"], ["3"]])
-            assert worker.poll() is None
+            assert worker.wait(timeout=15) != 0
+            expected = ("publisher does not support transactional DDL" if endpoint == "source"
+                        else "pg_lisp_transactional_ddl_supported")
+            failure = (source.root / "unsupported-worker.log").read_text()
+            assert expected in failure, failure
+            assert writer.query(slot_query) == original
+            assert subscriber.query("SELECT relname FROM pg_class WHERE relname='copy_rows'") == []
     finally:
         if worker is not None and worker.poll() is None:
             worker.terminate()
             worker.wait(timeout=10)
-        target.stop()
+        if target is not None:
+            target.stop()
         source.stop()
 
 
 def run_logical():
     logical_identity_cutover()
-    logical_legacy_slot_fallback("source")
-    logical_legacy_slot_fallback("target")
+    logical_rejects_missing_transactional_ddl("source")
+    logical_rejects_missing_transactional_ddl("target")
 
 
 def expression_create_phases(server, builder, witness):

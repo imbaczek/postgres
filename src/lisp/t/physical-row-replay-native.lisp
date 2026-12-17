@@ -76,34 +76,32 @@
             (setf (symbol-function 'heap-vacuum-relation-locked) original)
             (let ((paused nil))
               (apply original node indexes oldest freeze
-                       :after-page-function
-                       (lambda (&rest arguments)
-                         (when after-page-function (apply after-page-function arguments))
-                         (when (and (not paused)
-                                    (apply #'row-replay-test-staged-dead-page-p arguments))
-                           (setf paused t)
-                           (with-open-file (out marker :direction :output :if-exists :error)
-                             (format out "~d~%" (sb-posix:getpid)))
-                           (loop repeat 600
-                                 until (probe-file release) do (sleep 0.05))
-                           (unless (probe-file release) (error "vacuum barrier timed out"))))
-                       options)))))
+                     :after-page-function
+                     (lambda (&rest arguments)
+                       (when after-page-function (apply after-page-function arguments))
+                       (when (and (not paused)
+                                  (apply #'row-replay-test-staged-dead-page-p arguments))
+                         (setf paused t)
+                         (with-open-file (out marker :direction :output :if-exists :error)
+                           (format out "~d~%" (sb-posix:getpid)))
+                         (loop repeat 600
+                               until (probe-file release) do (sleep 0.05))
+                         (unless (probe-file release) (error "vacuum barrier timed out"))))
+                     options)))))
   t)
 
-(defun row-replay-test-legacy-next-page-batch ()
-  (let ((append-original (symbol-function 'wal-primary-append-pages))
-        (write-fields (symbol-function 'wal-put-page-image-fields)))
+(defun row-replay-test-uncertified-next-page-batch ()
+  "Leave the next batch's real contributors in place but remove row certification."
+  (let ((append-original (symbol-function 'wal-primary-append-pages)))
     (setf (symbol-function 'wal-primary-append-pages)
-          (lambda (keys spool)
+          (lambda (keys spool &rest options)
             (setf (symbol-function 'wal-primary-append-pages) append-original)
-            (unwind-protect
-                 (progn
-                   (setf (symbol-function 'wal-put-page-image-fields)
-                         (lambda (payload offset relfilenode fork block xids provenance)
-                           (declare (ignore provenance))
-                           (funcall write-fields payload offset relfilenode fork block xids :unknown)))
-                   (funcall append-original keys spool))
-              (setf (symbol-function 'wal-put-page-image-fields) write-fields)))))
+            (let ((contributors (make-hash-table :test #'equal)))
+              (dolist (key keys)
+                (setf (gethash key contributors)
+                      (remove 1 (gethash key *wal-page-cache-xids*))))
+              (let ((*wal-page-cache-xids* contributors))
+                (apply append-original keys spool options))))))
   t)
 
 (defun row-replay-test-incomplete-next-running-snapshot ()

@@ -124,8 +124,14 @@
       (ok (equal fact restored))
       (setf (first (getf restored :resource-parameters)) 50)
       (ok (= 100 (first (getf fact :resource-parameters))))
-      (ok (equal fact (pg::physical-promotion-frozen-resource-fact nil metadata)))
+      (ok (intake-fails-p
+           (lambda () (pg::physical-promotion-frozen-resource-fact nil metadata))))
       (ok (null (pg::physical-promotion-frozen-resource-fact nil nil)))
+      (ok (intake-fails-p
+           (lambda ()
+             (pg::physical-promotion-frozen-resource-fact
+              '(:resource-fact (:resource-lsn 192))
+              '(:source-resource-fact (:resource-lsn 192))))))
       (ok (intake-fails-p
            (lambda () (pg::physical-promotion-frozen-resource-fact control nil))))
       (setf (first (getf (getf metadata :source-resource-fact) :resource-parameters)) 50)

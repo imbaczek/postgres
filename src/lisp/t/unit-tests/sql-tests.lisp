@@ -306,14 +306,11 @@
                    (incf scan-calls)
                    (make-btree-equal-cursor
                     :relfilenode relfilenode :key key
-                    :stack (list (make-btree-equal-cursor-frame
-                                  :level 0 :end 2
-                                  :entries (loop for offset from 1 to 3
-                                                 collect (cons 0 offset))))))
+                    :tids (loop for offset from 1 to 3 collect (btree-tid-key 0 offset))))
                  (symbol-function 'btree-cursor-next-tid)
-                 (lambda (cursor)
+                 (lambda (cursor &optional scratch)
                    (incf candidate-visits)
-                   (funcall original-next-tid cursor)))
+                   (funcall original-next-tid cursor scratch)))
            (map-query-plan-rows
             plan registered
             (lambda (row) (push (aref (car row) 0) seen)))

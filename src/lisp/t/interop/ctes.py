@@ -35,6 +35,55 @@ CASES = [
     "SELECT setval('cte_seq',1,false)",
     "WITH q AS MATERIALIZED(SELECT nextval('cte_seq')::int4+100 AS a,row_number() OVER w2 AS rn WINDOW w1 AS(ORDER BY nextval('cte_seq')::int4+100),w2 AS(ORDER BY nextval('cte_seq')::int4+200)) SELECT * FROM q",
     "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT id, nextval('cte_seq') AS n, row_number() OVER active AS rn "
+    "FROM cte_input WINDOW unused AS (ORDER BY nextval('cte_seq')), active AS (ORDER BY id DESC)) "
+    "SELECT id,n,rn FROM q ORDER BY rn",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT g + nextval('cte_seq')::int4 AS n, row_number() OVER active AS rn "
+    "FROM cte_input GROUP BY g WINDOW unused AS (ORDER BY g + nextval('cte_seq')::int4), "
+    "active AS (ORDER BY g DESC)) SELECT n,rn FROM q ORDER BY rn",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT nextval('cte_seq')::int4 + 100 AS a, row_number() OVER w2 AS rn "
+    "WINDOW w1 AS (ORDER BY nextval('cte_seq')::int4), w2 AS (ORDER BY nextval('cte_seq')::int4 + 200)) "
+    "SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT row_number() OVER (ORDER BY id) AS rn FROM cte_input WINDOW unused AS (ORDER BY nextval('cte_seq')) ORDER BY nextval('cte_seq')) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',11,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20]) AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq')) ORDER BY id DESC) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',21,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20]) AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq'))) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',31,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20]) AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq')) ORDER BY x,id) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',41,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20])+1 AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq'))) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',51,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20])+1 AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq')) ORDER BY id DESC) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',61,false)",
+    "WITH q AS MATERIALIZED (SELECT id, row_number() OVER (ORDER BY id) AS rn, unnest(ARRAY[10,20]) AS x FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq')) ORDER BY unnest(ARRAY[10,20])+1,id) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT nextval('cte_seq') AS n, row_number() OVER (ORDER BY id) AS rn "
+    "FROM cte_input WINDOW unused AS (ORDER BY nextval('cte_seq')) ORDER BY rn DESC LIMIT 1) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT nextval('cte_seq') AS n, row_number() OVER (ORDER BY id) AS rn "
+    "FROM cte_input WINDOW unused AS (ORDER BY id+nextval('cte_seq')) ORDER BY rn DESC LIMIT 1) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
+    "SELECT setval('cte_seq',1,false)",
+    "WITH q AS MATERIALIZED (SELECT nextval('cte_seq') AS n, row_number() OVER (ORDER BY id) AS rn, "
+    "unnest(ARRAY[10,20]) AS x FROM cte_input WINDOW unused AS (ORDER BY nextval('cte_seq')) "
+    "ORDER BY rn DESC LIMIT 2) SELECT * FROM q",
+    "SELECT currval('cte_seq')",
     "WITH q(x) AS(SELECT 7) SELECT a.x,b.x FROM q a CROSS JOIN q b",
     "WITH q(x) AS(SELECT 7,8 AS y) SELECT * FROM q",
     "WITH q(x,y) AS(SELECT 7) SELECT * FROM q",

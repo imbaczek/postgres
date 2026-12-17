@@ -222,16 +222,6 @@ SIZE includes the four-byte length word and excludes the message type byte."
 (defconstant +single-field-data-row-overhead+ 11
   "Bytes for the message type, frame length, field count and single field length.")
 
-(declaim (inline store-select-data-row-u32))
-(defun store-select-data-row-u32 (buffer position value)
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (type fixnum position)
-           (type (unsigned-byte 32) value))
-  (setf (aref buffer position) (ldb (byte 8 24) value)
-        (aref buffer (+ position 1)) (ldb (byte 8 16) value)
-        (aref buffer (+ position 2)) (ldb (byte 8 8) value)
-        (aref buffer (+ position 3)) (ldb (byte 8 0) value)))
-
 (defun encode-select-data-row-span (bytes begin end buffer start)
   "Encode a single validated octet span as a DataRow, or return NIL without writing."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes buffer)
@@ -245,8 +235,8 @@ SIZE includes the four-byte length word and excludes the message type byte."
       (setf (aref buffer start) (char-code #\D)
             (aref buffer (+ start 5)) 0
             (aref buffer (+ start 6)) 1)
-      (store-select-data-row-u32 buffer (+ start 1) (+ size 10))
-      (store-select-data-row-u32 buffer (+ start 7) size)
+      (store-wire-u32 buffer (+ start 1) (+ size 10))
+      (store-wire-u32 buffer (+ start 7) size)
       next)))
 
 (defun try-encode-small-binary-field (value type buffer position limit)
@@ -291,6 +281,12 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                    ((and (/= format 0) (not (and (= format 1) (extended-binary-output-type-p type))))
                     (report-unsupported-data-row-format type format))
                    ((eq value +null+))
+                   ((and (= format 0) (member type '(:int2 :int4 :int8))
+                         (typep value '(signed-byte 64)))
+                    (let ((end (+ position (wire-integer-size value))))
+                      (when (> end limit) (return-from encode-small-select-data-row nil))
+                      (store-wire-integer value buffer end)
+                      (setf position end)))
                    ((= format 0)
                     (let ((writer (select-row-field-writer value type)))
                       (cond ((and (stringp writer) (<= (length writer) 1024))
@@ -321,13 +317,13 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (unless end (return-from encode-small-select-data-row nil))
                       (setf position end)))
                    (t (return-from encode-small-select-data-row nil))))
-               (store-select-data-row-u32 buffer length-offset
-                                          (if (eq value +null+) #xffffffff
-                                              (- position length-offset 4)))))
+               (store-wire-u32 buffer length-offset
+                               (if (eq value +null+) #xffffffff
+                                   (- position length-offset 4)))))
     (setf (aref buffer start) (char-code #\D)
           (aref buffer (+ start 5)) (ldb (byte 8 8) width)
           (aref buffer (+ start 6)) (ldb (byte 8 0) width))
-    (store-select-data-row-u32 buffer (1+ start) (- position start 1))
+    (store-wire-u32 buffer (1+ start) (- position start 1))
     position))
 
 (defun write-select-data-row-buffer (stream buffer end flush-p)

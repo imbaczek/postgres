@@ -164,6 +164,29 @@
             (fill page 0)
             (rove:ok (equalp row (vector -42 9000000000 payload))))))))
 
+(rove:deftest fixed-heap-readers-match-mixed-rows
+    (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
+                         '(:bool :int2 :float8 :int2 :float4 :timetz :interval :name :int4)))
+           (layout (make-fixed-heap-row-layout columns))
+           (row (vector nil -32768 -1.125d0 32767 3.25f0 (make-sql-timetz 123456789 -3600)
+                        (make-sql-interval -3 2 -123456789) "tag" -42))
+           (page (make-page))
+           (start 9)
+           (destination (make-array (length row))))
+      (dolist (first (list nil t +null+))
+        (setf (aref row 0) first)
+        (let* ((tuple (form-heap-tuple row columns 1 0 0 0 1))
+               (limit (+ start (length tuple)))
+               (mask (page-u16 tuple +heap-tuple-infomask-off+)))
+          (replace page tuple :start1 start)
+          (let ((fixed (decode-fixed-heap-row page start limit mask layout destination)))
+            (if (eq first +null+)
+                (rove:ok (null fixed))
+                (progn
+                  (rove:ok (eq destination fixed))
+                  (rove:ok (equalp row fixed)))))
+          (rove:ok (equalp row (deform-heap-tuple page columns :start start :limit limit)))))))
+
 (rove:deftest fixed-heap-row-layout-respects-tuple-boundaries
     (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type))
                          '(:int4 :int8 :uuid)))

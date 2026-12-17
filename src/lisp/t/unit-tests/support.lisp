@@ -33,7 +33,6 @@
           *live-operation-drain-backends* nil
           *live-operation-cleanup-backends* nil
           *live-operation-pending-cancel-requests* nil)
-    (clrhash *live-operation-backend-query-tokens*)
     (sb-thread:condition-broadcast *live-operation-cv*))
   (values))
 

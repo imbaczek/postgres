@@ -96,31 +96,44 @@ Old-cycle heap XIDs are frozen before their low 32 bits can be reused."
   (sb-thread:with-mutex (*xid-lock*)
     (null *active-xids*)))
 
+(defun xid-wrap-users-empty-under-relation-lock-p ()
+  (and (zerop (hash-table-count *recovery-reader-xids*))
+       (active-xids-empty-p)))
+
 (defun xid-wrap-users-empty-p ()
   "Return true when both virtual readers and real XIDs have drained.
 
 Take the relation lock before the XID lock, as in transaction cleanup."
   (sb-thread:with-mutex (*relation-lock-mutex*)
-    (and (zerop (hash-table-count *recovery-reader-xids*))
-         (active-xids-empty-p))))
+    (xid-wrap-users-empty-under-relation-lock-p)))
 
 (defun wait-for-no-active-xids ()
-  (loop until (xid-wrap-users-empty-p)
-        do (check-for-interrupts)
-           (sb-thread:with-mutex (*xact-cv-mutex*)
-             (unless (xid-wrap-users-empty-p)
-               (condition-wait-with-timeout *xact-cv* *xact-cv-mutex*))))
+  "Wait for both real XIDs and virtual readers to leave the relation registry."
+  (sb-thread:with-mutex (*relation-lock-mutex*)
+    (loop until (xid-wrap-users-empty-under-relation-lock-p)
+          do (check-for-interrupts)
+             (wait-for-relation-change)))
   (values))
 
 (defun active-snapshots-empty-p ()
   (sb-thread:with-mutex (*snapshot-count-lock*)
     (zerop *active-snapshots*)))
 
+(defun request-snapshot-drain-notification ()
+  "Under the queue mutex, arm a broadcast only if snapshots remain.
+The count lock serializes this request with the last release. Holding the
+queue mutex until the wait prevents that release from waking us early."
+  (sb-thread:with-mutex (*snapshot-count-lock*)
+    (and (plusp *active-snapshots*)
+         (setf *snapshot-drain-requested-p* t))))
+
 (defun wait-for-no-active-snapshots ()
+  "Wait until no registered snapshots remain, checking interrupts on retry.
+Recheck after each wakeup because another snapshot may have registered."
   (loop until (active-snapshots-empty-p)
         do (check-for-interrupts)
            (sb-thread:with-mutex (*snapshot-cv-mutex*)
-             (unless (active-snapshots-empty-p)
+             (when (request-snapshot-drain-notification)
                (condition-wait-with-timeout *snapshot-cv*
                                             *snapshot-cv-mutex*))))
   (values))
@@ -252,7 +265,11 @@ holding a portal snapshot must be allowed to run so it can release its pin."
 (defun prepare-xid-wraparound-for-statement (backend)
   ;; Do not make a transaction with a real XID, virtual reader ID or retained
   ;; snapshot coordinate wraparound: it would wait for its own resources.
-  (when (backend-xid-wrap-resource-free-p backend)
+  ;; Startup checks for an interrupted freeze. During normal operation only
+  ;; an epoch boundary can start one. Allocation rechecks under the XID lock
+  ;; if another backend advances the counter after this observation.
+  (when (and (first-normal-xid-of-epoch-p (next-full-xid))
+             (backend-xid-wrap-resource-free-p backend))
     (let ((should-coordinate
             (sb-thread:with-mutex (*xid-wrap-lock*)
               (and (not *xid-wrap-pending*)
@@ -262,13 +279,11 @@ holding a portal snapshot must be allowed to run so it can release its pin."
   (wait-for-xid-wraparound backend))
 
 (defun begin-statement-snapshot (backend curcid registration)
-  (let ((snapshot
-          (wait-for-xid-wraparound
-           backend
-           (lambda ()
-             (make-snapshot curcid :register registration)))))
-    (wal-test-pause-once :after-statement-snapshot)
-    snapshot))
+  (flet ((capture () (make-snapshot curcid :register registration)))
+    (declare (dynamic-extent #'capture))
+    (let ((snapshot (wait-for-xid-wraparound backend #'capture)))
+      (wal-test-pause-once :after-statement-snapshot)
+      snapshot)))
 
 (defun xid-check-allocation-under-lock (oldest-relfrozenxid)
   ;; A waiter may have passed its first health check before another writer failed.

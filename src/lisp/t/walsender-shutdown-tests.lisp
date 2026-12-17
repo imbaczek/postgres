@@ -22,6 +22,20 @@
     (setf (gethash backend pg::*wal-sender-registry*) registration)
     (funcall function backend registration)))
 
+(deftest shutdown-without-streams-stops-only-replication-connections
+    (call-with-walsender-shutdown-fixture
+     (lambda (physical registration)
+       (declare (ignore registration))
+       (let ((ordinary (pg::make-backend))
+             (logical (pg::make-backend :replication-mode :database)))
+         (ok (not (pg::wal-sender-backend-stopping-p physical)))
+         (ok (not (pg::wal-sender-backend-stopping-p logical)))
+         (pg::wal-sender-request-stopping)
+         (ok (not (pg::wal-sender-shutdown-streams-p)))
+         (ok (pg::wal-sender-backend-stopping-p physical))
+         (ok (pg::wal-sender-backend-stopping-p logical))
+         (ok (not (pg::wal-sender-backend-stopping-p ordinary)))))))
+
 (deftest shutdown-sender-lane-is-exact-and-terminal-fence-wins
     (call-with-walsender-shutdown-fixture
      (lambda (backend registration)

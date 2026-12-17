@@ -269,8 +269,6 @@ that position cannot certify the whole transaction; retention alone is not enoug
   (> (logical-transaction-commit-lsn transaction) floor))
 
 (defun pgoutput-standard-begin (transaction)
-  (unless (logical-transaction-commit-timestamp transaction)
-    (ereport "0A000" "legacy WAL lacks a source commit timestamp"))
   (let ((payload (make-payload)))
     (payload-push-byte payload (char-code #\B))
     (replication-push-u64 payload (logical-transaction-commit-record-lsn transaction))

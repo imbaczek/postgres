@@ -35,7 +35,21 @@
       (setf (select-index-range-backward-p resolved) (select-index-range-backward-p range))
       resolved)))
 
+(defun encode-select-parameter-key (value value-type types &optional scratch)
+  "Reject mismatched representations and integers outside the indexed width
+before encoding. The encoder consumes its list synchronously."
+  (let ((type (first types)))
+    (when (if (member type '(:int2 :int4 :int8))
+              (index-key-value-fits-p value value-type type)
+              (indexable-equality-value-p value type))
+      (let ((values (list value)))
+        (declare (dynamic-extent values))
+        (encode-index-key values types scratch)))))
+
 (defun select-scan-index-key (table path environment)
+  "Resolve the index key or range for this execution.
+Return NIL when a parameter cannot form a matching key. Check integers
+against the indexed column width before encoding to avoid wrapped probes."
   (let ((parameter (select-scan-path-parameter-expr path)))
     (if (null parameter)
         (let ((range (select-scan-path-range path)))
@@ -53,14 +67,13 @@
                             (length (index-types (select-scan-path-index path) table))))
                     (btree-scan-bound-prefix lower)
                     resolved))))
-        (let* ((value (eval-expr parameter environment))
-               (types (index-types (select-scan-path-index path) table)))
-          (when (indexable-equality-value-p value (first types))
-            (encode-index-key (list value) types))))))
+        (encode-select-parameter-key (eval-expr parameter environment) (expr-type parameter)
+                                     (index-types (select-scan-path-index path) table)))))
 
-(defun open-select-index-cursor-unlocked (node key)
+(defun open-select-index-cursor-unlocked (node key &optional lease spare)
   (etypecase key
-    (vector (open-btree-equal-cursor-unlocked node key))
+    (vector (if lease (open-btree-equal-rescan node key lease spare)
+                (open-btree-equal-cursor-unlocked node key)))
     (select-index-range
      (open-btree-scan-cursor-unlocked node
                                       (select-index-range-lower key)
@@ -75,9 +88,9 @@
       node (lambda (lease) (funcall function (open-select-index-cursor-unlocked node key) lease))))))
 
 (defun select-index-cursor-next-tid (cursor &optional leaf-scratch tid-scratch)
-  "Return the next TID. A range cursor can return the caller's TID-SCRATCH."
+  "Return the next TID. Either cursor can return the caller's TID-SCRATCH."
   (etypecase cursor
-    (btree-equal-cursor (btree-cursor-next-tid cursor))
+    (btree-equal-cursor (btree-cursor-next-tid cursor tid-scratch))
     (btree-scan-cursor (btree-scan-next-tid cursor leaf-scratch tid-scratch))))
 
 (defun clone-select-index-cursor (cursor)
@@ -148,21 +161,23 @@ borrows the current frame image and uses a separate buffer for later leaves."
             (error "index lease group ownership mismatch"))))))
   (values))
 
-(defun select-index-domain-covered-p (domain)
-  "Return true if one group holds every lease in DOMAIN."
-  (some (lambda (group)
-          (and (eq domain (select-index-lease-group-domain group))
-               (= (length (select-index-lease-domain-nodes domain))
-                  (length (select-index-lease-group-leases group)))
-               (every (lambda (pair) (btree-read-lease-active-p (cdr pair)))
-                      (select-index-lease-group-leases group))))
-        *select-index-lease-groups*))
+(defun covering-select-index-lease-group (domain)
+  "Return the first group still holding every lease in DOMAIN.
+Pairs run in reverse node order, so only compare lengths during the status walk."
+  (dolist (group *select-index-lease-groups*)
+    (when (eq domain (select-index-lease-group-domain group))
+      (let ((nodes (select-index-lease-domain-nodes domain)))
+        (when (loop for pair in (select-index-lease-group-leases group)
+                    unless (and nodes (btree-read-lease-active-p (cdr pair))) return nil
+                      do (pop nodes)
+                    finally (return (null nodes)))
+          (return group))))))
 
 (defun call-with-select-index-lease-group (domain function)
   "Call FUNCTION with full domain coverage, acquiring a new group if needed.
 
 Reject held ungrouped leases before reacquisition so lock order is preserved."
-  (if (select-index-domain-covered-p domain)
+  (if (covering-select-index-lease-group domain)
       (funcall function)
       (progn
         (check-select-index-lease-groups)
@@ -198,13 +213,24 @@ leases before initializing a nonempty new domain."
             (error "cannot initialize an index domain under an existing read lease"))
           (call-with-select-index-lease-group *select-index-lease-domain* function)))))
 
+(defun require-select-index-domain-member (relfilenode domain)
+  (unless (member relfilenode (select-index-lease-domain-nodes domain) :test #'eql)
+    (error "cursor index is outside the enclosing plan lease domain")))
+
+(defun borrow-select-index-lease (node)
+  "Borrow only from a group already covering the entire domain.
+A temporary repair group would release its leases before the next iterator pull."
+  (let ((group (covering-select-index-lease-group *select-index-lease-domain*)))
+    (when group
+      (require-select-index-domain-member node *select-index-lease-domain*)
+      (or (cdr (assoc node (select-index-lease-group-leases group)))
+          (error "iterator index scan requires an active group lease")))))
+
 (defun call-with-current-select-index-domain (relfilenode function)
   "Check cursor membership and restore full domain coverage when needed."
   (if *select-index-lease-domain*
       (progn
-        (unless (member relfilenode (select-index-lease-domain-nodes *select-index-lease-domain*)
-                        :test #'eql)
-          (error "cursor index is outside the enclosing plan lease domain"))
+        (require-select-index-domain-member relfilenode *select-index-lease-domain*)
         (call-with-select-index-lease-group *select-index-lease-domain* function))
       (funcall function)))
 

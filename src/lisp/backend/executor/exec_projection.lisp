@@ -277,27 +277,29 @@ slots before reusing them."
 
 (defvar *query-project-set* nil)
 
-(defun project-set-projection-targets-p (targets width count)
-  "Return true when set-dependent targets are bare ProjectSet output slots.
+(defun project-set-projection-targets-p (targets width count &optional order)
+  "Return true if every target that uses a set result is a bare output slot.
+ORDER may contain extra projection expressions. A sort-output reference
+uses a visible target which is already checked."
+  (flet ((bare-p (expression)
+           (or (not (project-set-expression-dependent-p expression width count targets))
+               (and (eq (first expression) :col)
+                    (< width (second expression))
+                    (<= (second expression) (+ width count))))))
+    (and (every (lambda (target) (bare-p (getf target :expr))) targets)
+         (every (lambda (item)
+                  (or (eq (caar item) :sort-output) (bare-p (car item))))
+                order))))
 
-Expressions wrapping a set result must remain in a separate projection."
-  (every (lambda (target)
-           (let ((expression (getf target :expr)))
-             (or (not (project-set-expression-dependent-p expression width count targets))
-                 (and (eq (first expression) :col)
-                      (< width (second expression))
-                      (<= (second expression) (+ width count))))))
-         targets))
-
-(defun project-set-projection-node (project)
+(defun project-set-projection-node (project &optional order)
   "Return the ProjectSet child of a projection that can run during expansion."
-  (when (eq (first project) :project)
+  (when (and (eq (first project) :project) (null (fourth project)))
     (let ((child (third project)))
       (when (and (eq (first child) :project-set)
                  (integerp (fourth child))
                  (not (minusp (fourth child)))
                  (project-set-projection-targets-p
-                  (second project) (fourth child) (length (second child))))
+                  (second project) (fourth child) (length (second child)) order))
         child))))
 
 (defun sort-projection-volatile-p (expression)
@@ -309,6 +311,11 @@ Expressions wrapping a set result must remain in a separate projection."
           (or (getf (cdddr form) :routine-oid)
               (eq (scalar-builtin-family-volatility (second form)) :volatile))))
    expression))
+
+(defun defer-volatile-sort-target-p (target)
+  "Keep a selected window key in the sort input even when its window is unused."
+  (and (not (getf target :window-sort-key))
+       (sort-projection-volatile-p (getf target :expr))))
 
 (defun project-set-expression-dependent-p (expression width count targets)
   ;; Generated slots follow WIDTH source slots. An invalid projected sort-output
@@ -356,7 +363,7 @@ the sort or top-N, with their source datum origins."
            (count (and set-node (length (second set-node))))
            (slots (map 'vector
                        (lambda (target)
-                         (and (sort-projection-volatile-p (getf target :expr))
+                         (and (defer-volatile-sort-target-p target)
                               (or (null set-node)
                                   (and (integerp width)
                                        (not (project-set-expression-dependent-p

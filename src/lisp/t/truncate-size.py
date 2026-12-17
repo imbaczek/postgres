@@ -28,8 +28,8 @@ def run():
         server.control("(defvar pg::*truncate-size-images* 0)")
         server.control("(defvar pg::*truncate-size-original* (symbol-function 'pg::wal-primary-append-pages))")
         server.control("(setf (symbol-function 'pg::wal-primary-append-pages) "
-                       "(lambda (keys spool) (incf pg::*truncate-size-images* (length keys)) "
-                       "(funcall pg::*truncate-size-original* keys spool)))")
+                       "(lambda (keys spool &rest options) (incf pg::*truncate-size-images* (length keys)) "
+                       "(apply pg::*truncate-size-original* keys spool options)))")
         measurements = []
         try:
             for name in ("truncate_small", "truncate_large"):

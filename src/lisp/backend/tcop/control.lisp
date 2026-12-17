@@ -107,7 +107,6 @@ statement registrations captured while parked."
 (defvar *live-operation-cleanup-backends* nil)
 (defvar *live-operation-admission-wait-hook* nil)
 (defvar *live-operation-pending-cancel-requests* nil)
-(defvar *live-operation-backend-query-tokens* (make-hash-table :test #'eq))
 (defvar *live-operation-cancel-request-admission-hook* nil)
 (defvar *live-operation-before-open-hook* nil)
 
@@ -180,6 +179,13 @@ Concurrent requests remain pending for their consumers."
         (when (and acquired-p (live-operation-lock-owned-p))
           (sb-thread:release-mutex *live-operation-lock*))))))
 
+(defmacro with-live-operation-lock (&body body)
+  "Run BODY under the admission mutex without allocating a callback per frame."
+  (let ((run (gensym "RUN-")))
+    `(flet ((,run () ,@body))
+       (declare (dynamic-extent #',run))
+       (call-with-live-operation-lock #',run))))
+
 (defun call-with-live-operation-lock-if-needed (function)
   "Call FUNCTION with the admission mutex, preserving any existing ownership."
   (sb-sys:without-interrupts
@@ -225,21 +231,20 @@ admission remains closed; the terminal fence closes every lane."
 (defun wait-for-live-operation-admission (drain-p &optional backend)
   (when *live-operation-parked-p*
     (error "parked callbacks cannot enter live operations"))
-  (call-with-live-operation-lock
-   (lambda ()
-     ;; Cleanup admission disables these checks so resource retirement can finish.
-     (loop do (when (and *live-operation-cold-cleanup-escape* *physical-slot-cold-cleanup-owner*)
-                (funcall *live-operation-cold-cleanup-escape*))
-              (when (and *live-operation-check-cancel-p*
-                         backend
-                         (or (backend-termination-pending backend)
-                             (backend-cancel-pending backend)))
-                (check-for-interrupts))
-           until (live-operation-admitted-p drain-p)
-           do (when *live-operation-admission-wait-hook*
-                (funcall *live-operation-admission-wait-hook*))
-              (sb-thread:condition-wait *live-operation-cv*
-                                        *live-operation-lock*))))
+  (with-live-operation-lock
+    ;; Cleanup admission disables these checks so resource retirement can finish.
+    (loop do (when (and *live-operation-cold-cleanup-escape* *physical-slot-cold-cleanup-owner*)
+               (funcall *live-operation-cold-cleanup-escape*))
+             (when (and *live-operation-check-cancel-p*
+                        backend
+                        (or (backend-termination-pending backend)
+                            (backend-cancel-pending backend)))
+               (check-for-interrupts))
+          until (live-operation-admitted-p drain-p)
+          do (when *live-operation-admission-wait-hook*
+               (funcall *live-operation-admission-wait-hook*))
+             (sb-thread:condition-wait *live-operation-cv*
+                                       *live-operation-lock*)))
   (values))
 
 (defun enter-live-operation-locked (lane backend)
@@ -254,19 +259,19 @@ admission remains closed; the terminal fence closes every lane."
       (setf *live-operation-count* next-count)))
   lane)
 
-(defun try-enter-live-operation (drain-p &optional backend)
+(defun try-enter-live-operation (drain-p &optional backend start-query)
   "Count an operation if its admission lane remains open; never wait here."
-  (call-with-live-operation-lock
-   (lambda ()
-     (sb-sys:without-interrupts
-       (when (and *live-operation-check-cancel-p*
-                  backend
-                  (or (backend-termination-pending backend)
-                      (backend-cancel-pending backend)))
-         (check-for-interrupts))
-       (let ((lane (live-operation-admitted-p drain-p)))
-         (when lane
-           (enter-live-operation-locked lane backend)))))))
+  (with-live-operation-lock
+    (sb-sys:without-interrupts
+      (when start-query (begin-backend-query-execution-locked start-query))
+      (when (and *live-operation-check-cancel-p*
+                 backend
+                 (or (backend-termination-pending backend)
+                     (backend-cancel-pending backend)))
+        (check-for-interrupts))
+      (let ((lane (live-operation-admitted-p drain-p)))
+        (when lane
+          (enter-live-operation-locked lane backend))))))
 
 (defun remove-live-operation-credit-under-lock (backend)
   (unless (plusp *live-operation-count*)
@@ -279,8 +284,9 @@ admission remains closed; the terminal fence closes every lane."
           (remhash backend *live-operation-backend-counts*)
           (setf (gethash backend *live-operation-backend-counts*) (1- count)))))
   (decf *live-operation-count*)
+  ;; The closer cannot finish while any active credit remains.
   (when (zerop *live-operation-count*)
-    (sb-thread:condition-broadcast *live-operation-cv*))
+    (notify-live-operation-drain))
   (values))
 
 (defun release-live-operation-credit (backend &optional token)
@@ -500,11 +506,9 @@ ownership on every exit."
          (backend (lookup-backend pid)))
     (when (and backend
                (integerp (backend-cancel-key backend))
-               (cancel-key-matches-p key (backend-cancel-key backend))
-               (backend-executing backend))
-      (let ((query-token (gethash backend *live-operation-backend-query-tokens*)))
-        (when query-token
-          (cons backend query-token))))))
+               (cancel-key-matches-p key (backend-cancel-key backend)))
+      (let ((generation (backend-active-query-generation backend)))
+        (when generation (cons backend generation))))))
 
 (defun try-enter-live-operation-cancel-request (body backend)
   "Atomically admit or defer BODY while owning the admission lock."
@@ -531,14 +535,12 @@ ownership on every exit."
   (let ((requests (nreverse *live-operation-pending-cancel-requests*)))
     (setf *live-operation-pending-cancel-requests* nil)
     (dolist (target requests)
-      ;; Query start/end and request capture use this lock too. The token check
+      ;; Query start/end and request capture use this lock too. The generation check
       ;; prevents an idle cancel from leaking into a later command on this PID.
       (ignore-errors
        (let ((backend (car target))
-             (query-token (cdr target)))
-         (when (and (eq query-token
-                        (gethash backend *live-operation-backend-query-tokens*))
-                    (backend-executing backend))
+             (generation (cdr target)))
+         (when (eql generation (backend-active-query-generation backend))
            (setf (backend-cancel-pending backend) t)
            (sb-thread:condition-broadcast *live-operation-cv*))))))
   (values))
@@ -633,10 +635,14 @@ The primary finalizer separately holds reload exclusion."
          (sb-thread:condition-broadcast *live-operation-cv*)))))
   (values))
 
-(defmacro with-live-operation-internal ((drain-p &optional check-cancel-p (wait-p t)) &body body)
+(defmacro with-live-operation-internal
+    ((drain-p &key check-cancel-p (wait-p t) start-query) &body body)
+  ;; START-QUERY supplies the backend whose generation this admission
+  ;; publishes. Its caller must already have installed query cleanup.
   (let ((outermost (gensym "OUTERMOST-"))
         (admitted (gensym "ADMITTED-"))
         (backend (gensym "BACKEND-"))
+        (start (gensym "START-QUERY-"))
         (token (gensym "TOKEN-"))
         (drain-test (gensym "DRAIN-TEST-"))
         (operation-block (gensym "LIVE-OPERATION-")))
@@ -645,15 +651,17 @@ The primary finalizer separately holds reload exclusion."
             (,token (when ,outermost
                       (make-live-operation-token :backend ,backend :thread sb-thread:*current-thread*)))
             (,drain-test ,(when drain-p `(lambda () ,drain-p)))
+            ,@(when start-query `((,start ,start-query)))
             (,admitted nil)
             (*live-operation-check-cancel-p* ,check-cancel-p))
        (if ,outermost
            (block ,operation-block
              (loop
-               (when ,wait-p
-                 (wait-for-live-operation-admission ,drain-test ,backend))
                (sb-sys:without-interrupts
-                 (setf ,admitted (try-enter-live-operation ,drain-test ,backend))
+                 ;; Publish once. A retry must preserve cancellation and generation.
+                 (setf ,admitted (try-enter-live-operation
+                                  ,drain-test ,backend
+                                  ,@(when start-query `((shiftf ,start nil)))))
                  (unless (or ,admitted ,wait-p)
                    (return-from ,operation-block nil))
                  (when ,admitted
@@ -667,8 +675,12 @@ The primary finalizer separately holds reload exclusion."
                                   (*live-operation-current-token* ,token)
                                   (*live-operation-cold-cleanup-escape* nil))
                               (progn ,@body)))
-                       (leave-live-operation ,backend ,token)))))))
+                       (leave-live-operation ,backend ,token)))))
+               ;; A failed attempt holds no credit. Recheck under the mutex
+               ;; before sleeping, then retry in case the lane closed again.
+               (wait-for-live-operation-admission ,drain-test ,backend)))
            (let ((*live-operation-depth* (1+ *live-operation-depth*)))
+             ,@(when start-query `((when ,start (begin-backend-query-execution ,start))))
              (progn ,@body))))))
 
 (defmacro with-live-operation (&body body)
@@ -678,7 +690,7 @@ The primary finalizer separately holds reload exclusion."
 (defmacro with-live-operation-if-admitted (&body body)
   "Run BODY without waiting for admission. Nested calls inherit the current
 operation and its lane, including a drain lane."
-  `(with-live-operation-internal (nil nil nil) ,@body))
+  `(with-live-operation-internal (nil :wait-p nil) ,@body))
 
 (defmacro with-live-operation-shutdown-cleanup (&body body)
   "Run fatal connection cleanup without waiting during backend-terminating shutdown.
@@ -764,14 +776,14 @@ lane must not run query or storage work."
   "Clear query admission state without waiting during backend-terminating shutdown."
   `(with-live-operation-shutdown-cleanup ,@body))
 
-(defmacro with-live-operation-query-dispatch (drain-command-p &body body)
+(defmacro with-live-operation-query-dispatch ((drain-command-p &key start-query) &body body)
   "Admit transaction-ending commands from captured transactions during drain."
   `(with-live-operation-internal
        ((and ,drain-command-p
              *backend*
              (member *backend* *live-operation-drain-backends* :test #'eq)
              (member (backend-state *backend*) '(:in-progress :aborted)))
-        t)
+        :check-cancel-p t :start-query ,start-query)
      ,@body))
 
 (defmacro with-live-operation-quiescence (&body body)

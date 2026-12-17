@@ -92,26 +92,35 @@ Call with the WAL lock held, before beginning publication."
         (wal-invalid-input "WAL logical catalog event exceeds the segment size"))
       event)))
 
-(defun wal-commit-catalog (catalog-bytes write-function
-                           &key relation-deletes logical-event
-                             on-record-appended on-durable)
-  "Durably publish a full catalog image and any deferred relation drops.
-With WAL ready, return the exact end LSN of the terminal catalog record after
-local apply. ON-RECORD-APPENDED runs after that record is appended; ON-DURABLE
-receives its end LSN after the flush and before local page, catalog and drop
-application. An incomplete publication fail-stops, retaining the first error.
-Without WAL, write the catalog, call ON-DURABLE with NIL, and return no values."
-  (unless *wal-ready*
-    (sb-thread:with-mutex (*wal-lock*) (wal-require-no-pending-storage))
-    (funcall write-function catalog-bytes)
-    (sb-thread:with-mutex (*wal-lock*)
-      (incf *wal-catalog-flush-generation*))
-    (when on-durable (funcall on-durable nil))
-    (return-from wal-commit-catalog (values)))
+(defun wal-catalog-preflight-under-lock ()
+  "Settle earlier page publications and CLOG work before a catalog change."
+  (wal-settle-page-publications-under-lock)
+  (wal-require-no-pending-storage))
+
+(defun wal-index-reservation-needs-save-p ()
+  "Run the catalog WAL preflight before using an already reserved file.
+Drain queued commits before the build and keep the full publication path
+when it would apply pending pages, splits or deletions."
+  (if *wal-ready*
+      (with-wal-critical
+        (wal-catalog-preflight-under-lock)
+        (or *wal-pending-btree-split* *wal-pending-deletes*
+            (plusp (hash-table-count *wal-page-cache*))))
+      (sb-thread:with-mutex (*wal-lock*)
+        (wal-require-no-pending-storage)
+        nil)))
+
+(defun wal-publish-catalog (catalog-bytes write-function relation-deletes logical-event
+                            on-record-appended on-durable)
+  "Return the terminal LSN, or NIL before any effects if DDL needs encoding.
+Keep the no-interest decision under the same WAL lock as publication."
   (let ((commit-lsn nil))
     (with-wal-publication-fence (begin-publication)
-      (wal-settle-page-publications-under-lock)
-      (wal-require-no-pending-storage)
+      (when (consp logical-event)
+        (when (wal-logical-catalog-event-needed-under-lock-p (getf logical-event :database-oid))
+          (return-from wal-publish-catalog nil))
+        (setf logical-event nil))
+      (wal-catalog-preflight-under-lock)
       (let* ((logical-event (wal-prepare-logical-catalog-event-under-lock logical-event))
              (deletes (sort (remove-duplicates
                              (append (copy-list *wal-pending-deletes*)
@@ -174,3 +183,29 @@ Without WAL, write the catalog, call ON-DURABLE with NIL, and return no values."
           (wal-clear-page-cache)
           (setf *wal-pending-btree-split* nil))))
     commit-lsn))
+
+(defun wal-commit-catalog (catalog-bytes write-function
+                           &key relation-deletes logical-event
+                             on-record-appended on-durable)
+  "Durably publish a full catalog image and any deferred relation drops.
+With WAL ready, return the exact end LSN of the terminal catalog record after
+local apply. ON-RECORD-APPENDED runs after that record is appended; ON-DURABLE
+receives its end LSN after the flush and before local page, catalog and drop
+application. An incomplete publication fail-stops, retaining the first error.
+Without WAL, write the catalog, call ON-DURABLE with NIL, and return no values.
+LOGICAL-EVENT may be a DDL envelope or encoded bytes. Check interest under
+the WAL lock before making changes. If a reader needs the envelope, encode
+it outside the lock and recheck interest under the lock before publishing."
+  (declare (notinline logical-encode-catalog-ddl))
+  (unless *wal-ready*
+    (sb-thread:with-mutex (*wal-lock*) (wal-require-no-pending-storage))
+    (funcall write-function catalog-bytes)
+    (sb-thread:with-mutex (*wal-lock*)
+      (incf *wal-catalog-flush-generation*))
+    (when on-durable (funcall on-durable nil))
+    (return-from wal-commit-catalog (values)))
+  (flet ((publish (event)
+           (wal-publish-catalog catalog-bytes write-function relation-deletes event
+                                on-record-appended on-durable)))
+    (or (publish logical-event)
+        (publish (logical-encode-catalog-ddl (getf logical-event :database-oid) logical-event)))))

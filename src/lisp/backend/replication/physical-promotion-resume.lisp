@@ -30,7 +30,11 @@ The caller supplies ownership, locks and independent provenance checks. This
 returns observations without installing state or granting admission."
   (let ((state (copy-list manifest)))
     (loop for (key value) on control by #'cddr do (setf (getf state key) value))
-    (setf (getf state :wal-namespace) namespace
+    ;; The pending control's next XID belongs to the selected generation.
+    ;; Keep the manifest XID paired with the original checkpoint for base scans.
+    (setf (getf state :base-source-checkpoint) (copy-tree snapshot)
+          (getf state :base-next-xid) (getf manifest :next-xid)
+          (getf state :wal-namespace) namespace
           (getf state :required-applied) (getf control :applied)
           (getf state :required-timeline) (getf control :applied-timeline (getf control :timeline))
           (getf state :replay-timeline) (getf control :applied-timeline (getf control :timeline))

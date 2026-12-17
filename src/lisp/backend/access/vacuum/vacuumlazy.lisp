@@ -632,7 +632,7 @@ Read ahead only within a consecutive run of affected heap blocks."
              (max 1 (floor (* 3 *wal-dirty-resident-limit-pages*) 4))))
          (*vacuum-publication-countdown* *vacuum-dirty-page-watermark*)
          (*wal-page-batch-scratch*
-           (cons (make-wal-maintenance-page-map 4) (make-wal-maintenance-page-map 4)))
+           (cons (make-wal-page-map 4) (make-wal-page-map 4)))
          ;; VM edits replace a shared version while staging its successor.
          ;; Two retired vectors let this vacuum reuse those copies even
          ;; when the dirty count stays below the publication watermark.

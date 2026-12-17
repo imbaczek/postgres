@@ -62,9 +62,6 @@
 (defvar *xid-wrap-failure* nil)
 (defvar *xid-wrap-completed-through* nil)
 
-(defvar *xact-cv* (sb-thread:make-waitqueue :name "pg xact waitqueue"))
-(defvar *xact-cv-mutex* (sb-thread:make-mutex :name "pg xact cv mutex"))
-
 ;;; Relation access registrations let relation DDL wait for active transactions
 ;;; that have used a table, while preventing new accesses until it completes.
 ;;; Registrations live until the XID commits or aborts.
@@ -173,11 +170,34 @@ OWNER may be an XID or backend; a token without an owner identifies itself."
     (setf *relation-acquisition-deadlock-check-at* (relation-deadlock-deadline now)))
   *relation-acquisition-deadlock-check-at*)
 
+(defvar *relation-lock-waiter-count* 0
+  "Threads waiting for a relation change, including those without a backend.")
+
+(defun wait-for-relation-change (&optional deadline)
+  "Sleep with a waiter registered under the relation mutex."
+  (sb-sys:without-interrupts
+    (incf *relation-lock-waiter-count*)
+    (unwind-protect
+         (sb-sys:with-local-interrupts
+           (if deadline
+               (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex* deadline)
+               (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*)))
+      ;; A timeout or nonlocal exit can unwind the wait without the mutex.
+      (sb-thread:with-recursive-lock (*relation-lock-mutex*)
+        (decf *relation-lock-waiter-count*)))))
+
+(defun notify-relation-waiters ()
+  "Call under the same mutex used to test the wait condition.
+Waiters register before releasing that mutex, so an empty count permits
+skipping the broadcast without missing a transition."
+  (when (plusp *relation-lock-waiter-count*)
+    (sb-thread:condition-broadcast *relation-lock-cv*)))
+
 (defun wait-for-relation-dependencies (blockers)
   "Publish the current wait edges and sleep while BLOCKERS prevent admission."
   (check-for-interrupts)
   (if (null *backend*)
-      (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*)
+      (wait-for-relation-change)
       (sb-sys:without-interrupts
         (unwind-protect
              (progn
@@ -191,10 +211,10 @@ OWNER may be an XID or backend; a token without an owner identifies itself."
                                                          :transactionid :relation))
                    (sb-sys:with-local-interrupts
                      (multiple-value-prog1
-                         (condition-wait-with-timeout *relation-lock-cv* *relation-lock-mutex*
-                                                      (and (< now check-at) check-at))
+                         (wait-for-relation-change (and (< now check-at) check-at))
                        (check-for-interrupts))))))
-          (remhash *backend* *relation-wait-dependencies*)))))
+          (sb-thread:with-recursive-lock (*relation-lock-mutex*)
+            (remhash *backend* *relation-wait-dependencies*))))))
 
 (defun relation-build-admission-blocker (relfilenode)
   "Return a gate that must retire before new DML blockers can be published."
@@ -255,14 +275,31 @@ Recounting after release needs no separate ledger."
     (relation-resource-footprint-under-lock)))
 
 (defun relation-resource-check-under-lock (requested owner)
-  "Check the complete prospective set before publishing any registration."
+  "Check the complete prospective set before publishing any registration.
+Each registration contributes at most one object and one owner pair.
+Only count distinct identities when overlaps could decide admission."
   (when (or *relation-lock-object-limit* *relation-lock-owner-limit*)
-    (multiple-value-bind (objects owners)
-        (relation-resource-footprint-under-lock requested owner)
-      (when (or (and *relation-lock-object-limit* (> objects *relation-lock-object-limit*))
-                (and *relation-lock-owner-limit* (> owners *relation-lock-owner-limit*)))
-        (ereport "53200" "out of shared memory"
-                 :hint "You might need to increase \"max_locks_per_transaction\"."))))
+    (unless (sb-thread:holding-mutex-p *relation-lock-mutex*)
+      (error "relation resource accounting requires relation exclusion"))
+    (flet ((fits-p (objects owners)
+             (and (or (null *relation-lock-object-limit*)
+                      (<= objects *relation-lock-object-limit*))
+                  (or (null *relation-lock-owner-limit*)
+                      (<= owners *relation-lock-owner-limit*))))
+           (entries (table)
+             (loop for group being the hash-values of table sum (length group))))
+      ;; Include every source visited by RELATION-RESOURCE-FOOTPRINT-UNDER-LOCK.
+      (let ((bound (+ (length requested)
+                      (hash-table-count *relation-builders*)
+                      (hash-table-count *relation-maintainers*)
+                      (entries *relation-readers*)
+                      (entries *relation-writers*)
+                      (entries *relation-resource-requests*))))
+        (unless (or (fits-p bound bound)
+                    (multiple-value-call #'fits-p
+                      (relation-resource-footprint-under-lock requested owner)))
+          (ereport "53200" "out of shared memory"
+                   :hint "You might need to increase \"max_locks_per_transaction\".")))))
   (values))
 
 (defun call-with-relation-resource-request (requested token function)
@@ -308,10 +345,6 @@ cancellation and the grant handoff both leave no pending reservation."
 
 (defvar *exported-snapshot-backend* nil)
 (defvar *exported-snapshot-cleanup* nil)
-
-(defun broadcast-xact ()
-  (sb-thread:with-mutex (*xact-cv-mutex*)
-    (sb-thread:condition-broadcast *xact-cv*)))
 
 (defun condition-wait-with-timeout (waitqueue mutex &optional deadline)
   "Wait with bounded interrupt latency, returning with MUTEX held after timeout."

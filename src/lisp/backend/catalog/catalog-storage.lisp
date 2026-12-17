@@ -10,27 +10,17 @@
   (string->bytes
    (with-output-to-string (out)
      (with-standard-io-syntax
-       (let ((*print-readably* t)
-             (*print-pretty* t))
-         (prin1 (catalog-to-sexp *catalog* database-view) out)
-         (terpri out))))))
+       (prin1 (catalog-to-sexp *catalog* database-view) out)
+       (terpri out)))))
 
 (defvar *catalog-rename-function* nil)
 
 (defun write-catalog-image (bytes)
   (when *catalog-logical-event-publication-p*
     (logical-test-failpoint :after-catalog-wal-flush-before-file-publication))
-  (with-atomic-output (stream
-                       (catalog-path)
-                       (pgdata-path "global/pg_catalog.tmp")
-                       (pgdata-path "global/")
-                       :element-type '(unsigned-byte 8)
-                       :mode #o600
-                       :rename-function (or *catalog-rename-function*
-                                            #'sb-posix:rename))
-    ;; Atomic rename keeps the old catalog present until the new image is
-    ;; durable, so a crash cannot leave the catalog name missing.
-    (write-sequence bytes stream)))
+  (atomic-replace-file (catalog-path) (pgdata-path "global/pg_catalog.tmp")
+                       (pgdata-path "global/") bytes :mode #o600
+                       :rename-function (or *catalog-rename-function* #'sb-posix:rename)))
 
 (defun catalog-physical-relfilenodes ()
   "Return catalog-referenced physical nodes, including owned TOAST heap and index.
@@ -226,6 +216,48 @@ cleanup, ordinary sequence and maintenance saves do not use this marker."
   (prog1 (catalog-next-oid *catalog*)
     (incf (catalog-next-oid *catalog*))))
 
+(defstruct index-oid-reservation
+  "Unissued OIDs below END, already excluded from the on-disk allocator."
+  catalog-reference incarnation next end)
+
+(defvar *index-oid-reservation* nil)
+
+(defun allocate-detached-index-oid ()
+  "Reserve storage before a detached index build releases the catalog locks.
+Log a range at a time as in GetNewObjectId8. BTREE-INIT can open an existing
+file, so wait for durability before using the range. Restart skips its tail.
+Other objects use ALLOCATE-OID at or above the exclusive end of the range."
+  (assert (and (sb-thread:holding-mutex-p *write-lock*)
+               (sb-thread:holding-mutex-p *catalog-lock*)))
+  (prevent-recovery-write "index file reservation")
+  (let* ((pool *index-oid-reservation*)
+         (start (catalog-next-oid *catalog*)))
+    (when (and pool
+               (eq *catalog* (sb-ext:weak-pointer-value
+                              (index-oid-reservation-catalog-reference pool)))
+               (eq *wal-storage-incarnation* (index-oid-reservation-incarnation pool))
+               (<= (index-oid-reservation-end pool) start)
+               (< (index-oid-reservation-next pool) (index-oid-reservation-end pool)))
+      ;; A catalog save also settles preceding WAL work. Keep that barrier
+      ;; if the reservation would have published more than the allocator.
+      (when (wal-index-reservation-needs-save-p)
+        (save-catalog :applied-logical-event-id nil))
+      (return-from allocate-detached-index-oid
+        (prog1 (index-oid-reservation-next pool)
+          (incf (index-oid-reservation-next pool)))))
+    ;; Limit gaps after frequent restarts. The persisted next OID must
+    ;; itself fit the 32-bit physical catalog format.
+    (when (>= start #xffffffff)
+      (ereport "54000" "no more OIDs available for index storage"))
+    (let ((end (min #xffffffff (+ start 64))))
+      (setf (catalog-next-oid *catalog*) end)
+      (save-catalog :applied-logical-event-id nil)
+      (setf *index-oid-reservation*
+            (make-index-oid-reservation
+             :catalog-reference (sb-ext:make-weak-pointer *catalog*)
+             :incarnation *wal-storage-incarnation* :next (1+ start) :end end))
+      start)))
+
 (defun catalog-init (&key initialize)
   (setf *catalog* (if initialize (make-catalog) (load-catalog)))
   (check-primary-catalog-identity *catalog* *wal-control-metadata*)
@@ -413,80 +445,6 @@ longer contain transaction-status references."
   (setf (pg-foreign-key-trigger-oids constraint)
         (loop repeat 4 collect (allocate-oid)))
   constraint)
-
-(defun migrate-legacy-catalog-oids ()
-  "Allocate missing catalog object identities on a writable primary."
-  (with-write-catalog-locks
-    (let ((legacy nil) (legacy-row-types nil))
-      (maphash (lambda (name database)
-                 (declare (ignore name))
-                 (maphash (lambda (name table)
-                            (declare (ignore name))
-                            (unless (and (pg-class-row-type-oid table)
-                                         (pg-class-row-array-type-oid table)
-                                         (pg-class-row-array-name table))
-                              (push (list database table (pg-class-row-type-oid table)
-                                          (pg-class-row-array-type-oid table) (pg-class-row-array-name table))
-                                    legacy-row-types))
-                            (let ((checks (pg-class-checks table))
-                                  (columns (pg-class-columns table))
-                                  (foreign-keys (pg-class-foreign-keys table)))
-                              (when (or (some (complement #'pg-foreign-key-trigger-oids) foreign-keys)
-                                        (some (lambda (check) (null (getf check :oid))) checks)
-                                        (some (lambda (column)
-                                                (and (pg-column-notnull column)
-                                                     (not (pg-column-dropped-p column))
-                                                     (null (pg-column-not-null-constraint column))))
-                                              columns))
-                                (push (list database table checks columns foreign-keys) legacy))))
-                          (database-tables database)))
-               (catalog-databases *catalog*))
-      (when (or legacy legacy-row-types)
-        (let ((next-oid (catalog-next-oid *catalog*)))
-          (call-with-catalog-durability-rollback-under-lock
-           (lambda ()
-             (setf (catalog-next-oid *catalog*) next-oid)
-             (dolist (entry legacy)
-               (destructuring-bind (database table checks columns foreign-keys) entry
-                 (declare (ignore database))
-                 (setf (pg-class-checks table) checks
-                       (pg-class-columns table) columns
-                       (pg-class-foreign-keys table) foreign-keys)))
-             (dolist (entry legacy-row-types)
-               (destructuring-bind (database table row-type array-type array-name) entry
-                 (declare (ignore database))
-                 (setf (pg-class-row-type-oid table) row-type
-                       (pg-class-row-array-type-oid table) array-type
-                       (pg-class-row-array-name table) array-name))))
-           (lambda ()
-             (dolist (entry legacy)
-               (destructuring-bind (database table checks columns foreign-keys) entry
-                 (setf (pg-class-checks table)
-                       (mapcar (lambda (check)
-                                 (if (getf check :oid) check (list* :oid (allocate-oid) check)))
-                               checks)
-                       (pg-class-columns table) (copy-seq columns)
-                       (pg-class-foreign-keys table)
-                       (mapcar (lambda (constraint)
-                                 (if (pg-foreign-key-trigger-oids constraint)
-                                     constraint
-                                     (assign-foreign-key-trigger-oids (copy-pg-foreign-key constraint))))
-                               foreign-keys))
-                 (loop for column across columns for index from 0
-                       when (and (pg-column-notnull column) (not (pg-column-dropped-p column))
-                                 (null (pg-column-not-null-constraint column)))
-                         do (let ((copy (copy-pg-column column)))
-                              (setf (aref (pg-class-columns table) index) copy)
-                              (catalog-set-column-not-null table copy t nil nil database)))))
-             (dolist (entry legacy-row-types)
-               (destructuring-bind (database table row-type array-type array-name) entry
-                 (unless array-type (setf (pg-class-row-array-type-oid table) (allocate-oid)))
-                 (unless row-type (setf (pg-class-row-type-oid table) (allocate-oid)))
-                 (unless array-name
-                   (setf (pg-class-row-array-name table)
-                         (catalog-row-array-name database (pg-class-name table))))))
-             (save-catalog)))))))
-  (values))
 
 (defmacro with-catalog-mutation-rollback ((database) &body body)
   `(call-with-catalog-mutation-rollback-under-lock

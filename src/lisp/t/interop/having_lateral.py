@@ -54,6 +54,18 @@ CASES = [
     "SELECT o.id,d.x FROM hl_input o JOIN LATERAL(SELECT o.id+1 AS x) d ON d.x>2 ORDER BY o.id",
     "SELECT o.id,d.x FROM hl_input o LEFT JOIN LATERAL(SELECT o.id+1 AS x WHERE o.id<3) d ON true ORDER BY o.id",
     "SELECT o.id,d.x FROM hl_input o LEFT JOIN LATERAL(SELECT o.id+1 AS x) d ON false ORDER BY o.id",
+    # The first two outer rows share g but need different join decisions.
+    "SELECT o.id,d.id FROM hl_input o LEFT JOIN LATERAL"
+    "(SELECT i.id FROM hl_input i WHERE i.g=o.g LIMIT 3) d ON d.id=o.id ORDER BY o.id,d.id",
+    "SELECT o.id,d.id FROM hl_input o LEFT JOIN LATERAL"
+    "(SELECT i.id FROM hl_input i WHERE o.g=i.g LIMIT 3) d ON true ORDER BY o.id,d.id",
+    "SELECT o.id,d.id FROM hl_input o LEFT JOIN LATERAL"
+    "(SELECT i.id FROM hl_input i WHERE i.g=o.g AND i.id>=o.id LIMIT 3) d ON true ORDER BY o.id,d.id",
+    "SELECT o.id,(SELECT count(*) FROM hl_input i WHERE i.v<=o.v) FROM hl_input o ORDER BY o.id",
+    "SELECT setval('hl_seq',1,false)",
+    "SELECT sum(d.v) FROM hl_input o CROSS JOIN LATERAL"
+    "(SELECT nextval('hl_seq') AS v FROM hl_input i WHERE i.g=o.g LIMIT 3) d",
+    "SELECT currval('hl_seq')",
     "SELECT o.id,d.x FROM hl_input o CROSS JOIN LATERAL(SELECT i.id AS x FROM hl_input i WHERE i.id<=o.id ORDER BY i.id DESC LIMIT 1) d ORDER BY o.id",
     "SELECT o.id,d.n FROM hl_input o CROSS JOIN LATERAL(SELECT count(*) AS n FROM hl_input i WHERE i.id<o.id) d ORDER BY o.id",
     "SELECT o.id,d.n FROM hl_input o LEFT JOIN LATERAL(SELECT count(*) AS n FROM hl_input i WHERE i.id<o.id HAVING count(*)>0) d ON true ORDER BY o.id",
@@ -137,6 +149,29 @@ CASES = [
 ]
 
 
+def check_indexed_lateral(peers):
+    for peer in peers:
+        peer.query("CREATE TABLE hl_probes(id int,k int)")
+        peer.query("INSERT INTO hl_probes VALUES (1,1),(2,NULL),(3,2),(4,1),(5,9)")
+        peer.query("CREATE TABLE hl_points(k int,v int,label text)")
+        # Duplicate rows agree so unordered LIMIT 1 has a deterministic result.
+        peer.query("INSERT INTO hl_points VALUES (1,17,'字'),(1,17,'字'),(2,31,'owl'),(NULL,4,'null')")
+        for start in range(100, 5100, 250):
+            peer.query("INSERT INTO hl_points VALUES " + ",".join(
+                f"({i},0,'padding')" for i in range(start, start + 250)))
+        peer.query("CREATE INDEX hl_points_key ON hl_points(k)")
+        peer.query("ANALYZE hl_points")
+    for limit in (0, 1, 3):
+        sql = ("SELECT o.id,d.label,d.v,d.again FROM hl_probes o LEFT JOIN LATERAL "
+               "(SELECT i.label,i.v,i.label AS again FROM hl_points i "
+               f"WHERE o.k=i.k LIMIT {limit}) d ON true ORDER BY o.id")
+        if limit == 1:
+            plan = peers[1].query("EXPLAIN " + sql)
+            assert any("Index Scan using hl_points_key" in row[0] for row in plan), plan
+        expected, actual = [peer.query(sql) for peer in peers]
+        assert actual == expected and len(actual) == (7 if limit == 3 else 5), (sql, expected, actual)
+
+
 def check(reference, native, base, socket):
     peers = [QueryConnection(port, "having-lateral") for port in (reference, native)]
     try:
@@ -152,6 +187,7 @@ def check(reference, native, base, socket):
             else:
                 print(f"having-lateral: {index}: PASS", flush=True)
         assert not failures, failures
+        check_indexed_lateral(peers)
         print(f"having-lateral: {len(CASES)} C differential cases PASS", flush=True)
     finally:
         for peer in peers:

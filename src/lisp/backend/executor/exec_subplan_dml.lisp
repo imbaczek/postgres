@@ -1026,7 +1026,7 @@
       (register-dml-subquery-relations prepared)
     (let ((*dml-column-defaults* (getf prepared :column-defaults))
           (*subquery-execution-active-p* t)
-          (*subquery-result-cache* (make-hash-table :test #'eq))
+          (*subquery-result-cache* :deferred)
           (*subquery-registered-relations* relations)
           (*subquery-outer-frames* nil)
           (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
@@ -1567,7 +1567,11 @@ value vectors for replay and tuples in a separate list."
                    (if batchable-p
                        (incf count (insert-inline-select-batches source prepared table rel xid indexes))
                        (map-insert-select-rows source prepared rel #'insert-row)))
-                 (let ((*datum-origin-capture* t))
+                 (let ((*datum-origin-capture* t)
+                       ;; Multirow VALUES may fall back to individual uniqueness
+                       ;; checks. Reuse private buffers across rows, as for SELECT.
+                       (*btree-equality-probe-pages*
+                         (when (rest (getf prepared :rows)) (cons nil nil))))
                    (multiple-value-bind (batchable-p indexes)
                        (literal-heap-insert-p prepared table xid (null child-probes))
                      (if batchable-p

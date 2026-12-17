@@ -855,10 +855,10 @@
                "relation-lock gates release when state revalidation signals")))
 
 (rove:deftest vacuum-tid-key-keeps-block-and-offset-distinct
-    (rove:ok (not (= (btree-vacuum-tid-key 0 #x8001)
-                     (btree-vacuum-tid-key 1 1))))
-  (rove:ok (not (= (btree-vacuum-tid-key #xffffffff #xffff)
-                   (btree-vacuum-tid-key #xffff #xffff)))))
+    (rove:ok (not (= (btree-tid-key 0 #x8001)
+                     (btree-tid-key 1 1))))
+  (rove:ok (not (= (btree-tid-key #xffffffff #xffff)
+                   (btree-tid-key #xffff #xffff)))))
 
 (rove:deftest vacuum-rebuilds-postings-on-displaced-pages
     (let* ((key (encode-index-key '(42) '(:int4)))
@@ -874,7 +874,7 @@
       (replace displaced page)
       (let ((expected (btree-vacuum-rebuild-leaf page dead))
             (actual (btree-vacuum-rebuild-leaf displaced dead)))
-        (rove:ok (equal '((1 . 1) (4 . 1)) (btree-equal-page-leaf-tids expected key)))
+        (rove:ok (equal '((1 . 1) (4 . 1)) (collect-test-leaf-tids expected key)))
         (rove:ok (equalp expected actual)))
       (rove:ok (equalp page original))
       (rove:ok (equalp displaced original))))
@@ -905,7 +905,7 @@
       (rove:ok (integerp (gethash 7 table)))
       (dolist (block '(3 4 7 3 4294967295 7))
         (dolist (offset '(0 1 4 10 11 14 2048 65535))
-          (let ((key (btree-vacuum-tid-key block offset)))
+          (let ((key (btree-tid-key block offset)))
             (rove:ok (eq (not (null (btree-vacuum-dead-tid-p flat key)))
                          (not (null (btree-vacuum-dead-tid-p blocks key))))))))
       (dolist (offset '(0 65535))
@@ -914,7 +914,7 @@
           (rove:ok (hash-table-p fallback))
           (loop for (block . member) in tids
                 do (rove:ok (btree-vacuum-dead-tid-p fallback
-                                                     (btree-vacuum-tid-key block member))))))))
+                                                     (btree-tid-key block member))))))))
 
 (rove:deftest vacuum-block-bitmap-grows-without-losing-offsets
     (let* ((store (make-btree-vacuum-dead-tids
@@ -926,9 +926,9 @@
       (rove:ok (= (length (gethash 2 table)) 64))
       (rove:ok (= (length (gethash 3 table)) 256))
       (dolist (offset '(2 3 7 9 64 2048))
-        (rove:ok (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 1 offset))))
-      (rove:ok (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 3 128)))
-      (rove:ok (not (btree-vacuum-dead-tid-p store (btree-vacuum-tid-key 2 64))))))
+        (rove:ok (btree-vacuum-dead-tid-p store (btree-tid-key 1 offset))))
+      (rove:ok (btree-vacuum-dead-tid-p store (btree-tid-key 3 128)))
+      (rove:ok (not (btree-vacuum-dead-tid-p store (btree-tid-key 2 64))))))
 
 (rove:deftest vacuum-enumerates-inline-and-bitmap-offsets
     (dolist (offsets '(nil (1) (11 5 41) (3 11 5 41 2048)))
@@ -942,13 +942,13 @@
     (let* ((key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 42))
            (page (btree-page-build (list (list key 3 1) (list key 4 2)) nil))
            (dead (make-hash-table :test #'eql)))
-      (setf (gethash (btree-vacuum-tid-key 4 1) dead) t)
+      (setf (gethash (btree-tid-key 4 1) dead) t)
       (rove:ok (null (btree-vacuum-rebuild-leaf page dead)))
-      (setf (gethash (btree-vacuum-tid-key 4 2) dead) t)
+      (setf (gethash (btree-tid-key 4 2) dead) t)
       (rove:ok (eq :copy (btree-vacuum-leaf-action page dead)))
       (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead)
                        (btree-page-build (list (list key 3 1)) nil)))
-      (setf (gethash (btree-vacuum-tid-key 3 1) dead) t)
+      (setf (gethash (btree-tid-key 3 1) dead) t)
       (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead)
                        (btree-page-build nil nil)))
       (page-set-u16 page (page-get-lp page 2) 0)
@@ -967,7 +967,7 @@
                (adjustable (make-array (length page) :element-type '(unsigned-byte 8)
                                                      :initial-contents page :adjustable t))
                (dead (make-hash-table :test #'eql)))
-          (setf (gethash (btree-vacuum-tid-key 4 1) dead) t)
+          (setf (gethash (btree-tid-key 4 1) dead) t)
           (rove:ok (equalp (btree-vacuum-rebuild-leaf page dead) expected))
           (rove:ok (equalp (btree-vacuum-rebuild-leaf adjustable dead) expected))))))
 
@@ -1020,16 +1020,19 @@
               (node 7374)
               (index (make-pg-index :relfilenode node :unique-p t)))
          (labels ((key (value) (encode-index-key (list value) '(:int8)))
-                  (empty-p (&rest values)
+                  (check (predicate values)
                     ;; The preceding index's keys would make this check fail.
                     (let ((index-values (loop for value in values append (list 10 value))))
-                      (literal-insert-unique-range-empty-p
-                       index 1 2
-                       (map 'simple-vector #'key index-values)
-                       (map 'simple-bit-vector
-                            (lambda (value)
-                              (if (index-key-requires-uniqueness-check-p index (list value)) 1 0))
-                            index-values)))))
+                      (funcall predicate index 1 2
+                               (map 'simple-vector #'key index-values)
+                               (map 'simple-bit-vector
+                                    (lambda (value)
+                                      (if (index-key-requires-uniqueness-check-p index (list value)) 1 0))
+                                    index-values))))
+                  (empty-p (&rest values)
+                    (check #'literal-insert-unique-range-empty-p values))
+                  (free-p (&rest values)
+                    (check #'insert-batch-unique-keys-free-p values)))
            (unwind-protect
                 (progn
                   (btree-init node)
@@ -1044,10 +1047,72 @@
                        (rove:ok (not (empty-p 12 12)))
                        (rove:ok (not (empty-p 13 12)))
                        (rove:ok (empty-p 11 +null+ +null+ 12))
+                       (rove:ok (free-p 13 12 9))
+                       (rove:ok (free-p 9 11))
+                       (rove:ok (not (free-p 13 9 10)))
+                       (rove:ok (not (free-p 13 9 13)))
+                       (multiple-value-bind (free leaves) (free-p 13 +null+ 9 +null+)
+                         (rove:ok free)
+                         (rove:ok (equalp leaves #(1 nil 1 nil))))
                        (setf (pg-index-nulls-not-distinct-p index) t)
-                       (rove:ok (not (empty-p +null+ +null+)))))))
+                       (rove:ok (not (empty-p +null+ +null+)))
+                       (rove:ok (not (free-p 13 +null+ 9 +null+)))
+                       ;; Cross clean leaves before this statement dirties a page.
+                       (loop for i from 20 to 1220 by 2
+                             do (btree-insert-unlocked node (key i) i 1))
+                       (let ((*btree-equality-probe-pages* (cons nil nil))
+                             (*wal-dirty-store* nil))
+                         (rove:ok (plusp (btree-read-meta node)))
+                         (rove:ok (free-p 1219 21 601))
+                         (let ((leaf (cdr *btree-equality-probe-pages*)))
+                           (rove:ok (not (free-p 601 21 1220)))
+                           (rove:ok (and leaf (eq leaf (cdr *btree-equality-probe-pages*))))))))))
              (smgr-close-all)
              (btree-forget node)))))))
+
+(rove:deftest batch-unique-leaf-hints-expire-on-split
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (suffix (make-string 220 :initial-element #\x)))
+         (flet ((key (n) (encode-index-key (list n suffix) '(:int4 :text))))
+           (loop for node in '(7375 7376) for initial in '(0 80)
+                 for index = (make-pg-index :relfilenode node :unique-p t)
+                 for keys = (map 'simple-vector #'key (loop for i below 64 collect (mod (* 19 i) 64)))
+                 do (unwind-protect
+                         (progn
+                           (btree-init node)
+                           (with-btree-relation-lock (node)
+                             (with-write-lock
+                               ;; Force a root split, then a leaf split under an existing root.
+                               (dotimes (i initial)
+                                 (btree-insert-unlocked node (key (+ i 1000)) (+ i 1000) 1))
+                               (let ((before (buf-nblocks node))
+                                     (root (nth-value 1 (btree-read-meta node))))
+                                 (multiple-value-bind (free hints)
+                                     (insert-batch-unique-keys-free-p
+                                      index 0 1 keys (make-array 64 :element-type 'bit :initial-element 1))
+                                   (rove:ok free)
+                                   (rove:ok (and hints (every (lambda (block) (eql block 1)) hints)))
+                                   (let ((route (make-btree-insert-route :checked-leaves hints)))
+                                     (loop for row below 64
+                                           for leaves = (btree-insert-route-checked-leaves route)
+                                           do (btree-insert-unlocked node (svref keys row) row 1
+                                                                     (and leaves (svref leaves row)) nil route)
+                                              (when (zerop row)
+                                                (rove:ok (btree-insert-route-checked-leaves route))))
+                                     (rove:ok (null (btree-insert-route-checked-leaves route)))))
+                                 (rove:ok (> (buf-nblocks node) before))
+                                 (rove:ok (eq (plusp initial) (= root (nth-value 1 (btree-read-meta node))))))))
+                           (rove:ok (loop for k across keys for row from 0
+                                          always (btree-some-equal-tid
+                                                  node k (lambda (block offset)
+                                                           (and (= block row) (= offset 1)))))))
+                      (smgr-close-all)
+                      (btree-forget node))))))))
 
 (rove:deftest btree-packed-rebuild-preserves-posting-boundaries
     (dolist (width '(4 8 16 127))
@@ -1243,7 +1308,7 @@
           (page-set-u32 bad-length pointer
                         (logior #x80000000 (page-u32 bad-length pointer)))
           (rove:ok (rove:signals (btree-vacuum-rebuild-leaf bad-length dead) 'pg-error)))
-        (setf (gethash (btree-vacuum-tid-key 3 1) dead) t)
+        (setf (gethash (btree-tid-key 3 1) dead) t)
         (let* ((bad-token (copy-seq page))
                (offset (page-get-lp bad-token 1)))
           (setf (aref bad-token (+ offset 11)) 1)
@@ -1255,7 +1320,7 @@
                (adjustable (make-array (length page) :element-type '(unsigned-byte 8)
                                                      :adjustable t :initial-contents page))
                (bad-later (copy-seq page)))
-          (setf (gethash (btree-vacuum-tid-key 4 1) other-dead) t)
+          (setf (gethash (btree-tid-key 4 1) other-dead) t)
           (rove:ok (equalp (btree-vacuum-rebuild-leaf page other-dead)
                            (btree-vacuum-rebuild-leaf adjustable other-dead)))
           ;; Finding a plain deletion must not skip the following segmented key.

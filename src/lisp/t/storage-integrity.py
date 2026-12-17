@@ -282,7 +282,8 @@ def check_standby_clog(work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="pg-storage-integrity-") as directory:
+    # Leave room for the longest control socket in a nested test workspace.
+    with tempfile.TemporaryDirectory(prefix="pg-si-") as directory:
         work = Path(directory)
         check_storage(work)
         check_standby_clog(work)

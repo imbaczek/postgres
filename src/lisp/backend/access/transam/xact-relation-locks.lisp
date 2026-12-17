@@ -56,54 +56,58 @@ used for MVCC or capture maps."
 (defun register-relation-accesses (write-relfilenodes read-relfilenodes xid)
   "Admit a mutation and all subquery reads atomically.
 A write covers admission for an overlapping read, but ownership records both modes.
-Reserve the complete set before waiting; transaction cleanup owns granted access.
-Mutation capture uses the real XID; gates and quotas use the canonical owner."
+Check the full quota before granting. Reserve capacity before waiting for a gate.
+Mutation capture uses the real XID. Gates and quotas use the canonical owner."
   (let ((*relation-acquisition-deadlock-check-at* :unarmed))
     (when (and write-relfilenodes *backend* (eql xid (backend-xid *backend*)))
       (logical-note-xid-mutation-needs-capture-p xid))
-    (let ((relation-xid (relation-lock-owner-xid xid)))
-      ;; An existing registration already satisfies the gate and adds no
-      ;; relation-owner pairs to the prospective quota check.
-      (flet ((owned-p (relfilenodes owners)
-               (every (lambda (node)
-                        (member relation-xid (gethash node owners) :test #'=))
-                      relfilenodes)))
-        (when (sb-thread:with-mutex (*relation-lock-mutex*)
-                (and (owned-p write-relfilenodes *relation-writers*)
-                     (owned-p read-relfilenodes *relation-readers*)))
-          (return-from register-relation-accesses (values))))
-      (let* ((new-access-p nil)
-             (writes (sort (remove-duplicates (copy-list write-relfilenodes) :test #'=) #'<))
-             (read-modes (sort (remove-duplicates (copy-list read-relfilenodes) :test #'=) #'<))
-             (reads (if writes
-                        (remove-if (lambda (node) (member node writes :test #'=)) read-modes)
-                        read-modes)))
-        (call-with-relation-resource-request
-         (append writes reads) (make-relation-gate-token relation-xid)
-         (lambda (request)
-           (sb-thread:with-mutex (*relation-lock-mutex*)
-             (loop
-               (when (and (every (lambda (node) (relation-writer-admissible-p node relation-xid)) writes)
-                          (every (lambda (node) (relation-reader-admissible-p node relation-xid)) reads))
-                 (sb-sys:without-interrupts
-                   (remhash request *relation-resource-requests*)
-                   (flet ((register (nodes owners)
-                            (dolist (node nodes)
-                              (unless (member relation-xid (gethash node owners) :test #'=)
-                                (push relation-xid (gethash node owners))
-                                (setf new-access-p t)))))
+    (let ((owner (relation-lock-owner-xid xid))
+          (new-access-p nil))
+      (labels ((owned-p (nodes owners)
+                 (every (lambda (node) (member owner (gethash node owners) :test #'=)) nodes))
+               (register (nodes owners)
+                 (dolist (node nodes)
+                   (unless (member owner (gethash node owners) :test #'=)
+                     (push owner (gethash node owners))
+                     (setf new-access-p t))))
+               (reader-ready-p (node writes)
+                 (or (relation-reader-admissible-p node owner)
+                     (member node writes :test #'=)))
+               (grant (writes reads request)
+                 (when (and (every (lambda (node) (relation-writer-admissible-p node owner)) writes)
+                            (every (lambda (node) (reader-ready-p node writes)) reads))
+                   ;; Transfer a reservation to ownership without an interrupt gap;
+                   ;; immediate grants likewise check quota before publishing ownership.
+                   (sb-sys:without-interrupts
+                     (if request
+                         (remhash request *relation-resource-requests*)
+                         (relation-resource-check-under-lock
+                          (if reads (append writes reads) writes) owner))
                      (register writes *relation-writers*)
-                     (register read-modes *relation-readers*)))
-                 (return))
-               (wait-for-relation-dependencies
-                (nconc (loop for node in writes
-                             unless (relation-writer-admissible-p node relation-xid)
-                               collect (gethash node *relation-builders*))
-                       (loop for node in reads
-                             unless (relation-reader-admissible-p node relation-xid)
-                               collect (gethash node *relation-reader-blockers*))))))))
-        (when new-access-p
-          (accept-relation-catalog-changes)))
+                     (register reads *relation-readers*))
+                   t)))
+        ;; Repeated access costs no quota. For an immediate grant the caller's
+        ;; lists suffice. Only a waiter needs a private ordered set of blockers.
+        (unless (sb-thread:with-mutex (*relation-lock-mutex*)
+                  (or (and (owned-p write-relfilenodes *relation-writers*)
+                           (owned-p read-relfilenodes *relation-readers*))
+                      (grant write-relfilenodes read-relfilenodes nil)))
+          (let ((writes (sort (delete-duplicates (copy-list write-relfilenodes) :test #'=) #'<))
+                (reads (sort (delete-duplicates (copy-list read-relfilenodes) :test #'=) #'<)))
+            (call-with-relation-resource-request
+             (append writes reads) (make-relation-gate-token owner)
+             (lambda (request)
+               (sb-thread:with-mutex (*relation-lock-mutex*)
+                 (loop until (grant writes reads request)
+                       do (wait-for-relation-dependencies
+                           (nconc (loop for node in writes
+                                        unless (relation-writer-admissible-p node owner)
+                                          collect (gethash node *relation-builders*))
+                                  (loop for node in reads
+                                        unless (reader-ready-p node writes)
+                                          collect (gethash node *relation-reader-blockers*)))))))))))
+      (when new-access-p
+        (accept-relation-catalog-changes))
       (values))))
 
 (defun register-relation-writer (relfilenode xid)
@@ -170,12 +174,9 @@ and BODY remain interruptible; RELEASE-FUNCTION runs after every exit."
            (when ,owned
              (funcall ,release ,relations ,token)))))))
 
-(defvar *transaction-exclusive-relation-locks*
-  (make-hash-table :test #'eq :synchronized t))
-
 (defun transaction-held-relation-lock-p (node backend)
   (some (lambda (entry) (member node (car entry) :test #'=))
-        (gethash backend *transaction-exclusive-relation-locks*)))
+        (backend-transaction-relation-gates backend)))
 
 (defun acquire-transaction-relation-locks (nodes)
   "Keep exclusive relation admission gates until this transaction finishes.
@@ -196,16 +197,20 @@ under the relation mutex, with interrupts disabled."
        requested relation-xid t
        (lambda (relations token)
          (push (cons relations token)
-               (gethash backend *transaction-exclusive-relation-locks*))
+               (backend-transaction-relation-gates backend))
          (dolist (node relations)
            (pushnew relation-xid (gethash node *relation-writers*) :test #'=))))))
   (values))
 
-(defun release-transaction-relation-locks (backend)
-  (let ((entries (gethash backend *transaction-exclusive-relation-locks*)))
-    (dolist (entry entries)
-      (release-relation-build-locks (car entry) (cdr entry)))
-    (remhash backend *transaction-exclusive-relation-locks*))
+(defun release-transaction-relation-locks (backend &optional checkpoint)
+  "Release the backend's gate stack down to a savepoint tail or transaction end."
+  (sb-sys:without-interrupts
+    (loop for entries = (backend-transaction-relation-gates backend) then (rest entries)
+          until (eq entries checkpoint)
+          do (unless entries (error "savepoint is outside the relation gate stack"))
+             (destructuring-bind (nodes . token) (first entries)
+               (release-relation-build-locks nodes token)))
+    (setf (backend-transaction-relation-gates backend) checkpoint))
   (values))
 
 (defun acquire-relation-build-locks
@@ -276,7 +281,7 @@ must protect the return-to-owner handoff from interrupts; prefer the scoped macr
           (remhash relfilenode *relation-reader-blockers*))))
     (when token
       (remhash token *relation-build-groups*))
-    (sb-thread:condition-broadcast *relation-lock-cv*))
+    (notify-relation-waiters))
   (values))
 
 (defun acquire-relation-build-lock
@@ -353,7 +358,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
     (dolist (relfilenode relfilenodes)
       (when (eq (gethash relfilenode *relation-maintainers*) token)
         (remhash relfilenode *relation-maintainers*)))
-    (sb-thread:condition-broadcast *relation-lock-cv*))
+    (notify-relation-waiters))
   (values))
 
 (defun acquire-relation-maintenance-lock (relfilenode &optional on-acquired)
@@ -420,7 +425,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
                                 (remhash identity *referenced-key-grants*)))))
       (unless (gethash xid *referenced-keys-by-xid*)
         (remhash xid *referenced-keys-by-xid*))
-      (sb-thread:condition-broadcast *relation-lock-cv*)))
+      (notify-relation-waiters)))
   (values))
 
 (defstruct foreign-key-savepoint-state
@@ -439,20 +444,7 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
               (values (owned-relations *relation-readers*)
                       (owned-relations *relation-writers*))))
         (list readers writers (backend-virtual-relation-reads backend)
-              (gethash backend *transaction-exclusive-relation-locks*))))))
-
-(defun restore-savepoint-relation-gates (backend checkpoint)
-  "Release admission gates acquired after the savepoint."
-  (sb-sys:without-interrupts
-    (loop for entries = (gethash backend *transaction-exclusive-relation-locks*)
-            then (rest entries)
-          until (eq entries checkpoint)
-          do (unless entries (error "savepoint is outside the relation gate stack"))
-             (destructuring-bind (nodes . token) (first entries)
-               (release-relation-build-locks nodes token)))
-    (if checkpoint
-        (setf (gethash backend *transaction-exclusive-relation-locks*) checkpoint)
-        (remhash backend *transaction-exclusive-relation-locks*))))
+              (backend-transaction-relation-gates backend))))))
 
 (defun restore-savepoint-relation-access (backend checkpoint)
   (setf (backend-virtual-relation-reads backend) (third checkpoint))
@@ -469,9 +461,9 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
                                     (setf (gethash node table) remaining)
                                     (remhash node table)))))
                           table))
-        (sb-thread:condition-broadcast *relation-lock-cv*))))
+        (notify-relation-waiters))))
   ;; Keep admission closed until the rolled-back registrations are gone.
-  (restore-savepoint-relation-gates backend (fourth checkpoint)))
+  (release-transaction-relation-locks backend (fourth checkpoint)))
 
 (defstruct maintenance-counters
   (inserted 0)
@@ -703,30 +695,31 @@ XID lock.  Relation waiters are notified after the registrations are removed."
   ;; closed until a real XID is no longer in the active set.
   (sb-thread:with-mutex (*relation-lock-mutex*)
     (when backend
-      (unless (eql xid (backend-virtual-reader-xid backend))
+      (unless (and (eql xid (backend-virtual-reader-xid backend)) (minusp xid))
         (error "virtual reader cleanup identity mismatch"))
       (setf (backend-virtual-reader-xid backend) nil))
     (release-referenced-key-locks-under-relation-lock xid)
     (remhash xid *recovery-reader-xids*)
-    (sb-thread:with-mutex (*xid-lock*)
-      (setf *active-xids* (delete xid *active-xids* :test #'=))
-      (remhash xid *active-xid-backends*)
-      ;; WAL snapshot-boundary state shares the XID lock so removal from the
-      ;; active set and removal of its retained LSN remain one atomic change.
-      (wal-forget-xid-under-xid-lock xid)
-      (remhash xid *logical-capture-xid-modes*)
-      (remhash xid *logical-binary-required-xids*))
-    (dolist (registrations (list *relation-writers* *relation-readers*))
-      (let ((empty-relations '()))
-        (maphash (lambda (relfilenode xids)
-                   (let ((remaining (delete xid xids :test #'=)))
-                     (if remaining
-                         (setf (gethash relfilenode registrations) remaining)
-                         (push relfilenode empty-relations))))
-                 registrations)
-        (dolist (relfilenode empty-relations)
-          (remhash relfilenode registrations))))
-    (sb-thread:condition-broadcast *relation-lock-cv*))
+    ;; Virtual owners never enter the MVCC or WAL registries.
+    (unless backend
+      (sb-thread:with-mutex (*xid-lock*)
+        (setf *active-xids* (delete xid *active-xids* :test #'=))
+        (remhash xid *active-xid-backends*)
+        ;; WAL snapshot-boundary state shares the XID lock so removal from the
+        ;; active set and removal of its retained LSN remain one atomic change.
+        (wal-forget-xid-under-xid-lock xid)
+        (remhash xid *logical-capture-xid-modes*)
+        (remhash xid *logical-binary-required-xids*)))
+    (flet ((release (registrations)
+             (maphash (lambda (node owners)
+                        (let ((remaining (delete xid owners :test #'=)))
+                          (cond ((null remaining) (remhash node registrations))
+                                ((not (eq remaining owners))
+                                 (setf (gethash node registrations) remaining)))))
+                      registrations)))
+      (release *relation-writers*)
+      (release *relation-readers*))
+    (notify-relation-waiters))
   (values))
 
 (defvar *on-conflict-row-lock-mutex* (sb-thread:make-mutex :name "pg conflict row locks"))
@@ -787,9 +780,9 @@ XID lock.  Relation waiters are notified after the registrations are removed."
 
 Pass BACKEND when releasing its virtual reader ID."
   (release-relation-writer-xid xid backend)
-  (release-on-conflict-row-locks xid)
-  (forget-combo-command-ids xid)
-  (broadcast-xact)
+  (unless backend
+    (release-on-conflict-row-locks xid)
+    (forget-combo-command-ids xid))
   (values))
 
 (defun xid-active-p (xid)

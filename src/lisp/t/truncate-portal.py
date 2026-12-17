@@ -108,6 +108,27 @@ def check_scan_matrix(connection):
     print(f"truncate-portal: {len(cases)} query shapes x 5 portal phases PASS")
 
 
+def check_rebound_scan(connection, server):
+    """Only the second Bind can keep the table in use after the first closes."""
+    wire = fixture.wire
+    connection.query("CREATE UNIQUE INDEX portal_lookup ON portal_truncate(id)")
+    connection.query("ANALYZE portal_truncate")
+    connection.query("BEGIN")
+    connection.socket.sendall(
+        wire.parse("SELECT id FROM portal_truncate WHERE id = $1", (23,), b"lookup")
+        + wire.frame(b"H", b""))
+    connection.through(b"1")
+    for portal, key in ((b"earlier", b"7"), (b"later", b"9")):
+        connection.socket.sendall(wire.bind((key,), statement=b"lookup", portal=portal)
+                                  + wire.frame(b"H", b""))
+        connection.through(b"2")
+    if server:
+        fixture.assert_shared_plan(server)
+    connection.close_portal("earlier")
+    connection.truncate_error()
+    connection.query("ROLLBACK")
+
+
 def run():
     server = None if len(sys.argv) > 1 else fixture.wire.OwnedLisp()
     connection = None
@@ -206,7 +227,8 @@ def run():
         connection.query("TRUNCATE portal_truncate")
         assert connection.execute_limit(0) == ([["8"]], [(b"C", b"SELECT 1\0"), (b"Z", b"T")])
         connection.query("ROLLBACK")
-        print("truncate-portal: PASS (multi-page suspension, bound/closed portals, completed query)")
+        check_rebound_scan(connection, server)
+        print("truncate-portal: PASS (multi-page suspension, bound/closed/rebound portals, completed query)")
     finally:
         if connection is not None:
             connection.close()

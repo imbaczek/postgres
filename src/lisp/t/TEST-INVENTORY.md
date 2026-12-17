@@ -694,7 +694,7 @@ limitation of Rove: concurrent and stateful tests can use Rove once isolated.
 | `test-simple-query-terminal-statement-drain` | [Legacy](unit-tests/concurrency-tests.lisp) | T/M: shared admission/schema/relation state, hooks, threads or interruption |
 | `test-cancel-query-waiting-for-live-operation-admission` | [Legacy](unit-tests/concurrency-tests.lisp) | T/M: shared admission/schema/relation state, hooks, threads or interruption |
 | `test-late-cancel-is-cleared-at-query-end` | [Legacy](unit-tests/concurrency-tests.lisp) | T/M: shared admission/schema/relation state, hooks, threads or interruption |
-| `test-query-token-cleans-up-after-publication-error` | [Legacy](unit-tests/concurrency-tests.lisp) | T/M: shared admission/schema/relation state, hooks, threads or interruption |
+| `test-query-generation-cleans-up-after-publication-error` | [Legacy](unit-tests/concurrency-tests.lisp) | T/M: shared admission/schema/relation state, hooks, threads or interruption |
 
 ### snapshot
 

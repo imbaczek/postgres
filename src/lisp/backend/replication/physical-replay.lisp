@@ -499,12 +499,12 @@ The caller holds the store mutex through the outer replay traversal."
                                 (when (eq :stop (funcall visitor record))
                                   (return-from anchor-scan nil)))))))
             :read-exact-record
-            (lambda (start end crc)
+            (lambda (start end crc buffer)
               (physical-policy-check-record-owner start end timeline history)
               (with-open-file (stream (physical-store-segment-path
                                        store (floor start +wal-segment-size+) timeline)
                                       :element-type '(unsigned-byte 8))
-                (wal-read-primary-page-receipt stream start end crc)))
+                (wal-read-primary-page-receipt stream start end crc buffer)))
             :replay-limit limit-function)))
     (lambda (batch-start start end node fork block)
       (unless (and (eq store *physical-receive-store*)

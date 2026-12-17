@@ -533,7 +533,7 @@ The control CRC does not verify relation pages. Resource facts may be absent."
                  crc (= crc (wal-crc32 (string->bytes (format nil "~{~a~^ ~}" (butlast fields))))))
       (error "corrupt WAL control image"))
     (when (eq namespace :legacy)
-      (error "startup requires timeline-qualified WAL; migrate the data with the previous build"))
+      (error "startup requires timeline-qualified WAL. Initialize a fresh cluster."))
     (let* ((payload (seventh fields))
            (snapshot (unless (equal payload "-")
                        (wal-checkpoint-snapshot-from-hex payload))))

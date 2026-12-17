@@ -87,26 +87,28 @@ run -c "insert into join_limit_left values (NULL)" >/dev/null
     run -c 'select l.id from join_left l left join join_right r on l.id = r.id where r.id is null'
 } > "$TMP/results.out" 2>&1 || fail "JOIN query failed"
 
-# Count only the CROSS JOIN qualifications used by the LIMIT checks.
+# Count candidate pairs even when CROSS JOIN needs no expression evaluation.
 install_output=$(control <<'EOF'
-(defvar *join-limit-original-eval-expr* (symbol-function 'eval-expr))
+(defvar *join-limit-original-combine* (symbol-function 'combine-select-join-environment))
 (defvar *join-limit-original-offer-row* (symbol-function 'offer-select-top-n-row))
-(defvar *join-limit-qual-evaluations* 0)
+(defvar *join-limit-pairs* 0)
+(defvar *join-reused-rows* 0)
 (defvar *join-limit-top-n-offers* 0)
 (defvar *join-limit-top-n-max-size* 0)
-(setf (symbol-function 'eval-expr)
-      (lambda (expr env)
-        (when (equal expr '(:bool t))
-          (incf *join-limit-qual-evaluations*))
-        (funcall *join-limit-original-eval-expr* expr env))
+(setf (symbol-function 'combine-select-join-environment)
+      (lambda (left right offset &optional scratch)
+        (incf *join-limit-pairs*)
+        (let ((row (funcall *join-limit-original-combine* left right offset scratch)))
+          (when (eq row scratch) (incf *join-reused-rows*))
+          row))
       (symbol-function 'offer-select-top-n-row)
-      (lambda (collector row)
-        (let ((result (funcall *join-limit-original-offer-row* collector row)))
+      (lambda (collector row &optional scratch)
+        (multiple-value-prog1
+            (funcall *join-limit-original-offer-row* collector row scratch)
           (incf *join-limit-top-n-offers*)
           (setf *join-limit-top-n-max-size*
                 (max *join-limit-top-n-max-size*
-                     (length (select-top-n-collector-heap collector))))
-          result)))
+                     (length (select-top-n-collector-heap collector)))))))
 (quit)
 EOF
 ) || fail "could not install JOIN evaluation counter"
@@ -154,11 +156,13 @@ if ! cmp -s "$TMP/expected.out" "$TMP/results.out"; then
 fi
 
 counter_output=$(control <<'EOF'
-  (if (and (= *join-limit-qual-evaluations* 20201)
+(if (and (= *join-limit-pairs* 20201)
+         (zerop *join-reused-rows*)
          (= *join-limit-top-n-offers* 20100)
          (= *join-limit-top-n-max-size* 1))
     :ORDERED-CANDIDATES-CONSUMED
-    (list :QUALIFICATIONS *join-limit-qual-evaluations*
+    (list :PAIRS *join-limit-pairs*
+          :REUSED-ROWS *join-reused-rows*
           :TOP-N-OFFERS *join-limit-top-n-offers*
           :MAX-HEAP-SIZE *join-limit-top-n-max-size*))
 (quit)
@@ -169,13 +173,21 @@ echo "$counter_output" | grep -q ':ORDERED-CANDIDATES-CONSUMED' \
 echo "$counter_output" | grep -Eq ';; (read )?error:' \
     && fail "JOIN LIMIT counter inspection failed"
 
+aggregate=$(run -c 'select count(*),sum(l.id),min(r.id),max(r.id)
+                    from join_left l join join_right r on l.id < r.id') \
+    || fail "scalar join aggregate failed"
+[ "$aggregate" = '6|10|2|4' ] || fail "wrong scalar join aggregate: $aggregate"
+
 restore_output=$(control <<'EOF'
-(setf (symbol-function 'eval-expr) *join-limit-original-eval-expr*)
+(setf (symbol-function 'combine-select-join-environment) *join-limit-original-combine*)
 (setf (symbol-function 'offer-select-top-n-row) *join-limit-original-offer-row*)
+(when (plusp *join-reused-rows*) :AGGREGATE-REUSED-ROW)
 (quit)
 EOF
-) || fail "could not restore JOIN expression evaluator"
+) || fail "could not restore JOIN instrumentation"
 echo "$restore_output" | grep -Eq ';; (read )?error:' \
     && fail "JOIN instrumentation restore failed"
+echo "$restore_output" | grep -q ':AGGREGATE-REUSED-ROW' \
+    || fail "scalar aggregate did not reuse the nested-loop row"
 
 echo "join-streaming: PASS"

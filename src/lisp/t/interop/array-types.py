@@ -120,6 +120,14 @@ CASES = (
 UUID = "00112233-4455-6677-8899-aabbccddeeff"
 TOAST_TEXT = "".join(random.Random(810).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=60000))
 STORED_CASES = (
+    "CREATE TABLE stored_predicates (id integer, a integer[])",
+    "ALTER TABLE stored_predicates ALTER COLUMN a SET STORAGE EXTERNAL",
+    "INSERT INTO stored_predicates VALUES (1,NULL),(2,'{}'),(3,'{NULL}'),"
+    "(4,'[-2:0]={1,NULL,-2}'),(5,'{{3,4},{1,-2}}'),"
+    "(6,'{" + ",".join(map(str, range(3000))) + "}')",
+    *("SELECT count(*) FROM stored_predicates WHERE " + predicate for predicate in (
+        "a @> '{}'", "a @> '{NULL}'", "a @> '{1,1,-2}'", "'{1,-2}'::integer[] <@ a",
+        "a && '{}'", "'{NULL,2999}'::integer[] && a", "a && '{-2,2999}'", "a <@ '{1,-2}'")),
     f"SELECT uuid '{UUID}'",
     f"SELECT uuid_hash('{UUID}'), uuid_hash_extended('{UUID}', -17), uuid_hash_extended('{UUID}', 0)",
     f"SELECT '{UUID}'::uuid::bytea::uuid",
@@ -212,7 +220,8 @@ def check(reference, native):
             ("SELECT $1::boolean[]", 1000, bytes(12)),
             ("SELECT ARRAY[$1::boolean]", 16, b"\0"),
         ):
-            assert peers[1].observe_binary(sql, oid, parameter) == ("error", "0A000")
+            outcomes = [peer.observe_binary(sql, oid, parameter) for peer in peers]
+            assert outcomes[0] == outcomes[1], (sql, outcomes)
         indexed = "SELECT marker FROM stored_uuid_paths WHERE id='000000000000000000000000000000ff'"
         assert "Index Scan" in explain_text(peers[1], "EXPLAIN " + indexed)
         assert "Seq Scan" in explain_text(peers[1], "EXPLAIN " + indexed + " OR marker=-1")
@@ -236,7 +245,7 @@ def check(reference, native):
                 print("array-types: FAIL", failures[-1], flush=True)
         assert not failures, failures
         print(f"array-types: {len(CASES) + len(STORED_CASES)} C comparisons PASS", flush=True)
-        print(f"array-types: {len(BINARY_CASES)} binary C comparisons PASS", flush=True)
+        print(f"array-types: {len(BINARY_CASES) + 2} binary C comparisons PASS", flush=True)
     finally:
         for peer in peers:
             peer.close()

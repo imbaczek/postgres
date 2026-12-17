@@ -58,6 +58,16 @@
                  'error))
             (ok (equal state before)))))))
 
+(rove:deftest base-scan-never-borrows-the-live-checkpoint
+    (let ((state (list :end 96 :next-xid 1000 :source-checkpoint (list :end 96))))
+      (ok (equal '(nil 1000)
+                 (multiple-value-list (pg::physical-restartpoint-scan-seeds nil state))))
+      (let ((base (list :end 80)))
+        (setf (getf state :base-source-checkpoint) base
+              (getf state :base-next-xid) 900)
+        (ok (equal (list base 900)
+                   (multiple-value-list (pg::physical-restartpoint-scan-seeds nil state)))))))
+
 (rove:deftest suffix-stage-scan-resumes-a-proven-child-restartpoint-before-its-first-checkpoint
     (with-restartpoint-fixture (root store)
       (declare (ignore root))

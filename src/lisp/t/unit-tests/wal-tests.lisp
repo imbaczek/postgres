@@ -34,7 +34,7 @@
     (wal-append-page-images (list image))
     (let ((commit-end
             (wal-append-record +wal-record-commit+ xid
-                               (make-array 0 :element-type '(unsigned-byte 8)))))
+                               (wal-encode-commit-timestamp 0))))
       (wal-slot-record-xid-commit-under-wal-lock xid commit-end)
       (values batch-start commit-end))))
 
@@ -1094,6 +1094,11 @@
          (*schema-write-lock-waiters* 0)
          (*wal-ready* t)
          (*wal-logical-policy* nil)
+         (*wal-storage-incarnation* (gensym "EXPORT-WAL-"))
+         (*wal-logical-info* nil)
+         (*wal-logical-info-generation* 0)
+         (*backend-registry* (make-hash-table :test #'eql))
+         (*shutdown-abandoned-backends* nil)
          (*logical-capture-force* nil)
          (*wal-poisoned* nil)
          (*wal-durable-lsn* 1000)
@@ -1119,6 +1124,8 @@
            (symbol-function 'wal-publish-captured-replication-slot))
          (original-finalize
            (symbol-function 'wal-finalize-replication-slot-copy)))
+    (sb-thread:with-mutex (*wal-lock*)
+      (wal-logical-info-publish-under-lock nil :rebase t))
     (setf (backend-database *backend*) "postgres"
           (gethash "postgres" (catalog-databases *catalog*)) database)
     (unwind-protect
@@ -1158,8 +1165,8 @@
                               (not *xid-wrap-pending*)))))
            (setf (symbol-function 'wal-publish-captured-replication-slot)
                  (lambda (name boundary-lsn restart-lsn registration
-                          &optional active-owner active-xids database-oid)
-                   (declare (ignore active-xids database-oid))
+                          &optional active-owner active-xids database-oid plugin)
+                   (declare (ignore active-xids database-oid plugin))
                    (setf publish-held-gate
                          (sb-thread:holding-mutex-p *xid-wrap-lock*)
                          publish-saw-active-pin
@@ -1385,12 +1392,13 @@
          (checkpoint (first result))
          (*wal-checkpoint-snapshot* (second result))
          (*wal-checkpoint-lsn* (+ checkpoint-start (length checkpoint)))
-         (*wal-durable-lsn* (+ *wal-checkpoint-lsn* +wal-header-size+))
-         (prefix (wal-encode-record +wal-record-commit+ 1 0 #()))
+         (post-checkpoint (wal-encode-record +wal-record-commit+ 3 *wal-checkpoint-lsn*
+                                             (wal-encode-commit-timestamp 0)))
+         (*wal-durable-lsn* (+ *wal-checkpoint-lsn* (length post-checkpoint)))
+         (prefix (wal-encode-record +wal-record-maintenance+ 0 0 #()))
          (same-segment-prefix
-           (wal-encode-record +wal-record-commit+ 3
+           (wal-encode-record +wal-record-maintenance+ 0
                               (* 2 +wal-segment-size+) #()))
-         (post-checkpoint (wal-encode-record +wal-record-commit+ 2 *wal-checkpoint-lsn* #()))
          (obsolete-bytes (copy-seq prefix))
          (same-segment-obsolete-bytes (copy-seq same-segment-prefix)))
     (wal-ensure-directory-durable *pgdata*)

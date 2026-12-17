@@ -303,7 +303,7 @@ without a change; each actual publication captures its own schema precondition."
     (clear-backend-command-id-used *backend*)
     (setf (backend-isolation-level *backend*) isolation-level
           (backend-read-only *backend*) read-only
-          (backend-settings-transaction-start *backend*) (copy-session-settings (backend-settings *backend*))
+          (backend-settings-transaction-start *backend*) nil
           (backend-implicit-query-block *backend*) implicit-query-block-p
           (backend-command-id *backend*) 0)
     (set-backend-state *backend* :in-progress)))
@@ -368,9 +368,14 @@ Advance the command ID after each successful non-transaction statement."
                  (sb-sys:with-local-interrupts
                    (dolist (response (nreverse *deferred-command-completes*))
                      (apply #'send-command-complete response))))
-            (when (and (not complete-p) (backend-implicit-query-block *backend*))
-              (unwind-protect (abort-transaction)
-                (restore-session-settings stream))))))
+            (unless complete-p
+              ;; A statement can abort the implicit block before unwinding
+              ;; here. It clears the block flag but leaves settings for undo.
+              (cond ((backend-implicit-query-block *backend*)
+                     (unwind-protect (abort-transaction)
+                       (restore-session-settings stream)))
+                    ((eq (backend-state *backend*) :idle)
+                     (restore-session-settings stream)))))))
       (execute-query-statements stream statements nil)))
 
 (defun exec-simple-query (stream query &key (start-execution-p t) (finish-execution-p t)

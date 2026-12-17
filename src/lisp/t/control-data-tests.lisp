@@ -1,19 +1,18 @@
 (in-package #:pg-physical-tests)
 
-(deftest legacy-control-data-accepts-a-catalog-larger-than-a-wal-segment
+(deftest control-inspection-requires-an-identity-in-control
     (with-physical-store-directory (root)
       (let* ((pg::*pgdata* root)
-             (identity "large-legacy-control-catalog")
-             (expected (pg::catalog-system-identifier
-                        (pg::make-catalog :cluster-identity identity)))
-             (padding (make-string (* 1024 1024) :initial-element #\Space))
-             (path (pg::catalog-path)))
+             (path (pg::catalog-path))
+             (capture (list (pg::wal-encode-control-image 0 0 nil))))
         (ensure-directories-exist path)
         (with-open-file (stream path :direction :output :external-format :utf-8)
-          (dotimes (index 17)
-            (write-sequence padding stream))
-          (prin1 (list :cluster-identity identity) stream))
-        (ok (= expected (pg::native-control-catalog-system-id))))))
+          (prin1 '(:cluster-identity "catalog-only") stream))
+        (ok (signals (pg::native-control-facts capture) 'error))
+        (setf (first capture)
+              (pg::wal-encode-control-image
+               0 0 nil :metadata (pg::make-wal-control-metadata 42 6 0)))
+        (ok (= 42 (getf (pg::native-control-facts capture) :system-id))))))
 
 (deftest wal-control-reader-rejects-nonregular-and-unbounded-input
     (with-physical-store-directory (root)

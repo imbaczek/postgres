@@ -9,9 +9,6 @@
 (in-package #:pg)
 
 (defconstant +btree-meta-magic+ #x42545245)   ; "BTRE"
-(defconstant +btree-page-meta+ 1)
-(defconstant +btree-page-leaf+ 2)
-(defconstant +btree-page-internal+ 3)
 (defconstant +btree-vacuum-max-split-retries+ 2)
 (defvar *btree-split-generations* (make-hash-table :test #'eql))
 (defvar *btree-split-lock* (sb-thread:make-mutex :name "pg btree split generation"))
@@ -20,7 +17,7 @@
   (sb-thread:make-mutex :name "pg btree relation lock map"))
 
 (defstruct btree-relation-lock-state
-  mutex
+  node mutex
   waitqueue
   (reader-count 0)
   (reader-owners (make-hash-table :test #'eq))
@@ -33,6 +30,7 @@
     (or (gethash relfilenode *btree-relation-locks*)
         (setf (gethash relfilenode *btree-relation-locks*)
               (make-btree-relation-lock-state
+               :node relfilenode
                :mutex (sb-thread:make-mutex
                        :name (format nil "pg btree relation ~a" relfilenode))
                :waitqueue (sb-thread:make-waitqueue
@@ -60,7 +58,7 @@
 
 A writer-reentrant lease does not add a reader count.  A held or released
 lease cannot be acquired again."
-  lock-state thread (status :new) writer-reentrant-p)
+  lock-state thread (status :new) writer-reentrant-p rescan)
 
 (defun btree-read-lease-active-p (lease)
   (eq (btree-read-lease-status lease) :held))
@@ -119,6 +117,7 @@ finish removing the reader credit and waking waiters before reporting it."
   (sb-sys:without-interrupts
     (unless (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
       (error "B-tree read lease belongs to another thread"))
+    (setf (btree-read-lease-rescan lease) nil)
     (unless (btree-read-lease-active-p lease)
       (setf (btree-read-lease-status lease) :released)
       (return-from release-btree-read-lease nil))
@@ -142,7 +141,8 @@ finish removing the reader credit and waking waiters before reporting it."
                                (1- depth)))
                      (setf (btree-relation-lock-state-reader-count state) (1- count))))
                  (setf (btree-read-lease-status lease) :released)
-                 (when (zerop (btree-relation-lock-state-reader-count state))
+                 (when (and (zerop (btree-relation-lock-state-reader-count state))
+                            (plusp (btree-relation-lock-state-waiting-writers state)))
                    (sb-thread:condition-broadcast (btree-relation-lock-state-waitqueue state))))))
           (sb-ext:timeout (condition) (setf pending condition))))
       (when pending (error pending)))
@@ -228,7 +228,9 @@ STOP-REQUESTED-P runs under the lock-state mutex and must not enter this lock."
 
 (defun btree-ordered-relfilenodes (relfilenodes)
   "Return a sorted, duplicate-free copy for read and write lock ordering."
-  (sort (remove-duplicates (copy-list relfilenodes) :test #'eql) #'<))
+  (if (loop for (node next) on relfilenodes always (or (null next) (< node next)))
+      (copy-list relfilenodes)
+      (sort (delete-duplicates (copy-list relfilenodes) :test #'eql) #'<)))
 
 (defun call-with-btree-relation-locks (relfilenodes function)
   (let ((relfilenodes (btree-ordered-relfilenodes relfilenodes)))
@@ -274,13 +276,9 @@ The nested scopes retain cleanup ownership even if a lease is released early."
   (sb-thread:with-mutex (*btree-split-lock*)
     (gethash relfilenode *btree-split-generations* 0)))
 
-(defun btree-record-split (relfilenode)
-  "Compatibility name for the per-relation mutation generation bump."
-  (btree-record-mutation relfilenode))
-
-(defun btree-record-mutation (relfilenode)
+(defun btree-record-mutation (relfilenode &optional (count 1))
   (sb-thread:with-mutex (*btree-split-lock*)
-    (incf (gethash relfilenode *btree-split-generations* 0))))
+    (incf (gethash relfilenode *btree-split-generations* 0) count)))
 
 (defun btree-forget (relfilenode)
   "Discard split-generation state after RELFILENODE is permanently deleted."
@@ -381,11 +379,12 @@ The nested scopes retain cleanup ownership even if a lease is released early."
             (values (make-btree-storage-key :logical logical :payload (subseq entry 2 end))
                     end))))))
 
-(defun encode-leaf-entry (key block off)
+(defun encode-leaf-entry (key block off &optional destination)
   (multiple-value-bind (payload field) (btree-pack-key key)
     (let* ((klen (length payload))
-           (v (make-array (+ 2 klen 6) :element-type '(unsigned-byte 8)
-                                       :initial-element 0)))
+           (v (if (and destination (= (length destination) (+ 8 klen)))
+                  destination
+                  (make-array (+ 8 klen) :element-type '(unsigned-byte 8)))))
       (page-set-u16 v 0 field)
       (replace v payload :start1 2)
       (page-set-u32 v (+ 2 klen) block)
@@ -467,18 +466,30 @@ deduplication. Return NIL without modifying ENTRIES if no group fits."
       (ereport "XX001" "invalid index internal entry"))
     (cons key (page-u32 v end))))
 
-(defun btree-page-build (entries internal-p)
+(defun btree-new-page (internal-p)
   (let ((page (page-init)))
-    (set-btree-page-type page (if internal-p
-                                  +btree-page-internal+
-                                  +btree-page-leaf+))
-    (dolist (e entries)
-      (let ((item (cond (internal-p (encode-internal-entry (car e) (cdr e)))
-                        ((btree-leaf-posting-p e) (encode-leaf-posting e))
-                        (t (encode-leaf-entry (first e) (second e) (third e))))))
-        (unless (page-add-item page item :allow-reuse nil)
-          (return-from btree-page-build nil))))
+    (set-btree-page-type page (if internal-p +btree-page-internal+ +btree-page-leaf+))
     page))
+
+(defun btree-append-entry (page entry internal-p &optional workspace)
+  "Append one entry. Bulk leaves carry packed TIDs and reuse the private
+encoding in WORKSPACE once PAGE-ADD-ITEM has copied it."
+  (page-add-item page
+                 (cond (internal-p (encode-internal-entry (car entry) (cdr entry)))
+                       (workspace
+                        (let ((tid (cdr entry)))
+                          (setf (car workspace)
+                                (encode-leaf-entry (car entry) (ash tid -16)
+                                                   (ldb (byte 16 0) tid) (car workspace)))))
+                       ((btree-leaf-posting-p entry) (encode-leaf-posting entry))
+                       (t (encode-leaf-entry (first entry) (second entry) (third entry))))
+                 :allow-reuse nil))
+
+(defun btree-page-build (entries internal-p)
+  (let ((page (btree-new-page internal-p)))
+    (dolist (entry entries page)
+      (unless (btree-append-entry page entry internal-p)
+        (return nil)))))
 
 (defun leaf-entry-less-p (a b)
   (let ((c (key-compare (first a) (first b))))
@@ -551,13 +562,33 @@ deduplication. Return NIL without modifying ENTRIES if no group fits."
       (smgr-create relfilenode))
     (btree-init-unlocked relfilenode)))
 
-(defun btree-read-meta (relfilenode)
+(defun btree-decode-meta (meta)
+  (when (and meta (= (page-u32 meta 24) +btree-meta-magic+))
+    (values (page-u16 meta 28) (page-u32 meta 30))))
+
+(defun btree-read-meta (relfilenode &optional root-handle)
+  (multiple-value-bind (level root) (buf-cached-index-meta relfilenode #'btree-decode-meta root-handle)
+    (when level (return-from btree-read-meta (values level root))))
   (unless (buf-has-at-least-nblocks-p relfilenode 2)
     (ereport "XX001" "index storage is incomplete for relation ~a" relfilenode))
   (with-buf-read-page (meta relfilenode 0)
-    (unless (and meta (= (page-u32 meta 24) +btree-meta-magic+))
-      (ereport "XX000" "index meta page is corrupt"))
-    (values (page-u16 meta 28) (page-u32 meta 30))))
+    (multiple-value-bind (level root) (btree-decode-meta meta)
+      (unless level (ereport "XX000" "index meta page is corrupt"))
+      (values level root))))
+
+(defmacro with-btree-root-page ((page level block relfilenode &optional scratch) &body body)
+  "Read the root under the caller's index lease and release it on every exit.
+The metapage lookup can pin a visible clean root. Other versions need
+ordinary page acquisition, including private and pending WAL pages."
+  (let ((handle (gensym "HANDLE-"))
+        (node (gensym "NODE-")))
+    `(let ((,node ,relfilenode))
+       (with-buf-page-handle (,handle)
+         (multiple-value-bind (,level ,block) (btree-read-meta ,node ,handle)
+           (let ((,page (or (buf-page-handle-page ,handle)
+                            (buf-acquire-read-page ,handle ,node ,block :main ,scratch))))
+             (unless ,page (ereport "XX000" "index page ~a is missing" ,block))
+             ,@body))))))
 
 (defun btree-write-meta (relfilenode level root)
   (let ((meta (buf-read relfilenode 0)))
@@ -632,10 +663,13 @@ below the previous minimum, so examine every entry."
     (btree-bound-slice-order bytes 0 (length bytes) bound)))
 
 (defstruct btree-equal-cursor
-  relfilenode key stack)
+  "TIDS holds NIL, one packed TID or an immutable list of packed duplicates.
+After the leaf, visit the pending BLOCK at LEVEL before the children in STACK."
+  relfilenode key block level stack tids lease)
 
 (defstruct btree-equal-cursor-frame
-  level entries (next 0) (end -1))
+  "Child level and the ordered blocks still to visit at that level."
+  level entries (next 0))
 
 (defstruct btree-scan-frame
   level entries page next end
@@ -707,11 +741,13 @@ duplicates on either side of an equal separator."
   "Check that the leaf item can contain a key header and one complete TID."
   (and (>= size 8) (<= upper start (+ start size) page-size)))
 
-(defun btree-leaf-item-shape (page start size)
-  "Return the key field, TID count and key end of a legacy singleton or posting.
-The posting flag occupies bit 14, which cannot occur in a valid legacy
-key length on an 8 KiB page. Bit 15 still marks a segmented key."
+(defun btree-leaf-item-shape (page start size &optional decline-invalid-p)
+  "Return the key field, TID count and key end of a singleton or posting.
+The posting flag occupies bit 14, which cannot occur in a valid
+key length on an 8 KiB page. Bit 15 still marks a segmented key.
+Decline invalid entries during speculative probes of an unrelated leaf."
   (unless (btree-leaf-item-fits-p (page-upper page) start size (length page))
+    (when decline-invalid-p (return-from btree-leaf-item-shape nil))
     (ereport "XX001" "invalid index leaf entry"))
   (let* ((field (page-u16 page start))
          (key-field (logandc2 field +btree-posting-flag+))
@@ -721,10 +757,12 @@ key length on an 8 KiB page. Bit 15 still marks a segmented key."
     (if (logbitp 14 field)
         (multiple-value-bind (count remainder) (floor tid-bytes 6)
           (unless (and (<= 2 count +btree-max-posting-tids+) (zerop remainder))
+            (when decline-invalid-p (return-from btree-leaf-item-shape nil))
             (ereport "XX001" "invalid index leaf posting"))
           (values key-field count key-end))
         (progn
           (unless (= tid-bytes 6)
+            (when decline-invalid-p (return-from btree-leaf-item-shape nil))
             (ereport "XX001" "invalid index leaf entry"))
           (values key-field 1 key-end)))))
 
@@ -753,15 +791,18 @@ key length on an 8 KiB page. Bit 15 still marks a segmented key."
 
 (declaim (inline btree-read-scan-tid))
 
+(declaim (inline btree-scan-tid-pair))
+
+(defun btree-scan-tid-pair (block offset scratch)
+  "Fill caller-owned SCRATCH when the caller can consume a borrowed pair."
+  (if scratch
+      (progn
+        (setf (car scratch) block (cdr scratch) offset)
+        scratch)
+      (cons block offset)))
+
 (defun btree-read-scan-tid (page position scratch)
-  "Read a heap TID into caller-owned SCRATCH, or return a fresh cons."
-  (let ((block (page-u32 page position))
-        (offset (page-u16 page (+ position 4))))
-    (if scratch
-        (progn
-          (setf (car scratch) block (cdr scratch) offset)
-          scratch)
-        (cons block offset))))
+  (btree-scan-tid-pair (page-u32 page position) (page-u16 page (+ position 4)) scratch))
 
 (defun btree-scan-leaf-tid (page slot lower upper &optional equality-key (step 1) tid-scratch)
   "Return the first in-range TID and the byte position and count of any remaining TIDs."
@@ -929,9 +970,16 @@ DECLINE-INVALID-P returns NIL when the extent cannot certify a shortcut."
       (ereport "XX001" "invalid B-tree page entry"))
     (values field key-end)))
 
-(defun btree-compare-page-key (page slot logical value-size)
-  "Compare LOGICAL with a stored key and return the value offset and count."
-  (with-live-page-item (page slot start length)
+(declaim (sb-ext:maybe-inline btree-compare-page-key))
+
+(defun btree-compare-page-key (page slot logical value-size &optional (slot-count (page-lp-count page)))
+  "Compare LOGICAL with the stored key at SLOT.
+Return the ordering, value offset and count. Return NIL when SLOT is out of
+bounds or is not live. SLOT-COUNT must come from the same immutable page
+snapshot."
+  (declare (inline page-upper page-u16 page-u32 page-get-lp compare-octet-vector-to-span)
+           (optimize (speed 3)))
+  (with-live-page-item (page slot start length slot-count)
     (multiple-value-bind (field count key-end)
         (if (= value-size 6)
             (btree-leaf-item-shape page start length)
@@ -964,7 +1012,7 @@ result places it below, including when the key is shorter than PREFIX."
   "Collect downlinks whose separator ranges intersect the prefix range."
   (let* ((count (page-lp-count page))
          (first (when ordered-p
-                  (btree-page-key-lower-bound page prefix 1 (1+ count) 4)))
+                  (btree-page-key-lower-bound page count prefix 1 (1+ count) 4)))
          (children nil) (previous nil) (previous-in-range nil))
     ;; A successful lower bound above slot 1 already probed its predecessor.
     (loop for slot from (if first (max 1 (1- first)) 1) to count
@@ -983,7 +1031,7 @@ result places it below, including when the key is shorter than PREFIX."
   "Return detached leaf entries whose keys start with PREFIX."
   (let* ((count (page-lp-count page))
          (first (when ordered-p
-                  (btree-page-key-lower-bound page prefix 1 (1+ count) 6)))
+                  (btree-page-key-lower-bound page count prefix 1 (1+ count) 6)))
          (entries nil))
     (loop for slot from (or first 1) to count
           do (with-live-page-item (page slot start length count)
@@ -1058,42 +1106,101 @@ Reuse WORKSPACE only for one uninterrupted lease that excludes index changes."
       (walk level root)))
   (values))
 
-(defun btree-page-key-lower-bound (page logical low high value-size &optional after-equal-p)
-  "Search ordered slots in [LOW, HIGH), skipping equal keys when requested.
-An unused probe requires linear search."
-  (loop while (< low high)
+(defun btree-page-key-lower-bound (page slot-count logical low high value-size &optional after-equal-p)
+  "Search slots in [LOW, HIGH) for the first key not less than LOGICAL.
+SLOT-COUNT is the line pointer count from the same immutable PAGE snapshot.
+With AFTER-EQUAL-P, search for the first key greater than LOGICAL instead.
+Return the bound, the matching value offset or NIL, the value offset of
+BOUND - 1 within the range, and the matching value count or NIL. An upper
+bound never reports a match. If a probed slot is not live, return NIL so
+the caller can use a linear scan."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (signed-byte 32) slot-count low high)
+           (type (member 4 6) value-size)
+           (inline btree-compare-page-key) (optimize (speed 3)))
+  (loop with matched = nil
+        with matched-count = nil
+        with predecessor = nil
+        while (< low high)
         for mid = (ash (+ low high) -1)
-        for order = (btree-compare-page-key page mid logical value-size)
-        do (cond ((null order) (return-from btree-page-key-lower-bound nil))
-                 ((or (plusp order) (and after-equal-p (zerop order)))
-                  (setf low (1+ mid)))
-                 (t (setf high mid))))
-  low)
+        do (multiple-value-bind (order position count)
+               (btree-compare-page-key page mid logical value-size slot-count)
+             (declare (type (or null (integer -1 1)) order))
+             (cond ((null order) (return nil))
+                   ((or (plusp order) (and after-equal-p (zerop order)))
+                    (setf low (1+ mid) predecessor position))
+                   (t (setf high mid matched (and (zerop order) position)
+                            matched-count (and matched count)))))
+        finally (return (values low matched predecessor matched-count))))
 
-(defun btree-equal-page-some-tid (page logical predicate)
+(defstruct btree-rescan
+  "Private images of the root and a repeatedly visited leaf for repeated equality probes.
+A read lease excludes index changes. Copies avoid pinning shared pages across
+iterator pauses and leave duplicate traversal state local to each cursor."
+  root level plain-branch-count leaf block candidate
+  (last-slot 0 :type fixnum) (step 1 :type fixnum))
+
+(defun btree-hinted-leaf-bound (page count logical cache)
+  "Try the previous slot displacement on a private leaf. As in _bt_binsrch,
+the result must be the first equal slot. Verify the predecessor even when
+the prediction hits, since duplicates can occupy several posting lists."
+  (let* ((last (btree-rescan-last-slot cache))
+         (slot (+ last (btree-rescan-step cache))))
+    (when (and (plusp last) (<= 1 slot count))
+      (multiple-value-bind (order position n)
+          (btree-compare-page-key page slot logical 6 count)
+        (when (and (eql order 0)
+                   (or (= slot 1)
+                       (eql 1 (btree-compare-page-key page (1- slot) logical 6 count))))
+          (setf (btree-rescan-last-slot cache) slot)
+          (return-from btree-hinted-leaf-bound (values slot position nil n)))))
+    (multiple-value-bind (first position previous n)
+        (btree-page-key-lower-bound page count logical 1 (1+ count) 6)
+      (setf (btree-rescan-step cache) (if (and position (plusp last)) (- first last) 1)
+            (btree-rescan-last-slot cache) (if position first 0))
+      (values first position previous n))))
+
+(defun btree-equal-page-some-tid (page logical predicate &optional cache)
   "Test matching leaf TIDs in order, stopping at the first successful call."
-  (let* ((count (page-lp-count page))
-         (first (btree-page-key-lower-bound page logical 1 (1+ count) 6)))
-    (loop for slot from (or first 1) to count
-          do (multiple-value-bind (order offset tid-count)
-                 (btree-compare-page-key page slot logical 6)
-               (cond ((null order))
-                     ((minusp order) (return nil))
-                     ((and (zerop order)
-                           (loop repeat tid-count for position from offset by 6
-                                   thereis (funcall predicate (page-u32 page position)
-                                                    (page-u16 page (+ position 4)))))
-                      (return t)))))))
+  (flet ((visit (offset tid-count)
+           (loop repeat tid-count for position from offset by 6
+                   thereis (funcall predicate (page-u32 page position)
+                                    (page-u16 page (+ position 4))))))
+    (let ((count (page-lp-count page)))
+      (multiple-value-bind (first offset previous tid-count)
+          (if cache
+              (btree-hinted-leaf-bound page count logical cache)
+              (btree-page-key-lower-bound page count logical 1 (1+ count) 6))
+        (declare (ignore previous))
+        (when first
+          (unless offset (return-from btree-equal-page-some-tid nil))
+          (when (visit offset tid-count) (return-from btree-equal-page-some-tid t)))
+        ;; A hole during binary search requires a scan from the beginning.
+        (loop for slot from (if first (1+ first) 1) to count
+              do (multiple-value-bind (order position n)
+                     (btree-compare-page-key page slot logical 6 count)
+                   (when order
+                     (when (minusp order) (return nil))
+                     (when (and (zerop order) (visit position n)) (return t)))))))))
 
-(defun btree-equal-page-leaf-tids (page key)
-  "Collect equal TIDs for a cursor that can outlive the page handle."
-  (let ((tids nil))
-    (btree-equal-page-some-tid
-     page (btree-logical-key key)
-     (lambda (block offnum)
-       (push (cons block offnum) tids)
-       nil))
-    (nreverse tids)))
+(declaim (inline btree-tid-key))
+
+(defun btree-tid-key (block offset)
+  "Pack a leaf TID into one integer for probes, index builds and vacuum."
+  (declare (type (unsigned-byte 32) block)
+           (type (unsigned-byte 16) offset))
+  (logior (ash block 16) offset))
+
+(defun btree-load-equal-leaf (cursor page &optional cache)
+  "Keep a single packed TID or a list of packed TIDs in index order."
+  (let ((first nil) (tail nil))
+    (flet ((collect-tid (block offnum)
+             (let ((tid (btree-tid-key block offnum)))
+               (if first (push tid tail) (setf first tid)))
+             nil))
+      (declare (dynamic-extent #'collect-tid))
+      (btree-equal-page-some-tid page (btree-logical-key (btree-equal-cursor-key cursor)) #'collect-tid cache))
+    (setf (btree-equal-cursor-tids cursor) (if tail (cons first (nreverse tail)) first))))
 
 (defun btree-equal-page-children-linear (page key)
   "Find the predecessor and equal separator run when a page contains unused slots."
@@ -1114,71 +1221,222 @@ An unused probe requires linear search."
           (predecessor (vector predecessor))
           (t #()))))
 
-(defun btree-equal-page-children (page key &optional scalar-p)
+(defun btree-branch-bound (page logical count &optional after-equal-p)
+  "Search branch separators starting at slot 2 and return the bound, the
+preceding downlink offset, and the matching downlink offset or NIL. Slot 1
+may have a stale key, so use its downlink when the bound is slot 2. If a
+required slot is not live, return a NIL offset for linear fallback."
+  (when (plusp count)
+    (multiple-value-bind (bound matched previous)
+        (btree-page-key-lower-bound page count logical 2 (1+ count) 4 after-equal-p)
+      (when bound
+        (values bound (or previous (nth-value 1 (btree-compare-page-key page 1 logical 4 count)))
+                matched)))))
+
+(defun btree-equal-page-children (page key)
   "Retain the predecessor and every child with an equal separator.
 Only the first separator may be stale after an insert below the old minimum.
-With SCALAR-P, an ordered page with one result can return the block directly."
+Return a block when binary search identifies a single child. A linear
+fallback always returns a vector, which cannot supply an insertion hint."
   (let* ((logical (btree-logical-key key))
-         (count (page-lp-count page))
-         (first (btree-page-key-lower-bound page logical 2 (1+ count) 4)))
+         (count (page-lp-count page)))
     (when (zerop count) (return-from btree-equal-page-children #()))
-    (unless first (return-from btree-equal-page-children (btree-equal-page-children-linear page key)))
-    (multiple-value-bind (order child) (btree-compare-page-key page (1- first) logical 4)
-      (declare (ignore order))
-      (unless child (return-from btree-equal-page-children (btree-equal-page-children-linear page key)))
-      (let ((predecessor (page-u32 page child)) (equal-children nil))
-        (loop for slot from first to count
-              do (multiple-value-bind (order next) (btree-compare-page-key page slot logical 4)
-                   (unless order
-                     (return-from btree-equal-page-children (btree-equal-page-children-linear page key)))
-                   (unless (zerop order) (return))
-                   (push (page-u32 page next) equal-children)))
-        (cond (equal-children
-               (coerce (cons predecessor (nreverse equal-children)) 'simple-vector))
-              (scalar-p predecessor)
-              (t (vector predecessor)))))))
+    (multiple-value-bind (first position match-offset) (btree-branch-bound page logical count)
+      (unless position
+        (return-from btree-equal-page-children (btree-equal-page-children-linear page key)))
+      (let ((predecessor (page-u32 page position)))
+        (unless match-offset (return-from btree-equal-page-children predecessor))
+        (let ((children (list (page-u32 page match-offset))))
+          (loop for slot from (1+ first) to count
+                do (multiple-value-bind (order next) (btree-compare-page-key page slot logical 4 count)
+                     ;; A hole in the equal run requires a scan of all live separators.
+                     (unless order
+                       (return-from btree-equal-page-children (btree-equal-page-children-linear page key)))
+                     (unless (zerop order) (return))
+                     (push (page-u32 page next) children)))
+          (coerce (cons predecessor (nreverse children)) 'simple-vector))))))
 
-(defun btree-cursor-push-node (cursor level block)
-  (with-buf-read-page (page (btree-equal-cursor-relfilenode cursor) block)
-    (unless page
-      (ereport "XX000" "index page ~a is missing" block))
+(defun btree-plain-branch-count (page)
+  "Return the number of slots if every private branch entry is a plain downlink.
+Decline holes, packed keys and malformed entries without probing their data."
+  (let ((count (page-lp-count page)))
+    (and (plusp count)
+         (<= (+ +size-of-page-header+ (* count +size-of-item-id+)) (page-upper page) (length page))
+         (loop for i from 1 to count
+               always (with-live-page-item (page i start len count)
+                        (let ((field (btree-internal-item-shape page start len 4 t)))
+                          (and field (not (logbitp 15 field))))))
+         count)))
+
+(defun btree-plain-branch-block (page key count)
+  "Find a single downlink in a branch certified by BTREE-PLAIN-BRANCH-COUNT.
+Unlike BTREE-BRANCH-BOUND this never needs a match position. Equality
+requires the regular scan to collect every child, including the predecessor.
+Slot one contributes only its downlink because its key may be stale."
+  (declare (type (simple-array (unsigned-byte 8) (*)) page)
+           (type (integer 1 65535) count)
+           (inline page-get-lp page-u32 compare-octet-vector-to-span)
+           (optimize (speed 3)))
+  (loop with low of-type (signed-byte 32) = 2
+        with high of-type (signed-byte 32) = (1+ count)
+        with logical = (btree-logical-key key)
+        while (< low high)
+        for mid = (ash (+ low high) -1)
+        do (multiple-value-bind (start flags len) (page-get-lp page mid)
+             (declare (ignore flags))
+             (case (compare-octet-vector-to-span logical page (+ start 2) (- len 6))
+               (0 (return nil))
+               (-1 (setf high mid))
+               (1 (setf low (1+ mid)))))
+        finally (multiple-value-bind (start flags len) (page-get-lp page (1- low))
+                  (declare (ignore flags))
+                  (return (page-u32 page (- (+ start len) 4))))))
+
+(defun btree-equal-cursor-visit (cursor level page &optional plain-branch-count)
+  (let ((key (btree-equal-cursor-key cursor)))
     (if (zerop level)
-        (let* ((key (btree-equal-cursor-key cursor))
-               (tids (btree-equal-page-leaf-tids page key)))
-          (when tids
-            (push (make-btree-equal-cursor-frame
-                   :level 0 :entries (coerce tids 'simple-vector) :next 0 :end (1- (length tids)))
-                  (btree-equal-cursor-stack cursor))))
-        (let ((children (btree-equal-page-children page (btree-equal-cursor-key cursor))))
-          (when (plusp (length children))
-            (push (make-btree-equal-cursor-frame
-                   :level level :entries children :next 0 :end (1- (length children)))
-                  (btree-equal-cursor-stack cursor)))))))
+        (btree-load-equal-leaf cursor page)
+        (let ((children (or (and plain-branch-count
+                                 (btree-plain-branch-block page key plain-branch-count))
+                            (btree-equal-page-children page key))))
+          (cond ((integerp children)
+                 (setf (btree-equal-cursor-block cursor) children
+                       (btree-equal-cursor-level cursor) (1- level)))
+                ((plusp (length children))
+                 (push (make-btree-equal-cursor-frame
+                        :level (1- level) :entries children)
+                       (btree-equal-cursor-stack cursor))))))))
 
-(defun btree-cursor-next-tid (cursor)
-  (loop while (btree-equal-cursor-stack cursor)
-        for frame = (first (btree-equal-cursor-stack cursor))
-        for next = (btree-equal-cursor-frame-next frame)
-        for level = (btree-equal-cursor-frame-level frame)
-        do (cond
-             ((> next (btree-equal-cursor-frame-end frame))
-              (pop (btree-equal-cursor-stack cursor)))
-             (t
-              (let ((entry (elt (btree-equal-cursor-frame-entries frame) next)))
-                (incf (btree-equal-cursor-frame-next frame))
-                (if (zerop level)
-                    (return (cons (car entry) (cdr entry)))
-                    (btree-cursor-push-node cursor (1- level) entry)))))))
+(defun btree-equal-cursor-load-node (cursor level block)
+  "Copy a leaf when two successive leaf-cache misses target the same block.
+Scattered probes can read shared buffers without copying every page."
+  (let* ((lease (btree-equal-cursor-lease cursor))
+         (cache (and lease (zerop level) (btree-read-lease-rescan lease)))
+         (node (btree-equal-cursor-relfilenode cursor)))
+    (if (and cache (eql block (btree-rescan-block cache)))
+        (btree-load-equal-leaf cursor (btree-rescan-leaf cache) cache)
+        (with-buf-read-page (page node block)
+          (unless page (ereport "XX000" "index page ~a is missing" block))
+          (when (and cache (eql block (shiftf (btree-rescan-candidate cache) block)))
+            (with-slots (leaf (cached-block block)) cache
+              ;; A failed copy must not leave the old block readable.
+              (setf cached-block nil
+                    (btree-rescan-last-slot cache) 0
+                    (btree-rescan-step cache) 1
+                    leaf (if leaf (replace leaf page) (copy-seq page))
+                    cached-block block)))
+          (btree-equal-cursor-visit cursor level page)))))
+
+(defun check-btree-rescan-lease (node lease)
+  (unless (and (btree-read-lease-active-p lease)
+               (eql node (btree-relation-lock-state-node (btree-read-lease-lock-state lease)))
+               (eq (btree-read-lease-thread lease) sb-thread:*current-thread*))
+    (error "B-tree rescan requires an active local lease for relation ~a" node)))
+
+(defun btree-cursor-next-tid (cursor &optional tid-scratch)
+  "Return a fresh pair or fill TID-SCRATCH, which the caller must consume before reuse."
+  (let ((lease (btree-equal-cursor-lease cursor)))
+    (when lease (check-btree-rescan-lease (btree-equal-cursor-relfilenode cursor) lease)))
+  (loop
+    (let ((tids (btree-equal-cursor-tids cursor)))
+      (when tids
+        (let ((tid (if (consp tids) (pop (btree-equal-cursor-tids cursor))
+                       (shiftf (btree-equal-cursor-tids cursor) nil))))
+          (declare (type (unsigned-byte 48) tid))
+          (return (btree-scan-tid-pair (ash tid -16) (ldb (byte 16 0) tid) tid-scratch)))))
+    (let ((block (shiftf (btree-equal-cursor-block cursor) nil)))
+      (cond (block
+                (btree-equal-cursor-load-node cursor (btree-equal-cursor-level cursor) block))
+            ((btree-equal-cursor-stack cursor)
+             (let* ((frame (first (btree-equal-cursor-stack cursor)))
+                    (entries (btree-equal-cursor-frame-entries frame))
+                    (child (svref entries (btree-equal-cursor-frame-next frame))))
+               (when (= (incf (btree-equal-cursor-frame-next frame)) (length entries))
+                 (pop (btree-equal-cursor-stack cursor)))
+               (btree-equal-cursor-load-node cursor (btree-equal-cursor-frame-level frame) child)))
+            (t (return nil))))))
 
 (defun open-btree-equal-cursor-unlocked (relfilenode key)
   "Start an equality scan under the caller's relation read or write lease."
-  (multiple-value-bind (level root) (btree-read-meta relfilenode)
-    (let ((cursor (make-btree-equal-cursor :relfilenode relfilenode :key key)))
-      (btree-cursor-push-node cursor level root)
+  (let ((cursor (make-btree-equal-cursor :relfilenode relfilenode :key key)))
+    (with-btree-root-page (page level block relfilenode)
+      (btree-equal-cursor-visit cursor level page))
+    cursor))
+
+(defun clear-btree-equal-cursor (cursor)
+  "Discard even unread duplicates and pending downlinks before recycling a private probe."
+  (setf (btree-equal-cursor-key cursor) nil
+        (btree-equal-cursor-block cursor) nil
+        (btree-equal-cursor-level cursor) nil
+        (btree-equal-cursor-stack cursor) nil
+        (btree-equal-cursor-tids cursor) nil
+        (btree-equal-cursor-lease cursor) nil)
+  cursor)
+
+(defun btree-predicted-leaf-tids (cache key)
+  "Try the predicted interior slot on the leased leaf before descending.
+Strict live neighbors prove that the entire equal run fits in one slot,
+including its posting list. Leave uncertain entries to ordinary descent."
+  (declare (optimize (speed 3)))
+  (let* ((last (btree-rescan-last-slot cache))
+         (slot (+ last (btree-rescan-step cache)))
+         (page (btree-rescan-leaf cache)))
+    (when (and (plusp last) (btree-rescan-block cache) page)
+      (let ((count (page-lp-count page))
+            (logical (btree-logical-key key)))
+        (flet ((match (index expected)
+                 (declare (inline page-get-lp page-u16 compare-octet-vector-to-span))
+                 (with-live-page-item (page index start len count)
+                   (multiple-value-bind (field n end) (btree-leaf-item-shape page start len t)
+                     (when (and field (not (logbitp 15 field))
+                                (= expected (compare-octet-vector-to-span logical page (+ start 2) field)))
+                       (values end n)))))
+               (tid (offset)
+                 (btree-tid-key (page-u32 page offset) (page-u16 page (+ offset 4)))))
+          (declare (inline match tid))
+          (when (and (< 1 slot count)
+                     (<= (+ +size-of-page-header+ (* count +size-of-item-id+)) (page-upper page) (length page)))
+            (multiple-value-bind (offset n) (match slot 0)
+              (when (and offset (match (1- slot) 1) (match (1+ slot) -1))
+                (setf (btree-rescan-last-slot cache) slot)
+                (if (= n 1) (tid offset)
+                    (loop repeat n for pos from offset by 6 collect (tid pos)))))))))))
+
+(defun open-btree-equal-rescan (node key lease &optional spare)
+  "Reuse the root starting with the second probe on a shared index lease.
+SPARE must be a cleared, exclusively owned cursor from a closed probe.
+One-off lookups incur no page copies. Writer leases and private replacement
+files can change between probes and must read the current image each time.
+Only cursors sharing the rescan images retain a lease reference. The caller
+protects ordinary cursors for their full traversal as for any unlocked scan."
+  (check-btree-rescan-lease node lease)
+  (when (or (btree-read-lease-writer-reentrant-p lease)
+            (current-relation-replacement node :main))
+    (return-from open-btree-equal-rescan (open-btree-equal-cursor-unlocked node key)))
+  (with-slots (rescan) lease
+    (unless rescan
+      (setf rescan :seen)
+      (return-from open-btree-equal-rescan (open-btree-equal-cursor-unlocked node key)))
+    (when (eq rescan :seen)
+      (multiple-value-bind (root level)
+          (with-btree-root-page (page height block node)
+            (values (copy-seq page) height))
+        (let ((count (and (plusp level) (btree-plain-branch-count root))))
+          (setf rescan (make-btree-rescan :root root :level level :plain-branch-count count)))))
+    (let ((cursor (or spare (make-btree-equal-cursor))))
+      (setf (btree-equal-cursor-relfilenode cursor) node
+            (btree-equal-cursor-key cursor) key
+            (btree-equal-cursor-lease cursor) lease)
+      (let ((tids (btree-predicted-leaf-tids rescan key)))
+        (if tids
+            (setf (btree-equal-cursor-tids cursor) tids)
+            (btree-equal-cursor-visit cursor (btree-rescan-level rescan) (btree-rescan-root rescan)
+                                      (btree-rescan-plain-branch-count rescan))))
       cursor)))
 
 (defun clone-btree-equal-cursor (cursor)
-  "Copy the cursor's mutable frames while sharing their immutable decoded entries."
+  "Share immutable packed TIDs and child vectors. Each cursor advances its
+own list head and frame positions and produces independent result pairs."
   (let ((copy (copy-btree-equal-cursor cursor)))
     (setf (btree-equal-cursor-stack copy)
           (mapcar #'copy-btree-equal-cursor-frame (btree-equal-cursor-stack cursor)))
@@ -1198,16 +1456,21 @@ With SCALAR-P, an ordered page with one result can return the block directly."
   "Call FUNCTION with an equality probe under the caller's index lease.
 A probe also returns the insertion leaf block when no separator is ambiguous."
   (let* ((workspace *btree-equality-probe-pages*)
-         (scratch (when (and workspace (or (car workspace) *wal-dirty-store*))
+         ;; The first batch probes clean leaves before its first dirty page.
+         (scratch (when workspace
                     (unless (car workspace)
+                      ;; A clean root can serve many rows. Admit it to the
+                      ;; cache even when leaves use private scratch.
                       (setf (cdr workspace) (make-page)
-                            (car workspace) (make-buf-spill-read-cache)))
+                            (car workspace) (make-buf-spill-read-cache :spill-only-p t)))
                     workspace))
          ;; A callback may run another equality probe before either read ends.
          (*btree-equality-probe-pages* nil))
-    (multiple-value-bind (root-level root-block) (btree-read-meta relfilenode)
-      (with-buf-read-page (root relfilenode root-block :main (and scratch (car scratch)))
-        (unless root (ereport "XX000" "index page ~a is missing" root-block))
+    (with-btree-root-page (root root-level root-block relfilenode (and scratch (car scratch)))
+      ;; Downlinks are detached block numbers. Release each internal page
+      ;; before descending so one spill buffer serves every intermediate level.
+      (let ((branch-spill-cache (when (and scratch (> root-level 1))
+                                  (make-buf-spill-read-cache :spill-only-p t))))
         (flet ((search-key (key predicate read-leaf)
                  (let ((logical (btree-logical-key key)))
                    (labels ((visit-child (level block)
@@ -1216,39 +1479,37 @@ A probe also returns the insertion leaf block when no separator is ambiguous."
                                     (unless leaf
                                       (ereport "XX000" "index page ~a is missing" block))
                                     (values (btree-equal-page-some-tid leaf logical predicate) block))
-                                  (with-buf-read-page (child relfilenode block)
-                                    (unless child
-                                      (ereport "XX000" "index page ~a is missing" block))
-                                    (visit level block child))))
-                            (visit (level block page)
-                              (if (zerop level)
-                                  (values (btree-equal-page-some-tid page logical predicate) block)
-                                  (let ((children (btree-equal-page-children page logical t))
-                                        (child-level (1- level)))
-                                    (if (integerp children)
-                                        (visit-child child-level children)
-                                        (loop for block across children
-                                                thereis (nth-value 0 (visit-child child-level block))))))))
-                     (visit root-level root-block root)))))
+                                  (let ((children
+                                          (with-buf-read-page (child relfilenode block :main branch-spill-cache)
+                                            (unless child
+                                              (ereport "XX000" "index page ~a is missing" block))
+                                            (btree-equal-page-children child logical))))
+                                    (visit-children children (1- level)))))
+                            (visit-children (children level)
+                              (if (integerp children)
+                                  (visit-child level children)
+                                  (loop for block across children
+                                          thereis (nth-value 0 (visit-child level block))))))
+                     (if (zerop root-level)
+                         (values (btree-equal-page-some-tid root logical predicate) root-block)
+                         (visit-children (btree-equal-page-children root logical) (1- root-level)))))))
           (call-with-buf-read-page-cache
            relfilenode
            (lambda (read-leaf)
              (let ((probing-p nil))
                (flet ((probe (key predicate)
-                        (cond ((null scratch)
-                               (search-key key predicate read-leaf))
-                              (probing-p
-                               ;; Reentry through this same closure must not refill
-                               ;; the leaf still being walked by the outer probe.
-                               (call-with-buf-read-page-cache
-                                relfilenode
-                                (lambda (nested-reader)
-                                  (search-key key predicate nested-reader))))
-                              (t
-                               (setf probing-p t)
-                               (unwind-protect
-                                    (search-key key predicate read-leaf)
-                                 (setf probing-p nil))))))
+                        ;; A nested probe must neither release the outer leaf
+                        ;; nor overwrite its scratch buffer.
+                        (if probing-p
+                            (call-with-buf-read-page-cache
+                             relfilenode
+                             (lambda (nested-reader)
+                               (search-key key predicate nested-reader)))
+                            (unwind-protect
+                                 (progn
+                                   (setf probing-p t)
+                                   (search-key key predicate read-leaf))
+                              (setf probing-p nil)))))
                  (declare (dynamic-extent #'probe))
                  (funcall function #'probe))))
            (and scratch (cdr scratch))))))))
@@ -1271,7 +1532,7 @@ A probe also returns the insertion leaf block when no separator is ambiguous."
   "Stream matching TIDs to CALLBACK until it returns :STOP.
 
 Like PostgreSQL's nbtree.c:btgettuple loop over _bt_first/_bt_next in
-nbtsearch.c, this retains only a scan position and one TID at a time. PostgreSQL
+nbtsearch.c, this retains a scan position and one leaf's matching TIDs. PostgreSQL
 uses page pins, page locks, and sibling links to survive concurrent splits; this
 tree has key-only separators and no sibling links, so hold its relation-scoped
 read lease for the scan to preserve the actual leaf traversal order. Readers can
@@ -1393,9 +1654,7 @@ A segmented key, non-normal pointer or overlapping posting needs a rebuild."
 (declaim (inline btree-leaf-page-layout-p))
 
 (defun btree-leaf-page-layout-p (page)
-  (and (<= +size-of-page-header+ (page-lower page) (page-upper page) +blcksz+)
-       (= (page-u16 page +pd-special-off+) +blcksz+)
-       (zerop (mod (- (page-lower page) +size-of-page-header+) +size-of-item-id+))))
+  (btree-leaf-bounds-p (page-lower page) (page-upper page) (page-u16 page +pd-special-off+)))
 
 (defun btree-right-edge-below-bound-p (relfilenode lower)
   "Prove the physical index ends before the inclusive LOWER bound.
@@ -1429,12 +1688,14 @@ Return NIL when the ordinary range scan is needed."
                  (unless child (return-from btree-right-edge-below-bound-p nil))
                  (setf block child))))))
 
+(defun btree-plain-leaf-room-p (page key)
+  (and (not (btree-storage-key-p key))
+       (>= (page-free-space page) (+ +size-of-item-id+ (maxalign (+ (length key) 8))))))
+
 (defun btree-insert-plain-leaf (page key block offset)
   "Insert into an owned leaf with room for the new tuple and its line pointer.
 Return NIL without changing PAGE when the general rebuild or split is needed."
-  (when (and (not (btree-storage-key-p key))
-             (btree-leaf-page-layout-p page)
-             (>= (page-free-space page) (+ +size-of-item-id+ (maxalign (+ (length key) 8)))))
+  (when (and (btree-leaf-page-layout-p page) (btree-plain-leaf-room-p page key))
     (let ((slot (btree-plain-leaf-insert-slot page key block offset)))
       (when slot
         (page-add-item page (encode-leaf-entry key block offset) :offset-number slot)))))
@@ -1451,25 +1712,20 @@ Return NIL without changing PAGE when the general rebuild or split is needed."
   (with-buf-read-page (page relfilenode block :main scratch)
     (unless page
       (ereport "XX000" "index page ~a is missing" block))
-    (let* ((count (page-lp-count page))
-           (logical (btree-logical-key key))
-           ;; The first live separator is a fallback and may be stale.
-           (bound (and (plusp count)
-                       (btree-page-key-lower-bound page logical 2 (1+ count) 4 t)))
-           (position (and bound
-                          (nth-value 1 (btree-compare-page-key page (1- bound) logical 4)))))
-      (if position
-          (values (page-u32 page position) (= bound (1+ count)) t)
-          (let ((entries (btree-page-entries page t)))
-            (unless entries (ereport "XX001" "empty B-tree internal page"))
-            (let ((remaining (nthcdr (nth-value 1 (btree-equal-child-range entries key)) entries)))
-              (values (cdar remaining) (null (cdr remaining)))))))))
+    (let ((count (page-lp-count page)))
+      (multiple-value-bind (bound position) (btree-branch-bound page (btree-logical-key key) count t)
+        (if position
+            (values (page-u32 page position) (= bound (1+ count)) t)
+            (let ((entries (btree-page-entries page t)))
+              (unless entries (ereport "XX001" "empty B-tree internal page"))
+              (let ((remaining (nthcdr (nth-value 1 (btree-equal-child-range entries key)) entries)))
+                (values (cdar remaining) (null (cdr remaining))))))))))
 
 (defun btree-try-plain-insert (relfilenode block page key tid-block tid-off)
   "Insert into an owned plain leaf and write it.
 Return NIL when the general insertion path is needed."
   (when (btree-insert-plain-leaf page key tid-block tid-off)
-    (buf-write relfilenode block page :main :recycle)
+    (buf-write relfilenode block page :main :insert-leaf)
     (mark-dirty relfilenode)
     t))
 
@@ -1551,7 +1807,7 @@ Return private left and right pages and their separator, or NIL for the decoded 
   (buf-write relfilenode block old-page :main :take-ownership)
   (let ((new-block (buf-nblocks relfilenode)))
     (buf-write relfilenode new-block new-page :main :take-ownership)
-    (btree-record-split relfilenode)
+    (btree-record-mutation relfilenode)
     (wal-mark-btree-split)
     (mark-dirty relfilenode)
     (values t separator new-block)))
@@ -1741,7 +1997,11 @@ RIGHTMOST-P means descent used the last child of every ancestor."
   "Insertion hints for one series of writes to an index.
 Hold the writer lock and use this route for every insertion into the index
 during the series. Discard the route if an enclosing WAL batch aborts.
-ROOT-BLOCK is NIL until the first metapage read."
+ROOT-BLOCK is NIL until the first metapage read.
+CHECKED-LEAVES holds unambiguous block numbers by input row from the
+batch uniqueness probes. A full descent may split a leaf, so only
+successful plain inserts can preserve those hints."
+  checked-leaves
   rightmost-leaf
   last-key
   root-level
@@ -1792,27 +2052,123 @@ metapage root block and level and records the last-child route for increasing ke
       (setf (btree-insert-route-rightmost-leaf route) next-rightmost
             (btree-insert-route-last-key route) (when next-rightmost key))
       (when meta-root
-        (setf (btree-insert-route-root-level route) meta-level
+        (setf (btree-insert-route-checked-leaves route) nil
+              (btree-insert-route-root-level route) meta-level
               (btree-insert-route-root-block route) meta-root))))
   (values))
+
+(defun btree-append-rightmost-run (node route keys position stride tids)
+  "Return the number of consecutive increasing keys added to the rightmost leaf.
+The caller holds the writer lock across the previous insertion and this run.
+If the first insertion lands inside the leaf, stop after that one key.
+Only extend the page after validating its last slot. Each subsequent key
+must strictly exceed its predecessor so no equal-key TID can intervene."
+  (let ((target (btree-insert-route-rightmost-leaf route))
+        (last (btree-insert-route-last-key route))
+        (added 0))
+    (when (and target tids (key< last (svref keys position)))
+      (with-wal-page-batch
+        (let* ((page (buf-read node target))
+               (key (svref keys position))
+               (slot (and page (btree-insert-plain-leaf page key (caar tids) (cdar tids)))))
+          (when slot
+            (setf added 1 last key)
+            (when (= slot (page-lp-count page))
+              (loop for (block . offset) in (cdr tids)
+                    for i from (+ position stride) by stride
+                    for next = (svref keys i)
+                    while (and (key< last next) (btree-plain-leaf-room-p page next))
+                    while (page-add-item page (encode-leaf-entry next block offset))
+                    do (incf added)
+                       (setf last next)))
+            (buf-write node target page :main :insert-leaf)
+            (mark-dirty node)
+            (btree-record-mutation node added))))
+      (setf (btree-insert-route-last-key route) last))
+    added))
+
+(defun btree-insert-batch-unlocked (node route keys position stride tids scratch)
+  "Insert one index's column of the prepared key matrix in input order.
+The writer lock protects ROUTE through every page batch and split."
+  (loop with row = 0
+        while tids
+        for leaves = (btree-insert-route-checked-leaves route)
+        do (btree-insert-unlocked node (svref keys position) (caar tids) (cdar tids)
+                                  (and leaves (svref leaves row)) scratch route)
+           (pop tids)
+           (incf row)
+           (incf position stride)
+           (when (btree-insert-route-rightmost-leaf route)
+             (let ((added (btree-append-rightmost-run node route keys position stride tids)))
+               (setf tids (nthcdr added tids))
+               (incf row added)
+               (incf position (* added stride)))))
+  (values))
+
+(defun btree-private-build-key-p (key)
+  "Keep compressed keys on the posting-aware path and leave room for
+multiple downlinks on every full internal page."
+  (and (not (btree-storage-key-p key))
+       (<= (length key) (floor +blcksz+ 3))))
+
+(defun btree-build-private-level (relfilenode entries level first-block)
+  "Pack a sorted level into private pages and return its parent downlinks.
+Leaves start at block one, replacing the empty root. Internal pages keep
+their first child's low key, as in BTREE-STAGE-SPLIT. A parent needs at
+least two children per full page so that successive levels converge."
+  (let* ((internal-p (plusp level))
+         (capacity (- +blcksz+ +size-of-page-header+))
+         (reserve (floor (* capacity (if internal-p 3 1)) 10))
+         (block first-block)
+         (workspace (unless internal-p (list nil)))
+         (parents nil))
+    (loop while entries
+          for low = (caar entries)
+          for page = (btree-new-page internal-p)
+          do (check-for-interrupts)
+             (loop while entries
+                   while (btree-append-entry page (car entries) internal-p workspace)
+                   do (pop entries)
+                   until (< (page-free-space page) reserve))
+             (when (or (zerop (page-lp-count page))
+                       (and internal-p entries (< (page-lp-count page) 2)))
+               (ereport "54000" "index entry is too large"))
+             (with-wal-page-batch
+               (buf-write relfilenode block page :main :take-ownership))
+             (push (cons low block) parents)
+             (incf block))
+    (values (nreverse parents) block)))
+
+(defun btree-build-private (relfilenode entries)
+  "Load distinct, ordered leaf entries into a newly initialized private fork.
+Only the owning transaction can see the pages before the root is installed.
+The caller discards the replacement on error."
+  (with-btree-relation-lock (relfilenode)
+    (unless (and entries (current-relation-replacement relfilenode :main)
+                 (= (buf-nblocks relfilenode) 2)
+                 (multiple-value-bind (level root) (btree-read-meta relfilenode)
+                   (and (zerop level) (= root 1)))
+                 (zerop (page-lp-count (buf-read relfilenode 1))))
+      (error "Expected an empty private index for relation ~d" relfilenode))
+    (loop with block = 1
+          for level from 0
+          do (multiple-value-setq (entries block)
+               (btree-build-private-level relfilenode entries level block))
+             (unless (cdr entries)
+               (with-wal-page-batch
+                 (btree-write-meta relfilenode level (cdar entries))
+                 (btree-record-mutation relfilenode))
+               (return)))))
 
 (defun btree-insert (relfilenode key tid-block tid-off)
   (with-btree-relation-lock (relfilenode)
     (btree-insert-unlocked relfilenode key tid-block tid-off)))
 
-(declaim (inline btree-vacuum-tid-key))
-
-(defun btree-vacuum-tid-key (block offset)
-  "Pack the leaf's 32-bit block and 16-bit offset into a hash key without a cons pair."
-  (declare (type (unsigned-byte 32) block)
-           (type (unsigned-byte 16) offset))
-  (logior (ash block 16) offset))
-
 (declaim (inline btree-vacuum-encoded-tid))
 
 (defun btree-vacuum-encoded-tid (page start size)
   (let ((tid (- (+ start size) 6)))
-    (btree-vacuum-tid-key (page-u32 page tid) (page-u16 page (+ tid 4)))))
+    (btree-tid-key (page-u32 page tid) (page-u16 page (+ tid 4)))))
 
 (defstruct btree-vacuum-tid-blocks
   (table (make-hash-table :test #'eql) :read-only t)
@@ -1882,7 +2238,7 @@ Bitmap entries are visited in ascending order. Inline entry order is unspecified
   "Retain exact encoded keys if offsets do not fit the heap block representation."
   (let ((dead (make-hash-table :test #'eql :size (length tids))))
     (loop for (block . offset) in tids
-          do (setf (gethash (btree-vacuum-tid-key block offset) dead) t))
+          do (setf (gethash (btree-tid-key block offset) dead) t))
     dead))
 
 (defun make-btree-vacuum-dead-tids (tids)
@@ -2166,20 +2522,40 @@ during the retryable scan. The final pass keeps its relation lock until commit."
 
 (defconstant +btree-text-key-tag+ 3)
 
-(defun encode-index-octet-key (tag octets terminator-width)
+(declaim (inline index-key-buffer))
+
+(defun index-key-buffer (size scratch)
+  "Use SCRATCH only for an exact fit. Key comparisons include the vector length."
+  (declare (type (or null (simple-array (unsigned-byte 8) (*))) scratch))
+  (if (and scratch (= (length scratch) size))
+      scratch
+      (make-array size :element-type '(unsigned-byte 8))))
+
+(defun encode-index-octet-key (tag octets terminator-width &optional scratch)
   "Build an exact-size key for one tagged octet value."
-  (let ((key (make-array (+ 1 (length octets) terminator-width)
-                         :element-type '(unsigned-byte 8) :initial-element 0)))
+  (let ((key (index-key-buffer (+ 1 (length octets) terminator-width) scratch)))
     (setf (aref key 0) tag)
     (replace key octets :start1 1)
+    (when (plusp terminator-width) (fill key 0 :start (1+ (length octets))))
     key))
 
 (declaim (inline signed-index-bits))
 
 (defun encode-index-inline-text-key (octets)
   "Encode an already-transcoded singleton text key, or defer zero escaping."
-  (unless (position 0 octets)
+  (unless (zero-octet-position octets)
     (encode-index-octet-key +btree-text-key-tag+ octets 2)))
+
+(defun encode-index-text-key (text &optional scratch)
+  "Encode directly into a singleton key. Embedded zeros need the general
+component encoder's escaping, so defer them as for inline text keys."
+  (let* ((end (1+ (sql-text-octet-length text)))
+         (key (index-key-buffer (+ end 2) scratch)))
+    (when (and (eql end (try-copy-utf8-string-to-octets text key 1 end))
+               (not (position 0 key :start 1 :end end)))
+      (setf (aref key 0) +btree-text-key-tag+
+            (aref key end) 0 (aref key (1+ end)) 0)
+      key)))
 
 (defun signed-index-bits (value width)
   (let ((bits (* width 8)))
@@ -2283,14 +2659,14 @@ the parent, while following a one skips the parent and the zero subtree."
         do (setf (aref key offset) (ldb (byte 8 shift) bits)))
   key)
 
-(defun encode-single-index-component (value type)
+(defun encode-single-index-component (value type &optional scratch)
   "Encode common standalone keys directly, returning NIL for the general path."
   (unless (eq value +null+)
     (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
       (when tag
         (return-from encode-single-index-component
           (write-fixed-index-key-component
-           (make-array (1+ width) :element-type '(unsigned-byte 8))
+           (index-key-buffer (1+ width) scratch)
            0 tag bits width)))))
   (case type
     ((:pg-lsn-array :xid8-array :oid8-array)
@@ -2300,18 +2676,19 @@ the parent, while following a one skips the parent and the zero subtree."
                           :element-type '(unsigned-byte 8)) 0)))
     (:uuid
      (when (sql-uuid-p value)
-       (encode-index-octet-key 20 (sql-uuid-bytes value) 0)))
+       (encode-index-octet-key 20 (sql-uuid-bytes value) 0 scratch)))
     ((:varchar :text :name)
      (when (stringp value)
-       (encode-index-inline-text-key (string->bytes value))))))
+       (encode-index-text-key value scratch)))))
 
-(defun encode-index-key (values types)
+(defun encode-index-key (values types &optional scratch)
   "Encode index column values so that byte-wise order matches SQL order for
 supported types. Null sorts before any non-null value; ints are sign-flipped.
 Bytea escapes zero octets and uses a zero terminator to preserve lexicographic
-order, including prefixes, in composite keys."
+order, including prefixes, in composite keys. SCRATCH may be a private octet vector from a
+closed scan. A singleton encoder can overwrite it even on fallback."
   (when (and (null (rest values)) (null (rest types)))
-    (let ((key (encode-single-index-component (first values) (first types))))
+    (let ((key (encode-single-index-component (first values) (first types) scratch)))
       (when key (return-from encode-index-key key))))
   ;; Reserve one small buffer for common fixed-width keys and their type tag.
   (let ((out (make-array 17 :adjustable t :fill-pointer 0
@@ -2321,7 +2698,7 @@ order, including prefixes, in composite keys."
                (loop for shift from (* 8 (1- bytes)) downto 0 by 8
                      do (push-byte (ldb (byte 8 shift) v))))
              (push-terminated-octets (bytes)
-               (cond ((position 0 bytes)
+               (cond ((zero-octet-position bytes)
                       (loop for byte across bytes
                             do (push-byte byte)
                                (when (zerop byte) (push-byte 255))))

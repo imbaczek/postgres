@@ -226,7 +226,7 @@ def check(base, root, source, target, readers, older):
 
     begin_readers(readers, current)
     control(base, root, f'(load "{base}/t/physical-row-replay-native.lisp")', server="source")
-    control(base, root, "(row-replay-test-legacy-next-page-batch)", server="source")
+    control(base, root, "(row-replay-test-uncertified-next-page-batch)", server="source")
     query(source, "INSERT INTO row_barriers VALUES (52)")
     anchor = running_snapshot_end(base, root)
     query(source, "INSERT INTO row_barriers VALUES (53)")
@@ -241,7 +241,7 @@ def check(base, root, source, target, readers, older):
     assert scalar(target, "SELECT count(*) FROM row_barriers WHERE id>=50") == 2
     query(source, "DELETE FROM row_barriers WHERE id>=50")
     applied(source, target)
-    print("physical-readers: unflagged legacy WAL defers without blocking later recovery PASS", flush=True)
+    print("physical-readers: uncertified pages defer without blocking later recovery PASS", flush=True)
 
     begin_readers(readers, current)
     query(source, "INSERT INTO row_barriers VALUES (3)")

@@ -37,7 +37,7 @@ This helper does not flush the new owner or provide an acceptance receipt."
         (dolist (reset resets)
           (wal-append-record +wal-record-relation-reset+ xid
                              (wal-encode-relation-reset (first reset) (second reset))))
-        (wal-primary-append-pages keys spool)
+        (wal-primary-append-pages keys spool :transaction-p t)
         (wal-primary-seal-page-spool spool)
         (wal-prepare-page-publication-under-lock publication xid resets split-p)
         (setf forced-p
@@ -267,8 +267,9 @@ WAL lock before publishing. Return true only if a batch was published."
                                  (push (list batch-start start end chunk fingerprints) receipts)))))
               (wal-primary-record-page-xids keys batch-start)
               (setf reuse-pool (unless (or source compress-p) *wal-maintenance-page-event-pool*))
-              (wal-primary-append-pages full spool source compress-p observer reuse-pool
-                                        (not (or compact split-p)))
+              (wal-primary-append-pages full spool :receipt-source source :compress-p compress-p
+                                                   :receipt-observer observer :reuse-pool reuse-pool
+                                                   :allow-certified-gaps-p (not (or compact split-p)))
               (when compact (wal-append-compact-maintenance-pages compact spool reuse-pool)))
             (wal-test-pause :after-maintenance-page-images :sync-output t)
             (if source
@@ -285,7 +286,7 @@ WAL lock before publishing. Return true only if a batch was published."
               (*wal-deferred-page-spool* (when *wal-deferred-heap-owner* spool))
               (*wal-maintenance-batched-page-spool* (when *wal-maintenance-page-write-scratch* spool)))
           (wal-drain-page-publications-through-under-lock publication :fault-on-first-write t)
-          (when events (wal-recycle-page-events reuse-pool events (cdr *wal-resident-page-preflights*))))
+          (when events (wal-recycle-page-events reuse-pool events :preflights (cdr *wal-resident-page-preflights*))))
         (when receipts
           (dolist (receipt (nreverse receipts))
             (apply *wal-maintenance-page-receipt-observer* receipt))))))

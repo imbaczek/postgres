@@ -353,7 +353,11 @@ callers needing a coherent view across publications must compare control images.
   (let ((len (file-length stream)))
     (floor len +blcksz+)))
 
-(defvar *port-positional-relation-io-p* nil)
+(defvar *port-positional-relation-io-p* nil
+  "Select positional relation writes. Relation reads always use positional I/O.")
+
+;; Keep the pinned buffer address unboxed at the foreign call.
+(declaim (inline %port-relation-pread %port-relation-pwrite))
 
 (sb-alien:define-alien-routine ("pread" %port-relation-pread) sb-alien:long
   (fd sb-alien:int) (buffer sb-alien:system-area-pointer)
@@ -363,13 +367,13 @@ callers needing a coherent view across publications must compare control images.
   (fd sb-alien:int) (buffer sb-alien:system-area-pointer)
   (length sb-alien:unsigned-long) (offset sb-alien:long))
 
-(defun port-transfer-relation-bytes (stream bytes size offset write-p)
-  "Transfer up to SIZE bytes at OFFSET without changing the relation descriptor position."
-  (let* ((fd (sb-sys:fd-stream-fd stream))
-         (buffer (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
-                     bytes
-                     (make-array size :element-type '(unsigned-byte 8))))
-         (done 0))
+(defun port-transfer-file-bytes (fd bytes size offset write-p)
+  "Transfer up to SIZE bytes at OFFSET without changing the descriptor position."
+  (unless (<= 0 size (length bytes)) (error "invalid positional I/O length ~d" size))
+  (let ((buffer (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
+                    bytes
+                    (make-array size :element-type '(unsigned-byte 8))))
+        (done 0))
     (when (and write-p (not (eq buffer bytes)))
       (replace buffer bytes :end2 size))
     (sb-sys:with-pinned-objects (buffer)
@@ -382,21 +386,21 @@ callers needing a coherent view across publications must compare control images.
                                                     (- size done) (+ offset done)))
               do (cond ((plusp count) (incf done count))
                        ((zerop count)
-                        (when write-p (error "short positional relation write"))
+                        (when write-p (error "short positional file write"))
                         (return))
                        (t
                         (let ((errno (sb-alien:get-errno)))
                           (unless (= errno sb-posix:eintr)
-                            (error "positional relation ~a failed at byte ~d (errno ~d)"
+                            (error "positional file ~a failed at byte ~d (errno ~d)"
                                    (if write-p "write" "read") (+ offset done) errno))))))))
     (when (and (not write-p) (not (eq buffer bytes)))
       (replace bytes buffer :end2 done))
     done))
 
 (sb-alien:define-alien-type port-relation-iovec
-  (sb-alien:struct port-relation-iovec
-    (base sb-alien:system-area-pointer)
-    (length sb-alien:unsigned-long)))
+    (sb-alien:struct port-relation-iovec
+                     (base sb-alien:system-area-pointer)
+                     (length sb-alien:unsigned-long)))
 
 (sb-alien:define-alien-routine ("pwritev" %port-relation-pwritev) sb-alien:long
   (fd sb-alien:int)
@@ -405,7 +409,7 @@ callers needing a coherent view across publications must compare control images.
   (offset sb-alien:long))
 
 (sb-alien:define-alien-type port-relation-iovec-array
-  (sb-alien:array port-relation-iovec 16))
+    (sb-alien:array port-relation-iovec 16))
 
 (defconstant +port-relation-write-vector-limit+
   (/ (sb-alien:alien-size port-relation-iovec-array :bytes)
@@ -421,38 +425,41 @@ callers needing a coherent view across publications must compare control images.
     (assert (<= 1 count +port-relation-write-vector-limit+))
     (sb-sys:with-pinned-objects (bytes)
       (sb-alien:with-alien ((entries port-relation-iovec-array))
-        (loop for offset in offsets
-              for index from 0
-              for entry = (sb-alien:deref entries index)
-              do (assert (<= 0 offset (+ offset +blcksz+) (length bytes)))
-                 (setf (sb-alien:slot entry 'base) (sb-sys:sap+ (sb-sys:vector-sap bytes) offset)
-                       (sb-alien:slot entry 'length) +blcksz+))
-        (loop while (< first count)
-              for transferred = (%port-relation-pwritev
-                                 fd (sb-alien:alien-sap (sb-alien:addr (sb-alien:deref entries first)))
-                                 (- count first) position)
-              do (cond ((plusp transferred)
-                        (incf position transferred)
-                        (loop while (plusp transferred)
-                              for entry = (sb-alien:deref entries first)
-                              for size = (sb-alien:slot entry 'length)
-                              do (if (>= transferred size)
-                                     (progn (decf transferred size) (incf first))
-                                     (setf (sb-alien:slot entry 'base)
-                                           (sb-sys:sap+ (sb-alien:slot entry 'base) transferred)
-                                           (sb-alien:slot entry 'length) (- size transferred)
-                                           transferred 0))))
-                       ((zerop transferred) (error "short vectored relation write"))
-                       (t (let ((errno (sb-alien:get-errno)))
-                            (unless (= errno sb-posix:eintr)
-                              (error "vectored relation write failed at byte ~d (errno ~d)"
-                                     position errno)))))))))
+        ;; Keep DEREF inside SLOT. Binding the alien struct as a loop variable
+        ;; makes SBCL allocate a wrapper per entry on both passes.
+        (macrolet ((field (index name)
+                     `(sb-alien:slot (sb-alien:deref entries ,index) ',name)))
+          (loop for offset in offsets
+                for index from 0
+                do (assert (<= 0 offset (+ offset +blcksz+) (length bytes)))
+                   (setf (field index base) (sb-sys:sap+ (sb-sys:vector-sap bytes) offset)
+                         (field index length) +blcksz+))
+          (loop with remaining = (* count +blcksz+)
+                for transferred = (%port-relation-pwritev
+                                   fd (sb-alien:alien-sap (sb-alien:addr (sb-alien:deref entries first)))
+                                   (- count first) position)
+                do (cond ((= transferred remaining) (return))
+                         ((plusp transferred)
+                          (decf remaining transferred)
+                          (incf position transferred)
+                          (loop while (plusp transferred)
+                                for size = (field first length)
+                                do (if (>= transferred size)
+                                       (progn (decf transferred size) (incf first))
+                                       (setf (field first base) (sb-sys:sap+ (field first base) transferred)
+                                             (field first length) (- size transferred)
+                                             transferred 0))))
+                         ((zerop transferred) (error "short vectored relation write"))
+                         (t (let ((errno (sb-alien:get-errno)))
+                              (unless (= errno sb-posix:eintr)
+                                (error "vectored relation write failed at byte ~d (errno ~d)"
+                                       position errno))))))))))
   (values))
 
 (defun port-write-relation-span (stream block bytes size)
   "Write SIZE bytes starting at BLOCK, preserving the selected I/O mode."
   (if *port-positional-relation-io-p*
-      (port-transfer-relation-bytes stream bytes size (* block +blcksz+) t)
+      (port-transfer-file-bytes (sb-sys:fd-stream-fd stream) bytes size (* block +blcksz+) t)
       (progn
         (unless (file-position stream (* block +blcksz+))
           (error "could not position relation for writing"))
@@ -461,13 +468,9 @@ callers needing a coherent view across publications must compare control images.
   (values))
 
 (defun port-read-relation-span (stream block bytes size)
-  "Read up to SIZE bytes starting at BLOCK and return the actual byte count."
-  (if *port-positional-relation-io-p*
-      (port-transfer-relation-bytes stream bytes size (* block +blcksz+) nil)
-      (progn
-        (unless (file-position stream (* block +blcksz+))
-          (error "could not position relation for reading"))
-        (read-sequence bytes stream :end size))))
+  "Read up to SIZE bytes at BLOCK without changing STREAM's position.
+Relation writers finish buffered output before releasing the storage lock."
+  (port-transfer-file-bytes (sb-sys:fd-stream-fd stream) bytes size (* block +blcksz+) nil))
 
 (defun read-page (stream block &optional scratch)
   "Read BLOCK into SCRATCH or a fresh page. Return NIL on a short read."
@@ -486,16 +489,12 @@ callers needing a coherent view across publications must compare control images.
   (sb-posix:fsync (sb-sys:fd-stream-fd stream)))
 
 (defun fsync-directory (dir)
-  "Fsync DIR so that a rename inside it survives a crash."
-  (let* ((name (namestring dir))
-         (trimmed (if (and (> (length name) 1)
-                           (char= (char name (1- (length name))) #\/))
-                      (subseq name 0 (1- (length name)))
-                      name))
-         (fd (port-open-file trimmed sb-posix:o-rdonly 0 :inherit)))
-    (unwind-protect
-         (sb-posix:fsync fd)
-      (sb-posix:close fd))))
+  "Sync DIR after a rename. Keep the descriptor owned across interrupts."
+  (sb-sys:without-interrupts
+    (let ((fd (port-open-file (namestring dir) (logior sb-posix:o-rdonly sb-posix:o-directory))))
+      (unwind-protect
+           (sb-sys:with-local-interrupts (sb-posix:fsync fd))
+        (sb-posix:close fd)))))
 
 ;; Optional limits are enforced during readdir, counting entries and encoded
 ;; UTF-8 name bytes.  NIL imposes no limit; cleanup closes the
@@ -656,47 +655,87 @@ The caller excludes concurrent changes; the reader validates selected entries."
            (error "unknown logical failpoint action ~s" action))))))
   (values))
 
-(defun atomic-replace-slot-failpoint (point target-path)
-  (when (equal (pathname-type target-path) "slot")
-    (logical-test-failpoint point target-path)))
+(defun open-atomic-image-file (temporary-path mode synchronous-write-p)
+  "Create a fresh staging inode. The caller serializes use of this name.
+A crash can leave a regular file behind. Unlink it before retrying so a stale
+link cannot redirect a write to the file being replaced."
+  (let ((name (namestring temporary-path)))
+    (flet ((create ()
+             (port-open-file name (logior sb-posix:o-wronly sb-posix:o-creat
+                                          sb-posix:o-excl sb-posix:o-nofollow
+                                          (if synchronous-write-p sb-posix:o-sync 0))
+                             (or mode #o666))))
+      (handler-case (create)
+        (sb-posix:syscall-error (condition)
+          (cond
+            ((= sb-posix:enoent (sb-posix:syscall-errno condition))
+             (ensure-directories-exist temporary-path))
+            ((= sb-posix:eexist (sb-posix:syscall-errno condition))
+             (unless (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:lstat name)))
+               (error condition))
+             (sb-posix:unlink name))
+            (t (error condition)))
+          (create))))))
 
-(defun atomic-replace-file (target-path temporary-path directory write-function
+(defun atomic-replace-file (target-path temporary-path directory contents
                             &key (element-type 'character) mode
-                              (fsync-function #'sb-posix:fsync)
-                              (fsync-stream-function
-                               (lambda (stream)
-                                 (funcall fsync-function (sb-sys:fd-stream-fd stream))))
-                              (rename-function #'sb-posix:rename)
+                              (fsync-function #'sb-posix:fsync fsync-function-supplied-p) fsync-stream-function
+                              (rename-function #'sb-posix:rename) before-rename after-rename
                               (fsync-directory-function #'fsync-directory))
-  "Write and sync TEMPORARY-PATH before atomically replacing TARGET-PATH."
-  (ensure-directories-exist target-path)
-  (unwind-protect
-       (progn
-         (with-open-file (stream temporary-path
-                                 :direction :output
-                                 :if-exists :supersede
-                                 :if-does-not-exist :create
-                                 :element-type element-type)
-           (when mode (sb-posix:fchmod (sb-sys:fd-stream-fd stream) mode))
-           (atomic-replace-slot-failpoint :slot-file-before-write target-path)
-           (funcall write-function stream)
-           (finish-output stream)
-           (atomic-replace-slot-failpoint :slot-file-after-write target-path)
-           (atomic-replace-slot-failpoint :slot-file-before-fsync target-path)
-           (funcall fsync-stream-function stream)
-           (atomic-replace-slot-failpoint :slot-file-after-fsync target-path))
-         (atomic-replace-slot-failpoint :slot-file-before-rename target-path)
-         (funcall rename-function (namestring temporary-path)
-                  (namestring target-path))
-         (atomic-replace-slot-failpoint :slot-file-after-rename target-path)
-         (atomic-replace-slot-failpoint
-          :slot-file-before-directory-fsync target-path)
-         (funcall fsync-directory-function directory)
-         ;; This runs before WAL publishes the candidate restart/confirmed LSN
-         ;; in memory, matching ReplicationSlotPersist's file-before-horizon order.
-         (atomic-replace-slot-failpoint
-          :slot-file-after-directory-fsync-before-memory-publication target-path))
-    (ignore-errors (delete-file temporary-path)))
+  "Write and sync TEMPORARY-PATH before atomically replacing TARGET-PATH.
+CONTENTS is a stream writer or a complete byte vector. The latter can go
+straight to the descriptor. RENAME-FUNCTION must return on success.
+Sync DIRECTORY after rename to make the new name durable."
+  (when (and (vectorp contents) fsync-stream-function)
+    (error "byte images require descriptor sync"))
+  (let* ((owned nil)
+         (slot-file-p (equal (pathname-type target-path) "slot"))
+         (synchronous-write-p
+           ;; One block is the measured cutoff for synchronous writes. The
+           ;; transfer handles partial writes. Slot failpoints and explicit
+           ;; sync callbacks retain their separate sync boundary.
+           (and (vectorp contents) (<= 1 (length contents) +blcksz+)
+                (not fsync-function-supplied-p) (not slot-file-p))))
+    (flet ((slot-failpoint (point)
+             (when slot-file-p (logical-test-failpoint point target-path))))
+      (sb-sys:without-interrupts
+        (unwind-protect
+             (progn
+               (let ((fd nil) (stream nil) (synced nil))
+                 (unwind-protect
+                      (progn
+                        (setf fd (open-atomic-image-file temporary-path mode synchronous-write-p)
+                              owned t)
+                        (unless (vectorp contents)
+                          (setf stream (sb-sys:make-fd-stream fd :output t :element-type element-type)))
+                        (sb-sys:with-local-interrupts
+                          (when mode (sb-posix:fchmod fd mode))
+                          (slot-failpoint :slot-file-before-write)
+                          (if stream
+                              (progn (funcall contents stream) (finish-output stream))
+                              (port-transfer-file-bytes fd contents (length contents) 0 t))
+                          (slot-failpoint :slot-file-after-write)
+                          (slot-failpoint :slot-file-before-fsync)
+                          (cond (fsync-stream-function (funcall fsync-stream-function stream))
+                                ((not synchronous-write-p) (funcall fsync-function fd)))
+                          (setf synced t)
+                          (slot-failpoint :slot-file-after-fsync)))
+                   (cond (stream (close stream :abort (not synced)))
+                         (fd (sb-posix:close fd)))))
+               (sb-sys:with-local-interrupts
+                 (slot-failpoint :slot-file-before-rename)
+                 (when before-rename (funcall before-rename)))
+               ;; A successful rename consumes the temporary name. Retire it
+               ;; before a pending interrupt can unwind through cleanup.
+               (funcall rename-function (namestring temporary-path) (namestring target-path))
+               (setf owned nil)
+               (sb-sys:with-local-interrupts
+                 (when after-rename (funcall after-rename))
+                 (slot-failpoint :slot-file-after-rename)
+                 (slot-failpoint :slot-file-before-directory-fsync)
+                 (funcall fsync-directory-function directory)
+                 (slot-failpoint :slot-file-after-directory-fsync-before-memory-publication)))
+          (when owned (ignore-errors (delete-file temporary-path)))))))
   (values))
 
 (defmacro with-atomic-output ((stream target-path temporary-path directory

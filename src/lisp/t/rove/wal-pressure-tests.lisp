@@ -10,14 +10,14 @@
          (xids (append '(0 1) (loop for xid from 3 below (+ 3 contributors) collect xid)))
          (keys nil)
          (size (+ 12 +blcksz+ 4 (* 8 contributors)))
-         (per-record (min +wal-max-page-images-per-record+
+         (per-record (min +wal-transaction-images-per-record+
                           (floor (- +wal-segment-size+ +wal-header-size+ 4) size)))
          (records (ceiling pages per-record)))
     (dotimes (block pages)
       (let ((key (list 7310 :main block)))
         (push key keys)
         (setf (gethash key *wal-page-cache*)
-              (make-wal-dirty-reference :page (unless (evenp block) #()))
+              (make-wal-dirty-reference :backing (if (evenp block) block #()))
               (gethash key *wal-page-cache-xids*) xids)))
     (sb-thread:with-mutex (*wal-lock*)
       (let ((ticket (wal-project-publication-pressure (nreverse keys) nil)))
@@ -35,7 +35,7 @@
   (wal-pressure-projection-result pages contributors))
 
 (rove:deftest wal-pressure-projection-matches-chunk-and-segment-boundaries
-    (dolist (case '((0 0) (1 0) (512 2) (513 2) (500 4096)))
+    (dolist (case '((0 0) (1 0) (15 2) (16 2) (17 2) (64 2) (65 2) (512 2) (513 2) (500 4096)))
       (rove:ok (apply #'wal-pressure-projection-result case)))
   (unit-check-property 'projected-page-spool-has-independent-format-cost))
 
@@ -134,7 +134,38 @@
                      (rove:ok (zerop (getf cost :open-streams)))))))
            (setf (symbol-function 'uiop:delete-directory-tree) delete-tree))))))
 
-(rove:deftest wal-pressure-projection-agrees-with-a-real-two-record-spool
+(rove:deftest wal-transaction-spills-only-records-over-budget
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((pages (1+ (* 2 +wal-transaction-images-per-record+)))
+              (*wal-dirty-resident-limit-pages* (* 2 pages))
+              (*logical-capture-memory-bytes* (* pages +blcksz+))
+              (*wal-row-page-write-p* t))
+         (dotimes (block pages)
+           (let ((page (page-init (make-page))))
+             (setf (aref page 100) (1+ block))
+             (wal-buffer-write 7310 block page)))
+         (sb-thread:with-mutex (*wal-lock*)
+           (let* ((keys (wal-primary-page-keys))
+                  (projection (wal-project-publication-pressure keys nil))
+                  (owner (wal-admit-transaction-under-lock 44 nil))
+                  (spool (wal-page-publication-spool owner))
+                  (stream (logical-spool-stream spool))
+                  (resident (reduce #'+ (logical-spool-events spool) :key #'length)))
+             (rove:ok (= 3 (logical-spool-count spool)))
+             (rove:ok (= 2 (length (logical-spool-events spool))))
+             (rove:ok (<= resident *logical-capture-memory-bytes*))
+             (rove:ok (= (file-length stream) (+ 8 (- (logical-spool-bytes spool) resident))))
+             (rove:ok (= (file-length stream) (getf (wal-publication-pressure-footprint) :temporary-bytes)))
+             (rove:ok (equal (wal-pressure-ticket-footprint projection)
+                             (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner))))
+             (wal-settle-page-publications-under-lock)
+             (rove:ok (logical-spool-closed-p spool))
+             (rove:ok (zerop (getf (wal-publication-pressure-footprint) :temporary-bytes)))))
+         (rove:ok (loop for block below pages
+                        always (= (1+ block) (aref (smgr-read 7310 block) 100))))))))
+
+(rove:deftest wal-pressure-projection-agrees-with-a-real-multirecord-spool
     (call-with-queued-clog-test
      (lambda ()
        (let ((projection nil) (owner nil) (forced nil))
@@ -149,7 +180,7 @@
              (declare (ignore end))
              (setf owner publication forced force-flush-p))
            (rove:ok (not forced))
-           (rove:ok (= 2 (logical-spool-count (wal-page-publication-spool owner))))
+           (rove:ok (= (ceiling 513 +wal-transaction-images-per-record+) (logical-spool-count (wal-page-publication-spool owner))))
            (rove:ok (equal (wal-pressure-ticket-footprint projection)
                            (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner))))
            (rove:ok (= 513 (getf (wal-publication-pressure-footprint) :scratch-disk-references)))
@@ -196,9 +227,9 @@
          (unwind-protect
               (progn
                 (setf (symbol-function 'wal-primary-append-pages)
-                      (lambda (keys spool)
+                      (lambda (keys spool &rest options)
                         (setf *logical-capture-memory-bytes* 0)
-                        (funcall append keys spool))
+                        (apply append keys spool options))
                       (symbol-function 'wal-flush-core)
                       (lambda () (incf calls) (funcall flush)))
                 (sb-thread:with-mutex (*wal-lock*)

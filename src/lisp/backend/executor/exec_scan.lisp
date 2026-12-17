@@ -105,21 +105,26 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
                    targets))
           environment)))
 
-(defun combine-select-join-environment (left right join)
-  (if (getf join :reordered)
-      (let* ((offset (getf join :right-offset))
-             (environment (copy-seq left)))
-        (replace environment right :start1 offset)
-        environment)
-      (concatenate 'vector left right)))
+(defun combine-select-join-environment (left right offset &optional scratch)
+  "Fill a reordered row at OFFSET or append the two inputs in plan order."
+  (if (and (simple-vector-p left) (simple-vector-p right))
+      (let* ((split (or offset (length left)))
+             (width (if offset (length left) (+ split (length right))))
+             (row (if (and (simple-vector-p scratch) (= (length scratch) width))
+                      scratch (make-array width))))
+        (replace row left)
+        (replace row right :start1 split))
+      (if offset
+          (replace (copy-seq left) right :start1 offset)
+          (concatenate 'vector left right))))
 
-(defun combine-select-join-origins (left left-origins right right-origins join)
+(defun combine-select-join-origins (left left-origins right right-origins offset)
   "Combine origin slots using the same layout as the corresponding join values."
   (when (or left-origins right-origins)
     (combine-select-join-environment
      (or left-origins (make-array (length left) :initial-element nil))
      (or right-origins (make-array (length right) :initial-element nil))
-     join)))
+     offset)))
 
 (defun null-extend-select-join-row (row origins null-row null-first-p capture-p)
   "Pad an unmatched join row and its optional origin vector on the missing side."
@@ -131,24 +136,46 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
       (replace padded-origins origins :start1 (if null-first-p (length null-row) 0)))
     (values values padded-origins)))
 
-(defun qualify-select-join-pair (join qual left right left-origins right-origins
-                                 left-presence right-presence capture-p presence-cache
-                                 &optional qual-proven-p)
-  "Return a matching joined row with its origins and source presence."
-  (let* ((joined (combine-select-join-environment left right join))
-         (origins (and capture-p (combine-select-join-origins left left-origins right right-origins join)))
-         (presence (cached-query-row-presence left-presence right-presence presence-cache))
-         (*query-row-origins* origins)
-         (*query-row-presence* presence))
-    (when (or qual-proven-p
-              (let ((prefix (getf join :qual-prefix-width)))
-                (if prefix
-                    (let ((*query-row-origins*
-                            (and origins (concatenate 'vector (make-array prefix :initial-element nil) origins))))
-                      (true-p (eval-expr qual (concatenate 'vector (make-array prefix :initial-element +null+)
-                                                           joined))))
-                    (true-p (eval-expr qual joined)))))
-      (values joined origins presence))))
+(defun bind-integer-row-comparison (expression)
+  "Prepare a checked row predicate for a join or filter. SQL NULL rejects the row."
+  (when (and (consp expression) (eq (first expression) :binop)
+             (eq (expr-type expression) :bool)
+             (simple-routine-expression-p expression t t))
+    (let ((evaluate (make-simple-routine-expression-evaluator expression :row)))
+      (lambda (row) (true-p (funcall evaluate row))))))
+
+(defun bind-select-join-pair (join &optional reuse-row-p)
+  "Bind the row layout and qualification once per nested or lateral join.
+REUSE-ROW-P permits a scalar consumer to borrow the current row until its next pull.
+Only simple predicates may inspect a reused row. Return the replay mode as a second value."
+  (let* ((qual (getf join :qual))
+         (offset (and (getf join :reordered) (getf join :right-offset)))
+         (prefix (getf join :qual-prefix-width))
+         (unconditional-p (and (consp qual) (eq (first qual) :bool) (eq (second qual) t)))
+         (test (and (not prefix) (bind-integer-row-comparison qual)))
+         (reuse (and reuse-row-p (or unconditional-p test)))
+         (scratch nil)
+         (presence-cache (list nil)))
+    (values
+     (lambda (left right left-origins right-origins left-presence right-presence &optional proven-p)
+       (let* ((joined (combine-select-join-environment left right offset scratch))
+              (origins (and *datum-origin-capture*
+                            (combine-select-join-origins left left-origins right right-origins offset)))
+              (presence (cached-query-row-presence left-presence right-presence presence-cache)))
+         (when reuse (setf scratch joined))
+         (when (or unconditional-p proven-p
+                   (if test
+                       (funcall test joined)
+                       (let ((*query-row-origins* origins)
+                             (*query-row-presence* presence))
+                         (if prefix
+                             (let ((*query-row-origins*
+                                     (and origins (concatenate 'vector (make-array prefix :initial-element nil) origins))))
+                               (true-p (eval-expr qual (concatenate 'vector (make-array prefix :initial-element +null+)
+                                                                    joined))))
+                             (true-p (eval-expr qual joined))))))
+           (values joined origins presence))))
+     (if reuse :read-only :copy-slots))))
 
 (defun nested-loop-spool-memory (track-right-p)
   "Reserve half the work memory for right-row matches when the join needs them."

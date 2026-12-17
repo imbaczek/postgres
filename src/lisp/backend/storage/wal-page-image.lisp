@@ -516,6 +516,107 @@ The second return value is reusable scratch whose contents are unspecified."
   "Decode or validate a record from START. Return reusable decompression scratch separately."
   (wal-read-page-image-record payload lsn start (if validate-only-p :validate :decode) scratch))
 
+(defun wal-page-gap-zero-p (page lower upper)
+  "Check a resident gap in bulk before stamping the corresponding encoded bytes."
+  #-linux
+  (declare (ignore page lower upper))
+  #-linux nil
+  #+linux
+  (let ((zeros (load-time-value (make-array +blcksz+ :element-type '(unsigned-byte 8)
+                                                     :initial-element 0) t)))
+    (sb-sys:with-pinned-objects (page zeros)
+      (zerop (sb-alien:alien-funcall
+              (sb-alien:extern-alien "memcmp"
+                                     (function sb-alien:int sb-alien:system-area-pointer
+                                               sb-alien:system-area-pointer sb-alien:size-t))
+              (sb-sys:sap+ (sb-sys:vector-sap page) lower)
+              (sb-sys:vector-sap zeros) (- upper lower))))))
+
+(defconstant +wal-leaf-redo-header-size+ 30
+  "Batch and record addresses, reconstructed page CRC32C and start of the shared suffix.")
+
+(defun wal-leaf-redo-layout (bytes start cut)
+  "Return the compact length and page bounds using only the fixed page header.
+CUT is the first tuple byte of the retained full image. Plain inserts
+extend the tuple area downwards and leave the old suffix unchanged."
+  (unless (<= 0 start (+ start +size-of-page-header+) (length bytes))
+    (error "truncated WAL leaf header"))
+  (let* ((lower (page-u16 bytes (+ start +pd-lower-off+)))
+         (upper (page-u16 bytes (+ start +pd-upper-off+)))
+         (size (+ +wal-leaf-redo-header-size+ lower (- cut upper))))
+    (when (and (= (aref bytes (+ start +pd-flags-off+)) +btree-page-leaf+)
+               (btree-leaf-bounds-p lower upper (page-u16 bytes (+ start +pd-special-off+)))
+               (< upper cut +blcksz+)
+               (< size +blcksz+))
+      (values size lower upper))))
+
+(defun wal-encode-leaf-redo (payload offset page start batch-start anchor-start anchor-end cut suffix-crc)
+  "Write a stamped leaf delta to caller storage and return the next offset.
+The caller certifies an insert-only path to a completed full image in
+retained WAL. Compare its suffix CRC without rereading the image. Return
+NIL without writing when the page requires a full image instead."
+  (declare (type (simple-array (unsigned-byte 8) (*)) payload page))
+  (unless (and (not (eq payload page)) (<= 0 start (+ start +blcksz+) (length page)))
+    (error "invalid WAL leaf source buffer"))
+  (multiple-value-bind (size lower upper) (wal-leaf-redo-layout page start cut)
+    (when (and size (<= 0 batch-start)
+               (< batch-start anchor-start anchor-end (page-u64 page start))
+               #+linux (wal-page-gap-zero-p page (+ start lower) (+ start upper))
+               #-linux (loop for i from (+ start lower) below (+ start upper) always (zerop (aref page i)))
+               (= suffix-crc (wal-crc32 page (+ start cut) (+ start +blcksz+))))
+      (let ((body (+ offset +wal-leaf-redo-header-size+))
+            (end (+ offset size)))
+        (unless (<= 0 offset end (length payload))
+          (error "short WAL leaf output buffer"))
+        (wal-set-u64 payload offset batch-start)
+        (wal-set-u64 payload (+ offset 8) anchor-start)
+        (wal-set-u64 payload (+ offset 16) anchor-end)
+        (wal-set-u32 payload (+ offset 24) (wal-crc32 page start (+ start +blcksz+)))
+        (page-set-u16 payload (+ offset 28) cut)
+        (replace payload page :start1 body :start2 start :end2 (+ start lower))
+        (replace payload page :start1 (+ body lower) :start2 (+ start upper) :end2 (+ start cut))
+        end))))
+
+(defun wal-reconstruct-leaf-page (reader node block lsn payload start end destination)
+  "Rebuild one stamped leaf from a bounded delta and an authorized full image.
+READER must enforce batch completion, lineage and retention in its WAL
+scope. Only return the private destination after verifying the full page."
+  (declare (type (simple-array (unsigned-byte 8) (*)) payload destination))
+  (let ((body (+ start +wal-leaf-redo-header-size+)))
+    (unless (and (not (eq destination payload)) (= (length destination) +blcksz+)
+                 (<= 0 start (+ body +size-of-page-header+) end (length payload)))
+      (error "invalid WAL leaf redo buffers"))
+    (let ((batch-start (wal-u64 payload start))
+          (anchor-start (wal-u64 payload (+ start 8)))
+          (anchor-end (wal-u64 payload (+ start 16)))
+          (crc (wal-u32 payload (+ start 24)))
+          (cut (page-u16 payload (+ start 28))))
+      (multiple-value-bind (size lower upper) (wal-leaf-redo-layout payload body cut)
+        (unless (and size (= size (- end start))
+                     (< batch-start anchor-start anchor-end lsn)
+                     (= lsn (page-u64 payload body)))
+          (error "invalid WAL leaf redo header"))
+        (let* ((image (funcall reader batch-start anchor-start anchor-end node :main block))
+               (source (when image (wal-page-image-page image))))
+          (unless (and source (not (eq source destination))
+                       (= node (wal-page-image-relfilenode image))
+                       (= block (wal-page-image-block image))
+                       (eq :main (wal-page-image-fork image))
+                       (= (length source) +blcksz+)
+                       (= (aref source +pd-flags-off+) +btree-page-leaf+)
+                       (btree-leaf-bounds-p (page-lower source) cut (page-u16 source +pd-special-off+))
+                       (= (page-upper source) cut) (< (page-lower source) lower)
+                       (= (page-u64 source +pd-lsn-off+) anchor-end)
+                       (wal-verify-page source node block))
+            (error "invalid WAL leaf predecessor"))
+          (replace destination payload :start2 body :end1 lower)
+          (fill destination 0 :start lower :end upper)
+          (replace destination payload :start1 upper :start2 (+ body lower) :end2 end)
+          (replace destination source :start1 cut :start2 cut)
+          (unless (and (= crc (wal-crc32 destination)) (wal-verify-page destination node block))
+            (error "WAL leaf reconstruction mismatch"))
+          destination)))))
+
 (defun wal-vacuum-tuple-bounds-p (page offset size)
   (and (>= size +size-of-heap-tuple-header+)
        (<= (page-upper page) offset (+ offset size) +blcksz+)))

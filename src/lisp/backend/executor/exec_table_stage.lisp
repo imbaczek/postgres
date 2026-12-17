@@ -413,23 +413,61 @@
                   (mapcar #'index-build-routine-bindings indexes)))))))
 
 (defun copy-column-type-rewrite-rows (source target attnum expression)
-  "Convert visible rows into the transaction's replacement heap and TOAST."
+  "Convert visible rows in scan order and batch writes to the private heap.
+Only formed tuples survive the scan callback. TOAST writes and constraint
+checks still happen for each row before evaluating the next expression."
   (let* ((columns (pg-class-columns target))
+         (width (length columns))
+         (layout (cons (make-array width) (make-array width)))
          (toast (pg-class-toast target))
+         (toast-locks (when toast (list (pg-toast-index-relfilenode toast))))
+         (materialize-p (some (lambda (column)
+                                (or (pg-column-dropped-p column)
+                                    (heap-varlena-type-p (pg-column-type column))))
+                              (pg-class-columns source)))
+         (varlena-p (some (lambda (column) (heap-varlena-type-p (pg-column-type column))) columns))
+         (fixed-layout (unless varlena-p
+                         (multiple-value-list (heap-tuple-layout (make-array width :initial-element 0) columns))))
          (xid (backend-xid *backend*))
          (cid (backend-command-id *backend*))
-         (protection (statement-protection-snapshot)))
+         (protection (statement-protection-snapshot))
+         (pending nil)
+         (workspace (make-array 256 :initial-element nil))
+         (batch-bytes 0)
+         (compaction-scratch (list nil))
+         (count 0))
     (note-backend-command-id-used)
-    (do-table-tuples (tuple source)
-      (let ((values (htup-values (materialize-select-tuple source tuple protection))))
-        (setf (aref values (1- attnum)) (eval-subquery-assignment expression values))
-        (check-not-null values columns)
-        (check-table-constraints target values)
-        (with-btree-relation-locks ((when toast (list (pg-toast-index-relfilenode toast))))
-          (with-write-lock
-            (heapam-insert
-             (pg-class-relfilenode target) columns
-             (toast-externalize-tuple-unlocked toast values columns xid cid) xid cid)))))))
+    (flet ((flush-batch ()
+             (when pending
+               (with-write-lock
+                 (heapam-insert-formed-tuples (pg-class-relfilenode target)
+                                              (nreverse pending) xid
+                                              :return-tids-p nil :maintenance-p nil
+                                              :compaction-scratch-cell compaction-scratch))
+               (setf pending nil count 0 batch-bytes 0))))
+      (heapam-scan
+       (pg-class-relfilenode source) (pg-class-columns source) *current-snapshot*
+       (lambda (values)
+         (check-for-interrupts)
+         (when materialize-p (materialize-select-row source values protection nil))
+         (setf (aref values (1- attnum)) (eval-subquery-assignment expression values))
+         (check-not-null values columns)
+         (check-table-constraints target values)
+         (when varlena-p
+           (with-btree-relation-locks (toast-locks)
+             (with-write-lock
+               (setf values (toast-externalize-tuple-unlocked toast values columns xid cid)))))
+         (let ((bytes (form-heap-tuple values columns xid 0 cid 0 0 nil layout (aref workspace count) nil fixed-layout)))
+           (when (> (heap-insert-space bytes)
+                    (- +blcksz+ +size-of-page-header+))
+             (ereport "54000" "row is too large for a heap page"))
+           (setf (aref workspace count) bytes)
+           (incf batch-bytes (length bytes))
+           (push bytes pending))
+         (when (or (= (incf count) (length workspace)) (>= batch-bytes 65536))
+           (flush-batch)))
+       :row-buffer (make-array width))
+      (flush-batch))))
 
 (defun exec-stage-column-type-rewrite (stream ast)
   "Drain users of the old storage and publish the replacement via catalog WAL."
@@ -639,10 +677,11 @@
         (unless (staged-relation-name-in-use-p transaction name)
           (admit-staged-catalog-change transaction)
           (setf index
-                (reserve-index-definition-identity
+                (assign-index-definition-identity
                  (or definition
                      (make-index-object nil name table attnums :unique unique
-                                                               :nulls-not-distinct (getf ast :nulls-not-distinct))))
+                                                               :nulls-not-distinct (getf ast :nulls-not-distinct)))
+                 (allocate-oid))
                 routine-bindings (index-build-routine-bindings index)))))
     (cond (index
            (let ((*current-snapshot* (refresh-statement-snapshot)))
@@ -682,7 +721,7 @@
       (loop for (name . index) in entries
             when index
               do (refresh-index-ddl-target name index)
-                 (when (pg-index-constraint-owned-p index)
+                 (when (pg-index-constraint-p index)
                    (ereport "2BP01" "cannot drop index ~s because a table constraint requires it" name))
                  (let ((table (find-table-by-oid (pg-index-table-oid index))))
                    (reject-logical-transaction-ddl-private-table (pg-class-name table))

@@ -1254,33 +1254,28 @@
             (symbol-function 'send-ready-for-query) original-send-ready)
       (test-reset-live-operation-admission))))
 
-(defun test-query-token-cleans-up-after-publication-error ()
+(defun test-query-generation-cleans-up-after-publication-error ()
   (let* ((backend (make-backend))
-         (token-published nil)
+         (generation-published nil)
          (original-begin (symbol-function 'begin-backend-query-execution)))
     (unwind-protect
-         (let ((*backend* backend)
-               (*live-operation-backend-query-tokens*
-                 (make-hash-table :test #'eq)))
+         (let ((*backend* backend))
            (test-reset-live-operation-admission)
            (setf (symbol-function 'begin-backend-query-execution)
                  (lambda (target)
                    (funcall original-begin target)
-                   (setf token-published
-                         (not (null (gethash target
-                                             *live-operation-backend-query-tokens*))))
-                   (error "injected interrupt after query token publication")))
+                   (setf generation-published
+                         (eql 1 (backend-active-query-generation target)))
+                   (error "injected interrupt after query generation publication")))
            (check (handler-case
                       (progn
                         (handle-simple-query nil (test-query-message "SELECT 1"))
                         nil)
                     (error () t))
-                  "query setup error propagates after token publication")
-           (check token-published
-                  "query setup published its token before the injected error")
-           (check (and (not (backend-executing backend))
-                       (not (gethash backend
-                                     *live-operation-backend-query-tokens*)))
+                  "query setup error propagates after generation publication")
+           (check generation-published
+                  "query setup published its generation before the injected error")
+           (check (not (backend-executing backend))
                   "the installed unwind cleanup removes a partially published query"))
       (setf (symbol-function 'begin-backend-query-execution) original-begin)
       (test-reset-live-operation-admission))))

@@ -4,8 +4,6 @@
 
 (defun test-idle-backend-teardown-enters-captured-cleanup ()
   (let* ((backend (make-backend :pid #x7ffffffe))
-         (*live-operation-backend-query-tokens*
-           (make-hash-table :test #'eq))
          (original-close (symbol-function 'close-connection))
          (original-finished (symbol-function 'connection-finished))
          (original-unregister (symbol-function 'unregister-backend))
@@ -14,10 +12,8 @@
          (finished-count 0))
     (unwind-protect
          (progn
-           (setf (backend-executing backend) t
-                 (backend-cancel-pending backend) t
-                 (gethash backend *live-operation-backend-query-tokens*)
-                 (cons nil nil)
+           (begin-backend-query-execution backend)
+           (setf (backend-cancel-pending backend) t
                  (symbol-function 'close-connection)
                  (lambda (sock stream)
                    (declare (ignore sock stream))
@@ -57,9 +53,7 @@
            (check (eq cleanup-backend backend)
                   "outer teardown binds the captured backend for admission")
            (check (and (not (backend-executing backend))
-                       (not (backend-cancel-pending backend))
-                       (not (gethash backend
-                                     *live-operation-backend-query-tokens*)))
+                       (not (backend-cancel-pending backend)))
                   "captured teardown clears the backend's query state")
            (check (= finished-count 1)
                   "connection accounting runs once after unregister interruption"))

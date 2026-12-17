@@ -14,10 +14,10 @@
           (gethash "upsert_fixture" (database-tables database)) table
           (gethash "upsert_fixture_pkey" (database-indexes database))
           (make-pg-index :name "upsert_fixture_pkey" :oid 101 :table-oid 100 :relfilenode 101
-                         :columns '(1) :unique-p t :primary-p t :valid-p t)
+                         :columns '(1) :unique-p t :primary-p t :constraint-p t :constraint-oid 103 :valid-p t)
           (gethash "upsert_fixture_value_key" (database-indexes database))
           (make-pg-index :name "upsert_fixture_value_key" :oid 102 :table-oid 100 :relfilenode 102
-                         :columns '(2) :unique-p t :constraint-p t :valid-p t))
+                         :columns '(2) :unique-p t :constraint-p t :constraint-oid 104 :valid-p t))
     (funcall function table)))
 
 (rove:deftest on-conflict-arbiter-inference

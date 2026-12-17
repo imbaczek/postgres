@@ -336,7 +336,7 @@ def resource_cleanup(port, base, root, pid):
         # A second portal must share the backend quota with the retained first.
         usage = control(base, socket,
                         f'(let* ((b (pg::lookup-backend {peer.backend_pid})) '
-                        '(q (gethash b pg::*backend-query-temp-quotas*))) '
+                        '(q (pg::backend-temp-quota b))) '
                         '(format t "USED=~d~%" (pg::query-temp-quota-used-bytes q)))')
         used = int(re.search(r'USED=(\d+)', usage)[1])
         assert used > 0, usage

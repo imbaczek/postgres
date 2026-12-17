@@ -15,7 +15,7 @@
            (first (wal-encode-record +wal-record-batch-start+ 0 0 #()))
            (end (length first))
            (*wal-durable-lsn* end)
-           (second (wal-encode-record +wal-record-commit+ 88 end #())))
+           (second (wal-encode-record +wal-record-commit+ 88 end (wal-encode-commit-timestamp 0))))
       (setf (gethash "scan" *wal-replication-slots*) slot)
       (ensure-directories-exist (wal-segment-path 0))
       (unwind-protect
@@ -47,7 +47,7 @@
                                             :consistent-lsn 0 :confirmed-flush-lsn 0 :active-owner owner))
            (first (wal-encode-record +wal-record-batch-start+ 0 0 #()))
            (end (length first)) (*wal-durable-lsn* end)
-           (next (wal-encode-record +wal-record-commit+ 88 end #()))
+           (next (wal-encode-record +wal-record-commit+ 88 end (wal-encode-commit-timestamp 0)))
            (path (wal-segment-path 0)) (lock *wal-lock*)
            (original (symbol-function 'wal-decode-record)) (acquired nil) (thread nil))
       (setf (gethash "scan" *wal-replication-slots*) slot)
@@ -153,7 +153,7 @@
            (first (wal-encode-record +wal-record-batch-start+ 0 0
                                      (make-array (- +wal-segment-size+ +wal-header-size+ 8)
                                                  :element-type '(unsigned-byte 8) :initial-element 0)))
-           (second (wal-encode-record +wal-record-commit+ 88 +wal-segment-size+ #()))
+           (second (wal-encode-record +wal-record-commit+ 88 +wal-segment-size+ (wal-encode-commit-timestamp 0)))
            (*wal-durable-lsn* (+ +wal-segment-size+ (length second))))
       (ensure-directories-exist (wal-segment-path 0))
       (setf (gethash "scan" *wal-replication-slots*) slot)
@@ -642,6 +642,18 @@
         (wal-logical-reader-reset-batch state nil)
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest logical-reader-validates-commits-without-local-changes
+    (let ((state (make-logical-reader-state :database-oid 7 :batch-open-p t))
+          (record (make-wal-record :type +wal-record-commit+ :xid 42 :payload #())))
+      (rove:ok (handler-case (progn (wal-logical-reader-finish-batch state record) nil)
+                 (error (condition) (search "invalid payload" (princ-to-string condition)))))
+      (rove:ok (logical-reader-state-batch-open-p state))
+      (wal-logical-reader-finish-batch
+       state (make-wal-record :type +wal-record-commit+ :xid 42
+                              :payload (wal-encode-commit-timestamp 0)))
+      (rove:ok (not (logical-reader-state-batch-open-p state)))
+      (rove:ok (null (logical-reader-state-transactions state)))))
+
 (rove:deftest test-logical-scoped-spool-abort-and-invalid-terminal-cleanup
     (let* ((directory (merge-pathnames
                        (format nil "pg-slot-abort-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -653,7 +665,8 @@
                    (logical-test-change :insert 7 701 :new-values #(1 2 "value"))))
            (chunk (make-wal-record :type +wal-record-logical-changes+ :xid 88
                                    :payload (logical-encode-chunk 0 1 (list event))))
-           (bad-commit (make-wal-record :type +wal-record-commit+ :xid 89 :end 100)))
+           (bad-commit (make-wal-record :type +wal-record-commit+ :xid 89 :end 100
+                                        :payload (wal-encode-commit-timestamp 0))))
       (ensure-directories-exist directory)
       (unwind-protect
            (progn
@@ -665,7 +678,7 @@
                      (wal-logical-reader-add-chunk state chunk)
                      (wal-logical-reader-finish-batch state bad-commit)
                      nil))
-                (error () t)))
+                (error (condition) (search "chunks do not match" (princ-to-string condition)))))
              (rove:ok (null (logical-reader-state-transactions state)))
              (rove:ok (null (uiop:directory-files directory)))
              (wal-logical-reader-reset-batch state nil)

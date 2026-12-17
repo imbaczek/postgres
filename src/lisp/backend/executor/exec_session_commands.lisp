@@ -30,7 +30,8 @@ Do not perform wire I/O while restoring transaction state."
   (sb-sys:without-interrupts
     (let ((settings (backend-settings-transaction-start *backend*)))
       (when settings
-        (setf (backend-settings *backend*) settings
+        (setf (backend-reported-setting-specs *backend*) nil
+              (backend-settings *backend*) settings
               (backend-settings-transaction-start *backend*) nil)
         (session-publish-application-name)))))
 
@@ -39,6 +40,7 @@ Do not perform wire I/O while restoring transaction state."
 (defun command-begin (stream ast)
   (when (and (member :read-only ast) (not (getf ast :read-only)))
     (recovery-check-read-write))
+  ;; Promoting the implicit block must preserve settings undo for earlier statements.
   (when (and (eq (backend-state *backend*) :in-progress)
              (backend-implicit-query-block *backend*)
              (not (backend-explicit *backend*)))
@@ -62,8 +64,7 @@ Do not perform wire I/O while restoring transaction state."
               (backend-transaction-snapshot-registration *backend*) nil
               (backend-first-snapshot-set *backend*) nil
               (backend-dirty-relations *backend*) '()
-              (backend-settings-transaction-start *backend*)
-              (copy-session-settings (backend-settings *backend*)))
+              (backend-settings-transaction-start *backend*) nil)
         (set-backend-state *backend* :in-progress))
       (send-notice stream "there is already a transaction in progress"))
   (send-command-complete stream "BEGIN"))

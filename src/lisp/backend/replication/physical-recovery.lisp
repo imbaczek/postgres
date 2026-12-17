@@ -316,11 +316,8 @@ A logical intent yields both its status and configured WAL level."
                   (physical-recovery-control-test-point :before-fsync db-state)
                   (sb-posix:fsync fd)
                   (physical-recovery-control-test-point :after-fsync db-state))
-                :rename-function
-                (lambda (from to)
-                  (physical-recovery-control-test-point :before-rename db-state)
-                  (sb-posix:rename from to)
-                  (physical-recovery-control-test-point :after-rename db-state))
+                :before-rename (lambda () (physical-recovery-control-test-point :before-rename db-state))
+                :after-rename (lambda () (physical-recovery-control-test-point :after-rename db-state))
                 :fsync-directory-function
                 (lambda (directory)
                   (physical-recovery-control-test-point :before-directory-fsync db-state)

@@ -267,11 +267,8 @@ history selection. A root-bearing control also records the manifest digest."
                   (physical-store-test-point :before-control-fsync store)
                   (sb-posix:fsync fd)
                   (physical-store-test-point :after-control-fsync store))
-                :rename-function
-                (lambda (from to)
-                  (physical-store-test-point :before-control-rename store)
-                  (sb-posix:rename from to)
-                  (physical-store-test-point :after-control-rename store))
+                :before-rename (lambda () (physical-store-test-point :before-control-rename store))
+                :after-rename (lambda () (physical-store-test-point :after-control-rename store))
                 :fsync-directory-function
                 (lambda (directory)
                   (physical-store-test-point :before-control-directory-fsync store)

@@ -96,12 +96,19 @@
             (ok (intake-fails-p
                  (lambda () (pg::physical-reseed-follow-generation-check-transition proved bad request)))))))))
 
+(defun reseed-follow-test-checkpoint (timeline end)
+  "Match the recovery control's next XID and the current checkpoint record size."
+  (let ((start (- end (pg::wal-checkpoint-record-size))))
+    (sample-checkpoint-snapshot :timeline timeline :start start :redo start :end end
+                                :xid-reserved-through 41 :oldest-active-xid 42)))
+
 (defun reseed-follow-codec-fixture (&optional (kind :same-timeline) (phase :preparing))
   (let* ((plan (reseed-install-codec-fixture 0))
          (attempt (getf plan :attempt))
          (request (getf attempt :request))
          (system (getf request :system-id))
-         (timeline (getf request :timeline)))
+         (timeline (getf request :timeline))
+         (snapshot (reseed-follow-test-checkpoint timeline 152)))
     (multiple-value-bind (generation owner) (reseed-follow-generation-fixture kind phase)
       (declare (ignore owner))
       (setf (getf (getf generation :coordinates) :receive-digest) #xCBF29CE484222325)
@@ -110,14 +117,14 @@
       (list :version 1 :attempt attempt
             :install (list :identity (list 1 7 #o100600 1 (sb-posix:geteuid) 4096 20 30)
                            :digest 999 :body-crc 33 :step 10)
-            :base (list :manifest-digest 991 :checkpoint-start 120
+            :base (list :manifest-digest 991 :checkpoint-start (getf snapshot :start)
                         :recovery-control
                         (pg::physical-libpq-octets-datum
                          (pg::physical-recovery-control-image 0 system timeline 0 152 152 42 :state-time 0))
                         :wal-control
                         (pg::physical-libpq-octets-datum
                          (pg::wal-encode-control-image
-                          152 152 nil :timeline timeline :checkpoint-timeline timeline :namespace :timeline
+                          152 152 snapshot :timeline timeline :checkpoint-timeline timeline :namespace :timeline
                           :metadata (pg::make-wal-control-metadata system pg::+db-in-production+ 0)))
                         :auth-files '(("authentication.initialized" 1 33) ("pg_hba.conf" 1 33) ("pg_ident.conf" 1 33)))
             :generations (list generation)))))
@@ -297,7 +304,7 @@
               (getf base :wal-control)
               (pg::physical-libpq-octets-datum
                (pg::wal-encode-control-image
-                152 152 nil :timeline 1 :checkpoint-timeline 1
+                152 152 (reseed-follow-test-checkpoint 1 152) :timeline 1 :checkpoint-timeline 1
                 :metadata (pg::make-wal-control-metadata (getf request :system-id) pg::+db-in-production+ 0))))
         (dolist (value (list (getf generation :coordinates) (getf generation :anchor)))
           (when value

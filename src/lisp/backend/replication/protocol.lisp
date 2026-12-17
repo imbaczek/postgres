@@ -1083,12 +1083,6 @@ The caller releases the slot before sending shutdown completion."
       (send-command-complete stream "DROP_REPLICATION_SLOT")
       (send-ready-for-query stream (transaction-status-char)))))
 
-(defun replication-frame-query-string (type-byte length-bytes payload)
-  (let* ((message (decode-frontend-message type-byte length-bytes payload))
-         (query-payload (frontend-message-payload message))
-         (end (or (position 0 query-payload) (length query-payload))))
-    (bytes->string query-payload :start 0 :end end)))
-
 (defun require-physical-replication-command-privilege (backend command-type)
   (when (eq (backend-replication-mode backend) :physical)
     (let* ((user (backend-startup-user backend))
@@ -1159,8 +1153,8 @@ The caller releases the slot before sending shutdown completion."
     (handler-case
         (let* ((query
                  (with-live-operation
-                   (replication-frame-query-string
-                    type-byte length-bytes payload)))
+                   (query-string (decode-frontend-message type-byte length-bytes payload)
+                                 :compact-ascii-p nil)))
                (command (with-live-operation
                           (progn
                             (when (and (eq (backend-replication-mode *backend*) :physical)

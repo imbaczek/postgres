@@ -15,7 +15,6 @@
            (pg::*physical-slot-lifetime-seals* (make-hash-table :test #'eq :synchronized t))
            (pg::*physical-slot-lifetimes* (make-hash-table :test #'eq :synchronized t))
            (pg::*n-backends* 0)
-           (pg::*live-operation-backend-query-tokens* (make-hash-table :test #'eq))
            (pg::*live-operation-cleanup-backends* nil)
            (pg::*live-operation-admission-open* t)
            (pg::*wal-storage-incarnation* (gensym "TEMPORARY-SLOT-STORE-"))

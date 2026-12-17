@@ -50,7 +50,7 @@ ADMITTED contains arbiters already inferred after this writer registered."
     (constraint
      (let ((index (find constraint indexes :key #'pg-index-name :test #'string=)))
        (unless (and index (pg-index-unique-p index) (pg-index-valid-p index)
-                    (pg-index-constraint-owned-p index))
+                    (pg-index-constraint-p index))
          (ereport "42704" "constraint \"~a\" does not exist" constraint))
        (list (pg-index-oid index))))
     (inference-p
@@ -98,8 +98,8 @@ ADMITTED contains arbiters already inferred after this writer registered."
         (let ((scope (on-conflict-expression-scope scope-table alias)))
           (setf expression-scope scope)
           (loop for (column . expression) in
-                (analyze-dml-update-assignments (getf raw :sets) table scope
-                                                (or alias (pg-class-name table)) scope-table)
+                                          (analyze-dml-update-assignments (getf raw :sets) table scope
+                                                                          (or alias (pg-class-name table)) scope-table)
                 for target = (list :expr expression)
                 do (push target targets)
                    (push (cons column target) sets))

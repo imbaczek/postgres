@@ -143,15 +143,20 @@
                       (error condition)))))))
          next)))))
 
-(defun sql-varlena-array-decode (bytes element-type)
-  "Decode a PostgreSQL ArrayType payload, validating all bounds and elements."
-  (labels ((bad () (ereport "XX001" "invalid stored array")))
-    (unless (and (typep bytes '(vector (unsigned-byte 8))) (>= (length bytes) 12))
+(defun sql-array-payload-layout (bytes base end element-type collect-shape-p)
+  "Validate an ArrayType payload in BYTES without copying its page span.
+Offsets in the header include the four-byte varlena header omitted at BASE.
+Return the absolute data offset, element count, bitmap offset or NIL,
+fixed width or NIL, and optional dimension and lower-bound lists. Only callers
+constructing an array need the shape lists. Variable-width elements still need
+individual validation by the decoder."
+  (flet ((bad () (ereport "XX001" "invalid stored array")))
+    (unless (and (typep bytes '(vector (unsigned-byte 8))) (<= 0 base (- end 12)) (<= end (length bytes)))
       (bad))
-    (let* ((length (length bytes))
-           (ndim (page-u32 bytes 0))
-           (offset (page-u32 bytes 4))
-           (oid (page-u32 bytes 8))
+    (let* ((length (- end base))
+           (ndim (page-u32 bytes base))
+           (offset (page-u32 bytes (+ base 4)))
+           (oid (page-u32 bytes (+ base 8)))
            (fixed-width (sql-array-fixed-element-width element-type)))
       (unless (and (<= ndim 6) (= oid (sql-varlena-array-element-oid element-type))
                    (or (plusp ndim) (zerop offset))
@@ -159,57 +164,64 @@
         (bad))
       (let ((dimensions nil) (bounds nil) (count (if (zerop ndim) 0 1)))
         (dotimes (i ndim)
-          (let* ((dimension (page-u32 bytes (+ 12 (* i 4))))
-                 (raw-bound (page-u32 bytes (+ 12 (* ndim 4) (* i 4))))
+          (let* ((dimension (page-u32 bytes (+ base 12 (* i 4))))
+                 (raw-bound (page-u32 bytes (+ base 12 (* ndim 4) (* i 4))))
                  (lower (if (logbitp 31 raw-bound) (- raw-bound #x100000000) raw-bound)))
             (unless (and (or (<= 1 dimension #x7fffffff)
                              (and (eq element-type :int2) (= ndim 1) (zerop dimension) (zerop lower)))
                          (<= (+ lower dimension -1) #x7fffffff))
               (bad))
             (setf count (* count dimension))
-            (push dimension dimensions)
-            (push lower bounds)))
+            (when collect-shape-p
+              (push dimension dimensions)
+              (push lower bounds))))
         (let* ((has-null (plusp offset))
                (header (+ 16 (* ndim 8)))
                (minimum (maxalign (+ header (if has-null (ceiling count 8) 0))))
                (start (if has-null offset (maxalign header)))
-               (bitmap (+ 12 (* ndim 8))))
-          (unless (and (>= start minimum) (zerop (mod start 8)) (<= start (+ length 4)))
+               (bitmap (when has-null (+ base 12 (* ndim 8))))
+               (available (- length (- start 4))))
+          (unless (and (>= start minimum) (zerop (mod start 8)) (>= available 0))
             (bad))
-          (when (and (not has-null) (> count (floor (- length (- start 4)) (or fixed-width 4))))
+          (when (and (not has-null) (> count (floor available (or fixed-width 4))))
             (bad))
           (when (> count +max-varlena-array-elements+)
             (ereport "54000" "array element count exceeds supported maximum"))
-          ;; Reject impossible counts before allocating the element vector.
           (let ((non-null-count
-                  (if has-null
+                  (if bitmap
                       (loop for index below (ceiling count 8)
                             for remaining = (- count (* index 8))
                             for byte = (aref bytes (+ bitmap index))
-                            do (when (zerop (logand index 4095))
-                                 (check-for-interrupts))
+                            do (when (zerop (logand index 4095)) (check-for-interrupts))
                             sum (logcount (if (< remaining 8)
                                               (logand byte (1- (ash 1 remaining))) byte)))
                       count)))
-            (let ((available (- length (- start 4))))
-              (unless (if fixed-width
-                          (= available (* non-null-count fixed-width))
-                          (>= available (* non-null-count 4)))
-                (bad))))
-          (when *sql-varlena-array-element-reserver*
-            (funcall *sql-varlena-array-element-reserver* count))
-          (let ((values (make-array count :initial-element +null+))
-                (position (- start 4)))
-            (dotimes (i count)
-              (when (zerop (logand i 4095)) (check-for-interrupts))
-              (when (or (not has-null)
-                        (logbitp (mod i 8) (aref bytes (+ bitmap (floor i 8)))))
-                (multiple-value-bind (value next)
-                    (if fixed-width
-                        (values (sql-array-read-fixed-element bytes position element-type)
-                                (+ position fixed-width))
-                        (sql-array-read-varlena-element bytes position length element-type))
-                  (setf (aref values i) value position next))))
-            (unless (= position length) (bad))
-            (make-sql-array :element-type-id element-type :elements values
-                            :dimensions (nreverse dimensions) :lower-bounds (nreverse bounds))))))))
+            (unless (if fixed-width
+                        (= available (* non-null-count fixed-width))
+                        (>= available (* non-null-count 4)))
+              (bad)))
+          (values (+ base (- start 4)) count bitmap fixed-width
+                  (nreverse dimensions) (nreverse bounds)))))))
+
+(defun sql-varlena-array-decode (bytes element-type)
+  "Decode a PostgreSQL ArrayType payload, validating all bounds and elements."
+  (unless (typep bytes '(vector (unsigned-byte 8)))
+    (ereport "XX001" "invalid stored array"))
+  (multiple-value-bind (position count bitmap fixed-width dimensions bounds)
+      (sql-array-payload-layout bytes 0 (length bytes) element-type t)
+    (when *sql-varlena-array-element-reserver*
+      (funcall *sql-varlena-array-element-reserver* count))
+    (let ((values (make-array count :initial-element +null+)))
+      (dotimes (i count)
+        (when (zerop (logand i 4095)) (check-for-interrupts))
+        (when (or (not bitmap)
+                  (logbitp (mod i 8) (aref bytes (+ bitmap (floor i 8)))))
+          (multiple-value-bind (value next)
+              (if fixed-width
+                  (values (sql-array-read-fixed-element bytes position element-type)
+                          (+ position fixed-width))
+                  (sql-array-read-varlena-element bytes position (length bytes) element-type))
+            (setf (aref values i) value position next))))
+      (unless (= position (length bytes)) (ereport "XX001" "invalid stored array"))
+      (make-sql-array :element-type-id element-type :elements values
+                      :dimensions dimensions :lower-bounds bounds))))

@@ -96,7 +96,6 @@
          (*live-operation-lock* (sb-thread:make-mutex :name "logical info test admission"))
          (*backend-registry* (make-hash-table :test #'eql))
          (*backend-admission-classes* (make-hash-table :test #'eq))
-         (*live-operation-backend-query-tokens* (make-hash-table :test #'eq))
          (*live-operation-admission-open* t) (*live-operation-cleanup-backends* nil)
          (*shutdown-abandoned-backends* nil) (*n-backends* 0) (*backend* nil)
          (*wal-storage-incarnation* (gensym "LOGICAL-INFO-TEST-"))

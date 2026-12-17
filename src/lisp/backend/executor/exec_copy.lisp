@@ -57,7 +57,7 @@
     (nreverse fields)))
 
 (defun send-copy-command-complete (stream count)
-  (send-command-complete stream (format nil "COPY ~d" count)))
+  (send-command-complete stream "COPY" count))
 
 (defun map-copy-in-text-rows (stream column-count function)
   "Read default text COPY to CopyDone, retaining at most one partial row."
@@ -96,7 +96,7 @@
         (check-for-interrupts)
         (multiple-value-bind (type length payload) (read-message-frame stream)
           (unless type (ereport-fatal "08006" "connection ended during COPY"))
-          (decode-frontend-message type length payload)
+          (validate-frontend-frame type length payload)
           (case (code-char type)
             (#\d
              (loop for byte across payload until end-marker-p do (consume-byte byte)))

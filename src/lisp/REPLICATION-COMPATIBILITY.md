@@ -631,11 +631,10 @@ properties follows merely from passing the two logical C-peer tests.
   the next command. Replication timeout closes the connection.
 - TRUNCATE records immutable OIDs and relation descriptors and sends Relation
   metadata before each native T frame, including a relation's first operation.
-  Row and TRUNCATE capture share descriptor-copy helpers. Commit WAL now carries
-  signed microseconds since PostgreSQL's epoch; old empty commit payloads remain
-  readable as unknown timestamps. Standard Begin/Commit use the durable source
-  commit time, and standard headers/keepalives use actual send time. Timestamp-
-  less legacy transactions are not silently assigned fabricated commit times.
+  Row and TRUNCATE capture share descriptor-copy helpers. Each commit carries
+  an eight-byte signed count of microseconds since PostgreSQL's epoch.
+  WAL decoding rejects missing timestamps. Standard Begin and Commit use
+  the durable source commit time. Headers and keepalives use the send time.
 - The primary Rove suite passes 112 tests. All 21 live apply/SQL/wire suites pass
   on a fresh target, and the separate native subscriber regression passes.
   Added cases cover exact/interior confirmation, resume feedback, fragmented

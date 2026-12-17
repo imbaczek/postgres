@@ -350,6 +350,31 @@
              (rove:ok (null (uiop:directory-files directory))))
         (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
+(cl-spec:defproperty window-spilled-group-totals
+    ((size (range integer 3 12)) (delta (range integer 1 8)))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* 1)
+         (source (format nil "~{~a~^ UNION ALL ~}"
+                         (loop for i from 1 to size
+                               collect (format nil "SELECT ~d AS id,~d AS g,~d AS v"
+                                               i (mod i 2) (* i delta)))))
+         (all (* delta (/ (* size (1+ size)) 2)))
+         (evens (loop for i from 2 to size by 2 sum (* i delta))))
+    (loop for whole-p in '(t nil)
+          for frame = (if whole-p "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+                          "RANGE UNBOUNDED PRECEDING")
+          for sql = (format nil "SELECT d.id,sum(d.v) OVER (ORDER BY d.g ~a) FROM (~a) d ORDER BY d.id"
+                            frame source)
+          always (equal (subquery-test-rows sql)
+                        (loop for i from 1 to size
+                              collect (list i (if (or whole-p (oddp i)) all evens)))))))
+
+(rove:deftest window-replays-whole-partitions-and-peers
+    (unit-check-property 'window-spilled-group-totals))
+
 (cl-spec:defproperty window-generated-prefix-totals
     ((size (range integer 1 12)) (delta (range integer -10 10)) (range-p boolean))
   (:about make-window-plan-iterator)

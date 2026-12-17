@@ -478,7 +478,7 @@ def verify_spill_decode_failure(server, connection, query):
         assert error.sqlstate == "XX000", error
         assert spill_files(server) == before
         assert "LIVE=0" in server.control(
-            "(format t \"~&LIVE=~d~%\" (hash-table-count pg::*hash-join-test-iterators*))"
+            "(format t \"~&LIVE=~d~%\" (pg::sql-iterator-registry-count pg::*hash-join-test-iterators*))"
         )
     assert connection.query(query) == [["3000"]]
 
@@ -507,7 +507,7 @@ def verify_phase_cancellation(server, query, expected):
                 assert spill_files(server) == before, phase
                 output = server.control(
                     "(format t \"~&LIVE=~d~%\" "
-                    "  (hash-table-count pg::*hash-join-test-iterators*))"
+                    "  (pg::sql-iterator-registry-count pg::*hash-join-test-iterators*))"
                 )
                 assert "LIVE=0" in output, (phase, output)
             assert connection.query(query) == [expected], phase
@@ -689,10 +689,22 @@ def verify_reference_lateral(connection, reference):
         assert "Nested Loop" in plan and "Hash Join" not in plan, plan
         assert connection.query(query) == reference.query(query), work_mem
     for peer in (connection, reference):
+        peer.query("CREATE INDEX diff_right_probe ON diff_right(k)")
+    # On this small table a single lookup favors a sequential scan. Repeated
+    # probes can reuse the same heap and index pages across outer rows.
+    single = explain_text(connection, "EXPLAIN SELECT id FROM diff_right WHERE k = 1")
+    assert "Seq Scan on diff_right" in single, single
+    plan = explain_text(connection, "EXPLAIN " + query)
+    assert "Index Scan using diff_right_probe" in plan, plan
+    assert connection.query(query) == reference.query(query)
+    for restricted in (query.replace("ON true", "ON true WHERE l.id = 1"), query + " LIMIT 1"):
+        plan = explain_text(connection, "EXPLAIN " + restricted)
+        assert "Seq Scan on diff_right" in plan, plan
+        assert connection.query(restricted) == reference.query(restricted)
+    for peer in (connection, reference):
         for start in range(320, 4320, 400):
             rows = ",".join(f"({i},{i})" for i in range(start, start + 400))
             peer.query("INSERT INTO diff_right VALUES " + rows)
-        peer.query("CREATE INDEX diff_right_probe ON diff_right(k)")
         peer.query("ANALYZE diff_right")
     for predicate in ("d.k = l.k", "l.k = d.k"):
         indexed = query.replace("d.k = l.k", predicate)

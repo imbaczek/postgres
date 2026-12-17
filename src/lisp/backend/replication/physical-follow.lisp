@@ -1277,11 +1277,8 @@ Optional test hooks mark fsync, rename and directory-sync cuts."
                   (physical-follow-test-point :before-follow-config-fsync)
                   (sb-posix:fsync fd)
                   (physical-follow-test-point :after-follow-config-fsync))
-                :rename-function
-                (lambda (from to)
-                  (physical-follow-test-point :before-follow-config-rename)
-                  (sb-posix:rename from to)
-                  (physical-follow-test-point :after-follow-config-rename))
+                :before-rename (lambda () (physical-follow-test-point :before-follow-config-rename))
+                :after-rename (lambda () (physical-follow-test-point :after-follow-config-rename))
                 :fsync-directory-function
                 (lambda (directory)
                   (fsync-directory directory)

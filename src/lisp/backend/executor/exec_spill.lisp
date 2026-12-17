@@ -48,11 +48,6 @@
   (file-sizes (make-hash-table :test #'equal))
   (stream-paths (make-hash-table :test #'eq)))
 
-(defvar *backend-query-temp-quotas* (make-hash-table :test #'eq :weakness :key))
-
-(defvar *backend-query-temp-quota-lock*
-  (sb-thread:make-mutex :name "pg backend temporary quotas"))
-
 (defun effective-query-temp-file-limit (backend)
   "Use the backend override in KiB, falling back to the server byte limit."
   (let ((limit (and backend (gethash "temp_file_limit" (backend-settings backend)))))
@@ -61,23 +56,24 @@
         *query-temp-file-limit-bytes*)))
 
 (defun backend-query-temp-quota (backend)
-  "Share live temporary-file charges across all queries and portals of BACKEND.
-A scope without a backend gets a private quota. Refresh the limit on reuse."
-  (if (null backend)
-      (make-query-temp-quota *query-temp-file-limit-bytes*)
-      (sb-thread:with-mutex (*backend-query-temp-quota-lock*)
-        (let ((quota (or (gethash backend *backend-query-temp-quotas*)
-                         (setf (gethash backend *backend-query-temp-quotas*)
-                               (make-query-temp-quota *query-temp-file-limit-bytes*)))))
-          (setf (query-temp-quota-limit quota) (effective-query-temp-file-limit backend))
-          quota))))
+  "Share one quota across BACKEND's portals, refreshing its limit on reuse.
+A scope without a backend gets a private quota."
+  (let ((limit (effective-query-temp-file-limit backend)))
+    (if backend
+        (let ((quota (or (backend-temp-quota backend)
+                         ;; Publish one shared quota even if two scopes initialize it.
+                         (let ((new (make-query-temp-quota limit)))
+                           (or (sb-ext:compare-and-swap (backend-temp-quota backend) nil new)
+                               new)))))
+          (setf (query-temp-quota-limit quota) limit)
+          quota)
+        (make-query-temp-quota limit))))
 
 (defun refresh-backend-query-temp-quota (backend)
   "Apply a setting change to any live spill scopes of BACKEND."
-  (sb-thread:with-mutex (*backend-query-temp-quota-lock*)
-    (let ((quota (gethash backend *backend-query-temp-quotas*)))
-      (when quota
-        (setf (query-temp-quota-limit quota) (effective-query-temp-file-limit backend))))))
+  (let ((quota (and backend (backend-temp-quota backend))))
+    (when quota
+      (setf (query-temp-quota-limit quota) (effective-query-temp-file-limit backend)))))
 
 (defstruct query-temp-stream-entry
   "Scope ownership of a temporary stream and, when required, its pathname."
@@ -150,7 +146,12 @@ authority. Unresolved files retain their quota charges until deletion."
   (values))
 
 (defun enter-query-temp-owner (owner)
-  (when owner
+  ;; Only the creator can adopt an unused private owner. An ordinary
+  ;; owner on that thread can never acquire a domain after its first use.
+  (when (and owner
+             (or (not (eq sb-thread:*current-thread* (query-temp-cleanup-owner-thread owner)))
+                 (query-temp-cleanup-owner-unused-private-p owner)
+                 (query-temp-cleanup-owner-domain owner)))
     (sb-thread:with-mutex (*query-temp-pending-cleanup-lock*)
       (check-query-temp-owner-domain owner)
       (setf (query-temp-cleanup-owner-unused-private-p owner) nil)))
@@ -227,7 +228,7 @@ Count each pathname once and retain quota charges until cleanup discharges them.
            (eq (query-temp-cleanup-owner-thread owner) sb-thread:*current-thread*))))
 
 (defun claim-query-temp-owner-cleanup (owner &key finish-p)
-  "Claim a pending retry, or publish an active owner when FINISH-P is true.
+  "Claim a retry, or finish the active scope when FINISH-P is true.
 A cleaning or resolved owner cannot be claimed again."
   (sb-thread:with-mutex (*query-temp-pending-cleanup-lock*)
     (check-query-temp-owner-domain owner)
@@ -236,8 +237,17 @@ A cleaning or resolved owner cannot be claimed again."
        (when finish-p
          (when (member owner *query-temp-pending-cleanups* :test #'eq)
            (error "active temporary owner is already pending cleanup"))
-         (setf (query-temp-cleanup-owner-unused-private-p owner) nil
-               (query-temp-cleanup-owner-state owner) :cleaning
+         (setf (query-temp-cleanup-owner-unused-private-p owner) nil)
+         ;; A fileless scope has nothing to publish or retry. Adopted
+         ;; owners still need removal from their domain's owner list.
+         (unless (or (query-temp-cleanup-owner-domain owner)
+                     (query-temp-cleanup-owner-entries owner)
+                     (query-temp-cleanup-owner-directory owner)
+                     *query-temp-scope-directory*
+                     (query-temp-cleanup-owner-failure owner))
+           (setf (query-temp-cleanup-owner-state owner) :resolved)
+           (return-from claim-query-temp-owner-cleanup nil))
+         (setf (query-temp-cleanup-owner-state owner) :cleaning
                (cdr (query-temp-cleanup-owner-link owner)) *query-temp-pending-cleanups*
                *query-temp-pending-cleanups* (query-temp-cleanup-owner-link owner))
          t))
@@ -910,11 +920,10 @@ returns to pending; a resolved owner leaves both lists."
   (values))
 
 (defun finish-query-temp-scope ()
-  "Publish the preallocated pending owner before cleanup or failure reporting."
+  "Finish the scope, publishing any outstanding resources before cleanup."
   (sb-sys:without-interrupts
     (sb-sys:with-deadline (:seconds nil :override t)
       (let ((owner *query-temp-cleanup-owner*))
-        (enter-query-temp-owner owner)
         (when (claim-query-temp-owner-cleanup owner :finish-p t)
           (setf (query-temp-cleanup-owner-directory owner) *query-temp-scope-directory*)
           (run-query-temp-owner-cleanup owner)))))
@@ -927,6 +936,11 @@ returns to pending; a resolved owner leaves both lists."
                  (eq domain *query-temp-cleanup-domain*)
                  (sb-thread:holding-mutex-p (query-temp-cleanup-domain-lock domain)))
       (error "temporary cleanup retry requires domain authority")))
+  ;; Ordinary cleanup belongs to this thread until it exits. Shutdown
+  ;; can take over only afterward. Domain publication requires the lock
+  ;; held above. An empty list rules out a retry in either case.
+  (unless *query-temp-pending-cleanups*
+    (return-from retry-pending-query-temp-cleanup (values)))
   (sb-sys:without-interrupts
     (sb-sys:with-deadline (:seconds nil :override t)
       (let ((owners
@@ -1706,8 +1720,11 @@ Adopt a simple compact address and normalize an adjustable general address."
 ;; compact record; other values and larger records use the general format.
 (defconstant +query-sort-spill-buffer-size+ 4096)
 
-(defun make-query-sort-spill-buffer ()
-  (make-array +query-sort-spill-buffer-size+ :element-type '(unsigned-byte 8)))
+(defconstant +query-compact-spill-max-frame-size+ #xfeff
+  "The two-byte size includes its header. A leading #xff introduces a text record.")
+
+(defun make-query-sort-spill-buffer (&optional (capacity +query-sort-spill-buffer-size+))
+  (make-array capacity :element-type '(unsigned-byte 8)))
 
 (defun encode-query-sort-spill-item (value buffer &optional (start 0) (limit (length buffer)) wire-text-slots)
   "Encode VALUE into BUFFER and return the frame size.
@@ -1719,6 +1736,8 @@ fields are validated UTF-8 supplied by the terminal producer."
            (type fixnum start limit))
   (unless (<= 0 start (+ start 3) limit (length buffer))
     (return-from encode-query-sort-spill-item nil))
+  (when (> (- limit start) +query-compact-spill-max-frame-size+)
+    (setf limit (+ start +query-compact-spill-max-frame-size+)))
   (let ((position (+ start 2)))
     (declare (type fixnum position))
     (labels ((put-byte (byte)
@@ -2085,11 +2104,16 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
   hash-spill-p
   compact-p
   wire-text-slots
+  (compact-buffer-size +query-sort-spill-buffer-size+)
   compact-output-buffer
   indexed-p
   index-pathname
   index-stream
   index-buffer)
+
+(defun make-query-row-spill-buffer (spool)
+  "Use the same frame capacity for each reader, even after sealing frees the writer."
+  (make-query-sort-spill-buffer (query-row-spool-compact-buffer-size spool)))
 
 (defun make-query-row-spool (&optional (memory-limit (effective-query-work-memory-bytes)) hash-spill-p scroll-p)
   (%make-query-row-spool :memory-limit (max 1 memory-limit)
@@ -2140,7 +2164,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
          stream (query-row-spool-pathname spool)
          (or (query-row-spool-compact-output-buffer spool)
              (setf (query-row-spool-compact-output-buffer spool)
-                   (make-query-sort-spill-buffer)))
+                   (make-query-row-spill-buffer spool)))
          row (query-row-spool-wire-text-slots spool))
         (query-spill-write-record stream row))
     (when (query-row-spool-index-stream spool)
@@ -2190,7 +2214,8 @@ both before writing can be interrupted."
 TEMP-OWNER lets a producer under a different scope append in memory
 without switching scopes. Open and write spill files under TEMP-OWNER.
 If COPY-ROW is supplied, use it only when retaining a borrowed row in memory.
-Spill writers finish encoding borrowed rows before returning."
+Spill writers finish encoding borrowed rows before returning.
+Return the row index and, for an in-memory row, its charge in bytes."
   (declare (dynamic-extent spill copy-row))
   (when (query-row-spool-sealed-p spool)
     (error "Cannot append to a sealed query row spool"))
@@ -2214,8 +2239,9 @@ Spill writers finish encoding borrowed rows before returning."
       (if (and temp-owner (or output spill-p))
           (call-with-query-temp-owner temp-owner #'append-row nil)
           (append-row)))
-    (prog1 (query-row-spool-count spool)
-      (incf (query-row-spool-count spool)))))
+    (values (prog1 (query-row-spool-count spool)
+              (incf (query-row-spool-count spool)))
+            (unless (query-row-spool-output-stream spool) row-bytes))))
 
 (defun query-row-spool-seal (spool)
   "Close the output successfully before marking SPOOL ready for reading."
@@ -2335,7 +2361,7 @@ Spill writers finish encoding borrowed rows before returning."
   (let ((count (query-row-spool-count spool)))
     (if (query-row-spool-pathname spool)
         (let* ((compact-p (query-row-spool-compact-p spool))
-               (buffer (when compact-p (make-query-sort-spill-buffer))))
+               (buffer (when compact-p (make-query-row-spill-buffer spool))))
           (when (query-row-spool-output-stream spool)
             (finish-output (query-row-spool-output-stream spool)))
           (with-query-temp-input (stream (query-row-spool-pathname spool)
@@ -2360,7 +2386,7 @@ Spill writers finish encoding borrowed rows before returning."
     (error "Cannot read an unsealed query row spool"))
   (if (query-row-spool-pathname spool)
       (let* ((compact-p (query-row-spool-compact-p spool))
-             (buffer (when compact-p (make-query-sort-spill-buffer))))
+             (buffer (when compact-p (make-query-row-spill-buffer spool))))
         (with-query-temp-input (stream (query-row-spool-pathname spool)
                                        compact-p (query-row-spool-hash-spill-p spool))
           (loop for index from 0

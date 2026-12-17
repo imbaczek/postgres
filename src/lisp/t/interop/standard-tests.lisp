@@ -197,11 +197,11 @@
     (dolist (timestamp '(0 1 -1 726000000000001 9223372036854775807 -9223372036854775808))
       (ok (= timestamp
              (pg::wal-decode-commit-timestamp (pg::wal-encode-commit-timestamp timestamp)))))
-  (ok (null (pg::wal-decode-commit-timestamp #())))
+  (dolist (payload '(#() #(1 2 3) #(0 1 2 3 4 5 6 7 8)))
+    (ok (handler-case (progn (pg::wal-decode-commit-timestamp payload) nil)
+          (error (condition) (search "invalid payload" (princ-to-string condition))))))
   (ok (equalp (octets '(8 7 6 5 4 3 2 1))
               (pg::wal-encode-commit-timestamp #x0102030405060708)))
-  (ok (handler-case (progn (pg::wal-decode-commit-timestamp #(1 2 3)) nil)
-        (error () t)))
   (let* ((timestamp #x0102030405060708)
          (transaction (pg::make-logical-transaction
                        :xid 7 :commit-record-lsn 160 :commit-lsn 192
@@ -209,10 +209,7 @@
     (ok (= timestamp (pg::replication-read-u64
                       (pg::pgoutput-standard-begin transaction) 9)))
     (ok (= timestamp (pg::replication-read-u64
-                      (pg::pgoutput-standard-commit transaction) 18))))
-  (ok (equal "0A000" (sqlstate-of (pg::pgoutput-standard-begin
-                                   (pg::make-logical-transaction :xid 1 :commit-record-lsn 160
-                                                                 :commit-lsn 192))))))
+                      (pg::pgoutput-standard-commit transaction) 18)))))
 
 (defun call-with-standard-socket-pair (function)
   (let ((listener (pg::make-listener "127.0.0.1" 0))

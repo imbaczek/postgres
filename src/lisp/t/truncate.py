@@ -74,10 +74,10 @@ def repeat_truncate_with_waiting_reader(server, truncater, reader):
     try:
         server.control(
             "(setf (symbol-function 'pg::condition-wait-with-timeout) "
-            "(lambda (queue mutex) (when (eq queue pg::*schema-lock-cv*) "
+            "(lambda (queue mutex &optional deadline) (when (eq queue pg::*schema-lock-cv*) "
             f'(with-open-file (marker "{marker}" :direction :output '
             ':if-exists :supersede) (write-line "waiting" marker))) '
-            "(funcall pg::*truncate-test-wait* queue mutex)))")
+            "(funcall pg::*truncate-test-wait* queue mutex deadline)))")
         reader.send(b"Q", b"SELECT id FROM truncate_rows\0")
         fixture.wait_for_file(marker, server.process)
         truncater.query("TRUNCATE truncate_rows")

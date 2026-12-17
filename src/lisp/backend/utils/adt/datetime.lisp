@@ -34,10 +34,11 @@
     (if zone (sql-timezone-instant-to-local zone instant) instant)))
 
 (defun sql-ascii-decimal-field (text start end)
-  "Read an unsigned ASCII decimal field without allocating a substring."
+  "Read unsigned ASCII digits directly from a string or a wire byte span."
   (loop with value = 0
         for index from start below end
-        for digit = (- (char-code (char text index)) (char-code #\0))
+        for code = (if (stringp text) (char-code (char text index)) (aref text index))
+        for digit = (- code (char-code #\0))
         unless (<= 0 digit 9) do (return nil)
           do (setf value (+ (* value 10) digit))
         finally (return value)))

@@ -56,7 +56,7 @@
             (multiple-value-bind (value known) (having-gate-value (third expression))
               (if unknown-p (values nil nil) (values value known)))))
       ((:not :is-null :is-bool :is-json :cast :join-relabel :unary :binop :any :all
-             :concat :array-length :join-coalesce :in)
+        :concat :array-length :join-coalesce :in)
        (fold-operands #'map-local-expression-operands))
       ((:array-slice :array-subscript)
        (fold-operands #'map-analyzed-array-access-operands))
@@ -174,36 +174,36 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                      (= (length arguments) (length (pg-routine-argument-types routine)))
                      (not (eq (pg-routine-result-type routine) :record)))
             (handler-case-noninterrupt
-                (let* ((statements (parsed-stored-routine-body routine))
-                       (body (first statements)))
-                  (when (and (null (rest statements)) (eq (getf body :type) :select)
-                             (getf body :from)
-                             (not (sql-derived-relation-p (getf body :from)))
-                             (notany (lambda (key) (getf body key))
-                                     '(:with :set-operation :windows)))
-                    (let* ((*plpgsql-execution-p* nil)
-                           (*sql-routine-parse-context* routine)
-                           (*sql-routine-input-collation* (getf (cdddr call) :routine-input-collation))
-                           (*select-cte-environment* nil)
-                           (*prepared-routine-bindings* nil)
-                           (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
-                           (*query-parameter-values* nil)
-                           (*reuse-prepared-select-relation-locks-p* nil)
-                           (prepared (prepare-select-internal body (make-select-scope)))
-                           (sources (getf prepared :relations))
-                           (targets (getf prepared :targets)))
-                      (when (and (consp sources)
-                                 (notany (lambda (source) (getf source :virtual-p)) sources)
-                                 (consp targets) (null (rest targets))
-                                 (eq (getf (first targets) :type) (pg-routine-result-type routine))
-                                 (not (or (getf prepared :windows) (getf prepared :set-functions)
-                                          (getf prepared :sublinks)))
-                                 (not (inline-from-sql-set-body-volatile-p prepared)))
-                        (clear-query-analysis-contexts
-                         (substitute-inline-from-sql-set-arguments prepared arguments))))))
-              (condition
-                (unless (typep condition 'pg-error) (error condition))
-                nil))))))))
+             (let* ((statements (parsed-stored-routine-body routine))
+                    (body (first statements)))
+               (when (and (null (rest statements)) (eq (getf body :type) :select)
+                          (getf body :from)
+                          (not (sql-derived-relation-p (getf body :from)))
+                          (notany (lambda (key) (getf body key))
+                                  '(:with :set-operation :windows)))
+                 (let* ((*plpgsql-execution-p* nil)
+                        (*sql-routine-parse-context* routine)
+                        (*sql-routine-input-collation* (getf (cdddr call) :routine-input-collation))
+                        (*select-cte-environment* nil)
+                        (*prepared-routine-bindings* nil)
+                        (*query-parameter-types* (coerce (pg-routine-argument-types routine) 'vector))
+                        (*query-parameter-values* nil)
+                        (*reuse-prepared-select-relation-locks-p* nil)
+                        (prepared (prepare-select-internal body (make-select-scope)))
+                        (sources (getf prepared :relations))
+                        (targets (getf prepared :targets)))
+                   (when (and (consp sources)
+                              (notany (lambda (source) (getf source :virtual-p)) sources)
+                              (consp targets) (null (rest targets))
+                              (eq (getf (first targets) :type) (pg-routine-result-type routine))
+                              (not (or (getf prepared :windows) (getf prepared :set-functions)
+                                       (getf prepared :sublinks)))
+                              (not (inline-from-sql-set-body-volatile-p prepared)))
+                     (clear-query-analysis-contexts
+                      (substitute-inline-from-sql-set-arguments prepared arguments))))))
+             (condition
+              (unless (typep condition 'pg-error) (error condition))
+              nil))))))))
 
 (defun inline-set-output-unused-p (prepared)
   "Recognize callers of a single source that need its row count but no values."
@@ -217,7 +217,7 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          (and (eq (getf aggregate :kind) :count)
                               (null (getf aggregate :input))
                               (null (getf aggregate :aggregate-sort))
-                                (null (getf aggregate :aggregate-filter))))
+                              (null (getf aggregate :aggregate-filter))))
                        (getf prepared :aggregates)))
            (block unused
              (visit-prepared-query-local-expressions
@@ -277,9 +277,9 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                        '(:joins :group-keys :order :limit :offset :aggregate-p :distinct :has-having))
                (null (prepared-query-outer-depths body)))
       (let ((input (pull-up-inline-set-sum-input (getf aggregate :input)
-                                                (getf (first (getf body :targets)) :expr)
-                                                (when (getf source :ordinary-derived-p)
-                                                  (first (getf source :origins))))))
+                                                 (getf (first (getf body :targets)) :expr)
+                                                 (when (getf source :ordinary-derived-p)
+                                                   (first (getf source :origins))))))
         (when input
           (let ((copy (copy-list prepared))
                 (descriptor (copy-list aggregate)))
@@ -319,8 +319,10 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          '(:ctes :set-operation :sublinks :set-functions :windows)))
         body))))
 
-(defun plan-prepared-select (prepared)
-  "Build child plans without the catalog lock, then flatten their registration."
+(defun plan-prepared-select (prepared &optional outer-relations)
+  "Build child plans without the catalog lock, then flatten their registration.
+OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
+The resulting scan range retains only the estimated probe count."
   ;; A false or null gate suppresses input; retain it above grouping when it
   ;; came from HAVING.  An all-true HAVING becomes a canonical true qual.
   (when (getf prepared :has-having)
@@ -362,8 +364,15 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                    (inline-set-output-unused-p prepared))
           (prune-inline-set-output body))
         (setf (getf relation :subquery-plan)
-              (plan-prepared-select (or body (getf relation :subquery-prepared)))))))
-  (multiple-value-bind (selected-paths alternatives) (select-plan-path-candidates prepared)
+              (plan-prepared-select (or body (getf relation :subquery-prepared))
+                                    ;; Earlier joins, filters or early stops can change the probe count.
+                                    (when (and (getf relation :lateral-dependent)
+                                               (eq relation (second (getf prepared :relations)))
+                                               (null (getf prepared :where))
+                                               (null (getf prepared :limit)))
+                                      (getf prepared :relations)))))))
+  (multiple-value-bind (selected-paths alternatives)
+      (select-plan-path-candidates prepared outer-relations)
     (setf (getf prepared :relations)
           (loop for relation in (getf prepared :relations)
                 for path in selected-paths for relation-index from 0
@@ -427,7 +436,6 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
   (let* ((relation-index (second node))
          (relation (and (integerp relation-index)
                         (<= 0 relation-index)
-                        (< relation-index (length registered-relations))
                         (nth relation-index registered-relations)))
          (table (and relation (getf relation :table))))
     (unless (and table
@@ -439,8 +447,24 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
 (defun physical-index-scan-parameter (node)
   (seventh node))
 
+(defun matching-physical-index-path (node relation)
+  "Return the registered index path if it still matches the resolved scan."
+  (let* ((path (getf relation :path))
+         (index (and path (eq (select-scan-path-kind path) :index-scan)
+                     (select-scan-path-index path))))
+    (and index
+         (= (pg-index-oid index) (fourth node))
+         (= (pg-index-table-oid index) (third node))
+         path)))
+
+(defun checked-physical-index-path (node relation)
+  "Require a matching path once admission can no longer downgrade the scan."
+  (or (matching-physical-index-path node relation)
+      (error "Physical IndexScan has no matching registered index")))
+
 (defun physical-scan-path (node relation)
-  "Resolve a registered scan handle and verify it matches the physical node."
+  "Resolve a registered scan handle and verify it matches the physical node.
+Treat the result as read-only. Matching expressions can share the registered path."
   (let ((table (getf relation :table)))
     (unless (and table
                  (integerp (third node))
@@ -449,15 +473,13 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
   (case (first node)
     (:seq-scan (make-select-scan-path :kind :seq-scan))
     (:index-scan
-     (let* ((path (getf relation :path))
-            (index (and (eq (select-scan-path-kind path) :index-scan)
-                        (select-scan-path-index path))))
-       (unless (and index
-                    (= (pg-index-oid index) (fourth node))
-                    (= (pg-index-table-oid index) (third node)))
-         (error "Physical IndexScan has no matching registered index"))
+     (let ((path (checked-physical-index-path node relation)))
+       (when (and (eq (select-scan-path-qual path) (fifth node))
+                  (eq (select-scan-path-key path) (sixth node))
+                  (eq (select-scan-path-parameter-expr path) (physical-index-scan-parameter node)))
+         (return-from physical-scan-path path))
        (make-select-scan-path :kind :index-scan
-                              :index index
+                              :index (select-scan-path-index path)
                               :qual (fifth node)
                               :key (sixth node)
                               :range (select-scan-path-range path)
@@ -469,23 +491,22 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
   "Validate scan handles and return sorted, unique index lease relfilenodes.
 Include selected scan indexes and registered TOAST indexes, signalling an error
 if a registered TOAST index is missing."
-  (dolist (node (collect-query-plan-nodes (query-plan-physical plan)))
-    (when (eq (first node) :index-scan)
-      (physical-scan-path node (physical-scan-relation node registered-relations))))
-  (dolist (relation registered-relations)
-    (let ((toast-nodes (getf relation :registered-toast-nodes)))
-      (when (and toast-nodes (< (buf-nblocks (second toast-nodes)) 2))
-        (ereport "XX001" "TOAST index is missing"))))
-  (sort
-   (remove-duplicates
-    (loop for relation in registered-relations
-          for path = (getf relation :path)
-          for toast-nodes = (getf relation :registered-toast-nodes)
-          append (append (when toast-nodes (list (second toast-nodes)))
-                         (when (and path (eq (select-scan-path-kind path) :index-scan))
-                           (list (pg-index-relfilenode (select-scan-path-index path))))))
-    :test #'eql)
-   #'<))
+  (map-query-plan-nodes
+   (lambda (node)
+     (when (eq (first node) :index-scan)
+       (checked-physical-index-path node (physical-scan-relation node registered-relations))))
+   (query-plan-physical plan))
+  (let ((nodes nil))
+    (dolist (relation registered-relations)
+      (let ((toast-nodes (getf relation :registered-toast-nodes))
+            (path (getf relation :path)))
+        (when toast-nodes
+          (when (< (buf-nblocks (second toast-nodes)) 2)
+            (ereport "XX001" "TOAST index is missing"))
+          (pushnew (second toast-nodes) nodes))
+        (when (and path (eq (select-scan-path-kind path) :index-scan))
+          (pushnew (pg-index-relfilenode (select-scan-path-index path)) nodes))))
+    (sort nodes #'<)))
 
 ;; Plain vectors use the same representation in memory and in a spill run.
 ;; Terminal wire sorts can retain only projected values. Other consumers need

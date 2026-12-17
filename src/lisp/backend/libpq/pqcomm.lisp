@@ -12,6 +12,8 @@
   (logior (ash (aref b off) 8)
           (aref b (1+ off))))
 
+(declaim (sb-ext:maybe-inline bytes-to-u32))
+
 (defun bytes-to-u32 (b off)
   (logior (ash (aref b off) 24)
           (ash (aref b (+ off 1)) 16)
@@ -24,16 +26,37 @@
           (aref b 1) (logand v #xFF))
     b))
 
+(declaim (inline store-wire-u32))
+(defun store-wire-u32 (buffer position value)
+  "Store VALUE in network byte order in four bytes starting at POSITION.
+The caller must provide enough space in BUFFER."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum position)
+           (type (unsigned-byte 32) value))
+  (setf (aref buffer position) (ldb (byte 8 24) value)
+        (aref buffer (+ position 1)) (ldb (byte 8 16) value)
+        (aref buffer (+ position 2)) (ldb (byte 8 8) value)
+        (aref buffer (+ position 3)) (ldb (byte 8 0) value)))
+
 (defun u32-to-bytes (v)
-  (let ((b (make-array 4 :element-type '(unsigned-byte 8))))
-    (setf (aref b 0) (logand (ash v -24) #xFF)
-          (aref b 1) (logand (ash v -16) #xFF)
-          (aref b 2) (logand (ash v -8) #xFF)
-          (aref b 3) (logand v #xFF))
-    b))
+  (let ((bytes (make-array 4 :element-type '(unsigned-byte 8))))
+    (store-wire-u32 bytes 0 (ldb (byte 32 0) v))
+    bytes))
 
 (defun string->bytes (string)
   (sb-ext:string-to-octets string :external-format :utf-8))
+
+(defun sql-text-octet-length (text)
+  "Count UTF-8 bytes, using the encoder to report invalid input."
+  (or (when (stringp text)
+        (let ((end (length text)))
+          (if (<= end 4096)
+              (%string-span-utf8-size text 0 end)
+              (loop for start from 0 below end by 4096
+                    for span = (%string-span-utf8-size text start (min end (+ start 4096)))
+                    unless span return nil
+                      sum span))))
+      (length (string->bytes text))))
 
 (defun %decode-short-utf8-octets (bytes start end &optional reuse)
   "Decode a bounded UTF-8 span into an owned string.
@@ -116,7 +139,7 @@ REUSE may supply private storage of the chosen element type and exact length."
                (make-string (- limit start) :element-type
                             (if compact-ascii-p 'base-char 'character))))))
       (when (and compact-ascii-p (<= 0 start limit (length bytes))
-                 (<= (- limit start) 4096))
+                 (typep (- limit start) '(unsigned-byte 16)))
         (let ((decoded (%decode-short-utf8-octets
                         bytes start limit
                         (and (typep reuse '(simple-array character (*))) reuse))))
@@ -194,8 +217,21 @@ the type and two NIL values immediately, leaving the length and body unread."
             ;; allocating or attempting to consume an unbounded body.
             (values type-byte length-bytes nil))))))
 
-(defun decode-frontend-message (type-byte length-bytes payload)
-  "Validate raw frame fields and construct a frontend message.
+(defun zero-octet-position (bytes)
+  "Return the first zero's index in the active sequence, or NIL.
+The identical POSITION forms let SBCL specialize the simple octet vector
+branch while the general branch respects fill pointers."
+  (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
+      (position 0 bytes)
+      (position 0 bytes)))
+
+(defun simple-query-terminator (payload)
+  "Return the sole trailing NUL's offset, or NIL for a malformed query."
+  (let ((end (zero-octet-position payload)))
+    (and end (= end (1- (length payload))) end)))
+
+(defun validate-frontend-frame (type-byte length-bytes payload)
+  "Check the envelope and type-specific constraints before using PAYLOAD.
 
 Production callers run this inside the live-operation gate."
   (labels ((reject (message)
@@ -211,13 +247,22 @@ Production callers run this inside the live-operation gate."
         (reject "terminate message must not contain a payload"))
       (unless (and payload (= (length payload) (- length 4)))
         (reject "incomplete frontend message body"))
-      (when (= type-byte (char-code #\Q))
-        (let ((terminator (position 0 payload)))
-          (unless (and terminator
-                       (= terminator (1- (length payload))))
-            (reject
-             "simple query message must contain one trailing null byte"))))
-      (make-frontend-message (code-char type-byte) payload))))
+      (when (and (= type-byte (char-code #\Q))
+                 (not (simple-query-terminator payload)))
+        (reject "simple query message must contain one trailing null byte"))
+      payload)))
+
+(defun query-string (message &key (compact-ascii-p t))
+  "Decode the payload of an already validated Simple Query message.
+Validation guarantees a single trailing NUL, which the decoder omits.
+Replication requests the full character representation for command parsing."
+  (let ((payload (frontend-message-payload message)))
+    (bytes->string payload :end (1- (length payload)) :compact-ascii-p compact-ascii-p)))
+
+(defun decode-frontend-message (type-byte length-bytes payload)
+  "Construct a message for callers that consume both the type and payload."
+  (validate-frontend-frame type-byte length-bytes payload)
+  (make-frontend-message (code-char type-byte) payload))
 
 ;;; ---- writing ----
 
@@ -226,16 +271,33 @@ Production callers run this inside the live-operation gate."
 (defvar *before-frontend-message* nil
   "Drain pending output for the destination stream before writing a protocol frame.")
 
+(defvar *buffered-select-stream* nil
+  "Destination of an extended SELECT whose small replies can wait for Flush or Sync.")
+
 (defun write-message (stream type payload)
-  "Write a frame to the frontend unless this backend has suppressed output."
+  "Write a frame to the frontend unless this backend has suppressed output.
+Small frames use one stream write. Larger ones use the temporary buffer only
+for the header and send the active payload directly."
   (when (backend-frontend-output-suppressed-p stream)
     (return-from write-message nil))
   (when *before-frontend-message*
     (funcall *before-frontend-message* stream))
-  (write-byte (char-code type) stream)
-  (write-sequence (u32-to-bytes (+ 4 (length payload))) stream)
-  (write-sequence payload stream)
-  (force-output stream))
+  (let ((frame (make-array 64 :element-type '(unsigned-byte 8)))
+        (size (length payload)))
+    (declare (dynamic-extent frame))
+    (setf (aref frame 0) (char-code type))
+    (store-wire-u32 frame 1 (+ 4 size))
+    (if (<= size (- (length frame) 5))
+        (progn
+          (replace frame payload :start1 5)
+          (write-sequence frame stream :end (+ 5 size)))
+        (progn
+          (write-sequence frame stream :end 5)
+          (write-sequence payload stream))))
+  ;; Keep BindComplete and CommandComplete in the socket buffer. Errors,
+  ;; notices, suspension and ReadyForQuery still flush all preceding frames.
+  (unless (and (eq stream *buffered-select-stream*) (member type '(#\2 #\C)))
+    (force-output stream)))
 
 (defun make-payload ()
   (make-array 0 :adjustable t :fill-pointer 0

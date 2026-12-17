@@ -29,7 +29,7 @@ class ObservedConnection(RawConnection):
             name, value, _ = body.decode().split("\0")
             if name == "application_name":
                 self.names.append(value)
-            if name in ("application_name", "TimeZone"):
+            if name in ("application_name", "TimeZone", "DateStyle"):
                 self.statuses.append([name, value])
         elif kind == b"N":
             fields = self.error_fields(body)
@@ -191,6 +191,16 @@ def observe(port, native=None):
             ("timezone_coalesced", "SET TimeZone='Europe/Warsaw'; SET TimeZone='UTC'"),
             ("timezone_final", "SET TimeZone='Europe/Warsaw'; SHOW TimeZone"),
             ("timezone_reset", "RESET TimeZone; SHOW TimeZone"),
+            ("local_begin", "BEGIN"),
+            ("local_timezone", "SET LOCAL TimeZone='Europe/Warsaw'"),
+            ("local_unchanged", "SHOW TimeZone"),
+            ("local_save", "SAVEPOINT zone"),
+            ("local_override", "SET LOCAL TimeZone='UTC'"),
+            ("local_restore", "ROLLBACK TO SAVEPOINT zone"),
+            ("local_commit", "COMMIT"),
+            ("date_begin", "BEGIN"),
+            ("date_changed", "SET DateStyle='ISO, DMY'"),
+            ("date_rollback", "ROLLBACK"),
         )
         for label, sql in steps:
             wire.names.clear()

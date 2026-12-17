@@ -163,7 +163,6 @@ Caller must first verify its WAL boundary is durable and fence write failure."
   (assert (sb-thread:holding-mutex-p *clog-lock*))
   (let ((tag (clog-commit-completion-tag completion)))
     (clog-write-status-under-lock (clog-commit-tag-xid tag) +clog-committed+ :fsync fsync)
-    (unless fsync (finish-output *clog-stream*))
     (remhash (xid32-of (clog-commit-tag-xid tag)) *clog-pending-commits*)
     (setf (clog-commit-completion-state completion) :materialized))
   (values))
@@ -331,20 +330,33 @@ snapshot alone cannot prevent a new stage."
       (fsync-directory *pgdata*)))
   (values))
 
-(defun clog-read-byte-under-lock (position)
-  (file-position *clog-stream* position)
-  (or (read-byte *clog-stream* nil nil)
-      (if (< (min position (file-length *clog-stream*))
-             (gethash *clog-stream* *clog-stream-extents* 0))
-          (ereport "XX001" "transaction status file ~a is truncated at byte ~d"
-                   (clog-path) position)
-          0)))
+(defun clog-transfer-byte-under-lock (position &optional value)
+  "Read one raw status byte or write VALUE, including zero, without moving
+the stream position. The CLOG lock serializes access to the open file.
+A missing byte beyond the known extent reads as zero. A shorter file signals
+truncation."
+  (let ((buffer (make-array 1 :element-type '(unsigned-byte 8))))
+    (declare (dynamic-extent buffer))
+    (unless (open-stream-p *clog-stream*)
+      (error "transaction status stream is closed"))
+    (when value
+      (unless (output-stream-p *clog-stream*)
+        (error "transaction status stream is read-only"))
+      (setf (aref buffer 0) value))
+    (let ((count (port-transfer-file-bytes
+                  (sb-sys:fd-stream-fd *clog-stream*) buffer 1 position value)))
+      (cond ((plusp count) (aref buffer 0))
+            ((< (min position (file-length *clog-stream*))
+                (gethash *clog-stream* *clog-stream-extents* 0))
+             (ereport "XX001" "transaction status file ~a is truncated at byte ~d"
+                      (clog-path) position))
+            (t 0)))))
 
 (defun clog-read-status-under-lock (xid)
   (assert (sb-thread:holding-mutex-p *clog-lock*))
   (if *clog-stream*
       (ldb (byte 2 (clog-bit-shift xid))
-           (clog-read-byte-under-lock (clog-byte-index xid)))
+           (clog-transfer-byte-under-lock (clog-byte-index xid)))
       +clog-in-progress+))
 
 (defun clog-file-extent ()
@@ -357,14 +369,14 @@ snapshot alone cannot prevent a new stage."
         extent))))
 
 (defun clog-write-status-under-lock (xid status &key fsync)
-  ;; Read the raw byte, not the logical overlay, so another pending slot in
-  ;; this byte cannot leak into storage through this read-modify-write.
+  ;; Preserve neighboring packed statuses using the raw byte. The logical
+  ;; pending overlay remains separate from this read-modify-write.
+  ;; The positional write reaches the file directly. FSYNC requests durability.
   (assert (sb-thread:holding-mutex-p *clog-lock*))
   (unless *clog-stream* (clog-init-under-lock))
   (let ((pos (clog-byte-index xid)) (shift (clog-bit-shift xid)))
-    (let ((old (clog-read-byte-under-lock pos)))
-      (file-position *clog-stream* pos)
-      (write-byte (dpb status (byte 2 shift) old) *clog-stream*)
+    (let ((old (clog-transfer-byte-under-lock pos)))
+      (clog-transfer-byte-under-lock pos (dpb status (byte 2 shift) old))
       (let ((extent (gethash *clog-stream* *clog-stream-extents* 0)))
         (when (>= pos extent)
           (setf (gethash *clog-stream* *clog-stream-extents*) (1+ pos))))

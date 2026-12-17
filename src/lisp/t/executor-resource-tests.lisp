@@ -170,8 +170,8 @@
          (unwind-protect
               (progn
                 (setf (symbol-function 'pg::open-query-temp-input)
-                      (lambda (pathname)
-                        (setf wrapper (wrap-resource-test-stream (funcall open pathname) :failures :always))))
+                      (lambda (&rest arguments)
+                        (setf wrapper (wrap-resource-test-stream (apply open arguments) :failures :always))))
                 (ok (eq :original
                         (catch 'reader-return
                           (pg::with-query-temp-files
@@ -291,8 +291,8 @@
        (unwind-protect
             (progn
               (setf (symbol-function opener)
-                    (lambda ()
-                      (multiple-value-bind (path stream) (funcall original)
+                    (lambda (&rest arguments)
+                      (multiple-value-bind (path stream) (apply original arguments)
                         (push stream streams)
                         (if (plusp skip-opens)
                             (decf skip-opens)
@@ -347,10 +347,9 @@
     (check-interrupted-spill-open-cleanup
      'pg::open-query-temp-output
      (lambda ()
-       (let ((path
-               (pg::with-query-temp-output (path output)
-                 (pg::query-spill-write-record output #(1))
-                 path)))
+       (multiple-value-bind (path output) (pg::open-query-temp-output nil t)
+         (pg::query-spill-write-record output (pg::hash-aggregate-spill-record #(1)))
+         (pg::finish-query-temp-stream output t)
          (pg::hash-aggregate-partition-spill path '((:col 1 :type :int4 :typmod nil)) 1)))
      1))
 

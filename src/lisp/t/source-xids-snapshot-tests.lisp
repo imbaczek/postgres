@@ -160,7 +160,7 @@
                                   (pg::wal-encode-record pg::+wal-record-pages+ 0 128
                                                          (pg::wal-encode-page-images (list image) end)))
         (pg::physical-store-input store end
-                                  (pg::wal-encode-record pg::+wal-record-commit+ 4 end (empty-octets)))
+                                  (pg::wal-encode-record pg::+wal-record-commit+ 4 end (pg::wal-encode-commit-timestamp 0)))
         (pg::physical-store-flush store)
         (pg::clog-init :initialize t)
         (unwind-protect

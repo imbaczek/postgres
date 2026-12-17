@@ -12,23 +12,69 @@
   ;; Additional values are optional datum origins, TOAST slice context, and
   ;; source presence.  Presence NIL is unknown; #() is known empty.  Borrowed
   ;; carriers are immutable and must be copied when retained.
-  next-function close-function release-function closed-p)
+  ;; NIL NEXT-FUNCTION marks closing or closed. EOF alone leaves it present.
+  next-function close-function release-function registry slot)
+
+;; Portal owners retain the same registry across suspension and resume.
+;; Like ResourceOwnerRemember, keep small sets in an array. Each iterator
+;; knows its slot, so removal stays constant time even for wide plans.
+(defstruct (sql-iterator-registry
+            (:print-object
+             (lambda (registry stream)
+               (print-unreadable-object (registry stream :type t :identity t)))))
+  (items (make-array 8 :initial-element nil) :type simple-vector)
+  (count 0 :type fixnum))
+
+(defun register-sql-iterator (registry iterator)
+  "Retain ITERATOR in REGISTRY on its owner's thread until it closes."
+  (let ((n (sql-iterator-registry-count registry))
+        (items (sql-iterator-registry-items registry)))
+    (when (= n (length items))
+      (setf items (replace (make-array (* 2 n) :initial-element nil) items)
+            (sql-iterator-registry-items registry) items))
+    (sb-sys:without-interrupts
+      (setf (svref items n) iterator
+            (sql-iterator-registry iterator) registry
+            (sql-iterator-slot iterator) n
+            (sql-iterator-registry-count registry) (1+ n)))))
+
+(defun unregister-sql-iterator (iterator)
+  "Remove ITERATOR on its owner's thread under CLOSE-SQL-ITERATOR's interrupt mask.
+Use its retained registry even when a nested query is active. Move the last
+iterator into the vacated slot and update its slot index."
+  (let ((registry (sql-iterator-registry iterator)))
+    (when registry
+      (let* ((items (sql-iterator-registry-items registry))
+             (n (decf (sql-iterator-registry-count registry)))
+             (tail (svref items n))
+             (slot (sql-iterator-slot iterator)))
+        (setf (svref items slot) tail
+              (sql-iterator-slot tail) slot
+              (svref items n) nil
+              (sql-iterator-registry iterator) nil)))))
+
+(defun open-sql-iterators (registry)
+  "Snapshot before callbacks close other iterators and rearrange live slots."
+  (loop with items = (sql-iterator-registry-items registry)
+        for i below (sql-iterator-registry-count registry)
+        collect (svref items i)))
 
 (defun make-sql-iterator (next &optional close release)
   ;; RELEASE is for short ownership cleanup that must survive an interrupted
   ;; CLOSE.  It runs in the protected cleanup even if CLOSE signals an error;
   ;; page-handle release therefore belongs here rather than in CLOSE alone.
+  (unless next (error "SQL iterator requires a pull function"))
   (let ((iterator (%make-sql-iterator :next-function next :close-function close
                                       :release-function release)))
-    (when *sql-open-iterators* (setf (gethash iterator *sql-open-iterators*) t))
+    (when *sql-open-iterators* (register-sql-iterator *sql-open-iterators* iterator))
     iterator))
 
 (declaim (inline sql-iterator-next-after-poll))
 
 (defun sql-iterator-next-after-poll (iterator)
   "Forward a pull from a wrapper that already checked for interrupts."
-  (unless (sql-iterator-closed-p iterator)
-    (funcall (sql-iterator-next-function iterator))))
+  (let ((next (sql-iterator-next-function iterator)))
+    (when next (funcall next))))
 
 (defun sql-iterator-next (iterator)
   (check-for-interrupts)
@@ -36,8 +82,9 @@
 
 (defun close-sql-iterator (iterator)
   (sb-sys:without-interrupts
-    (when (and iterator (not (sql-iterator-closed-p iterator)))
-      (setf (sql-iterator-closed-p iterator) t)
+    (when (and iterator (sql-iterator-next-function iterator))
+      ;; Mark closed before a callback can recursively pull or close this iterator.
+      (setf (sql-iterator-next-function iterator) nil)
       (unwind-protect
            (sb-sys:with-local-interrupts
              (when (sql-iterator-close-function iterator)
@@ -45,9 +92,8 @@
         (unwind-protect
              (when (sql-iterator-release-function iterator)
                (funcall (sql-iterator-release-function iterator)))
-          (when *sql-open-iterators* (remhash iterator *sql-open-iterators*))
-          (setf (sql-iterator-next-function iterator) nil
-                (sql-iterator-close-function iterator) nil
+          (unregister-sql-iterator iterator)
+          (setf (sql-iterator-close-function iterator) nil
                 (sql-iterator-release-function iterator) nil)))))
   (values))
 
@@ -113,6 +159,9 @@
                             :capture-presence-p t))
 
 (defun close-query-replay-store (store)
+  "Close STORE's readers and producer, then release its spool and temporary file.
+If reader cleanup is interrupted, the remaining cleanup still runs.
+Repeated calls have no effect."
   (sb-sys:without-interrupts
     (unless (query-replay-store-closed-p store)
       (setf (query-replay-store-closed-p store) t)
@@ -178,6 +227,48 @@ ownership is claimed, close the newly created store."
         (when (and claimed (not complete))
           (close-query-replay-store store))))))
 
+(defun sequential-compact-replay-p (spool)
+  (and (query-row-spool-compact-p spool)
+       (not (query-row-spool-indexed-p spool))
+       (not (query-row-spool-wire-text-slots spool))))
+
+(defun replay-buffer-limit (spool)
+  "Keep the default frame size for small budgets and cap growth at one quarter."
+  (max +query-sort-spill-buffer-size+
+       (min +query-compact-spill-max-frame-size+
+            (floor (query-row-spool-memory-limit spool) 4))))
+
+(defun spill-query-replay-rows (spool incoming)
+  "Select a sequential replay format before opening the spill file.
+Start with the capacity selected for retained rows. If the incoming
+row needs a larger frame, try the spool limit. The chosen capacity
+remains fixed once the writer opens."
+  (when (sequential-compact-replay-p spool)
+    (let ((buffer (make-query-row-spill-buffer spool))
+          (limit (replay-buffer-limit spool)))
+      (flet ((fits (item)
+               (check-for-interrupts)
+               (encode-query-sort-spill-item item buffer)))
+        (unless (or (fits incoming)
+                    (and (> limit (length buffer))
+                         (progn
+                           (setf buffer (make-query-sort-spill-buffer limit))
+                           (fits incoming)))
+                    (some #'fits (query-row-spool-rows spool)))
+          (setf buffer nil)))
+      (if buffer
+          (setf (query-row-spool-compact-buffer-size spool) (length buffer)
+                (query-row-spool-compact-output-buffer spool) buffer)
+          (setf (query-row-spool-compact-p spool) nil))))
+  (query-row-spool-spill spool))
+
+(defun replay-presence-pair-p (store)
+  "Use (row . presence) when a replay item needs no origin slot.
+Hash spill has its own scalar codec for triples. Adopted raw rows carry no metadata."
+  (and (query-replay-store-capture-presence-p store)
+       (not (query-replay-store-capture-origins-p store))
+       (not (query-row-spool-hash-spill-p (query-replay-store-spool store)))))
+
 (defun append-query-replay-row (store row &optional (origins *query-row-origins*)
                                             (presence *query-row-presence*))
   "Copy borrowed values only when the replay spool can retain them in memory."
@@ -191,14 +282,22 @@ ownership is claimed, close the newly created store."
              (if copy-p (copy-query-sort-value value) value)))
       (declare (inline retained))
       (let* ((payload (retained row))
-             (item (if (or capture-origins-p capture-presence-p)
-                       (list payload
-                             (when capture-origins-p (retained (datum-origins-for-spill origins)))
-                             (when capture-presence-p (retained presence)))
-                       payload)))
+             (item (cond ((replay-presence-pair-p store) (cons payload (retained presence)))
+                         ((or capture-origins-p capture-presence-p)
+                          (list payload
+                                (when capture-origins-p (retained (datum-origins-for-spill origins)))
+                                (when capture-presence-p (retained presence))))
+                         (t payload))))
         (unless (query-row-spool-pathname spool)
           (incf (query-row-spool-memory-bytes spool) 16))
-        (query-row-spool-append spool item)
+        (flet ((spill (target) (spill-query-replay-rows target item)))
+          (declare (dynamic-extent #'spill))
+          (let ((charge (nth-value 1 (query-row-spool-append spool item #'spill))))
+            ;; A later narrow row may trigger spill. Use the memory estimate
+            ;; now to avoid sizing retained arrays again when the file opens.
+            (when (and charge (> charge +query-sort-spill-buffer-size+)
+                       (sequential-compact-replay-p spool))
+              (setf (query-row-spool-compact-buffer-size spool) (replay-buffer-limit spool)))))
         (if (query-row-spool-pathname spool)
             (setf (query-replay-store-memory-rows store) nil)
             (vector-push-extend item (query-replay-store-memory-rows store)))))))
@@ -218,9 +317,40 @@ ownership is claimed, close the newly created store."
                      (close-sql-iterator (query-replay-store-producer store))
                      (query-row-spool-seal spool)))))))
 
-(defun make-query-replay-reader (store &key candidate-p rewind-memory-p borrow-memory-p bookmark-p values-only-p
-                                         wire-text-slots)
-  "Read owned rows unless BORROW-MEMORY-P is set for a sealed spool.
+(defun scalar-replay-row-p (row)
+  "Can a join copy just the slots without exposing mutable spool data?"
+  (and (simple-vector-p row)
+       (loop for value across row
+             always (or (numberp value) (symbolp value)))))
+
+(defun restore-query-replay-row (store value candidate-p borrow-memory-p values-only-p join-mode)
+  "Apply candidate selection before copying a replay item into its consumer's row."
+  (let* ((origins-p (query-replay-store-capture-origins-p store))
+         (presence-p (query-replay-store-capture-presence-p store))
+         (row (if (or origins-p presence-p) (first value) value))
+         (disk-p (query-row-spool-pathname (query-replay-store-spool store))))
+    (case (if candidate-p (funcall candidate-p row) t)
+      ((nil) (values nil t))
+      (:count-match (values #() t))
+      (otherwise
+       (values (if (or disk-p borrow-memory-p (eq join-mode :read-only)
+                       (and join-mode (scalar-replay-row-p row)))
+                   row
+                   (copy-query-sort-value row))
+               t
+               (when (and origins-p (not values-only-p))
+                 (datum-origins-from-spill (second value)))
+               nil
+               (when (and presence-p (not values-only-p))
+                 (let ((presence (if (replay-presence-pair-p store) (cdr value) (third value))))
+                   (if (or disk-p join-mode) presence (copy-query-sort-value presence)))))))))
+
+(defun make-query-replay-reader (store &key candidate-p rewind-p borrow-memory-p bookmark-p values-only-p
+                                         wire-text-slots join-mode)
+  "By default return owned rows. BORROW-MEMORY-P requires a sealed spool.
+JOIN-MODE :COPY-SLOTS permits borrowing immutable scalars and presence vectors.
+:READ-ONLY also borrows mutable values for a synchronous scalar consumer.
+In both modes presence is immutable. No caller may mutate a borrowed value.
 VALUES-ONLY-P omits origin and presence output and permits borrowing the row payload of a metadata spool.
 WIRE-TEXT-SLOTS is for synchronous terminal wire output. Marked fields read from
 compact records can borrow octets until the next pull from this reader.
@@ -228,8 +358,8 @@ Borrowed rows are read-only and valid while the store is open. CANDIDATE-P may i
 the borrowed row before copying it. A rejected row advances the position and
 returns NIL with PRESENT-P true, preserving its ordinal for callers tracking
 matches across replays. :COUNT-MATCH returns an empty vector without copying the row.
-With REWIND-MEMORY-P, also return a function that
-rewinds a fully cached reader and reports whether reuse was possible.
+With REWIND-P, return a second function that rewinds a sealed replay.
+A spilled reader reuses its stream and buffer but discards buffered offsets.
 With BOOKMARK-P, the second value captures or restores positions shared by its readers.
 Unsealed stores require an index so bookmarks remain valid after spill."
   ;; Each reader keeps its own position and input stream. Closing a reader
@@ -237,9 +367,10 @@ Unsealed stores require an index so bookmarks remain valid after spill."
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
          (block-reader nil)
-         (capture-origins-p (query-replay-store-capture-origins-p store))
-         (capture-presence-p (query-replay-store-capture-presence-p store))
-         (metadata-p (or capture-origins-p capture-presence-p)))
+         (direct-p (and (eq join-mode :read-only) (not candidate-p) (not values-only-p)
+                        (replay-presence-pair-p store)))
+         (metadata-p (or (query-replay-store-capture-origins-p store)
+                         (query-replay-store-capture-presence-p store))))
     (when (and bookmark-p (not indexed-p)
                (not (query-row-spool-sealed-p (query-replay-store-spool store))))
       (error "Replay bookmarks require a sealed or indexed spool"))
@@ -269,7 +400,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                (unless input
                                  (let ((compact-p (query-row-spool-compact-p spool))
                                        (hash-spill-p (query-row-spool-hash-spill-p spool)))
-                                   (when compact-p (setf compact-buffer (make-query-sort-spill-buffer)))
+                                   (when compact-p (setf compact-buffer (make-query-row-spill-buffer spool)))
                                    (setf input (open-query-temp-input (query-row-spool-pathname spool)
                                                                       compact-p hash-spill-p))
                                    (when (and compact-p (not hash-spill-p) (not indexed-p)
@@ -298,18 +429,10 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                    (when (eq value +query-spill-eof+)
                      (ereport "XX001" "unexpected end of spilled query rows"))
                    (incf index)
-                   (let ((row (if metadata-p (first value) value))
-                         (disk-p (query-row-spool-pathname spool)))
-                     (case (if candidate-p (funcall candidate-p row) t)
-                       ((nil) (values nil t))
-                       (:count-match (values #() t))
-                       (otherwise
-                        (values (if (or disk-p borrow-memory-p) row (copy-query-sort-value row)) t
-                                (when (and capture-origins-p (not values-only-p))
-                                  (datum-origins-from-spill (second value)))
-                                nil
-                                (when (and capture-presence-p (not values-only-p))
-                                  (if disk-p (third value) (copy-query-sort-value (third value))))))))))))
+                   (if direct-p
+                       (values (car value) t nil nil (cdr value))
+                       (restore-query-replay-row store value candidate-p borrow-memory-p
+                                                 values-only-p join-mode))))))
            (lambda ()
              (setf compact-buffer nil block-reader nil)
              (when input (finish-query-temp-stream input nil))
@@ -325,11 +448,16 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                  offset (unless indexed-p (or (cdr bookmark) first-offset)))
                            (when (and input offset) (file-position input offset)))
                          (cons index (unless indexed-p offset))))))
-          (rewind-memory-p
+          (rewind-p
            (values reader
                    (lambda ()
-                     (when (and (query-replay-store-eof-p store)
-                                (not (query-row-spool-pathname (query-replay-store-spool store))))
-                       (setf index 0)
+                     (when (query-row-spool-sealed-p (query-replay-store-spool store))
+                       (when input
+                         (unless (file-position input first-offset)
+                           (error "Cannot rewind query replay spill"))
+                         (when (and compact-buffer (not indexed-p))
+                           (setf block-reader
+                                 (make-compact-spill-block-reader input compact-buffer wire-text-slots))))
+                       (setf index 0 offset nil)
                        t))))
           (t reader))))

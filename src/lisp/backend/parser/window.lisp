@@ -560,19 +560,21 @@
   (append (mapcar #'car (getf spec :order)) (copy-list (getf spec :partition))))
 
 (defun window-input-keys-in-analysis-order (descriptors)
-  "Keep the key order established by named and inline definitions."
+  "Return active keys in analysis order and any remaining CTE output keys.
+An unused declaration cannot force an expression below an active window."
   (let ((required (loop for descriptor in descriptors append (window-specification-keys descriptor)))
-        (keys nil))
+        (keys nil) (junk nil))
     (loop for spec across (or *select-window-specifications* #())
           do (dolist (key (window-specification-keys spec))
-               (when (or *cte-definition-analysis-p*
-                         (find key required :test #'analyzed-expression-identical-p))
-                 (pushnew key keys :test #'analyzed-expression-identical-p))))
-    ;; Descriptors are normally backed by a specification, including keys
-    ;; lifted through a child. Retain any descriptor-only keys as well.
+               (cond ((find key required :test #'analyzed-expression-identical-p)
+                      (pushnew key keys :test #'analyzed-expression-identical-p))
+                     (*cte-definition-analysis-p*
+                      (pushnew key junk :test #'analyzed-expression-identical-p)))))
     (dolist (key required)
       (pushnew key keys :test #'analyzed-expression-identical-p))
-    (nreverse keys)))
+    (if descriptors
+        (values (nreverse keys) (nreverse junk))
+        (nreverse junk))))
 
 (defun finalize-query-windows (targets order group-keys scope aggregate-p width)
   ;; C skips window paths without active windows. Shared CTE definitions
@@ -581,7 +583,7 @@
              (not (and *cte-definition-analysis-p* *window-key-targets*)))
     (return-from finalize-query-windows (values order width nil nil)))
   ;; Rewrite grouped inputs, assign shared key slots, then lower window references.
-  (let ((keys nil) (used nil))
+  (let ((keys nil) (used nil) (junk nil))
     ;; C's SQL99 target list evaluates selected expressions before independent
     ;; junk keys. Whole selected keys share a slot; arbitrary subexpressions do not.
     (when (and *cte-definition-analysis-p* *window-key-targets*
@@ -594,10 +596,22 @@
     (let ((descriptors (coerce *select-window-functions* 'list)))
       (flet ((normalize (expression)
                (if aggregate-p (rewrite-aggregate-columns expression group-keys scope) expression)))
-        (dolist (key (window-input-keys-in-analysis-order descriptors))
-          (let ((expression (normalize key)))
-            (unless (find expression keys :test #'analyzed-expression-identical-p)
-              (setf keys (append keys (list expression))))))
+        (multiple-value-bind (inputs inactive) (window-input-keys-in-analysis-order descriptors)
+          (dolist (key inputs)
+            (let ((expression (normalize key)))
+              (unless (find expression keys :test #'analyzed-expression-identical-p)
+                (setf keys (append keys (list expression))))))
+          (dolist (key inactive)
+            (let* ((expression (normalize key))
+                   (slot (position expression targets :key (lambda (item) (getf item :expr))
+                                                      :test #'analyzed-expression-identical-p)))
+              (cond (slot
+                     ;; As in make_sort_input_target, a window sortgroupref
+                     ;; keeps this selected expression below a later sort.
+                     (setf (getf (nth slot targets) :window-sort-key) t))
+                    ((not (or (find expression keys :test #'analyzed-expression-identical-p)
+                              (find expression order :key #'car :test #'analyzed-expression-identical-p)))
+                     (pushnew expression junk :test #'analyzed-expression-identical-p))))))
         (when aggregate-p
           (dolist (descriptor descriptors)
             (map-window-expressions #'normalize descriptor)))))
@@ -609,29 +623,30 @@
                            (or (position key targets :key (lambda (item) (getf item :expr))
                                                      :test #'analyzed-expression-identical-p)
                                unselected)))))
-    (labels ((key-reference (expression)
-               (let ((position (position expression keys :test #'analyzed-expression-identical-p)))
-                 (cond (position
-                        (pushnew position used)
-                        (inherit-expression-collation
-                         (list :col (+ width position 1) :type (expr-type expression)
-                               :typmod (expr-typmod expression)
-                               :window-input-expression expression)
-                         (list expression)))
-                       ((or (atom expression)
-                            (member (first expression) '(:subplan :outer-ref :window-ref)))
-                        expression)
-                       (t (map-local-expression-operands #'key-reference expression))))))
-      (dolist (descriptor (coerce *select-window-functions* 'list))
-        (map-window-row-expressions #'key-reference descriptor))
-      (dolist (target targets)
-        (setf (getf target :expr)
-              (lower-window-references (key-reference (getf target :expr)) (+ width (length keys)))))
-      (values
-       (mapcar (lambda (item)
-                 (cons (lower-window-references (key-reference (car item)) (+ width (length keys)))
-                       (cdr item)))
-               order)
-       (+ width (length keys))
-       keys
-       (loop for position below (length keys) unless (member position used) collect position)))))
+    (let ((output-width (+ width (length keys) (length junk))))
+      (labels ((key-reference (expression)
+                 (let ((position (position expression keys :test #'analyzed-expression-identical-p)))
+                   (cond (position
+                          (pushnew position used)
+                          (inherit-expression-collation
+                           (list :col (+ width position 1) :type (expr-type expression)
+                                 :typmod (expr-typmod expression)
+                                 :window-input-expression expression)
+                           (list expression)))
+                         ((or (atom expression)
+                              (member (first expression) '(:subplan :outer-ref :window-ref)))
+                          expression)
+                         (t (map-local-expression-operands #'key-reference expression))))))
+        (dolist (descriptor (coerce *select-window-functions* 'list))
+          (map-window-row-expressions #'key-reference descriptor))
+        (dolist (target targets)
+          (setf (getf target :expr)
+                (lower-window-references (key-reference (getf target :expr)) output-width)))
+        (values
+         (mapcar (lambda (item)
+                   (cons (lower-window-references (key-reference (car item)) output-width)
+                         (cdr item)))
+                 order)
+         output-width
+         (if junk (append keys (nreverse junk)) keys)
+         (loop for position below (- output-width width) unless (member position used) collect position))))))

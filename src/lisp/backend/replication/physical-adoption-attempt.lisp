@@ -339,10 +339,8 @@ and read back. This does not revalidate source or stage or grant operation autho
                                   (physical-adoption-attempt-test-point :before-file-fsync path)
                                   (sb-posix:fsync fd)
                                   (physical-adoption-attempt-test-point :after-file-fsync path))
-                :rename-function (lambda (from to)
-                                   (physical-adoption-attempt-test-point :before-rename path)
-                                   (sb-posix:rename from to)
-                                   (physical-adoption-attempt-test-point :after-rename path))
+                :before-rename (lambda () (physical-adoption-attempt-test-point :before-rename path))
+                :after-rename (lambda () (physical-adoption-attempt-test-point :after-rename path))
                 :fsync-directory-function
                 (lambda (target)
                   (fsync-directory target)

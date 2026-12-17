@@ -52,11 +52,32 @@
       (and (eq source :int4) (member target '(:bool :char)))
       (and (eq target :int4) (member source '(:bool :char)))))
 
+(defun pg::sql-plain-decimal-integer (input start end type)
+  "Try the common decimal form in a string or a Bind byte span.
+Leave general syntax and overflow to SQL-CAST-INTEGER-INPUT for diagnostics."
+  (let* ((negative (and (< start end)
+                        (if (stringp input)
+                            (char= (char input start) #\-)
+                            (= (aref input start) (char-code #\-)))))
+         (first (if negative (1+ start) start)))
+    ;; Bound the probe so malformed fields never build large integers.
+    (when (<= 1 (- end first) 19)
+      (let ((magnitude (pg::sql-ascii-decimal-field input first end)))
+        (when magnitude
+          (let ((value (if negative (- magnitude) magnitude)))
+            (when (ecase type
+                    (:int2 (typep value '(signed-byte 16)))
+                    (:int4 (typep value '(signed-byte 32)))
+                    (:int8 (typep value '(signed-byte 64))))
+              value)))))))
+
 (defun sql-cast-integer-input (text type)
   "Read signed integer input with C pg_strtoint's radix and underscore rules.
 Diagnostics retain the original TEXT, including surrounding whitespace.  As in
 numutils.c, accumulation can report range before later invalid syntax, while
 syntax is checked before the final signed-width range check for TYPE."
+  (let ((value (pg::sql-plain-decimal-integer text 0 (length text) type)))
+    (when value (return-from sql-cast-integer-input value)))
   (let* ((input (string-trim (mapcar #'code-char '(9 10 11 12 13 32)) text))
          (size (length input)) (position 0) (sign 1) (radix 10)
          (prefixed nil) (digits 0) (number 0)
@@ -829,6 +850,8 @@ The second value distinguishes a valid NIL result from an unhandled cast."
       (:int8
        (return-from sql-cast-value
          (if (eq source :int8) (check-sql-integer-width value :int8) value)))))
+  (when (and (member source '(:text :varchar :name)) (member target '(:int2 :int4 :int8)))
+    (return-from sql-cast-value (sql-cast-integer-input value target)))
   ;; Text and varchar share the same Lisp string representation.
   (when (and (stringp value) (member source '(:text :varchar)))
     (case target
@@ -866,8 +889,6 @@ The second value distinguishes a valid NIL result from an unhandled cast."
   ;; through int8, while integer casts check their value directly.  Text uses
   ;; the int2 input function and its own syntax and range diagnostics.
   (when (eq target :int2)
-    (when (member source '(:text :varchar :name))
-      (return-from sql-cast-value (sql-cast-integer-input value :int2)))
     (let ((number (cond ((eq source :numeric)
                          (when (sql-numeric-special-p value)
                            (ereport "0A000" "cannot convert ~a to smallint"
@@ -901,7 +922,6 @@ The second value distinguishes a valid NIL result from an unhandled cast."
      (logand value #xffffffff))
     ((member source '(:text :varchar :name))
      (case target
-       ((:int4 :int8) (sql-cast-integer-input value target))
        (:bool (sql-cast-boolean-input value))
        (:aclitem (pg::sql-aclitem-input value))
        (:uuid (sql-uuid-input value))

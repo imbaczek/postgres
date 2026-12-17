@@ -469,7 +469,13 @@ def verify_spill_resource_totals(server, connection):
         "SELECT (pg_get_publication_tables('sort_method_publication')).relid "
         "FROM observed_index WHERE x < 2 ORDER BY x"
     )
-    project_set_sort = json.loads(raw)[0]["Plan"]
+    projection = json.loads(raw)[0]["Plan"]
+    assert projection["Actual Rows"] == 2, projection
+    if projection["Node Type"] == "Project":
+        projection, = projection["Plans"]
+    assert projection["Node Type"] == "ProjectSet", projection
+    project_set_sort, = projection["Plans"]
+    assert project_set_sort["Node Type"] == "Sort", project_set_sort
     assert project_set_sort["Actual Rows"] == 2, project_set_sort
     assert project_set_sort["Sort Method"] == "in-memory stable sort", project_set_sort
     server.control("(setf pg::*query-work-memory-bytes* 65536)")
@@ -894,6 +900,17 @@ def verify_bind_activity(connection, observer):
     receive_until(connection, b"2")
     text, query_id = observer.query(activity)[0]
     assert text == source.decode() and query_id is not None and query_id != old_id
+    # Replace the current activity before Execute so a stale Bind result
+    # cannot satisfy the check for the original portal's text and query ID.
+    other = "/*" + "λ" * 1100 + "*/ SELECT 2"
+    connection.send(b"P", b"other_activity_stmt\0" + other.encode() + bytes(3))
+    connection.send(b"H", b"")
+    receive_until(connection, b"1")
+    assert observer.query(activity) == [[other[:1024], None]]
+    connection.send(b"E", b"activity_portal\0" + bytes(4))
+    connection.send(b"H", b"")
+    receive_until(connection, b"C")
+    assert observer.query(activity) == [[text, query_id]]
     connection.send(b"S", b"")
     receive_until(connection, b"Z")
 
@@ -978,6 +995,8 @@ def verify_completed_select_survives_rollback(connection, observer):
     connection.send(b"P", b"complete_stmt\0SELECT 1\0\0\0")
     connection.send(b"B", b"complete_portal\0complete_stmt\0" + bytes(6))
     connection.send(b"E", b"complete_portal\0" + bytes(4))
+    # Observe completion before Sync without relying on an eager socket write.
+    connection.send(b"H", b"")
     assert receive_until(connection, b"C").count(b"D") == 1
     assert counters(observer) == [["1", "1", "1"]]
     connection.send(b"S", b"")

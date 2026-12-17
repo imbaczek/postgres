@@ -77,23 +77,40 @@ Stop at the first difference, leaving later field types and counts unchecked."
 
 (declaim (inline sql-string-compare))
 
+#+(and sbcl 64-bit)
+(defun compare-simple-base-strings (left right)
+  "Compare compact strings in character order. Skip equal complete words
+without pinning. EQUAL-PACKED-WORD-PREFIX also accepts unaligned byte spans
+and pins both buffers, which costs more for frequent short comparisons."
+  (declare (type simple-base-string left right)
+           (optimize (speed 3) (safety 1)))
+  (let* ((common (min (length left) (length right)))
+         (words (ash common -3))
+         (start (loop for i fixnum below words
+                      while (= (sb-kernel:%vector-raw-bits left i)
+                               (sb-kernel:%vector-raw-bits right i))
+                      finally (return (* 8 i)))))
+    (loop for i fixnum from start below common
+          for a = (schar left i) for b = (schar right i)
+          do (cond ((char< a b) (return -1))
+                   ((char> a b) (return 1)))
+          finally (return (signum (- (length left) (length right)))))))
+
 (defun sql-string-compare (left right)
   "Return a three-way result using the first differing character or length.
-Skip equal words in long same-layout SBCL strings before using STRING/=
-to find the first differing character."
+Use a direct word comparison for compact strings and skip shared prefixes
+before STRING/= on long character strings."
+  #+(and sbcl 64-bit)
+  (when (and (typep left 'simple-base-string) (typep right 'simple-base-string))
+    (return-from sql-string-compare (compare-simple-base-strings left right)))
   (let* ((start
            #+(or x86-64 arm64)
-           (if (>= (min (length left) (length right)) 32)
-               (let ((shift
-                       (cond ((and (typep left 'simple-base-string)
-                                   (typep right 'simple-base-string)) 0)
-                             ((and (typep left '(simple-array character (*)))
-                                   (typep right '(simple-array character (*)))) 2))))
-                 (if shift
-                     (let ((limit (ash (min (length left) (length right)) shift)))
-                       (ash (equal-packed-word-prefix left right 0 limit) (- shift)))
-                     0))
-               0)
+           (let ((common (min (length left) (length right))))
+             (if (and (>= common 32)
+                      (typep left '(simple-array character (*)))
+                      (typep right '(simple-array character (*))))
+                 (ash (equal-packed-word-prefix left right 0 (ash common 2)) -2)
+                 0))
            #-(or x86-64 arm64) 0)
          (difference (if (zerop start) (string/= left right)
                          (string/= left right :start1 start :start2 start))))
@@ -665,8 +682,8 @@ the full 64-bit ID as a signed value."
   (catalog-cluster-identity *catalog*))
 
 (defun sql-logical-transactional-ddl-supported ()
-  "Advertise support for applying native mixed logical transactions."
-  t)
+  "Advertise the native transactional DDL protocol on this peer."
+  (wal-native-slot-plugin-p "pg_lisp_transactional"))
 
 (defun sql-current-database ()
   (backend-database *backend*))
@@ -888,7 +905,8 @@ the full 64-bit ID as a signed value."
                                     (getf (cdddr call) :routine-input-collation))))
 
 (defun executable-native-builtin (name arguments first-argument call)
-  "Use the analyzed signature, or resolve an older call by its input shape."
+  "Use the analyzed signature. Unary operators and syntax such as GREATEST
+can reach the evaluator without a catalog signature and need input lookup."
   (let ((signature (getf (cdddr call) :builtin-argument-types :unbound)))
     (if (eq signature :unbound)
         (scalar-builtin-for-call name arguments first-argument)

@@ -5,18 +5,19 @@
          (request (getf (getf core :attempt) :request))
          (base (getf core :base)) (generation (first (getf core :generations)))
          (coordinates (getf generation :coordinates)) (anchor (getf generation :anchor))
-         (device (getf (getf (getf core :attempt) :local) :device)))
+         (device (getf (getf (getf core :attempt) :local) :device))
+         (snapshot (when selected (reseed-follow-test-checkpoint 2 192))))
     (when selected
       (setf (getf coordinates :base) 192 (getf coordinates :receive-lsn) 192
             (getf anchor :base) 192 (getf anchor :receive-lsn) 192
-            (getf base :checkpoint-start) 160
+            (getf base :checkpoint-start) (getf snapshot :start)
             (getf base :recovery-control)
             (pg::physical-libpq-octets-datum
              (pg::physical-recovery-control-image 0 (getf request :system-id) 2 0 192 192 42 :state-time 0))
             (getf base :wal-control)
             (pg::physical-libpq-octets-datum
              (pg::wal-encode-control-image
-              192 192 nil :timeline 2 :checkpoint-timeline 2 :namespace :timeline
+              192 192 snapshot :timeline 2 :checkpoint-timeline 2 :namespace :timeline
               :metadata (pg::make-wal-control-metadata (getf request :system-id) pg::+db-in-production+ 0)))))
     (setf core (pg::physical-reseed-follow-copy core))
     (let* ((images (sort (append (list (list "follow.pending" 1 17) (list "receive.initial" 68 17)

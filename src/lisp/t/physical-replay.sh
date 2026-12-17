@@ -48,7 +48,16 @@ compare() {
             -qAt -v ON_ERROR_STOP=1 -f "$TMP/compressed-index-query.sql" >"$TMP/index-$port.rows"
     done
     cmp "$TMP/index-$PORT.rows" "$TMP/index-$TARGET_PORT.rows"
+    sql "$PORT" 'SELECT k,v FROM rewrite_replay ORDER BY k' >"$TMP/source.rewrite"
+    sql "$TARGET_PORT" 'SELECT k,v FROM rewrite_replay ORDER BY k' >"$TMP/target.rewrite"
+    cmp "$TMP/source.rewrite" "$TMP/target.rewrite"
     test "$(sql "$TARGET_PORT" 'SELECT pg_is_in_recovery()')" = t
+}
+check_rewritten_index() {
+    test "$(sql "$TARGET_PORT" 'SELECT v FROM rewrite_replay WHERE k=4294967296')" = 1
+    sql "$TARGET_PORT" 'EXPLAIN SELECT v FROM rewrite_replay WHERE k=512' >"$TMP/rewrite-plan"
+    grep -q 'Index Scan' "$TMP/rewrite-plan"
+    test "$(sql "$TARGET_PORT" 'SELECT v FROM rewrite_replay WHERE k=512')" = -512
 }
 export_wal() {
     cursor=$(sql "$TARGET_PORT" 'SELECT pg_last_wal_replay_lsn()')
@@ -83,6 +92,11 @@ print(",".join(f"({i},'untouched')" for i in range(1000, 1200)))
 PY
 )
 sql "$PORT" "INSERT INTO data VALUES $base_rows"
+rewrite_rows=$(python3 - <<'PY'
+print(",".join(f"({i},{-i})" for i in reversed(range(1024))))
+PY
+)
+sql "$PORT" "CREATE TABLE rewrite_replay (k integer PRIMARY KEY, v integer); INSERT INTO rewrite_replay VALUES $rewrite_rows"
 base_count=$(sql "$PORT" 'SELECT count(*) FROM data')
 checked source "(load \"$BASE/t/physical-replay-native.lisp\")" source-hooks
 checked source "(physical-base-backup \"$TMP/copy/\" \"redo_base\")" backup
@@ -189,7 +203,10 @@ while ! grep -Fxq "$old_toast" "$TMP/tx.log"; do
     attempt=$((attempt + 1)); test "$attempt" -lt 100; sleep 0.1
 done
 PGCONNECT_TIMEOUT=2 "$PSQL" -X -h 127.0.0.1 -p "$PORT" -U postgres -d postgres -qAt -v ON_ERROR_STOP=1 -f "$TMP/compressed-index-insert.sql" >/dev/null
-sql "$PORT" "UPDATE data SET label='updated' WHERE id=1; INSERT INTO data VALUES (3,'next'); UPDATE toast_replay SET body=body || body WHERE id=1; DELETE FROM toast_replay WHERE id=2; SELECT nextval('replay_seq'); CREATE TABLE extra (id integer); INSERT INTO extra VALUES (42); CREATE TABLE empty_after_base (id integer); DROP TABLE base_drop"
+# Each simple-query message is one implicit transaction. Commit the row
+# changes separately so replay can advance up to the deferred catalog change.
+sql "$PORT" "UPDATE data SET label='updated' WHERE id=1; INSERT INTO data VALUES (3,'next'); UPDATE toast_replay SET body=body || body WHERE id=1; DELETE FROM toast_replay WHERE id=2"
+sql "$PORT" "SELECT nextval('replay_seq'); CREATE TABLE extra (id integer); INSERT INTO extra VALUES (42); CREATE TABLE empty_after_base (id integer); DROP TABLE base_drop"
 export_wal
 receive_all
 checked target '(physical-recovery-replay)' deferred
@@ -266,6 +283,15 @@ TARGET=
 start_target
 compare
 checked target '(physical-test-verify-source-xids :generation t)' restored-floor-membership
+# Replay the replacement heap and all levels of its rebuilt primary key.
+# A post-rewrite key beyond int4 also checks the standby's column descriptor.
+sql "$PORT" 'ALTER TABLE rewrite_replay ALTER COLUMN k TYPE bigint'
+sql "$PORT" 'INSERT INTO rewrite_replay VALUES (4294967296,1)'
+export_wal
+receive_all
+checked target '(physical-recovery-replay)' rewrite-replay
+compare
+check_rewritten_index
 checked target '(physical-recovery-restartpoint)' second-restartpoint
 checked target '(assert (= 1 (length (directory (merge-pathnames "*.rp" (physical-restartpoint-directory))))))' generation-gc
 # A Lisp error must not reopen SQL over partially applied state.
@@ -283,6 +309,7 @@ wait "$TARGET" 2>/dev/null || :
 TARGET=
 start_target
 compare
+check_rewritten_index
 if sql "$TARGET_PORT" "INSERT INTO data VALUES (9,'forbidden')" >"$TMP/write.log" 2>&1; then exit 1; fi
 grep -q 'during recovery' "$TMP/write.log"
 checked target '(format t "BASEHEAP=~d~%" (pg-class-relfilenode (gethash "data" (database-tables (gethash "postgres" (catalog-databases *catalog*))))))' base-heap

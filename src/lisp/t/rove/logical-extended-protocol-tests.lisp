@@ -43,6 +43,32 @@
       (register-active-snapshot snapshot registration))
     snapshot))
 
+(rove:deftest sync-retires-portals-once-at-transaction-end
+    (let* ((*backend* (make-backend))
+           (*extended-query-state* (extended-query-state-for-backend *backend*))
+           (*query-execution-owners* (make-hash-table :test #'eq))
+           (portals (extended-query-state-portals *extended-query-state*))
+           (clear (symbol-function 'extended-clear-portals-for-backend))
+           (calls 0))
+      (unwind-protect
+           (with-open-stream (out (make-broadcast-stream))
+             (setf (symbol-function 'extended-clear-portals-for-backend)
+                   (lambda (&rest args) (incf calls) (apply clear args)))
+             (set-backend-state *backend* :in-progress)
+             (setf (gethash "p" portals) (make-extended-portal))
+             (setf (extended-query-state-implicit-p *extended-query-state*) t)
+             (extended-apply-operation out '(:sync) #())
+             (rove:ok (eq :idle (backend-state *backend*)))
+             (rove:ok (not (extended-query-state-implicit-p *extended-query-state*)))
+             (rove:ok (zerop (hash-table-count portals)))
+             (rove:ok (= 1 calls))
+             ;; An idle Sync must still clean up without a commit.
+             (setf (gethash "q" portals) (make-extended-portal))
+             (extended-apply-operation out '(:sync) #())
+             (rove:ok (zerop (hash-table-count portals)))
+             (rove:ok (= 2 calls)))
+        (setf (symbol-function 'extended-clear-portals-for-backend) clear))))
+
 (rove:deftest test-extended-dml-bind-and-sync
     (let* ((*extended-query-state* (make-extended-query-state))
            (*backend* (make-backend))
@@ -121,6 +147,35 @@
              (rove:ok (null (extended-query-state-statement-deadline *extended-query-state*))))
         (when (probe-file path) (delete-file path)))))
 
+(rove:deftest extended-frame-dispatch-follows-complete-validation
+    (loop for (type kind . bytes) in '((#\P :parse 0 0 0 0)
+                                       (#\B :bind 0 0 0 0 0 0 0 0)
+                                       (#\E :execute 0 0 0 0 0)
+                                       (#\C :close 83 0)
+                                       (#\D :describe 80 0)
+                                       (#\S :sync)
+                                       (#\H :flush))
+          do (let ((calls 0))
+               (flet ((dispatch (operation)
+                        (incf calls)
+                        (first operation))
+                      (payload (data)
+                        (make-array (length data) :element-type '(unsigned-byte 8)
+                                                  :initial-contents data)))
+                 (dolist (invalid (cons (append bytes '(99))
+                                        (when (member type '(#\P #\B #\E))
+                                          (list (butlast bytes)))))
+                   (rove:ok (handler-case
+                                (progn
+                                  (call-with-parsed-extended-frame type (payload invalid) #'dispatch)
+                                  nil)
+                              (pg-error (condition)
+                                (and (fatal-error-p condition)
+                                     (string= (pg-error-sqlstate condition) "08P01"))))))
+                 (rove:ok (zerop calls))
+                 (rove:ok (eq kind (call-with-parsed-extended-frame type (payload bytes) #'dispatch)))
+                 (rove:ok (= 1 calls))))))
+
 (rove:deftest test-extended-malformed-frame-precedes-timeout
     (let* ((*backend* (make-backend))
            (*extended-query-state*
@@ -137,6 +192,115 @@
                                (string= (pg-error-sqlstate condition) "08P01")))))
              (rove:ok (zerop (file-position out))))
         (when (probe-file path) (delete-file path)))))
+
+(rove:deftest simple-query-terminator-boundaries
+    (flet ((check (payload valid-p)
+             (let ((header (u32-to-bytes (+ 4 (length payload)))))
+               (rove:ok (eq valid-p (not (simple-query-frame-needs-drain-p header payload))))
+               (rove:ok
+                (handler-case
+                    (let ((message (decode-frontend-message (char-code #\Q) header payload)))
+                      (and valid-p
+                           (string= (query-string message)
+                                    (make-string (1- (length payload)) :initial-element #\x))))
+                  (pg-error (condition)
+                    (and (not valid-p) (fatal-error-p condition)
+                         (string= (pg-error-sqlstate condition) "08P01"))))))))
+      (check #() nil)
+      (dolist (end '(0 1 15 16 31 32 63 64 65535))
+        (let ((payload (make-array (1+ end) :element-type '(unsigned-byte 8)
+                                            :initial-element (char-code #\x))))
+          (check payload nil)
+          (setf (aref payload end) 0)
+          (check payload t)
+          (when (plusp end)
+            (setf (aref payload (1- end)) 0)
+            (check payload nil))))
+      (let ((payload (make-array 4 :element-type '(unsigned-byte 8)
+                                   :initial-contents '(120 120 0 0) :fill-pointer 2)))
+        (check payload nil)
+        (setf (fill-pointer payload) 3)
+        (check payload t)
+        (setf (fill-pointer payload) 4)
+        (check payload nil))))
+
+(rove:deftest backend-message-framing-preserves-active-payload-length
+    (let ((*backend* nil)
+          (payload (make-array 260 :element-type '(unsigned-byte 8)
+                                   :fill-pointer 260 :initial-element 255))
+          (sizes '(0 59 60 1 256 0)))
+      (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+        (dolist (size sizes)
+          (setf (fill-pointer payload) size)
+          (dotimes (i size) (setf (aref payload i) i))
+          (write-message out #\d payload))
+        (file-position out 0)
+        (dolist (size sizes)
+          (multiple-value-bind (type length-bytes bytes) (read-message-frame out)
+            (rove:ok (eql type (char-code #\d)))
+            (rove:ok (= (bytes-to-u32 length-bytes 0) (+ 4 size)))
+            (rove:ok (and (= size (length bytes))
+                          (loop for i below size always (= (aref bytes i) i))))))
+        (rove:ok (null (read-byte out nil nil))))))
+
+(rove:deftest short-header-cannot-reuse-previous-frame-length
+    ;; An empty CopyData frame leaves 4 in the header. Reusing its last
+    ;; byte would turn a truncated Terminate into a valid disconnect.
+    (dotimes (received 5)
+      (let ((*backend* (make-backend))
+            (*extended-query-state* (make-extended-query-state)))
+        (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+          (write-byte (char-code #\d) stream)
+          (write-sequence (u32-to-bytes 4) stream)
+          (write-byte (char-code #\X) stream)
+          (write-sequence (u32-to-bytes 4) stream :end received)
+          (file-position stream 0)
+          (rove:ok (eq (if (= received 4) :terminated :truncated)
+                       (handler-case
+                           (progn (backend-loop stream) :terminated)
+                         (pg-error (condition)
+                           (when (and (fatal-error-p condition)
+                                      (string= (pg-error-sqlstate condition) "08P01"))
+                             :truncated)))))))))
+
+(rove:deftest backend-frame-body-reuse-requires-complete-input
+    (let* ((*backend* (make-backend))
+           (header (make-array 4 :element-type '(unsigned-byte 8)))
+           (bodies (make-array 256 :initial-element nil))
+           (body (make-array 256 :element-type '(unsigned-byte 8) :initial-element 7)))
+      (setf (backend-activity-wait-event *backend*) :btree)
+      (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+        (flet ((emit (type size available)
+                 (write-byte (char-code type) stream)
+                 (write-sequence (u32-to-bytes (+ size 4)) stream)
+                 (write-sequence body stream :end available))
+               (read-body ()
+                 (nth-value 2 (read-backend-frame stream header bodies))))
+          (emit #\B 255 255)
+          (emit #\d 255 255)
+          (emit #\E 256 256)
+          (fill body 8)
+          (emit #\B 255 255)
+          (emit #\E 255 254)
+          (file-position stream 0)
+          (let ((first (read-body)) (copy (read-body)))
+            (rove:ok (and (= 255 (length first)) (= 7 (aref first 254))))
+            (rove:ok (= 256 (length (read-body))))
+            (rove:ok (and (eq first (read-body)) (= 8 (aref first 254))))
+            (rove:ok (= 7 (aref copy 254)) "CopyData retains its own bytes")
+            (rove:ok (null (read-body)) "short Execute cannot inherit the last Bind byte")
+            (rove:ok (eq :btree (backend-activity-wait-event *backend*))))))))
+
+(rove:deftest empty-extended-field-consumes-only-its-terminator
+    (let ((payload (make-array 5 :element-type '(unsigned-byte 8)
+                                 :initial-contents '(65 0 0 66 0))))
+      (multiple-value-bind (name next) (extended-read-cstring payload 2)
+        (rove:ok (string= name ""))
+        (rove:ok (= next 3))
+        (multiple-value-bind (following end) (extended-read-cstring payload next)
+          (rove:ok (string= following "B"))
+          (rove:ok (= end (length payload)))
+          (rove:ok (rove:signals (extended-read-cstring payload end) 'error))))))
 
 (rove:deftest test-extended-bind-rejects-text-nul-and-accepts-binary-bytea
     (let* ((*extended-query-state* (make-extended-query-state))
@@ -168,6 +332,61 @@
                                      (gethash "p" (extended-query-state-portals *extended-query-state*))) 0)
                               #(65 0 66))))
         (when (probe-file path) (delete-file path)))))
+
+(cl-spec:defproperty integer-bind-roundtrips-signed-values
+    ((value (range integer -9223372036854775808 9223372036854775807)))
+  (:about decode-extended-bind-parameters)
+  (:trials (:normal 200))
+  (loop for type in '(:int2 :int4 :int8)
+        for bits in '(16 32 64)
+        for sign = (ash 1 (1- bits))
+        for signed = (- (mod value (* 2 sign)) sign)
+        for bytes = (string->bytes (format nil "9~D8" signed))
+        always (= signed (aref (decode-extended-bind-parameters
+                                (vector type) nil (list (cons 1 (- (length bytes) 2))) bytes)
+                               0))))
+
+(rove:deftest integer-bind-fields-preserve-width-and-errors
+    (unit-check-property 'integer-bind-roundtrips-signed-values)
+  (labels ((decode (type text)
+             (let ((bytes (string->bytes text)))
+               (aref (decode-extended-bind-parameters
+                      (vector type) '(0) (list (cons 0 (length bytes))) bytes)
+                     0)))
+           (state (type text)
+             (handler-case (progn (decode type text) nil)
+               (pg-error (condition) (pg-error-sqlstate condition)))))
+    (loop for type in '(:int2 :int4 :int8)
+          for bits in '(16 32 64)
+          for limit = (ash 1 (1- bits))
+          do (dolist (n (list (- limit) 0 (1- limit)))
+               (rove:ok (= n (decode type (format nil "~D" n)))))
+             (dolist (n (list (1- (- limit)) limit))
+               (rove:ok (equal "22003" (state type (format nil "~D" n)))))
+             (rove:ok (= 31 (decode type " +0x1_f ")))
+             (rove:ok (= 0 (decode type "-00000000000000000000")))
+             (rove:ok (equal "22P02" (state type "-")))
+             (rove:ok (equal "22P02" (state type "１２")))
+             (rove:ok (equal "22021" (state type (format nil "1~C2" (code-char 0))))))))
+
+(rove:deftest bind-text-decoding-respects-field-boundaries
+    (dolist (text (list "" (make-string 127 :initial-element #\a) "é€😀"))
+      (let* ((bytes (string->bytes (concatenate 'string "x" text "y")))
+             (end (1- (length bytes))))
+        (setf (aref bytes 0) 255 (aref bytes end) 0)
+        (let ((decoded (decode-extended-parameter-text bytes 1 end)))
+          (when (= (length text) 127)
+            (rove:ok (typep decoded 'simple-base-string) "ASCII Bind data uses compact storage"))
+          (fill bytes 0)
+          (rove:ok (string= text decoded) "the decoded field survives input buffer reuse"))))
+  (let ((bytes (string->bytes "x€")))
+    (rove:ok (handler-case
+                 (progn (decode-extended-parameter-text bytes 1 3) nil)
+               (pg-error (condition)
+                 (and (string= (pg-error-sqlstate condition) "22021")
+                      (string= (pg-error-message condition)
+                               "invalid byte sequence for encoding \"UTF8\": 0xe2 0x82"))))
+             "the next byte cannot complete a truncated field")))
 
 (rove:deftest test-extended-bind-in-aborted-transaction-does-not-convert
     (let* ((*extended-query-state* (make-extended-query-state))
@@ -220,10 +439,12 @@
       (payload-push-cstring payload "statement")
       (payload-push-u16 payload 1)
       (payload-push-u16 payload 0)
-      (payload-push-u16 payload 2)
+      (payload-push-u16 payload 3)
       (payload-push-u32 payload 3)
       (payload-push payload (string->bytes "abc"))
       (payload-push-u32 payload #xffffffff)
+      (payload-push-u32 payload 6)
+      (payload-push payload (string->bytes "-32768"))
       (payload-push-u16 payload 0)
       (unwind-protect
            (progn
@@ -233,11 +454,13 @@
                (call-with-extended-bind-spool
                 in (length payload)
                 (lambda (stream crc)
-                  (declare (ignore crc))
-                  (let* ((spool (make-extended-bind-spool :stream stream :size (length payload)))
+                  (let* ((spool (make-extended-bind-spool :stream stream :size (length payload) :crc crc))
                          (parsed (extended-parse-bind-spool spool))
                          (range (first (fifth parsed))))
-                    (rove:ok (equal parsed (extended-parse-frame #\B payload)))
+                    (rove:ok (equal parsed (call-with-parsed-extended-frame #\B payload #'copy-list)))
+                    (rove:ok (equalp (decode-extended-bind-parameters
+                                      #(25 23 21) (fourth parsed) (fifth parsed) spool t)
+                                     (vector "abc" +null+ -32768)))
                     (rove:ok (equalp (extended-bind-spool-field spool range) (string->bytes "abc"))))))))
         (when (probe-file path) (delete-file path)))))
 
@@ -323,6 +546,28 @@
                         (rove:ok (= (car (last types)) (char-code #\Z)))
                         (rove:ok (not (member (char-code #\2) types))))))))))
         (when (probe-file path) (delete-file path)))))
+
+(rove:deftest prepared-activity-retains-one-bounded-query
+    (let* ((*backend* (make-backend :startup-user "postgres"))
+           (*extended-query-state* (make-extended-query-state))
+           (sql (concatenate 'string "--" (make-string 1100 :initial-element #\λ))))
+      (uiop:with-temporary-file (:stream out :direction :io :element-type '(unsigned-byte 8))
+        (extended-apply-parse out *extended-query-state* (list :parse "s" sql nil))
+        (let* ((statement (gethash "s" (extended-query-state-statements *extended-query-state*)))
+               (text (extended-statement-activity-text statement)))
+          (rove:ok (eq text (backend-activity-query *backend*)))
+          (rove:ok (string= text sql :end2 1024))
+          (setf (char sql 2) #\X)
+          (rove:ok (char= (char text 2) #\λ))
+          (publish-backend-activity-query *backend* "prior" :queryid 42)
+          (extended-apply-bind out *extended-query-state* '(:bind "p" "s" nil nil nil) #())
+          (rove:ok (eq text (backend-activity-query *backend*)))
+          (rove:ok (null (backend-activity-queryid *backend*)))
+          (setf (backend-activity-query-start *backend*) 0)
+          (publish-extended-portal-activity
+           (gethash "p" (extended-query-state-portals *extended-query-state*)))
+          (rove:ok (eq text (backend-activity-query *backend*)))
+          (rove:ok (plusp (backend-activity-query-start *backend*)))))))
 
 (rove:deftest test-extended-reused-bind-starts-transaction-clock
     (let* ((*backend* (make-backend))
@@ -554,6 +799,49 @@
                          (select-row-utf8-write (lambda (out) (write-string value out)) nil))))
         (rove:ok (equalp expected (apply #'concatenate 'vector (nreverse chunks)))))))
 
+(cl-spec:defproperty integer-text-row-matches-decimal-printing
+    ((value (range integer -9223372036854775808 9223372036854775807)))
+  (:about encode-small-select-data-row)
+  (:trials (:normal 150))
+  (let* ((*select-result-formats* nil)
+         (expected (string->bytes (format nil "~d" value)))
+         (end (+ 11 (length expected)))
+         (buffer (make-array end :element-type '(unsigned-byte 8))))
+    (and (eql end (encode-small-select-data-row (vector value) '((:type :int8)) buffer))
+         (= (bytes-to-u32 buffer 7) (length expected))
+         (equalp expected (subseq buffer 11)))))
+
+(rove:deftest integer-text-rows-respect-frame-boundaries
+    (unit-check-property 'integer-text-row-matches-decimal-printing)
+  (let ((*select-result-formats* #(0)))
+    (loop for type in '(:int2 :int4 :int8) for bits in '(15 31 63)
+          for bound = (ash 1 bits)
+          do (dolist (n (list (- bound) -10 -1 0 9 10 (1- bound)))
+               (let* ((expected (format nil "~d" n))
+                      (end (+ 3 11 (length expected)))
+                      (buffer (make-array end :element-type '(unsigned-byte 8) :initial-element 255))
+                      (targets (list (list :type type))))
+                 (rove:ok (eql end (encode-small-select-data-row (vector n) targets buffer 3)))
+                 (rove:ok (string= expected (bytes->string buffer :start 14)))
+                 (rove:ok (null (encode-small-select-data-row (vector n) targets buffer 4)))
+                 (rove:ok (= 255 (aref buffer 2))))))))
+
+(rove:deftest counted-command-payloads-and-deferral
+    (dolist (count '(0 1 10 999 1000 18446744073709551615))
+      (rove:ok (equalp (counted-command-payload "INSERT 0" count)
+                       (sb-ext:string-to-octets (format nil "INSERT 0 ~d" count)
+                                                :external-format :utf-8 :null-terminate t))))
+  (let ((*defer-command-complete-p* t)
+        (*deferred-command-completes* nil)
+        (*logical-ddl-responses-deferred-p* t)
+        (*logical-ddl-deferred-responses* nil))
+    (send-command-complete :stream "SELECT" 12)
+    (rove:ok (equal '((:stream "SELECT 12")) *deferred-command-completes*))
+    (rove:ok (null *logical-ddl-deferred-responses*))
+    (setf *defer-command-complete-p* nil)
+    (send-command-complete :stream "FETCH" 2)
+    (rove:ok (equal '((:command-complete :stream "FETCH 2")) *logical-ddl-deferred-responses*))))
+
 (rove:deftest select-row-empty-frame-bounds
     (let ((*select-result-formats* nil)
           (buffer (make-array 7 :element-type '(unsigned-byte 8))))
@@ -584,6 +872,80 @@
       (rove:ok (= 42 (encode-small-select-data-row values targets buffer 21)))
       (rove:ok (null (encode-small-select-data-row values targets buffer 42)))
       (rove:ok (equalp (subseq buffer 0 42) (concatenate 'vector single single)))))
+
+(rove:deftest portal-first-row-borrows-only-idle-scratch
+    (let* ((*backend* (make-backend))
+           (*select-result-formats* #(0 1 0 1))
+           (targets '((:type :int8) (:type :int2) (:type :text) (:type :int4)))
+           (row (vector -42 258 "é" +null+))
+           (expected #(0 4 0 0 0 3 45 52 50 0 0 0 2 1 2 0 0 0 2 195 169 255 255 255 255))
+           (scratch (extended-data-row-buffer))
+           (path (merge-pathnames
+                  (format nil "pg-portal-first-~d-~d" (sb-posix:getpid) (random 1000000))
+                  (uiop:temporary-directory))))
+      (unwind-protect
+           (progn
+             (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+               (dolist (limit '(0 1))
+                 (dolist (*extended-data-row-buffer-in-use-p* '(nil t))
+                   (fill scratch #xee)
+                   (let* ((start (file-position out))
+                          (pulls 0)
+                          (iterator (make-sql-iterator
+                                     (lambda ()
+                                       (if (= 1 (incf pulls))
+                                           (values row t)
+                                           (progn
+                                             (rove:ok (> (file-position out) start))
+                                             (values nil nil)))))))
+                     (unwind-protect
+                          (multiple-value-bind (count done)
+                              (extended-send-portal-rows out iterator targets limit
+                                                         :values-only-p t :batch-p (zerop limit))
+                            (rove:ok (= 1 count))
+                            (rove:ok (eq done (zerop limit)))
+                            (rove:ok (= pulls (if done 2 1))))
+                       (close-sql-iterator iterator)))
+                   (rove:ok (if *extended-data-row-buffer-in-use-p*
+                                (every (lambda (byte) (= byte #xee)) scratch)
+                                (equalp expected (subseq scratch 5 (+ 5 (length expected)))))))))
+             (with-open-file (in path :element-type '(unsigned-byte 8))
+               (loop repeat 4
+                     do (multiple-value-bind (tag length payload) (read-message-frame in)
+                          (rove:ok (= tag (char-code #\D)))
+                          (rove:ok (= (bytes-to-u32 length 0) (+ 4 (length expected))))
+                          (rove:ok (equalp expected payload))))
+               (rove:ok (null (read-byte in nil nil)))))
+        (when (probe-file path) (delete-file path)))))
+
+(rove:deftest portal-composites-skip-speculative-encoding
+    (let* ((*backend* (make-backend))
+           (*select-result-formats* nil)
+           (scratch (extended-data-row-buffer))
+           (path (merge-pathnames
+                  (format nil "pg-portal-composite-~d-~d" (sb-posix:getpid) (random 1000000))
+                  (uiop:temporary-directory))))
+      (unwind-protect
+           (progn
+             (with-open-file (out path :direction :output :element-type '(unsigned-byte 8))
+               ;; A speculative attempt would write the integer before discovering
+               ;; whether the composite fits. Keep the whole row on one path.
+               (loop for value in (list (sql-array-input "{1}" :int4)
+                                        (make-sql-record :fields '(("k" :int4 -1)) :values #(1)))
+                     for type in '(:int4-array :record)
+                     do (fill scratch #xee)
+                        (send-extended-portal-row out (vector 42 value)
+                                                  (list '(:type :int4) (list :type type)) t)
+                        (rove:ok (every (lambda (byte) (= byte #xee)) scratch))))
+             (with-open-file (in path :element-type '(unsigned-byte 8))
+               (dolist (field '("{1}" "(1)"))
+                 (multiple-value-bind (tag length payload) (read-message-frame in)
+                   (rove:ok (= tag (char-code #\D)))
+                   (rove:ok (= 19 (bytes-to-u32 length 0)))
+                   (rove:ok (equalp payload (concatenate 'vector #(0 2 0 0 0 2 52 50 0 0 0 3)
+                                                         (string->bytes field))))))
+               (rove:ok (null (read-byte in nil nil)))))
+        (when (probe-file path) (delete-file path)))))
 
 (rove:deftest select-row-batch-preserves-frames-across-nested-scratch-and-error
     (let* ((*backend* (make-backend))
@@ -705,6 +1067,35 @@
                                       118 97 108 117 101 0 0 0 3 0 128 255 255 255 255 255)))))))
         (when (probe-file path) (delete-file path)))))
 
+(rove:deftest partial-bind-retains-execution-only-while-cleanup-needs-retry
+    (dolist (kind '(:select :dml))
+      (dolist (fail-once '(nil t))
+        (let* ((portal (make-extended-portal))
+               (owner (make-query-execution-owner :backend nil))
+               (execution (ecase kind
+                            (:select (make-extended-select-execution :owner owner))
+                            (:dml (make-extended-dml-execution :owner owner))))
+               (attempts 0))
+          (unwind-protect
+               (progn
+                 (catch 'cancel-bind
+                   (with-extended-portal-initialization (portal execution)
+                     (query-execution-owner-add-cleanup
+                      owner (lambda ()
+                              (incf attempts)
+                              (when (and fail-once (= attempts 1))
+                                (error "retry partial Bind cleanup"))))
+                     (throw 'cancel-bind nil)))
+                 (rove:ok (= 1 attempts))
+                 (rove:ok (eq (extended-portal-execution portal) (and fail-once execution)))
+                 (rove:ok (eq (query-execution-owner-state owner)
+                              (if fail-once :cleanup-pending :closed)))
+                 (rove:ok (extended-close-portal portal))
+                 (rove:ok (null (extended-portal-execution portal)))
+                 (rove:ok (query-execution-owner-closed-p owner))
+                 (rove:ok (= attempts (if fail-once 2 1))))
+            (close-query-execution-owner owner))))))
+
 (rove:deftest test-extended-select-portal-formats-and-description
     (let* ((*backend* (make-backend))
            (*extended-query-state* (make-extended-query-state))
@@ -740,7 +1131,7 @@
                             (execution (make-extended-select-execution
                                         :owner owner
                                         :plan (%make-query-plan :physical '(:result)))))
-                       (setf (gethash portal *extended-select-executions*) execution)
+                       (setf (extended-portal-execution portal) execution)
                        (query-execution-owner-acquire-snapshot
                         owner (lambda (registration) (statement-start registration nil)))
                        (call-with-query-execution-owner

@@ -178,44 +178,157 @@ unchanged rows, even when one key has many entries."
              (validate-concurrent-index-tuple index table tuple key
                                               (index-key-requires-uniqueness-check-p index values)))))))))
 
+(defun make-private-index-key-reader (idx columns my-xid)
+  "Read one plain key from a canonical tuple inserted by this transaction.
+Such a row with no xmax cannot be pruned. Reject undone inserts and leave
+other versions and layouts to the full heap and visibility checks."
+  (let* ((keys (index-key-specifications idx))
+         (layout (and my-xid (null (rest keys)) (integerp (first keys))
+                      (notany #'pg-column-dropped-p columns)
+                      (make-fixed-heap-row-layout columns))))
+    (when layout
+      (let* ((slot (1- (first keys)))
+             (attribute (aref (cdr layout) slot))
+             (type (pg-column-type (aref columns slot))))
+        (lambda (page off len)
+          (when (>= len +size-of-heap-tuple-header+)
+            (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+))))
+              (when (and (not (logtest +heap-xmin-invalid+ mask))
+                         (= my-xid (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+))))
+                         (zerop (page-u32 page (+ off +heap-tuple-xmax-off+)))
+                         (canonical-fixed-heap-row-p page off (+ off len) mask layout))
+                (encode-single-index-component
+                 (funcall (cdr attribute) page (+ off (car attribute))) type)))))))))
+
+(defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only)
+  "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values."
+  (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (my-xid (and *backend* (backend-xid *backend*)))
+         (heap (pg-class-relfilenode table))
+         (columns (pg-class-columns table))
+         (handle (make-buf-page-handle))
+         (scratch (when (current-relation-replacement heap :main) (make-page)))
+         (reader (and keys-only (make-private-index-key-reader idx columns my-xid)))
+         (predicate-columns (index-build-predicate-columns idx)))
+    (dotimes (block (buf-nblocks heap))
+      (check-for-interrupts)
+      (with-buf-read-page (page heap block :main scratch handle)
+        (when page
+          (do-live-page-items (page offnum off len)
+            (let ((key (and reader (funcall reader page off len))))
+              (if key
+                  (funcall function block offnum key nil nil)
+                  (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid)))
+                    (when (and tuple
+                               (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
+                                   (not (tuple-prunable-p (htup-xmin tuple)
+                                                          (htup-xmax tuple)
+                                                          removal-horizon))))
+                      (multiple-value-bind (key vals)
+                          (index-build-key idx table tuple snapshot predicate-columns)
+                        (when key (funcall function block offnum key tuple vals)))))))))))))
+
+(defun sort-private-index-entries (entries budget)
+  "Order a bounded list by the encoded key. Relink the existing conses for
+short equal-width keys. The executor's integer-pair radix sort requires two
+signed key vectors and a permutation workspace, which this spool lacks."
+  (let* ((sample (caar entries))
+         (width (length sample))
+         (prefix width)
+         (comparisons 0))
+    (flet ((general-sort ()
+             (sort entries (lambda (a b)
+                             (when (zerop (logand (incf comparisons) 4095))
+                               (check-for-interrupts))
+                             (key< (first a) (first b))))))
+      (unless (and (<= width 24) (>= budget 4160))
+        (return-from sort-private-index-entries (general-sort)))
+      (loop for (key) in entries for index from 0
+            do (when (zerop (logand index 4095)) (check-for-interrupts))
+               (unless (= (length key) width)
+                 (return-from sort-private-index-entries (general-sort)))
+               (loop for i below prefix
+                     unless (= (aref key i) (aref sample i))
+                       do (setf prefix i) (return))))
+    (let ((heads (make-array 256))
+          (tails (make-array 256)))
+      (loop for offset downfrom (1- width) to prefix
+            do (fill heads nil)
+               ;; Each pass preserves the order established by lower bytes.
+               (loop for index from 0 while entries
+                     for cell = entries
+                     for digit = (aref (caar cell) offset)
+                     do (when (zerop (logand index 4095)) (check-for-interrupts))
+                        (setf entries (cdr cell))
+                        (if (aref heads digit)
+                            (setf (cdr (aref tails digit)) cell)
+                            (setf (aref heads digit) cell))
+                        (setf (aref tails digit) cell))
+               (loop for digit downfrom 255 to 0
+                     when (aref heads digit)
+                       do (setf (cdr (aref tails digit)) entries
+                                entries (aref heads digit)))))
+    entries))
+
+(defun try-private-index-build (idx table snapshot removal-horizon)
+  "Sort a bounded run of plain keys before writing the first index page.
+Distinct physical keys prove uniqueness even with retained dead versions.
+On duplicates or a budget overflow the ordinary scan handles visibility,
+postings and conflict reporting. Never evaluate SQL expressions twice."
+  (let ((node (pg-index-relfilenode idx))
+        (budget (effective-query-work-memory-bytes))
+        (ordered t)
+        (entries nil))
+    (unless (and (current-relation-replacement node :main)
+                 (null (pg-index-predicate idx))
+                 (every #'integerp (index-key-specifications idx)))
+      (return-from try-private-index-build nil))
+    (map-index-build-entries
+     idx table snapshot removal-horizon
+     (lambda (block offnum key tuple values)
+       (declare (ignore tuple values))
+       ;; Two conses plus the key vector header and aligned data.
+       (when (or (not (btree-private-build-key-p key))
+                 (minusp (decf budget (+ 48 (align-up (length key) 16)))))
+         (return-from try-private-index-build nil))
+       (when entries
+         (let ((order (key-compare (caar entries) key)))
+           (when (zerop order) (return-from try-private-index-build nil))
+           (when (plusp order) (setf ordered nil))))
+       (push (cons key (btree-tid-key block offnum)) entries))
+     :keys-only t)
+    (when entries
+      (if ordered
+          (setf entries (nreverse entries))
+          (progn
+            (setf entries (sort-private-index-entries entries budget))
+            (loop for (left right) on entries for position from 0 while right
+                  when (zerop (logand position 4095)) do (check-for-interrupts)
+                    when (key= (first left) (first right))
+                      do (return-from try-private-index-build nil))))
+      (btree-build-private node entries))
+    t))
+
 (defun build-index-entries (idx table &key unique name (removal-horizon (vacuum-data-oldest-xmin)))
   "Populate IDX with heap versions retained by REMOVAL-HORIZON.
 The default horizon includes local activity and physical slots.
 
-UNIQUE checks only tuples visible to the fresh statement snapshot.  The caller
+UNIQUE checks only tuples visible to the fresh statement snapshot. The caller
 holds the table DDL gate, which has drained other writers and maintenance
 before this removal horizon is captured."
-  ;; As in INSERT SELECT, reuse retired private pages and WAL batch scratch
-  ;; between rows.
   (let* ((*wal-dirty-page-recycle-pool*
            (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
          (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
-         (heap-relfilenode (pg-class-relfilenode table))
-         (index-relfilenode (pg-index-relfilenode idx))
-         (columns (pg-class-columns table))
-         (snapshot *current-snapshot*)
-         (predicate-columns (index-build-predicate-columns idx)))
-    (loop for block below (buf-nblocks heap-relfilenode)
-          for page = (buf-read heap-relfilenode block)
-          when page
-            do (do-live-page-items (page offnum off len)
-                 (let ((tuple (heapam-deform-page-item page block offnum off len columns)))
-                   (when (and tuple
-                              (not (tuple-prunable-p (htup-xmin tuple)
-                                                     (htup-xmax tuple)
-                                                     removal-horizon)))
-                     (multiple-value-bind (key vals) (index-build-key idx table tuple snapshot predicate-columns)
-                       ;; Retain recently dead versions for old snapshots, but
-                       ;; don't let those versions create unique violations.
-                       (when key
-                         (when (and (index-key-requires-uniqueness-check-p idx vals unique)
-                                    (htup-visible-p tuple snapshot))
-                           (check-index-build-uniqueness idx table snapshot key name))
-                         (btree-insert index-relfilenode key
-                                       (htup-block tuple)
-                                       (htup-offnum tuple))))))))
-    ;; A missing :VALID field in an older catalog decodes as NIL.  Publish
-    ;; the index only after every candidate TID has been inserted.
+         (node (pg-index-relfilenode idx))
+         (snapshot *current-snapshot*))
+    (unless (try-private-index-build idx table snapshot removal-horizon)
+      (map-index-build-entries
+       idx table snapshot removal-horizon
+       (lambda (block offnum key tuple vals)
+         (when (and (index-key-requires-uniqueness-check-p idx vals unique)
+                    (htup-visible-p tuple snapshot))
+           (check-index-build-uniqueness idx table snapshot key name))
+         (btree-insert node key block offnum))))
     (setf (pg-index-valid-p idx) t))
   (values))
 
@@ -445,21 +558,21 @@ before this removal horizon is captured."
 (defun expression-index-definition-p (ast)
   (or (getf ast :index-keys) (getf ast :predicate)))
 
-(defun reserve-index-definition-identity (definition)
-  "Reserve one identity for a detached index and its provisional B-tree."
-  (let ((oid (allocate-oid)))
-    (setf (pg-index-oid definition) oid
-          (pg-index-relfilenode definition) oid)
-    definition))
+(defun assign-index-definition-identity (definition oid)
+  "Give a detached index and its provisional B-tree the same identity."
+  (setf (pg-index-oid definition) oid
+        (pg-index-relfilenode definition) oid)
+  definition)
 
 (defun allocate-index-definition (table ast columns)
   "Analyze a detached index before allocating its persistent storage identity."
   (let ((name (getf ast :name)))
-    (reserve-index-definition-identity
+    (assign-index-definition-identity
      (if (expression-index-definition-p ast)
          (make-analyzed-index-object nil name table ast)
          (make-index-object nil name table columns :unique (getf ast :unique)
-                                                   :nulls-not-distinct (getf ast :nulls-not-distinct))))))
+                                                   :nulls-not-distinct (getf ast :nulls-not-distinct)))
+     (allocate-detached-index-oid))))
 
 (defun exec-create-index (stream ast)
   "Build privately while holding the table gate, then publish the index.
@@ -501,7 +614,7 @@ Release these locks before waiting for commit or sending replies."
             (preserve-relfile nil))
         ;; The table gate prevents schema changes and writers while the build
         ;; runs. Resolve the columns and reserve the OID only after the gate is
-        ;; acquired, then persist the reservation before creating the relfile.
+        ;; acquired, using a durable reservation before creating the relfile.
         (with-write-catalog-locks
           (ensure-current-table table)
           (let ((attnums (unless advanced-p (resolve-attnums table columns))))
@@ -513,8 +626,7 @@ Release these locks before waiting for commit or sending replies."
             (unless advanced-p (check-index-definition table attnums))
             (unless skipped
               (setf idx (allocate-index-definition table ast attnums)
-                    routine-bindings (index-build-routine-bindings idx))
-              (save-catalog :applied-logical-event-id nil))))
+                    routine-bindings (index-build-routine-bindings idx)))))
         (unless skipped
           (handler-case
               (progn
@@ -631,7 +743,7 @@ Release these locks before waiting for commit or sending replies."
               (check-no-dependent-view (cdr entry) (database-tables database)))))
         ;; Preflight every dependency before changing any part of a multi-index drop.
         (loop for (name . index) in entries
-              when (and index (pg-index-constraint-owned-p index))
+              when (and index (pg-index-constraint-p index))
                 do (let ((table (find-table-by-oid (pg-index-table-oid index))))
                      (ereport "2BP01"
                               "cannot drop index \"~a\" because constraint \"~a\" on table \"~a\" requires it"

@@ -470,12 +470,15 @@
       (ok (eq pg::+null+ (pg::eval-func "pg_last_xact_replay_timestamp" nil)))
       (setf pg::*last-replay-xact-timestamp* 123)
       (ok (= 123 (pg::eval-func "pg_last_xact_replay_timestamp" nil)))
-      (dolist (name '("pg_current_wal_lsn" "pg_current_wal_flush_lsn"))
+      (dolist (name '("pg_current_wal_lsn" "pg_current_wal_insert_lsn" "pg_current_wal_flush_lsn"))
         (ok (equal "55000" (recovery-state-of (lambda () (pg::eval-func name nil)))))))
   (let ((pg::*physical-recovery-state* nil)
         (pg::*wal-end-lsn* 64)
+        (pg::*wal-output-stream* nil)
+        (pg::*wal-explicit-write-frontier* nil)
         (pg::*wal-durable-lsn* 32))
-    (ok (= 64 (pg::eval-func "pg_current_wal_lsn" nil)))
+    (ok (= 64 (pg::eval-func "pg_current_wal_insert_lsn" nil)))
+    (ok (= 32 (pg::eval-func "pg_current_wal_lsn" nil)))
     (ok (= 32 (pg::eval-func "pg_current_wal_flush_lsn" nil)))))
 
 (deftest wal-lsn-difference-preserves-unsigned-range-and-numeric-type
@@ -923,6 +926,13 @@
           (when pg::*clog-stream* (close pg::*clog-stream*))
           (pg::smgr-close-all)))))
 
+(defun text-slice-test-rows (plan)
+  "Register the TOAST heap and index before executing a directly planned SELECT."
+  (let ((rows nil))
+    (pg::with-registered-select-relations (relations (getf (pg::query-plan-prepared plan) :relations))
+      (pg::map-query-plan-rows plan relations (lambda (row) (push (car row) rows))))
+    (nreverse rows)))
+
 (deftest toast-text-slices-stream-utf8-and-validate-suffix
     (with-physical-store-directory (root)
       (let* ((pg::*pgdata* root)
@@ -970,9 +980,7 @@
                         (let* ((ast (first (pg::parse-statements
                                             "SELECT substring(v,1996,3), octet_length(v), v FROM text_slice")))
                                (plan (pg::plan-select-query ast)))
-                          (pg::map-query-plan-rows
-                           plan (getf (pg::query-plan-prepared plan) :relations)
-                           (lambda (row) (push (car row) rows))))
+                          (setf rows (text-slice-test-rows plan)))
                         (ok (= calls 1))
                         (ok (and (= (length rows) 1)
                                  (string= (aref (first rows) 0) (subseq text 1995 1998))
@@ -988,19 +996,13 @@
                         (let* ((pg::*current-snapshot* snapshot)
                                (ast (first (pg::parse-statements "SELECT substring(v,1996,3) FROM text_slice")))
                                (plan (pg::plan-select-query ast))
-                               (rows nil))
-                          (pg::map-query-plan-rows
-                           plan (getf (pg::query-plan-prepared plan) :relations)
-                           (lambda (row) (push (car row) rows)))
+                               (rows (text-slice-test-rows plan)))
                           (ok (and (= (length rows) 1)
                                    (string= (aref (first rows) 0) (subseq text 1995 1998)))))
                         (let* ((pg::*current-snapshot* snapshot)
                                (ast (first (pg::parse-statements
                                             "SELECT octet_length(v), length(v), char_length(v), character_length(v) FROM text_slice")))
-                               (plan (pg::plan-select-query ast)) (rows nil))
-                          (pg::map-query-plan-rows
-                           plan (getf (pg::query-plan-prepared plan) :relations)
-                           (lambda (row) (push (car row) rows)))
+                               (plan (pg::plan-select-query ast)) (rows (text-slice-test-rows plan)))
                           (ok (and (= (length rows) 1)
                                    (= (aref (first rows) 0) (length raw))
                                    (every (lambda (i) (= (aref (first rows) i) (length text))) '(1 2 3)))))
@@ -1013,10 +1015,7 @@
                                  (ok (= (pg::toast-raw-value-size toast compressed snapshot) (length raw)))
                                  (let* ((pg::*current-snapshot* snapshot)
                                         (ast (first (pg::parse-statements "SELECT octet_length(v), length(b), octet_length(b) FROM text_slice")))
-                                        (plan (pg::plan-select-query ast)) (rows nil))
-                                   (pg::map-query-plan-rows
-                                    plan (getf (pg::query-plan-prepared plan) :relations)
-                                    (lambda (row) (push (car row) rows)))
+                                        (plan (pg::plan-select-query ast)) (rows (text-slice-test-rows plan)))
                                    (ok (every (lambda (i) (= (aref (first rows) i) (length raw))) '(0 1 2)))))
                             (setf (symbol-function 'pg::toast-map-value-octets) old-map)))
                         (dolist (pointer (list plain compressed))
@@ -1244,9 +1243,9 @@
                     (target (pg::create-table* database "whole_target" columns)))
                (pg::create-table* database "whole_source" columns)
                ;; The fixture created an empty table, so its unique index needs no backfill.
-                (setf (pg::pg-index-valid-p
-                       (pg::create-index* database "whole_target_key" target '(1) :unique t))
-                      t)
+               (setf (pg::pg-index-valid-p
+                      (pg::create-index* database "whole_target_key" target '(1) :unique t))
+                     t)
                (pg::register-active-snapshot snapshot registration)
                (labels ((advance-command ()
                           (setf (pg::snapshot-curcid snapshot)
@@ -1389,15 +1388,15 @@
                      (setf pg::*toast-next-value-id* #xffffffff)
                      (let ((second (pg::toast-store-value-unlocked toast one-byte nil 42 0)))
                        (ok (= 2 (pg::heap-external-varlena-value-id second))))
-                       ;; A remaining noninitial chunk still reserves its value ID.
-                       (multiple-value-bind (block offset)
-                           (pg::heapam-insert (pg::pg-toast-relfilenode toast) pg::*toast-chunk-columns*
-                                              (vector 850 2 one-byte) 42 0)
-                         (pg::btree-insert-unlocked (pg::pg-toast-index-relfilenode toast)
-                                                    (pg::toast-chunk-key 850 2) block offset))
-                       (setf pg::*toast-next-value-id* 850)
-                       (let ((next (pg::toast-store-value-unlocked toast one-byte nil 42 0)))
-                         (ok (= 851 (pg::heap-external-varlena-value-id next)))))))
+                     ;; A remaining noninitial chunk still reserves its value ID.
+                     (multiple-value-bind (block offset)
+                         (pg::heapam-insert (pg::pg-toast-relfilenode toast) pg::*toast-chunk-columns*
+                                            (vector 850 2 one-byte) 42 0)
+                       (pg::btree-insert-unlocked (pg::pg-toast-index-relfilenode toast)
+                                                  (pg::toast-chunk-key 850 2) block offset))
+                     (setf pg::*toast-next-value-id* 850)
+                     (let ((next (pg::toast-store-value-unlocked toast one-byte nil 42 0)))
+                       (ok (= 851 (pg::heap-external-varlena-value-id next)))))))
                (ok (intake-fails-p (lambda () (pg::toast-fetch-value toast pointer snapshot))))
                (pg::register-active-snapshot snapshot registration)
                (ok (equalp bytes (pg::toast-fetch-value toast pointer snapshot)))
@@ -1621,8 +1620,11 @@
                (pg::smgr-create 991)
                (pg::buf-extend 991 page)
                (ok (not (pg::heapam-get-tuple 991 0 1 pg::*toast-chunk-columns* t)))
-               (ok (intake-fails-p (lambda ()
-                                     (pg::heapam-get-tuple 991 0 1 pg::*toast-chunk-columns*)))))
+               (ok (not (pg::heapam-get-tuple 991 0 1 pg::*toast-chunk-columns*)))
+               ;; Both fetch paths skip invalid xmin. Decode the same payload
+               ;; directly to prove it would fail without the visibility check.
+               (ok (signals (pg::deform-heap-tuple tuple pg::*toast-chunk-columns*)
+                            'simple-error)))
           (pg::smgr-close-all)))))
 
 (deftest vacuum-toast-advances-owned-horizon
@@ -1703,7 +1705,6 @@
         (pg::*relation-build-groups* (make-hash-table :test #'eq))
         (pg::*relation-maintainers* (make-hash-table :test #'eql))
         (pg::*relation-resource-requests* (make-hash-table :test #'eq))
-        (pg::*transaction-exclusive-relation-locks* (make-hash-table :test #'eq))
         (pg::*logical-capture-xid-modes* (make-hash-table :test #'eql))
         (pg::*logical-binary-required-xids* (make-hash-table :test #'eql))
         (pg::*wal-xid-first-lsn* (make-hash-table :test #'eql)))
@@ -2121,8 +2122,31 @@
                (ok (pg::xid-wrap-users-empty-p)))
           (pg::reset-backend-transaction pg::*backend*)))))
 
+(deftest statement-wrap-coordination-requires-an-epoch-boundary
+    (let ((pg::*backend* (pg::make-backend))
+          (pg::*next-xid* 42)
+          (pg::*xid-wrap-pending* nil)
+          (pg::*xid-wrap-failure* nil)
+          (original (symbol-function 'pg::complete-xid-wraparound))
+          (calls 0))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'pg::complete-xid-wraparound)
+                   (lambda () (incf calls)))
+             (pg::prepare-xid-wraparound-for-statement pg::*backend*)
+             (ok (zerop calls))
+             (let ((pg::*xid-wrap-failure* (make-condition 'simple-error)))
+               (ok (equal "XX001"
+                          (recovery-state-of
+                           (lambda () (pg::prepare-xid-wraparound-for-statement pg::*backend*))))))
+             (setf pg::*next-xid* (pg::xid-next-epoch-boundary pg::*next-xid*))
+             (pg::prepare-xid-wraparound-for-statement pg::*backend*)
+             (ok (= calls 1)))
+        (setf (symbol-function 'pg::complete-xid-wraparound) original))))
+
 (deftest virtual-reader-is-not-its-own-wrap-coordinator
     (let ((pg::*backend* (pg::make-backend :virtual-reader-xid -7))
+          (pg::*next-xid* (pg::xid-next-epoch-boundary 42))
           (pg::*xid-wrap-pending* nil)
           (pg::*xid-wrap-failure* nil)
           (original (symbol-function 'pg::complete-xid-wraparound))
@@ -2143,13 +2167,15 @@
            (pg::*relation-readers* (make-hash-table :test #'eql))
            (pg::*relation-writers* (make-hash-table :test #'eql))
            (pg::*wal-xid-first-lsn* (make-hash-table :test #'eql))
-           (original (symbol-function 'pg::wal-forget-xid-under-xid-lock))
+           ;; Queue the interrupt after the backend clears its ID but before
+           ;; the reader leaves the shared registry.
+           (original (symbol-function 'pg::release-referenced-key-locks-under-relation-lock))
            (token (pg::get-current-reader-xid))
            (interrupted nil))
       (pg::register-relation-readers '(16384) token)
       (unwind-protect
            (progn
-             (setf (symbol-function 'pg::wal-forget-xid-under-xid-lock)
+             (setf (symbol-function 'pg::release-referenced-key-locks-under-relation-lock)
                    (lambda (xid)
                      (funcall original xid)
                      (sb-thread:interrupt-thread
@@ -2162,7 +2188,7 @@
              (ok (zerop (hash-table-count pg::*relation-readers*)))
              (ok (null (pg::backend-virtual-reader-xid pg::*backend*)))
              (ok (eq :idle (pg::backend-state pg::*backend*))))
-        (setf (symbol-function 'pg::wal-forget-xid-under-xid-lock) original)
+        (setf (symbol-function 'pg::release-referenced-key-locks-under-relation-lock) original)
         (pg::release-xid token)
         (pg::reset-backend-transaction pg::*backend*))))
 

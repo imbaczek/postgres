@@ -4,7 +4,7 @@
 
 (defstruct extended-statement ast
            ;; Empty statements retain raw OIDs until Bind. Others use analyzed type IDs.
-           types activity-text coercions routine-bindings
+           types activity-text coercions routine-bindings parameter-scan
            (result-signature nil :read-only t))
 
 (defstruct extended-portal statement values (executed-p nil)
@@ -13,21 +13,15 @@
            scroll-spool scroll-p (cursor-position 0)
            hold-p hold-owner hold-targets held-p (hold-row-offset 0)
            fetch-owner fetch-iterator fetch-targets fetch-ready-p fetch-failed-p
-           show-rows explain-output (explain-offset 0) explain-failed-p)
+           execution show-rows explain-output (explain-offset 0) explain-failed-p)
 
-(defstruct extended-select-execution owner plan targets iterator observation queryid (at-end-p nil) (failed-p nil))
+(defstruct extended-select-execution owner plan targets iterator observation queryid terminal-rescan (at-end-p nil) (failed-p nil))
 
 (defstruct extended-dml-execution owner prepared targets spool store iterator observation queryid
            (ready-p nil) (at-end-p nil) (failed-p nil))
 
-(defvar *extended-dml-executions* (make-hash-table :test #'eq :weakness :key))
-
-(defvar *extended-select-executions* (make-hash-table :test #'eq :weakness :key))
-
 (defvar *extended-execute-keep-deadline-p* nil
   "True when an Execute leaves the current command deadline armed.")
-
-(defvar *extended-portal-executions-lock* (sb-thread:make-mutex :name "extended portal executions"))
 
 (defun extended-portal-select-p (portal)
   (eq (getf (extended-statement-ast (extended-portal-statement portal)) :type) :select))
@@ -137,15 +131,11 @@
 
 (defvar *extended-query-state* nil)
 
-(defvar *extended-query-state-registry* (make-hash-table :test #'eq :weakness :key))
-
-(defvar *extended-query-state-registry-lock* (sb-thread:make-mutex :name "extended query state"))
-
 (defun extended-query-state-for-backend (backend)
-  (unless backend (error "extended query requires a backend"))
-  (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-    (or (gethash backend *extended-query-state-registry*)
-        (setf (gethash backend *extended-query-state-registry*) (make-extended-query-state)))))
+  "Get or initialize session state on the owning backend's frontend thread.
+The state survives transaction boundaries until terminal backend cleanup."
+  (or (backend-extended-query-state backend)
+      (setf (backend-extended-query-state backend) (make-extended-query-state))))
 
 (defun extended-backend-holds-snapshot-p (backend)
   "Tell wraparound whether BACKEND must run to retire its portal pins."
@@ -154,15 +144,15 @@
             (and (eq backend (query-execution-owner-backend owner))
                  (or (snapshot-registration-active-p registration)
                      (snapshot-registration-releasing-p registration)))))
-        (query-execution-owner-reload-state)))
+        (query-execution-owners-for-backend backend)))
 
 (defun extended-select-execution-for (portal)
-  (sb-thread:with-mutex (*extended-portal-executions-lock*)
-    (gethash portal *extended-select-executions*)))
+  (let ((execution (extended-portal-execution portal)))
+    (when (extended-select-execution-p execution) execution)))
 
 (defun extended-dml-execution-for (portal)
-  (sb-thread:with-mutex (*extended-portal-executions-lock*)
-    (gethash portal *extended-dml-executions*)))
+  (let ((execution (extended-portal-execution portal)))
+    (when (extended-dml-execution-p execution) execution)))
 
 (defun invalidate-extended-dml-execution (execution)
   (setf (extended-dml-execution-failed-p execution) t
@@ -188,15 +178,16 @@
       (setf (extended-select-execution-observation execution) nil
             (extended-select-execution-plan execution) nil
             (extended-select-execution-targets execution) nil
+            (extended-select-execution-terminal-rescan execution) nil
             (extended-select-execution-iterator execution) nil)
       (unless failed-p
-        (sb-thread:with-mutex (*extended-portal-executions-lock*)
-          (remhash portal *extended-select-executions*)))))
+        (setf (extended-portal-execution portal) nil))))
   t)
 
 (defun extended-close-portal (portal &optional failed-p discard-observation-p)
-  ;; Failed cleanup keeps its owner reachable for retry. A failed transaction
-  ;; may retain portal identity after executable state has been closed.
+  ;; Failed cleanup keeps its owner reachable for retry. After cleanup, a
+  ;; failed portal retains its execution marker to reject resumption. Normal
+  ;; close clears the execution slot.
   (setf (extended-portal-show-rows portal) nil
         (extended-portal-explain-output portal) nil)
   (let ((owner (extended-portal-hold-owner portal)))
@@ -225,8 +216,7 @@
         (unless closed (return-from extended-close-portal (values nil failures))))
       (invalidate-extended-dml-execution execution)
       (unless failed-p
-        (sb-thread:with-mutex (*extended-portal-executions-lock*)
-          (remhash portal *extended-dml-executions*)))))
+        (setf (extended-portal-execution portal) nil))))
   t)
 
 (defun extended-drop-portal (state name)
@@ -255,26 +245,24 @@
           (remhash name portals))))))
 
 (defun make-extended-portal-execution-owner (portal &key suppress-datum-origins)
-  "Build the bindings retained by the portal's resumable executor."
-  (make-query-execution-owner
-   :bindings
-   (list* (cons '*query-parameter-types* (extended-statement-types (extended-portal-statement portal)))
-          (cons '*query-parameter-values* (extended-portal-values portal))
-          (cons '*select-result-formats* (extended-portal-result-formats portal))
-          (cons '*select-expected-result-columns* (extended-portal-result-columns portal))
-          (cons '*select-suppress-description* t)
-          (when suppress-datum-origins (list (cons '*datum-origin-capture* nil))))))
+  "Capture the portal's parameters and result settings in its owner."
+  (let ((*query-parameter-types* (extended-statement-types (extended-portal-statement portal)))
+        (*query-parameter-values* (extended-portal-values portal))
+        (*select-result-formats* (extended-portal-result-formats portal))
+        (*select-expected-result-columns* (extended-portal-result-columns portal))
+        (*select-suppress-description* t)
+        (*datum-origin-capture* (unless suppress-datum-origins *datum-origin-capture*)))
+    (make-query-execution-owner)))
 
-(defmacro with-extended-portal-initialization ((portal execution registry) &body body)
-  "Register the execution before acquisition so cleanup can retire a partial Bind."
+(defmacro with-extended-portal-initialization ((portal execution) &body body)
+  "Attach the execution before acquisition so cleanup can retire a partial Bind."
   (let ((actual-portal (gensym "PORTAL-"))
         (complete (gensym "COMPLETE-")))
     `(let ((,actual-portal ,portal)
            (,complete nil))
        (unwind-protect
             (progn
-              (sb-thread:with-mutex (*extended-portal-executions-lock*)
-                (setf (gethash ,actual-portal ,registry) ,execution))
+              (setf (extended-portal-execution ,actual-portal) ,execution)
               (multiple-value-prog1 (progn ,@body)
                 (setf ,complete t)))
          (unless ,complete (extended-close-portal ,actual-portal))))))
@@ -327,6 +315,162 @@
              store toplevel query-id ticks (getf ast :normalized-statement-text)))
       (values plan targets columns))))
 
+(defstruct extended-parameter-scan plan bindings generation columns formats relations nodes
+  terminal-rescan (builder #'bind-terminal-index-rescan))
+
+(defun reusable-scan-qualification-p (raw analyzed key)
+  "Match raw and analyzed trees so constant folding cannot hide dependencies.
+KEY is the analyzed equality retained by the index path. Only that term
+may use noninteger operands. The executor evaluates the other comparisons
+and integer arithmetic with each portal's own parameters."
+  (labels ((operand-p (syntax expr)
+             (and (member (expr-type expr) '(:int2 :int4 :int8))
+                  ;; Analysis promotes mixed integer operands. Match the same
+                  ;; syntax again underneath each implicit integer cast.
+                  (if (eq (first expr) :cast)
+                      (operand-p syntax (second expr))
+                      (case (first syntax)
+                        (:column (eq (first expr) :col))
+                        (:parameter (eq (first expr) :parameter))
+                        (:const (and (integerp (second syntax)) (eq (first expr) :const)))
+                        (:binop (binary-p syntax expr '("+" "-" "*" "/" "%")))))))
+           (binary-p (syntax expr operators)
+             (and (eq (first expr) :binop)
+                  (member (second syntax) operators :test #'equal)
+                  (equal (second syntax) (second expr))
+                  (operand-p (third syntax) (third expr))
+                  (operand-p (fourth syntax) (fourth expr))))
+           (qual-p (syntax expr)
+             (case (first syntax)
+               (:and (and (eq (first expr) :and)
+                          (qual-p (second syntax) (second expr))
+                          (qual-p (third syntax) (third expr))))
+               (:binop
+                (if (eq expr key)
+                    (and (equal (second syntax) "=")
+                         (or (and (eq (first (third syntax)) :column)
+                                  (eq (first (fourth syntax)) :parameter))
+                             (and (eq (first (fourth syntax)) :column)
+                                  (eq (first (third syntax)) :parameter))))
+                    (binary-p syntax expr '("=" "<>" "<" "<=" ">" ">=")))))))
+    (qual-p raw analyzed)))
+
+(defun reusable-parameter-scan-p (ast relations prepared)
+  "Recognize a parameterized index scan eligible for reuse across Binds.
+Require one ordinary table, a plain index and column projections. Check
+the query syntax as well as the chosen path to exclude routines, subqueries
+and other dependencies outside the cached scan."
+  (let* ((spec (first relations))
+         (path (getf spec :path))
+         (qual (getf ast :where)))
+    (and path (null (rest relations))
+         (not (getf spec :virtual-p))
+         (eq (select-scan-path-kind path) :index-scan)
+         (select-scan-path-parameter-expr path)
+         (not (pg-index-predicate (select-scan-path-index path)))
+         (not (index-has-expressions-p (select-scan-path-index path)))
+         (stringp (getf ast :from))
+         (not (pg-class-view-definition (getf spec :table)))
+         (loop for (key value) on ast by #'cddr
+               always (or (null value)
+                          (member key '(:type :targets :from :from-alias :where :normalized-statement-text))))
+         (every (lambda (target) (let ((expr (getf target :expr)))
+                                   (and (consp expr) (eq (first expr) :column))))
+                (getf ast :targets))
+         (reusable-scan-qualification-p qual (getf prepared :where)
+                                        (select-scan-path-qual path)))))
+
+(defun parameter-scan-reader-nodes (spec)
+  "Capture the heap, scan index and optional TOAST pair from an admitted scan."
+  (list* (pg-class-relfilenode (getf spec :table))
+         (pg-index-relfilenode (select-reader-index spec))
+         (getf spec :registered-toast-nodes)))
+
+(defun parameter-scan-storage-current-p (spec nodes)
+  "Check physical identities even if a descriptor was changed in place."
+  (let ((table (getf spec :table))
+        (index (select-reader-index spec)))
+    (and index
+         (eql (pg-class-relfilenode table) (first nodes))
+         (eql (pg-index-relfilenode index) (second nodes))
+         (select-toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
+
+(defun call-with-current-parameter-scan (cached function)
+  "Invoke FUNCTION after checking dependencies and registering fresh readers.
+As in CheckCachedPlan, check validity on both sides of reader registration.
+The cached scan has one physical relation. FUNCTION must treat the shared
+description as read-only because another portal may still be executing it."
+  (declare (dynamic-extent function))
+  (let* ((plan (extended-parameter-scan-plan cached))
+         (prepared (query-plan-prepared plan))
+         (relations (extended-parameter-scan-relations cached))
+         (nodes (extended-parameter-scan-nodes cached))
+         (spec (first relations))
+         (generation (extended-parameter-scan-generation cached)))
+    ;; A prepared statement can survive a code reload. Rebuild any saved reader.
+    (when (and (eq (extended-parameter-scan-builder cached) #'bind-terminal-index-rescan)
+               (eq (extended-parameter-scan-bindings cached) *prepared-routine-bindings*)
+               (with-write-lock
+                 (unless (transaction-select-relation-held-p (getf spec :table))
+                   (accept-relation-catalog-changes))
+                 (and (eql generation *catalog-durable-generation*)
+                      (parameter-scan-storage-current-p spec nodes)
+                      (prepared-routine-bindings-current-p *prepared-routine-bindings*))))
+      (with-registered-relation-access
+          (registered xid :read) nodes
+          (unless (and (eql generation *catalog-durable-generation*)
+                       (parameter-scan-storage-current-p spec nodes)
+                       (revalidate-select-relation spec (getf spec :registered-toast) (cddr nodes)))
+            (return-from call-with-current-parameter-scan nil))
+        (values (funcall function plan (getf prepared :targets)
+                         (extended-parameter-scan-columns cached) relations cached)
+                t)))))
+
+(defun call-with-extended-select-plan (statement execution bind-p function)
+  "Call FUNCTION with plan, targets, columns and registered relations.
+On reuse the fifth argument is the validated scan. FUNCTION returns the
+portal columns and formats. Keep the first successful binding read-only."
+  (declare (dynamic-extent function))
+  (let* ((ast (extended-statement-ast statement))
+         (cacheable (and bind-p (not *statement-statistics-store*)
+                         (not *query-plan-instrumentation-p*)
+                         (not (backend-catalog-transaction *backend*))))
+         (cached (and cacheable (extended-statement-parameter-scan statement))))
+    (when cached
+      ;; Failed registration or result setup must leave a cold retry.
+      (setf (extended-statement-parameter-scan statement) nil)
+      (multiple-value-bind (columns reused-p) (call-with-current-parameter-scan cached function)
+        (when reused-p
+          (setf (extended-statement-parameter-scan statement) cached)
+          (return-from call-with-extended-select-plan columns))))
+    ;; ANALYZE can publish while readers run. Never label an old plan with
+    ;; the generation observed after planning or snapshot acquisition.
+    (let ((generation *catalog-durable-generation*))
+      (multiple-value-bind (plan targets columns) (prepare-observed-select-result ast execution)
+        (call-with-admitted-select-plan
+         plan (lambda (relations)
+                (multiple-value-bind (bound-columns formats) (funcall function plan targets columns relations)
+                  (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
+                    (setf (extended-statement-parameter-scan statement)
+                          (make-extended-parameter-scan
+                           :plan plan :bindings *prepared-routine-bindings*
+                           :relations relations :nodes (parameter-scan-reader-nodes (first relations))
+                           :generation generation :columns bound-columns :formats formats
+                           :terminal-rescan (bind-terminal-index-rescan plan relations))))
+                  bound-columns)))))))
+
+(defun extended-bind-scan-columns (statement columns codes cached)
+  "Share the checked row description for default text output.
+C keeps PortalSetResultFormat separate from the tuple descriptor. Here the
+format setter also writes each column, so explicit codes need private copies.
+Only a revalidated scan can reuse the signature checked at its first Bind."
+  (cond ((null cached) (extended-check-result-signature statement columns))
+        ((and (null codes) (every #'zerop (extended-parameter-scan-formats cached)))
+         (return-from extended-bind-scan-columns
+           (values columns (extended-parameter-scan-formats cached))))
+        (t (setf columns (mapcar #'copy-result-column columns))))
+  (values columns (extended-select-result-formats codes columns)))
+
 (defun extended-initialize-select-portal (portal &key snapshot result-format-codes)
   "Prepare a SELECT portal and return its result columns.
 The owner retains the plan, relations and snapshot until the portal closes.
@@ -335,52 +479,65 @@ for an extended-protocol portal and validate its result against Parse."
   (let* ((statement (extended-portal-statement portal))
          (owner (make-extended-portal-execution-owner portal :suppress-datum-origins t))
          (execution (make-extended-select-execution :owner owner)))
-    (with-extended-portal-initialization (portal execution *extended-select-executions*)
+    (with-extended-portal-initialization (portal execution)
       (if snapshot
           (query-execution-owner-pin-snapshot owner snapshot)
           (recovery-check-statement (extended-statement-ast statement)))
-      (call-with-query-execution-owner
-       owner
-       (lambda ()
-         (multiple-value-bind (plan targets columns)
-             (prepare-observed-select-result (extended-statement-ast statement) execution)
+      (with-query-execution-owner (owner)
+        (call-with-extended-select-plan
+         statement execution (null snapshot)
+         (lambda (plan targets columns relations &optional cached)
            (setf (extended-select-execution-plan execution) plan
-                 (extended-select-execution-targets execution) targets)
-           (call-with-admitted-select-plan
-            plan (lambda (relations)
-                   (setf (query-execution-owner-binding owner '*subquery-registered-relations*)
-                         relations)
-                   (unless snapshot
-                     ;; Wait for recipe-changing writers before taking the RC snapshot.
-                     (query-execution-owner-acquire-snapshot
-                      owner (lambda (registration) (statement-start registration nil)))
-                     (extended-check-result-signature statement columns)
-                     (let ((formats (extended-select-result-formats result-format-codes columns)))
-                       (setf (extended-portal-result-columns portal) columns
-                             (extended-portal-result-formats portal) formats
-                             (query-execution-owner-binding owner '*select-result-formats*) formats)))
-                   (retain-query-plan-executor-tables plan relations)))
-           columns))))))
-
-(defvar *backend-select-data-row-buffers* (make-hash-table :test #'eq :weakness :key :synchronized t)
-  "Reusable DataRow scratch keyed by backend without changing the live backend layout.")
+                 (extended-select-execution-targets execution) targets
+                 (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
+           (unless snapshot
+             ;; Wait for recipe-changing writers before taking the RC snapshot.
+             (query-execution-owner-acquire-snapshot
+              owner (lambda (registration) (statement-start registration nil)))
+             (multiple-value-bind (bound-columns formats)
+                 (extended-bind-scan-columns statement columns result-format-codes cached)
+               (setf columns bound-columns
+                     (extended-portal-result-columns portal) columns
+                     (extended-portal-result-formats portal) formats
+                     (query-execution-owner-binding owner '*select-result-formats*) formats)))
+           ;; The reusable scan has one physical table and no lazy child plans
+           ;; with additional tables, so retain that table directly.
+           (if cached
+               (progn
+                 (setf (extended-select-execution-terminal-rescan execution)
+                       (extended-parameter-scan-terminal-rescan cached))
+                 (pushnew (getf (first relations) :table) *query-executor-tables* :test #'eq))
+               (retain-query-plan-executor-tables plan relations))
+           (values columns (extended-portal-result-formats portal))))))))
 
 (defvar *extended-data-row-buffer-in-use-p* nil
   "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
 
 (defun extended-data-row-buffer ()
   (let ((backend (unless *extended-data-row-buffer-in-use-p* *backend*)))
-    (or (and backend (gethash backend *backend-select-data-row-buffers*))
+    (or (and backend (backend-select-data-row-buffer backend))
         (let ((buffer (make-array +select-data-row-buffer-size+
                                   :element-type '(unsigned-byte 8))))
           (when backend
-            (setf (gethash backend *backend-select-data-row-buffers*) buffer))
+            (setf (backend-select-data-row-buffer backend) buffer))
           buffer))))
+
+(defun send-extended-portal-row (stream row targets flush-p)
+  "Send a single frame immediately, borrowing the backend buffer only
+while no outer encoder owns it. Oversized fields still use streaming."
+  (let ((buffer (and *backend* (not *extended-data-row-buffer-in-use-p*)
+                     ;; A failed attempt would render large composites twice.
+                     (loop for value across row
+                           never (or (sql-array-p value) (sql-record-p value)))
+                     (extended-data-row-buffer)))
+        (*extended-data-row-buffer-in-use-p* t))
+    (send-select-data-row stream row targets flush-p buffer)))
 
 (defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
   "Send an unbounded result, writing runs of complete small frames together.
 PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
   (let ((buffer nil) (used 0) (count 0)
+                     (flush-p (not (eq stream *buffered-select-stream*)))
                      (outer-before-message *before-frontend-message*)
                      (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
     (labels ((drain (flush-p)
@@ -412,7 +569,7 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
              (loop
                (multiple-value-bind (row present) (sql-iterator-next iterator)
                  (unless present
-                   (when (or buffer packed-rows) (drain t))
+                   (when (or buffer packed-rows) (drain flush-p))
                    (return (values (or packed-rows count) t)))
                  (cond
                    ((and packed-rows (typep row 'simple-vector)
@@ -429,7 +586,7 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
                             (*select-toast-slice-plan* nil)
                             (*toast-slice-current* nil))
                         (if (zerop count)
-                            (send-select-data-row stream values targets)
+                            (send-extended-portal-row stream values targets flush-p)
                             (emit values))))))
                  (incf count)))
           ;; Match stream-buffered delivery if a later row fails to decode.
@@ -452,7 +609,8 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
                    (let ((*select-toast-demand* nil)
                          (*select-toast-slice-plan* nil)
                          (*toast-slice-current* nil))
-                     (send-select-data-row stream values targets))))
+                     (send-extended-portal-row stream values targets
+                                               (not (eq stream *buffered-select-stream*))))))
                (incf count)))
     (values count nil)))
 
@@ -481,55 +639,53 @@ On completion or error, close the iterators while those leases are still held."
     (when (extended-select-execution-failed-p execution)
       (ereport "55000" "portal cannot be run"))
     (unless (extended-select-execution-at-end-p execution)
-      (call-with-query-execution-owner
-       (extended-select-execution-owner execution)
-       (lambda ()
-         (let* ((plan (extended-select-execution-plan execution))
-                (relations *subquery-registered-relations*)
-                (targets (extended-select-execution-targets execution))
-                (iterator (extended-select-execution-iterator execution))
-                (terminal-slot (terminal-wire-column-slot (query-plan-physical plan))))
-           (call-with-select-index-lease-domain
-            (query-plan-index-relfilenodes plan relations)
-            (lambda ()
-              (let ((batch-p (and (<= limit 0) (null iterator)))
-                    (*iterator-index-scan-domain-p* t)
-                    (suspend-p nil))
-                (unwind-protect
-                     (progn
-                       (unless iterator
-                         (setf iterator (make-resumable-query-plan-iterator
-                                         plan relations
-                                         :projected-only-p t :terminal-column-slot terminal-slot
-                                         :terminal-wire-p (and stream batch-p (not row-receiver)))
-                               (extended-select-execution-iterator execution) iterator))
-                       (multiple-value-bind (delivered at-end)
-                           (extended-send-portal-rows stream iterator targets limit
-                                                      :batch-p batch-p :row-receiver row-receiver
-                                                      :values-only-p (not (null terminal-slot)))
-                         (setf count delivered
-                               (extended-select-execution-at-end-p execution) at-end)
-                         (unless at-end
-                           ;; Preserve spill accounting under finite temp quotas.
-                           (if (effective-query-temp-file-limit *backend*)
-                               (detach-select-index-scans)
-                               (detach-select-index-scans
-                                (effective-query-work-memory-bytes)))
-                           (setf suspend-p t))))
-                  (unless suspend-p
-                    (sb-sys:without-interrupts
-                      (unwind-protect
-                           (sb-sys:with-local-interrupts
-                             (unwind-protect (close-sql-iterator iterator)
-                               ;; A shared CTE producer can outlive its last result reader.
-                               (dolist (open (loop for open being the hash-keys of *sql-open-iterators*
-                                                   collect open))
-                                 (close-sql-iterator open))))
-                        ;; Never try to spool a cursor after its group has unwound.
-                        ;; The iterator and temp owners still own any unfinished cleanup.
-                        (setf *select-index-scans*
-                              (delete-if #'select-index-scan-borrowed-lease-p *select-index-scans*))))
-                    (setf (extended-select-execution-iterator execution) nil))))))))))
+      (with-query-execution-owner ((extended-select-execution-owner execution))
+        (let* ((plan (extended-select-execution-plan execution))
+               (relations *subquery-registered-relations*)
+               (targets (extended-select-execution-targets execution))
+               (iterator (extended-select-execution-iterator execution))
+               (terminal-slot (terminal-wire-column-slot (query-plan-physical plan))))
+          (call-with-select-index-lease-domain
+           (query-plan-index-relfilenodes plan relations)
+           (lambda ()
+             (let ((batch-p (and (<= limit 0) (null iterator)))
+                   (*iterator-index-scan-domain-p* t)
+                   (suspend-p nil))
+               (unwind-protect
+                    (progn
+                      (unless iterator
+                        (setf iterator (make-resumable-query-plan-iterator
+                                        plan relations
+                                        :projected-only-p t :terminal-column-slot terminal-slot
+                                        :terminal-rescan (extended-select-execution-terminal-rescan execution)
+                                        :terminal-wire-p (and stream batch-p (not row-receiver)))
+                              (extended-select-execution-iterator execution) iterator))
+                      (multiple-value-bind (delivered at-end)
+                          (extended-send-portal-rows stream iterator targets limit
+                                                     :batch-p batch-p :row-receiver row-receiver
+                                                     :values-only-p (not (null terminal-slot)))
+                        (setf count delivered
+                              (extended-select-execution-at-end-p execution) at-end)
+                        (unless at-end
+                          ;; Preserve spill accounting under finite temp quotas.
+                          (if (effective-query-temp-file-limit *backend*)
+                              (detach-select-index-scans)
+                              (detach-select-index-scans
+                               (effective-query-work-memory-bytes)))
+                          (setf suspend-p t))))
+                 (unless suspend-p
+                   (sb-sys:without-interrupts
+                     (unwind-protect
+                          (sb-sys:with-local-interrupts
+                            (unwind-protect (close-sql-iterator iterator)
+                              ;; A shared CTE producer can outlive its last result reader.
+                              (dolist (open (open-sql-iterators *sql-open-iterators*))
+                                (close-sql-iterator open))))
+                       ;; Never try to spool a cursor after its group has unwound.
+                       ;; The iterator and temp owners still own any unfinished cleanup.
+                       (setf *select-index-scans*
+                             (delete-if #'select-index-scan-borrowed-lease-p *select-index-scans*))))
+                   (setf (extended-select-execution-iterator execution) nil)))))))))
     (values count (extended-select-execution-at-end-p execution))))
 
 (defun run-select-portal (stream portal limit &optional row-receiver finish-receiver)
@@ -568,7 +724,7 @@ On completion or error, close the iterators while those leases are still held."
             (when execution
               (finish-statement-observation
                (extended-select-execution-observation execution) :success)))
-          (send-command-complete stream (format nil "SELECT ~d" count))
+          (send-command-complete stream "SELECT" count)
           t)
         (suspend-extended-portal stream))))
 
@@ -716,7 +872,7 @@ On completion or error, close the iterators while those leases are still held."
           (lambda (row)
             (when row-receiver (funcall row-receiver row))
             (when stream
-              (send-select-data-row stream row targets)))))))))
+              (send-extended-portal-row stream row targets t)))))))))
 
 (defun run-scroll-cursor-fetch (stream portal direction count formats row-receiver)
   "Fill and emit a range, accounting for rows consumed before a forward-only hold."
@@ -806,7 +962,7 @@ On completion or error, close the iterators while those leases are still held."
                       (mark-sql-cursor-failed portal)
                       (error condition))))))
         (when stream
-          (send-command-complete stream (format nil "~a ~d" (if move-p "MOVE" "FETCH") delivered)))
+          (send-command-complete stream (if move-p "MOVE" "FETCH") delivered))
         (return-from exec-fetch-cursor delivered)))
     (case direction
       (:absolute
@@ -836,7 +992,7 @@ On completion or error, close the iterators while those leases are still held."
                                                (if (eq count :all) 0 count) formats
                                                row-receiver finish-receiver))))
       (when stream
-        (send-command-complete stream (format nil "~a ~d" (if move-p "MOVE" "FETCH") delivered)))
+        (send-command-complete stream (if move-p "MOVE" "FETCH") delivered))
       delivered)))
 
 (defun exec-deallocate (stream ast)
@@ -886,37 +1042,35 @@ Send its row description before execution and close it before reporting completi
             (ereport "58030" "portal cleanup remains incomplete"))
         (error (condition)
           (error (or original-fatal condition)))))
-    (send-command-complete stream (format nil "SELECT ~d" count))))
+    (send-command-complete stream "SELECT" count)))
 
 (defun extended-initialize-dml-portal (portal result-format-codes)
   (let* ((statement (extended-portal-statement portal))
          (owner (make-extended-portal-execution-owner portal))
          (execution (make-extended-dml-execution :owner owner)))
-    (with-extended-portal-initialization (portal execution *extended-dml-executions*)
-      (call-with-query-execution-owner
-       owner
-       (lambda ()
-         (unless (recovery-in-progress-p)
-           (prepare-xid-wraparound-for-statement *backend*))
-         ;; Disallow isolation changes after Bind has admitted the query.
-         (setf (backend-first-snapshot-set *backend*) t)
-         (multiple-value-bind (store toplevel) (statement-tracking-store)
-           (multiple-value-bind (prepared observation queryid)
-               (prepare-observed-dml (extended-statement-ast statement) store toplevel)
-             (setf (extended-dml-execution-prepared execution) prepared
-                   (extended-dml-execution-targets execution) (getf prepared :returning)
-                   (extended-dml-execution-observation execution) observation
-                   (extended-dml-execution-queryid execution) queryid)
-             (when (extended-portal-returns-rows-p portal)
-               (let* ((columns (extended-check-result-signature
-                                statement (mapcar #'target->result-column
-                                                  (extended-dml-execution-targets execution))))
-                      (formats (extended-select-result-formats result-format-codes columns)))
-                 (setf (extended-portal-result-columns portal) columns
-                       (extended-portal-result-formats portal) formats
-                       (query-execution-owner-binding owner '*select-expected-result-columns*) columns
-                       (query-execution-owner-binding owner '*select-result-formats*) formats)))
-             (register-dml-subquery-relations prepared (get-current-reader-xid)))))))))
+    (with-extended-portal-initialization (portal execution)
+      (with-query-execution-owner (owner)
+        (unless (recovery-in-progress-p)
+          (prepare-xid-wraparound-for-statement *backend*))
+        ;; Disallow isolation changes after Bind has admitted the query.
+        (setf (backend-first-snapshot-set *backend*) t)
+        (multiple-value-bind (store toplevel) (statement-tracking-store)
+          (multiple-value-bind (prepared observation queryid)
+              (prepare-observed-dml (extended-statement-ast statement) store toplevel)
+            (setf (extended-dml-execution-prepared execution) prepared
+                  (extended-dml-execution-targets execution) (getf prepared :returning)
+                  (extended-dml-execution-observation execution) observation
+                  (extended-dml-execution-queryid execution) queryid)
+            (when (extended-portal-returns-rows-p portal)
+              (let* ((columns (extended-check-result-signature
+                               statement (mapcar #'target->result-column
+                                                 (extended-dml-execution-targets execution))))
+                     (formats (extended-select-result-formats result-format-codes columns)))
+                (setf (extended-portal-result-columns portal) columns
+                      (extended-portal-result-formats portal) formats
+                      (query-execution-owner-binding owner '*select-expected-result-columns*) columns
+                      (query-execution-owner-binding owner '*select-result-formats*) formats)))
+            (register-dml-subquery-relations prepared (get-current-reader-xid))))))))
 
 (defun extended-materialize-dml-portal (stream portal execution)
   ;; Run mutations once and retain a sealed result for later pulls. The receiver
@@ -1031,11 +1185,12 @@ Send its row description before execution and close it before reporting completi
               (progn
                 (send-command-complete
                  stream
-                 (case (getf (extended-statement-ast (extended-portal-statement portal)) :type)
-                   (:insert (format nil "INSERT 0 ~d" count))
-                   (:update (format nil "UPDATE ~d" count))
-                   (:delete (format nil "DELETE ~d" count))
-                   (:merge (format nil "MERGE ~d" count))))
+                 (ecase (getf (extended-statement-ast (extended-portal-statement portal)) :type)
+                   (:insert "INSERT 0")
+                   (:update "UPDATE")
+                   (:delete "DELETE")
+                   (:merge "MERGE"))
+                 count)
                 t)
               (suspend-extended-portal stream)))
       (error (condition)
@@ -1076,8 +1231,7 @@ Send its row description before execution and close it before reporting completi
           (extended-portal-hold-targets portal) targets)))
 
 (defun prepare-extended-holdable-portals (backend)
-  (let ((state (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-                 (gethash backend *extended-query-state-registry*))))
+  (let ((state (backend-extended-query-state backend)))
     (when state
       (loop for portal being the hash-values of (extended-query-state-portals state)
             for execution = (extended-select-execution-for portal)
@@ -1086,8 +1240,7 @@ Send its row description before execution and close it before reporting completi
               do (materialize-holdable-cursor portal execution)))))
 
 (defun publish-extended-held-portals (backend)
-  (let ((state (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-                 (gethash backend *extended-query-state-registry*))))
+  (let ((state (backend-extended-query-state backend)))
     (when state
       (loop for portal being the hash-values of (extended-query-state-portals state)
             for owner = (extended-portal-hold-owner portal)
@@ -1108,10 +1261,8 @@ Send its row description before execution and close it before reporting completi
 
 (defun extended-clear-portals-for-backend (backend &key discard-observations-p retain-pending-hold-p)
   (when backend
-    (let* ((state
-             (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-               (or (gethash backend *extended-query-state-registry*)
-                   (and (eq backend *backend*) *extended-query-state*))))
+    (let* ((state (or (backend-extended-query-state backend)
+                      (and (eq backend *backend*) *extended-query-state*)))
            (portals (when state
                       (loop for portal being the hash-values of
                                                              (extended-query-state-portals state) collect portal)))
@@ -1150,59 +1301,61 @@ Send its row description before execution and close it before reporting completi
               (handler-case (close-query-execution-owners-for-backend backend owners)
                 (pg-error (condition)
                   (when (and (fatal-error-p condition) (null fatal)) (setf fatal condition))
-                  (remove-if-not
-                   (lambda (owner)
-                     (and (eq backend (query-execution-owner-backend owner))
-                          (not (member owner owners :test #'eq))))
-                   (query-execution-owner-reload-state))))))
+                  (query-execution-owners-for-backend backend owners)))))
         (when fatal (error fatal))
         pending))))
 
 (defun forget-extended-query-state (backend)
   (when backend
     (clear-backend-command-id-used backend)
-    (let ((state
-            (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-              (gethash backend *extended-query-state-registry*))))
+    (let ((state (backend-extended-query-state backend)))
       ;; No frontend execution can resume after this terminal boundary.
       (when state
         (loop for portal being the hash-values of (extended-query-state-portals state)
-              for execution = (extended-select-execution-for portal)
-              when execution
-                do (setf (extended-select-execution-failed-p execution) t
-                         (extended-select-execution-plan execution) nil
-                         (extended-select-execution-targets execution) nil
-                         (extended-select-execution-iterator execution) nil))
-        (loop for portal being the hash-values of (extended-query-state-portals state)
-              for execution = (extended-dml-execution-for portal)
-              when execution do (invalidate-extended-dml-execution execution))
+              for execution = (extended-portal-execution portal)
+              do (etypecase execution
+                   (null)
+                   (extended-select-execution
+                    (setf (extended-select-execution-failed-p execution) t
+                          (extended-select-execution-plan execution) nil
+                          (extended-select-execution-targets execution) nil
+                          (extended-select-execution-iterator execution) nil))
+                   (extended-dml-execution
+                    (invalidate-extended-dml-execution execution))))
         (clrhash (extended-query-state-portals state)))
       (retire-query-execution-owners-for-backend backend)
-      (sb-thread:with-mutex (*extended-query-state-registry-lock*)
-        (remhash backend *extended-query-state-registry*))))
+      (setf (backend-extended-query-state backend) nil)))
   (values))
 
 (defun extended-read-cstring (payload position)
-  (multiple-value-bind (value end) (pg-client-cstring payload position)
-    (values value end)))
+  "Unnamed portals and statements need no UTF-8 conversion."
+  (if (and (< position (length payload)) (zerop (aref payload position)))
+      (values "" (1+ position))
+      (pg-client-cstring payload position)))
 
 (defun extended-type-from-oid (oid)
   (or (sql-type-from-oid oid)
       (ereport "0A000" "unsupported parameter type OID ~a" oid)))
 
-(defun extended-parse-frame (type payload)
-  "Parse the complete frame before changing prepared or portal state."
+(defun call-with-parsed-extended-frame (type payload receive)
+  "Validate the complete frame before calling RECEIVE with a temporary operation list.
+SBCL stack-allocates only the inline &REST list spine. RECEIVE may retain fields."
   (let ((position 0) (length (length payload)))
     (labels ((need (n) (unless (<= (+ position n) length) (malformed-protocol-message "truncated extended query message")))
              (u16 () (need 2) (prog1 (bytes-to-u16 payload position) (incf position 2)))
              (u32 () (need 4) (prog1 (bytes-to-u32 payload position) (incf position 4)))
              (cstring () (multiple-value-bind (value next) (extended-read-cstring payload position)
                            (setf position next) value))
-             (done () (unless (= position length) (malformed-protocol-message "extended query message has trailing bytes"))))
+             (finish (&rest operation)
+               (declare (dynamic-extent operation))
+               (unless (= position length)
+                 (malformed-protocol-message "extended query message has trailing bytes"))
+               (funcall receive operation)))
+      (declare (inline finish))
       (case type
         (#\P (let* ((name (cstring)) (query (cstring)) (count (u16))
                                      (oids (loop repeat count collect (u32))))
-               (done) (list :parse name query oids)))
+               (finish :parse name query oids)))
         (#\B (let* ((portal (cstring)) (statement (cstring))
                                        (formats (loop repeat (u16) collect (u16)))
                                        (values (loop repeat (u16)
@@ -1211,15 +1364,15 @@ Send its row description before execution and close it before reporting completi
                                                                    (progn (need size)
                                                                           (prog1 (cons position size) (incf position size)))))))
                                        (results (loop repeat (u16) collect (u16))))
-               (done) (list :bind portal statement formats values results)))
+               (finish :bind portal statement formats values results)))
         (#\E (let ((portal (cstring)) (limit (let ((value (u32))) (if (logbitp 31 value) (- value #x100000000) value))))
-               (done) (list :execute portal limit)))
+               (finish :execute portal limit)))
         ((#\C #\D) (need 1) (let ((kind (code-char (aref payload position))))
                               (incf position)
                               (let ((name (cstring)))
-                                (done) (list (if (char= type #\C) :close :describe) kind name))))
-        (#\S (done) '(:sync))
-        (#\H (done) '(:flush))
+                                (finish (if (char= type #\C) :close :describe) kind name))))
+        (#\S (finish :sync))
+        (#\H (finish :flush))
         (otherwise (ereport "0A000" "unsupported extended query message"))))))
 
 (defun extended-select-result-columns (ast &optional register-p)
@@ -1522,9 +1675,9 @@ Send its row description before execution and close it before reporting completi
 
 (defun invalid-extended-utf8-input (bytes start end)
   "Report the first invalid UTF-8 sequence using PostgreSQL's byte spelling.
-The runtime decoder handles valid input, but its condition may point inside
-a character. The logical-stream validator consumes bytes and permits NUL,
-so it cannot identify the invalid span in a Bind field."
+The decoder can report a position inside a multibyte character. The
+logical-stream validator consumes bytes and permits NUL, so it cannot identify
+the invalid span in a Bind field."
   (loop with offset = start
         with interrupt-at = (+ start 4096)
         while (< offset end)
@@ -1552,9 +1705,10 @@ so it cannot identify the invalid span in a Bind field."
   (ereport "22021" "invalid UTF-8 in parameter"))
 
 (defun decode-extended-parameter-text (bytes start end)
-  "Decode a UTF-8 Bind field, rejecting malformed sequences and embedded NULs."
-  (let ((text (handler-case (sb-ext:octets-to-string bytes :start start :end end
-                                                           :external-format :utf-8)
+  "Decode the UTF-8 Bind field from START inclusive to END exclusive.
+Reject malformed sequences and embedded NULs. Return an independent string
+with compact storage for ASCII input."
+  (let ((text (handler-case (bytes->string bytes :start start :end end :compact-ascii-p t)
                 (sb-int:character-decoding-error ()
                   (invalid-extended-utf8-input bytes start end)))))
     (when (position (code-char 0) text)
@@ -1626,12 +1780,13 @@ so it cannot identify the invalid span in a Bind field."
        (sql-cast-value text :text type -1)))))
 
 (defun extended-select-result-formats (formats columns)
-  (let ((count (length columns)))
-    (unless (member (length formats) (list 0 1 count))
+  (let ((count (length columns)) (nformats (length formats)))
+    (unless (or (<= nformats 1) (= nformats count))
       (ereport "08P01" "invalid result format count"))
-    (let ((result (make-array count)) (format-vector (coerce formats 'vector)))
+    (let ((result (make-array count)))
       (loop for column in columns for index from 0
-            for format = (case (length formats) (0 0) (1 (first formats)) (otherwise (aref format-vector index)))
+            for remaining = formats then (rest remaining)
+            for format = (case nformats (0 0) (1 (first formats)) (otherwise (first remaining)))
             do (unless (or (= format 0) (and (= format 1)
                                              (let* ((oid (result-column-type-oid column))
                                                     (type (or (sql-type-from-oid oid)
@@ -1688,9 +1843,9 @@ so it cannot identify the invalid span in a Bind field."
                 :create-view :drop-view :create-index :drop-index))))
 
 (defun extended-apply-parse (stream state operation)
-  (destructuring-bind (kind name sql oids) operation
+  (destructuring-bind (kind name sql oids &aux (activity-text (publish-backend-activity-query *backend* sql)))
+      operation
     (declare (ignore kind))
-    (publish-backend-activity-query *backend* sql)
     (when (zerop (length name))
       (remhash "" (extended-query-state-statements state)))
     (when (and (plusp (length name)) (gethash name (extended-query-state-statements state)))
@@ -1739,7 +1894,7 @@ so it cannot identify the invalid span in a Bind field."
              (statement (make-extended-statement :ast ast :types types :result-signature signature
                                                  :coercions *prepared-coercions*
                                                  :routine-bindings *prepared-routine-bindings*
-                                                 :activity-text (subseq sql 0 (min 1024 (length sql))))))
+                                                 :activity-text activity-text)))
         (validate-query-parameter-occurrences)
         (let ((unknown (position nil types)))
           (when unknown
@@ -1779,8 +1934,10 @@ so it cannot identify the invalid span in a Bind field."
                               (start (if spooled 0 (car range)))
                               (end (+ start (cdr range))))
                          (if (= format 0)
-                             (let ((text (decode-extended-parameter-text bytes start end)))
-                               (if (eq type :void) 0 (sql-cast-value text :text type -1)))
+                             (or (and (member type '(:int2 :int4 :int8))
+                                      (sql-plain-decimal-integer bytes start end type))
+                                 (let ((text (decode-extended-parameter-text bytes start end)))
+                                   (if (eq type :void) 0 (sql-cast-value text :text type -1))))
                              (extended-binary-input (if spooled bytes (subseq bytes start end)) type (1+ index)))))))
     (when (extended-bind-spool-p payload) (extended-verify-bind-spool payload))
     values))
@@ -1793,7 +1950,7 @@ so it cannot identify the invalid span in a Bind field."
            (*record-prepared-coercions-p* nil)
            (concurrent (and statement (concurrent-index-ddl-p (extended-statement-ast statement)))))
       (unless statement (ereport "26000" "prepared statement does not exist"))
-      (publish-backend-activity-query *backend* (extended-statement-activity-text statement))
+      (publish-backend-activity-query *backend* (extended-statement-activity-text statement) :immutable-p t)
       (when (eq (backend-state *backend*) :aborted)
         (ereport "25P02" "current transaction is aborted, commands ignored until end of transaction block"))
       (when (and (not concurrent) (eq (backend-state *backend*) :idle))
@@ -1805,7 +1962,7 @@ so it cannot identify the invalid span in a Bind field."
       (when (zerop (length portal)) (extended-drop-portal state ""))
       (unless (= (length ranges) (length (extended-statement-types statement)))
         (ereport "08P01" "bind parameter count mismatch"))
-      (unless (and (member (length formats) (list 0 1 (length ranges)))
+      (unless (and (or (null (rest formats)) (= (length formats) (length ranges)))
                    (every (lambda (format) (member format '(0 1))) formats))
         (ereport "08P01" "invalid parameter formats"))
       ;; Bind admits relation readers before taking a SELECT snapshot.
@@ -1852,7 +2009,8 @@ so it cannot identify the invalid span in a Bind field."
               (setf (prepared-routine-bindings-bootstrap-planned-p *prepared-routine-bindings*) t))
             (publish-extended-prepared-analysis statement)
             (setf (gethash portal (extended-query-state-portals state)) bound))
-          (write-message stream #\2 #()))))))
+          (let ((*buffered-select-stream* (and select-p stream)))
+            (write-message stream #\2 #())))))))
 
 (defun extended-execute-concurrent-index (stream state ast)
   "Finish a standalone utility immediately, preserving the surrounding Sync."
@@ -1882,7 +2040,8 @@ so it cannot identify the invalid span in a Bind field."
              ((member (getf (extended-statement-ast statement) :type) '(:insert :update :delete :merge))
               (let ((execution (extended-dml-execution-for portal)))
                 (when execution (extended-dml-execution-queryid execution)))))))
-    (publish-backend-activity-query *backend* (extended-statement-activity-text statement) queryid)))
+    (publish-backend-activity-query *backend* (extended-statement-activity-text statement)
+                                    :queryid queryid :immutable-p t)))
 
 (defun packed-fetch-source-p (cursor)
   "Check that the remaining output cannot execute SQL while charging the FETCH spill."
@@ -2038,8 +2197,6 @@ so it cannot identify the invalid span in a Bind field."
 (defconstant +fetch-wire-buffer-capacity+ (* 512 1024)
   "Maximum cached wire buffer size for one backend.")
 
-(defvar *backend-fetch-wire-buffers* (make-hash-table :test #'eq :weakness :key :synchronized t)
-  "Reusable, capped wire storage for fully drained FETCH commands.")
 (defvar *fetch-wire-buffer-leased-p* nil)
 
 (defun canonical-fetch-wire-column-p (plan owner)
@@ -2071,7 +2228,7 @@ so it cannot identify the invalid span in a Bind field."
            (width (sql-varchar-typmod-length (getf (first targets) :typmod)))
            (payload (* 4 width))
            (size (* capacity (+ +single-field-data-row-overhead+ payload)))
-           (buffer (gethash *backend* *backend-fetch-wire-buffers*))
+           (buffer (backend-fetch-wire-buffer *backend*))
            (existing-size (if buffer (length buffer) 0))
            (growth-size (if (< existing-size size) size 0)))
       (when (and (canonical-fetch-wire-column-p plan owner)
@@ -2082,7 +2239,7 @@ so it cannot identify the invalid span in a Bind field."
                      (effective-query-work-memory-bytes)))
         (values (if (and buffer (>= (length buffer) size))
                     buffer
-                    (setf (gethash *backend* *backend-fetch-wire-buffers*)
+                    (setf (backend-fetch-wire-buffer *backend*)
                           (make-array size :element-type '(unsigned-byte 8))))
                 payload)))))
 
@@ -2214,7 +2371,7 @@ so it cannot identify the invalid span in a Bind field."
                        (progn
                          (unless (extended-close-portal portal)
                            (ereport "58030" "portal cleanup remains incomplete"))
-                         (send-command-complete stream (format nil "FETCH ~d" count))
+                         (send-command-complete stream "FETCH" count)
                          t)
                        (suspend-extended-portal stream))))
             ;; On a socket or cancellation error, discard arena views before release.
@@ -2320,7 +2477,8 @@ so it cannot identify the invalid span in a Bind field."
              (completed
                (cond
                  ((extended-portal-select-p portal)
-                  (execute-select-portal stream portal limit))
+                  (let ((*buffered-select-stream* stream))
+                    (execute-select-portal stream portal limit)))
                  ((eq :fetch-cursor (getf (extended-statement-ast (extended-portal-statement portal)) :type))
                   (execute-extended-fetch stream portal
                                           (extended-statement-ast (extended-portal-statement portal)) limit))
@@ -2426,17 +2584,18 @@ so it cannot identify the invalid span in a Bind field."
            (otherwise (ereport "08P01" "invalid close target")))
          (write-message stream #\3 #())))
       (:sync
-       ;; Explicit transactions advance a used command ID even if its portal
-       ;; remains suspended or was closed. Flush does not end the command.
-       (when (and (not (extended-query-state-implicit-p state))
-                  (eq (backend-state *backend*) :in-progress))
-         (advance-used-backend-command-id))
-       (when (extended-query-state-implicit-p state)
-         (when (eq (backend-state *backend*) :in-progress) (commit-transaction))
-         (setf (extended-query-state-implicit-p state) nil)
-         (extended-clear-portals-for-backend *backend*))
-       (when (eq (backend-state *backend*) :idle)
-         (extended-clear-portals-for-backend *backend*))
+       ;; Commit retires portals before releasing transaction resources.
+       ;; An idle Sync can still have portals to drop after error recovery.
+       (cond ((extended-query-state-implicit-p state)
+              (let ((commit-p (eq (backend-state *backend*) :in-progress)))
+                (when commit-p (commit-transaction))
+                (setf (extended-query-state-implicit-p state) nil)
+                (unless commit-p (extended-clear-portals-for-backend *backend*))))
+             ((eq (backend-state *backend*) :idle)
+              (extended-clear-portals-for-backend *backend*))
+             ((eq (backend-state *backend*) :in-progress)
+              ;; Advance even if the portal was suspended or closed.
+              (advance-used-backend-command-id)))
        (setf (extended-query-state-ignore-until-sync state) nil
              (extended-query-state-in-cycle-p state) nil
              (extended-query-state-executed-in-cycle-p state) nil)

@@ -26,8 +26,8 @@
 (defun make-window-range-bound-seeker (store bound key-slot direction start-p)
   "Advance a frame boundary in sorted order, returning a replay bookmark."
   (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                                                  :borrow-memory-p (query-row-spool-sealed-p
-                                                                                    (query-replay-store-spool store)))
+                                                                         :borrow-memory-p (query-row-spool-sealed-p
+                                                                                           (query-replay-store-spool store)))
     (let ((bookmark nil) (key nil) (present nil))
       (labels ((advance ()
                  (setf bookmark (funcall position))
@@ -80,10 +80,10 @@ values-only reader also rules out expressions that need source presence."
       (unless present (error "Window frame exceeded its partition"))
       (loop for input across inputs for sum-type across sum-types for slot from 0
             for filter = (and filters (aref filters slot))
-              for environment = (cdr item)
-              for value = (cond ((not (aggregate-filter-passes-p filter environment)) +null+)
-                                (input (eval-expr input environment))
-                                (t t))
+            for environment = (cdr item)
+            for value = (cond ((not (aggregate-filter-passes-p filter environment)) +null+)
+                              (input (eval-expr input environment))
+                              (t t))
             unless (eq value +null+)
               do (incf (aref counts slot) direction)
                  (when sum-type
@@ -95,22 +95,22 @@ values-only reader also rules out expressions that need source presence."
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
       (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                  :borrow-memory-p (query-row-spool-sealed-p
-                                                    (query-replay-store-spool store)))
+                                      :borrow-memory-p (query-row-spool-sealed-p
+                                                        (query-replay-store-spool store)))
     (multiple-value-bind (leaving leave-position)
         (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                  :borrow-memory-p (query-row-spool-sealed-p
-                                                    (query-replay-store-spool store)))
+                                        :borrow-memory-p (query-row-spool-sealed-p
+                                                          (query-replay-store-spool store)))
       (let* ((inputs (map 'vector (lambda (item) (getf item :input)) aggregates))
              (filters (when (some (lambda (item) (getf item :aggregate-filter)) aggregates)
-                         (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
-               (sum-types (map 'vector (lambda (item)
+                        (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
+             (sum-types (map 'vector (lambda (item)
                                        (when (eq (getf item :kind) :sum) (getf item :type)))
                              aggregates))
              (counts (make-array (length aggregates) :initial-element 0))
              (totals (make-array (length aggregates) :initial-element 0))
              (results (make-array (length aggregates)))
-               (head nil) (next 0))
+             (head nil) (next 0))
         (lambda (head-bookmark tail)
           (let ((new-head (car head-bookmark)))
             (cond ((or (null head) (>= new-head next))
@@ -127,11 +127,11 @@ The caller consumes the borrowed result vector before advancing either reader."
               (adjust-integer-window-frame entering (- tail next) inputs sum-types counts totals 1 filters)
               (setf next tail))
             (map-into results
-                 (lambda (sum-type count total)
-                   (cond ((not sum-type) count)
-                         ((zerop count) +null+)
-                         (t total)))
-                 sum-types counts totals)))))))
+                      (lambda (sum-type count total)
+                        (cond ((not sum-type) count)
+                              ((zerop count) +null+)
+                              (t total)))
+                      sum-types counts totals)))))))
 
 (defun make-window-frame-aggregator (store aggregates moving-head-p)
   "Reuse an append-only prefix, use exact inverse steps, or replay from the head."
@@ -366,7 +366,7 @@ The caller consumes the borrowed result vector before advancing either reader."
                              (unless project
                                (ensure-query-replay-row store nil)
                                (setf project (make-window-distribution-projector store (list descriptor)
-                                                                                order peer-end)))
+                                                                                 order peer-end)))
                              (funcall project item origins presence))))
          (let ((distribution (remove-if-not #'window-distribution-function-p functions)))
            (when distribution
@@ -416,8 +416,8 @@ The caller consumes the borrowed result vector before advancing either reader."
                             (eq (third frame) :current)))
          (whole-tail-p (eq (second frame) :unbounded-following))
          (rank (when (some (lambda (function)
-                            (member (getf function :kind) '(:row-number :rank :dense-rank)))
-                          frame-functions)
+                             (member (getf function :kind) '(:row-number :rank :dense-rank)))
+                           frame-functions)
                  (make-window-transition)))
          (lazy-p row-value-p)
          (next-partition (make-window-partition-store-reader source key-slot
@@ -453,8 +453,8 @@ The caller consumes the borrowed result vector before advancing either reader."
                                 (make-window-range-bound-seeker store end key-slot (cdar order) nil))))
                  (multiple-value-setq (projectors close-projectors)
                    (make-window-row-projectors store functions order peer-end #'frame-head #'frame-tail
-                                                   (make-window-frame-tail-test rows-p whole-tail-p
-                                                                                (when tail #'frame-tail))))
+                                               (make-window-frame-tail-test rows-p whole-tail-p
+                                                                            (when tail #'frame-tail))))
                  (when aggregates
                    (multiple-value-setq (aggregate close-aggregate)
                      (make-window-frame-aggregator store aggregates moving-head-p)))
@@ -491,12 +491,12 @@ The caller consumes the borrowed result vector before advancing either reader."
                      (when rank (advance-window-transition rank nil (cdr item) partition-key key))
                    (multiple-value-bind (results aggregate-origins)
                        (if aggregate
-                         (aggregate-frame (frame-head key bookmark) (frame-tail key))
-                         (progn
-                           (when (or head (and moving-head-p (not rows-p)))
-                             (frame-head key bookmark))
-                           (when (or tail peer-end) (frame-tail key))
-                           (values nil nil)))
+                           (aggregate-frame (frame-head key bookmark) (frame-tail key))
+                           (progn
+                             (when (or head (and moving-head-p (not rows-p)))
+                               (frame-head key bookmark))
+                             (when (or tail peer-end) (frame-tail key))
+                             (values nil nil)))
                      (values (window-project-row (cdr item) width frame-functions results row-position row-rank dense)
                              t (window-output-origins origins width frame-functions aggregate-origins)
                              nil presence))))))
@@ -544,8 +544,8 @@ The caller consumes the borrowed result vector before advancing either reader."
 (defun make-window-peer-end-seeker (store)
   "Return the exclusive peer end row index for each successive output key."
   (let ((reader (make-query-replay-reader store :values-only-p t
-                                          :borrow-memory-p (query-row-spool-sealed-p
-                                                            (query-replay-store-spool store))))
+                                                :borrow-memory-p (query-row-spool-sealed-p
+                                                                  (query-replay-store-spool store))))
         (position 0) (key nil) (initialized-p nil))
     (labels ((advance ()
                (multiple-value-bind (row present) (sql-iterator-next reader)
@@ -644,7 +644,7 @@ The caller consumes the borrowed result vector before advancing either reader."
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
-                            (first (getf stage :frame))))
+                          (first (getf stage :frame))))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
          (buffer nil) (reader nil) (results nil))
     (when (and (not invalid-null-treatment) (every #'window-distribution-function-p functions))
@@ -700,7 +700,10 @@ The caller consumes the borrowed result vector before advancing either reader."
                  (return (values (project row (aggregate-transition-results (window-transition-states transition) aggregates nil)) t
                                  (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
                                  nil presence))))
-             (setf buffer (make-query-replay-store nil))
+             ;; Retain the partition or peer group until its aggregate result
+             ;; is known, then replay each row with that result. The buffer
+             ;; survives iterator calls and closes after replay or on iterator close.
+             (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t))
              (let ((group-partition (row-partition first)) (group-peer (row-peer first)))
                (append-query-replay-row buffer (advance first origins presence) origins presence)
                (loop

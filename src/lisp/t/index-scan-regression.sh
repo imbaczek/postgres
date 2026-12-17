@@ -86,6 +86,22 @@ while [ "$i" -lt 150 ]; do
 done
 [ "$i" -lt 150 ] || fail "server did not start"
 
+# A terminal projection can skip the text key and stop at the result column.
+# A residual predicate still needs the trailing text, even for one index hit.
+run -c "create table index_projection (k text primary key, v int, tail text)"
+tail_value=$(awk 'BEGIN { for (i = 0; i < 5000; i++) printf "a" }')
+run -c "insert into index_projection select 'key'||i, i, '$tail_value' from generate_series(1,1000) g(i)"
+run -c "analyze index_projection"
+probe="select v from index_projection where k = 'key19'"
+for suffix in "" " and tail = '$tail_value'"; do
+    plan=$(run -c "explain $probe$suffix")
+    plan_contains_indented_node "$plan" "Index Scan using index_projection_pkey on index_projection" \
+        || fail "terminal projection did not use the index: $plan"
+    [ "$(run -c "$probe$suffix")" = 19 ] || fail "terminal projection lost its result"
+done
+rejected=$(run -c "$probe and tail = 'x'") || fail "residual predicate failed"
+[ -z "$rejected" ] || fail "terminal projection bypassed the residual predicate"
+
 # Build a non-unique index over an already populated table, then mutate and
 # vacuum it. The deterministic PRNG keeps the workload reproducible while
 # generating duplicates, NULLs, updates, and deletes.
@@ -223,14 +239,14 @@ install_output=$(control <<EOF
                   do (sleep 0.01)))
           token)))
 (setf (symbol-function 'condition-wait-with-timeout)
-      (lambda (waitqueue mutex)
+      (lambda (waitqueue mutex &optional deadline)
         (when (and *index-drop-handoff-backend*
                    (eq *backend* *index-drop-handoff-backend*)
                    (eq waitqueue *relation-lock-cv*))
           (with-open-file (out "$TMP/drop-handoff.reader-waiting"
                                :direction :output :if-exists :supersede)
             (write-string "waiting" out)))
-        (funcall *index-drop-handoff-original-wait* waitqueue mutex)))
+        (funcall *index-drop-handoff-original-wait* waitqueue mutex deadline)))
 (quit)
 EOF
 ) || fail "could not install handoff scheduler"

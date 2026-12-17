@@ -78,17 +78,47 @@
               (symbol-function 'xid-active-p) active-reader))))
 
 (rove:deftest test-unregister-backend-clears-query-state
-    (let* ((backend (make-backend))
-           (*live-operation-backend-query-tokens*
-             (make-hash-table :test #'eq)))
-      (setf (backend-executing backend) t
-            (backend-cancel-pending backend) t
-            (gethash backend *live-operation-backend-query-tokens*) (cons nil nil))
+    (let ((backend (make-backend)))
+      (begin-backend-query-execution backend)
+      (setf (backend-cancel-pending backend) t)
       (unregister-backend backend)
       (rove:ok (and (not (backend-executing backend))
-                    (not (backend-cancel-pending backend))
-                    (not (gethash backend *live-operation-backend-query-tokens*)))
+                    (not (backend-cancel-pending backend)))
                "backend teardown clears query state even if query cleanup was interrupted")))
+
+(rove:deftest deferred-cancel-follows-one-query-generation
+    (dolist (start (list 0 most-positive-fixnum))
+      (let* ((*backend-registry* (make-hash-table :test #'eql))
+             (*live-operation-pending-cancel-requests* nil)
+             (backend (make-backend :pid 101 :cancel-key 202 :query-generation start))
+             (packet (concatenate '(vector (unsigned-byte 8))
+                                  (u32-to-bytes +cancel-request-code+)
+                                  (u32-to-bytes 101) (u32-to-bytes 202))))
+        (setf (gethash 101 *backend-registry*) backend)
+        (flet ((queue ()
+                 (sb-thread:with-mutex (*live-operation-lock*)
+                   (let ((target (capture-live-operation-cancel-target packet)))
+                     (when target (push target *live-operation-pending-cancel-requests*))
+                     target)))
+               (deliver ()
+                 (sb-thread:with-mutex (*live-operation-lock*)
+                   (apply-pending-live-operation-cancel-requests))))
+          (rove:ok (null (queue)))
+          (begin-backend-query-execution backend)
+          (rove:ok (queue))
+          (end-backend-query-execution backend)
+          (deliver)
+          (rove:ok (not (backend-cancel-pending backend)))
+          (begin-backend-query-execution backend)
+          (rove:ok (queue))
+          (end-backend-query-execution backend)
+          (begin-backend-query-execution backend)
+          (deliver)
+          (rove:ok (not (backend-cancel-pending backend)))
+          (rove:ok (queue))
+          (deliver)
+          (rove:ok (backend-cancel-pending backend))
+          (end-backend-query-execution backend)))))
 
 (cl-spec:defgenerator query-owner-close-arguments ()
   (list (make-query-execution-owner)))
@@ -116,13 +146,15 @@
                  (query-execution-owner-binding b '*query-parameter-values*) (vector right))
            (call-with-query-execution-owner
             a (lambda ()
-                (setf (gethash :saved *subquery-result-cache*) left)
+                (when (hash-table-p *subquery-result-cache*)
+                  (error "unused subquery cache was allocated"))
+                (setf (gethash :saved (query-subquery-cache)) left)
                 (incf (aref *query-parameter-values* 0))))
            (call-with-query-execution-owner
             b (lambda ()
-                (unless (null (gethash :saved *subquery-result-cache*))
+                (unless (null (gethash :saved (query-subquery-cache)))
                   (error "another portal's cache became visible"))
-                (setf (gethash :saved *subquery-result-cache*) right)))
+                (setf (gethash :saved (query-subquery-cache)) right)))
            (and (= 9999 (aref *query-parameter-values* 0))
                 (call-with-query-execution-owner
                  a (lambda ()
@@ -140,6 +172,80 @@
       (rove:ok passed (if passed "query owner close Function Spec passed"
                           (format nil "~s" data))))
   (unit-check-property 'query-owner-contexts-remain-isolated))
+
+(rove:deftest query-owner-slice-retains-retry-cleanup
+    (let ((owner (make-query-execution-owner))
+          (attempts 0))
+      (unwind-protect
+           (progn
+             (rove:ok
+              (equal '(1 2)
+                     (multiple-value-list
+                      (with-query-execution-owner (owner)
+                        (let ((token (list :private)))
+                          (setf *query-parameter-values* token)
+                          (query-execution-owner-add-cleanup
+                           owner (lambda ()
+                                   (unless (eq token *query-parameter-values*)
+                                     (error "lost portal binding"))
+                                   (when (= 1 (incf attempts))
+                                     (error "retry cleanup"))))
+                          (with-query-execution-owner (owner)
+                            (values 1 2)))))))
+             (multiple-value-bind (closed failures) (close-query-execution-owner owner)
+               (rove:ok (not closed))
+               (rove:ok (= 1 (length failures)))
+               (rove:ok (= 1 attempts)))
+             (rove:ok (close-query-execution-owner owner))
+             (rove:ok (= 2 attempts)))
+        (close-query-execution-owner owner))))
+
+(cl-spec:defproperty iterator-registry-survives-arbitrary-close-order
+    ((size (range integer 1 80)) (stride (range integer 1 97)))
+  (:about make-sql-iterator close-sql-iterator)
+  (:trials (:normal 50))
+  (let* ((*sql-open-iterators* (make-sql-iterator-registry))
+         (registry *sql-open-iterators*)
+         (released 0)
+         (live (loop repeat size collect
+                                 (make-sql-iterator #'values nil (lambda () (incf released)))))
+         (snapshot (open-sql-iterators registry)))
+    (loop for victim = (and live (nth (mod stride (length live)) live))
+          while live
+          do (let ((*sql-open-iterators* (make-sql-iterator-registry)))
+               (close-sql-iterator victim)
+               (close-sql-iterator victim)
+               (assert (zerop (sql-iterator-registry-count *sql-open-iterators*))))
+             (setf live (delete victim live))
+             (assert (= (length live) (sql-iterator-registry-count registry)))
+             (assert (null (set-exclusive-or live (open-sql-iterators registry)))))
+    (and (= size released (length snapshot))
+         (notany #'sql-iterator-next-function snapshot)
+         (every #'null (sql-iterator-registry-items registry)))))
+
+(rove:deftest iterator-registry-closes-across-nested-queries
+    (unit-check-property 'iterator-registry-survives-arbitrary-close-order)
+  (let* ((*sql-open-iterators* (make-sql-iterator-registry))
+         (released 0)
+         (child (make-sql-iterator #'values))
+         (parent nil)
+         (pulls 0))
+    (setf parent
+          (make-sql-iterator
+           (lambda () (incf pulls))
+           (lambda ()
+             (close-sql-iterator child)
+             (sql-iterator-next-after-poll parent)
+             (close-sql-iterator parent)
+             (error "close failed"))
+           (lambda () (incf released))))
+    (let ((*sql-open-iterators* (make-sql-iterator-registry)))
+      (rove:ok (handler-case (close-sql-iterator parent) (simple-error () t)))
+      (close-sql-iterator parent))
+    (rove:ok (= 1 released))
+    (rove:ok (zerop pulls))
+    (rove:ok (null (sql-iterator-next-function child)))
+    (rove:ok (null (open-sql-iterators *sql-open-iterators*)))))
 
 (rove:deftest query-owner-retains-distinct-snapshot
     (let ((*active-snapshot-set* (make-hash-table :test #'eq))
@@ -223,6 +329,43 @@
           (close-query-execution-owner second)
           (close-query-execution-owner first)))))
 
+(rove:deftest query-owner-reload-notifies-all-requested-waiters
+    (let* ((*query-execution-owners* (make-hash-table :test #'eq))
+           (*query-owner-wakeup-requested-p* nil)
+           (*query-execution-owner-lock* (sb-thread:make-mutex))
+           (*query-execution-owner-cv* (sb-thread:make-waitqueue))
+           (lock *query-execution-owner-lock*)
+           (queue *query-execution-owner-cv*)
+           (ready (sb-thread:make-semaphore))
+           (owner (make-query-execution-owner))
+           (workers nil))
+      (flet ((waiter ()
+               (sb-thread:with-mutex (lock)
+                 (sb-thread:signal-semaphore ready)
+                 (sb-thread:condition-wait queue lock :timeout 5))))
+        (unwind-protect
+             (progn
+               ;; Closing with no request must not touch the wait queue.
+               (let ((*query-execution-owner-cv* nil))
+                 (close-query-execution-owner (make-query-execution-owner)))
+               (dotimes (i 2)
+                 (push (sb-thread:make-thread #'waiter) workers)
+                 (rove:ok (sb-thread:wait-on-semaphore ready :timeout 5)))
+               ;; A cancelled reload must leave any shared wakeup request intact.
+               (catch 'cancel
+                 (wait-for-query-execution-owners (list owner) (lambda () (throw 'cancel nil))))
+               (rove:ok *query-owner-wakeup-requested-p*)
+               (mark-query-execution-owner-data-only owner)
+               (rove:ok (not *query-owner-wakeup-requested-p*))
+               (dolist (worker workers)
+                 (rove:ok (sb-thread:join-thread worker :timeout 6 :default nil))))
+          (sb-thread:with-mutex (lock)
+            (sb-thread:condition-broadcast queue))
+          (dolist (worker workers)
+            (when (sb-thread:thread-alive-p worker)
+              (sb-thread:join-thread worker :timeout 6 :default nil)))
+          (close-query-execution-owner owner)))))
+
 (rove:deftest query-owner-self-reload-queues-without-waiting
     (let ((owner (make-query-execution-owner)) (*reload-requests* 0) (ran nil))
       (unwind-protect
@@ -239,43 +382,140 @@
              (rove:ok (reload-request-p +reload-request-configuration+)))
         (close-query-execution-owner owner))))
 
-(rove:deftest query-owner-resumes-current-and-older-binding-layouts
-    (dolist (older-layout-p '(nil t))
-      (let* ((*query-parameter-values* :outer)
-             (owner (make-query-execution-owner
-                     :bindings (list (cons '*query-parameter-values* :saved)))))
-        (unwind-protect
-             (progn
-               (when older-layout-p
-                 (setf (query-execution-owner-bindings owner)
-                       (reverse (query-execution-owner-bindings owner))))
-               (rove:ok
-                (equal (multiple-value-list
-                        (call-with-query-execution-owner
-                         owner (lambda ()
-                                 (values *query-parameter-values*
-                                         (setf *query-parameter-values* :updated)))))
-                       '(:saved :updated)))
-               (rove:ok (eq *query-parameter-values* :outer))
-               (rove:ok
-                (eq (catch 'exit-pull
+(cl-spec:defproperty transaction-settings-first-write
+    ((explicit (member nil t)) (commit (member nil t))
+                               (local-first (member nil t)) (local-last (member nil t)))
+  (:about command-begin begin-query-transaction session-remember-settings
+          session-finish-transaction-settings)
+  (:trials (:normal 64))
+  (let ((*backend* (make-backend)) (*catalog* (make-catalog)))
+    (session-set-application-name "initial")
+    (if explicit
+        (command-begin (make-broadcast-stream) nil)
+        (begin-query-transaction :read-only nil))
+    (let ((deferred (null (backend-settings-transaction-start *backend*))))
+      (session-set-application-name "first" local-first)
+      (let ((saved (backend-settings-transaction-start *backend*)))
+        (session-set-application-name "last" local-last)
+        (let ((same (eq saved (backend-settings-transaction-start *backend*))))
+          (finish-backend-transaction *backend* commit)
+          (unless commit (restore-session-settings nil))
+          (and deferred same saved
+               (equal "initial" (gethash "application_name" saved))
+               (null (backend-settings-transaction-start *backend*))
+               (equal (cond ((not commit) "initial")
+                            ((not local-last) "last")
+                            (local-first "initial")
+                            (t "first"))
+                      (backend-application-name *backend*))))))))
+
+(rove:deftest implicit-packet-error-restores-custom-setting
+    (flet ((check-rollback (failure expected)
+             (let* ((*backend* (make-backend))
+                    (*catalog* (make-catalog))
+                    (sql (concatenate 'string
+                                      "SELECT set_config('regression.setting','changed',false); "
+                                      failure)))
+               (session-set-extra-setting "regression.setting" "initial")
+               (rove:ok (equal expected
+                               (handler-case
+                                   (execute-simple-query-statements (make-broadcast-stream)
+                                                                    (parse-statements sql))
+                                 (pg-error (e) (pg-error-sqlstate e)))))
+               (rove:ok (eq :idle (backend-state *backend*)))
+               (rove:ok (null (backend-settings-transaction-start *backend*)))
+               (rove:ok (equal "initial" (gethash "regression.setting" (backend-settings *backend*)))))))
+      (check-rollback "SELECT 1 / 0" "22012")
+      (check-rollback "SET TIME ZONE 'Invalid/Timezone'" "22023")))
+
+(rove:deftest transaction-settings-undo-is-deferred
+    (let ((result (cl-spec:result-data
+                   (cl-spec:run-property 'transaction-settings-first-write :seed 7342))))
+      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result)))
+  (let ((*backend* (make-backend)) (*catalog* (make-catalog)))
+    (begin-query-transaction :read-only t)
+    (setf (backend-application-name *backend*) "stale")
+    (let ((effective (session-effective-application-name)))
+      (finish-backend-transaction *backend* t)
+      (rove:ok (equal effective (backend-application-name *backend*))))))
+
+(rove:deftest extended-portal-captures-its-own-bindings
+    (let* ((*query-parameter-values* #(:outer))
+           (*datum-origin-capture* t)
+           (portal (make-extended-portal :statement (make-extended-statement :types #(:int4))
+                                         :values #(42) :result-columns '(:column) :result-formats '(1))))
+      (dolist (suppress '(nil t))
+        (let ((owner (make-extended-portal-execution-owner portal :suppress-datum-origins suppress)))
+          (unwind-protect
+               (call-with-query-execution-owner
+                owner (lambda ()
+                        (rove:ok (equalp #(:int4) *query-parameter-types*))
+                        (rove:ok (equalp #(42) *query-parameter-values*))
+                        (rove:ok (equal '(1) *select-result-formats*))
+                        (rove:ok (equal '(:column) *select-expected-result-columns*))
+                        (rove:ok *select-suppress-description*)
+                        (rove:ok (eq (not suppress) *datum-origin-capture*))))
+            (close-query-execution-owner owner)))
+        (rove:ok (equalp #(:outer) *query-parameter-values*))
+        (rove:ok *datum-origin-capture*))))
+
+(rove:deftest query-owner-resumes-bindings-after-unwind
+    (let* ((*query-parameter-values* :outer)
+           (owner (make-query-execution-owner
+                   :bindings (list (cons '*query-parameter-values* :saved)))))
+      (unwind-protect
+           (progn
+             (rove:ok
+              (equal (multiple-value-list
                       (call-with-query-execution-owner
                        owner (lambda ()
-                               (let ((previous *query-parameter-values*))
-                                 (setf *query-parameter-values* :unwound)
-                                 (throw 'exit-pull previous)))))
-                    :updated))
-               (rove:ok (eq *query-parameter-values* :outer))
-               (rove:ok
-                (eq (call-with-query-execution-owner
-                     owner (lambda () *query-parameter-values*))
-                    :unwound)))
-          (close-query-execution-owner owner)))))
+                               (values *query-parameter-values*
+                                       (setf *query-parameter-values* :updated)))))
+                     '(:saved :updated)))
+             (rove:ok (eq *query-parameter-values* :outer))
+             (rove:ok
+              (eq (catch 'exit-pull
+                    (call-with-query-execution-owner
+                     owner (lambda ()
+                             (let ((previous *query-parameter-values*))
+                               (setf *query-parameter-values* :unwound)
+                               (throw 'exit-pull previous)))))
+                  :updated))
+             (rove:ok (eq *query-parameter-values* :outer))
+             (rove:ok
+              (eq (call-with-query-execution-owner
+                   owner (lambda () *query-parameter-values*))
+                  :unwound)))
+        (close-query-execution-owner owner))))
+
+(rove:deftest query-owner-data-only-retains-live-bindings
+    (let ((owner (make-query-execution-owner))
+          (closed nil))
+      (unwind-protect
+           (progn
+             (mark-query-execution-owner-data-only owner)
+             ;; A materialized cursor can stay open while reload changes capture order.
+             (let* ((bindings (query-execution-owner-bindings owner))
+                    (names (reverse (svref bindings 0)))
+                    (values (reverse (subseq bindings 1))))
+               (setf (query-execution-owner-bindings owner)
+                     (concatenate 'simple-vector (list names) values)))
+             (setf (query-execution-owner-binding owner '*select-result-formats*) :binary)
+             (call-with-query-execution-owner
+              owner (lambda ()
+                      (rove:ok (eq :binary *select-result-formats*))
+                      (setf *select-result-formats* :text)
+                      (query-execution-owner-add-cleanup
+                       owner (lambda () (setf closed *select-result-formats*)))))
+             (rove:ok (eq :text (query-execution-owner-binding owner '*select-result-formats*))))
+        (close-query-execution-owner owner))
+      (rove:ok (eq :text closed))))
 
 (rove:deftest query-owner-close-inside-callback-does-not-save-state
     (let* ((owner (make-query-execution-owner))
-           (cache-entry (assoc '*subquery-result-cache* (query-execution-owner-bindings owner)))
-           (original-cache (cdr cache-entry))
+           (bindings (query-execution-owner-bindings owner))
+           (index (query-owner-binding-index bindings '*subquery-result-cache*))
+           (original-cache (svref bindings index))
            (closed 0))
       (unwind-protect
            (progn
@@ -288,7 +528,7 @@
              (rove:ok (= closed 1))
              (rove:ok (query-execution-owner-closed-p owner))
              (rove:ok (null (query-execution-owner-bindings owner)))
-             (rove:ok (eq (cdr cache-entry) original-cache))
+             (rove:ok (eq (svref bindings index) original-cache))
              (rove:ok (close-query-execution-owner owner)))
         (close-query-execution-owner owner))))
 
@@ -315,6 +555,35 @@
              (rove:ok (= 2 calls))
              (rove:ok (close-query-execution-owner owner))
              (rove:ok (= 2 calls)))
+        (close-query-execution-owner owner))))
+
+(rove:deftest query-owner-retries-interrupted-snapshot-release
+    (let* ((*active-snapshot-set* (make-hash-table :test #'eq))
+           (*active-snapshots* 0)
+           (owner (make-query-execution-owner))
+           (token (query-execution-owner-snapshot-registration owner))
+           (seen nil))
+      (unwind-protect
+           (progn
+             (query-execution-owner-acquire-snapshot
+              owner (lambda (registration) (make-snapshot 9 :register registration)))
+             (let ((*wal-test-after-snapshot-release-mark-hook*
+                     (lambda (registration)
+                       (push registration seen)
+                       (unless (cdr seen) (error 'sb-ext:timeout)))))
+               (multiple-value-bind (closed failures) (close-query-execution-owner owner)
+                 (rove:ok (not closed))
+                 (rove:ok (= 1 (length failures)))
+                 (rove:ok (typep (first failures) 'sb-ext:timeout)))
+               (rove:ok (snapshot-registration-releasing-p token))
+               ;; Run the saved retry alone so the normal final release cannot mask a lost token.
+               (let ((retries (query-execution-owner-cleanup-functions owner)))
+                 (rove:ok (= 1 (length retries)))
+                 (funcall (first retries)))
+               (rove:ok (equal seen (list token token)))
+               (rove:ok (not (snapshot-registration-releasing-p token)))
+               (rove:ok (close-query-execution-owner owner))
+               (rove:ok (zerop *active-snapshots*))))
         (close-query-execution-owner owner))))
 
 (rove:deftest query-owner-fatal-closer-propagates-after-stabilization
@@ -367,6 +636,35 @@
         (close-query-execution-owner a)
         (close-query-execution-owner b))))
 
+(rove:deftest query-owner-count-follows-retention-retry-and-terminal-cleanup
+    (let* ((*query-execution-owners* (make-hash-table :test #'eq))
+           (*backend* (make-backend))
+           (peer (make-backend))
+           (held (make-query-execution-owner))
+           (retry (make-query-execution-owner))
+           (other (make-query-execution-owner :backend peer))
+           (attempts 0))
+      (unwind-protect
+           (progn
+             (mark-query-execution-owner-data-only held)
+             (query-execution-owner-add-cleanup
+              retry (lambda () (when (< (incf attempts) 3) (error "retry cleanup"))))
+             (rove:ok (equal (list retry)
+                             (close-query-execution-owners-for-backend *backend* (list held))))
+             (rove:ok (= 2 (backend-query-owner-count *backend*)))
+             (rove:ok (null (close-query-execution-owners-for-backend *backend* (list held))))
+             (rove:ok (and (query-execution-owner-closed-p retry)
+                           (not (query-execution-owner-closed-p held))))
+             (close-query-execution-owner retry)
+             (rove:ok (= 1 (backend-query-owner-count *backend*)))
+             (retire-query-execution-owners-for-backend *backend*)
+             (rove:ok (zerop (backend-query-owner-count *backend*)))
+             (rove:ok (null (close-query-execution-owners-for-backend *backend*)))
+             (rove:ok (and (= 1 (backend-query-owner-count peer))
+                           (equal (list other) (query-execution-owner-reload-state)))))
+        (retire-query-execution-owners-for-backend *backend*)
+        (retire-query-execution-owners-for-backend peer))))
+
 (rove:deftest query-owner-partial-snapshot-acquisition-is-discoverable
     (let* ((*active-snapshot-set* (make-hash-table :test #'eq))
            (*active-snapshots* 0)
@@ -412,17 +710,36 @@
         (rove:ok (not (nth-value 1 (gethash "synchronous_commit" settings))))
         (rove:ok (not (nth-value 1 (gethash '(:local "temp_file_limit") settings)))))))
 
-(rove:deftest savepoint-setting-restore-accepts-pre-reload-bindings
-    (let* ((*backend* (make-backend :settings (make-hash-table :test #'equal)))
-           (settings (backend-settings *backend*)))
-      (session-set-application-name "outer")
-      (let ((bindings (list (list "application_name"
-                                  (session-capture-raw-binding settings "application_name")
-                                  nil))))
-        (session-set-application-name "inner" t)
+(rove:deftest session-reports-follow-settings-restoration
+    (let* ((*backend* (make-backend))
+           (stream (make-broadcast-stream))
+           (reported (backend-reported-settings *backend*)))
+      (session-report-parameters stream)
+      (let ((original (gethash "search_path" reported))
+            (bindings (session-capture-savepoint-settings (backend-settings *backend*))))
+        (rove:ok (equal original (session-search-path)))
+        (set-session-search-path "before_restore")
+        (let ((*session-setting-reports-suppressed-p* t))
+          (session-report-parameters stream))
+        (rove:ok (equal original (gethash "search_path" reported)))
+        (session-report-parameters stream)
+        (rove:ok (equal "before_restore" (gethash "search_path" reported)))
+        (let ((*session-setting-specs-by-name*
+                (index-setting-descriptors
+                 (list (make-startup-setting-descriptor "datestyle" :user :datestyle "ISO, YMD")))))
+          (session-report-parameters stream)
+          (rove:ok (equal "ISO, YMD" (gethash "DateStyle" reported))))
+        (session-report-parameters stream)
+        (rove:ok (equal "ISO, MDY" (gethash "DateStyle" reported)))
         (session-restore-savepoint-settings *backend* bindings)
-        (rove:ok (equal "outer" (backend-application-name *backend*)))
-        (rove:ok (not (nth-value 1 (gethash '(:local "application_name") settings)))))))
+        (session-report-parameters stream)
+        (rove:ok (equal original (gethash "search_path" reported)))
+        (session-set-extra-setting "datestyle" "ISO, DMY")
+        (session-report-parameters stream)
+        (rove:ok (equal "ISO, DMY" (gethash "DateStyle" reported)))
+        (session-reset-all-settings)
+        (session-report-parameters stream)
+        (rove:ok (equal "ISO, MDY" (gethash "DateStyle" reported))))))
 
 (rove:deftest savepoint-settings-capture-first-change-at-each-level
     (let* ((*backend* (make-backend :settings (make-hash-table :test #'equal)))
@@ -442,6 +759,22 @@
       (rove:ok (equal "middle" (backend-application-name *backend*)))
       (session-restore-savepoint-settings *backend* (backend-savepoint-session-setting-bindings outer))
       (rove:ok (equal "initial" (backend-application-name *backend*)))))
+
+(rove:deftest backend-temp-quotas-follow-session-lifetime
+    (let* ((*query-temp-file-limit-bytes* 512)
+           (first (make-backend))
+           (second (make-backend))
+           (quota (backend-query-temp-quota first))
+           (other (backend-query-temp-quota second)))
+      (rove:ok (not (eq quota other)))
+      (setf (gethash "temp_file_limit" (backend-settings first)) 3)
+      (refresh-backend-query-temp-quota first)
+      (rove:ok (= 3072 (query-temp-quota-limit quota)))
+      (rove:ok (= 512 (query-temp-quota-limit other)))
+      (remhash "temp_file_limit" (backend-settings first))
+      (rove:ok (eq quota (backend-query-temp-quota first)))
+      (rove:ok (= 512 (query-temp-quota-limit quota)))
+      (rove:ok (not (eq (backend-query-temp-quota nil) (backend-query-temp-quota nil))))))
 
 (rove:deftest query-owner-quota-includes-ordinary-scopes
     (let* ((*backend* (make-backend))
@@ -709,7 +1042,7 @@
            (rove:ok (= cid (backend-command-id *backend*))))
          (note-backend-command-id-used)
          (abort-transaction)
-         (rove:ok (not (gethash *backend* *backend-used-command-ids*)))))))
+         (rove:ok (not (backend-used-command-id *backend*)))))))
 
 (rove:deftest select-portal-sync-ignores-read-only-and-unexecuted-work
     (call-with-select-portal-test
@@ -1288,6 +1621,149 @@ DROP VIEW IF EXISTS v, w CASCADE")
                (rove:ok (equal (reverse reads) '(100 101 103))))
           (setf (symbol-function 'clog-get) read-status)))))
 
+(cl-spec:defproperty inline-text-comparison-matches-decoded-order
+    ((size (range integer 0 170)) (offset (range integer 0 7))
+                                  (seed (range integer 0 1023)))
+  (:about make-inline-varlena-page-predicate)
+  (:trials (:normal 160))
+  (let* ((columns (vector (make-pg-column :type :int4) (make-pg-column :type :text)))
+         (alphabet "aΩ字🦉")
+         (prefix (make-string size :initial-element (char alphabet (mod seed 4))))
+         (value (concatenate 'string prefix (if (oddp seed) "é" "")))
+         (tuple (form-heap-tuple (vector offset value) columns +frozen-xid+ 0 0 0 1))
+         (limit (+ offset (length tuple)))
+         (page (make-array (+ limit 5) :element-type '(unsigned-byte 8) :initial-element 255)))
+    (replace page tuple :start1 offset)
+    (loop for key in (list value prefix (concatenate 'string prefix "e")
+                           (concatenate 'string prefix "🥁") "ä")
+          for predicate = (make-inline-varlena-page-predicate
+                           columns 1 (make-text-filter-comparison key #'signum))
+          always (multiple-value-bind (order handled)
+                     (funcall predicate page offset limit (page-u16 tuple +heap-tuple-infomask-off+))
+                   (and handled (= order (signum (sql-string-compare value key))))))))
+
+#+(or x86-64 arm64)
+(cl-spec:defproperty packed-prefix-stops-at-first-unequal-word
+    ((size (range integer 0 257)) (offset (range integer 0 7))
+                                  (split (range integer 0 258)))
+  (:about equal-packed-word-prefix)
+  (:trials (:normal 256))
+  (let ((a (make-array size :element-type '(unsigned-byte 8) :initial-element 7))
+        (b (make-array (+ offset size) :element-type '(unsigned-byte 8) :initial-element 7)))
+    (when (< split size) (setf (aref b (+ offset split)) 8))
+    (= (equal-packed-word-prefix a b offset size)
+       #+arm64 (if (plusp offset) 0 (* 8 (floor (min split size) 8)))
+       #-arm64 (* 8 (floor (min split size) 8)))))
+
+#+(or x86-64 arm64)
+(rove:deftest packed-prefix-word-boundaries
+    (unit-check-property 'packed-prefix-stops-at-first-unequal-word)
+  (dolist (size '(31 32 33 63 64 65))
+    (let* ((a (make-array size :element-type '(unsigned-byte 8) :initial-element 7))
+           (b (copy-seq a)))
+      (rove:ok (= (equal-packed-word-prefix a b 0 size) (* 8 (floor size 8))))
+      (loop for index from 7 below size by 8
+            do (setf (aref b index) 8)
+               (rove:ok (= (equal-packed-word-prefix a b 0 size) (- index 7)))
+               (setf (aref b index) 7)))))
+
+(rove:deftest inline-text-filter-compares-validated-utf8
+    (unit-check-property 'inline-text-comparison-matches-decoded-order)
+  (let* ((columns (vector (make-pg-column :type :text)))
+         (tuple (form-heap-tuple #("字Ω") columns +frozen-xid+ 0 0 0 1))
+         (mask (page-u16 tuple +heap-tuple-infomask-off+))
+         (scalar (make-inline-varlena-page-predicate
+                  columns 0 (make-text-filter-comparison "a" #'zerop)))
+         (ascii (make-inline-varlena-page-predicate
+                 columns 0 (lambda (&rest args) (declare (ignore args)) (error "not ASCII")))))
+    (flet ((handled (predicate)
+             (nth-value 1 (funcall predicate tuple 0 (length tuple) mask))))
+      (rove:ok (handled scalar))
+      (rove:ok (not (handled ascii)))
+      ;; A mismatching first character must not hide an invalid suffix.
+      (setf (aref tuple (1- (length tuple))) #xff)
+      (rove:ok (not (handled scalar))))))
+
+#+(or x86-64 arm64)
+(cl-spec:defproperty scan-text-prefix-preserves-suffix
+    ((size (range integer 32 200)) (offset (range integer 0 7))
+                                   (code (member 233 937 20013 129417)))
+  (:about make-scan-text-reader)
+  (:trials (:normal 96))
+  (let* ((read-field (make-scan-text-reader))
+         (prefix (make-string size :initial-element (code-char code)))
+         (sample (string->bytes (concatenate 'string prefix "字abc")))
+         (expected (concatenate 'string prefix "存Ω🦉"))
+         (page (string->bytes (concatenate 'string (make-string offset :initial-element #\x)
+                                           expected "!")))
+         (first (funcall read-field sample 0 (length sample))))
+    (fill sample 0)
+    (fill first #\x)
+    (let ((second (funcall read-field page offset (1- (length page)))))
+      (and (string= second expected)
+           (progn (fill second #\y)
+                  (string= expected (funcall read-field page offset (1- (length page)))))))))
+
+#+(or x86-64 arm64)
+(rove:deftest scan-text-prefix-validates-each-suffix
+    (let ((data (cl-spec:result-data (cl-spec:run-property 'scan-text-prefix-preserves-suffix :seed 128))))
+      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data)))
+  ;; The matching eight-byte word ends one byte into a three-byte scalar.
+  (let* ((read-field (make-scan-text-reader))
+         (text (make-string 32 :initial-element #\字))
+         (page (string->bytes text)))
+    (rove:ok (= 63 (utf8-prefix-boundary page 64)))
+    (rove:ok (string= text (funcall read-field page 0 (length page))))
+    (dolist (end '(64 65))
+      (rove:ok (rove:signals (funcall read-field page 0 end) 'sb-int:character-decoding-error)))
+    (setf (aref page 64) #xff)
+    (rove:ok (rove:signals (funcall read-field page 0 (length page)) 'sb-int:character-decoding-error))))
+
+#+(or x86-64 arm64)
+(rove:deftest scan-text-scratch-follows-the-current-prefix
+    (let* ((reader (make-scan-text-reader t))
+           (sample (make-string 96 :initial-element #\字))
+           (a (copy-seq sample)) (b (copy-seq sample))
+           (bad (string->bytes sample)))
+      (setf (char a 72) #\λ (char b 72) #\🦉)
+      (flet ((read-text (text)
+               (let* ((page (string->bytes text))
+                      (value (funcall reader page 0 (length page))))
+                 (rove:ok (string= value text))
+                 value)))
+        (let ((first (read-text sample)))
+          (rove:ok (eq first (read-text a)))
+          (rove:ok (eq first (read-text b)))
+          ;; Restore the changed character when the shared prefix grows.
+          (let ((later (copy-seq sample)))
+            (setf (char later 80) #\λ)
+            (rove:ok (eq first (read-text later)))
+            (rove:ok (eq first (read-text b))))
+          ;; The same matched word can precede a different scalar count.
+          (rove:ok (not (eq first (read-text (subseq b 0 90)))))
+          (read-text a)
+          (read-text (make-string 96 :initial-element #\A))
+          (read-text b)
+          ;; An unrelated wide value may overwrite the entire scratch buffer.
+          (read-text (make-string 96 :initial-element #\β))
+          (read-text a)
+          (setf (aref bad 218) #xff)
+          (rove:ok (rove:signals (funcall reader bad 0 (length bad)) 'sb-int:character-decoding-error))
+          (read-text b)
+          (read-text sample)))))
+
+(rove:deftest text-filter-rechecks-split-utf8-characters
+    (dolist (width '(31 32 33 63 64 65))
+      (let* ((prefix (make-string width :initial-element #\x))
+             (literal (string->bytes (concatenate 'string prefix "字Ω")))
+             (compare (make-octet-span-comparison literal #'zerop t))
+             (copy (copy-seq literal)))
+        (rove:ok (funcall compare copy 0 (length copy)))
+        (dolist (extra '(1 2))
+          (rove:ok (not (nth-value 1 (funcall compare copy 0 (+ width extra))))))
+        (setf (aref copy (+ width 1)) #xc0)
+        (rove:ok (not (nth-value 1 (funcall compare copy 0 (length copy))))))))
+
 (rove:deftest inline-text-projection-reads-canonical-join-key
     (dolist (layout '(((:int4 :varchar) 1 0 -17 -17)
                       ((:varchar :int8) 0 1 -9223372036854775808 -9223372036854775808)
@@ -1295,7 +1771,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
                       ((:varchar :text :int4) 0 2 -17 nil)))
       (destructuring-bind (types text-slot key-slot key expected) layout
         (let* ((columns (map 'vector (lambda (type) (make-pg-column :type type)) types))
-               (predicate (make-inline-text-page-predicate columns text-slot (constantly t)))
+               (predicate (make-inline-varlena-page-predicate columns text-slot (constantly t)))
                (key-reader (make-inline-text-key-reader columns text-slot key-slot))
                (row (map 'vector (lambda (type) (if (eq type :text) "middle" 7)) types)))
           (setf (aref row key-slot) key)
@@ -2072,15 +2548,14 @@ DROP VIEW IF EXISTS v, w CASCADE")
 (rove:deftest transaction-wal-effects-include-empty-private-replacements
     (let* ((backend (make-backend :xid 777 :state :in-progress :read-only nil))
            (other (make-backend))
-           (*transaction-relation-replacements* (make-hash-table :test #'eq))
            (*wal-page-cache* (make-hash-table :test #'equal))
            (replacements (make-hash-table :test #'equal)))
       (setf (gethash '(99 0 :main) *wal-page-cache*) #()
-            (gethash other *transaction-relation-replacements*) replacements
+            (backend-relation-replacements other) replacements
             (gethash '(123 :main) replacements) (make-relation-replacement :relfilenode 123))
       (rove:ok (not (backend-own-wal-effects-p backend)))
       (let ((private (make-hash-table :test #'equal)))
-        (setf (gethash backend *transaction-relation-replacements*) private)
+        (setf (backend-relation-replacements backend) private)
         (rove:ok (not (backend-own-wal-effects-p backend)))
         (setf (gethash '(456 :main) private) (make-relation-replacement :relfilenode 456))
         (rove:ok (backend-own-wal-effects-p backend))
@@ -2194,6 +2669,109 @@ DROP VIEW IF EXISTS v, w CASCADE")
     (rove:ok (backend-termination-pending *backend*)
              "cleanup admission defers delivery without consuming termination")))
 
+(cl-spec:defproperty dispatch-preserves-results-and-releases-credit
+    ((first (range integer -100 100)) (second (range integer -100 100)))
+  (:about begin-backend-query-execution end-backend-query-execution)
+  (:trials (:normal 50))
+  (let ((*backend* (make-backend))
+        (*live-operation-count* 0)
+        (*live-operation-depth* 0)
+        (*live-operation-admission-open* t)
+        (*live-operation-backend-counts* (make-hash-table :test #'eq)))
+    (let ((result (multiple-value-list
+                   (catch 'dispatch-exit
+                     (with-backend-query-execution (:cleanup :dispatch)
+                       (assert (and (backend-executing *backend*)
+                                    (backend-active-query-generation *backend*)
+                                    (= 1 *live-operation-count*)))
+                       (when (oddp first)
+                         (throw 'dispatch-exit (values first second)))
+                       (values first second))))))
+      (and (equal result (list first second))
+           (not (backend-executing *backend*))
+           (zerop *live-operation-count*)
+           (zerop (hash-table-count *live-operation-backend-counts*))
+           (= 1 (backend-query-generation *backend*))))))
+
+(rove:deftest query-dispatch-cleanup-uses-active-credit-or-fallback
+    (unit-check-property 'dispatch-preserves-results-and-releases-credit)
+  (dolist (mode '(:normal :termination :cleanup-failure))
+    (let* ((*backend* (make-backend :termination-pending (eq mode :termination)))
+           (*live-operation-count* 0)
+           (*live-operation-depth* 0)
+           (*live-operation-admission-open* t)
+           (*live-operation-backend-counts* (make-hash-table :test #'eq))
+           (end (symbol-function 'end-backend-query-execution))
+           (body-token nil)
+           (cleanup-tokens nil)
+           (outcome nil))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'end-backend-query-execution)
+                   (lambda (backend)
+                     (push *live-operation-current-token* cleanup-tokens)
+                     (when (and (eq mode :cleanup-failure) (null (cdr cleanup-tokens)))
+                       (throw 'cleanup-exit :injected))
+                     (funcall end backend)))
+             (setf outcome
+                   (catch 'cleanup-exit
+                     (handler-case
+                         (with-backend-query-execution (:cleanup :dispatch)
+                           (setf body-token *live-operation-current-token*)
+                           :returned)
+                       (pg-error (condition) (pg-error-sqlstate condition))))))
+        (setf (symbol-function 'end-backend-query-execution) end))
+      (rove:ok (not (backend-executing *backend*)))
+      (rove:ok (= 1 (backend-query-generation *backend*)))
+      (rove:ok (zerop *live-operation-count*))
+      (rove:ok (every (lambda (token) (and token (eq :released (live-operation-token-state token))))
+                      cleanup-tokens))
+      (ecase mode
+        (:normal
+         (rove:ok (eq :returned outcome))
+         (rove:ok (equal cleanup-tokens (list body-token))))
+        (:termination
+         (rove:ok (equal "57P01" outcome))
+         (rove:ok (null body-token))
+         (rove:ok (= 1 (length cleanup-tokens))))
+        (:cleanup-failure
+         (rove:ok (eq :injected outcome))
+         (rove:ok (= 2 (length cleanup-tokens)))
+         (rove:ok (eq body-token (second cleanup-tokens)))
+         (rove:ok (not (eq body-token (first cleanup-tokens)))))))))
+
+(rove:deftest query-dispatch-preserves-cancel-on-admission-retry
+    (let* ((*backend* (make-backend :cancel-pending t))
+           (*live-operation-count* 0)
+           (*live-operation-depth* 0)
+           (*live-operation-backend-counts* (make-hash-table :test #'eq))
+           (*live-operation-admission-open* nil)
+           (*live-operation-terminal-shutdown* nil)
+           (*live-operation-drain-open* nil)
+           (*live-operation-shutdown-drain-open* t)
+           (*live-operation-admission-wait-hook* (lambda () (error "unexpected sleep")))
+           (checks 0)
+           (published nil)
+           ;; Reject the first attempt. On the waiter's recheck, reopen the
+           ;; gate and cancel the published generation just before the retry.
+           (*live-operation-shutdown-drain-check*
+             (lambda ()
+               (case (incf checks)
+                 (1 (setf published (backend-active-query-generation *backend*)) nil)
+                 (2 (setf *live-operation-admission-open* t
+                          (backend-cancel-pending *backend*) t))))))
+      (let ((result (handler-case
+                        (with-backend-query-execution (:cleanup :dispatch) :entered)
+                      (pg-error (condition) (pg-error-sqlstate condition)))))
+        (rove:ok (equal "57014" result))
+        (rove:ok (eql 1 published))
+        (rove:ok (= 2 checks))
+        (rove:ok (= 1 (backend-query-generation *backend*)))
+        (rove:ok (not (backend-executing *backend*)))
+        (rove:ok (not (backend-cancel-pending *backend*)))
+        (rove:ok (zerop *live-operation-count*))
+        (rove:ok (zerop (hash-table-count *live-operation-backend-counts*))))))
+
 (rove:deftest select-portal-connection-finish-invalidates-before-retirement
     (call-with-select-portal-test
      (lambda (stream)
@@ -2226,19 +2804,19 @@ DROP VIEW IF EXISTS v, w CASCADE")
                   (rove:ok (extended-select-execution-failed-p execution))
                   (rove:ok (query-execution-owner-closed-p owner))
                   (rove:ok (zerop *active-snapshots*))
-                  (rove:ok (not (gethash *backend* *extended-query-state-registry*)))))
+                  (rove:ok (null (backend-extended-query-state *backend*)))))
            (setf (symbol-function 'close-connection) close
                  (symbol-function 'connection-finished) finished))))))
 
 (cl-spec:defproperty select-portal-execute-limit-is-signed
     ((limit (range integer -2147483648 2147483647)))
-  (:about extended-parse-frame)
+  (:about call-with-parsed-extended-frame)
   (:trials (:normal 100))
   (let ((payload
           (concatenate '(vector (unsigned-byte 8))
                        (make-array 1 :element-type '(unsigned-byte 8) :initial-element 0)
                        (u32-to-bytes (logand limit #xffffffff)))))
-    (equal (extended-parse-frame #\E payload) (list :execute "" limit))))
+    (equal (call-with-parsed-extended-frame #\E payload #'copy-list) (list :execute "" limit))))
 
 (rove:deftest select-portal-generated-signed-limits
     (unit-check-property 'select-portal-execute-limit-is-signed))
@@ -2274,6 +2852,7 @@ DROP VIEW IF EXISTS v, w CASCADE")
              (rove:ok (not (close-query-execution-owner a)))
              (rove:ok (= 2 *active-snapshots*))
              (rove:ok (retire-query-execution-owners-for-backend *backend*))
+             (rove:ok (zerop (backend-query-owner-count *backend*)))
              (rove:ok (and (query-execution-owner-closed-p a) (query-execution-owner-closed-p b)))
              (rove:ok (zerop *active-snapshots*))
              (rove:ok (zerop next-calls))

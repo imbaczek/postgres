@@ -31,7 +31,7 @@
                               :key #'pg-foreign-key-name :test #'equal)
                         (and (or database (and *backend* (backend-catalog-transaction *backend*)))
                              (some (lambda (index)
-                                     (and (pg-index-constraint-owned-p index)
+                                     (and (pg-index-constraint-p index)
                                           (equal candidate (pg-index-name index))))
                                    (table-indexes table database))))))
             (chosen (or name
@@ -48,7 +48,7 @@
   column)
 
 (defun column-definition-collation-oid (definition)
-  "Resolve an explicit column collation. NIL lets older catalogs use the type default."
+  "Resolve explicit COLLATE clauses. NIL selects the type default."
   (when (getf definition :collation)
     (destructuring-bind (name schema) (getf definition :collation)
       (let ((oid (resolve-sql-collation name schema))

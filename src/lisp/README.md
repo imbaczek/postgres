@@ -31,9 +31,9 @@ python3 t/build-performance-core.py --server-image /tmp/pg-lisp-image
 PG_LISP_CORE=/tmp/pg-lisp-image/pg.core ./pg-lisp.sh -p 5439 -D /tmp/pgdata
 ```
 
-The image includes Swank and defaults to a 32 MiB collection interval.
-The builder's `--gc-threshold-kib` option selects another interval, subject
-to the server's 64 MiB ceiling. Keep the image's build directory and
+The image includes Swank. The launcher and server cap the collection
+interval at 32 MiB. The builder's `--gc-threshold-kib` option can select
+a smaller interval. Keep the image's build directory and
 rebuild after changing SBCL or updating the source tree.
 
 On a supported x86-64 build, add `--defer-simd` to keep the compiled native
@@ -316,8 +316,8 @@ restartpoint rejection.
 
 WAL control v6 records filename namespace separately from insertion and
 checkpoint timelines. Server startup requires 24-digit timeline-qualified names.
-Use the [legacy primary cutover procedure](PHYSICAL-HA.md#legacy-primary-cutover)
-for a stopped legacy primary, then shut it down before upgrading.
+Use a fresh development cluster after a pg-lisp storage format change.
+Initialize standbys from a new physical backup of that cluster.
 `./t/wal-namespace.sh` verifies qualified restart and legacy rejection before
 PID repair or storage changes.
 
@@ -1079,8 +1079,9 @@ logical slot with an exported snapshot, initializes supported table/index/sequen
 definitions on the target, copies rows from an explicit `--table` allowlist, then
 applies committed row transactions and supported DDL/sequence events. Each target
 stores a durable source-LSN marker in the same catalog commit as an applied event;
-the worker sends replication feedback only after that commit. The worker explicitly
-requests the `pg_lisp` output plugin for its snapshot lifecycle and private events.
+the worker sends replication feedback only after that commit. For a new copy,
+the worker checks that the target can apply transactional DDL and requests
+the `pg_lisp_transactional` plugin. It stops if either peer lacks support.
 When no live logical slot or slot creation is active, newly assigned transactions
 can skip logical row and transactional-event capture. Capture mode remains fixed
 for a transaction that has already written. Slot creation first enables capture

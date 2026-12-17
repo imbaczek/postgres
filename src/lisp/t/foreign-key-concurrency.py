@@ -111,13 +111,10 @@ def verify_parent_changes(server):
             raise AssertionError("DROP TABLE staged a change that invalidated a surviving foreign key")
         connection.query("ROLLBACK")
         connection.query("BEGIN")
-        try:
-            connection.query("ALTER TABLE fk_parent DROP COLUMN id CASCADE")
-        except WireError as error:
-            assert error.sqlstate == "2BP01", error
-        else:
-            raise AssertionError("DROP COLUMN staged the removal of a referenced key")
+        connection.query("ALTER TABLE fk_parent DROP COLUMN id CASCADE")
+        assert connection.query("SELECT oid FROM pg_constraint WHERE conname='fk_child_parent'") == []
         connection.query("ROLLBACK")
+        assert len(connection.query("SELECT oid FROM pg_constraint WHERE conname='fk_child_parent'")) == 1
         connection.query("BEGIN")
         connection.query("ALTER TABLE fk_child DROP COLUMN parent_id")
         assert connection.query("SELECT oid FROM pg_constraint WHERE conname='fk_child_parent'") == []

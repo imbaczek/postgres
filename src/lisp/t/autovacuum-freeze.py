@@ -1388,12 +1388,10 @@ def verify_promotion_dispatch(fixture):
                              "(autovacuum_vacuum_threshold = 0, autovacuum_vacuum_insert_threshold = -1)")
             connection.query("INSERT INTO promotion_probe VALUES (1), (2)")
             connection.query("DELETE FROM promotion_probe WHERE id = 1")
+            check_catalog = "SELECT oid FROM pg_constraint WHERE conname = 'promotion_positive'"
+            checks = connection.query(check_catalog)
+            assert len(checks) == 1 and int(checks[0][0]) > 0
         table = table_form("promotion_probe")
-        source.control(
-            f"(pg::with-write-catalog-locks "
-            f"(let ((legacy (copy-list (first (pg::pg-class-checks {table}))))) "
-            f'(remf legacy :oid) (setf (pg::pg-class-checks {table}) (list legacy))) (pg::save-catalog))'
-        )
         target.data.mkdir(mode=0o700)
         source.control(f'(pg::physical-base-backup "{target.data}/" "scheduler_promotion")')
         target.start()
@@ -1406,8 +1404,7 @@ def verify_promotion_dispatch(fixture):
             while connection.query("SELECT id FROM promotion_probe ORDER BY id") != [["2"], ["3"]]:
                 assert time.monotonic() < deadline, "the promotion probe did not replay the source insert"
                 time.sleep(0.1)
-            check_catalog = "SELECT oid FROM pg_constraint WHERE conname = 'promotion_positive'"
-            assert connection.query(check_catalog) == []
+            assert connection.query(check_catalog) == checks
             target.control("""(setf (symbol-value 'pg::*promotion-probe-scheduler*)
                                   pg::*maintenance-scheduler*)""")
             time.sleep(1.25)
@@ -1418,8 +1415,7 @@ def verify_promotion_dispatch(fixture):
             ).splitlines()
             assert connection.query("SELECT pg_promote(true, 10)") == [["t"]]
             assert connection.query("SELECT pg_is_in_recovery()") == [["f"]]
-            checks = connection.query(check_catalog)
-            assert len(checks) == 1 and int(checks[0][0]) > 0
+            assert connection.query(check_catalog) == checks
             deadline = time.monotonic() + 10
             outcome = """(let ((job (getf (pg::autovacuum-status) :last)))
                              (when (equal (getf job :relation) "promotion_probe")

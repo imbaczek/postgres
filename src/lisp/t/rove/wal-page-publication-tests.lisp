@@ -79,8 +79,17 @@
              (wal-buffer-write 7310 2 changed fork)
              (unless (= 3 (wal-buffer-extend 7310 changed fork))
                (return-from page-publication-model-result nil))))
+         ;; Image consumers may reorder or overwrite their own XID lists.
+         (sb-thread:with-mutex (*wal-lock*)
+           (let ((image (find 2 (wal-page-images) :key #'wal-page-image-block)))
+             (unless (member 66 (wal-page-image-xids image))
+               (return-from page-publication-model-result nil))
+             (fill (wal-page-image-xids image) 99)))
          (unless (and (= 4 (wal-buffer-nblocks 7310 fork))
                       (= 4 (page-publication-test-refcount))
+                      ;; A later write must not add its XID to the pending image.
+                      (let ((pending (gethash key (wal-page-publication-contributors owner))))
+                        (and (member 66 pending) (not (member 55 pending))))
                       (every (lambda (xid) (member xid (gethash key *wal-page-cache-xids*)))
                              '(0 1 44 55 66)))
            (return-from page-publication-model-result nil))
@@ -105,24 +114,30 @@
   (:trials (:normal 100))
   (page-publication-model-result marker resident-limit (if (zerop fork-choice) :main :visibility)))
 
-(cl-spec:defproperty maintenance-map-preserves-page-identity
+(cl-spec:defproperty wal-map-preserves-page-identity
     ((node (range integer 1 4294967295)) (block (range integer 0 4294967295)))
-  (:about make-wal-maintenance-page-map)
+  (:about make-wal-page-map)
   (:trials (:normal 100))
-  ;; Flipping one relation bit and the corresponding block bit produces
-  ;; a collision. A visibility block must also remain distinct from main.
-  (let ((map (make-wal-maintenance-page-map 1))
+  ;; Cancel the visibility fork's mask with the block number for
+  ;; a deliberate collision. Adjacent relations must also stay distinct.
+  (let ((map (make-wal-page-map 1))
         (keys (list (wal-page-key node block)
-                    (wal-page-key (logxor node 1) (logxor block 16))
+                    (wal-page-key node (logxor block #x1000193) :visibility)
                     (wal-page-key node block :visibility)
-                    (wal-page-key node (logxor block 1)))))
+                    (wal-page-key (logxor node 1) block))))
     (loop for key in keys for marker from 1 do (setf (gethash key map) marker))
     (and (= 4 (hash-table-count map))
          (loop for key in keys for marker from 1
                always (eql marker (gethash (copy-list key) map))))))
 
-(rove:deftest maintenance-map-page-identity-contract
-    (unit-check-property 'maintenance-map-preserves-page-identity))
+(rove:deftest wal-map-page-identity-contract
+    (unit-check-property 'wal-map-preserves-page-identity)
+  ;; Repeated block ranges in adjacent relations used to share every bucket.
+  (let ((buckets (make-array 1024 :element-type 'bit :initial-element 0)))
+    (loop for node from 1024 below 1040
+          do (dotimes (block 32)
+               (setf (sbit buckets (logand 1023 (wal-page-key-hash (wal-page-key node block)))) 1)))
+    (rove:ok (> (count 1 buckets) 256))))
 
 (rove:deftest maintenance-dirty-page-recycling-preserves-read-leases
     (call-with-queued-clog-test
@@ -270,6 +285,110 @@
                                 do (rove:ok (eq tid scratch))
                                 collect (cons (car tid) (cdr tid)))))))))
 
+(rove:deftest transaction-reuses-only-retired-wal-buffers
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-transaction-buffers* (make-wal-transaction-buffers))
+              (*wal-dirty-resident-limit-pages* 64)
+              (*logical-capture-memory-bytes* (* 1024 1024))
+              (*smgr-clean-limit-pages* 0)
+              (*wal-row-page-write-p* t)
+              (*wal-dirty-page-recycle-pool* nil)
+              (pages (wal-transaction-buffers-pages *wal-transaction-buffers*))
+              (events (wal-transaction-buffers-events *wal-transaction-buffers*))
+              (first (page-init (make-page)))
+              (second (page-init (make-page)))
+              (event nil))
+         (setf (aref first 100) 11 (aref second 100) 22)
+         (wal-buffer-write 7310 0 first :main :recycle)
+         (wal-buffer-write 7310 1 second :main :recycle)
+         (with-buf-read-page (held 7310 1)
+           (sb-thread:with-mutex (*wal-lock*)
+             (let ((owner (wal-admit-transaction-under-lock 44 nil)))
+               (setf event (first (logical-spool-events (wal-page-publication-spool owner))))
+               (rove:ok (and event (null (cdr events)) (zerop (length pages))))
+               (wal-settle-page-publications-under-lock)
+               (rove:ok (eq :released (wal-page-publication-state owner)))
+               (rove:ok (and (= 1 (length pages)) (eq first (aref pages 0))))
+               (rove:ok (eq event (second events)))))
+           (let ((copy (wal-buffer-read 7310 1)))
+             (rove:ok (and (eq copy first) (= 22 (aref copy 100))))
+             (setf (aref copy 100) 33 (backend-xid *backend*) 45)
+             (wal-buffer-write 7310 0 copy :main :recycle)
+             (wal-buffer-write 7310 1 (page-init (make-page)) :main :recycle))
+           (sb-thread:with-mutex (*wal-lock*)
+             (let ((next (wal-admit-transaction-under-lock 45 nil)))
+               (rove:ok (eq event (first (logical-spool-events (wal-page-publication-spool next)))))
+               (rove:ok (null (cdr events)))
+               (wal-settle-page-publications-under-lock)))
+           (rove:ok (= 22 (aref held 100)))
+           (rove:ok (= 33 (aref (smgr-read 7310 0) 100))))
+         (let ((*wal-lock* (sb-thread:make-mutex)))
+           (sb-thread:with-mutex (*wal-lock*)
+             (rove:ok (null (wal-transaction-buffers-under-lock)))))))))
+
+(rove:deftest owned-home-read-uses-local-pages-only-after-primary-pool
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-transaction-buffers* (make-wal-transaction-buffers))
+              (*smgr-clean-limit-pages* 0)
+              (*wal-dirty-page-recycle-pool* nil)
+              (node 7310)
+              (page (page-init (make-page)))
+              (primary (wal-transaction-buffers-pages *wal-transaction-buffers*))
+              (local (make-array 1 :fill-pointer 0 :initial-element nil))
+              (first (make-page))
+              (second (make-page)))
+         (setf (backend-xid *backend*) 44 (aref page 100) 17)
+         (wal-buffer-write node 0 page)
+         (wal-commit-transaction 44 (lambda (lsn) (declare (ignore lsn))) :source-id :test-source)
+         (let ((*wal-dirty-page-recycle-pool* local))
+           (vector-push first primary)
+           (vector-push second local)
+           (rove:ok (eq first (buf-read node 0)))
+           (rove:ok (and (zerop (length primary)) (= 1 (length local))))
+           (rove:ok (null (buf-read node 1)))
+           (rove:ok (and (zerop (length primary)) (= 1 (length local)) (eq second (aref local 0))))
+           (with-buf-read-page (held node 0)
+             (let ((owned (buf-read node 0)))
+               (rove:ok (eq owned second))
+               (rove:ok (and (zerop (length local)) (null (aref local 0))))
+               (rove:ok (= 17 (aref owned 100)))
+               (setf (aref owned 100) 99)
+               (rove:ok (= 17 (aref held 100) (aref first 100) (aref (smgr-read node 0) 100))))))))))
+
+(rove:deftest owned-read-detaches-only-unborrowed-clean-pages
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-transaction-buffers* (make-wal-transaction-buffers))
+              (*buf-borrowed-pages* (make-hash-table :test #'eq))
+              (*smgr-clean-limit-pages* 4)
+              (*wal-dirty-resident-limit-pages* 64)
+              (*wal-pending-btree-split* t)
+              (node 7310)
+              (first (page-init (make-page)))
+              (second (page-init (make-page)))
+              (scratch (make-page))
+              (pool (wal-transaction-buffers-pages *wal-transaction-buffers*)))
+         (setf (backend-xid *backend*) 44 (aref first 100) 11 (aref second 100) 22)
+         (wal-buffer-write node 0 first :main :recycle)
+         (wal-buffer-write node 1 second :main :recycle)
+         (wal-commit-transaction 44 (lambda (lsn) (declare (ignore lsn))) :source-id :test-source)
+         (vector-push scratch pool)
+         (with-buf-read-page (held node 1)
+           (rove:ok (eq held second))
+           (let ((owned (buf-read node 0)))
+             (rove:ok (eq owned first))
+             (rove:ok (null (gethash (smgr-clean-tag node :main 0) *smgr-clean-pages*)))
+             (setf (aref owned 100) 99)
+             (with-buf-read-page (fresh node 0)
+               (rove:ok (= 11 (aref fresh 100)))))
+           (let ((copy (buf-read node 1)))
+             (rove:ok (eq scratch copy) "the first transfer returned the unused scratch page")
+             (setf (aref copy 100) 88)
+             (rove:ok (= 22 (aref held 100)))))
+         (rove:ok (eq second (buf-read node 1)) "release makes the vector transferable")))))
+
 (rove:deftest transaction-admits-only-unborrowed-resident-pages
     (call-with-queued-clog-test
      (lambda ()
@@ -298,7 +417,7 @@
              (rove:ok (= 22 (aref borrowed 100)))
              (rove:ok (equalp clean (smgr-read node 1))))
            (rove:ok (eq bad-layout (wal-take-recycled-dirty-page)))
-           (rove:ok (null (gethash (wal-page-key node 2) *smgr-clean-pages*)))
+           (rove:ok (null (gethash (smgr-clean-tag node :main 2) *smgr-clean-pages*)))
            (rove:ok (string= "XX001"
                              (handler-case (with-buf-read-page (page node 2)
                                              (declare (ignore page)) nil)
@@ -482,6 +601,50 @@
                             (throw 'abort-batch :discarded)))))
            (rove:ok (equalp proposal (buf-read node 0)))
            (rove:ok (= 1 (visibilitymap-status node 0))))))))
+
+(rove:deftest transaction-page-runs-start-after-selected-split-write
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((node 7311)
+              (*wal-test-pause-relfilenode* node)
+              (*port-positional-relation-io-p* nil)
+              (*wal-transaction-buffers* (make-wal-transaction-buffers))
+              (limit +wal-transaction-images-per-record+)
+              (count (+ limit 4))
+              (write-run (symbol-function 'smgr-write-page-run))
+              (pause (symbol-function 'wal-test-pause))
+              (events nil))
+         ;; Fill the first record with a different relation. The selected split
+         ;; point is block one of the next record, after the metapage.
+         (with-wal-page-batch
+           (dotimes (block limit)
+             (wal-buffer-write 7310 block (page-init (make-page))))
+           (dotimes (block count)
+             (let ((page (page-init (make-page))))
+               (setf (aref page 100) (+ 11 block))
+               (wal-buffer-write node block page)))
+           (wal-mark-btree-split))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'wal-test-pause)
+                      (lambda (point)
+                        (when (eq point :after-btree-split-page-write)
+                          (push (list :pause (smgr-nblocks 7310) (smgr-nblocks node)
+                                      *port-positional-relation-io-p*) events)))
+                      (symbol-function 'smgr-write-page-run)
+                      (lambda (relation first fork bytes size &optional offsets)
+                        (push (list relation first size (length offsets)) events)
+                        (funcall write-run relation first fork bytes size offsets)))
+                (wal-commit-transaction 44 #'identity :source-id :test-source))
+           (setf (symbol-function 'wal-test-pause) pause
+                 (symbol-function 'smgr-write-page-run) write-run))
+         (rove:ok (equal (reverse events)
+                         (list (list :pause limit 2 nil)
+                               (list node 2 (- limit 2) (- limit 2))
+                               (list node limit 4 4))))
+         (rove:ok (= count (smgr-nblocks node)))
+         (rove:ok (loop for block below count
+                        always (= (+ 11 block) (aref (smgr-read node block) 100))))))))
 
 (rove:deftest maintenance-page-runs-preserve-eligible-toast-deferral
     (call-with-queued-clog-test
@@ -827,7 +990,7 @@
                     (progn
                       (case fault
                         (:skip-head (wal-drain-page-publication-under-lock second-owner))
-                        (:appender (wal-append-record +wal-record-commit+ 99 #()))
+                        (:appender (wal-append-record +wal-record-commit+ 99 (wal-encode-commit-timestamp 0)))
                         (otherwise
                          (wal-drain-page-publications-through-under-lock
                           (if (eq fault :foreign-target)
@@ -906,7 +1069,7 @@
                         (lambda () (wal-forget-relation 7310))
                         (lambda ()
                           (sb-thread:with-mutex (*wal-lock*)
-                            (wal-append-record +wal-record-commit+ 55 #())))
+                            (wal-append-record +wal-record-commit+ 55 (wal-encode-commit-timestamp 0))))
                         (lambda ()
                           (sb-thread:with-mutex (*wal-lock*)
                             (wal-replace-storage-incarnation-under-lock)))))

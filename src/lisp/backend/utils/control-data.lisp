@@ -200,17 +200,6 @@ current child history and follow control, in that order."
           (when parent
             (native-control-optional-bytes (merge-pathnames "physical-follow.control" *pgdata*))))))
 
-(defun native-control-catalog-system-id ()
-  "Recover a legacy primary's identifier from its saved catalog identity.
-Read the catalog without initialization or reader evaluation. Its size bound
-matches the supported restartpoint generation bound rather than a WAL segment."
-  (let* ((bytes (read-bounded-regular-file (catalog-path) (ash 1 30) :minimum 1))
-         (image (physical-history-read-catalog bytes))
-         (identity (getf image :cluster-identity)))
-    (unless (and (stringp identity) (plusp (length identity)))
-      (error "native catalog lacks a durable system identity"))
-    (catalog-system-identifier (make-catalog :cluster-identity identity))))
-
 (defun native-control-manifest-file (manifest name maximum)
   "Read NAME from the immutable base after checking its manifest entry.
 Reject a missing entry or a length or digest mismatch; bound the read by MAXIMUM."
@@ -273,6 +262,7 @@ archive without registering it or changing files."
 
 (defun native-control-facts (capture)
   "Validate CAPTURE and return the facts used by native pg_controldata.
+The system identifier comes from WAL control metadata or recovery control.
 Without recovery control, a validated cleanup-only follow config may remain;
 a recovery marker, manifest, restartpoint pointer, active or malformed follow
 config still fails. A standby uses recovery control for its state and applied
@@ -289,7 +279,7 @@ and then the verified selected checkpoint for a standby. Never use local setting
     (let* ((control (when (second capture) (physical-recovery-decode-control (second capture))))
            (system-id (or (getf metadata :system-id)
                           (getf control :system-id)
-                          (native-control-catalog-system-id)))
+                          (error "native control lacks a system identifier")))
            (state (getf metadata :db-state))
            (time (getf metadata :state-time))
            (resources (wal-control-resource-parameters metadata))
@@ -501,8 +491,6 @@ timeline select the filename."
 (defun native-control-data-rows (facts)
   "Return supported native facts under C pg_controldata's field names.
 Omit unknown fields. Include a durable or freshly verified native checksum version.
-A legacy primary's unknown lifecycle
-stays unknown.
 Print all five persisted resource values together when known; omit them when unknown.
 Omit an absent commit timestamp XID pair, which was not recorded for that
 checkpoint; a present 0/0 pair is known and is printed. Print a recorded

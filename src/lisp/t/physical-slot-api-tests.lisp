@@ -29,9 +29,11 @@
       (pg::wal-ensure-directory-durable (pg::wal-replication-slot-directory))
       (funcall function root))))
 
+(defun physical-slot-test-raw-call (sql)
+  (getf (first (getf (first (pg::parse-statements sql)) :targets)) :expr))
+
 (defun physical-slot-test-analyze-call (sql)
-  (pg::analyze-expr
-   (getf (first (getf (first (pg::parse-statements sql)) :targets)) :expr) nil))
+  (pg::analyze-expr (physical-slot-test-raw-call sql) nil))
 
 (defun physical-slot-test-retention-policy ()
   "Build an explicit component policy from the legacy fixture inputs."
@@ -1253,7 +1255,9 @@
         (ok (equal '("sql_slot" "pgoutput" nil nil nil) (mapcar #'second (third call))))))
   (ok (equal '(("slot_name" :name) ("lsn" :pg-lsn))
              (pg::sql-composite-call-fields
-              '(:func "pg_create_logical_replication_slot" nil)))))
+              (physical-slot-test-raw-call
+               "SELECT pg_create_logical_replication_slot('sql_slot','pgoutput')")
+              nil))))
 
 (cl-spec:defproperty logical-slot-sql-preserves-named-option-values
     ((temporary (member nil t)) (twophase (member nil t)) (failover (member nil t)))

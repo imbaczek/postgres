@@ -368,6 +368,29 @@
       (rove:ok (= (- (projected-sort-item-charge row) (projected-sort-value-charge #(17)))
                   (projected-sort-item-charge scalar)))))
 
+(cl-spec:defproperty compact-string-order-follows-first-difference
+    ((prefix (range integer 0 256)) (suffix (range integer 0 32))
+                                    (code (range integer 0 126)))
+  (:about sql-string-compare)
+  (:trials (:normal 500))
+  (let* ((size (+ prefix 1 suffix))
+         (left (make-string size :element-type 'base-char :initial-element #\x))
+         (right (copy-seq left)))
+    ;; Later bytes have the opposite order, including within the same word.
+    (setf (schar left prefix) (code-char code)
+          (schar right prefix) (code-char (1+ code)))
+    (fill left #\z :start (1+ prefix))
+    (fill right #\a :start (1+ prefix))
+    (and (= -1 (sql-string-compare left right))
+         (= 1 (sql-string-compare right left))
+         (zerop (sql-string-compare left (copy-seq left))))))
+
+(rove:deftest generated-compact-string-order
+    (let ((result (cl-spec:result-data
+                   (cl-spec:run-property 'compact-string-order-follows-first-difference :seed 42))))
+      (rove:ok (eq :passed (getf result :status)) (format nil "~s" result))
+      (rove:ok (= 500 (getf result :trials)))))
+
 (rove:deftest text-order-matches-character-order-across-packed-layouts
     (flet ((check-order (left right)
              (let ((expected (cond ((string= left right) 0)
@@ -1360,6 +1383,68 @@
                     ("SELECT avg(d.x)::integer FROM (SELECT 0 AS x UNION ALL SELECT 1) d" 1)
                     ("SELECT avg(d.x)::integer FROM (SELECT 0 AS x UNION ALL SELECT -1) d" -1)))
       (rove:ok (equalp (list (list (second case))) (subquery-test-rows (first case))) (first case))))
+
+(cl-spec:defproperty scalar-aggregate-readers-match-expression-evaluation
+    ((a (range integer -50000 50000)) (b (range integer -50000 50000)))
+  (:about bind-ungrouped-scalar-inputs aggregate-input-row)
+  (:trials (:normal 50))
+  (let* ((descriptors
+           '((:kind :count)
+             (:kind :sum :input (:binop "+" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4))
+             (:kind :min :input (:col 3 :type :text))
+             (:kind :max :input (:col 4 :type :text))))
+         (scratch (make-array 4 :initial-element +null+))
+         (read-row (bind-ungrouped-scalar-inputs descriptors scratch)))
+    (loop for row in (list (vector a b "alpha" "omega")
+                           (vector +null+ b "beta" +null+)
+                           (vector b a +null+ "gamma"))
+          always (progn
+                   (funcall read-row row)
+                   (equalp scratch (aggregate-input-row row nil descriptors))))))
+
+(cl-spec:defproperty scalar-transitions-preserve-slot-order
+    ((a (range integer -1000000 1000000)) (b (range integer -1000000 1000000)))
+  (:about step-scalar-aggregate-states)
+  (:trials (:normal 64))
+  (let ((states (vector +null+ 0 (make-sum-transition :type :int8) +null+ 0 (make-average-transition)))
+        (kinds #(:max :count-expr :sum :min :count :avg)))
+    (step-scalar-aggregate-states states kinds (vector a +null+ (* 2 a) (- a) +null+ a))
+    (step-scalar-aggregate-states states kinds (vector +null+ b +null+ +null+ +null+ b))
+    (step-scalar-aggregate-states states kinds (vector b +null+ (* 2 b) (- b) +null+ +null+))
+    (and (= (max a b) (svref states 0))
+         (= 1 (svref states 1))
+         (= (* 2 (+ a b)) (sum-transition-value (svref states 2)))
+         (= (min (- a) (- b)) (svref states 3))
+         (= 3 (svref states 4))
+         (= 2 (average-transition-count (svref states 5)))
+         (= (+ a b) (sql-numeric-coefficient (average-transition-sum (svref states 5)))))))
+
+(rove:deftest scalar-aggregate-arguments-preserve-row-semantics
+    (unit-check-property 'scalar-transitions-preserve-slot-order)
+  (unit-check-property 'scalar-aggregate-readers-match-expression-evaluation)
+  (rove:ok (equalp '((3 2 7 1 4))
+                   (subquery-test-rows
+                    "SELECT count(*), count(x), sum(x+1), min(x), max(x)
+                     FROM (SELECT 1 AS x UNION ALL SELECT NULL UNION ALL SELECT 4) d")))
+  (rove:ok (equalp (list (list 0 +null+))
+                   (subquery-test-rows "SELECT count(*), sum(x+1) FROM (SELECT 1 AS x) d WHERE false")))
+  (rove:ok (equalp '((2 2))
+                   (subquery-test-rows
+                    "SELECT count(*), sum(x+1) FILTER (WHERE x<10)
+                     FROM (SELECT 2147483647 AS x UNION ALL SELECT 1) d")))
+  (rove:ok (equalp '(("2" "02:00:00" "2 days"))
+                   (subquery-test-rows
+                    "SELECT avg(x::float8)::text, avg(interval '2 hours')::text,
+                            sum(interval '1 day')::text
+                     FROM (SELECT 1 AS x UNION ALL SELECT 3) d")))
+  (dolist (case '(("count(*), sum(x+1)" "22003")
+                  ("count(x/0), sum(x+1)" "22012")
+                  ("sum(x+1), count(x%0)" "22003")))
+    (let* ((sql (format nil "SELECT ~a FROM (SELECT 2147483647 AS x) d" (first case)))
+           (condition (handler-case (subquery-test-rows sql)
+                        (pg-error (error) error))))
+      (rove:ok (and (typep condition 'pg-error)
+                    (string= (second case) (pg-error-sqlstate condition))) sql))))
 
 (rove:deftest basic-aggregate-nested-and-window
     (dolist (case '(("WITH q AS MATERIALIZED (SELECT avg(d.x) AS a FROM (SELECT 1 AS x UNION ALL SELECT 2) d) SELECT a::text,(a+a)::text FROM q" (("1.5000000000000000" "3.0000000000000000")))

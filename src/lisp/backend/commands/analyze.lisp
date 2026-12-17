@@ -112,19 +112,23 @@ POSITIONS, when supplied, tracks the physical ordinal of each retained tuple."
   "Marker for a non-NULL datum exceeding PostgreSQL's ANALYZE width cutoff.")
 
 (defun analyze-sample-visible-rows (table relfilenode snapshot)
-  "Count visible rows and retain an owned bounded physical tuple reservoir."
-  (let ((nblocks (buf-nblocks relfilenode))
-        (row-count 0)
-        (tuple-bytes 0)
-        (sample (make-array +analyze-sample-size+ :adjustable t :fill-pointer 0))
-        (positions (when (some (lambda (column)
-                                 (and (not (pg-column-dropped-p column))
-                                      (member (pg-column-type column) '(:int2 :int4 :int8))))
-                               (pg-class-columns table))
-                     (make-array +analyze-sample-size+))))
+  "Count visible rows and keep a bounded reservoir of physical tuples.
+Copy selected tuples before reusing the scan page. Only terminal transaction
+statuses can be reused across pages, and the cache lasts for this scan."
+  (let* ((nblocks (buf-nblocks relfilenode))
+         (scratch (make-sequential-scan-page nblocks))
+         (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (row-count 0)
+         (tuple-bytes 0)
+         (sample (make-array +analyze-sample-size+ :adjustable t :fill-pointer 0))
+         (positions (when (some (lambda (column)
+                                  (and (not (pg-column-dropped-p column))
+                                       (member (pg-column-type column) '(:int2 :int4 :int8))))
+                                (pg-class-columns table))
+                      (make-array +analyze-sample-size+))))
     (dotimes (block nblocks)
       (check-for-interrupts)
-      (with-buf-read-page (page relfilenode block)
+      (with-buf-read-page (page relfilenode block :main scratch)
         (when page
           (do-live-page-items (page offnum off len)
             (let ((xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+))))
@@ -407,8 +411,8 @@ REMAINING limits decoded distribution values retained across all columns."
                                               (/ (float null-count 1.0d0) (length sample)))
                            :distinct-count 0 :most-common-values nil)))
                        (t (analyze-physical-column-statistics table sample index row-count snapshot remaining
-                                                             :physical-order physical-order)))))
+                                                              :physical-order physical-order)))))
       (values (make-pg-table-statistics :row-count row-count :sample-count (length sample)
-                                       :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
-                                       :columns statistics)
+                                        :average-tuple-bytes (when (plusp row-count) (ceiling tuple-bytes row-count))
+                                        :columns statistics)
               nblocks))))

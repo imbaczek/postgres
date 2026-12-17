@@ -145,25 +145,24 @@
   (let* ((backend (make-backend))
          (test-lock (sb-thread:make-mutex :name "test protocol admission lock"))
          (admission-waited nil)
-         (decoder-ran nil)
-         (decoder-live-count 0)
-         (decoder-lane nil)
+         (validator-ran nil)
+         (validator-live-count 0)
+         (validator-lane nil)
          (handler-ran nil)
          (worker-error nil)
          (worker nil)
-         (original-decoder (symbol-function 'decode-frontend-message))
+         (original-validator (symbol-function 'validate-frontend-frame))
          (original-handler (symbol-function 'extended-apply-operation)))
     (unwind-protect
          (progn
-           (setf (symbol-function 'decode-frontend-message)
+           (setf (symbol-function 'validate-frontend-frame)
                  (lambda (type-byte length-bytes payload)
-                   (let ((message (funcall original-decoder
-                                           type-byte length-bytes payload)))
+                   (let ((validated (funcall original-validator type-byte length-bytes payload)))
                      (sb-thread:with-mutex (test-lock)
-                       (setf decoder-ran t
-                             decoder-live-count *live-operation-count*
-                             decoder-lane *live-operation-current-lane*))
-                     message))
+                       (setf validator-ran t
+                             validator-live-count *live-operation-count*
+                             validator-lane *live-operation-current-lane*))
+                     validated))
                  (symbol-function 'extended-apply-operation)
                  (lambda (stream operation payload)
                    (declare (ignore stream operation payload))
@@ -191,28 +190,28 @@
                        (lambda ()
                          (sb-thread:with-mutex (test-lock) admission-waited)))
                       "protocol dispatch waits at closed reload admission")
-               (check (not (sb-thread:with-mutex (test-lock) decoder-ran))
-                      "protocol validation and object construction wait for admission")
+               (check (not (sb-thread:with-mutex (test-lock) validator-ran))
+                      "protocol validation waits for admission")
                (check (not (sb-thread:with-mutex (test-lock) handler-ran))
                       "protocol handling waits for admission")))
            (check (and worker
                        (eq (sb-thread:join-thread worker :timeout 2) :continue))
                   "raw protocol dispatch resumes after reload admission opens")
-           (check (and (sb-thread:with-mutex (test-lock) decoder-ran)
+           (check (and (sb-thread:with-mutex (test-lock) validator-ran)
                        (plusp (sb-thread:with-mutex (test-lock)
-                                decoder-live-count))
-                       (eq (sb-thread:with-mutex (test-lock) decoder-lane)
+                                validator-live-count))
+                       (eq (sb-thread:with-mutex (test-lock) validator-lane)
                            :normal))
-                  "frontend validation and construction run inside an admitted operation")
+                  "frontend validation runs inside an admitted operation")
            (check (and (sb-thread:with-mutex (test-lock) handler-ran)
                        (null worker-error))
-                  "the decoded message is dispatched after admission"))
+                  "the validated frame is dispatched after admission"))
       (when (and worker (sb-thread:thread-alive-p worker))
         (ignore-errors
          (sb-thread:interrupt-thread
           worker (lambda () (error "protocol admission test timed out"))))
         (ignore-errors (sb-thread:join-thread worker :timeout 2)))
-      (setf (symbol-function 'decode-frontend-message) original-decoder
+      (setf (symbol-function 'validate-frontend-frame) original-validator
             (symbol-function 'extended-apply-operation) original-handler)
       (test-reset-live-operation-admission))))
 

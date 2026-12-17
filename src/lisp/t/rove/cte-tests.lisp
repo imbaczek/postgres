@@ -245,7 +245,7 @@
                              (lambda (row)
                                (declare (ignore row))
                                (push (list (hash-table-count *cte-open-states*)
-                                           (hash-table-count *sql-open-iterators*)) counts))))
+                                           (sql-iterator-registry-count *sql-open-iterators*)) counts))))
       (rove:ok (= 60 (length counts)))
       ;; The outer iterator and its active arm remain open while they deliver a row.
       ;; Correlated CTE state and iterators must not accumulate across rows.
@@ -257,6 +257,30 @@
       (rove:ok (= 30 (plan-node-metadata-actual-loops
                       (gethash (query-plan-physical reference) (query-plan-metadata reference)))))
       (rove:ok (search "per reference" (format-query-plan plan nil t)))))
+
+(rove:deftest query-owner-retains-shared-cte-until-close
+    (let ((owner (make-query-execution-owner))
+          (producer nil))
+      (unwind-protect
+           (progn
+             (call-with-query-execution-owner
+              owner
+              (lambda ()
+                (rove:ok (eq :deferred *cte-open-states*))
+                (rove:ok (equal '((14))
+                                (subquery-test-rows
+                                 "WITH q AS MATERIALIZED (SELECT 7 AS x)
+                                  SELECT a.x+b.x FROM q a CROSS JOIN q b")))
+                (let ((states (open-cte-execution-states)))
+                  (rove:ok (= 1 (length states)))
+                  (setf producer (first states)))))
+             (call-with-query-execution-owner
+              owner
+              (lambda ()
+                (rove:ok (equal (list producer) (open-cte-execution-states)))
+                (rove:ok (not (cte-execution-state-closed-p producer))))))
+        (close-query-execution-owner owner))
+      (rove:ok (cte-execution-state-closed-p producer))))
 
 (rove:deftest cte-shared-producer-instrumentation
     (let* ((plan (plan-select-query

@@ -8,26 +8,26 @@
 
 (defvar *index-parking-leaves* nil)
 
-(defvar *index-parking-push-wrapper* nil)
+(defvar *index-parking-load-wrapper* nil)
 
 (defvar *index-parking-detached-leaves* 0)
 
 (defun index-parking-install (root expected)
   (parking-native-install root)
   (let ((original (symbol-function 'sql-setting-value))
-        (push-node (symbol-function 'btree-cursor-push-node)))
+        (load-node (symbol-function 'btree-equal-cursor-load-node)))
     (setf *index-parking-visits* 0
           *index-parking-paths* nil
           *index-parking-leaves* nil
           *index-parking-detached-leaves* 0
-          *index-parking-push-wrapper*
+          *index-parking-load-wrapper*
           (lambda (cursor level block)
             (when (and (zerop level) *backend*
                        (equal "index-parking" (backend-application-name *backend*)))
               (pushnew (cons (btree-equal-cursor-relfilenode cursor) block)
                        *index-parking-leaves* :test #'equal))
-            (funcall push-node cursor level block))
-          (symbol-function 'btree-cursor-push-node) *index-parking-push-wrapper*
+            (funcall load-node cursor level block))
+          (symbol-function 'btree-equal-cursor-load-node) *index-parking-load-wrapper*
           *parking-native-wrapper*
           (lambda (name &optional missing-ok)
             (if (equal name "pg_lisp_test_index_park")
@@ -74,7 +74,7 @@
   (parking-native-verify)
   (assert (= expected *index-parking-visits*))
   (assert (>= *index-parking-detached-leaves* 2))
-  (assert (not (eq *index-parking-push-wrapper* (symbol-function 'btree-cursor-push-node))))
+  (assert (not (eq *index-parking-load-wrapper* (symbol-function 'btree-equal-cursor-load-node))))
   (assert (every (lambda (path) (not (probe-file path))) *index-parking-paths*))
   (setf *live-operation-parking-test-hook* nil)
   t)

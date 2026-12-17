@@ -941,7 +941,11 @@
          (ok (null (pg::startup-capture-configuration)))
          (ok (intake-fails-p #'pg::startup-require-configuration))
          (ok (null (pg::startup-setting-show-value "cluster_name")))
-         (ok (= 2 (length (pg::startup-settings-rows))))
+         (ok (equal '("application_name" "deadlock_timeout" "pg_stat_statements.track"
+                      "pg_stat_statements.track_planning" "statement_timeout" "temp_file_limit"
+                      "work_mem")
+                    (sort (mapcar (lambda (row) (aref row 0)) (pg::startup-settings-rows))
+                          #'string<)))
          (ok (intake-fails-p #'pg::authentication-capture-policy))))))
 
 (deftest reload-inputs-cannot-be-stamped-as-a-newer-roots-successor
@@ -1015,7 +1019,7 @@
       (pg::session-reset-all-settings)
       (ok (equal "startup" (pg::backend-application-name pg::*backend*)))
       (ok (getf (first (pg::parse-statements "SET LOCAL application_name='local'")) :local-p))
-      (ok (intake-fails-p (lambda () (pg::parse-statements "SET LOCAL search_path=public"))))))
+      (ok (getf (first (pg::parse-statements "SET LOCAL search_path=public")) :local-p))))
 
 (deftest application-name-activity-slot-clips-the-expanded-guc
     (let ((pg::*backend* (pg::make-backend)))
@@ -1056,15 +1060,15 @@
           (setf (symbol-function 'pg::reset-backend-transaction) original)))))
 
 (deftest implicit-query-block-statement-eligibility
-  (dolist (sql '("SET LOCAL application_name='packet'; SELECT current_setting('application_name')"
-                 "CREATE TABLE x (id integer); INSERT INTO x VALUES (1)"
-                 "BEGIN; SELECT 1" "TRUNCATE x; SELECT 1" "CHECKPOINT; SELECT 1"
-                 "VACUUM x; SELECT 1" "EXPLAIN SELECT 1; SELECT 1"
-                 "BEGIN; SAVEPOINT x; ROLLBACK TO x; COMMIT"
-                 "INSERT INTO x VALUES (1); SET TRANSACTION SNAPSHOT 'missing'"
-                 "INSERT INTO x VALUES (9); SET TRANSACTION READ ONLY; SELECT 1"
-                 "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT 1"))
-    (ok (pg::implicit-query-block-statements-p (pg::parse-statements sql)) sql))
+    (dolist (sql '("SET LOCAL application_name='packet'; SELECT current_setting('application_name')"
+                   "CREATE TABLE x (id integer); INSERT INTO x VALUES (1)"
+                   "BEGIN; SELECT 1" "TRUNCATE x; SELECT 1" "CHECKPOINT; SELECT 1"
+                   "VACUUM x; SELECT 1" "EXPLAIN SELECT 1; SELECT 1"
+                   "BEGIN; SAVEPOINT x; ROLLBACK TO x; COMMIT"
+                   "INSERT INTO x VALUES (1); SET TRANSACTION SNAPSHOT 'missing'"
+                   "INSERT INTO x VALUES (9); SET TRANSACTION READ ONLY; SELECT 1"
+                   "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT 1"))
+      (ok (pg::implicit-query-block-statements-p (pg::parse-statements sql)) sql))
   (dolist (sql '("SELECT 1" "CREATE SEQUENCE x; SELECT 1"))
     (ok (not (pg::implicit-query-block-statements-p (pg::parse-statements sql))) sql)))
 
@@ -1100,33 +1104,29 @@
 (deftest implicit-query-block-restores-all-settings-before-cleanup-interrupt
     (let ((pg::*backend* (pg::make-backend))
           (reset (symbol-function 'pg::reset-backend-transaction))
-          (execute (symbol-function 'pg::execute-query-statements))
+          (before-reset nil)
           (caught nil))
       (unwind-protect
            (progn
-             (setf (symbol-function 'pg::execute-query-statements)
-                   (lambda (&rest arguments)
-                     (declare (ignore arguments))
-                     (setf (gethash "timezone" (pg::backend-settings pg::*backend*)) "Europe/Warsaw")
-                     (error "packet body failure"))
-                   (symbol-function 'pg::reset-backend-transaction)
+             (setf (symbol-function 'pg::reset-backend-transaction)
                    (lambda (backend)
+                     (setf before-reset (pg::sql-setting-value "timezone"))
                      (funcall reset backend)
                      (sb-thread:interrupt-thread
                       sb-thread:*current-thread*
                       (lambda () (error "packet cleanup boundary")))))
              (handler-case
                  (pg::execute-simple-query-statements
-                  (make-broadcast-stream) (pg::parse-statements "SHOW TimeZone; SHOW application_name"))
+                  (make-broadcast-stream) (pg::parse-statements "SET TIME ZONE 'Europe/Warsaw'; SELECT 1 / 0"))
                (simple-error (condition)
                  (setf caught (equal "packet cleanup boundary" (princ-to-string condition)))))
+             (ok (equal "Europe/Warsaw" before-reset))
              (ok caught)
              (ok (equal "UTC" (pg::sql-setting-value "timezone")))
              (ok (eq :idle (pg::backend-state pg::*backend*)))
              (ok (null (pg::backend-implicit-query-block pg::*backend*)))
              (ok (null (pg::backend-settings-transaction-start pg::*backend*))))
-        (setf (symbol-function 'pg::reset-backend-transaction) reset
-              (symbol-function 'pg::execute-query-statements) execute))))
+        (setf (symbol-function 'pg::reset-backend-transaction) reset))))
 
 (cl-spec:defproperty application-name-preserves-printable-ascii
     ((bits (range integer 0 4611686018427387903)) (size (range integer 0 63)))

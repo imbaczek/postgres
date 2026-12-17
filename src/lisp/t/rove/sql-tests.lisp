@@ -281,6 +281,28 @@
       (rove:ok (= 999 (second (third (first (second (third rebased)))))))
       (rove:ok (= 1 (second seed)))))
 
+(rove:deftest query-plan-validates-every-index-before-leasing
+    (let* ((table (make-pg-class :oid 42 :name "example" :relfilenode 44 :columns #()))
+           (index (make-pg-index :oid 43 :table-oid 42 :relfilenode 45 :columns '(1)))
+           (path (make-select-scan-path :kind :index-scan :index index))
+           (relation (list :table table :path path))
+           (relations (list relation relation)))
+      (flet ((leases (index-oid)
+               (query-plan-index-relfilenodes
+                (%make-query-plan
+                 :physical (list :nested-loop-join nil
+                                 '(:index-scan 0 42 43)
+                                 (list :index-scan 1 42 index-oid)))
+                relations)))
+        (rove:ok (null (matching-physical-index-path '(:index-scan 0 42 43)
+                                                     (list :table table))))
+        (rove:ok (equal '(45) (leases 43)))
+        ;; Sharing a lease must not hide a stale handle on the second scan.
+        (rove:ok (handler-case (progn (leases 46) nil)
+                   (simple-error (condition)
+                     (string= "Physical IndexScan has no matching registered index"
+                              (simple-condition-format-control condition))))))))
+
 (rove:deftest boolean-tests-coerce-unknown-operands
     (flet ((evaluate (sql)
              (let* ((ast (first (parse-statements sql)))
@@ -416,12 +438,12 @@
            (relations (getf (query-plan-prepared plan) :relations))
            (*query-plan-instrumentation-p* :rows))
       (dolist (pull-p '(nil t))
-        (let* ((*sql-open-iterators* (make-hash-table :test #'eq))
+        (let* ((*sql-open-iterators* (make-sql-iterator-registry))
                (input (make-resumable-query-plan-iterator plan relations)))
           (unwind-protect
                (when pull-p (rove:ok (nth-value 1 (sql-iterator-next input))))
             (close-sql-iterator input))
-          (rove:ok (zerop (hash-table-count *sql-open-iterators*)))))))
+          (rove:ok (zerop (sql-iterator-registry-count *sql-open-iterators*)))))))
 
 (cl-spec:defproperty record-prefix-determines-comparison
     ((prefix (range integer -10000 10000)) (delta (range integer 1 100)))
@@ -950,7 +972,7 @@
 
 (rove:deftest fixed-top-n-bound-covers-full-width-and-null-rows
     (let* ((columns (vector (make-pg-column :type :int8) (make-pg-column :type :uuid)))
-           (limit (top-n-fixed-item-size-bound columns 1))
+           (limit (top-n-item-size-bound columns 1))
            (uuid (sql-uuid-input "ffffffff-ffff-ffff-ffff-ffffffffffff")))
       (dolist (integer (list +null+ (- (ash 1 63)) (1- (ash 1 63))))
         (dolist (key (list +null+ uuid))
@@ -960,8 +982,70 @@
                                                :sequence #xffffffffffffffff
                                                :presence (vector most-positive-fixnum))))
             (rove:ok (<= (top-n-spill-item-size item) limit)))))
-      (rove:ok (null (top-n-fixed-item-size-bound columns 2)))
-      (rove:ok (null (top-n-fixed-item-size-bound (vector (make-pg-column :type :varchar)) 0)))))
+      (rove:ok (null (top-n-item-size-bound columns 2)))
+      (rove:ok (null (top-n-item-size-bound (vector (make-pg-column :type :varchar)) 0)))))
+
+(rove:deftest top-n-scratch-key-lifetime
+    (dolist (type '(:uuid :varchar :text))
+      (let* ((uuid-p (eq type :uuid))
+             (tail-p (eq type :text))
+             (prefix (vector (make-pg-column :type :int4) (make-pg-column :type type)))
+             (columns (if tail-p prefix (concatenate 'vector prefix (vector (make-pg-column :type :int4)))))
+             (keys (if uuid-p
+                       (loop for i from 1 to 4
+                             collect (sql-uuid-input (format nil "01234567-89ab-cdef-0123-~12,'0d" i)))
+                       (list "aaaa" "bbbb" "cccc" "dddd")))
+             (snapshot (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
+             (page (page-init (make-page)))
+             (cutoff (make-top-n-key-cutoff :slot 1 :descending-p t))
+             (scratch (cons (make-array (length columns)) cutoff))
+             (reuse (top-n-reusable-key columns scratch))
+             (layout (when uuid-p (make-scan-fixed-layout columns scratch reuse)))
+             (canonical (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse))
+             (order (list (cons (list :sort-output 2 :type type) t)))
+             (collector (make-select-top-n-collector 1 order)))
+        (loop for key in keys for i from 1
+              for row = (if tail-p (vector i key) (vector i key i))
+              do (page-add-item page (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)))
+        (let* ((reader (make-visible-heap-page-reader
+                        page columns snapshot (if uuid-p :fixed :inline) layout
+                        nil nil nil nil nil scratch nil nil nil nil nil nil nil canonical reuse))
+               (first (funcall reader))
+               (evicted-key (aref first 1)))
+          (offer-select-top-n-row collector first scratch)
+          (offer-select-top-n-row collector (funcall reader) scratch)
+          (let ((candidate (funcall reader)))
+            (rove:ok (eq evicted-key (aref candidate 1)))
+            (rove:ok (equalp (third keys) evicted-key))
+            (rove:ok (equalp (second keys) (top-n-key-cutoff-value cutoff)))
+            (let ((buffered (copy-seq candidate)))
+              (setf (top-n-key-cutoff-value cutoff) nil)
+              (rove:ok (equalp (fourth keys) (aref (funcall reader) 1)))
+              (rove:ok (equalp (third keys) (aref buffered 1))))))
+        (setf (pg-column-missing-value (aref columns 1)) (first keys))
+        (rove:ok (null (top-n-reusable-key columns scratch))))))
+
+(rove:deftest top-n-bounded-varchar-charge-covers-wide-characters
+    (let* ((column (make-pg-column :type :varchar :typmod (sql-varchar-typmod 127)))
+           (columns (vector column (make-pg-column :type :uuid)))
+           (limit (top-n-item-size-bound columns 0))
+           (uuid (sql-uuid-input "ffffffff-ffff-ffff-ffff-ffffffffffff")))
+      (dolist (key (list +null+ (make-string 127 :initial-element #\猫)
+                         (make-string 127 :element-type 'base-char :initial-element #\x)))
+        (let ((item (make-select-top-n-item :row (vector key uuid) :keys (vector key)
+                                            :sequence #xffffffffffffffff
+                                            :presence (vector most-positive-fixnum))))
+          (rove:ok (<= (top-n-spill-item-size item) limit))))
+      ;; A restored missing datum is already cooked. Its retained size
+      ;; must be covered even if the current typmod would reject it.
+      (let* ((missing (make-string 256 :initial-element #\猫))
+             (item (make-select-top-n-item :row (vector missing uuid) :keys (vector missing)
+                                           :sequence 1 :presence #(1))))
+        (setf (pg-column-missing-value column) missing)
+        (rove:ok (< limit (top-n-spill-item-size item)))
+        (rove:ok (<= (top-n-spill-item-size item) (top-n-item-size-bound columns 0))))
+      (setf (pg-column-typmod column) -1)
+      (rove:ok (null (top-n-item-size-bound columns 0)))))
 
 (rove:deftest top-n-owns-retained-rows-from-reusable-scan
     (let* ((collector (make-select-top-n-collector 2 (list (cons '(:sort-output 1) nil))))
@@ -1279,7 +1363,8 @@
       (unwind-protect
            (progn
              (begin-backend-query-execution backend)
-             (publish-backend-activity-query backend query 123)
+             (publish-backend-activity-query backend query :queryid 123)
+             (setf (char query 0) #\y)
              (setf (backend-application-name backend) (copy-seq "test client"))
              (with-backend-wait-state (backend backend-activity-wait-event :relation)
                (catch 'interrupted
@@ -1790,6 +1875,147 @@
       (rove:ok (equal '(8 5) (nreverse rows))
                "stale index admission still sorts the fallback before applying LIMIT")))
 
+(rove:deftest index-probe-negation-checks-operand-width
+    (dolist (entry '((:int2 -32768) (:int4 -2147483648) (:int8 -9223372036854775808)))
+      (destructuring-bind (type minimum) entry
+        (flet ((negate (n)
+                 (simple-equality-constant
+                  (list :unary "-" (list :const n :type type :typmod -1) :type type :typmod -1))))
+          (rove:ok (not (nth-value 1 (negate minimum))) "overflow cannot supply an index probe")
+          (rove:ok (= (negate (1+ minimum)) (1- (- minimum))))))))
+
+(cl-spec:defproperty index-residual-preserves-conjuncts
+    ((shape (range integer 0 65535)) (value (range integer -32768 32767)))
+  (:about index-scan-residual-filter)
+  (:trials (:normal 64))
+  (let* ((table (make-pg-class :oid 91011 :name "single_key"
+                               :columns (vector (make-pg-column :type :int2))))
+         (index (make-pg-index :oid 91013 :table-oid 91011 :columns '(1)))
+         (parameter '(:parameter 1 :type :int4 :typmod -1))
+         (*query-parameter-values* (vector value))
+         (key (list :binop "=" parameter '(:col 1 :type :int2) :type :bool))
+         (path (make-select-scan-path :kind :index-scan :index index :qual key :parameter-expr parameter))
+         (relation (list :table table :path path))
+         (scan (select-scan-plan-form 0 relation path t))
+         (tree key))
+    (dotimes (i 8)
+      (let ((other (if (logbitp (+ 8 i) shape)
+                       (list :or key (list :const nil :type :bool) :type :bool)
+                       (copy-tree key))))
+        (setf tree (if (logbitp i shape)
+                       (list :and tree other :type :bool)
+                       (list :and other tree :type :bool)))))
+    (let* ((original (where-conjuncts tree))
+           (expected (remove key original :test #'eq))
+           (actual (where-conjuncts (index-scan-residual-filter tree scan (list relation)))))
+      (and (= (length expected) (length actual))
+           (every #'eq expected actual)
+           (not (null (member key (where-conjuncts tree) :test #'eq)))))))
+
+(rove:deftest exact-index-probe-retains-residual-filters
+    (let ((data (cl-spec:result-data (cl-spec:run-property 'index-residual-preserves-conjuncts :seed 42))))
+      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
+      (rove:ok (= 64 (getf data :trials))))
+  (let* ((table (make-pg-class :oid 91011 :name "single_key"
+                               :columns (vector (make-pg-column :type :int2))))
+         (index (make-pg-index :oid 91013 :table-oid 91011 :columns '(1)))
+         (column '(:col 1 :type :int2 :typmod -1))
+         (parameter '(:parameter 1 :type :int8 :typmod -1))
+         (*query-parameter-values* (vector 7))
+         (qual (list :binop "=" parameter column :type :bool :typmod -1))
+         (path (make-select-scan-path :kind :index-scan :index index
+                                      :qual qual :parameter-expr parameter))
+         (relation (list :table table :path path))
+         (relations (list relation))
+         (scan (select-scan-plan-form 0 relation path t)))
+    (rove:ok (eq path (exact-index-equality-path qual scan relations)))
+    (rove:testing "A cached terminal projection rechecks each portal's parameter and output mode"
+                  (let* ((targets (list (list :expr column :type :int2)))
+                         (filter (list :filter qual scan))
+                         (root (list :project targets filter))
+                         (plan (%make-query-plan :physical root))
+                         (*iterator-index-scan-domain-p* t)
+                         (*datum-origin-capture* nil)
+                         (open (bind-terminal-index-rescan plan relations)))
+                    (flet ((accepted-p (value)
+                             (let* ((*query-parameter-values* (vector value))
+                                    (iterator (funcall open relations 0)))
+                               (unwind-protect (not (null iterator))
+                                 (close-sql-iterator iterator)))))
+                      (rove:ok (accepted-p 7))
+                      (let ((replacement (copy-list relation)))
+                        (setf (getf replacement :path) (copy-select-scan-path path))
+                        (rove:ok (null (funcall open (list replacement) 0))))
+                      (rove:ok (null (funcall open relations 1)))
+                      (let ((*iterator-index-scan-domain-p* nil)) (rove:ok (not (accepted-p 7))))
+                      (rove:ok (not (accepted-p 65543)))
+                      (rove:ok (not (accepted-p +null+)))
+                      (let ((*query-plan-instrumentation-p* t)) (rove:ok (not (accepted-p 7))))
+                      (let ((*datum-origin-capture* t)) (rove:ok (not (accepted-p 7))))
+                      (rove:ok (accepted-p -32768)))
+                    (rove:testing "Repeated columns retain the Project row shape and require a fresh key check"
+                                  (setf (second root) (list (first targets) (first targets)))
+                                  (let* ((open-many (bind-terminal-index-rescan plan relations))
+                                         (iterator (funcall open-many relations nil)))
+                                    (unwind-protect (rove:ok iterator)
+                                      (close-sql-iterator iterator))
+                                    (rove:ok (null (funcall open-many relations 0)))
+                                    (let ((*query-parameter-values* (vector 65543)))
+                                      (rove:ok (null (funcall open-many relations nil))))
+                                    (let ((*query-sort-project* (list root)))
+                                      (rove:ok (null (funcall open-many relations nil)))))
+                                  (let* ((place (bind-slot-projection (second root) :retain-input-p t))
+                                         (row (vector 42))
+                                         (projected (funcall place row nil)))
+                                    (rove:ok (equalp (car projected) #(42 42)))
+                                    (rove:ok (eq (cdr projected) row)))
+                                  (setf (second root) (list (first targets) (list :expr '(:const 8 :type :int2))))
+                                  (rove:ok (null (bind-terminal-index-rescan plan relations)))
+                                  (setf (second root) targets))
+                    (setf (second filter) (list :and qual '(:const nil :type :bool)))
+                    (rove:ok (null (bind-terminal-index-rescan plan relations)))))
+    (dolist (value '(-32768 1 32767))
+      (let ((*query-parameter-values* (vector value)))
+        (rove:ok (equalp (encode-index-key (list value) '(:int2))
+                         (select-scan-index-key table path nil)))))
+    (dolist (value (list -32769 32768 65537 +null+))
+      (let ((*query-parameter-values* (vector value)))
+        (rove:ok (null (select-scan-index-key table path nil))
+                 "NULL and unrepresentable keys must not open a cursor")))
+    (rove:ok (not (exact-index-equality-path (list :and qual '(:const nil :type :bool))
+                                             scan relations)))
+    (let* ((left (list :const +null+ :type :bool))
+           (right '(:const nil :type :bool))
+           (inner (list :and left qual :type :bool :typmod -1))
+           (nested (list :and inner right :type :bool :typmod -1))
+           (disjunction (list :or qual right :type :bool))
+           (lookalike (copy-tree nested)))
+      (rove:ok (null (index-scan-residual-filter qual scan relations)))
+      (rove:ok (eq right (index-scan-residual-filter (list :and qual right) scan relations)))
+      (rove:ok (equal (list :and left right :type :bool :typmod -1)
+                      (index-scan-residual-filter nested scan relations)))
+      (rove:ok (equal nested lookalike) "the original filter survives for another portal")
+      (rove:ok (eq lookalike (index-scan-residual-filter lookalike scan relations)))
+      (rove:ok (eq disjunction (index-scan-residual-filter disjunction scan relations)))
+      (let ((*query-parameter-values* (vector 65543)))
+        (rove:ok (eq nested (index-scan-residual-filter nested scan relations))
+                 "a wrapped parameter still needs the heap comparison")))
+    (setf (seventh scan) '(:parameter 2 :type :int2 :typmod -1))
+    (rove:ok (not (exact-index-equality-path qual scan relations)))
+    (setf (seventh scan) parameter
+          (getf relation :path) (make-select-scan-path))
+    (rove:ok (not (exact-index-equality-path qual scan relations)))
+    ;; Both values encode to the same two bytes. Only one equals the heap key.
+    (dolist (value '(7 65543))
+      (let* ((term (list :binop "=" column (list :const value :type :int4 :typmod -1)
+                         :type :bool :typmod -1))
+             (probe (make-select-scan-path :kind :index-scan :index index :qual term
+                                           :key (encode-index-key (list value) '(:int2)))))
+        (setf (getf relation :path) probe)
+        (rove:ok (eq (= value 7)
+                     (not (null (exact-index-equality-path
+                                 term (select-scan-plan-form 0 relation probe t) relations)))))))))
+
 (rove:deftest integer-index-filter-survives-sequential-fallback
     (let* ((table (make-pg-class :oid 91011 :name "stale_integer_range"))
            (index (make-pg-index :oid 91013 :table-oid 91011))
@@ -2204,8 +2430,7 @@
       (rove:ok (equalp (nreverse rows) (list #(10 100) (vector 20 +null+)))
                "parameterized LEFT join emits matches and null-extends misses"))
   (rove:ok (equalp
-            (combine-select-join-environment
-             #(10 +null+ 30) #(20)
-             (list :reordered t :right-offset 1))
+            (funcall (bind-select-join-pair '(:reordered t :right-offset 1 :qual (:bool t)))
+                     (vector 10 +null+ 30) #(20) nil nil nil nil)
             #(10 20 30))
            "greedy join execution writes rows into source-order Var slots"))

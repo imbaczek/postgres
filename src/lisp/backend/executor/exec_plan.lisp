@@ -156,7 +156,7 @@ physical two-way nested loop can apply a supported integer equality at the join.
                          ((or (plusp forced-sequential) (getf relation :virtual-p))
                           (make-select-scan-path :kind :seq-scan))
                          ((zerop index)
-                          (choose-select-scan-path table (getf prepared :where) offset))
+                          (choose-select-scan-path table (getf prepared :where) :column-offset offset))
                          (t (choose-join-inner-path table (first remaining) outer-rows offset)))))
                  (push path paths)
                  (when (plusp forced-sequential) (decf forced-sequential))
@@ -170,7 +170,7 @@ physical two-way nested loop can apply a supported integer equality at the join.
                                              (select-scan-path-row-estimate table path))))))))))
     (nreverse paths)))
 
-(defun select-plan-path-candidates (prepared)
+(defun select-plan-path-candidates (prepared &optional outer-relations)
   "Cost scan paths and retain a SeqScan-only fallback alternative."
   (when *cte-pull-planning-p*
     (return-from select-plan-path-candidates
@@ -189,7 +189,8 @@ physical two-way nested loop can apply a supported integer equality at the join.
               (list (make-select-scan-path :kind :seq-scan)))
              ((null (getf prepared :joins))
               (list (with-write-lock
-                      (let ((fallback (choose-select-scan-path table (getf prepared :where))))
+                      (let ((fallback (choose-select-scan-path table (getf prepared :where)
+                                                               :outer-relations outer-relations)))
                         (if (getf prepared :aggregate-p)
                             (choose-select-path-for-aggregate-order table prepared fallback)
                             (choose-ordered-select-scan-path table prepared fallback))))))
@@ -431,8 +432,8 @@ Use a simple equality with statistics so the estimate has a match rate."
 Anonymous records lack hash support in C. Adjacent SQL equality also permits a
 record comparison to stop before an unsupported later field."
   (or (some (lambda (descriptor)
-                (or (getf descriptor :aggregate-filter)
-                    (not (eq (getf descriptor :kind) :count))))
+              (or (getf descriptor :aggregate-filter)
+                  (not (eq (getf descriptor :kind) :count))))
             (getf prepared :aggregates))
       (some (lambda (key) (eq (expr-type key) :record))
             (getf prepared :group-keys))))
@@ -571,6 +572,7 @@ sorting and adjacent equality. The remaining key order controls sort priority."
 
 (defun build-select-plan-tree (prepared physical-p paths)
   (let* ((input (select-plan-input-form prepared physical-p paths))
+         (window-junk nil)
          (where (getf prepared :where))
          (aggregate-p (getf prepared :aggregate-p))
          (degenerate-having-p (and (getf prepared :has-having)
@@ -622,7 +624,21 @@ sorting and adjacent equality. The remaining key order controls sort priority."
     ;; Project shared keys after grouping; window stages append their slots before
     ;; set-returning expressions and final target projection.
     (when (getf prepared :window-keys)
-      (setf input (list :window-input (getf prepared :window-keys) input)))
+      (let ((keys (getf prepared :window-keys))
+            (inactive (and *cte-retain-window-junk-p* (getf prepared :windows)
+                           (getf prepared :window-unused-key-indices))))
+        ;; Preserve analyzed slot numbers. A shared producer still evaluates
+        ;; its hidden outputs, but only after projecting the visible targets.
+        (when inactive
+          (setf keys
+                (loop for key in keys for i from 0
+                      collect (if (member i inactive)
+                                  (progn
+                                    (push key window-junk)
+                                    (list :const +null+ :type (expr-type key)
+                                          :typmod (expr-typmod key)))
+                                  key))))
+        (setf input (list :window-input keys input))))
     (dolist (stage (window-plan-stages prepared))
       (setf input (list :window stage input)))
     ;; Record the pre-ProjectSet width, including window slots. The resumable
@@ -633,6 +649,13 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                           (+ (getf prepared :window-input-width)
                              (length (getf prepared :windows)))))))
     (setf input (list :project (getf prepared :targets) input))
+    (when window-junk
+      ;; Store hidden expressions in the fourth :project slot or fifth
+      ;; :project-set slot. A projection evaluates them per emitted row.
+      ;; Bare sets evaluate them per expansion attempt, including the last.
+      ;; A sort below expansion evaluates them once per input before sorting.
+      (let ((projection (or (project-set-projection-node input (getf prepared :order)) input)))
+        (nconc projection (list (nreverse window-junk)))))
     (when (and (getf prepared :distinct) (not (getf prepared :distinct-on-indices)))
       (setf input (list (select-distinct-plan-kind prepared physical-p)
                         (select-distinct-keys prepared)
@@ -673,23 +696,31 @@ CTE definitions and expression subplans belong to their own plan domains."
       (:pair (visit (third node)) (visit (fourth node)))
       (:append (dolist (arm (second node)) (visit (second arm)))))))
 
+(defun map-query-plan-nodes (function tree)
+  "Visit local plan nodes in preorder, leaving metadata opaque."
+  (declare (dynamic-extent function))
+  (labels ((visit (node)
+             (let ((shape (query-plan-node-shape node)))
+               (when shape
+                 (funcall function node)
+                 (map-query-plan-children #'visit node shape)))))
+    (declare (dynamic-extent #'visit))
+    (visit tree)))
+
 (defun collect-query-plan-nodes (tree)
   "Collect the local plan nodes in preorder, leaving metadata opaque."
   (let ((nodes nil))
-    (labels ((visit (node)
-               (let ((shape (query-plan-node-shape node)))
-                 (when shape
-                   (push node nodes)
-                   (map-query-plan-children #'visit node shape)))))
-      (visit tree))
+    (map-query-plan-nodes (lambda (node) (push node nodes)) tree)
     (nreverse nodes)))
 
 (defun rebase-select-plan-tree (tree offset)
   "Copy nested SELECT IR, rebasing relation handles but keeping local Var slots."
   (let ((copy (copy-tree tree)))
-    (dolist (node (collect-query-plan-nodes copy))
-      (when (query-plan-relation-node-p node)
-        (incf (second node) offset)))
+    (map-query-plan-nodes
+     (lambda (node)
+       (when (query-plan-relation-node-p node)
+         (incf (second node) offset)))
+     copy)
     copy))
 
 (defun flatten-select-subplans (prepared)

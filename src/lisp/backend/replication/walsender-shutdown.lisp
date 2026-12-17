@@ -33,9 +33,8 @@
 
 (defun call-with-wal-sender-state-lock (function)
   ;; Keep multi-field plan and token updates atomic against interrupts.
-  (call-with-live-operation-lock
-   (lambda ()
-     (sb-sys:without-interrupts (funcall function)))))
+  (with-live-operation-lock
+    (sb-sys:without-interrupts (funcall function))))
 
 (defun wal-sender-stream-current-p (token)
   ;; Check the stream, backend, thread and reused status registration together.
@@ -183,8 +182,7 @@
           (not (null (wal-sender-shutdown-plan-tokens *wal-sender-shutdown-plan*)))))))
 
 (defun wal-sender-backend-stopping-p (backend)
-  (call-with-wal-sender-state-lock
-   (lambda () (and *wal-sender-shutdown-plan* backend (backend-replication-mode backend)))))
+  (and backend (backend-replication-mode backend) (wal-sender-shutdown-requested-p)))
 
 (defun wal-sender-shutdown-ordinary-clients-gone-p ()
   (sb-thread:with-mutex (*backend-registry-lock*)
@@ -222,18 +220,21 @@
 
 (defun wal-sender-shutdown-cleanup-check (backend)
   ;; The frozen sender's teardown may use this capability after stream scope
-  ;; exits.  A parked operation cannot use it to bypass the admission fence.
-  (call-with-wal-sender-state-lock
-   (lambda ()
-     (let ((plan *wal-sender-shutdown-plan*)
-           (token (wal-sender-shutdown-token-for-backend backend)))
-       (when (and token (eq sb-thread:*current-thread* (wal-sender-stream-token-thread token)))
-         (lambda ()
-           (and (eq plan *wal-sender-shutdown-plan*)
-                (eq :draining (wal-sender-shutdown-plan-stage plan))
-                (not *live-operation-parked-p*)
-                (eq backend *backend*)
-                (eq sb-thread:*current-thread* (wal-sender-stream-token-thread token)))))))))
+  ;; exits. A parked operation cannot use it to bypass the admission fence.
+  ;; CAPTURE-CHECK runs synchronously under the lock, but its returned closure
+  ;; must survive that call for later teardown.
+  (flet ((capture-check ()
+           (let ((plan *wal-sender-shutdown-plan*)
+                 (token (wal-sender-shutdown-token-for-backend backend)))
+             (when (and token (eq sb-thread:*current-thread* (wal-sender-stream-token-thread token)))
+               (lambda ()
+                 (and (eq plan *wal-sender-shutdown-plan*)
+                      (eq :draining (wal-sender-shutdown-plan-stage plan))
+                      (not *live-operation-parked-p*)
+                      (eq backend *backend*)
+                      (eq sb-thread:*current-thread* (wal-sender-stream-token-thread token))))))))
+    (declare (dynamic-extent #'capture-check))
+    (call-with-wal-sender-state-lock #'capture-check)))
 
 (defun wal-sender-wait-shutdown-exit ()
   ;; Wait outside admission for all connections and their cleanup, then close

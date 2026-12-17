@@ -2065,7 +2065,7 @@ The second value is true when a FROM scan receives fixed row vectors."
                    (transaction-held-relation-lock-p (pg-index-relfilenode index) *backend*)
                    (transaction-held-relation-lock-p (pg-class-relfilenode table) *backend*))
         (ereport "40001" "index ~s changed during routine cascade planning" name))
-      (when (pg-index-constraint-owned-p index)
+      (when (pg-index-constraint-p index)
         (ereport "2BP01" "cannot drop index ~s because a table constraint requires it" name))
       (check-truncate-table-not-in-use table)
       (catalog-transaction-stage transaction :index name nil))))

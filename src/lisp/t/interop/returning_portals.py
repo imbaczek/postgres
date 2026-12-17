@@ -106,7 +106,29 @@ def simple_deallocate_during_extended_cycle(peers):
         assert result[0][1][0] == '26000', result
 
 
+def select_flush_boundaries(peers):
+    for peer in peers:
+        # Flush must expose the bound portal without ending the command.
+        peer.socket.sendall(parse('SELECT 7') + bind(()) + frame(b'H', b''))
+        assert peer.receive() == (b'1', b'')
+        assert peer.receive() == (b'2', b'')
+        peer.socket.sendall(execute() + frame(b'H', b''))
+        kind, body = peer.receive()
+        assert kind == b'D' and peer.data_row(body) == ['7']
+        assert peer.receive() == (b'C', b'SELECT 1\0')
+        assert cycle(peer, []) == [(b'Z', b'I')]
+
+    # A later execution error must neither lose nor repeat earlier replies.
+    result = compare(peers, [parse('SELECT 8'), bind(()), execute(),
+                             parse('SELECT 4/(3-i) FROM generate_series(1,3) AS g(i)'),
+                             bind(()), execute()], 'SELECT pipeline with partial output')
+    expect_kinds(result, [b'1', b'2', b'D', b'C', b'1', b'2', b'D', b'D', b'E', b'Z'])
+    assert [peers[0].data_row(body) for k, body in result if k == b'D'] == [['8'], ['2'], ['4']]
+    assert result[-2][1][0] == '22012'
+
+
 def select_plan_cases(peers):
+    select_flush_boundaries(peers)
     padding = "x" * 256
     for peer in peers:
         peer.query('CREATE TABLE portal_plans (id int PRIMARY KEY, grp int, v text)')

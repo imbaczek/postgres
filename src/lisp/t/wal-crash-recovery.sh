@@ -944,7 +944,7 @@ elif mode in ("final-length", "final-inflated", "final-checksum",
         start = segment * 16 * 1024 * 1024 + offset
         if (checkpoint["start"], checkpoint["end"]) != (start, start + length):
             raise SystemExit("final checkpoint does not match the control snapshot")
-    elif length not in ((32, 40) if record_type == 2 else (32,)):
+    elif length != (40 if record_type == 2 else 32):
         raise SystemExit("unexpected terminal length before corruption")
     if mode == "final-length":
         struct.pack_into("<I", data, offset + 8, 0)

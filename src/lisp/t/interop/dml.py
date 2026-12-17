@@ -26,6 +26,17 @@ SETUP = (
 )
 
 CASES = [
+    # Alternate between leaves of two unique indexes, then revisit the first
+    # key after several splits. A late conflict must undo the entire statement.
+    "CREATE TABLE dml_probe(id int PRIMARY KEY, label text UNIQUE)",
+    "INSERT INTO dml_probe VALUES " + ",".join(
+        f"({i * 193 % 512},'{i * 317 % 512:0127d}')" for i in range(512)
+    ),
+    f"INSERT INTO dml_probe VALUES (513,'new'),(514,'{0:0127d}')",
+    "SELECT count(*),sum(id) FROM dml_probe",
+    f"INSERT INTO dml_probe VALUES (513,'new'),(514,'{317:0127d}'),(515,'last') "
+    "ON CONFLICT DO NOTHING RETURNING id",
+    "SELECT id FROM dml_probe WHERE label IN ('new','last') ORDER BY id",
     "CREATE TABLE dml_adopted_index(id int)",
     "INSERT INTO dml_adopted_index VALUES(1),(2)",
     "CREATE UNIQUE INDEX dml_adopted_key ON dml_adopted_index(id)",
@@ -239,6 +250,8 @@ def check_restart(reference, native, base, socket):
                     "SELECT count(*),sum(id) FROM dml_generated",
                     "SELECT count(*) FROM dml_sink", "SELECT count(*) FROM dml_cancel",
                     "SELECT id FROM dml_adopted_index ORDER BY id",
+                    f"SELECT id FROM dml_probe WHERE label='{317:0127d}'",
+                    "SELECT id FROM dml_probe WHERE id>=513 ORDER BY id",
                     "INSERT INTO dml_adopted_index VALUES(1) ON CONFLICT ON CONSTRAINT dml_adopted_key DO NOTHING",
                     "INSERT INTO dml_adopted_index VALUES(NULL)",
                     "INSERT INTO dml_target(id) VALUES(70) ON CONFLICT(id) DO UPDATE SET v=excluded.id RETURNING id,old.v,new.v",

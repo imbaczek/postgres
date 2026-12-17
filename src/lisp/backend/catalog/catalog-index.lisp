@@ -645,7 +645,7 @@ that use the class. The text class also covers binary-compatible varchar.")
                  :referenced-columns referenced-columns
                  :unique-p unique
                  :primary-p primary
-                 :constraint-p constraint
+                 :constraint-p (or primary constraint)
                  :constraint-oid (when (or primary constraint) (allocate-oid))
                  :nulls-not-distinct-p nulls-not-distinct))
 
@@ -682,7 +682,7 @@ A concurrent build initially publishes it unready and invalid."
     (unless (string= old-name new-name)
       (let ((table (loop for table being the hash-values of (database-tables db)
                          when (= (pg-class-oid table) (pg-index-table-oid idx)) return table)))
-        (when (and (pg-index-constraint-owned-p idx) table
+        (when (and (pg-index-constraint-p idx) table
                    (find new-name (pg-class-checks table)
                          :key (lambda (check) (getf check :name)) :test #'string=))
           (ereport "42710" "constraint ~s already exists" new-name)))

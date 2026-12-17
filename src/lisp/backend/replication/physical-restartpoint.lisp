@@ -104,20 +104,17 @@
 
 (defun physical-restartpoint-scan-seeds (metadata state)
   "Return checkpoint and XID seeds from verified restartpoint metadata or base state.
-Without metadata, prefer the saved base checkpoint; older state may use its
-source checkpoint only when it does not extend beyond the base."
+The live source checkpoint can move during replay. Only the saved base
+checkpoint describes the initial scan boundary. Ordinary recovery keeps the
+manifest XID in :NEXT-XID. Pending promotion saves it in :BASE-NEXT-XID."
   (if metadata
       (let ((checkpoint (getf metadata :source-checkpoint)))
         (values checkpoint
                 (or (getf metadata :next-xid)
                     (when (and checkpoint (eql (getf metadata :lsn) (getf checkpoint :end)))
                       (getf checkpoint :next-xid)))))
-      (values (if (get-properties state '(:base-source-checkpoint))
-                  (getf state :base-source-checkpoint)
-                  (let ((checkpoint (getf state :source-checkpoint)))
-                    (when (and checkpoint (<= (getf checkpoint :end) (getf state :end)))
-                      checkpoint)))
-              (getf state :next-xid))))
+      (values (getf state :base-source-checkpoint)
+              (getf state :base-next-xid (getf state :next-xid)))))
 
 (defun physical-restartpoint-resource-seed (metadata state store start)
   "Recover the fact at START from the restartpoint, checkpoint or retained WAL.

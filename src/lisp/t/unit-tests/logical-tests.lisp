@@ -402,7 +402,7 @@
   (when changes
     (wal-append-logical-changes xid (mapcar #'logical-encode-change changes)))
   (when commit-p
-    (wal-append-record +wal-record-commit+ xid #())))
+    (wal-append-record +wal-record-commit+ xid (wal-encode-commit-timestamp 0))))
 
 (defun logical-test-append-catalog-event (database-oid ast)
   ;; Match wal-commit-catalog's event record followed by a catalog terminal.

@@ -71,6 +71,40 @@
   "An immutable catalog namespace or a namespace paired with a renamed routine."
   '(or (unsigned-byte 32) (cons (unsigned-byte 32) string)))
 
+(defun catalog-toast-definition-version (toast)
+  (when toast
+    (list (pg-toast-oid toast) (pg-toast-relfilenode toast)
+          (pg-toast-index-oid toast) (pg-toast-index-relfilenode toast))))
+
+(defun catalog-columns-match-p (columns saved)
+  (dotimes (i (length columns) (null saved))
+    (unless (and (consp saved) (column-matches-sexp-p (aref columns i) (pop saved)))
+      (return nil))))
+
+(macrolet ((define-class-version (&rest fields)
+             ;; Keep the positional snapshot and its Bind check in lockstep.
+             `(progn
+                (defun catalog-class-definition-version (table)
+                  (list ,@(mapcar #'first fields)))
+                (defun catalog-class-definition-matches-p (table saved)
+                  (and ,@(loop for (snapshot match) in fields
+                               collect `(and (consp saved)
+                                             ,(or match `(equal (pop saved) ,snapshot))))
+                       (null saved))))))
+  (define-class-version
+      ((pg-class-relfilenode table))
+      ((pg-class-definition-revision table))
+    ((pg-class-row-array-name table))
+    ((view-definition-to-sexp (pg-class-view-definition table)))
+    ((map 'list #'column-to-sexp (pg-class-columns table))
+     (catalog-columns-match-p (pg-class-columns table) (pop saved)))
+    ((copy-list (pg-class-indexes table))
+     (equal (pop saved) (pg-class-indexes table)))
+    ((catalog-expression-to-sexp (pg-class-checks table))
+     (catalog-expression-matches-sexp-p (pg-class-checks table) (pop saved)))
+    ((mapcar #'foreign-key-to-sexp (pg-class-foreign-keys table)))
+    ((catalog-toast-definition-version (pg-class-toast table)))))
+
 (defun catalog-relation-definition-version (object)
   "Snapshot structural fields that legacy DDL can change in place.
 Statistics and freeze horizons can advance without changing the definition."
@@ -80,19 +114,7 @@ Statistics and freeze horizons can advance without changing the definition."
     (pg-routine (pg-routine-generation object))
     (pg-sequence (pg-sequence-oid object))
     (pg-index (copy-tree (index-to-sexp object)))
-    (pg-class
-     (list (pg-class-relfilenode object)
-           (pg-class-definition-revision object)
-           (pg-class-row-array-name object)
-           (view-definition-to-sexp (pg-class-view-definition object))
-           (map 'list #'column-to-sexp (pg-class-columns object))
-           (copy-list (pg-class-indexes object))
-           (catalog-expression-to-sexp (pg-class-checks object))
-           (mapcar #'foreign-key-to-sexp (pg-class-foreign-keys object))
-           (let ((toast (pg-class-toast object)))
-             (when toast
-               (list (pg-toast-oid toast) (pg-toast-relfilenode toast)
-                     (pg-toast-index-oid toast) (pg-toast-index-relfilenode toast))))))))
+    (pg-class (catalog-class-definition-version object))))
 
 (defun catalog-transaction-lookup (transaction kind name &optional committed)
   "Resolve NAME against private changes, then COMMITTED or the live catalog."

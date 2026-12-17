@@ -134,7 +134,7 @@
 
 (deftest named-aggregate-arguments-do-not-raise-internal-errors
     (dolist (sql '("SELECT sum(x=>1)" "SELECT array_agg(x=>'a'::text)"))
-      (ok (equal "0A000"
+      (ok (equal "42883"
                  (promotion-sql-error-state
                   (lambda ()
                     (pg::analyze-aggregate-targets

@@ -394,18 +394,6 @@ NIL means no collatable input and zero means conflicting implicit inputs."
     (ereport "42883" "function ~a(~a) does not exist" name (typed-arg-name argument)))
   (coerce-numeric-expression-to-oid (coerce-in-constant argument :oid)))
 
-(defun sql-text-octet-length (text)
-  "Count UTF-8 bytes, using the encoder to report invalid input."
-  (or (when (stringp text)
-        (let ((end (length text)))
-          (if (<= end 4096)
-              (%string-span-utf8-size text 0 end)
-              (loop for start from 0 below end by 4096
-                    for span = (%string-span-utf8-size text start (min end (+ start 4096)))
-                    unless span return nil
-                      sum span))))
-      (length (string->bytes text))))
-
 (defun sql-lower-c (value)
   "Match formatting.c:asc_tolower for the supported C/POSIX collation."
   (map 'string (lambda (character)

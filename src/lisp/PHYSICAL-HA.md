@@ -1,7 +1,7 @@
 # Physical HA and Patroni backend work
 
 Open development audits, including cold-image/load-order correctness, are tracked
-in [TODO.md](TODO.md).
+in [open development tasks](TODO-open.md).
 
 ## Supported native formats
 
@@ -13,7 +13,7 @@ when each recorded check ran.
 | --- | --- |
 | Native WAL and physical stream | Stored records use WAL8. Native peers negotiate `pg_lisp_wal_8`. Upgrade both peers before reconnecting them. |
 | Primary WAL control and checkpoint payload | `PGWAL6` with the `timeline` namespace. A nonzero checkpoint end requires a matching `PGCKPT02` copy with the recorded start and timeline. Individual optional fields within that copy still allow unknown values. |
-| Primary WAL filenames | Server startup requires 24 hexadecimal digits followed by `.wal`, with the timeline in the first eight digits. Follow the [legacy primary cutover procedure](#legacy-primary-cutover) to qualify an existing development primary. The receive spool has its own naming contract. |
+| Primary WAL filenames | Server startup requires 24 hexadecimal digits followed by `.wal`, with the timeline in the first eight digits. The receive spool has its own naming contract. |
 | Archived WAL ancestry | Full segments use timeline-qualified `.wal` names and fork prefixes use timeline-qualified `.wal.partial` names. Restore requires the matching qualified archive proof. |
 | Replication slots | `PGSLOT4` and `PGSLOT5` are still current writer outputs. `PGSLOT6` carries provenance or explicit loss causes and `PGSLOT7` carries child ownership. |
 | Physical bootstrap source pin | `PGPHYSPIN2`. Follow pins use a separate codec. |
@@ -23,29 +23,18 @@ when each recorded check ran.
 | Standby restartpoint | `PGRPGEN2` with metadata version 4. |
 | Catalog and relation pages | Catalog images carry a cluster identity and OIDs for stored publications. B-tree pages use the current page flags for the page type. |
 
-For development data from a retired format, initialize a fresh cluster and
-restore the data logically from a server that can read the old cluster. Create
-new physical backups and standbys from the fresh source. Keep a matching
-binary and data copy for rollback. Restart the Lisp server across changes to
-the live reload gate, backend, portal, or prepared-statement layouts.
-The [format cutover inventory](TODO.md#milestone-0-producer-inventory)
-records the migration and verification for each supported format.
+Initialize a fresh cluster after a storage format change. Create new physical
+backups and standbys from that source. Catalog images now use compact readable
+output. Startup and promotion expect the writer to have assigned object IDs.
+Restart the Lisp server across changes to the live reload gate, backend,
+portal, SQL iterator, iterator registry, query row spool, or prepared-statement
+layouts. A suspended portal can keep a spool across commands.
 
 ### Legacy primary cutover
 
-1. Stop the legacy primary and save a matching binary and data copy for rollback.
-2. Start the development primary with build `b91e9f92423`, `archive_mode=off`,
-   and a private control socket. On that running server, evaluate
-   `(wal-migrate-timeline-namespace)` through its control socket and check that
-   the command succeeded.
-3. Shut the migration build down cleanly. Start the qualified-only server and
-   verify SQL access before taking a new physical backup.
-4. Replace legacy physical backups and reseed standbys from the qualified source.
-   Restore ancestry only from qualified archive artifacts with matching proofs.
-   Use a fresh base if the required qualified ancestry is unavailable.
-
-The [migration record](#timeline-qualified-native-wal-namespace) describes the
-older build's checks and crash recovery behavior.
+The [historical record](#timeline-qualified-native-wal-namespace) describes
+the checks performed with build `b91e9f92423`. The current development
+workflow starts with a fresh cluster.
 
 ## Goal closeout check
 
@@ -2907,12 +2896,11 @@ recovery floor, block size and WAL segment size. Native control stores checkpoin
 ends; the utility reports starts, as C does. Unsupported checksum and rewind
 settings are omitted. Native storage remains incompatible with C utilities.
 
-Identity, state and Unix modification time extend the existing CRC-protected
-PGWAL6 image from eight fields to eleven. Flush, checkpoint and namespace
-migration preserve them. Older images remain readable; an unknown primary
-lifecycle is reported as `unrecognized status code`, never inferred from PID
-absence. Legacy identity comes from the saved catalog. Catalog reads allow the
-supported 1 GiB generation bound rather than the unrelated 16 MiB WAL limit.
+The CRC-protected PGWAL6 image records primary identity, state and Unix
+modification time. Flush and checkpoint preserve these fields. Inspection
+requires a system identifier in WAL control or recovery control. When both
+provide an identifier for a standby, they must agree. A saved catalog alone
+cannot establish the system identifier.
 
 Startup marks a known primary `in crash recovery` before initializing storage.
 A committed child uses that state until initialization and recovery-trigger
@@ -3103,16 +3091,15 @@ Other writes default to non-row even when a backend has an XID. Future
 destructive maintenance inside DML must clear that flag or refine certification.
 Internal contributor marker 1 means tracked and marker 0 is sticky taint; tracking runs
 before cache assignment, unions retain taint, and both markers are filtered from
-serialized XIDs. Legacy dirty pages cannot be recertified as row pages.
+serialized XIDs. An untracked dirty page cannot gain certification from a
+later row write.
 
-The native WAL version remains 7. The contributor count's high bits encode 00
-unknown, 10 row, 11 tainted and 01 invalid; its low 30 bits hold the count.
-Flags before version 7 reject. Older unflagged records remain readable for broad
-redo but defer with retained readers. Older executables reject new flagged v7
-images, so the same version number does not imply mixed-checkout compatibility.
-This is native WAL and makes no C physical compatibility claim. C's standby.c
-conflict handling and heapam_xlog.c conflict-horizon-before-FPI ordering inform
-the safety boundary, not a claim of identical machinery.
+The native WAL reader accepts version 8. The high two bits of the contributor
+count encode unknown (00), row (10) or tainted (11) provenance. The reader
+rejects 01. The low 30 bits hold the count. The current writer can encode
+unknown provenance when the contributor list has no certification marker.
+These pages defer while retained readers exist. The reader fixture removes
+the row marker from a private contributor map to exercise that case.
 
 Validation passed 324 physical and 170 interop Rove tests, 1,598 legacy checks,
 and two new properties at seed 42 (200 snapshot-exclusion and 100 provenance
@@ -3584,11 +3571,7 @@ No coordination or C physical compatibility is added.
 
 ### Timeline-qualified native WAL namespace
 
-This section records migration behavior in the previous build at
-`b91e9f92423`. Use that build for migration and clean shutdown before starting
-the qualified-only server.
-
-This milestone records the original namespace migration. See
+This section records the original namespace migration at `b91e9f92423`. See
 [Supported native formats](#supported-native-formats) for current startup rules.
 
 Filename construction/parsing now centralizes C `XLogFileName`'s TLI/log/segment
@@ -4314,7 +4297,7 @@ returned success for deferred compilation-unit warnings; it now fails them while
 excluding expected SBCL redefinition notices. Empty-cache compilation is clean
 (`/tmp/pg-promotion-resume-compile-clean.log`), and an injected end-of-system
 warning is rejected (`/tmp/pg-compile-warning-check.h7HshK/output.log`). The broader
-cold-image/load-order audit remains open in [TODO.md](TODO.md).
+cold-image/load-order audit remains open in [the development backlog](TODO-open.md).
 
 Replay publishes an applied terminal after syncing
 pages/CLOG and its recovery progress, but source allocation reservation and
@@ -5230,9 +5213,9 @@ The live monitor passed in 100.87 s on the ramdisk. On fresh primaries,
 `pg_last_xact_replay_timestamp()` returned a typed NULL on both engines.
 The native standby reported the source commit time after durable replay.
 It kept the previous timestamp while receiving WAL during a replay pause.
-The timestamp belongs to the current server process. Legacy native commits
-without a timestamp yield NULL. C also tracks abort and prepared-transaction
-records. Native WAL currently records transaction times on commits.
+The timestamp belongs to the current server process. Native WAL requires
+a timestamp on every commit. C also tracks abort and prepared-transaction
+records.
 
 The correlated `pg_authid` lookup returned `(10, postgres)` with types
 `oid` and `name` on C and Lisp. The live monitor passed in 113.73 s on the

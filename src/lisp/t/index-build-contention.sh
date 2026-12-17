@@ -406,8 +406,10 @@ EOF
 echo "$restore_failure_output" | grep -Eq ';; (read )?error:' \
     && fail "catalog persistence hook restore failed"
 
-# Crash after OID reservation and btree initialization, before any index entry
-# is built. Startup recovery must discard the unpublished relation file.
+# An unrelated allocator must skip the whole reserved index range.
+run -c 'create table oid_barrier (id int)' >/dev/null
+barrier_oid=$(run -c "select oid from pg_class where relname = 'oid_barrier'")
+# Crash on a reused reservation before any index entry is built.
 crash_setup=$(control <<EOF
 (let* ((db (gethash "postgres" (catalog-databases *catalog*)))
        (table (gethash "build_gate_a" (database-tables db))))
@@ -426,6 +428,8 @@ echo "$crash_setup" | grep -Eq ';; (read )?error:' \
 CRASH_BUILDER=$!
 wait_for_file "$TMP/crash-build.ready"
 crash_relfilenode=$(cat "$TMP/crash-build.relfilenode")
+[ "$DURABLE_RELFILE" -lt "$crash_relfilenode" ] && [ "$crash_relfilenode" -lt "$barrier_oid" ] \
+    || fail "build did not consume a fresh OID from the reserved range"
 [ -e "$TMP/data/base/$crash_relfilenode" ] \
     || fail "detached index relation file was not created before the crash"
 kill -KILL "$SRV" 2>/dev/null || true
@@ -462,5 +466,9 @@ run -c 'select id from build_failure_b where category = 3 order by id' \
     || fail "durable index query failed after restart"
 cmp -s "$TMP/durable-expected.out" "$TMP/recovered-durable-query.out" \
     || fail "durable index recovery returned incorrect results"
+run -c 'create index restarted_idx on oid_barrier (id)' >/dev/null
+restart_oid=$(run -c "select oid from pg_class where relname = 'restarted_idx'")
+[ "$restart_oid" -gt "$barrier_oid" ] \
+    || fail "restart reused an OID from the old reservation"
 
 echo "index-build-contention: PASS"

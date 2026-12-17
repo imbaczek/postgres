@@ -717,7 +717,7 @@ An explicitly disabled autovacuum option is represented by NIL."
 (defun catalog-table-definition-sql (table &optional database)
   (let* ((checks (sort (copy-list (pg-class-checks table)) #'string< :key (lambda (check) (getf check :name))))
          (constraints (mapcar (lambda (index) (catalog-table-constraint-sql index table))
-                              (sort (remove-if-not #'pg-index-constraint-owned-p (table-indexes table database))
+                              (sort (remove-if-not #'pg-index-constraint-p (table-indexes table database))
                                     #'string< :key #'pg-index-name)))
          (name (catalog-sql-quote-ident (pg-class-name table)))
          (definitions (append (loop for column across (pg-class-columns table)
@@ -867,7 +867,7 @@ user-defined routines, which the logical bootstrap cannot restore."
                                                 #'string<
                                                 :key #'pg-index-name)
                              when (and (pg-index-logical-visible-p index)
-                                       (not (pg-index-constraint-owned-p index)))
+                                       (not (pg-index-constraint-p index)))
                                collect
                              ;; pg_index.indrelid records index ownership;
                              ;; preserve that relation before schema filtering.

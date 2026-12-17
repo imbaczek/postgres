@@ -2,13 +2,23 @@
 
 (in-package #:pg)
 
+(defun relation-access-set (nodes)
+  "Borrow distinct lists up to the size of one indexed table with TOAST.
+Registration copies before waiting. REMOVE-DUPLICATES handles overlaps
+and larger requests without mutating a prepared statement's reader set."
+  (if (or (cddddr nodes)
+          (loop for (node . rest) on nodes thereis (member node rest :test #'=)))
+      (remove-duplicates nodes :test #'=)
+      nodes))
+
 (defmacro with-registered-relation-access
     ((relfilenodes xid mode) relation-expression validation-form &body body)
   "Register relation users before validating catalog state under *WRITE-LOCK*.
 
 MODE is the literal :READ or :WRITE.  Readers register the complete set
 atomically and use the reader identity helper, which preserves an existing
-virtual ID across a role change.  Writers must register exactly one relation."
+virtual ID across a role change.  Writers must register exactly one relation.
+Treat RELFILENODES as read-only because it may alias the input list."
   (let* ((captured-relfilenodes (gensym "CAPTURED-RELFILENODES-"))
          (register-form
            (ecase mode
@@ -21,7 +31,7 @@ virtual ID across a role change.  Writers must register exactly one relation."
                  (register-relation-writer
                   (first ,captured-relfilenodes) ,xid))))))
     `(let* ((,captured-relfilenodes
-              (remove-duplicates (copy-list ,relation-expression) :test #'=))
+              (relation-access-set ,relation-expression))
             (,relfilenodes ,captured-relfilenodes)
             (,xid ,(if (eq mode :read)
                        '(get-current-reader-xid)
@@ -48,9 +58,33 @@ MODE is the literal :READ or :WRITE. Registration remains until the XID ends."
            ,@body)))))
 
 (defun select-index-current-p (table idx)
+  "Check membership and descriptor identity for one planned index.
+A catalog transaction can stage an index outside the table's OID list.
+Otherwise probe the exact catalog key used by PUBLISH-INDEX*."
   (and (pg-index-valid-p idx)
        (= (pg-index-table-oid idx) (pg-class-oid table))
-       (member idx (table-indexes table) :test #'eq)))
+       (if (backend-catalog-transaction *backend*)
+           (member idx (table-indexes table) :test #'eq)
+           (and (eq idx (gethash (pg-index-name idx) (database-indexes (current-database))))
+                (member (pg-index-oid idx) (pg-class-indexes table) :test #'eql)))))
+
+(defun select-reader-index (spec)
+  (let ((path (getf spec :path)))
+    (when (eq (select-scan-path-kind path) :index-scan)
+      (select-scan-path-index path))))
+
+(defun select-relation-reader-nodes (spec)
+  "Return the reader relfilenodes, TOAST descriptor and TOAST relfilenodes.
+Capture all three before registration without modifying the shared SPEC."
+  (let* ((table (getf spec :table))
+         (toast (pg-class-toast table))
+         (toast-nodes (when toast
+                        (list (pg-toast-relfilenode toast)
+                              (pg-toast-index-relfilenode toast))))
+         (index (select-reader-index spec)))
+    (values (cons (pg-class-relfilenode table)
+                  (append toast-nodes (when index (list (pg-index-relfilenode index)))))
+            toast toast-nodes)))
 
 (defun select-relation-reader-relfilenodes (relations)
   "Capture TOAST identities in RELATIONS and return reader relfilenodes.
@@ -59,23 +93,40 @@ its selected scan index.  The captured TOAST identities are revalidated after
 reader registration."
   (mapcan (lambda (spec)
             (unless (getf spec :virtual-p)
-              (let* ((table (getf spec :table))
-                     (toast (pg-class-toast table))
-                     (toast-nodes (when toast
-                                    (list (pg-toast-relfilenode toast)
-                                          (pg-toast-index-relfilenode toast))))
-                     (path (getf spec :path))
-                     (index (and (eq (select-scan-path-kind path) :index-scan)
-                                 (select-scan-path-index path))))
-                (unless (loop for key in spec by #'cddr thereis (eq key :registered-toast))
-                  (nconc spec (list :registered-toast nil
-                                    :registered-toast-nodes nil)))
-                (setf (getf spec :registered-toast) toast
-                      (getf spec :registered-toast-nodes) toast-nodes)
-                (append (list (pg-class-relfilenode table))
-                        toast-nodes
-                        (when index (list (pg-index-relfilenode index)))))))
+              (multiple-value-bind (nodes toast toast-nodes) (select-relation-reader-nodes spec)
+                ;; Missing fields already mean there was no TOAST storage.
+                ;; Refresh a previously captured pair even after a drop.
+                (cond ((get-properties spec '(:registered-toast))
+                       (setf (getf spec :registered-toast) toast
+                             (getf spec :registered-toast-nodes) toast-nodes))
+                      (toast
+                       (nconc spec (list :registered-toast toast
+                                         :registered-toast-nodes toast-nodes))))
+                nodes)))
           relations))
+
+(defun select-toast-storage-current-p (table captured-toast nodes)
+  "Compare the captured TOAST identity and both files without building a fresh list."
+  (let ((toast (pg-class-toast table)))
+    (and (eq toast captured-toast)
+         (if toast
+             (and (eql (pg-toast-relfilenode toast) (first nodes))
+                  (eql (pg-toast-index-relfilenode toast) (second nodes))
+                  (null (cddr nodes)))
+             (null nodes)))))
+
+(defun revalidate-select-relation (spec captured-toast toast-nodes)
+  "Revalidate a physical reader under the catalog write lock.
+Signal an error for a changed table, columns or TOAST identity. Return NIL
+for a stale index so only a private description is downgraded to a sequential scan."
+  (let* ((table (getf spec :table))
+         (index (select-reader-index spec)))
+    (ensure-current-table table)
+    (unless (select-toast-storage-current-p table captured-toast toast-nodes)
+      (ereport "0A000" "TOAST storage changed during query planning"))
+    (unless (eq (getf spec :columns) (pg-class-columns table))
+      (ereport "0A000" "table definition changed during query planning"))
+    (or (null index) (select-index-current-p table index))))
 
 (defun revalidate-select-relations (relations)
   "Revalidate registered RELATIONS under the caller's write lock.
@@ -89,23 +140,10 @@ Replace stale index paths in the copied relation specifications with SeqScans."
                  (not (eq table (lookup-table-by-name (pg-class-name table)))))
         (ereport "42P01" "view \"~a\" changed during query planning" (pg-class-name table))))
     (unless (getf spec :virtual-p)
-      (let* ((table (getf spec :table))
-             (path (getf spec :path))
-             (index (and (eq (select-scan-path-kind path) :index-scan)
-                         (select-scan-path-index path))))
-        (ensure-current-table table)
-        (let ((toast (pg-class-toast table)))
-          (unless (and (eq toast (getf spec :registered-toast))
-                       (equal (when toast
-                                (list (pg-toast-relfilenode toast)
-                                      (pg-toast-index-relfilenode toast)))
-                              (getf spec :registered-toast-nodes)))
-            (ereport "0A000" "TOAST storage changed during query planning")))
-        (unless (eq (getf spec :columns) (pg-class-columns table))
-          (ereport "0A000" "table definition changed during query planning"))
-        (when (and index (not (select-index-current-p table index)))
-          ;; The old index reader remains registered until transaction end.
-          (setf (getf spec :path) (make-select-scan-path :kind :seq-scan)))))))
+      (unless (revalidate-select-relation spec (getf spec :registered-toast)
+                                          (getf spec :registered-toast-nodes))
+        ;; The old index reader remains registered until transaction end.
+        (setf (getf spec :path) (make-select-scan-path :kind :seq-scan))))))
 
 (defmacro with-registered-select-relations ((registered-relations relations)
                                             &body body)

@@ -127,7 +127,7 @@
   (test-simple-query-terminal-statement-drain)
   (test-cancel-query-waiting-for-live-operation-admission)
   (test-late-cancel-is-cleared-at-query-end)
-  (test-query-token-cleans-up-after-publication-error)
+  (test-query-generation-cleans-up-after-publication-error)
   (test-idle-backend-teardown-enters-captured-cleanup)
   (test-shutdown-cleanup-respects-reload-admission)
   (test-pre-admitted-idle-backend-can-drain-after-starting-transaction)

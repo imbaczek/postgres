@@ -10,8 +10,7 @@
 
 (defun stored-routine-candidates (name schema arity &optional procedure-call-p)
   "Collect signature-visible stored overloads that admit ARITY arguments."
-  (when (and *catalog* *backend*
-             (not (eq *persistent-expression-context* :legacy-routine-default)))
+  (when (and *catalog* *backend*)
     (let ((schemas (if schema (list schema) (effective-sql-search-path)))
           (validating-signature (when *validating-sql-routine*
                                   (pg-routine-signature *validating-sql-routine*)))
@@ -101,12 +100,10 @@
                    (sql-implicit-coercion-p (expr-type argument) type))))
 
 (defun analyze-routine-argument-default (default)
-  "Read a bound default, with a fallback for catalogs written before binding."
-  (if (eq (first default) :bound-default)
-      (second default)
-      ;; Catalogs written before binding admitted only native calls in defaults.
-      (let ((*persistent-expression-context* :legacy-routine-default))
-        (analyze-expr default nil))))
+  "Stored defaults are bound at definition. Native metadata also uses literals."
+  (ecase (first default)
+    (:bound-default (second default))
+    ((:const :bool) (analyze-expr default nil))))
 
 (defun check-named-variadic-slot (name layout variadic arguments argument-names procedure-p)
   "Check the selected candidate, since a slot mismatch cannot expose a losing overload."
@@ -1233,7 +1230,8 @@ The mapping also projects positional calls that omit trailing defaults."
                             (backend-portal-routine-catalog *backend*))))
 
 (defun prepared-routine-bindings-current-p (bindings)
-  "An unchanged catalog descriptor retains its binding across overload additions."
+  "Check the saved search path, routines, regclass literals and relations.
+An unchanged catalog descriptor retains its binding across overload additions."
   (and bindings
        (equal (prepared-routine-bindings-search-path bindings) (effective-sql-search-path))
        (let ((calls (prepared-routine-bindings-calls bindings)))
@@ -1255,8 +1253,7 @@ The mapping also projects positional calls that omit trailing defaults."
                                    (find-table-by-oid reference)
                                    (lookup-sql-relation reference))
                    always (and (eq table (car observation))
-                               (equal (cdr observation)
-                                      (catalog-relation-definition-version table))))))))
+                               (catalog-class-definition-matches-p table (cdr observation))))))))
 
 (defun refresh-prepared-routine-bindings ()
   "Revalidate saved selections under the same catalog lock as query analysis."
@@ -1300,7 +1297,7 @@ The mapping also projects positional calls that omit trailing defaults."
           (t (cons :native-scalar signature)))))
 
 (defun native-scalar-binding-name (binding raw-name)
-  "Read the canonical name from an alias binding or an older call's syntax."
+  "Read the canonical name from an alias binding or the original call's syntax."
   (if (stringp (second binding)) (second binding) raw-name))
 
 (defun native-scalar-binding-signature (binding)
@@ -1667,15 +1664,7 @@ A rename can put fixed and variadic signatures from different families under one
           result))))
 
 (defun view-call-site-binding (expr)
-  "Read the saved callable identity, with native binding for older views."
-  (or (getf (cdddr expr) :view-routine-binding)
-      (when (and (eq *persistent-expression-context* :view)
-                 (null *view-routine-bindings*))
-        :native)))
-
-(defun record-view-call-site-binding (expr identity)
-  (when (and *view-routine-bindings* (null (view-call-site-binding expr)))
-    (setf (gethash expr *view-routine-bindings*) identity)))
+  (getf (cdddr expr) :view-routine-binding))
 
 (defun pack-raw-view-variadic-tail (operands fixed-count array-type)
   "Keep a saved positional tail as one explicitly typed array operand."
@@ -1701,6 +1690,14 @@ A rename can put fixed and variadic signatures from different families under one
                ;; the same OID. Keep the saved array as one operand.
                (setf (gethash expr *view-routine-array-tails*) :explicit)))))))
 
+(defun record-view-call-site-binding (expr identity &optional properties)
+  "Keep a scalar winner's argument packing with its identity, including when
+a stored scalar wins overload resolution against an aggregate. A replacement
+can change VARIADIC without changing the routine's OID or argument types."
+  (when (and *view-routine-bindings* (null (view-call-site-binding expr)))
+    (when properties (record-view-routine-array-tail expr properties))
+    (setf (gethash expr *view-routine-bindings*) identity)))
+
 (defun effective-view-scalar-binding (expr saved)
   "Use the view's OID, retaining any bootstrap binding admitted by this prepared SELECT."
   (let* ((routine (when (and (consp saved) (integerp (car saved)))
@@ -1719,51 +1716,6 @@ A rename can put fixed and variadic signatures from different families under one
         routine
         saved)))
 
-(defun legacy-view-variadic-operands (expr binding replacement)
-  "Restore omitted packing in saved calls bound to an original native variadic signature."
-  (when (and (native-scalar-call-binding-p binding)
-             (not (pg-routine-variadic-element-type replacement))
-             (not (getf (cdddr expr) :variadic))
-             (not (find :named-arg (third expr) :key #'first)))
-    (let* ((signature (native-scalar-binding-signature binding))
-           (entry (native-procedure-entry (native-scalar-binding-name binding (second expr))
-                                          signature))
-           (oid (third entry))
-           (native (when oid (sql-native-procedure-by-oid oid))))
-      (when (and native (scalar-builtin-catalog-variadic-element-type native)
-                 (>= (length (third expr)) (length signature)))
-        (pack-raw-view-variadic-tail (third expr) (1- (length signature))
-                                     (car (last signature)))))))
-
-(defun legacy-stored-view-variadic-call (expr binding replacement scope)
-  "Recover array binding from the shape of an older stored-routine view call."
-  (when (and (consp binding) (integerp (car binding))
-             (not (getf (cdddr expr) :variadic))
-             (not (find :named-arg (third expr) :key #'first)))
-    (let* ((operands (third expr))
-           (types (pg-routine-argument-types replacement))
-           (array-type (car (last types)))
-           (element-type (and array-type (sql-array-element-type array-type)))
-           (arity (length operands))
-           (formal-count (length types))
-           (variadic-p (pg-routine-variadic-element-type replacement)))
-      (when (and element-type (>= arity formal-count))
-        (let ((source-type
-                (when (= arity formal-count)
-                  (let ((input (analyze-expr (car (last operands)) scope)))
-                    (unless (in-unknown-constant-p input) (expr-type input))))))
-          (cond ((and variadic-p source-type
-                      (not (sql-implicit-coercion-p source-type element-type))
-                      (sql-implicit-coercion-p source-type array-type))
-                 (values operands t))
-                ((and (not variadic-p)
-                      (or (> arity formal-count)
-                          (and source-type
-                               (sql-implicit-coercion-p source-type element-type)
-                               (not (sql-implicit-coercion-p source-type array-type)))))
-                 (values (pack-raw-view-variadic-tail operands (1- formal-count) array-type)
-                         nil))))))))
-
 (defun analyze-scalar-call-site (expr table &optional lookup-arguments)
   "Analyze a bound view call or select and record an ordinary call's identity."
   (let* ((options (cdddr expr))
@@ -1773,13 +1725,8 @@ A rename can put fixed and variadic signatures from different families under one
            (cond
              ((pg-routine-p selected)
               (record-prepared-routine-selection expr selected)
-              (multiple-value-bind (operands explicit-p)
-                  (legacy-stored-view-variadic-call expr binding selected table)
-                (analyze-stored-routine-call (pg-routine-name selected)
-                                             (or operands (legacy-view-variadic-operands expr binding selected)
-                                                 (third expr))
-                                             table (list selected)
-                                             (if explicit-p (list* :variadic t options) options))))
+              (analyze-stored-routine-call (pg-routine-name selected) (third expr)
+                                           table (list selected) options))
              ((native-call-binding-p selected)
               (record-prepared-routine-selection expr selected)
               (analyze-function-expression expr table selected lookup-arguments))
@@ -1797,10 +1744,10 @@ A rename can put fixed and variadic signatures from different families under one
       (let* ((properties (when (member (first result) '(:func :set-func :single-record))
                            (cdddr result)))
              (oid (getf properties :routine-oid)))
-        (record-view-routine-array-tail expr properties)
         (record-view-call-site-binding
          expr (if oid (cons oid (getf properties :routine-signature))
-                  (analyzed-native-call-binding expr result properties)))))
+                  (analyzed-native-call-binding expr result properties))
+         properties)))
     result))
 
 (defun expression-contains-column-p (form)

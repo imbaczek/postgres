@@ -79,9 +79,6 @@ does not park admission or authorize replay.")
 (defvar *transaction-exported-snapshots* (make-hash-table :test #'equal)
   "Transaction-owned export tokens, protected by *EXPORTED-LOGICAL-SNAPSHOT-LOCK*.")
 
-(defvar *transaction-exported-snapshot-owners* (make-hash-table :test #'eq)
-  "Export states by backend, protected by *EXPORTED-LOGICAL-SNAPSHOT-LOCK*.")
-
 (defvar *expired-exported-logical-snapshots* (make-hash-table :test #'equal))
 
 (defvar *exported-logical-snapshot-counter* 0)
@@ -94,6 +91,10 @@ does not park admission or authorize replay.")
 (defvar *active-snapshot-set* (make-hash-table :test #'eq))
 (defvar *snapshot-cv* (sb-thread:make-waitqueue :name "pg snapshot waitqueue"))
 (defvar *snapshot-cv-mutex* (sb-thread:make-mutex :name "pg snapshot cv mutex"))
+(defvar *snapshot-drain-requested-p* nil
+  "Under *SNAPSHOT-COUNT-LOCK*, a waiter requested the next drain notification.
+A single broadcast covers every waiter. A cancelled wait can leave one
+unnecessary broadcast at the next drain.")
 (defvar *wal-test-after-snapshot-release-mark-hook* nil)
 
 (defvar *logical-test-after-export-cleanup-claim-hook* nil)
@@ -237,7 +238,8 @@ reusable token also checks a generation before delayed cleanup."
                   (setf pinned (snapshot-registration-wal-retention-lsn registration))
                   (when (remhash (snapshot-registration-snapshot registration)
                                  *active-snapshot-set*)
-                    (setf notify-empty-p (zerop (decf *active-snapshots*))))
+                    (when (zerop (decf *active-snapshots*))
+                      (setf notify-empty-p (shiftf *snapshot-drain-requested-p* nil))))
                   (setf (snapshot-registration-snapshot registration) nil
                         (snapshot-registration-active-p registration) nil
                         (snapshot-registration-releasing-p registration) t
@@ -257,7 +259,8 @@ reusable token also checks a generation before delayed cleanup."
              (when release-pending
                (finish-snapshot-registration-release
                 registration generation pinned)))
-        ;; The wait queue is only for a completely drained active set.
+        ;; Drop the count lock before taking the queue mutex. A waiter
+        ;; holds the queue mutex while checking the count and requesting a wakeup.
         (when notify-empty-p
           (sb-thread:with-mutex (*snapshot-cv-mutex*)
             (sb-thread:condition-broadcast *snapshot-cv*))))))

@@ -17,6 +17,7 @@ WRITER=
 test_debug_setup index-lock-contention "$PORT" "$TMP" "$LOG"
 
 cleanup() {
+    exec 3>&- 4>&-
     i=1
     while [ "$i" -le "$SCANS" ]; do
         : > "$TMP/search-$i.release"
@@ -107,12 +108,12 @@ plan=$(run -c 'explain select id from large_duplicate_scan where category = 10')
 plan_contains_indented_node "$plan" "Index Scan using large_duplicate_scan_category_idx on large_duplicate_scan" \
     || fail "large equality lookup is not an IndexScan: $plan"
 
-# Pause the executor's index cursor after it acquires the relation read lease.
+# Both grouped and standalone cursors acquire this relation read lease.
 # An unrelated INSERT must commit before the cursor is released.
 install_output=$(control <<EOF
 (defvar *contention-target-index* nil)
 (defvar *contention-target-writer-heap* nil)
-(defvar *contention-original-btree-cursor* nil)
+(defvar *contention-original-read-lease* nil)
 (defvar *contention-original-register-writer* nil)
 (defvar *contention-original-commit-transaction* nil)
 (defvar *contention-original-exec-select* nil)
@@ -128,23 +129,22 @@ install_output=$(control <<EOF
   (unless (and index table) (error "contention test catalog entries are missing"))
   (setf *contention-target-index* (pg-index-relfilenode index)
         *contention-target-writer-heap* (pg-class-relfilenode table)))
-(setf *contention-original-btree-cursor*
-        (symbol-function 'call-with-btree-equal-cursor)
+(setf *contention-original-read-lease*
+        (symbol-function 'call-with-btree-relation-read-lease)
       *contention-original-register-writer* (symbol-function 'register-relation-writer)
       *contention-original-commit-transaction* (symbol-function 'commit-transaction)
       *contention-original-exec-select* (symbol-function 'exec-select))
-(setf (symbol-function 'call-with-btree-equal-cursor)
-      (lambda (relfilenode key callback)
+(setf (symbol-function 'call-with-btree-relation-read-lease)
+      (lambda (relfilenode callback)
         (if (or (/= relfilenode *contention-target-index*)
                 *contention-active-search*)
-            (funcall *contention-original-btree-cursor*
-                     relfilenode key callback)
+            (funcall *contention-original-read-lease* relfilenode callback)
             (let ((n nil)
                   (start nil))
               (multiple-value-prog1
-                  (funcall *contention-original-btree-cursor*
-                           relfilenode key
-                           (lambda (cursor lease)
+                  (funcall *contention-original-read-lease*
+                           relfilenode
+                           (lambda (lease)
                              (unless n
                                (setf n (incf *contention-search-count*)
                                      start (get-internal-real-time)
@@ -159,7 +159,7 @@ install_output=$(control <<EOF
                                        do (sleep 0.01))
                                  (unless (probe-file release)
                                    (error "contention search gate timed out"))))
-                             (funcall callback cursor lease)))
+                             (funcall callback lease)))
                 (when n
                   (let ((elapsed
                           (/ (* 1000.0 (- (get-internal-real-time) start))
@@ -210,7 +210,7 @@ mkfifo "$TMP/reader.sql" "$TMP/writer.sql"
 run < "$TMP/reader.sql" > "$TMP/reader.out" 2>&1 &
 SCANNER=$!
 exec 4> "$TMP/reader.sql"
-run < "$TMP/writer.sql" > "$TMP/writer.out" 2>&1 &
+run 4>&- < "$TMP/writer.sql" > "$TMP/writer.out" 2>&1 &
 WRITER=$!
 exec 3> "$TMP/writer.sql"
 printf '\\echo writer-session-ready\n' >&3
@@ -250,8 +250,8 @@ written_rows=$(run -c 'select id from unrelated_writes' | wc -l | tr -d '[:space
     || fail "some unrelated INSERTs were lost"
 
 restore_output=$(control <<'EOF'
-(setf (symbol-function 'call-with-btree-equal-cursor)
-      *contention-original-btree-cursor*
+(setf (symbol-function 'call-with-btree-relation-read-lease)
+      *contention-original-read-lease*
       (symbol-function 'register-relation-writer) *contention-original-register-writer*
       (symbol-function 'commit-transaction) *contention-original-commit-transaction*
       (symbol-function 'exec-select) *contention-original-exec-select*)
@@ -261,5 +261,5 @@ EOF
 echo "$restore_output" | grep -Eq ';; (read )?error:' \
     && fail "contention instrumentation restore failed"
 
-printf 'index-lock-contention: %d synchronized duplicate-key scans over %d rows; B-tree search %s; unrelated INSERT commit completion from search start %s\n' \
+printf 'index-lock-contention: %d synchronized duplicate-key scans over %d rows; gated read lease %s; unrelated INSERT commit completion from lease acquisition %s\n' \
     "$SCANS" "$ROWS" "$search_stats" "$insert_stats"

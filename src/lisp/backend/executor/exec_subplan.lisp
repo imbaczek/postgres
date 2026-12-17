@@ -99,7 +99,7 @@
   "Return the dependency owner's cache, additionally scoped by worktable generation."
   (when (member (sql-subplan-kind descriptor) '(:scalar :exists :array :multi-assignment))
     (let* ((depths (sql-subplan-depths descriptor))
-           (owner (cond ((null depths) *subquery-result-cache*)
+           (owner (cond ((null depths) (query-subquery-cache))
                         ((member 1 depths) nil)
                         (t (cdr (nth (- (first depths) 2) *subquery-outer-frames*)))))
            (generation (prepared-query-worktable-cache (sql-subplan-prepared descriptor))))

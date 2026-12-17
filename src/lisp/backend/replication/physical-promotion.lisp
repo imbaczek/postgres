@@ -382,15 +382,12 @@ observed XID and FPW facts; a later complete terminal must be replayed first."
 (declaim (ftype function physical-promotion-publish-retained-intent))
 
 (defun physical-promotion-frozen-resource-fact (control metadata)
-  "Check the frozen pending fact against its selected restartpoint generation.
-Older pending control may lack the fact; then the selected generation supplies it."
-  (let ((frozen (getf control :resource-fact))
-        (source (getf metadata :source-resource-fact)))
-    (unless (and (or (null frozen) (wal-resource-fact-valid-p frozen))
-                 (or (null source) (wal-resource-fact-valid-p source))
-                 (or (null frozen) (equal frozen source)))
+  "Require pending control and its selected generation to agree on resource limits."
+  (let ((frozen (getf control :resource-fact)))
+    (unless (and (equal frozen (getf metadata :source-resource-fact))
+                 (or (null frozen) (wal-resource-fact-valid-p frozen)))
       (error "pending promotion resource fact differs from its selected generation"))
-    (copy-tree (or frozen source))))
+    (copy-tree frozen)))
 
 (defun physical-promotion-logical-source-rows (entries)
   (declare (notinline logical-slot-startup-entry-slot logical-slot-startup-entry-bytes))

@@ -147,12 +147,15 @@ Record the current maps and WAL identity while the caller holds *WAL-LOCK*."
   (call-with-wal-spool-owner
    (wal-page-publication-spool owner)
    (lambda () (logical-spool-seal (wal-page-publication-spool owner))))
-  (let* ((size (when (eq kind :maintenance)
-                 (min 512 (hash-table-count *wal-page-cache*))))
-         (replacement-pages (if size (pg::make-wal-maintenance-page-map size)
-                                (make-hash-table :test #'equal)))
-         (replacement-contributors (if size (pg::make-wal-maintenance-page-map size)
-                                       (make-hash-table :test #'equal))))
+  ;; Successive loads often touch slightly different numbers of pages.
+  ;; Leave room for one more transaction record without sizing to a past peak.
+  (let* ((count (hash-table-count *wal-page-cache*))
+         (size (min 512 (if (and (eq kind :transaction)
+                                 (>= count pg::+wal-transaction-images-per-record+))
+                            (+ count pg::+wal-transaction-images-per-record+)
+                            count)))
+         (replacement-pages (pg::make-wal-page-map size))
+         (replacement-contributors (pg::make-wal-page-map size)))
     (setf (wal-page-publication-pages owner) *wal-page-cache*
           (wal-page-publication-contributors owner) *wal-page-cache-xids*
           (wal-page-publication-resets owner) resets
@@ -222,6 +225,7 @@ This may be called again after materialization while page retirement is pending.
   "Complete CLOG and apply a durable owner, then retire its spool and references.
 Only the FIFO head can retire, and it is removed last. Failure leaves debt for
 fail-stop handling."
+  (declare (notinline pg::logical-spool-events))
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (sb-sys:without-interrupts
     (wal-check-healthy)
@@ -238,24 +242,36 @@ fail-stop handling."
              (split-p (wal-page-publication-split-p owner))
              (source (wal-page-publication-receipt-source owner))
              (pages (wal-page-publication-pages owner))
-             (cache-pages (when (and (eq :transaction (wal-page-publication-kind owner))
-                                     (not split-p) (null source)
+             (transaction-p (eq :transaction (wal-page-publication-kind owner)))
+             (cache-pages (when (and transaction-p
+                                     (null source)
                                      (null (wal-page-publication-resets owner))
                                      (plusp (hash-table-count pages))
                                      (smgr-clean-room-p (hash-table-count pages) *wal-storage-incarnation*))
                             pages)))
         (wal-primary-apply-page-spool spool :split-p split-p
                                             :fault-on-first-write fault-on-first-write
-                                            :receipt-source source :cache-pages cache-pages))
+                                            :receipt-source source :cache-pages cache-pages
+                                            :transaction-p transaction-p))
       (setf (wal-page-publication-state owner) :applied))
-    (when (eq :applied (wal-page-publication-state owner))
-      (wal-close-primary-page-spool (wal-page-publication-spool owner))
-      (setf (wal-page-publication-state owner) :retiring))
-    (maphash (lambda (key reference)
-               (wal-dirty-release-reference reference)
-               (remhash key (wal-page-publication-pages owner))
-               (remhash key (wal-page-publication-contributors owner)))
-             (wal-page-publication-pages owner))
+    (let ((buffers (when (eq :transaction (wal-page-publication-kind owner))
+                     (pg::wal-transaction-buffers-under-lock))))
+      (when (eq :applied (wal-page-publication-state owner))
+        (let* ((spool (wal-page-publication-spool owner))
+               (events (when buffers (pg::logical-spool-events spool))))
+          (wal-close-primary-page-spool spool)
+          (setf (wal-page-publication-state owner) :retiring)
+          (when events
+            (pg::wal-recycle-page-events (pg::wal-transaction-buffers-events buffers)
+                                         events :transaction-p t))))
+      (let ((pg::*wal-dirty-page-recycle-pool*
+              (or pg::*wal-dirty-page-recycle-pool*
+                  (when buffers (pg::wal-transaction-buffers-pages buffers)))))
+        (maphash (lambda (key reference)
+                   (wal-dirty-release-reference reference)
+                   (remhash key (wal-page-publication-pages owner))
+                   (remhash key (wal-page-publication-contributors owner)))
+                 (wal-page-publication-pages owner))))
     (wal-dirty-close-empty-store)
     (let ((next (wal-page-publication-next owner)))
       (setf (wal-page-publication-state owner) :released

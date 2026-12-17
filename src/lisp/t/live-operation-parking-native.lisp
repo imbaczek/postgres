@@ -25,7 +25,7 @@ an extensionless destination."
         (retained (backend-transaction-snapshot *backend*))
         (backend *backend*)
         (virtual (backend-virtual-reader-xid *backend*))
-        (query-token (gethash *backend* *live-operation-backend-query-tokens*))
+        (generation (backend-active-query-generation *backend*))
         (runtime (list *catalog* *clog-stream* *relation-streams*)))
     (setf *parking-native-captured* (list backend retained virtual))
     (call-with-live-operation-parked
@@ -37,7 +37,7 @@ an extensionless destination."
     (assert (eq snapshot *current-snapshot*))
     (assert (eq retained (backend-transaction-snapshot backend)))
     (assert (eql virtual (backend-virtual-reader-xid backend)))
-    (assert (eq query-token (gethash backend *live-operation-backend-query-tokens*)))
+    (assert (and generation (eql generation (backend-active-query-generation backend))))
     (assert (every #'eq runtime (list *catalog* *clog-stream* *relation-streams*)))
     (assert (eq *parking-native-wrapper* (symbol-function 'sql-setting-value)))
     (assert (eq :active (live-operation-token-state *live-operation-current-token*)))

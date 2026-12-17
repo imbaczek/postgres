@@ -334,11 +334,12 @@
                  "logical chunk progress permits aggregate bytes above the per-event cap")
         (let ((state (make-logical-reader-state :database-oid 7 :batch-open-p t
                                                 :next-chunk 0))
-              (commit (make-wal-record :type +wal-record-commit+ :xid 88 :end 100)))
+              (commit (make-wal-record :type +wal-record-commit+ :xid 88 :end 100
+                                       :payload (wal-encode-commit-timestamp 0))))
           (wal-logical-reader-add-chunk state first-chunk)
           (rove:ok (handler-case
                        (progn (wal-logical-reader-finish-batch state commit) nil)
-                     (error () t))
+                     (error (condition) (search "chunks do not match" (princ-to-string condition))))
                    "logical commit terminals require every declared chunk")))))
 
 (rove:deftest test-logical-copy-chunk-limit-override

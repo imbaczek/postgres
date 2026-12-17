@@ -14,7 +14,7 @@
       (setf idx (refresh-index-ddl-target index-name idx))
       (unless (pg-index-valid-p idx)
         (ereport "55000" "index \"~a\" is not valid" index-name))
-      (when (pg-index-constraint-owned-p idx)
+      (when (pg-index-constraint-p idx)
         (ereport "55000"
                  "index \"~a\" is already associated with a constraint"
                  index-name))
@@ -76,7 +76,7 @@
              (belongs-to-table
                (and idx
                     (= (pg-index-table-oid idx) (pg-class-oid table))
-                    (pg-index-constraint-owned-p idx))))
+                    (pg-index-constraint-p idx))))
         (unless (eq original idx)
           (ereport "55000" "constraint \"~a\" changed while waiting for lock"
                    name))
@@ -146,7 +146,7 @@
              (old-constraint
                (and old-idx
                     (= (pg-index-table-oid old-idx) (pg-class-oid table))
-                    (pg-index-constraint-owned-p old-idx)
+                    (pg-index-constraint-p old-idx)
                     old-idx))
              (new-idx (gethash index-name (database-indexes db)))
              (new-name (or (getf add-action :constraint-name)
@@ -168,7 +168,7 @@
                    index-name (pg-class-name table)))
         (unless (pg-index-unique-p new-idx)
           (ereport "42809" "\"~a\" is not a unique index" index-name))
-        (when (pg-index-constraint-owned-p new-idx)
+        (when (pg-index-constraint-p new-idx)
           (ereport "55000"
                    "index \"~a\" is already associated with a constraint"
                    index-name))

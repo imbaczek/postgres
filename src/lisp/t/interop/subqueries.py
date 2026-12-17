@@ -95,6 +95,13 @@ CASES = (
     "SELECT CASE WHEN false THEN (SELECT 1 UNION ALL SELECT 2) ELSE 7 END",
     "SELECT (SELECT nextval('subq_seq')) FROM subq_outer ORDER BY id",
     "SELECT (SELECT nextval('subq_seq')+o.id) FROM subq_outer o ORDER BY id",
+    # The first use of the independent initplan is inside a correlated child.
+    "SELECT setval('subq_seq',1,false)",
+    "SELECT (SELECT d.x * 10 + (SELECT nextval('subq_seq'))) FROM (SELECT 1 AS x UNION ALL SELECT 2) d ORDER BY d.x",
+    "SELECT currval('subq_seq')",
+    "SELECT setval('subq_seq',11,false)",
+    "UPDATE subq_outer SET id=id WHERE id+(SELECT nextval('subq_seq'))>0",
+    "SELECT currval('subq_seq')",
     "SELECT (SELECT (SELECT nextval('subq_seq')+o.id) FROM subq_inner LIMIT 1) FROM subq_outer o ORDER BY id",
     "SELECT nextval('subq_seq') > ALL(SELECT value FROM subq_inner WHERE value IS NOT NULL)",
     "SELECT (SELECT sum(o.id)) FROM subq_outer o",

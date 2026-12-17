@@ -324,8 +324,8 @@ is raised only if comparison reaches it."
        (query-spill-value-size (datum-origins-for-spill (select-top-n-item-origins item)))
        (query-spill-value-size (select-top-n-item-presence item)))))
 
-(defun top-n-fixed-item-size-bound (columns slot)
-  "Bound the spill charge for one single-key row from a fixed identity scan."
+(defun top-n-item-size-bound (columns slot)
+  "Bound the spill charge for a single-key identity scan with bounded columns."
   (let* ((null-size (load-time-value (query-spill-value-size +null+) t))
          (integer-size (load-time-value (query-spill-value-size #xffffffffffffffff) t))
          (uuid-size (load-time-value
@@ -334,7 +334,13 @@ is raised only if comparison reaches it."
                      (lambda (column)
                        (case (pg-column-type column)
                          ((:int2 :int4 :int8) (max null-size integer-size))
-                         (:uuid (max null-size uuid-size))))
+                         (:uuid (max null-size uuid-size))
+                         (:varchar
+                          (let ((limit (sql-varchar-typmod-length (or (pg-column-typmod column) -1))))
+                            (when limit
+                              ;; The typmod counts characters. A wide string uses four bytes each.
+                              (max null-size (query-spill-value-size (pg-column-missing-value column))
+                                   (+ (load-time-value (query-spill-value-size "") t) (* 4 limit))))))))
                      columns)))
     (when (and (< -1 slot (length sizes)) (every #'identity sizes))
       ;; A scan visits each line pointer once in a 32-bit block address space.

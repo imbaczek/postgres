@@ -234,12 +234,40 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
                                                      (make-btree-scan-bound :prefix last)))))))))
 
 
+(defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks)
+  "Prove that a prepared chunk needs no scalar uniqueness checks.
+The caller holds the index writer lock. Check only keys marked for uniqueness,
+first by range and then by individual probes. EQUALP compares the plain octet
+vectors accepted by batch preparation byte for byte. A repeated key or any
+physical TID requires scalar replay in input order for visibility, waits and errors.
+Individual probes return a second value of leaf hints in row order. Skipped
+or ambiguous probes leave NIL slots. The empty-range shortcut returns no
+hint vector. Hints expire on full descent or release of the index writer lock."
+  (or (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks)
+      (let* ((rows (truncate (length keys) index-count))
+             (seen (make-hash-table :test #'equalp :size rows))
+             (leaves (make-array rows :initial-element nil)))
+        (call-with-btree-equal-tid-probe-unlocked
+         (pg-index-relfilenode index)
+         (lambda (probe)
+           (loop for i from index-position below (length keys) by index-count
+                 for row from 0
+                 when (= (sbit uniqueness-checks i) 1)
+                   do (let ((key (svref keys i)))
+                        (when (gethash key seen) (return nil))
+                        (multiple-value-bind (found leaf) (funcall probe key (constantly t))
+                          (when found (return nil))
+                          (setf (svref leaves row) leaf))
+                        (setf (gethash key seen) t))
+                 finally (return (values t leaves))))))))
+
+
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p)
-  "Publish a heap batch and its index entries in input order under the writer locks.
+  "Publish the heap batch, then each index in row order under the writer locks.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
 BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
-The range check runs before any write. The scalar replay may wait only after
+All uniqueness checks run before any write. The scalar replay may wait only after
 the locks held here have been released."
   (multiple-value-bind (keys uniqueness-checks) (prepare-insert-batch-index-keys table indexes prepared)
     (let ((*relation-acquisition-deadlock-check-at* :unarmed))
@@ -251,21 +279,22 @@ the locks held here have been released."
             (with-write-lock
               (ensure-current-table table)
               (when (and (or inline-toast-p (null (pg-class-toast table)))
-                         (equal indexes (table-indexes table nil #'pg-index-ready-p))
-                         (loop for index in indexes for index-position from 0
-                               always (or (not (pg-index-unique-p index))
-                                          (literal-insert-unique-range-empty-p
-                                           index index-position index-count keys uniqueness-checks))))
-                (let ((tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid))
-                      ;; These hints expire when the writer locks are released.
-                      (routes (loop repeat index-count collect (make-btree-insert-route))))
-                  (loop with key-offset = 0 for (block . offset) in tids
-                        do (loop for index in indexes for route in routes
-                                 for scratches = branch-scratches then (cdr scratches)
-                                 do (btree-insert-unlocked (pg-index-relfilenode index)
-                                                           (svref keys key-offset) block offset nil
-                                                           (or (car scratches) branch-scratch) route)
-                                    (incf key-offset)))
+                         (equal indexes (table-indexes table nil #'pg-index-ready-p)))
+                (let* ((routes
+                         (loop for index in indexes for position from 0
+                               collect
+                               (multiple-value-bind (free-p leaves)
+                                   (if (pg-index-unique-p index)
+                                       (insert-batch-unique-keys-free-p
+                                        index position index-count keys uniqueness-checks)
+                                       t)
+                                 (unless free-p (return-from publish-indexed-insert-batch nil))
+                                 (make-btree-insert-route :checked-leaves leaves))))
+                       (tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
+                  (loop for node in nodes for route in routes for position from 0
+                        for scratches = branch-scratches then (cdr scratches)
+                        do (btree-insert-batch-unlocked node route keys position index-count tids
+                                                        (or (car scratches) branch-scratch)))
                   tids)))))))))
 
 (defun exec-insert (stream ast)

@@ -18,6 +18,8 @@
     (close pg::*wal-output-stream*) (setf pg::*wal-output-stream* nil))
   (when pg::*clog-stream*
     (close pg::*clog-stream*) (setf pg::*clog-stream* nil))
+  ;; A new process has no ready writer or in-memory failure latch.
+  (setf pg::*wal-ready* nil pg::*wal-poisoned* nil)
   (pg::wal-init)
   (pg::xact-init))
 

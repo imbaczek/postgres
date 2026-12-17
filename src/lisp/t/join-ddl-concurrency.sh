@@ -117,7 +117,7 @@ install_output=$(control <<EOF
               (write-string "attempting" out)))
           (funcall *join-ddl-original-readers* relfilenodes xid))))
 (setf (symbol-function 'condition-wait-with-timeout)
-      (lambda (waitqueue mutex)
+      (lambda (waitqueue mutex &optional deadline)
         (when (and *backend* (eql mutex *relation-lock-mutex*))
           (let ((xid (or (backend-virtual-reader-xid *backend*)
                          (backend-xid *backend*))))
@@ -129,7 +129,7 @@ install_output=$(control <<EOF
               (with-open-file (out "$TMP/select-c.waiting"
                                    :direction :output :if-exists :supersede)
                 (write-string "waiting" out)))))
-        (funcall *join-ddl-original-wait* waitqueue mutex)))
+        (funcall *join-ddl-original-wait* waitqueue mutex deadline)))
 (setf (symbol-function 'acquire-relation-build-locks)
       (lambda (relfilenodes &optional own-xid wait-readers-p on-acquired)
         (let ((token (funcall *join-ddl-original-build-locks*

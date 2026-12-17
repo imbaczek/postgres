@@ -924,7 +924,7 @@
            (check (= shutdown-count 1)
                   "wraparound cancellation requests server shutdown once"))
       (setf *active-xids* '())
-      (broadcast-xact)
+      (sb-thread:with-mutex (*relation-lock-mutex*) (notify-relation-waiters))
       (sb-thread:with-mutex (*xid-wrap-lock*)
         (sb-thread:condition-broadcast *xid-wrap-cv*))
       (dolist (thread (list coordinator-thread waiter-thread))

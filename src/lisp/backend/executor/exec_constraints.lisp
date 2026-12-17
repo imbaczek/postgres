@@ -211,7 +211,7 @@ those arguments therefore occur before any row execution or sequence effects."
                         (getf (pg-column-not-null-constraint column) :name))))
       (find name (pg-class-foreign-keys table) :key #'pg-foreign-key-name :test #'string=)
       (find name (pg-class-checks table) :key (lambda (check) (getf check :name)) :test #'string=)
-      (find name (remove-if-not #'pg-index-constraint-owned-p (table-indexes table database))
+      (find name (remove-if-not #'pg-index-constraint-p (table-indexes table database))
             :key #'pg-index-name :test #'string=)))
 
 (defun check-constraint-default-name (table expression)

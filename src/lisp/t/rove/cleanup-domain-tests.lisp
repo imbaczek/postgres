@@ -39,6 +39,18 @@
 (rove:deftest cleanup-domain-adoption-contract
     (unit-check-property 'cleanup-domain-adoption-preserves-private-owner-and-quota))
 
+(rove:deftest empty-temp-scope-resolves-without-claiming-cleanup
+    (let* ((*query-temp-pending-cleanups* nil)
+           (*query-temp-scope-directory* nil)
+           (*query-temp-cleanup-owner* (make-private-query-temp-scope-owner nil))
+           (owner *query-temp-cleanup-owner*))
+      (rove:ok (not (claim-query-temp-owner-cleanup owner :finish-p t)))
+      (rove:ok (eq :resolved (query-temp-cleanup-owner-state owner)))
+      (rove:ok (not (query-temp-cleanup-owner-unused-private-p owner)))
+      (rove:ok (null *query-temp-pending-cleanups*))
+      (close-query-temp-owner owner)
+      (rove:ok (eq :resolved (query-temp-cleanup-owner-state owner)))))
+
 (rove:deftest wal-cleanup-domain-adopts-spool-before-use
     (call-with-cleanup-domain-file-test
      (lambda (root lock identity domain)
@@ -381,6 +393,22 @@
            (dolist (owner (copy-list (query-temp-cleanup-domain-owners domain)))
              (close-query-temp-owner owner)))))
       (uiop:delete-directory-tree root :validate t :if-does-not-exist :ignore))))
+
+(rove:deftest fileless-temp-scope-still-removes-private-directory
+    (call-with-cleanup-domain-file-test
+     (lambda (root lock identity domain)
+       (declare (ignore lock identity domain))
+       (let* ((*query-temp-directory* nil)
+              (*query-temp-instance-directory* root)
+              (*query-temp-pending-cleanups* nil)
+              (*query-temp-file-scope-active-p* nil)
+              (path nil))
+         (with-query-temp-files
+           (setf path (query-temp-scope-directory))
+           (rove:ok (probe-file path))
+           (rove:ok (null (query-temp-cleanup-owner-entries *query-temp-cleanup-owner*))))
+         (rove:ok (not (probe-file path)))
+         (rove:ok (null *query-temp-pending-cleanups*))))))
 
 (rove:deftest cleanup-domain-survives-creator-and-ordinary-retry
     (call-with-cleanup-domain-file-test

@@ -40,7 +40,6 @@
                  (cons 'pg::*live-operation-drain-backends* nil)
                  (cons 'pg::*live-operation-cleanup-backends* nil)
                  (cons 'pg::*live-operation-pending-cancel-requests* nil)
-                 (cons 'pg::*live-operation-backend-query-tokens* (make-hash-table :test #'eq))
                  (cons 'pg::*live-operation-parked* (make-hash-table :test #'eq))
                  (cons 'pg::*live-operation-park-generation* 0)
                  (cons 'pg::*live-operation-parking-test-hook* nil)

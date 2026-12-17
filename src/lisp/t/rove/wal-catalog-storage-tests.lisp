@@ -2,6 +2,215 @@
 
 (in-package #:pg)
 
+(rove:deftest atomic-images-sync-small-writes-and-preserve-explicit-barriers
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((target (merge-pathnames "image.dat" *pgdata*))
+              (temporary (merge-pathnames "image.tmp" *pgdata*))
+              (open-file (symbol-function 'port-open-file))
+              (modes nil) (fail-write nil) (failed-fd nil)
+              (synced nil))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'port-open-file)
+                      (lambda (path flags &rest options)
+                        (let* ((stage (equal path (namestring temporary)))
+                               ;; A read-only staging fd makes the actual pwrite fail.
+                               (fd (apply open-file path
+                                          (if (and stage fail-write)
+                                              (logandc2 flags sb-posix:o-wronly)
+                                              flags)
+                                          options)))
+                          (when stage
+                            (when fail-write (setf failed-fd fd))
+                            (push (= sb-posix:o-sync
+                                     (logand sb-posix:o-sync (sb-posix:fcntl fd sb-posix:f-getfl)))
+                                  modes))
+                          fd)))
+                (atomic-replace-file target temporary *pgdata* #(1 2))
+                (rove:ok (equalp #(1 2) (read-bounded-regular-file target 2)))
+                (setf fail-write t)
+                (rove:ok (handler-case
+                             (progn (atomic-replace-file target temporary *pgdata* #(9)) nil)
+                           (simple-error (e) (search "positional file write failed" (princ-to-string e)))))
+                (setf fail-write nil)
+                (rove:ok (handler-case (progn (sb-posix:fcntl failed-fd sb-posix:f-getfl) nil)
+                           (sb-posix:syscall-error (e) (= sb-posix:ebadf (sb-posix:syscall-errno e)))))
+                (rove:ok (not (probe-file temporary)))
+                (rove:ok (equalp #(1 2) (read-bounded-regular-file target 2)))
+                (dolist (size (list +blcksz+ (1+ +blcksz+)))
+                  (let ((bytes (make-array size :element-type '(unsigned-byte 8) :initial-element 13)))
+                    (atomic-replace-file target temporary *pgdata* bytes)
+                    (rove:ok (equalp bytes (read-bounded-regular-file target size)))))
+                (atomic-replace-file target temporary *pgdata* #())
+                (atomic-replace-file target temporary *pgdata* (lambda (s) (write-string "a" s)))
+                (atomic-replace-file (merge-pathnames "image.slot" *pgdata*) temporary *pgdata* #(3))
+                (atomic-replace-file target temporary *pgdata* #(4)
+                                     :fsync-function (lambda (fd) (sb-posix:fsync fd) (setf synced t))
+                                     :before-rename (lambda () (rove:ok synced))))
+           (setf (symbol-function 'port-open-file) open-file))
+         (rove:ok (equal (reverse modes) '(t t t nil nil nil nil nil)))))))
+
+(rove:deftest atomic-image-replacement-owns-only-its-staging-inode
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((directory (merge-pathnames "global/nested/" *pgdata*))
+              (target (merge-pathnames "image.dat" directory))
+              (temporary (merge-pathnames "image.tmp" directory))
+              (initial (string->bytes "published")))
+         (wal-atomic-write-bytes target initial :mode #o600)
+         (rove:ok (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat target)))))
+         ;; A stale staging name must never cause a write into the old target.
+         (sb-posix:link target temporary)
+         (rove:ok
+          (eq :stopped
+              (catch 'stop
+                (atomic-replace-file
+                 target temporary directory #(1 2)
+                 :fsync-function
+                 (lambda (fd)
+                   (declare (ignore fd))
+                   (rove:ok (equalp initial (read-bounded-regular-file target 32)))
+                   (rove:ok (equalp #(1 2) (read-bounded-regular-file temporary 32)))
+                   (throw 'stop :stopped))))))
+         (rove:ok (not (probe-file temporary)))
+         (rove:ok (equalp initial (read-bounded-regular-file target 32)))
+         (sb-posix:symlink (namestring target) (namestring temporary))
+         (rove:ok (rove:signals (wal-atomic-write-bytes target #(3)) 'sb-posix:syscall-error))
+         (rove:ok (rove:signals
+                   (with-atomic-output (stream target temporary directory)
+                     (write-string "invalid" stream))
+                   'sb-posix:syscall-error))
+         (rove:ok (sb-posix:s-islnk (sb-posix:stat-mode (sb-posix:lstat temporary))))
+         (rove:ok (equalp initial (read-bounded-regular-file target 32)))
+         (sb-posix:unlink temporary)
+         (wal-atomic-write-bytes target #())
+         (rove:ok (zerop (sb-posix:stat-size (sb-posix:stat target))))))))
+
+(rove:deftest atomic-staging-interrupt-aborts-either-writer
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((target (merge-pathnames "image.dat" *pgdata*))
+             (temporary (merge-pathnames "image.tmp" *pgdata*)))
+         (wal-atomic-write-bytes target (string->bytes "old"))
+         (dolist (contents (list (string->bytes "new")
+                                 (lambda (stream) (write-string "new" stream))))
+           (let ((descriptor nil) (renamed nil))
+             (rove:ok
+              (eq :interrupted
+                  (catch 'stop
+                    (atomic-replace-file
+                     target temporary *pgdata* contents
+                     :fsync-function
+                     (lambda (fd)
+                       (setf descriptor fd)
+                       (sb-thread:interrupt-thread
+                        sb-thread:*current-thread* (lambda () (throw 'stop :interrupted))))
+                     :after-rename (lambda () (setf renamed t))))))
+             (rove:ok (not renamed))
+             (rove:ok (and descriptor
+                           (handler-case (progn (sb-posix:fstat descriptor) nil)
+                             (sb-posix:syscall-error (e)
+                               (= (sb-posix:syscall-errno e) sb-posix:ebadf)))))
+             (rove:ok (not (probe-file temporary)))
+             (rove:ok (string= "old" (uiop:read-file-string target)))))))))
+
+(rove:deftest atomic-replacement-retires-its-temporary-name-at-rename
+    (let* ((root (uiop:ensure-directory-pathname
+                  (sb-posix:mkdtemp
+                   (namestring (merge-pathnames "atomic-replace-XXXXXX" (uiop:temporary-directory))))))
+           (directory (merge-pathnames "global/" root))
+           (target (merge-pathnames "control.dat" directory))
+           (temporary (merge-pathnames "control.tmp" directory)))
+      (unwind-protect
+           (progn
+             ;; The first write must create the missing parent.
+             (with-atomic-output (out target temporary directory)
+               (write-string "old" out))
+             (rove:ok (string= "old" (uiop:read-file-string target)))
+             (rove:ok (not (probe-file temporary)))
+             (catch 'stop-before-rename
+               (with-atomic-output (out target temporary directory
+                                        :before-rename (lambda () (throw 'stop-before-rename nil)))
+                 (write-string "unpublished" out)))
+             (rove:ok (string= "old" (uiop:read-file-string target)))
+             (rove:ok (not (probe-file temporary)))
+             (catch 'stop-in-hook
+               (with-atomic-output
+                   (out target temporary directory
+                        :after-rename
+                        (lambda ()
+                          (with-open-file (other temporary :direction :output :if-exists :error)
+                            (write-string "next" other))
+                          (throw 'stop-in-hook nil)))
+                 (write-string "hook" out)))
+             (rove:ok (string= "hook" (uiop:read-file-string target)))
+             (rove:ok (and (probe-file temporary)
+                           (string= "next" (uiop:read-file-string temporary))))
+             (delete-file temporary)
+             (let ((result
+                     (catch 'stop-after-rename
+                       (with-atomic-output
+                           (out target temporary directory
+                                :rename-function
+                                (lambda (from to)
+                                  (sb-posix:rename from to)
+                                  (with-open-file (other temporary :direction :output :if-exists :error)
+                                    (write-string "next" other))
+                                  (sb-thread:interrupt-thread
+                                   sb-thread:*current-thread*
+                                   (lambda () (throw 'stop-after-rename :interrupted)))))
+                         (write-string "published" out)))))
+               (rove:ok (eq :interrupted result)))
+             (rove:ok (string= "published" (uiop:read-file-string target)))
+             (rove:ok (and (probe-file temporary)
+                           (string= "next" (uiop:read-file-string temporary)))))
+        (uiop:delete-directory-tree root :validate t))))
+
+(rove:deftest detached-index-reservations-survive-failure-and-restart
+    (let* ((*pgdata* (uiop:ensure-directory-pathname
+                      (sb-posix:mkdtemp
+                       (namestring (merge-pathnames "index-oid-XXXXXX" (uiop:temporary-directory))))))
+           (*catalog* (make-catalog))
+           (*backend* nil)
+           (*wal-ready* nil)
+           (*wal-catalog-flush-generation* 0)
+           (*catalog-durable-generation* 0)
+           (*catalog-oldest-relfrozenxid* nil)
+           (*catalog-earliest-table-freeze-deadline* nil)
+           (*index-oid-reservation* nil))
+      (unwind-protect
+           (with-write-catalog-locks
+             (let* ((first (allocate-detached-index-oid))
+                    (end (catalog-next-oid (load-catalog))))
+               (rove:ok (> end (1+ first)))
+               (rove:ok (= end (allocate-oid)))
+               (rove:ok (= (1+ first) (allocate-detached-index-oid)))
+               (rove:ok (= 1 *catalog-durable-generation*))
+               (rove:ok (loop for expected from (+ first 2) below end
+                              always (= expected (allocate-detached-index-oid))))
+               (let ((*catalog-rename-function*
+                       (lambda (from to)
+                         (declare (ignore from to))
+                         (error "injected reservation failure"))))
+                 (rove:ok (rove:signals (allocate-detached-index-oid) 'error)))
+               (rove:ok (= end (catalog-next-oid (load-catalog))))
+               (let ((retry (catalog-next-oid *catalog*)))
+                 (rove:ok (> retry (1+ end)))
+                 (rove:ok (= retry (allocate-detached-index-oid))))
+               (let* ((*catalog* (load-catalog))
+                      (floor (catalog-next-oid *catalog*)))
+                 (rove:ok (= floor (allocate-detached-index-oid))))
+               (let ((*catalog* (make-catalog :next-oid (- #xffffffff 2))))
+                 (rove:ok (= (- #xffffffff 2) (allocate-detached-index-oid)))
+                 (rove:ok (= #xffffffff (catalog-next-oid (load-catalog))))
+                 (rove:ok (= (1- #xffffffff) (allocate-detached-index-oid)))
+                 (rove:ok (rove:signals (allocate-detached-index-oid) 'pg-error)))))
+        (uiop:delete-directory-tree *pgdata* :validate t))))
+
 (rove:deftest test-truncate-replacement-without-wal
     (let* ((directory (merge-pathnames
                        (format nil "pg-truncate-no-wal-~d-~d/" (sb-posix:getpid) (random 1000000))
@@ -14,7 +223,6 @@
            (*wal-page-cache* (make-hash-table :test #'equal))
            (*wal-page-cache-xids* (make-hash-table :test #'equal))
            (*relation-streams* (make-hash-table :test #'equal))
-           (*transaction-relation-replacements* (make-hash-table :test #'eq))
            (*backend* (make-backend :xid 44))
            (original (page-init (make-page)))
            (replacement (page-init (make-page)))
@@ -39,6 +247,13 @@
              (rove:ok (zerop (buf-nblocks 7310)))
              (rove:ok (not (buf-has-at-least-nblocks-p 7310 2)))
              (buf-extend 7310 replacement)
+             (let ((*backend* (make-backend :xid 45)))
+               (rove:ok (= 42 (aref (buf-read 7310 0) 100)))
+               (unwind-protect
+                    (progn
+                      (transaction-replace-relation 7310)
+                      (rove:ok (zerop (buf-nblocks 7310))))
+                 (discard-transaction-replacements *backend*)))
              (rove:ok (buf-has-at-least-nblocks-p 7310 1))
              (rove:ok (not (buf-has-at-least-nblocks-p 7310 2)))
              (rove:ok (= 99 (aref (buf-read 7310 0) 100)))
@@ -90,7 +305,6 @@
            (*wal-page-cache* (make-hash-table :test #'equal))
            (*wal-page-cache-xids* (make-hash-table :test #'equal))
            (*relation-streams* (make-hash-table :test #'equal))
-           (*transaction-relation-replacements* (make-hash-table :test #'eq))
            (*btree-relation-locks* (make-hash-table :test #'eql))
            (*backend* (make-backend :xid 44 :catalog-transaction
                                     (make-catalog-transaction (make-database :oid 1))))
@@ -142,7 +356,6 @@
               (transaction (make-catalog-transaction database))
               (*backend* (make-backend :xid 44 :database "test" :catalog-transaction transaction))
               (*active-xids* (list 44 45))
-              (*transaction-relation-replacements* (make-hash-table :test #'eq))
               (*btree-relation-locks* (make-hash-table :test #'eql))
               (installed nil))
          (setf (gethash "test" (catalog-databases *catalog*)) database
@@ -204,7 +417,6 @@
     (call-with-queued-clog-test
      (lambda ()
        (let* ((*backend* (make-backend :xid 44))
-              (*transaction-relation-replacements* (make-hash-table :test #'eq))
               (*wal-catalog-flush-generation* 0)
               (old-node 7318)
               (new-node 7319)

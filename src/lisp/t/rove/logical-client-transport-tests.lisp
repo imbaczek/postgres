@@ -473,7 +473,7 @@
                (multiple-value-bind (type length payload) (read-message-frame in)
                  (rove:ok (= (bytes-to-u32 length 0) 29))
                  (rove:ok (= type (char-code #\B)))
-                 (let ((operation (extended-parse-frame #\B payload)))
+                 (let ((operation (call-with-parsed-extended-frame #\B payload #'copy-list)))
                    (rove:ok (equal (fourth operation) '(0 1)))
                    (with-open-file (out output :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
                      (extended-apply-operation out operation payload))

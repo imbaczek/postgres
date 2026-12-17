@@ -373,16 +373,22 @@ SCAN calls its visitor from BATCH-START, honors :STOP, and enforces the owner's 
                   (wal-index-anchor-page-locations locations))
             next-scratch)))
 
+(defconstant +wal-anchor-directory-limit+ 8192
+  "Maximum page record addresses retained across completed batches per reader.")
+
 (defun wal-make-completed-page-anchor-reader (scan &key read-exact-record replay-limit)
   "Read exact pages from completed batches in an owner-authorized WAL scope.
-READ-EXACT-RECORD reads an owned wire record at a validated address and CRC.
+READ-EXACT-RECORD takes a validated start, end, CRC and optional recycled
+storage. It returns an owned wire record after verifying its contents.
 REPLAY-LIMIT supplies the current bound. Discard the reader when the WAL scope
-changes. Bound retained addresses independently of the size of a WAL batch."
+changes. Keep only the last indexed record's bytes. Reuse earlier batches'
+verified addresses until their combined entry budget is exhausted."
   (let ((cached-start nil)
         (cached-end nil)
         (cached-batch nil)
         (record nil)
-        (addresses nil)
+        (batches (when read-exact-record (make-hash-table :test #'eql)))
+        (address-count 0)
         (terminal-end nil))
     (labels ((scan-target (batch-start start end)
                (let ((pending (when read-exact-record (make-hash-table :test #'eql))))
@@ -399,26 +405,38 @@ changes. Bound retained addresses independently of the size of a WAL batch."
                                 (setf pending nil)
                                 (setf (gethash (wal-record-start record) pending)
                                       (cons (wal-record-end record) (wal-record-crc record))))))))
-                   (setf addresses (when candidate pending)
-                         terminal-end terminal)
+                   (when (and candidate pending)
+                     (let ((count (hash-table-count pending)))
+                       (when (> (+ address-count count) +wal-anchor-directory-limit+)
+                         (clrhash batches)
+                         (setf address-count 0))
+                       (incf address-count count)
+                       (setf (gethash batch-start batches) (cons terminal pending))))
+                   (setf terminal-end terminal)
                    candidate)))
-             (read-target (start end)
+             (read-target (addresses start end)
                (let ((address (gethash start addresses)))
                  (when (and address (= (car address) end))
-                   (wal-index-anchor-record (funcall read-exact-record start end (cdr address))
-                                            end +wal-header-size+)))))
+                   ;; Invalidate before reusing storage. Even a failed CRC check
+                   ;; may have overwritten bytes indexed by the previous lookup.
+                   (let ((buffer (car record)))
+                     (setf record nil cached-batch nil)
+                     (wal-index-anchor-record (funcall read-exact-record start end (cdr address) buffer)
+                                              end +wal-header-size+))))))
       (lambda (batch-start start end node fork block)
         (block lookup
           (let ((same-batch-p (eql batch-start cached-batch)))
             (when (and same-batch-p replay-limit terminal-end (> terminal-end (funcall replay-limit)))
               (return-from lookup nil))
             (unless (and same-batch-p (eql start cached-start) (eql end cached-end))
-              (let* ((certified-p (and same-batch-p addresses))
-                     (next (if certified-p
-                               (read-target start end)
+              (let* ((batch (and batches (gethash batch-start batches)))
+                     (next (if batch
+                               (and (or (null replay-limit) (<= (car batch) (funcall replay-limit)))
+                                    (read-target (cdr batch) start end))
                                (scan-target batch-start start end))))
-                (when (and certified-p (null next))
-                  (return-from lookup nil))
+                (when batch
+                  (unless next (return-from lookup nil))
+                  (setf terminal-end (car batch)))
                 (setf record next
                       cached-batch (and record batch-start)
                       cached-start (and record start)
@@ -542,7 +560,7 @@ Return the rebound evidence and current token, or the unchanged pair."
           (error "transaction status file pg_xact is truncated (checkpoint requires ~d bytes)"
                  required))))))
 
-(defun wal-make-startup-vacuum-anchor-reader (limit-function)
+(defun wal-make-startup-page-anchor-reader (limit-function)
   "Restrict predecessor lookup to the current local recovery storage and prefix."
   (let* ((incarnation *wal-storage-incarnation*)
          (timeline *wal-insert-timeline*)
@@ -552,11 +570,11 @@ Return the rebound evidence and current token, or the unchanged pair."
                   (lambda (visitor batch-start)
                     (wal-scan visitor batch-start :end-lsn (funcall limit-function)))
                   :read-exact-record
-                  (lambda (start end crc)
+                  (lambda (start end crc buffer)
                     (with-open-file (stream (wal-segment-path (floor start +wal-segment-size+)
                                                               timeline namespace)
                                             :element-type '(unsigned-byte 8))
-                      (wal-read-primary-page-receipt stream start end crc)))
+                      (wal-read-primary-page-receipt stream start end crc buffer)))
                   :replay-limit limit-function)))
     (lambda (batch-start start end node fork block)
       (unless (and (eq incarnation *wal-storage-incarnation*)
@@ -566,7 +584,7 @@ Return the rebound evidence and current token, or the unchanged pair."
                    (<= checkpoint batch-start)
                    (< batch-start start end)
                    (<= end (funcall limit-function) *wal-durable-lsn*))
-        (error "vacuum WAL predecessor is outside authorized recovery WAL"))
+        (error "WAL predecessor is outside authorized recovery WAL"))
       (funcall reader batch-start start end node fork block))))
 
 (defun wal-recover ()
@@ -609,7 +627,7 @@ the checkpoint, or NIL when no reset was replayed."
                           (eq anchor-incarnation *wal-storage-incarnation*))
                (setf anchor-incarnation *wal-storage-incarnation*
                      *wal-recovery-vacuum-anchor-reader*
-                     (wal-make-startup-vacuum-anchor-reader (lambda () anchor-limit)))))
+                     (wal-make-startup-page-anchor-reader (lambda () anchor-limit)))))
            (wal-replay-record record)
            (multiple-value-setq (fpw-state incarnation)
              (wal-recovery-policy-incarnation

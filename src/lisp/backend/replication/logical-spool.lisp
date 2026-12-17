@@ -8,7 +8,7 @@
 (defvar *logical-spool-test-after-wal-record* nil)
 
 (defstruct (logical-spool (:constructor %make-logical-spool))
-  owner (events '()) (bytes 0) (count 0) path stream sealed-p closed-p failed-p
+  owner (events '()) prefix-checksums (bytes 0) (count 0) path stream sealed-p closed-p failed-p
   (visit-lock (sb-thread:make-mutex :name "logical spool visitor")) visiting-p)
 
 (defun logical-spool-resource-size (spool)
@@ -50,14 +50,26 @@ when a later write fails."
   (logical-spool-write-header spool (length event) (wal-crc32 event))
   (write-sequence event (logical-spool-stream spool)))
 
+(defun logical-spool-require-single-storage (spool)
+  "Check before exposing a file frame or recording a file position.
+Transaction page spools alone can retain a prefix before the first file frame."
+  (when (and (logical-spool-stream spool) (logical-spool-events spool))
+    (error "transaction page spool requires ordered event visits")))
+
+(defun logical-spool-open-file (spool)
+  "Open an empty spill file under the current owner without moving resident events."
+  (assert (null (logical-spool-stream spool)))
+  (sb-sys:without-interrupts
+    (multiple-value-bind (path stream) (open-query-temp-io)
+      (setf (logical-spool-path spool) path
+            (logical-spool-stream spool) stream))))
+
 (defun logical-spool-ensure-file (spool)
   "Move buffered events to a transaction-owned file if needed."
   (enter-query-temp-owner (logical-spool-owner spool))
+  (logical-spool-require-single-storage spool)
   (unless (logical-spool-stream spool)
-    (sb-sys:without-interrupts
-      (multiple-value-bind (path stream) (open-query-temp-io)
-        (setf (logical-spool-path spool) path
-              (logical-spool-stream spool) stream)))
+    (logical-spool-open-file spool)
     (dolist (prior (reverse (logical-spool-events spool)))
       (logical-spool-write-event spool prior))
     (setf (logical-spool-events spool) nil))
@@ -78,18 +90,20 @@ when a later write fails."
            (if (integerp part)
                (progn (step-byte part) (when stream (write-byte part stream)))
                (progn (if (and (>= length 1024)
-                                (typep part '(simple-array (unsigned-byte 8) (*))))
-                           ;; WAL returns the final XOR. Keep the raw state
-                           ;; for the next part of this stream.
-                           (setf crc (logxor (wal-crc32 part 0 length crc) #xffffffff))
-                           (loop for byte across part do (step-byte byte)))
+                               (typep part '(simple-array (unsigned-byte 8) (*))))
+                          ;; WAL returns the final XOR. Keep the raw state
+                          ;; for the next part of this stream.
+                          (setf crc (logxor (wal-crc32 part 0 length crc) #xffffffff))
+                          (loop for byte across part do (step-byte byte)))
                       (when stream (write-sequence part stream)))))))
      (lambda () (values size (logxor crc #xffffffff))))))
 
-(defun logical-spool-append (spool event)
+(defun logical-spool-append (spool event &key retain-prefix-p)
   "Take ownership of a fresh EVENT, spilling once the memory limit is reached.
 After a successful append, the caller may reuse EVENT if SPOOL has a disk stream.
-A resident spool retains EVENT and requires the caller to leave its bytes intact."
+Previously resident events remain owned by SPOOL. RETAIN-PREFIX-P keeps them
+in memory on overflow for transaction page spools visited by LOGICAL-SPOOL-MAP-EVENTS.
+Other readers and checkpoints require a wholly resident or wholly spilled spool."
   (enter-query-temp-owner (logical-spool-owner spool))
   (when (or (logical-spool-sealed-p spool) (logical-spool-closed-p spool)
             (logical-spool-failed-p spool))
@@ -105,7 +119,14 @@ A resident spool retains EVENT and requires the caller to leave its bytes intact
               (when (and (null (logical-spool-stream spool))
                          (> (+ (logical-spool-bytes spool) (length event))
                             *logical-capture-memory-bytes*))
-                (logical-spool-ensure-file spool))
+                (if retain-prefix-p
+                    (progn
+                      ;; Snapshot the frame checksums at the same instant a
+                      ;; full spill would have written them to the file.
+                      (setf (logical-spool-prefix-checksums spool)
+                            (nreverse (mapcar #'wal-crc32 (logical-spool-events spool))))
+                      (logical-spool-open-file spool))
+                    (logical-spool-ensure-file spool)))
               (if (logical-spool-stream spool)
                   (logical-spool-write-event spool event)
                   (push event (logical-spool-events spool)))
@@ -198,12 +219,14 @@ A resident spool retains EVENT and requires the caller to leave its bytes intact
 
 (defun capture-logical-spool-checkpoint (spool)
   (when spool
+    (logical-spool-require-single-storage spool)
     (make-logical-spool-checkpoint :spool spool :events (logical-spool-events spool)
                                    :spilled-p (not (null (logical-spool-stream spool)))
                                    :bytes (logical-spool-bytes spool) :count (logical-spool-count spool))))
 
 (defun rewind-spilled-logical-spool (spool checkpoint)
   "Keep the completed length/CRC frames in the checkpoint and release discarded quota."
+  (logical-spool-require-single-storage spool)
   (call-with-logical-spool-owner
    spool
    (lambda ()
@@ -281,28 +304,39 @@ A resident spool retains EVENT and requires the caller to leave its bytes intact
   "Read and validate each event, retaining only one spilled event at a time."
   (unless (and (logical-spool-sealed-p spool) (not (logical-spool-closed-p spool)))
     (error "logical spool is not readable"))
-  (if (null (logical-spool-stream spool))
-      (dolist (event (reverse (logical-spool-events spool))) (funcall function event))
-      (let ((stream (logical-spool-stream spool)) (total 0) (buffer nil))
-        (unless (file-position stream 0) (error "cannot seek logical spool"))
-        (dotimes (index (logical-spool-count spool))
-          (let ((length (logical-spool-read-u32 stream))
-                (checksum (logical-spool-read-u32 stream)))
-            (unless (and (plusp length) (<= (+ total length) (logical-spool-bytes spool)))
-              (error "invalid logical spool event length"))
-            (let ((event (if (and buffer (= (length buffer) length))
-                             buffer
-                             (make-array length :element-type '(unsigned-byte 8)))))
-              (when reuse-buffer-p (setf buffer event))
-              (unless (= (read-sequence event stream) length)
-                (error "truncated logical spool event"))
-              (unless (= (wal-crc32 event) checksum)
-                (error "logical spool checksum mismatch"))
-              (incf total length)
-              (funcall function event))))
-        (unless (and (= total (logical-spool-bytes spool))
-                     (null (read-byte stream nil nil)))
-          (error "invalid logical spool contents"))))
+  (let ((stream (logical-spool-stream spool))
+        (checksums (logical-spool-prefix-checksums spool))
+        (total 0) (remaining (logical-spool-count spool)) (buffer nil))
+    ;; Only a transaction page spool can have both a resident prefix and a file.
+    (dolist (event (reverse (logical-spool-events spool)))
+      (incf total (length event))
+      (unless (and (plusp remaining) (<= total (logical-spool-bytes spool)))
+        (error "invalid resident spool contents"))
+      (when (and stream (not (eql (pop checksums) (wal-crc32 event))))
+        (error "logical spool checksum mismatch"))
+      (decf remaining)
+      (funcall function event))
+    (when checksums (error "invalid resident spool contents"))
+    (when stream
+      (unless (file-position stream 0) (error "cannot seek logical spool"))
+      (dotimes (index remaining)
+        (let ((length (logical-spool-read-u32 stream))
+              (checksum (logical-spool-read-u32 stream)))
+          (unless (and (plusp length) (<= (+ total length) (logical-spool-bytes spool)))
+            (error "invalid logical spool event length"))
+          (let ((event (if (and buffer (= (length buffer) length))
+                           buffer
+                           (make-array length :element-type '(unsigned-byte 8)))))
+            (when reuse-buffer-p (setf buffer event))
+            (unless (= (read-sequence event stream) length)
+              (error "truncated logical spool event"))
+            (unless (= (wal-crc32 event) checksum)
+              (error "logical spool checksum mismatch"))
+            (incf total length)
+            (funcall function event))))
+      (when (read-byte stream nil nil) (error "invalid logical spool contents")))
+    (unless (and (or stream (zerop remaining)) (= total (logical-spool-bytes spool)))
+      (error "invalid logical spool contents")))
   (values))
 
 (defun logical-spool-map-events (spool function &key reuse-buffer-p)
@@ -355,6 +389,7 @@ With REUSE-BUFFER-P, FUNCTION must consume event bytes before returning."
   (call-with-logical-spool-visit
    spool
    (lambda ()
+     (logical-spool-require-single-storage spool)
      (let ((active t) (busy nil) (failed nil) (complete nil)
                       (thread sb-thread:*current-thread*)
                       (owner (logical-spool-owner spool)) (stream (logical-spool-stream spool))
@@ -423,6 +458,7 @@ With REUSE-BUFFER-P, FUNCTION must consume event bytes before returning."
   (call-with-logical-spool-visit
    spool
    (lambda ()
+     (logical-spool-require-single-storage spool)
      (when (or (logical-spool-failed-p spool) (not (logical-spool-sealed-p spool))
                (logical-spool-closed-p spool))
        (error "logical spool is not readable"))
@@ -545,6 +581,7 @@ BLOCK-FUNCTION must consume its byte range before returning; file buffers are re
   (call-with-logical-spool-visit
    spool
    (lambda ()
+     (logical-spool-require-single-storage spool)
      (%logical-spool-map-event-blocks spool start-function block-function end-function
                                       :block-size block-size))))
 
@@ -663,6 +700,7 @@ A second read failure is a WAL critical-section failure, like other WAL I/O."
          (call-with-logical-spool-owner spool (lambda () (finish-query-temp-scope)))
          (setf (logical-spool-closed-p spool) t
                (logical-spool-events spool) nil
+               (logical-spool-prefix-checksums spool) nil
                (logical-spool-stream spool) nil)))))
   (values))
 

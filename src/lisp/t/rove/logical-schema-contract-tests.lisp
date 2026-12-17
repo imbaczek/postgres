@@ -163,7 +163,8 @@
                    (rove:ok (equal *logical-source-schema-precondition* fresh)
                             "publication captures current shape instead of an outer stale image")
                    (setf (pg-column-notnull (aref (pg-class-columns table) 0)) t)
-                   (let* ((bytes (logical-catalog-event-for-ast ast))
+                   (let* ((ddl (logical-catalog-event-for-ast ast))
+                          (bytes (logical-encode-catalog-ddl (database-oid database) ddl))
                           (change (logical-decode-catalog-event bytes))
                           (envelope (logical-read-data-string
                                      (logical-change-event-payload change))))
@@ -227,10 +228,11 @@
             (gethash "contract_seq" (database-sequences db)) sequence)
       (let* ((before (logical-current-schema-contract))
              (empty '(:tables () :indexes () :sequences ()))
-             (event-bytes
+             (ddl
                (let ((*logical-source-schema-precondition* before))
                  (logical-catalog-event-for-ast
                   '(:type :alter-table :name "contract_rows" :actions ()))))
+             (event-bytes (logical-encode-catalog-ddl (database-oid db) ddl))
              (event (logical-decode-catalog-event event-bytes))
              (envelope
                (logical-validate-ddl-event-envelope
@@ -385,7 +387,8 @@
 (rove:deftest test-logical-catalog-terminal-validation
     (let ((catalog-event (make-logical-change :kind :ddl :database-oid 7))
           (row-change (logical-test-change :insert 7 701 :new-values #(1 2 "a")))
-          (commit (make-wal-record :type +wal-record-commit+ :xid 9 :end 100))
+          (commit (make-wal-record :type +wal-record-commit+ :xid 9 :end 100
+                                   :payload (wal-encode-commit-timestamp 0)))
           (catalog-terminal
             (make-wal-record :type +wal-record-catalog+ :xid 0 :end 100)))
       (rove:ok (handler-case
@@ -395,7 +398,7 @@
                                                  :changes (list catalog-event))
                       commit)
                      nil)
-                 (error () t))
+                 (error (condition) (search "catalog events are attached" (princ-to-string condition))))
                "catalog events cannot become visible at a row commit terminal")
       (rove:ok (handler-case
                    (progn
@@ -435,6 +438,49 @@
         (setf (wal-replication-slot-wal-status slot) :lost)
         (rove:ok (not (wal-logical-catalog-event-needed-under-lock-p 7))
                  "a lost slot no longer requires catalog stream events"))))
+
+(rove:deftest ddl-encoding-follows-catalog-interest
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-level* :replica)
+              (*wal-catalog-flush-generation* 0)
+              (*wal-logical-catalog-event-interests* (make-hash-table :test #'eq))
+              (encoder (symbol-function 'logical-encode-catalog-ddl))
+              (event '(:schema-contract-version 1 :database-oid 7 :ast (:type :create-table :name "items")
+                       :schema-before (:tables () :indexes () :sequences ())
+                       :schema-after (:tables () :indexes () :sequences ())))
+              (calls 0) (writes 0) (last-start nil) (events nil))
+         (flet ((publish ()
+                  (wal-commit-catalog #(1 2 3) (lambda (image) (declare (ignore image)) (incf writes))
+                                      :logical-event event)))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'logical-encode-catalog-ddl)
+                        (lambda (oid envelope)
+                          (incf calls)
+                          (assert (not (sb-thread:holding-mutex-p *wal-lock*)))
+                          (case calls
+                            (1 (error "injected encoding failure"))
+                            (2 (wal-release-logical-catalog-event-interest :snapshot)))
+                          (funcall encoder oid envelope)))
+                  (publish)
+                  (rove:ok (zerop calls))
+                  (setf (gethash :snapshot *wal-logical-catalog-event-interests*) 7)
+                  (let ((end *wal-end-lsn*))
+                    (rove:ok (rove:signals (publish) 'simple-error))
+                    (rove:ok (and (= end *wal-end-lsn*) (= writes 1) (not *wal-poisoned*))))
+                  (publish)
+                  (rove:ok (= calls 2))
+                  (setf last-start *wal-end-lsn*)
+                  (let ((*wal-level* :logical)) (publish))
+                  (rove:ok (= calls 3)))
+             (setf (symbol-function 'logical-encode-catalog-ddl) encoder)))
+         (rove:ok (= writes *wal-catalog-flush-generation* 3))
+         (wal-scan (lambda (record)
+                     (when (= (wal-record-type record) +wal-record-logical-catalog-event+)
+                       (rove:ok (>= (wal-record-start record) last-start))
+                       (push (wal-record-payload record) events))))
+         (rove:ok (equalp events (list (funcall encoder 7 event))))))))
 
 (rove:deftest test-logical-wal-recovery-byte-boundaries
     (let* ((record (logical-test-chunk-record 9902 1 2))

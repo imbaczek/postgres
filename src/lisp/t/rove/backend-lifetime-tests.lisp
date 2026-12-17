@@ -9,7 +9,6 @@
         (*backend-lifetime-revocations* (make-hash-table :test #'eq :synchronized t))
         (*backend-admission-classes* (make-hash-table :test #'eq))
         (*n-backends* 0)
-        (*live-operation-backend-query-tokens* (make-hash-table :test #'eq))
         (*live-operation-cleanup-backends* nil)
         (*live-operation-admission-open* t)
         (*wal-logical-info* nil) (*wal-ready* nil) (*backend* nil))
@@ -254,8 +253,7 @@
           (backend token registry lifetimes seals classes count) bundle
         (let ((*backend-registry* registry) (*backend-lifetimes* lifetimes)
                                             (*backend-lifetime-seals* seals) (*backend-admission-classes* classes)
-                                            (*n-backends* count)
-                                            (*live-operation-backend-query-tokens* (make-hash-table :test #'eq)))
+                                            (*n-backends* count))
           (unwind-protect
                (progn
                  (rove:ok (not (sb-thread:thread-alive-p thread)))

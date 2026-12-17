@@ -103,7 +103,6 @@ DEFVAR preserves reservations across function reloads.")
   "Numeric TCP peer ports captured at admission, protected by the registry lock.")
 
 (declaim (special *live-operation-lock* *live-operation-cv*
-                  *live-operation-backend-query-tokens*
                   *live-operation-admission-open*
                   *live-operation-cleanup-backends* *live-operation-depth*))
 
@@ -199,10 +198,8 @@ already recorded in CLOG while releasing the backend's remaining registrations."
 (defun unregister-backend (backend)
   "Remove BACKEND's reservation even if its PID now names another generation.
 Registry removal is conditional on exact ownership; repeated cleanup is safe."
-  ;; The query finalizer can itself be interrupted while it waits for reload
-  ;; admission. Remove its token here as a final guarantee that teardown cannot
-  ;; retain the backend. Acquire the live-operation lock before the registry
-  ;; lock, matching cancel-target lookup, but release it before taking the latter.
+  ;; Clear EXECUTING even when query finalization was interrupted during
+  ;; admission. Deferred cancellation must not target a retired backend.
   ;; Retire lifetime tokens under WAL exclusion first, then release that lock
   ;; before taking the live-operation and registry locks during teardown.
   (sb-sys:without-interrupts
@@ -216,7 +213,6 @@ Registry removal is conditional on exact ownership; repeated cleanup is safe."
                  (backend-cancel-pending backend) nil
                  (backend-termination-pending backend) nil
                  (backend-thread backend) nil)
-           (remhash backend *live-operation-backend-query-tokens*)
            (sb-thread:condition-broadcast *live-operation-cv*))
       (sb-thread:release-mutex *live-operation-lock*))
     (sb-thread:grab-mutex *backend-registry-lock*)

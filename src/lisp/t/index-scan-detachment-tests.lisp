@@ -1,30 +1,21 @@
 (in-package #:pg-physical-tests)
 
 (defun detachment-test-cursor (count &optional (node 901))
-  (let ((key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7)))
-    (pg::make-btree-equal-cursor
-     :relfilenode node :key key
-     :stack (list (pg::make-btree-equal-cursor-frame
-                   :level 0
-                   :entries (loop for block from 1 to count collect (cons block 1))
-                   :end (1- count))))))
+  (pg::make-btree-equal-cursor
+   :relfilenode node :key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7)
+   :tids (loop for block from 1 to count collect (pg::btree-tid-key block 1))))
 
 (defun detachment-test-tail (cursor)
   (loop for tid = (pg::btree-cursor-next-tid cursor) while tid collect tid))
 
 (defun call-with-multileaf-detachment-test-cursor (function)
-  (let* ((key (make-array 1 :element-type '(unsigned-byte 8) :initial-element 7))
+  (let* ((key (pg::encode-index-key '(7) '(:int4)))
          (pages (make-hash-table :test #'eql))
          (read (symbol-function 'pg::buf-acquire-read-page))
-         (cursor
-           (pg::make-btree-equal-cursor
-            :relfilenode 901 :key key
-            :stack (list
-                    (pg::make-btree-equal-cursor-frame
-                     :level 0 :entries (list (cons 1 1) (cons 2 1)) :end 1)
-                    (pg::make-btree-equal-cursor-frame
-                     :level 1 :next 1 :end 2
-                     :entries (list (cons key 501) (cons key 502) (cons key 503)))))))
+         (cursor (pg::make-btree-equal-cursor :relfilenode 901 :key key)))
+    (setf (gethash 499 pages) (pg::btree-page-build (list (cons key 500)) t)
+          (gethash 500 pages) (pg::btree-page-build
+                               (loop for block from 501 to 503 collect (cons key block)) t))
     (loop for block from 501 to 503
           for first from 1 by 2
           do (setf (gethash block pages)
@@ -33,10 +24,11 @@
     (unwind-protect
          (progn
            (setf (symbol-function 'pg::buf-acquire-read-page)
-                 (lambda (handle node block &optional (fork :main))
+                 (lambda (handle node block &optional (fork :main) scratch)
                    (if (= node 901)
                        (setf (pg::buf-page-handle-page handle) (gethash block pages))
-                       (funcall read handle node block fork))))
+                       (funcall read handle node block fork scratch))))
+           (pg::btree-equal-cursor-load-node cursor 2 499)
            (funcall function cursor pages))
       (setf (symbol-function 'pg::buf-acquire-read-page) read))))
 
@@ -100,6 +92,19 @@
                  (cl-spec:run-property 'cloned-index-cursor-preserves-unread-position :seed 73))))
       (ok (eq :passed (getf data :status)) (format nil "~s" data))))
 
+(deftest cloned-index-cursor-isolates-unread-leaves-and-returned-tids
+    (call-with-multileaf-detachment-test-cursor
+     (lambda (cursor pages)
+       (declare (ignore pages))
+       (let ((clone (pg::clone-btree-equal-cursor cursor)))
+         (ok (equal '(1 . 1) (pg::btree-cursor-next-tid cursor)))
+         (ok (equal '(1 . 1) (pg::btree-cursor-next-tid clone))))
+       (let ((clone (pg::clone-btree-equal-cursor cursor)))
+         (setf (car (pg::btree-cursor-next-tid clone)) 999)
+         (ok (equal '((3 . 1) (4 . 1) (5 . 1) (6 . 1)) (detachment-test-tail clone)))
+         (ok (equal '((2 . 1) (3 . 1) (4 . 1) (5 . 1) (6 . 1))
+                    (detachment-test-tail cursor)))))))
+
 (deftest multileaf-index-detachment-preserves-parent-continuations-on-success-and-failure
     (dolist (mode '(:detach :seal-failure))
       (call-with-detachment-test-state
@@ -141,9 +146,9 @@
           (lambda (lease)
             (ok (eq :stop
                     (pg::call-with-select-index-cursor
-                     cursor lease (lambda (tid) (declare (ignore tid)) (incf calls) :stop))))))
-         (ok (= 1 calls))
-         (ok (= 1 (pg::btree-equal-cursor-frame-next (first (pg::btree-equal-cursor-stack cursor)))))
+                     cursor lease (lambda (tid) (declare (ignore tid)) (incf calls) :stop))))
+            (ok (= 1 calls))
+            (ok (equal '(2 . 1) (pg::btree-cursor-next-tid cursor)))))
          (ok (null (uiop:directory-files root)))))))
 
 (deftest detached-index-cursor-resumes-once-without-a-read-lease
@@ -364,7 +369,7 @@
                     902
                     (lambda ()
                       (setf entered t)
-                      (ok (pg::select-index-domain-covered-p pg::*select-index-lease-domain*)))))))
+                      (ok (pg::covering-select-index-lease-group pg::*select-index-lease-domain*)))))))
            (setf (symbol-function 'pg::acquire-btree-read-lease) acquire))
          (ok entered)
          (ok (null (uiop:directory-files root)))))))
@@ -432,7 +437,7 @@
             (lambda (plan)
               (declare (ignore plan))
               (incf setups)
-              (ok (pg::select-index-domain-covered-p pg::*select-index-lease-domain*))
+              (ok (pg::covering-select-index-lease-group pg::*select-index-lease-domain*))
               (pg::call-with-live-operation-parked
                (lambda ()
                  (ok (notany #'pg::btree-read-lease-active-p pg::*btree-read-leases*)))))))
@@ -463,7 +468,7 @@
                          (lambda (node value function)
                            (declare (ignore node value function))
                            (incf cursors)
-                           (ok (pg::select-index-domain-covered-p pg::*select-index-lease-domain*))
+                           (ok (pg::covering-select-index-lease-group pg::*select-index-lease-domain*))
                            (ok (plusp (pg::btree-relation-lock-state-reader-count
                                        (pg::btree-relation-lock 901))))
                            (ok (plusp (pg::btree-relation-lock-state-reader-count
@@ -554,7 +559,7 @@
                    (pg::call-with-current-select-index-domain
                     903
                     (lambda ()
-                      (ok (pg::select-index-domain-covered-p pg::*select-index-lease-domain*))
+                      (ok (pg::covering-select-index-lease-group pg::*select-index-lease-domain*))
                       (pg::call-with-live-operation-parked
                        (lambda ()
                          (ok (notany #'pg::btree-read-lease-active-p pg::*btree-read-leases*))
@@ -565,10 +570,79 @@
                       (pg::call-with-current-select-index-domain
                        901
                        (lambda ()
-                         (ok (pg::select-index-domain-covered-p pg::*select-index-lease-domain*)))))))))
+                         (ok (pg::covering-select-index-lease-group pg::*select-index-lease-domain*)))))))))
            (setf (symbol-function 'pg::release-btree-read-lease) release)
            (sb-thread:signal-semaphore release-writer))
          (ok (null (uiop:directory-files root)))))))
+
+(deftest iterator-buffers-tids-when-key-evaluation-parks
+    (call-with-detachment-test-state
+     (lambda (root)
+       (let* ((pg::*iterator-index-scan-domain-p* t)
+              (path (pg::make-select-scan-path
+                     :kind :index-scan
+                     :index (pg::make-pg-index :oid 200901 :relfilenode 901
+                                               :table-oid 100901 :columns '(1))))
+              (key (symbol-function 'pg::select-scan-index-key))
+              (cursor (symbol-function 'pg::call-with-btree-equal-cursor))
+              (keys 0))
+         (unwind-protect
+              (pg::with-live-operation
+                (call-with-detachment-test-plan
+                 '(902 901)
+                 (lambda ()
+                   (setf (symbol-function 'pg::select-scan-index-key)
+                         (lambda (table path environment)
+                           (declare (ignore table path environment))
+                           (incf keys)
+                           (pg::call-with-live-operation-parked (lambda () :resumed))
+                           #(7))
+                         (symbol-function 'pg::call-with-btree-equal-cursor)
+                         (lambda (node value function)
+                           (ok (equalp value #(7)))
+                           (ok (pg::borrow-select-index-lease 902))
+                           (pg::call-with-btree-relation-read-lease
+                            node (lambda (lease) (funcall function (detachment-test-cursor 2 node) lease)))))
+                   (let ((iterator (pg::make-select-index-tid-iterator nil path nil)))
+                     (unwind-protect
+                          (progn
+                            (ok (equalp (pg::sql-iterator-next iterator) #(1 1)))
+                            (ok (null (pg::borrow-select-index-lease 901)))
+                            (ok (equalp (pg::sql-iterator-next iterator) #(2 1)))
+                            (ok (not (nth-value 1 (pg::sql-iterator-next iterator)))))
+                       (pg::close-sql-iterator iterator))))))
+           (setf (symbol-function 'pg::select-scan-index-key) key
+                 (symbol-function 'pg::call-with-btree-equal-cursor) cursor))
+         (ok (= 1 keys))
+         (ok (null (uiop:directory-files root)))))))
+
+(deftest iterator-borrows-only-from-a-covered-domain
+    (call-with-detachment-test-state
+     (lambda (root)
+       (declare (ignore root))
+       (pg::with-live-operation
+         (call-with-detachment-test-plan
+          '(902 901)
+          (lambda ()
+            (let* ((group (first pg::*select-index-lease-groups*))
+                   (leases (pg::select-index-lease-group-leases group))
+                   (low (cdr (assoc 901 leases))))
+              (ok (eq low (pg::borrow-select-index-lease 901)))
+              (ok (intake-fails-p (lambda () (pg::borrow-select-index-lease 903))))
+              ;; Partial release leaves 901 active, but cannot lend a cursor.
+              (pg::release-btree-read-lease (cdr (assoc 902 leases)))
+              (ok (pg::btree-read-lease-active-p low))
+              (ok (null (pg::borrow-select-index-lease 901)))
+              (pg::call-with-live-operation-parked (lambda () :resumed))
+              (ok (not (pg::btree-read-lease-active-p low)))
+              (ok (null (pg::borrow-select-index-lease 901)))
+              (pg::call-with-current-select-index-domain
+               901
+               (lambda ()
+                 (let ((lease (pg::borrow-select-index-lease 901)))
+                   (ok (pg::btree-read-lease-active-p lease))
+                   (ok (not (eq low lease))))))
+              (ok (null (pg::borrow-select-index-lease 901))))))))))
 
 (deftest an-empty-plan-domain-still-rejects-an-unselected-index
     (call-with-detachment-test-state

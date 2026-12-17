@@ -122,7 +122,7 @@ old identity before publishing the event and replacement catalog object."
         (let ((target (with-write-lock
                         (concurrent-drop-target table name index if-exists))))
           (when target
-            (when (pg-index-constraint-owned-p target)
+            (when (pg-index-constraint-p target)
               (ereport "2BP01"
                        "cannot drop index \"~a\" because constraint \"~a\" on table \"~a\" requires it"
                        name name (pg-class-name table)))
@@ -150,7 +150,6 @@ old identity before publishing the event and replacement catalog object."
         (let ((index (allocate-index-definition table ast columns)))
           (setf (pg-index-ready-p index) nil
                 (pg-index-logical-visible-p index) nil)
-          (save-catalog :applied-logical-event-id nil)
           (values index (index-build-routine-bindings index)))))))
 
 (defun publish-concurrent-index-definition (database table index if-not-exists routine-bindings)
@@ -159,7 +158,7 @@ old identity before publishing the event and replacement catalog object."
      (lambda ()
        (with-write-catalog-locks
          (ensure-current-table table)
-        (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
+         (validate-index-build-routine-bindings routine-bindings #'sql-stored-routine-by-oid)
          (let ((name (pg-index-name index))
                (old-indexes (pg-class-indexes table)))
            (when (concurrent-index-name-available-p database name if-not-exists)

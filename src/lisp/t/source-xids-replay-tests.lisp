@@ -68,7 +68,7 @@
                                       (pg::wal-encode-running-xacts 8 '(5 7) t)))
            (initial (pg::physical-source-xids-next nil first 8))
            (commit (source-xids-record pg::+wal-record-commit+ (pg::wal-record-end first)
-                                       (empty-octets) 5))
+                                       (pg::wal-encode-commit-timestamp 0) 5))
            (completed (pg::physical-source-xids-next initial commit 8))
            (later (source-xids-record pg::+wal-record-running-xacts+ (pg::wal-record-end commit)
                                       (pg::wal-encode-running-xacts 9 '(5 7 8) t)))
@@ -90,7 +90,7 @@
                                        (pg::wal-record-end anchor) (empty-octets)))
            (gap (pg::physical-source-xids-next state marker 55))
            (commit (source-xids-record pg::+wal-record-commit+
-                                       (pg::wal-record-end marker) (empty-octets) 3))
+                                       (pg::wal-record-end marker) (pg::wal-encode-commit-timestamp 0) 3))
            (after (pg::physical-source-xids-next gap commit 55)))
       (ok (equal '(3 49) (getf state :running)))
       (ok (equal '(3 49 50 51 52 53 54) (getf gap :running)))
@@ -222,7 +222,7 @@
   (let* ((state (pg::running-xacts-anchor
                  (list :next-xid 10 :running '(3 7) :complete t) 100))
          (marker (source-xids-record pg::+wal-record-batch-start+ 100 (empty-octets)))
-         (commit (source-xids-record pg::+wal-record-commit+ 132 (empty-octets)
+         (commit (source-xids-record pg::+wal-record-commit+ 132 (pg::wal-encode-commit-timestamp 0)
                                      (if (zerop selector) 3 7)))
          (end (+ 10 first-gap second-gap))
          (after (pg::physical-source-xids-next
@@ -281,7 +281,7 @@
                  (ok (equal '(3 49) (getf (getf pg::*physical-recovery-state* :source-xids) :running)))
                  (ok (= end (getf (getf pg::*physical-recovery-state* :source-xids) :through)))
                  (let* ((start (pg::wal-record-end pages))
-                        (raw (pg::wal-encode-record pg::+wal-record-commit+ 55 start (empty-octets)))
+                        (raw (pg::wal-encode-record pg::+wal-record-commit+ 55 start (pg::wal-encode-commit-timestamp 0)))
                         (finish (+ start (length raw))))
                    (pg::physical-store-input store start raw)
                    (pg::physical-store-flush store)
@@ -337,7 +337,7 @@
                     (second (source-xids-record pg::+wal-record-pages+ second-start
                                                 (pg::wal-encode-page-images (list second-image) second-end)))
                     (commit (source-xids-record pg::+wal-record-commit+ (pg::wal-record-end second)
-                                                (empty-octets) 55))
+                                                (pg::wal-encode-commit-timestamp 0) 55))
                     (old-progress pg::*last-replay-lsn*)
                     (old-next pg::*next-xid*))
                (dolist (record (list start first second commit))

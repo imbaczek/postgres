@@ -9,7 +9,6 @@
         (pg::*backend-registry* (make-hash-table :test #'eql))
         (pg::*n-backends* 0)
         (pg::*backend* nil)
-        (pg::*live-operation-backend-query-tokens* (make-hash-table :test #'eq))
         (pg::*live-operation-cleanup-backends* nil)
         (pg::*live-operation-admission-open* t))
     (unwind-protect (funcall function)

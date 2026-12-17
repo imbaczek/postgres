@@ -271,11 +271,6 @@ Capture the replication source identity for later sender registration."
 
 ;;; ---- query dispatch ----
 
-(defun query-string (message)
-  (let* ((payload (frontend-message-payload message))
-         (end (or (position 0 payload) (length payload))))
-    (bytes->string payload :start 0 :end end :compact-ascii-p t)))
-
 (defun transaction-ending-statement-p (statement)
   (member (getf statement :type) '(:commit :rollback)))
 
@@ -293,7 +288,7 @@ Capture the replication source identity for later sender registration."
 
 (defun simple-query-payload-starts-with-word-p
     (payload words &optional (end (and payload
-                                       (or (position 0 payload) (length payload)))) (sql-trivia-p t))
+                                       (or (zero-octet-position payload) (length payload)))) (sql-trivia-p t))
   "Classify a raw query's first word before reload admission and full decoding."
   (unless payload
     (return-from simple-query-payload-starts-with-word-p nil))
@@ -346,7 +341,7 @@ Capture the replication source identity for later sender registration."
 
 (defun simple-query-payload-starts-with-transaction-end-p
     (payload &optional (end (and payload
-                                 (or (position 0 payload) (length payload)))))
+                                 (or (zero-octet-position payload) (length payload)))))
   "Recognize a possible transaction end; the SQL parser remains authoritative."
   (simple-query-payload-starts-with-word-p
    payload '("COMMIT" "ROLLBACK" "END" "ABORT") end))
@@ -363,16 +358,15 @@ Database walsenders fall back to SQL for a leading comment or empty statement."
              "BASE_BACKUP" "BASE_BACKUP_NATIVE" "CAPTURE_BACKUP_NATIVE" "BACKUP_LEASE_STATUS" "BACKUP_LEASE_ABORT" "BACKUP_LEASE_HANDOFF" "BACKUP_LEASE_CLEANUP_SELECTED" "BACKUP_LEASE_PREPARE_FOLLOW" "BACKUP_LEASE_CANCEL_FOLLOW"
              "BACKUP_LEASE_PROVE_REWIND" "CAPTURE_REWIND_NATIVE" "REPLAY_REWIND_NATIVE" "IDENTIFY_REWIND_ORIGIN"
              "UPLOAD_MANIFEST" "ALTER_REPLICATION_SLOT" "SHOW")
-   (and payload (or (position 0 payload) (length payload))) nil))
+   (and payload (or (zero-octet-position payload) (length payload))) nil))
 
 (defun simple-query-frame-needs-drain-p (length-bytes payload)
   "Route malformed query frames through drain so their fatal error can clean up.
 
 The admitted decoder repeats these checks authoritatively."
   (or (not (frontend-frame-envelope-valid-p length-bytes payload))
-      (let ((terminator (position 0 payload)))
-        (or (not (and terminator
-                      (= terminator (1- (length payload)))))
+      (let ((terminator (simple-query-terminator payload)))
+        (or (null terminator)
             (simple-query-payload-starts-with-transaction-end-p
              payload terminator)))))
 
@@ -389,7 +383,7 @@ The admitted decoder repeats these checks authoritatively."
             (progn
               ;; Only transactions and already-admitted sessions captured at
               ;; gate closure can continue through the drain lane.
-              (with-live-operation-query-dispatch drain-command-p
+              (with-live-operation-query-dispatch (drain-command-p)
                 (report-hot-standby-status stream)
                 (setf query
                       (query-string
@@ -512,139 +506,138 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
   ;; Keep the deadline across suspended and empty Executes. Sync and
   ;; completed nonempty Executes end it. Errors discard execution state.
   (let ((state *extended-query-state*) (*extended-execute-keep-deadline-p* nil))
-    (with-backend-query-execution (:cleanup :query-state)
-      (with-live-operation-query-dispatch t
-        (handler-case
-            (progn
-              (when (extended-query-state-statement-deadline state)
-                (setf (backend-statement-deadline *backend*)
-                      (extended-query-state-statement-deadline state)))
-              (if (extended-bind-spool-p payload)
-                  (unless (and (= type-byte (char-code #\B))
-                               (frontend-frame-envelope-valid-p length-bytes payload))
-                    (malformed-protocol-message "invalid spooled Bind frame"))
-                  (decode-frontend-message type-byte length-bytes payload))
-              (when (and (eq *live-operation-current-lane* :drain)
+    (with-backend-query-execution (:cleanup :dispatch)
+      (handler-case
+          (progn
+            (when (extended-query-state-statement-deadline state)
+              (setf (backend-statement-deadline *backend*)
+                    (extended-query-state-statement-deadline state)))
+            (if (extended-bind-spool-p payload)
+                (unless (and (= type-byte (char-code #\B))
+                             (frontend-frame-envelope-valid-p length-bytes payload))
+                  (malformed-protocol-message "invalid spooled Bind frame"))
+                (validate-frontend-frame type-byte length-bytes payload))
+            (when (and (eq *live-operation-current-lane* :drain)
+                       (/= type-byte (char-code #\S)))
+              (ereport "0A000" "extended query cannot start work during reload drain"))
+            (arm-statement-timeout)
+            (check-for-interrupts)
+            (unless (= type-byte (char-code #\S))
+              (setf (extended-query-state-in-cycle-p state) t))
+            (unless (and (extended-query-state-ignore-until-sync state)
                          (/= type-byte (char-code #\S)))
-                (ereport "0A000" "extended query cannot start work during reload drain"))
-              (arm-statement-timeout)
-              (check-for-interrupts)
-              (unless (= type-byte (char-code #\S))
-                (setf (extended-query-state-in-cycle-p state) t))
-              (unless (and (extended-query-state-ignore-until-sync state)
-                           (/= type-byte (char-code #\S)))
-                (extended-apply-operation stream
-                                          (if (extended-bind-spool-p payload)
-                                              (progn
-                                                (extended-verify-bind-spool payload)
-                                                (extended-parse-bind-spool payload))
-                                              (extended-parse-frame (code-char type-byte) payload))
-                                          payload))
-              (setf (extended-query-state-statement-deadline state)
-                    (unless (or (= type-byte (char-code #\S))
-                                (and (= type-byte (char-code #\E))
-                                     (not *extended-execute-keep-deadline-p*)))
-                      (backend-statement-deadline *backend*))))
-          (error (condition)
-            (when (fatal-error-p condition) (error condition))
-            (let ((implicit (extended-query-state-implicit-p state)))
-              (note-query-error)
-              (when *physical-slot-cold-cleanup-owner*
-                (send-error-response stream condition)
-                (finish-output stream)
-                (return-from handle-extended-query-frame :terminate))
-              (setf (extended-query-state-statement-deadline state) nil
-                    (extended-query-state-executed-in-cycle-p state) nil)
-              (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-                (extended-clear-portals-for-backend *backend* :discard-observations-p t))
-              (when implicit
-                (unless (eq (backend-state *backend*) :idle) (abort-transaction))
-                (restore-session-settings stream))
-              (setf (extended-query-state-implicit-p state) nil
-                    (extended-query-state-ignore-until-sync state) t)
+              (flet ((dispatch (operation)
+                       (extended-apply-operation stream operation payload)))
+                (declare (dynamic-extent #'dispatch))
+                (if (extended-bind-spool-p payload)
+                    (progn
+                      (extended-verify-bind-spool payload)
+                      (dispatch (extended-parse-bind-spool payload)))
+                    (call-with-parsed-extended-frame (code-char type-byte) payload #'dispatch))))
+            (setf (extended-query-state-statement-deadline state)
+                  (unless (or (= type-byte (char-code #\S))
+                              (and (= type-byte (char-code #\E))
+                                   (not *extended-execute-keep-deadline-p*)))
+                    (backend-statement-deadline *backend*))))
+        (error (condition)
+          (when (fatal-error-p condition) (error condition))
+          (let ((implicit (extended-query-state-implicit-p state)))
+            (note-query-error)
+            (when *physical-slot-cold-cleanup-owner*
               (send-error-response stream condition)
-              (when (= type-byte (char-code #\S))
-                (setf (extended-query-state-ignore-until-sync state) nil
-                      (extended-query-state-in-cycle-p state) nil)
-                (send-ready-for-query stream (transaction-status-char)))))))))
+              (finish-output stream)
+              (return-from handle-extended-query-frame :terminate))
+            (setf (extended-query-state-statement-deadline state) nil
+                  (extended-query-state-executed-in-cycle-p state) nil)
+            (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
+              (extended-clear-portals-for-backend *backend* :discard-observations-p t))
+            (when implicit
+              (unless (eq (backend-state *backend*) :idle) (abort-transaction))
+              (restore-session-settings stream))
+            (setf (extended-query-state-implicit-p state) nil
+                  (extended-query-state-ignore-until-sync state) t)
+            (send-error-response stream condition)
+            (when (= type-byte (char-code #\S))
+              (setf (extended-query-state-ignore-until-sync state) nil
+                    (extended-query-state-in-cycle-p state) nil)
+              (send-ready-for-query stream (transaction-status-char))))))))
   :continue)
 
 (defun handle-extended-implicit-simple-query (stream type-byte length-bytes payload)
   "Run a Simple Query while an extended implicit transaction is still open."
   (let ((state *extended-query-state*) (backend *backend*) (completed nil) (cleaned nil))
-    (with-backend-query-execution (:backend backend :cleanup :query-state)
-      (with-live-operation-query-dispatch t
-        (let* ((message (decode-frontend-message type-byte length-bytes payload))
-               (query (query-string message)))
-          (extended-drop-portal state "")
-          (remhash "" (extended-query-state-statements state))
-          (setf (extended-query-state-statement-deadline state) nil)
-          (multiple-value-bind (statements parsed-p)
-              (exec-simple-query stream query :prepare-only-p t
-                                              :start-execution-p nil :finish-execution-p nil)
-            (when (and parsed-p
-                       (not (every (lambda (statement)
-                                     (member (getf statement :type)
-                                             '(:select :insert :update :delete :merge :set :reset :show :do :deallocate
-                                               :begin :commit :rollback)))
-                                   statements)))
-              (setf parsed-p nil)
-              (send-error-response stream
-                                   (make-condition 'pg-error :sqlstate "0A000"
-                                                             :message "utility command in an extended implicit transaction is not supported")))
-            (when (and parsed-p (eq *live-operation-current-lane* :drain))
-              (let ((ending (position-if #'transaction-ending-statement-p statements)))
-                (when (and ending (< (1+ ending) (length statements)))
-                  (setf parsed-p nil)
-                  (send-error-response stream
-                                       (make-condition 'pg-error :sqlstate "0A000"
-                                                                 :message "mixed query suffix cannot run during reload drain")))))
-            (when parsed-p
-              (let ((*extended-simple-multi-p* (not (null (rest statements))))
-                    (*deferred-command-completes* nil))
-                (multiple-value-bind (result ok)
-                    (exec-simple-query stream query :statements statements
-                                                    :start-execution-p nil :finish-execution-p nil)
-                  (declare (ignore result))
-                  (setf completed ok))
-                (when completed
-                  (handler-case
-                      (progn
-                        (when (and *extended-simple-multi-p*
-                                   (eq (backend-state backend) :in-progress)
-                                   (not (backend-explicit backend)))
-                          (commit-transaction))
-                        (dolist (response (nreverse *deferred-command-completes*))
-                          (apply #'send-command-complete response)))
-                    (error (condition)
-                      (when (fatal-error-p condition) (error condition))
-                      (setf completed nil)
-                      (unless (backend-explicit backend)
-                        (unless (eq (backend-state backend) :idle) (abort-transaction))
-                        (restore-session-settings stream))
-                      (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-                        (extended-clear-portals-for-backend *backend*))
-                      (setf (extended-query-state-implicit-p state) nil cleaned t)
-                      (send-error-response stream
-                                           (if (typep condition 'pg-error) condition
-                                               (make-condition 'pg-error :sqlstate "XX000"
-                                                                         :message (princ-to-string condition)))))))))
-            (unless (or completed cleaned)
-              (unless (backend-explicit backend)
-                (unless (eq (backend-state backend) :idle) (abort-transaction))
-                (restore-session-settings stream)))
-            (when (or (not completed) (eq (backend-state backend) :idle)
-                      (backend-explicit backend))
-              (setf (extended-query-state-implicit-p state) nil
-                    (extended-query-state-executed-in-cycle-p state) nil)
-              (when (or (not completed) (eq (backend-state backend) :idle))
-                (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
-                  (extended-clear-portals-for-backend *backend*))))
-            (send-ready-for-query stream (transaction-status-char)))))))
+    (with-backend-query-execution (:backend backend :cleanup :dispatch)
+      (let* ((message (decode-frontend-message type-byte length-bytes payload))
+             (query (query-string message)))
+        (extended-drop-portal state "")
+        (remhash "" (extended-query-state-statements state))
+        (setf (extended-query-state-statement-deadline state) nil)
+        (multiple-value-bind (statements parsed-p)
+            (exec-simple-query stream query :prepare-only-p t
+                                            :start-execution-p nil :finish-execution-p nil)
+          (when (and parsed-p
+                     (not (every (lambda (statement)
+                                   (member (getf statement :type)
+                                           '(:select :insert :update :delete :merge :set :reset :show :do :deallocate
+                                             :begin :commit :rollback)))
+                                 statements)))
+            (setf parsed-p nil)
+            (send-error-response stream
+                                 (make-condition 'pg-error :sqlstate "0A000"
+                                                           :message "utility command in an extended implicit transaction is not supported")))
+          (when (and parsed-p (eq *live-operation-current-lane* :drain))
+            (let ((ending (position-if #'transaction-ending-statement-p statements)))
+              (when (and ending (< (1+ ending) (length statements)))
+                (setf parsed-p nil)
+                (send-error-response stream
+                                     (make-condition 'pg-error :sqlstate "0A000"
+                                                               :message "mixed query suffix cannot run during reload drain")))))
+          (when parsed-p
+            (let ((*extended-simple-multi-p* (not (null (rest statements))))
+                  (*deferred-command-completes* nil))
+              (multiple-value-bind (result ok)
+                  (exec-simple-query stream query :statements statements
+                                                  :start-execution-p nil :finish-execution-p nil)
+                (declare (ignore result))
+                (setf completed ok))
+              (when completed
+                (handler-case
+                    (progn
+                      (when (and *extended-simple-multi-p*
+                                 (eq (backend-state backend) :in-progress)
+                                 (not (backend-explicit backend)))
+                        (commit-transaction))
+                      (dolist (response (nreverse *deferred-command-completes*))
+                        (apply #'send-command-complete response)))
+                  (error (condition)
+                    (when (fatal-error-p condition) (error condition))
+                    (setf completed nil)
+                    (unless (backend-explicit backend)
+                      (unless (eq (backend-state backend) :idle) (abort-transaction))
+                      (restore-session-settings stream))
+                    (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
+                      (extended-clear-portals-for-backend *backend*))
+                    (setf (extended-query-state-implicit-p state) nil cleaned t)
+                    (send-error-response stream
+                                         (if (typep condition 'pg-error) condition
+                                             (make-condition 'pg-error :sqlstate "XX000"
+                                                                       :message (princ-to-string condition)))))))))
+          (unless (or completed cleaned)
+            (unless (backend-explicit backend)
+              (unless (eq (backend-state backend) :idle) (abort-transaction))
+              (restore-session-settings stream)))
+          (when (or (not completed) (eq (backend-state backend) :idle)
+                    (backend-explicit backend))
+            (setf (extended-query-state-implicit-p state) nil
+                  (extended-query-state-executed-in-cycle-p state) nil)
+            (when (or (not completed) (eq (backend-state backend) :idle))
+              (let ((*preserve-failed-extended-portals* (eq (backend-state *backend*) :aborted)))
+                (extended-clear-portals-for-backend *backend*))))
+          (send-ready-for-query stream (transaction-status-char))))))
   :continue)
 
 (defun %dispatch-frontend-frame (stream type-byte length-bytes payload)
-  "Admit a raw frame before protocol validation and message construction."
+  "Admit a raw frame before protocol validation."
   (when (and (eq (backend-replication-mode *backend*) :physical)
              (not (string= (backend-startup-user *backend*) "postgres"))
              (not (member (code-char type-byte) '(#\Q #\X))))
@@ -654,8 +647,8 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
           (extended-query-state-ignore-until-sync *extended-query-state*)
           (not (member (code-char type-byte) '(#\S #\X))))
      (unless (frontend-frame-envelope-valid-p length-bytes payload)
-       (with-live-operation-query-dispatch t
-         (decode-frontend-message type-byte length-bytes payload)))
+       (with-live-operation-query-dispatch (t)
+         (validate-frontend-frame type-byte length-bytes payload)))
      :continue)
     ;; Query dispatch needs its byte-only classifier first so an already-active
     ;; transaction can still send COMMIT/ROLLBACK while reload drains.
@@ -668,8 +661,8 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
     ((= type-byte (char-code #\Q))
      (when (and *extended-query-state* (extended-query-state-implicit-p *extended-query-state*)
                 (not (extended-query-state-executed-in-cycle-p *extended-query-state*)))
-       (with-live-operation-query-dispatch t
-         (decode-frontend-message type-byte length-bytes payload)
+       (with-live-operation-query-dispatch (t)
+         (validate-frontend-frame type-byte length-bytes payload)
          (when (eq (backend-state *backend*) :in-progress) (commit-transaction))
          (setf (extended-query-state-implicit-p *extended-query-state*) nil
                (extended-query-state-executed-in-cycle-p *extended-query-state*) nil)
@@ -689,76 +682,96 @@ HANDLE-SIMPLE-QUERY-FRAME so decoding occurs after admission."
     ;; COPY messages already queued by a client may outlive a failed COPY.
     ((find (code-char type-byte) "dcf")
      (with-live-operation
-       (decode-frontend-message type-byte length-bytes payload)
+       (validate-frontend-frame type-byte length-bytes payload)
        :continue))
     ((find (code-char type-byte) "PBESCHD")
      (handle-extended-query-frame stream type-byte length-bytes payload))
     ;; A captured active session may terminate during drain so its transaction
     ;; cleanup can complete. Idle sessions wait for ordinary admission.
     ((= type-byte (char-code #\X))
-     (with-live-operation-query-dispatch t
-       (decode-frontend-message type-byte length-bytes payload)
+     (with-live-operation-query-dispatch (t)
+       (validate-frontend-frame type-byte length-bytes payload)
        :terminate))
     ((and *extended-query-state* (extended-query-state-in-cycle-p *extended-query-state*))
      (handle-extended-query-frame stream type-byte length-bytes payload))
     ((not (frontend-frame-envelope-valid-p length-bytes payload))
      ;; Bad frame shape must reach fatal validation during drain so it can
      ;; release any transaction holding up the reload.
-     (with-live-operation-query-dispatch t
-       (decode-frontend-message type-byte length-bytes payload)
+     (with-live-operation-query-dispatch (t)
+       (validate-frontend-frame type-byte length-bytes payload)
        :continue))
     (t
      (with-live-operation
-       (decode-frontend-message type-byte length-bytes payload)
+       (validate-frontend-frame type-byte length-bytes payload)
        (malformed-protocol-message "unsupported frontend message type")))))
 
 (defun dispatch-frontend-frame (stream type-byte length-bytes payload)
   "Dispatch a frame, then drain recycling without waiting for admission or owner exit.
 Preserve all dispatch values, including secondary values, for the caller."
-  (let* ((*extended-query-state*
-           (or *extended-query-state* (extended-query-state-for-backend *backend*)))
-         (results (multiple-value-list
-                   (%dispatch-frontend-frame stream type-byte length-bytes payload))))
-    (unless (eq (first results) :terminate) (wal-finish-pending-slot-recycling))
-    (values-list results)))
+  (let ((*extended-query-state*
+          (or *extended-query-state* (extended-query-state-for-backend *backend*))))
+    (multiple-value-call
+        (lambda (&rest results)
+          (declare (dynamic-extent results))
+          (unless (eq (first results) :terminate) (wal-finish-pending-slot-recycling))
+          (values-list results))
+      (%dispatch-frontend-frame stream type-byte length-bytes payload))))
 
 ;;; ---- backend loop ----
 
+(defun read-backend-frame (stream header bodies)
+  "Return the type byte, length word and body, or NIL at initial EOF.
+Leave missing fields NIL for admitted validation, including a short body
+or invalid length. Unlike READ-MESSAGE-FRAME, return a large Bind's byte
+count without consuming it so the caller can spool it. Short extended
+messages borrow exact-size storage through dispatch. Names and SQL are
+decoded strings. Bind decodes text and copies binary fields before publication."
+  (declare (type (simple-array (unsigned-byte 8) (4)) header)
+           (type simple-vector bodies)
+           (inline bytes-to-u32)
+           (optimize (speed 3)))
+  (with-backend-client-read-wait
+    (let ((type (read-byte stream nil nil)))
+      (unless type (return-from read-backend-frame nil))
+      (unless (= 4 (read-sequence header stream))
+        (return-from read-backend-frame (values type nil nil)))
+      (let* ((length (bytes-to-u32 header 0))
+             (size (- length 4)))
+        (values type header
+                (cond ((not (<= 4 length +max-query-message-size+)) nil)
+                      ((and (= type (char-code #\B)) (> length (* 1024 1024))) size)
+                      ((and (< size (length bodies))
+                            (or (zerop size) (member (code-char type) '(#\B #\E #\P #\C #\D))))
+                       (let ((buffer (or (svref bodies size)
+                                         (setf (svref bodies size)
+                                               (make-array size :element-type '(unsigned-byte 8))))))
+                         (when (or (zerop size) (= size (read-sequence buffer stream))) buffer)))
+                      (t (read-exact-bytes stream size))))))))
+
 (defun backend-loop (stream)
   "Process frontend messages until termination or suppressed output closes the session."
-  (loop
-    (when *physical-slot-cold-cleanup-owner* (return))
-    (when (wal-sender-backend-stopping-p *backend*)
-      (ereport-fatal "57P01" "WAL sender is stopping"))
-    (check-backend-frontend-output)
-    (let ((type-byte (with-backend-client-read-wait
-                       (read-byte stream nil nil))))
-      (unless type-byte (return))
-      (multiple-value-bind (length-bytes got)
-          (with-backend-client-read-wait
-            (read-exact-bytes stream 4))
-        (declare (ignore got))
-        (let ((length (and length-bytes (bytes-to-u32 length-bytes 0))))
-          (if (and (= type-byte (char-code #\B)) length
-                   (<= 4 length +max-query-message-size+)
-                   (> length (* 1024 1024)))
+  (let ((header (make-array 4 :element-type '(unsigned-byte 8)))
+        (bodies (make-array 256 :initial-element nil)))
+    (loop
+      (when *physical-slot-cold-cleanup-owner* (return))
+      (when (wal-sender-backend-stopping-p *backend*)
+        (ereport-fatal "57P01" "WAL sender is stopping"))
+      (check-backend-frontend-output)
+      (multiple-value-bind (type length-bytes payload) (read-backend-frame stream header bodies)
+        (unless type (return))
+        (flet ((dispatch (body)
+                 (when (eq (dispatch-frontend-frame stream type length-bytes body) :terminate)
+                   (return))))
+          (if (integerp payload)
               (let ((complete nil))
                 (unwind-protect
                      (call-with-extended-bind-spool
-                      stream (- length 4)
+                      stream payload
                       (lambda (spool crc)
                         (setf complete t)
-                        (when (eq (dispatch-frontend-frame
-                                   stream type-byte length-bytes
-                                   (make-extended-bind-spool :stream spool :size (- length 4) :crc crc))
-                                  :terminate)
-                          (return))))
+                        (dispatch (make-extended-bind-spool :stream spool :size payload :crc crc))))
                   (unless complete (close stream :abort t))))
-              (let ((payload (when (and length (<= 4 length +max-query-message-size+))
-                               (with-backend-client-read-wait
-                                 (read-exact-bytes stream (- length 4))))))
-                (when (eq (dispatch-frontend-frame stream type-byte length-bytes payload) :terminate)
-                  (return)))))))))
+              (dispatch payload)))))))
 
 (defun finish-backend-connection (backend sock stream)
   "Finish through the backend's captured cleanup lane.
@@ -824,6 +837,7 @@ finish outer connection accounting after unregistering."
                                                     sb-thread:*current-thread*)))
                      (*output-stream* stream)
                      (*sql-prng-state* nil)
+                     (*sql-search-path-cache* '(nil))
                      (*sql-regex-cache* nil)
                      (*sql-regex-scratch* nil))
                  (setf backend *backend*)
@@ -844,7 +858,10 @@ finish outer connection accounting after unregistering."
                           ;; Use the startup identity even if the source changed before registration.
                           (when (backend-replication-mode *backend*)
                             (wal-sender-register *backend* (backend-replication-source-id *backend*)))
-                          (backend-loop stream)))
+                          ;; Reuse this backend's registered protocol state across frames.
+                          ;; Connection teardown remains responsible for retiring it.
+                          (let ((*extended-query-state* (extended-query-state-for-backend backend)))
+                            (backend-loop stream))))
                    ;; Fast teardown cannot wait behind a closed reload gate.
                    ;; MAIN retires its captured transaction after all clients exit.
                    (when (and *backend*
@@ -1085,8 +1102,7 @@ Hold the drained admission gate and borrow the real postmaster ownership."
           (physical-backup-lease-load-records)
           (physical-source-pin-load)
           (catalog-remove-orphan-relations)
-          (complete-xid-wraparound)
-          (migrate-legacy-catalog-oids)))))))
+          (complete-xid-wraparound)))))))
 
 (defun startup-check-cold-installation-state ()
   "Require no page, CLOG or WAL temporary cleanup debt before a cold stage.
@@ -1233,7 +1249,7 @@ throughout replay and shutdown."
   ;; space. Bound transient server allocations between collections while
   ;; preserving a smaller interval already selected by the runtime.
   (setf (sb-ext:bytes-consed-between-gcs)
-        (min (sb-ext:bytes-consed-between-gcs) (* 64 1024 1024)))
+        (min (sb-ext:bytes-consed-between-gcs) (* 32 1024 1024)))
   (multiple-value-bind (host port pgdata control-port control-socket
                         swank-port swank-bind-address temp-file-limit-bytes
                         sort-arena-limit-bytes max-slot-wal-keep-bytes startup-settings startup-native startup-overrides)

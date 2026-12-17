@@ -306,10 +306,15 @@ unchanged for standard-conforming strings."
     (return-from logical-read-source-identity (logical-standard-source-identity options)))
   (let ((source (logical-startup-source-client options)))
     (unwind-protect
-         (let* ((rows (pg-client-query source "SELECT pg_lisp_cluster_identity()"))
+         (let* ((rows (pg-client-query
+                       source
+                       "SELECT pg_catalog.pg_lisp_cluster_identity(), pg_catalog.pg_lisp_transactional_ddl_supported()"))
                 (row (first rows)))
            (unless (and row (stringp (aref row 0)) (plusp (length (aref row 0))))
              (error "publisher returned no durable cluster identity"))
+           ;; Discover an unsupported publisher before reseeding can drop its slot.
+           (unless (and (= (length row) 2) (equal (aref row 1) "t"))
+             (error "publisher does not support transactional DDL"))
            (aref row 0))
       (pg-client-close source))))
 
@@ -334,43 +339,28 @@ unchanged for standard-conforming strings."
                (error condition))))
       (pg-client-close client))))
 
-(defun logical-target-transactional-ddl-p (target)
-  "An older subscriber can still participate in the legacy native protocol."
-  (handler-case
-      (let ((rows (pg-client-query target "SELECT pg_catalog.pg_lisp_transactional_ddl_supported()")))
-        (and (= (length rows) 1) (equal (aref (first rows) 0) "t")))
-    (pg-client-error (condition)
-      (unless (equal "42883" (pg-client-error-sqlstate condition))
-        (error condition))
-      nil)))
+(defun logical-require-transactional-ddl (target)
+  "Check the target before replacing a source slot or starting its stream."
+  (let ((rows (pg-client-query target "SELECT pg_catalog.pg_lisp_transactional_ddl_supported()")))
+    (unless (and (= (length rows) 1) (equal (aref (first rows) 0) "t"))
+      (error "target cannot apply transactional DDL"))))
 
-(defun logical-create-source-slot (options transactional-ddl-p)
+(defun logical-create-source-slot (options)
   (logical-drop-source-slot-if-present options)
   (let ((client (logical-startup-replication-client options))
-        (slot (logical-subscription-options-slot-name options))
-        (plugin (if transactional-ddl-p "pg_lisp_transactional" "pg_lisp")))
+        (slot (logical-subscription-options-slot-name options)))
     (unwind-protect
-         (flet ((create ()
-                  (first (pg-client-query
-                          client
-                          (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL ~a ~a"
-                                  slot plugin
-                                  (if (logical-subscription-binary-profile-p options)
-                                      "(snapshot 'export', binary_bytea 'true')"
-                                      "EXPORT_SNAPSHOT"))))))
-           (let ((row (handler-case (create)
-                        (pg-client-error (condition)
-                          (unless (and transactional-ddl-p
-                                       (equal (pg-client-error-sqlstate condition) "0A000")
-                                       (equal (pg-client-error-message condition)
-                                              "unsupported output plugin \"pg_lisp_transactional\""))
-                            (error condition))
-                          (setf plugin "pg_lisp")
-                          (create)))))
-             (unless (and row (= (length row) 4) (equal (aref row 3) plugin)
-                          (equal (aref row 0) slot))
-               (error "source returned an invalid replication slot result"))
-             (values (aref row 1) (aref row 2))))
+         (let* ((snapshot (if (logical-subscription-binary-profile-p options)
+                              "(snapshot 'export', binary_bytea 'true')"
+                              "EXPORT_SNAPSHOT"))
+                (command (format nil "CREATE_REPLICATION_SLOT ~a LOGICAL pg_lisp_transactional ~a"
+                                 slot snapshot))
+                (row (first (pg-client-query client command))))
+           (unless (and row (= (length row) 4)
+                        (equal (aref row 3) "pg_lisp_transactional")
+                        (equal (aref row 0) slot))
+             (error "source returned an invalid replication slot result"))
+           (values (aref row 1) (aref row 2)))
       (pg-client-close client))))
 
 (defun logical-copy-delay-seconds ()
@@ -786,7 +776,8 @@ Invalid scalars fall back to the encoder and retain its error behavior."
       (logical-create-copy-state options target)))
 
 (defun logical-create-copy-state (options target)
-  (multiple-value-bind (boundary token) (logical-create-source-slot options (logical-target-transactional-ddl-p target))
+  (logical-require-transactional-ddl target)
+  (multiple-value-bind (boundary token) (logical-create-source-slot options)
     (let ((slot (logical-subscription-options-slot-name options)))
       (logical-test-failpoint
        :after-source-slot-created-before-copying-progress slot boundary)
@@ -1686,8 +1677,7 @@ Invalid scalars fall back to the encoder and retain its error behavior."
                (pg-client-start-replication source (logical-standard-start-command options marker))
                (let ((transactional-ddl-p
                        (wal-transactional-ddl-slot-plugin-p (logical-read-native-slot-plugin options))))
-                 (when (and transactional-ddl-p (not (logical-target-transactional-ddl-p target)))
-                   (error "target cannot apply transactional DDL from the existing source slot"))
+                 (when transactional-ddl-p (logical-require-transactional-ddl target))
                  (pg-client-start-replication
                   source
                   (format nil "START_REPLICATION SLOT ~a LOGICAL ~a (proto_version '2'~a~a)"

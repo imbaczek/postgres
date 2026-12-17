@@ -68,6 +68,7 @@ of transaction and portal snapshots."
   (flet ((capture ()
            (sb-thread:with-mutex (*xid-lock*)
              (make-snapshot-under-xid-lock curcid :register register))))
+    (declare (dynamic-extent #'capture))
     (if (and *wal-ready* (not (recovery-in-progress-p)))
         (call-with-settled-primary-snapshot #'capture)
         (capture))))
@@ -306,7 +307,7 @@ between snapshot capture and this durable publication."
                          (gethash token *exported-logical-snapshots*)
                          (gethash token *expired-exported-logical-snapshots*))
                  (error "duplicate exported snapshot token"))
-               (push state (gethash backend *transaction-exported-snapshot-owners*))
+               (push state (backend-transaction-exports backend))
                (setf (gethash token *transaction-exported-snapshots*) state)
                (setf lease nil published t)))
            token)
@@ -316,10 +317,8 @@ between snapshot capture and this durable publication."
             (when (eq state (gethash token *transaction-exported-snapshots*))
               (remhash token *transaction-exported-snapshots*))
             (when state
-              (let ((remaining (delete state (gethash backend *transaction-exported-snapshot-owners*) :test #'eq)))
-                (if remaining
-                    (setf (gethash backend *transaction-exported-snapshot-owners*) remaining)
-                    (remhash backend *transaction-exported-snapshot-owners*)))))
+              (setf (backend-transaction-exports backend)
+                    (delete state (backend-transaction-exports backend) :test #'eq))))
           (unwind-protect
                (when (snapshot-registration-active-p registration)
                  (release-snapshot-registration registration))
@@ -327,11 +326,12 @@ between snapshot capture and this durable publication."
 
 (defun expire-transaction-exported-snapshots (backend)
   "Expire BACKEND's tokens while retaining leases for already-imported snapshots."
+  (unless (backend-transaction-exports backend)
+    (return-from expire-transaction-exported-snapshots (values)))
   (let ((states nil))
     (sb-sys:without-interrupts
       (sb-thread:with-mutex (*exported-logical-snapshot-lock*)
-        (setf states (gethash backend *transaction-exported-snapshot-owners*))
-        (remhash backend *transaction-exported-snapshot-owners*)
+        (setf states (shiftf (backend-transaction-exports backend) nil))
         (dolist (state states)
           (remhash (exported-logical-snapshot-token state) *transaction-exported-snapshots*)))
       (let ((failure nil) (pending nil))
@@ -341,8 +341,7 @@ between snapshot capture and this durable publication."
               (push state pending)
               (unless failure (setf failure condition)))))
         (when pending
-          (sb-thread:with-mutex (*exported-logical-snapshot-lock*)
-            (setf (gethash backend *transaction-exported-snapshot-owners*) pending)))
+          (setf (backend-transaction-exports backend) pending))
         (when failure (error failure)))))
   (values))
 

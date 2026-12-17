@@ -37,14 +37,14 @@ class Connection(wire.Connection):
         self.send(b"B", portal.encode() + b"\0" + statement.encode()
                   + b"\0" + struct.pack("!HHH", 0, 0, 0))
 
-    def execute(self, portal="portal"):
+    def execute(self, portal="portal", *, raw=False):
         self.send(b"E", portal.encode() + b"\0" + struct.pack("!I", 0))
         self.send(b"S")
         rows, commands, errors = [], [], []
         while True:
             kind, body = self.receive()
             if kind == b"D":
-                rows.append(self.data_row(body))
+                rows.append(body if raw else self.data_row(body))
             elif kind == b"C":
                 commands.append(body.rstrip(b"\0").decode())
             elif kind == b"E":
@@ -120,10 +120,10 @@ def check_repeatable_read_dml_bind(server, reader, writer):
     try:
         server.control(
             "(setf (symbol-function 'pg::condition-wait-with-timeout) "
-            "(lambda (queue mutex) (when (eq queue pg::*schema-lock-cv*) "
+            "(lambda (queue mutex &optional deadline) (when (eq queue pg::*schema-lock-cv*) "
             f'(with-open-file (marker "{marker}" :direction :output '
             ':if-exists :supersede) (write-line "waiting" marker))) '
-            "(funcall pg::*bind-test-wait* queue mutex)))")
+            "(funcall pg::*bind-test-wait* queue mutex deadline)))")
         writer.send(b"Q", b"TRUNCATE bind_rr_target\0")
         wire.wait_for_file(marker, server.process)
         assert reader.execute("rr_dml") == ([], ["INSERT 0 1"], b"T", [])
@@ -400,6 +400,208 @@ def check_equivalent_inline_keys(connection):
     assert connection.observe("INSERT INTO pk_distinct VALUES (1), (1)") == ("error", "23505")
 
 
+def assert_shared_plan(server, first, second, *, same_description=False, require_rescan=False):
+    """Compare two live portals while their connection is paused after Bind."""
+    def compare(field):
+        test = f"(eq ({field} a) ({field} b))"
+        return test if same_description else f"(not {test})"
+
+    rescan = "(extended-select-execution-terminal-rescan (extended-select-execution-for b))"
+    server.control(
+        "(assert (loop for backend in (list-backends) "
+        "   for state = (backend-extended-query-state backend) "
+        "   for portals = (and state (extended-query-state-portals state)) "
+        f'   for a = (and portals (gethash "{first}" portals)) '
+        f'   for b = (and portals (gethash "{second}" portals)) '
+        "   thereis (and a b "
+        f"                {rescan if require_rescan else 't'} "
+        f"                {compare('extended-portal-result-columns')} "
+        f"                {compare('extended-portal-result-formats')} "
+        "                (eq (extended-select-execution-plan (extended-select-execution-for a)) "
+        "                         (extended-select-execution-plan (extended-select-execution-for b))))))")
+
+
+def assert_scan_cached(server, name, cached):
+    """Inspect the statement while the named portal is still bound."""
+    server.control(
+        "(assert (loop for backend in (list-backends) "
+        "   for state = (backend-extended-query-state backend) "
+        f'   for portal = (and state (gethash "{name}" (extended-query-state-portals state))) '
+        "   thereis (and portal (eq (not (null (extended-statement-parameter-scan "
+        f"                (extended-portal-statement portal)))) {'t' if cached else 'nil'}))))")
+
+
+def check_parameter_plan(server, reader, writer):
+    """Live portals share a plan but retain independent snapshots, parameters and formats."""
+    writer.query("CREATE TABLE probe_rows(k bigint, v integer)")
+    writer.query("CREATE UNIQUE INDEX probe_idx ON probe_rows(k)")
+    writer.query("INSERT INTO probe_rows VALUES " +
+                 ",".join(f"({i},{i + 10})" for i in range(500)))
+    writer.query("ANALYZE probe_rows")
+    reader.socket.sendall(wire.parse("SELECT v FROM probe_rows WHERE k = $1", (20,), b"probe")
+                          + wire.frame(b"S", b""))
+    reader.through(b"1")
+    reader.through(b"Z")
+
+    def bind(name, value, results=()):
+        reader.socket.sendall(wire.bind((str(value).encode(),), results=results,
+                                        statement=b"probe", portal=name.encode())
+                              + wire.frame(b"H", b""))
+        reader.through(b"2")
+
+    def check_format(portal, fmt):
+        reader.send(b"D", b"P" + portal.encode() + b"\0")
+        reader.send(b"H")
+        description = reader.through(b"T")
+        assert description.startswith(b"\0\1v\0") and description[-2:] == struct.pack("!H", fmt), description
+
+    reader.query("BEGIN")
+    bind("earlier", 1)
+    writer.query("UPDATE probe_rows SET v = v + 100 WHERE k IN (1, 2)")
+    bind("again", 1)
+    bind("later", 2, (1,))
+    bind("explicit", 2, (0,))
+    assert_shared_plan(server, "earlier", "again", same_description=True)
+    assert_shared_plan(server, "earlier", "later")
+    for portal, fmt in (("earlier", 0), ("again", 0), ("later", 1), ("explicit", 0)):
+        check_format(portal, fmt)
+    assert reader.execute("later", raw=True) == ([struct.pack("!Hii", 1, 4, 112)], ["SELECT 1"], b"T", [])
+    assert reader.execute("again") == ([["111"]], ["SELECT 1"], b"T", [])
+    assert reader.execute("explicit") == ([["112"]], ["SELECT 1"], b"T", [])
+    assert reader.execute("earlier") == ([["11"]], ["SELECT 1"], b"T", [])
+    reader.query("COMMIT")
+    for sql, cached in (("DROP INDEX probe_idx", False), ("CREATE INDEX probe_idx ON probe_rows(k)", True)):
+        writer.query(sql)
+        bind("changed", 1)
+        assert_scan_cached(server, "changed", cached)
+        assert reader.execute("changed") == ([["111"]], ["SELECT 1"], b"I", [])
+    writer.query("DROP TABLE probe_rows")
+    writer.query("CREATE TABLE probe_rows(k bigint PRIMARY KEY, v integer)")
+    writer.query("INSERT INTO probe_rows VALUES " +
+                 ",".join(f"({i},{i + 41})" for i in range(500)))
+    writer.query("ANALYZE probe_rows")
+    reader.query("BEGIN")
+    bind("binary_first", 1, (1,))
+    bind("replaced", 1)
+    assert_shared_plan(server, "binary_first", "replaced")
+    check_format("binary_first", 1)
+    check_format("replaced", 0)
+    assert reader.execute("replaced") == ([["42"]], ["SELECT 1"], b"T", [])
+    assert reader.execute("binary_first", raw=True) == ([struct.pack("!Hii", 1, 4, 42)], ["SELECT 1"], b"T", [])
+    reader.query("COMMIT")
+
+
+def check_toast_parameter_plan(server, reader, writer):
+    """A warm Bind must retain the TOAST index for lease acquisition at Execute."""
+    writer.query("CREATE TABLE toast_probes(k integer PRIMARY KEY, v text)")
+    writer.query("ALTER TABLE toast_probes ALTER COLUMN v SET STORAGE EXTERNAL")
+    writer.query("INSERT INTO toast_probes VALUES " +
+                 ",".join(f"({i},'short')" for i in range(500)))
+    value = "abcdefghijk" * 1000
+    writer.query(f"INSERT INTO toast_probes VALUES (500,'{value}')")
+    writer.query("ANALYZE toast_probes")
+    reader.query("BEGIN")
+    reader.socket.sendall(wire.parse("SELECT v FROM toast_probes WHERE k = $1", (23,), b"toast")
+                          + wire.bind((b"1",), statement=b"toast", portal=b"small")
+                          + wire.bind((b"500",), statement=b"toast", portal=b"external")
+                          + wire.frame(b"H", b""))
+    reader.through(b"1")
+    reader.through(b"2")
+    reader.through(b"2")
+    assert_shared_plan(server, "small", "external", same_description=True)
+    actual = reader.execute("external")
+    assert actual == ([[value]], ["SELECT 1"], b"T", []), actual[1:]
+    assert reader.execute("small") == ([["short"]], ["SELECT 1"], b"T", [])
+    reader.query("COMMIT")
+
+
+def check_filtered_parameter_plan(server, reader, writer):
+    """Suspend a filtered scan while another Bind changes both parameters."""
+    # Background VACUUM publishes a new catalog generation and can legitimately
+    # invalidate the plan between Binds. This test needs a stable generation.
+    writer.query("CREATE TABLE filtered_rows(k smallint, v smallint) WITH (autovacuum_enabled=false)")
+    writer.query("INSERT INTO filtered_rows VALUES " +
+                 ",".join(f"({i // 4},{i})" for i in range(2000)))
+    writer.query("CREATE INDEX filtered_idx ON filtered_rows(k)")
+    writer.query("ANALYZE filtered_rows")
+    reader.query("BEGIN")
+    reader.socket.sendall(wire.parse(
+        "SELECT v FROM filtered_rows WHERE v % 2 = $2 AND $1 = k",
+        (20, 23), b"filtered") + wire.frame(b"H", b""))
+    reader.through(b"1")
+
+    def bind(name, key, parity):
+        reader.socket.sendall(wire.bind((key, parity), statement=b"filtered", portal=name)
+                              + wire.frame(b"H", b""))
+        reader.through(b"2")
+
+    bind(b"even", b"1", b"0")
+    reader.send(b"E", b"even\0" + struct.pack("!I", 1))
+    reader.send(b"H")
+    first = reader.data_row(reader.through(b"D"))
+    reader.through(b"s")
+    bind(b"odd", b"2", b"1")
+    assert_shared_plan(server, "even", "odd", same_description=True)
+    rows, tags, status, errors = reader.execute("odd")
+    assert sorted(rows) == [["11"], ["9"]]
+    assert (tags, status, errors) == (["SELECT 2"], b"T", [])
+    # This bigint shares its low 16 bits with key 1. The probe must
+    # be empty while the first portal is suspended.
+    bind(b"wrapped", b"65537", b"0")
+    assert_shared_plan(server, "even", "wrapped", same_description=True)
+    assert reader.execute("wrapped") == ([], ["SELECT 0"], b"T", [])
+    rows, tags, status, errors = reader.execute("even")
+    assert sorted([first, *rows]) == [["4"], ["6"]]
+    assert (tags, status, errors) == (["SELECT 1"], b"T", [])
+    reader.socket.sendall(wire.parse(
+        "SELECT v FROM filtered_rows WHERE k = $1 AND abs(v) = 7",
+        (20,), b"routine") + wire.bind((b"1",), statement=b"routine", portal=b"cold")
+        + wire.frame(b"H", b""))
+    reader.through(b"2")
+    assert_scan_cached(server, "cold", False)
+    assert reader.execute("cold") == ([["7"]], ["SELECT 1"], b"T", [])
+    reader.query("COMMIT")
+    for columns, statement in (("v", b"direct"), ("v, k, v", b"reordered")):
+        reader.query("BEGIN")
+        check_terminal_rescan(server, reader, columns, statement)
+        reader.query("COMMIT")
+
+
+def check_terminal_rescan(server, reader, columns, statement):
+    """Keep a warm projection suspended across other probes of the same smallint index."""
+    reader.socket.sendall(wire.parse(f"SELECT {columns} FROM filtered_rows WHERE k = $1", (20,), statement)
+                          + wire.frame(b"H", b""))
+    reader.through(b"1")
+
+    def bind(name, value):
+        reader.socket.sendall(wire.bind((value,), statement=statement, portal=name.encode())
+                              + wire.frame(b"H", b""))
+        reader.through(b"2")
+
+    def expected(key):
+        return sorted([str(v)] if columns == "v" else [str(v), str(key), str(v)]
+                      for v in range(4 * key, 4 * key + 4))
+
+    bind("initial", b"3")
+    bind("paused", b"1")
+    assert_shared_plan(server, "initial", "paused", same_description=True, require_rescan=True)
+    reader.send(b"E", b"paused\0" + struct.pack("!I", 1))
+    reader.send(b"H")
+    first = reader.data_row(reader.through(b"D"))
+    reader.through(b"s")
+    for name, value in (("overflow", b"65537"), ("missing", None)):
+        bind(name, value)
+        assert_shared_plan(server, "paused", name, same_description=True)
+        assert reader.execute(name) == ([], ["SELECT 0"], b"T", [])
+    bind("different", b"2")
+    rows, tags, status, errors = reader.execute("different")
+    assert sorted(rows) == expected(2)
+    assert (tags, status, errors) == (["SELECT 4"], b"T", [])
+    rows, tags, status, errors = reader.execute("paused")
+    assert sorted([first, *rows]) == expected(1)
+    assert (tags, status, errors) == (["SELECT 3"], b"T", [])
+
+
 def run():
     server = wire.OwnedLisp()
     writer = reader = None
@@ -408,6 +610,9 @@ def run():
         writer, reader = Connection(server.port), Connection(server.port)
         [[runtime]] = writer.query("SELECT pg_catalog.pg_lisp_runtime()")
         assert runtime.startswith("SBCL "), runtime
+        check_parameter_plan(server, reader, writer)
+        check_toast_parameter_plan(server, reader, writer)
+        check_filtered_parameter_plan(server, reader, writer)
         check_dml_bind(reader, writer)
         check_repeatable_read_dml_bind(server, reader, writer)
         check_repeatable_read_select_bind(server, reader, writer)
@@ -505,10 +710,11 @@ def run():
         reader.through(b"2")
         server.control(
             "(defparameter pg::*portal-test-owner* nil) "
-            "(sb-thread:with-mutex (pg::*extended-query-state-registry-lock*) "
-            "(maphash (lambda (backend state) "
-            "(when (gethash \"wrap_pin\" (pg::extended-query-state-portals state)) "
-            "(setf pg::*portal-test-owner* backend))) pg::*extended-query-state-registry*)) "
+            "(setf pg::*portal-test-owner* "
+            "(loop for backend in (pg::list-backends) "
+            "for state = (pg::backend-extended-query-state backend) "
+            "when (and state (gethash \"wrap_pin\" (pg::extended-query-state-portals state))) "
+            "return backend)) "
             "(assert pg::*portal-test-owner*) "
             "(assert (null (pg::backend-xid pg::*portal-test-owner*))) "
             "(assert (pg::extended-backend-holds-snapshot-p pg::*portal-test-owner*)) "

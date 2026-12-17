@@ -1372,7 +1372,23 @@ def verify_set_returning_view_definition(server):
 
 
 def verify_variadic_view_definition(server):
+    # A scalar overload that wins against an aggregate must retain its array
+    # binding across replacement in either direction and a catalog reload.
     with contextlib.closing(Connection(server.port)) as connection:
+        connection.query("CREATE FUNCTION public.sum(vals integer[]) RETURNS int "
+                         "LANGUAGE sql AS 'SELECT cardinality(vals)'")
+        connection.query("CREATE VIEW sum_array AS SELECT sum(ARRAY[10,20]) AS n")
+        connection.query("CREATE OR REPLACE FUNCTION public.sum(VARIADIC vals integer[]) "
+                         "RETURNS int LANGUAGE sql AS 'SELECT cardinality(vals) + 10'")
+        assert connection.query("SELECT n FROM sum_array") == [["12"]]
+        connection.query("CREATE VIEW sum_tail AS SELECT sum(10,20) AS n")
+        connection.query("CREATE OR REPLACE FUNCTION public.sum(vals integer[]) RETURNS int "
+                         "LANGUAGE sql AS 'SELECT cardinality(vals) + 20'")
+    server.stop()
+    server.start()
+    with contextlib.closing(Connection(server.port)) as connection:
+        assert connection.query("SELECT n FROM sum_array") == [["22"]]
+        assert connection.query("SELECT n FROM sum_tail") == [["22"]]
         connection.query("CREATE TABLE view_published (id int)")
         connection.query("CREATE PUBLICATION view_variadic_pub FOR TABLE view_published")
         connection.query("CREATE TABLE view_publications (pubname text)")
@@ -2141,6 +2157,45 @@ def verify_restored_column_type_rewrite(connection):
     ) == [["id", "20"], ["code", "23"], ["payload", "25"]]
 
 
+def verify_multilevel_rewrite(connection):
+    # Wide, shuffled keys require more than one internal page. Keep a second
+    # index with duplicates to exercise the ordinary posting-list path too.
+    connection.query("CREATE TABLE rewrite_tree (k text PRIMARY KEY, n integer, bucket integer)")
+    connection.query("CREATE INDEX rewrite_bucket ON rewrite_tree(bucket)")
+    order = [(i * 331) % 1201 + 1 for i in range(1201)]
+    for start in range(0, len(order), 100):
+        rows = [f"('{i:0256d}',{i},{i % 137})" for i in order[start:start + 100]]
+        connection.query("INSERT INTO rewrite_tree VALUES " + ",".join(rows))
+    connection.query("ALTER TABLE rewrite_tree ALTER COLUMN n TYPE bigint")
+    connection.query("INSERT INTO rewrite_tree VALUES ('0',0,0),('z',1202,5)")
+    # Split the first leaf below its old minimum, with keys wide enough
+    # to require several new leaves even after the initial build.
+    connection.query("INSERT INTO rewrite_tree VALUES " + ",".join(
+        f"('-{i:0255d}',{-i},-1)" for i in range(1, 101)))
+    connection.query("ANALYZE rewrite_tree")
+    verify_restored_multilevel_rewrite(connection)
+
+
+def verify_restored_multilevel_rewrite(connection):
+    sql = "SELECT n FROM rewrite_tree WHERE k >= '0' ORDER BY k"
+    assert connection.query(sql) == [[str(i)] for i in range(1203)]
+    for direction, expected in (("ASC", range(1, 11)), ("DESC", range(100, 90, -1))):
+        sql = f"SELECT n FROM rewrite_tree WHERE k < '0' ORDER BY k {direction} LIMIT 10"
+        plan = explain_text(connection, "EXPLAIN " + sql)
+        assert "Index Scan" in plan, plan
+        assert connection.query(sql) == [[str(-i)] for i in expected]
+    for i in (0, 1, 25, 601, 1201, 1202):
+        key = {0: "0", 1202: "z"}.get(i, f"{i:0256d}")
+        probe = f"SELECT n FROM rewrite_tree WHERE k = '{key}'"
+        plan = explain_text(connection, "EXPLAIN " + probe)
+        assert "Index Scan" in plan, plan
+        assert connection.query(probe) == [[str(i)]]
+    sql = "SELECT n FROM rewrite_tree WHERE bucket = 0"
+    plan = explain_text(connection, "EXPLAIN " + sql)
+    assert "rewrite_bucket" in plan, plan
+    assert sorted(int(row[0]) for row in connection.query(sql)) == list(range(0, 1202, 137))
+
+
 def verify_column_type_rewrite_invalid_index(connection):
     connection.query("CREATE TABLE invalid_index_rewrite (id integer, code integer)")
     connection.query("INSERT INTO invalid_index_rewrite VALUES (1, 7), (2, 7)")
@@ -2163,22 +2218,24 @@ def verify_column_type_rewrite_invalid_index(connection):
 def verify_column_type_rewrite_failure(server, connection, fault, sqlstate):
     table = f"{fault}_rewrite"
     connection.query(f"CREATE TABLE {table} (id integer PRIMARY KEY)")
-    connection.query(f"INSERT INTO {table} VALUES (1), (2)")
+    ids = list(range(1, 513))
+    connection.query(f"INSERT INTO {table} VALUES " + ",".join(f"({i})" for i in ids))
     column_type = (
         "SELECT a.atttypid FROM pg_catalog.pg_attribute a "
         "JOIN pg_catalog.pg_class c ON a.attrelid=c.oid "
         f"WHERE c.relname='{table}' AND a.attnum=1"
     )
     alter = f"ALTER TABLE {table} ALTER COLUMN id TYPE bigint"
-    cancel = """(prog1 (apply insert args)
+    cancel = """(multiple-value-prog1 (apply insert args)
                    (pg::cancel-backend pg::*backend*))"""
     exhaust_scratch = """(let ((pg::*wal-dirty-resident-limit-pages*
                                   (if wrote-row 0 pg::*wal-dirty-resident-limit-pages*)))
                             (prog1 (apply insert args)
                               (setf wrote-row t)))"""
-    action = cancel if fault == "cancel" else exhaust_scratch
+    action = exhaust_scratch if fault == "scratch" else cancel
+    writer = "btree-build-private-level" if fault == "index_cancel" else "heapam-insert-formed-tuples"
     server.control(f"""
-        (defparameter pg::*test-original-heapam-insert* (fdefinition 'pg::heapam-insert))
+        (defparameter pg::*test-rewrite-writer* (fdefinition 'pg::{writer}))
         (defparameter pg::*test-original-scratch* (fdefinition 'pg::wal-dirty-ensure-spool))
         (when (string= "{fault}" "scratch")
           (setf (fdefinition 'pg::wal-dirty-ensure-spool)
@@ -2190,8 +2247,8 @@ def verify_column_type_rewrite_failure(server, connection, fault, sqlstate):
                                         :element-type '(unsigned-byte 8))
                     (write-byte 0 sink)
                     (finish-output sink)))))
-        (setf (fdefinition 'pg::heapam-insert)
-              (let ((insert pg::*test-original-heapam-insert*)
+        (setf (fdefinition 'pg::{writer})
+              (let ((insert pg::*test-rewrite-writer*)
                     (wrote-row nil))
                 (declare (ignorable wrote-row))
                 (lambda (&rest args)
@@ -2209,14 +2266,14 @@ def verify_column_type_rewrite_failure(server, connection, fault, sqlstate):
         else:
             raise AssertionError(f"ALTER TYPE ignored the {fault} fault")
     finally:
-        server.control("""
-            (setf (fdefinition 'pg::heapam-insert) pg::*test-original-heapam-insert*)
+        server.control(f"""
+            (setf (fdefinition 'pg::{writer}) pg::*test-rewrite-writer*)
             (setf (fdefinition 'pg::wal-dirty-ensure-spool) pg::*test-original-scratch*)
-            (makunbound 'pg::*test-original-heapam-insert*)
+            (makunbound 'pg::*test-rewrite-writer*)
             (makunbound 'pg::*test-original-scratch*)
         """)
     assert connection.query(column_type) == [["23"]]
-    assert connection.query(f"SELECT id FROM {table} ORDER BY id") == [["1"], ["2"]]
+    assert connection.query(f"SELECT id FROM {table} ORDER BY id") == [[str(i)] for i in ids]
     connection.query(alter)
     assert connection.query(column_type) == [["20"]]
     assert connection.query(f"SELECT id FROM {table} WHERE id=2") == [["2"]]
@@ -6260,8 +6317,10 @@ def main(server_log=None):
             verify_column_addition(connection)
             verify_column_drop(connection)
             verify_column_type_rewrite(connection)
+            verify_multilevel_rewrite(connection)
             verify_column_type_rewrite_invalid_index(connection)
             verify_column_type_rewrite_failure(server, connection, "cancel", "57014")
+            verify_column_type_rewrite_failure(server, connection, "index_cancel", "57014")
             verify_column_type_rewrite_failure(server, connection, "scratch", "58030")
             verify_implicit_catalog_block(connection)
             verify_expression_index(connection)
@@ -6310,6 +6369,7 @@ def main(server_log=None):
             verify_restored_column_addition(connection)
             verify_restored_column_drop(connection)
             verify_restored_column_type_rewrite(connection)
+            verify_restored_multilevel_rewrite(connection)
             verify_restored_expression_index(connection)
             assert connection.query("SELECT id FROM implicit_heap") == [["9"]]
             absent(connection, "implicit_abort")

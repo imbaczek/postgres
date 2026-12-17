@@ -17,32 +17,39 @@
 Lazy child plans count even before they run.  Virtual relations do not retain a
 table.  With no query owner there is no persistent executor to record."
   (when *query-execution-owner*
-    (let ((seen (make-hash-table :test #'eq)))
-      (labels ((visit (plan relations)
-                 (unless (gethash plan seen)
-                   (setf (gethash plan seen) t)
-                   (dolist (node (collect-query-plan-nodes (query-plan-physical plan)))
-                     (case (first node)
-                       (:with-ctes
-                           ;; C initializes shared producers even if their readers
-                           ;; were removed. Unused definitions have no plan.
-                           (dolist (definition (second node))
-                             (let ((child (sql-cte-plan definition)))
-                               (when (and child (sql-cte-shared-p definition))
-                                 (visit child (subquery-registered-relations child))))))
-                       ((:seq-scan :index-scan)
-                        (let ((relation (physical-scan-relation node relations)))
-                          (unless (getf relation :virtual-p)
-                            (pushnew (getf relation :table) *query-executor-tables* :test #'eq))))
-                       (:cte-scan
-                        (let* ((relation (physical-scan-relation node relations))
-                               (definition (getf relation :cte))
-                               (child (or (getf relation :cte-reference-plan)
-                                          (and definition (sql-cte-plan definition)))))
-                          (when child (visit child (subquery-registered-relations child)))))))
-                   (dolist (descriptor (query-plan-expression-subplans plan))
-                     (let ((child (sql-subplan-plan descriptor)))
-                       (visit child (subquery-registered-relations child)))))))
+    (let ((seen nil))
+      (labels ((visit-child (child)
+                 ;; Only plans with child domains need a visited set.
+                 (unless seen
+                   (setf seen (make-hash-table :test #'eq)
+                         (gethash plan seen) t))
+                 (unless (gethash child seen)
+                   (setf (gethash child seen) t)
+                   (visit child (subquery-registered-relations child))))
+               (visit (current relations)
+                 (map-query-plan-nodes
+                  (lambda (node)
+                    (case (first node)
+                      (:with-ctes
+                          ;; C initializes shared producers even if their readers
+                          ;; were removed. Unused definitions have no plan.
+                          (dolist (definition (second node))
+                            (let ((child (sql-cte-plan definition)))
+                              (when (and child (sql-cte-shared-p definition))
+                                (visit-child child)))))
+                      ((:seq-scan :index-scan)
+                       (let ((relation (physical-scan-relation node relations)))
+                         (unless (getf relation :virtual-p)
+                           (pushnew (getf relation :table) *query-executor-tables* :test #'eq))))
+                      (:cte-scan
+                       (let* ((relation (physical-scan-relation node relations))
+                              (definition (getf relation :cte))
+                              (child (or (getf relation :cte-reference-plan)
+                                         (and definition (sql-cte-plan definition)))))
+                         (when child (visit-child child))))))
+                  (query-plan-physical current))
+                 (dolist (descriptor (query-plan-expression-subplans current))
+                   (visit-child (sql-subplan-plan descriptor)))))
         (visit plan relations)))))
 
 (defvar *query-execution-owners* (make-hash-table :test #'eq))
@@ -53,18 +60,32 @@ table.  With no query owner there is no persistent executor to record."
 (defvar *query-execution-owner-cv*
   (sb-thread:make-waitqueue :name "pg persistent query owner change"))
 
+(defvar *query-owner-wakeup-requested-p* nil
+  "Waiters set this under the registry mutex before sleeping. A registry
+update broadcasts and clears it under the same mutex. Multiple waiters
+share the request, so cancellation must leave it set even if that causes
+one extra broadcast.")
+
 (defmacro with-query-execution-owner-registry-update (&body body)
   "Publish a census change and wake reload waiters under the registry lock."
   `(sb-thread:with-mutex (*query-execution-owner-lock*)
      ,@body
-     (sb-thread:condition-broadcast *query-execution-owner-cv*)))
+     (when *query-owner-wakeup-requested-p*
+       (sb-thread:condition-broadcast *query-execution-owner-cv*)
+       (setf *query-owner-wakeup-requested-p* nil))))
 
 (defvar *query-execution-owner-reload-wait-hook* nil)
 
-(defmacro define-query-execution-owner-bindings (&rest symbols)
-  "Generate capture order and a compiled binder using the same special variables."
-  (let ((cells (mapcar (lambda (symbol) (gensym (symbol-name symbol))) symbols))
-        (rest-entries (gensym "ENTRIES")))
+(defun query-owner-binding-vector (owner)
+  (or (query-execution-owner-bindings owner) (error "query owner is closed")))
+
+(defmacro define-query-execution-owner-bindings (&rest specifications)
+  "Generate capture, lookup and resume from one layout. A bare symbol inherits its
+dynamic value. An explicit initializer gives each owner private state."
+  (let* ((bindings (loop for spec in specifications
+                         collect (if (consp spec) spec
+                                     `(,spec (and (boundp ',spec) (symbol-value ',spec))))))
+         (symbols (mapcar #'first bindings)))
     (flet ((resume-form (save-form)
              `(flet ((resume ()
                        (unwind-protect (funcall function)
@@ -76,36 +97,48 @@ table.  With no query owner there is no persistent executor to record."
                  (query-execution-owner-temp-owner owner) #'resume
                  (eq (query-execution-owner-state owner) :open)))))
       `(progn
-         (defparameter *query-execution-owner-context-symbols* ',symbols)
+         (defun capture-query-owner-bindings ()
+           (vector ',symbols ,@(mapcar #'second bindings)))
+         (defun query-owner-binding-index (bindings symbol)
+           (or (if (equal (svref bindings 0) ',symbols)
+                   (case symbol
+                     ,@(loop for symbol in symbols for i from 1 collect `(,symbol ,i)))
+                   (let ((position (position symbol (svref bindings 0) :test #'eq)))
+                     (when position (1+ position))))
+               (error "query owner does not retain ~s" symbol)))
          (defun call-with-query-execution-owner-bindings (owner function)
-           (let* ((entries (query-execution-owner-bindings owner))
-                  (,rest-entries entries)
-                  ,@(loop for cell in cells collect `(,cell (pop ,rest-entries))))
-             ;; Held cursors can outlive reload and retain an older binding layout.
-             (if (and (null ,rest-entries)
-                      ,@(loop for cell in cells for symbol in symbols
-                              collect `(eq (car ,cell) ',symbol)))
-                 (let ,(loop for cell in cells for symbol in symbols
-                             collect `(,symbol (cdr ,cell)))
+           (let* ((bindings (query-owner-binding-vector owner))
+                  (layout (svref bindings 0)))
+             ;; A materialized cursor keeps its live dynamic bindings while
+             ;; reload drains executable portals. FETCH and CLOSE still use them.
+             (if (equal layout ',symbols)
+                 (let ,(loop for symbol in symbols for i from 1
+                             collect `(,symbol (svref bindings ,i)))
                    (declare (special ,@symbols))
                    ,(resume-form
-                     `(setf ,@(loop for cell in cells for symbol in symbols
-                                    append `((cdr ,cell) ,symbol)))))
-                 (progv (mapcar #'car entries) (mapcar #'cdr entries)
+                     `(setf ,@(loop for symbol in symbols for i from 1
+                                    append `((svref bindings ,i) ,symbol)))))
+                 (progv layout (loop for i from 1 below (length bindings)
+                                     collect (svref bindings i))
                    ,(resume-form
-                     '(dolist (entry entries)
-                       (setf (cdr entry) (symbol-value (car entry)))))))))))))
+                     '(loop for symbol in layout for i from 1
+                       do (setf (svref bindings i) (symbol-value symbol))))))))))))
 
 (define-query-execution-owner-bindings
     *query-parameter-types* *query-parameter-values*
-  *subquery-execution-active-p* *subquery-result-cache* *subquery-registered-relations*
-  *subquery-outer-frames* *subquery-output-value*
-  *subquery-instrumentation-depth* *cte-execution-context* *cte-open-states*
-  *cte-active-plan* *sql-open-iterators* *query-executor-tables* *recursive-cte-worktables*
-  *recursive-cte-generation-caches* *lateral-outer-environment*
-  *datum-origin-capture* *query-row-origins* *query-row-presence* *select-toast-demand*
-  *select-toast-slice-plan* *toast-slice-current* *select-wire-text-demand* *query-plan-instrumentation-p*
-  *select-index-scans* *select-index-lease-domain* *select-index-lease-groups*
+  (*subquery-execution-active-p* t)
+  (*subquery-result-cache* :deferred)
+  (*subquery-registered-relations* nil)
+  (*subquery-outer-frames* nil) (*subquery-output-value* nil)
+  (*subquery-instrumentation-depth* 0) (*cte-execution-context* nil)
+  (*cte-open-states* :deferred)
+  (*cte-active-plan* nil) (*sql-open-iterators* (make-sql-iterator-registry))
+  (*query-executor-tables* nil) (*recursive-cte-worktables* nil)
+  (*recursive-cte-generation-caches* nil) (*lateral-outer-environment* nil)
+  *datum-origin-capture* (*query-row-origins* nil) *query-row-presence* *select-toast-demand*
+  *select-toast-slice-plan* (*toast-slice-current* nil) (*select-wire-text-demand* nil)
+  *query-plan-instrumentation-p*
+  (*select-index-scans* nil) (*select-index-lease-domain* nil) (*select-index-lease-groups* nil)
   *select-result-formats* *select-suppress-description* *select-expected-result-columns*
   *query-temp-session-id* *dml-column-defaults* *dml-returning-spool*)
 
@@ -116,18 +149,18 @@ table.  With no query owner there is no persistent executor to record."
   (snapshot-registration-snapshot (query-execution-owner-snapshot-registration owner)))
 
 (defun query-execution-owner-binding (owner symbol)
-  (let ((entry (assoc symbol (query-execution-owner-bindings owner))))
-    (unless entry (error "query owner does not retain ~s" symbol))
-    (if (eq owner *query-execution-owner*) (symbol-value symbol) (cdr entry))))
+  (let* ((bindings (query-owner-binding-vector owner))
+         (index (query-owner-binding-index bindings symbol)))
+    (if (eq owner *query-execution-owner*) (symbol-value symbol) (svref bindings index))))
 
 (defun (setf query-execution-owner-binding) (value owner symbol)
   (unless (and (eq (query-execution-owner-thread owner) sb-thread:*current-thread*)
                (eq (query-execution-owner-state owner) :open))
     (error "query owner is closed or belongs to another thread"))
-  (let ((entry (assoc symbol (query-execution-owner-bindings owner))))
-    (unless entry (error "query owner does not retain ~s" symbol))
+  (let* ((bindings (query-owner-binding-vector owner))
+         (index (query-owner-binding-index bindings symbol)))
     (when (eq owner *query-execution-owner*) (setf (symbol-value symbol) value))
-    (setf (cdr entry) value)))
+    (setf (svref bindings index) value)))
 
 (defun mark-query-execution-owner-data-only (owner)
   "Keep a materialized cursor registered for cleanup without blocking reload."
@@ -176,39 +209,27 @@ Execute or Close. The next closed census checks later arrivals."
     (loop while (loop for owner in owners
                       for mode = (gethash owner *query-execution-owners*)
                         thereis (executable-query-owner-mode-p mode))
-          do (wait-for-reload-condition *query-execution-owner-cv* *query-execution-owner-lock*
+          ;; An unrelated owner may have changed. Request another wakeup
+          ;; whenever the captured owners still block reload.
+          do (setf *query-owner-wakeup-requested-p* t)
+             (wait-for-reload-condition *query-execution-owner-cv* *query-execution-owner-lock*
                                         check-cancel)))
   (values))
 
 (defun make-query-execution-owner (&key (backend *backend*) bindings)
   "Publish ownership before snapshot, iterator, or temporary-file acquisition."
-  (let* ((context
-           (mapcar (lambda (symbol) (cons symbol (and (boundp symbol) (symbol-value symbol))))
-                   *query-execution-owner-context-symbols*))
+  (let* ((context (capture-query-owner-bindings))
          (quota (backend-query-temp-quota backend))
          (temporary (make-query-temp-scope-owner quota))
          (owner (%make-query-execution-owner
                  :backend backend :thread sb-thread:*current-thread* :bindings context
                  :snapshot-registration (make-snapshot-registration) :temp-owner temporary)))
     (setf (query-temp-cleanup-owner-temporary-directory temporary) *query-temp-directory*)
-    ;; A new owner must not inherit executor tables or other mutable state from
-    ;; an enclosing query. Its saved bindings survive until the owner closes.
-    (dolist (symbol '(*cte-execution-context* *recursive-cte-worktables*
-                      *recursive-cte-generation-caches* *subquery-outer-frames*
-                      *subquery-output-value* *subquery-registered-relations*
-                      *cte-active-plan* *query-executor-tables*
-                      *lateral-outer-environment* *query-row-origins*
-                      *toast-slice-current* *select-wire-text-demand* *select-index-scans*
-                      *select-index-lease-domain* *select-index-lease-groups*))
-      (setf (cdr (assoc symbol context)) nil))
-    (dolist (symbol '(*subquery-result-cache* *cte-open-states* *sql-open-iterators*))
-      (setf (cdr (assoc symbol context)) (make-hash-table :test #'eq)))
-    (setf (cdr (assoc '*subquery-execution-active-p* context)) t
-          (cdr (assoc '*subquery-instrumentation-depth* context)) 0)
     (sb-sys:without-interrupts
       ;; A new owner cannot release a waiter on an earlier census.
       (sb-thread:with-mutex (*query-execution-owner-lock*)
-        (setf (gethash owner *query-execution-owners*) t))
+        (setf (gethash owner *query-execution-owners*) t)
+        (when backend (incf (backend-query-owner-count backend))))
       (let ((complete nil))
         (unwind-protect
              (sb-sys:with-local-interrupts
@@ -238,10 +259,20 @@ Execute or Close. The next closed census checks later arrivals."
     (error "query owner is not open"))
   (if (eq owner *query-execution-owner*)
       (funcall function)
-      (call-with-query-execution-owner-context
-       owner (lambda ()
+      (flet ((resume ()
                (unwind-protect (funcall function)
-                 (detach-select-index-scans))))))
+                 (detach-select-index-scans))))
+        (declare (dynamic-extent #'resume))
+        (call-with-query-execution-owner-context owner #'resume))))
+
+(defmacro with-query-execution-owner ((owner) &body body)
+  "Run BODY under OWNER so the compiler can stack-allocate the entry callback.
+Only the entry function has dynamic extent. Resources and cleanup functions
+created by BODY can survive suspension or a failed close."
+  (let ((run (gensym "RUN-")))
+    `(flet ((,run () ,@body))
+       (declare (dynamic-extent #',run))
+       (call-with-query-execution-owner ,owner #',run))))
 
 (defun query-execution-owner-acquire-snapshot (owner acquire-function)
   "Pass the owner's unique token to the snapshot acquisition boundary."
@@ -249,13 +280,11 @@ Execute or Close. The next closed census checks later arrivals."
     (when (or (snapshot-registration-active-p registration)
               (snapshot-registration-releasing-p registration))
       (error "query owner already retains a snapshot"))
-    (call-with-query-execution-owner
-     owner
-     (lambda ()
-       (let ((snapshot (funcall acquire-function registration)))
-         (unless (eq snapshot (snapshot-registration-snapshot registration))
-           (error "snapshot acquisition did not publish the owner's token"))
-         (setf *current-snapshot* snapshot))))))
+    (with-query-execution-owner (owner)
+      (let ((snapshot (funcall acquire-function registration)))
+        (unless (eq snapshot (snapshot-registration-snapshot registration))
+          (error "snapshot acquisition did not publish the owner's token"))
+        (setf *current-snapshot* snapshot)))))
 
 (defun query-execution-owner-pin-snapshot (owner snapshot)
   "Copy an already protected snapshot before the enclosing registration releases.
@@ -277,6 +306,16 @@ The owner retains its own registration until its executable state is retired."
   (push function (query-execution-owner-cleanup-functions owner))
   function)
 
+(defun unregister-query-execution-owner (owner)
+  "Retire a fully cleaned owner and its backend count in one registry update."
+  (with-query-execution-owner-registry-update
+    (let ((backend (query-execution-owner-backend owner)))
+      (when (and (remhash owner *query-execution-owners*) backend)
+        (decf (backend-query-owner-count backend)))
+      (setf (query-execution-owner-state owner) :closed
+            (query-execution-owner-bindings owner) nil
+            (query-execution-owner-backend owner) nil))))
+
 (defun close-query-execution-owner (owner)
   "Close owned state without a registry mutex. Return success and cleanup failures.
 Retain the snapshot and census entry while any closer needs a retry."
@@ -290,37 +329,36 @@ Retain the snapshot and census entry while any closer needs a retry."
     (setf (query-execution-owner-state owner) :closing)
     (unwind-protect
          (let ((failures nil) (retry nil) (fatal-condition nil))
-           (flet ((attempt (function)
-                    (handler-case (funcall function)
-                      (error (condition)
-                        (when (and (fatal-error-p condition) (null fatal-condition))
-                          (setf fatal-condition condition))
-                        (push condition failures)
-                        (push function retry))
-                      (sb-ext:timeout (condition)
-                        (push condition failures) (push function retry)))))
-             (call-with-query-execution-owner-context
-              owner
-              (lambda ()
-                (dolist (function (query-execution-owner-cleanup-functions owner))
-                  (attempt function))
-                (dolist (iterator (loop for iterator being the hash-keys of *sql-open-iterators*
-                                        collect iterator))
-                  (let ((owned iterator))
-                    (attempt (lambda () (close-sql-iterator owned)))))
-                (dolist (state (loop for state being the hash-keys of *cte-open-states*
-                                     collect state))
-                  (let ((owned state))
-                    (attempt (lambda () (close-cte-execution-state owned)))))
-                (attempt (lambda () (close-cte-frame-cache *subquery-result-cache*)))
-                (attempt #'detach-select-index-scans)
-                (attempt (lambda () (close-query-temp-owner
-                                     (query-execution-owner-temp-owner owner))))
-                ;; Keep tuple visibility protected until executable state has
-                ;; actually retired, including a closer that must be retried.
-                (unless retry
-                  (attempt (lambda () (release-snapshot-registration
-                                       (query-execution-owner-snapshot-registration owner)))))))
+           ;; Allocate resource callbacks only on failure. Keep the closer's name
+           ;; so data-only owners can retry across a live reload.
+           (labels ((attempt (function &optional (resource nil supplied-p))
+                      (handler-case
+                          (if supplied-p (funcall function resource) (funcall function))
+                        ((or error sb-ext:timeout) (condition)
+                          (when (and (typep condition 'error) (null fatal-condition)
+                                     (fatal-error-p condition))
+                            (setf fatal-condition condition))
+                          (push condition failures)
+                          (push (if supplied-p (lambda () (funcall function resource)) function)
+                                retry))))
+                    (retire ()
+                      (dolist (function (query-execution-owner-cleanup-functions owner))
+                        (attempt function))
+                      (dolist (iterator (open-sql-iterators *sql-open-iterators*))
+                        (attempt 'close-sql-iterator iterator))
+                      (dolist (state (open-cte-execution-states))
+                        (attempt 'close-cte-execution-state state))
+                      (when (hash-table-p *subquery-result-cache*)
+                        (attempt (lambda () (close-cte-frame-cache *subquery-result-cache*))))
+                      (attempt #'detach-select-index-scans)
+                      (attempt 'close-query-temp-owner (query-execution-owner-temp-owner owner))
+                      ;; Keep tuple visibility protected until executable state has
+                      ;; actually retired, including a closer that must be retried.
+                      (unless retry
+                        (attempt 'release-snapshot-registration
+                                 (query-execution-owner-snapshot-registration owner)))))
+             (declare (dynamic-extent #'retire))
+             (call-with-query-execution-owner-context owner #'retire)
              (setf (query-execution-owner-cleanup-functions owner) (nreverse retry))
              (if (or retry
                      (snapshot-registration-active-p
@@ -328,25 +366,26 @@ Retain the snapshot and census entry while any closer needs a retry."
                      (snapshot-registration-releasing-p
                       (query-execution-owner-snapshot-registration owner)))
                  (setf (query-execution-owner-state owner) :cleanup-pending)
-                 (progn
-                   (setf (query-execution-owner-state owner) :closed
-                         (query-execution-owner-bindings owner) nil
-                         (query-execution-owner-backend owner) nil)
-                   (with-query-execution-owner-registry-update
-                     (remhash owner *query-execution-owners*))))
+                 (unregister-query-execution-owner owner))
              (when fatal-condition (error fatal-condition))
              (values (query-execution-owner-closed-p owner) (nreverse failures))))
       (when (eq (query-execution-owner-state owner) :closing)
         (setf (query-execution-owner-state owner) :cleanup-pending)))))
 
+(defun query-execution-owners-for-backend (backend &optional retained)
+  "Copy BACKEND's registered owners except RETAINED, including pending cleanup.
+Check the count under the census lock so an empty backend skips the global
+scan even when other sessions have many suspended portals."
+  (sb-thread:with-mutex (*query-execution-owner-lock*)
+    (unless (and backend (zerop (backend-query-owner-count backend)))
+      (loop for owner being the hash-keys of *query-execution-owners*
+            when (and (eq backend (query-execution-owner-backend owner))
+                      (not (member owner retained :test #'eq)))
+              collect owner))))
+
 (defun close-query-execution-owners-for-backend (backend &optional retained)
   "Retire BACKEND's owners except RETAINED before propagating a fatal cleanup condition."
-  (let ((owners
-          (sb-thread:with-mutex (*query-execution-owner-lock*)
-            (loop for owner being the hash-keys of *query-execution-owners*
-                  when (and (eq backend (query-execution-owner-backend owner))
-                            (not (member owner retained :test #'eq)))
-                    collect owner)))
+  (let ((owners (query-execution-owners-for-backend backend retained))
         (fatal-condition nil))
     (dolist (owner owners)
       (dotimes (attempt 2)
@@ -361,9 +400,7 @@ Retain the snapshot and census entry while any closer needs a retry."
 
 (defun retire-query-execution-owners-for-backend (backend)
   "Discard executable state only after its backend's frontend stack has unwound."
-  (let* ((owners
-           (remove-if-not (lambda (owner) (eq backend (query-execution-owner-backend owner)))
-                          (query-execution-owner-reload-state)))
+  (let* ((owners (query-execution-owners-for-backend backend))
          (failures nil))
     (labels ((attempt (function)
                (handler-case (funcall function)
@@ -385,10 +422,9 @@ Retain the snapshot and census entry while any closer needs a retry."
           (call-with-query-execution-owner-context
            owner
            (lambda ()
-             (dolist (iterator (loop for iterator being the hash-keys of *sql-open-iterators*
-                                     collect iterator))
+             (dolist (iterator (open-sql-iterators *sql-open-iterators*))
                (attempt (lambda () (close-sql-iterator iterator))))
-             (dolist (state (loop for state being the hash-keys of *cte-open-states* collect state))
+             (dolist (state (open-cte-execution-states))
                (attempt (lambda () (close-cte-execution-state state))))
              ;; Exit discards unread TIDs. Parking's detachment could allocate a
              ;; spool and deliberately retain a lease after an I/O or quota error.
@@ -417,11 +453,7 @@ Retain the snapshot and census entry while any closer needs a retry."
                (when (or (snapshot-registration-active-p registration)
                          (snapshot-registration-releasing-p registration))
                  (error "terminal query cleanup left an active snapshot")))))
-          (setf (query-execution-owner-state owner) :closed
-                (query-execution-owner-bindings owner) nil
-                (query-execution-owner-backend owner) nil)
-          (with-query-execution-owner-registry-update
-            (remhash owner *query-execution-owners*))))
+          (unregister-query-execution-owner owner)))
       (dolist (condition failures)
         (format *error-output* "~&pg-lisp: backend query cleanup: ~a~%" condition))
       (nreverse failures))))

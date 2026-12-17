@@ -41,30 +41,27 @@
                          (error "DDL publication test release timed out")))
                      (apply entries args)))
              (setf (symbol-function 'condition-wait-with-timeout)
-                   (lambda (queue mutex)
+                   (lambda (queue mutex &optional deadline)
                      (when (and *backend* (eq mutex *relation-lock-mutex*)
                                 (string= "ddl-publication-waiter"
                                          (or (backend-application-name *backend*) "")))
                        (setf (getf *ddl-publication-test-state* :waiting) t))
-                     (funcall wait queue mutex)))
+                     (funcall wait queue mutex deadline)))
              (setf (symbol-function 'logical-catalog-event-for-ast)
                    (lambda (ast)
-                     (let ((bytes (funcall event ast)))
-                       (when bytes
-                         (push (logical-read-data-string
-                                (logical-change-event-payload
-                                 (logical-decode-catalog-event bytes)))
-                               (getf *ddl-publication-test-state* :events)))
-                       bytes)))
+                     (let ((envelope (funcall event ast)))
+                       (when envelope
+                         (push (copy-tree envelope) (getf *ddl-publication-test-state* :events)))
+                       envelope)))
              (setf (symbol-function 'execute-in-transaction)
-                   (lambda (stream ast)
+                   (lambda (&rest args)
                      (if (and expected *backend*
                               (string= "ddl-publication-replay"
                                        (or (backend-application-name *backend*) "")))
                          (let ((*logical-event-schema-contract*
                                  (list :schema-before expected :schema-after expected)))
-                           (funcall execute stream ast))
-                         (funcall execute stream ast))))
+                           (apply execute args))
+                         (apply execute args))))
              (setf complete t))
         (unless complete (ddl-publication-test-restore)))))
   :installed)

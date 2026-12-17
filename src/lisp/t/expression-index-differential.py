@@ -45,6 +45,20 @@ def verify_definition_errors(peers):
     compare(peers, "SELECT id FROM expression_errors WHERE divisor > 0 AND 10/divisor = 5", [])
 
 
+def verify_probe_width(peers):
+    compare(peers, "CREATE TABLE probe_width (k int PRIMARY KEY)", [])
+    compare(peers, "INSERT INTO probe_width VALUES (32768)," +
+            ",".join(f"({i})" for i in range(500)), [])
+    compare(peers, "ANALYZE probe_width", [])
+    query = "SELECT k FROM probe_width WHERE "
+    assert "Index Scan" in explain_text(peers[0], "EXPLAIN " + query + "k = 7")
+    compare(peers, query + "k = 7", [["7"]])
+    compare(peers, query + "k = 4294967303", [])  # Same low 32 bits as 7.
+    overflow = "k = -('-32768'::smallint)"
+    compare(peers, query + overflow, "22003")
+    compare(peers, query + "false AND " + overflow, [])
+
+
 def verify_maintenance(peers):
     compare(peers, "CREATE TABLE expression_rows (id int, label text, flag int)", [])
     compare(peers, "INSERT INTO expression_rows VALUES "
@@ -176,6 +190,7 @@ def main(reference_bin):
             with contextlib.closing(Connection(server.port)) as native:
                 peers = (native, c)
                 verify_definition_errors(peers)
+                verify_probe_width(peers)
                 verify_maintenance(peers)
                 verify_copy_and_null_uniqueness(peers)
                 verify_unique_waits(peers)

@@ -12,12 +12,17 @@
   (when (>= (- end start) 32)
     (sb-sys:with-pinned-objects (bytes)
       (let ((sap (sb-sys:vector-sap bytes))
-            (last-word (the fixnum (- end 8))))
-        (loop while (<= start last-word)
-              do (unless (zerop (logand #x8080808080808080
-                                        (sb-sys:sap-ref-64 sap start)))
-                   (return-from %octet-span-ascii-p nil))
-                 (incf start 8)))))
+            (last (the fixnum (- end 32))))
+        ;; Overlap the last group to cover the tail without reading past END.
+        (loop for i fixnum = start then (min last (the fixnum (+ i 32)))
+              for bits of-type (unsigned-byte 64) =
+                                                  (logior (sb-sys:sap-ref-64 sap i)
+                                                          (sb-sys:sap-ref-64 sap (the fixnum (+ i 8)))
+                                                          (sb-sys:sap-ref-64 sap (the fixnum (+ i 16)))
+                                                          (sb-sys:sap-ref-64 sap (the fixnum (+ i 24))))
+              unless (zerop (logand #x8080808080808080 bits))
+                do (return-from %octet-span-ascii-p nil)
+              when (= i last) do (return-from %octet-span-ascii-p t)))))
   (loop for index fixnum from start below end
         always (< (aref bytes index) 128)))
 
@@ -96,7 +101,7 @@ Only the supplied span is touched. x86-64 permits unaligned word access."
                (loop for index fixnum from first-wide below (length string)
                      for code fixnum = (char-code (char string index))
                      for width fixnum = (cond ((< code #x80) 1) ((< code #x800) 2)
-                                             ((< code #x10000) 3) (t 4))
+                                              ((< code #x10000) 3) (t 4))
                      do (when (or (and check-capacity-p (> (+ position width) limit))
                                   (<= #xd800 code #xdfff) (> code #x10ffff))
                           (return-from try-copy-utf8-string-to-octets nil))
@@ -123,7 +128,9 @@ Only the supplied span is touched. x86-64 permits unaligned word access."
         (t (encode-rest string t))))))
 
 (defun %utf8-span-scalar-count (bytes start end)
-  "Count bytes outside the UTF-8 continuation range in a validated span."
+  "Count non-continuation bytes in a bounded span. This is the scalar count
+for valid UTF-8 and bounds the number of writes before a malformed sequence
+is rejected. The decoder must still validate each scalar."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end))
   (let ((count 0))
@@ -147,10 +154,10 @@ Only the supplied span is touched. x86-64 permits unaligned word access."
 
 (declaim (inline %walk-short-utf8-octets))
 
-(defun %walk-short-utf8-octets (bytes start end output)
-  "Validate a bounded UTF-8 span, optionally writing its decoded scalars."
+(defun %walk-short-utf8-octets (bytes start end output &optional (output-start 0))
+  "Validate a bounded UTF-8 span, optionally writing scalars from OUTPUT-START."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
-           (type fixnum start end)
+           (type fixnum start end output-start)
            (type (or null (simple-array character (*))) output)
            (optimize (speed 3) (safety 1)))
   (let ((position start))
@@ -162,7 +169,7 @@ Only the supplied span is touched. x86-64 permits unaligned word access."
                (unless (<= #x80 byte #xbf) (return-from %walk-short-utf8-octets nil))
                (logand byte #x3f))))
       (declare (inline digit))
-      (loop for count fixnum from 0
+      (loop for count fixnum from output-start
             while (< position end)
             for lead = (aref bytes position)
             do (incf position)
@@ -200,37 +207,37 @@ point, while that walker still handles mixed groups and short tails."
             while (<= start limit)
             for word = (sb-sys:sap-ref-64 sap start)
             for step =
-              (cond
-                ((zerop (logand word #x8080808080808080)) 8)
-                ;; Each two-byte leader must have a low five-bit value of at least two.
-                ;; Adding 30 to each isolated lane carries into bit five exactly then.
-                ((and (= (logand word #xc0e0c0e0c0e0c0e0) #x80c080c080c080c0)
-                      (= (logand (+ (logand word #x001f001f001f001f)
-                                    #x001e001e001e001e)
-                                 #x0020002000200020)
-                         #x0020002000200020)) 8)
-                ;; F0 and F4 impose opposite bounds on their second byte.
-                ((= (logand word #xc0c0c0f8c0c0c0f8) #x808080f0808080f0)
-                 (flet ((valid-lead-and-second-p (lead second)
-                          (case lead
-                            (0 (>= second #x10))
-                            (4 (< second #x10))
-                            (otherwise (<= 1 lead 3)))))
-                   (declare (inline valid-lead-and-second-p))
-                   (when (and (valid-lead-and-second-p (ldb (byte 3 0) word) (ldb (byte 6 8) word))
-                              (valid-lead-and-second-p (ldb (byte 3 32) word) (ldb (byte 6 40) word)))
-                     8)))
-                ;; Six low bytes hold two scalars. E0 and ED need a second-byte test.
-                ((= (logand word #xc0c0f0c0c0f0) #x8080e08080e0)
-                 (flet ((valid-lead-and-second-p (lead second)
-                          (case lead
-                            (0 (>= second #x20))
-                            (13 (< second #x20))
-                            (otherwise t))))
-                   (declare (inline valid-lead-and-second-p))
-                   (when (and (valid-lead-and-second-p (ldb (byte 4 0) word) (ldb (byte 6 8) word))
-                              (valid-lead-and-second-p (ldb (byte 4 24) word) (ldb (byte 6 32) word)))
-                     6))))
+                     (cond
+                       ((zerop (logand word #x8080808080808080)) 8)
+                       ;; Each two-byte leader must have a low five-bit value of at least two.
+                       ;; Adding 30 to each isolated lane carries into bit five exactly then.
+                       ((and (= (logand word #xc0e0c0e0c0e0c0e0) #x80c080c080c080c0)
+                             (= (logand (+ (logand word #x001f001f001f001f)
+                                           #x001e001e001e001e)
+                                        #x0020002000200020)
+                                #x0020002000200020)) 8)
+                       ;; F0 and F4 impose opposite bounds on their second byte.
+                       ((= (logand word #xc0c0c0f8c0c0c0f8) #x808080f0808080f0)
+                        (flet ((valid-lead-and-second-p (lead second)
+                                 (case lead
+                                   (0 (>= second #x10))
+                                   (4 (< second #x10))
+                                   (otherwise (<= 1 lead 3)))))
+                          (declare (inline valid-lead-and-second-p))
+                          (when (and (valid-lead-and-second-p (ldb (byte 3 0) word) (ldb (byte 6 8) word))
+                                     (valid-lead-and-second-p (ldb (byte 3 32) word) (ldb (byte 6 40) word)))
+                            8)))
+                       ;; Six low bytes hold two scalars. E0 and ED need a second-byte test.
+                       ((= (logand word #xc0c0f0c0c0f0) #x8080e08080e0)
+                        (flet ((valid-lead-and-second-p (lead second)
+                                 (case lead
+                                   (0 (>= second #x20))
+                                   (13 (< second #x20))
+                                   (otherwise t))))
+                          (declare (inline valid-lead-and-second-p))
+                          (when (and (valid-lead-and-second-p (ldb (byte 4 0) word) (ldb (byte 6 8) word))
+                                     (valid-lead-and-second-p (ldb (byte 4 24) word) (ldb (byte 6 32) word)))
+                            6))))
             while step
             do (incf start (the (member 6 8) step)))))
   start)

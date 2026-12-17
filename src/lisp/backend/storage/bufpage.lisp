@@ -6,6 +6,10 @@
 (defconstant +pd-lsn-off+ 0)
 (defconstant +pd-checksum-off+ 8)
 (defconstant +pd-flags-off+ 10)
+;; Native B-tree pages store their kind in the first flags byte.
+(defconstant +btree-page-meta+ 1)
+(defconstant +btree-page-leaf+ 2)
+(defconstant +btree-page-internal+ 3)
 (defconstant +pd-lower-off+ 12)
 (defconstant +pd-upper-off+ 14)
 (defconstant +pd-special-off+ 16)
@@ -71,10 +75,23 @@ both spans in bytes. Word equality is independent of byte order."
       (unless (zerop (logand 7 (logior (sb-sys:sap-int left-sap)
                                        (+ (sb-sys:sap-int right-sap) right-start))))
         (return-from equal-packed-word-prefix 0))
-      (loop for index fixnum from 0 below (- limit 7) by 8
-            while (= (sb-sys:sap-ref-64 left-sap index)
-                     (sb-sys:sap-ref-64 right-sap (the fixnum (+ right-start index))))
-            finally (return index)))))
+      (let ((start (sb-sys:sap+ right-sap right-start))
+            (index 0))
+        (declare (type fixnum index))
+        (flet ((match (at)
+                 (declare (type fixnum at))
+                 (= (sb-sys:sap-ref-64 left-sap at) (sb-sys:sap-ref-64 start at))))
+          (declare (inline match))
+          ;; Amortize the bounds check on long prefixes. Resume at the
+          ;; first unequal group to locate the exact mismatching word.
+          (loop while (and (<= index (- limit 32))
+                           (match index) (match (+ index 8))
+                           (match (+ index 16)) (match (+ index 24)))
+                do (incf index 32))
+          (loop while (and (<= index (- limit 8)) (match index))
+                do (incf index 8))
+          index)))))
+(declaim (sb-ext:maybe-inline compare-octet-vector-to-span))
 (defun compare-octet-vector-to-span (left right right-start right-length)
   "Compare a complete octet vector with a slice of another in unsigned byte order."
   (flet ((compare-slice (left right right-start right-length start)
@@ -143,9 +160,18 @@ both spans in bytes. Word equality is independent of byte order."
   page)
 
 (defun page-lower (page) (page-u16 page +pd-lower-off+))
+(declaim (sb-ext:maybe-inline page-upper))
 (defun page-upper (page) (page-u16 page +pd-upper-off+))
 (defun (setf page-lower) (v page) (page-set-u16 page +pd-lower-off+ v))
 (defun (setf page-upper) (v page) (page-set-u16 page +pd-upper-off+ v))
+
+(declaim (inline btree-leaf-bounds-p))
+
+(defun btree-leaf-bounds-p (lower upper special)
+  "Check the same header geometry on a resident leaf or a WAL byte span."
+  (and (<= +size-of-page-header+ lower upper +blcksz+)
+       (= special +blcksz+)
+       (zerop (mod (- lower +size-of-page-header+) +size-of-item-id+))))
 
 (defun page-lp-count (page)
   (floor (- (page-lower page) +size-of-page-header+) +size-of-item-id+))

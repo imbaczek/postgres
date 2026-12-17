@@ -126,13 +126,6 @@ The owning PG-CLASS stores the output descriptor in attnum order."
   oid name all-tables-p tables sequences generation
   (publish-actions '(:insert :update :delete :truncate)))
 
-(defun pg-index-constraint-owned-p (index)
-  "Return whether a table constraint depends on INDEX.
-
-Older catalogs have no CONSTRAINT field, but did persist PRIMARY."
-  (or (pg-index-constraint-p index)
-      (pg-index-primary-p index)))
-
 (defstruct pg-sql-routine-body
   "Immutable SQL-standard body with catalog identities resolved at definition time."
   (syntax nil :read-only t)

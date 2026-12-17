@@ -1287,6 +1287,13 @@ fetch_after_filter=$(toast_fetch_count)
 # full materialization even though its result does not use the large value.
 [ "$(run -c 'select (select 1) from toast_reuse')" = 1 ]
 [ "$(toast_fetch_count)" -gt "$fetch_after_filter" ]
+# Inline UTF-8 mismatches must not fetch the projected external payload.
+run -c 'create table toast_text_filter (k text, v text)' >/dev/null
+run -c 'alter table toast_text_filter alter column v set storage external' >/dev/null
+run -c "insert into toast_text_filter values ('字Ω','$big'),('字β','$other')" >/dev/null
+before_text_filter=$(toast_fetch_count)
+[ "$(run -c "select v from toast_text_filter where k = '字Ω'")" = "$big" ]
+[ "$(toast_fetch_count)" -eq "$((before_text_filter + 1))" ]
 printf '%s\n(quit)\n' '(setf (symbol-function (quote toast-fetch-value)) (symbol-value (intern "*TOAST-TEST-FETCH-ORIGINAL*")))' | "${SBCL:-sbcl}" --script "$BASE/t/control-client.lisp" unix "$TMP/control.sock" >"$TMP/toast-fetch-restore.out"
 ! grep -q ';; error:' "$TMP/toast-fetch-restore.out"
 mkfifo "$TMP/reuse-reader.sql"

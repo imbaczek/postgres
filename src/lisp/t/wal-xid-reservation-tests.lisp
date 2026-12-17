@@ -132,6 +132,20 @@
           (when pg::*wal-output-stream* (close pg::*wal-output-stream*))
           (when pg::*clog-stream* (close pg::*clog-stream*)))))))
 
+(defun restart-wal-allocation-fixture ()
+  "Reopen the fixture's durable files as a fresh process would.
+A live process must keep refusing WAL operations after a publication failure.
+The failed process's health flags do not survive a crash."
+  (close pg::*wal-output-stream*)
+  (close pg::*clog-stream*)
+  (setf pg::*wal-output-stream* nil
+        pg::*clog-stream* nil
+        pg::*wal-ready* nil
+        pg::*wal-poisoned* nil)
+  (pg::wal-init)
+  (pg::xact-init)
+  (pg::wal-recover))
+
 (deftest wal-allocation-fixture-restores-source-policy-incarnation
     (let* ((outer (gensym "OUTER-WAL-"))
            (pg::*wal-storage-incarnation* outer)
@@ -574,9 +588,7 @@
                             (pg::make-resource-parameters 100 8 10 0 128))))))
          (ok pg::*wal-poisoned*)
          (ok (= 96 pg::*wal-durable-lsn*))
-         (close pg::*wal-output-stream*) (setf pg::*wal-output-stream* nil)
-         (close pg::*clog-stream*) (setf pg::*clog-stream* nil)
-         (pg::wal-init) (pg::xact-init) (pg::wal-recover)
+         (restart-wal-allocation-fixture)
          (ok (not pg::*wal-poisoned*))
          (ok (equal '(100 8 10 0 128) (getf pg::*wal-control-metadata* :resource-parameters)))
          (ok (= 96 (getf (nth-value 6 (pg::wal-read-control-fields)) :resource-lsn)))))))
@@ -603,9 +615,7 @@
          (pg::wal-report-resource-parameters (apply #'pg::make-resource-parameters values)))
        (ok (zerop pg::*wal-checkpoint-lsn*))
        (ok (= 288 (getf pg::*wal-control-metadata* :resource-lsn)))
-       (close pg::*wal-output-stream*) (setf pg::*wal-output-stream* nil)
-       (close pg::*clog-stream*) (setf pg::*clog-stream* nil)
-       (pg::wal-init) (pg::xact-init) (pg::wal-recover)
+       (restart-wal-allocation-fixture)
        (ok (equal '(50 4 5 0 64) (getf pg::*wal-control-metadata* :resource-parameters)))
        (ok (= 288 (pg::wal-report-resource-parameters (pg::make-resource-parameters 50 4 5 0 64))))
        (ok (= 288 pg::*wal-end-lsn*)))))
@@ -815,16 +825,25 @@
          (ok (= (if (eq point :after-wal-flush) 3 1003) (pg::load-next-xid)))
          (ok (null pg::*active-xids*))
          (ok (intake-fails-p #'pg::assign-xid))
-         (close pg::*wal-output-stream*) (setf pg::*wal-output-stream* nil)
-         (close pg::*clog-stream*) (setf pg::*clog-stream* nil)
-         (pg::wal-init) (pg::xact-init) (pg::wal-recover)
+         (restart-wal-allocation-fixture)
          (ok (= 1003 pg::*next-xid* pg::*xid-batch-end* (pg::load-next-xid)))
          (ok (= 1002 pg::*wal-xid-reserved-through*))))))
 
 (deftest ordinary-wrap-refusal-does-not-poison-wal
     (call-with-wal-allocation-fixture
      (lambda ()
-       (setf pg::*next-xid* 4294967299 pg::*xid-batch-end* 4294967299)
+       ;; Another writer can consume the last old XID after statement admission.
+       (let* ((pg::*xid-wrap-failure* nil)
+              (last-xid (1- pg::+xid-cycle+))
+              (boundary (pg::xid-next-epoch-boundary last-xid)))
+         (setf pg::*next-xid* last-xid pg::*xid-batch-end* boundary)
+         (pg::prepare-xid-wraparound-for-statement (pg::make-backend))
+         (let ((other (pg::assign-xid)))
+           (unwind-protect
+                (progn
+                  (ok (= other last-xid))
+                  (ok (= pg::*next-xid* boundary)))
+             (pg::release-xid other))))
        (ok (equal "55000" (recovery-state-of #'pg::assign-xid)))
        (ok (not pg::*wal-poisoned*))
        (ok (zerop pg::*wal-durable-lsn*)))))

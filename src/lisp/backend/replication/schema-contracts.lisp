@@ -332,6 +332,7 @@ preserve catalog state after a durable save."
     replay))
 
 (defun logical-catalog-event-for-ast (ast)
+  "Return a DDL envelope for later encoding during WAL publication."
   ;; PostgreSQL's pgoutput Relation messages describe row shape; PostgreSQL does
   ;; not stream DDL. This extension carries strict before/after catalog shapes
   ;; alongside supported DDL so a subscriber can reject drift before applying.
@@ -353,11 +354,9 @@ preserve catalog state after a durable save."
                  ;; Share the cooked definition with bootstrap. Parsing the
                  ;; original source expression can repeat session-dependent casts.
                  (catalog-index-replay-ast (getf index-definition :sql))
-                 (logical-storage-ddl-replay-ast ast)))
-           (envelope
-             (list :schema-contract-version 1
-                   :database-oid database-oid
-                   :ast replay-ast
-                   :schema-before schema-before
-                   :schema-after schema-after)))
-      (logical-encode-catalog-ddl database-oid envelope))))
+                 (logical-storage-ddl-replay-ast ast))))
+      (list :schema-contract-version 1
+            :database-oid database-oid
+            :ast replay-ast
+            :schema-before schema-before
+            :schema-after schema-after))))

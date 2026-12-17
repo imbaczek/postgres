@@ -477,42 +477,24 @@ a breadth-first walk. Visit sibling roles in C's member-role index order."
                                                           (expr-collation (getf target :expr))))))))
 
 (defun check-view-replacement-columns (previous columns)
-  (let ((old-columns (pg-class-columns previous))
-        (legacy-targets nil))
+  (let ((old-columns (pg-class-columns previous)))
     (when (> (length old-columns) (length columns))
       (ereport "42P16" "cannot drop columns from view"))
-    (flet ((previous-collation (column position)
-             (or (pg-column-collation-oid column)
-                 (when (plusp (sql-type-collation-oid (pg-column-type column)))
-                   ;; Expansion can also infer the collation of an old view.
-                   ;; Let it enter this view once, under its normal cycle guard.
-                   (unless legacy-targets
-                     (let ((*expanding-view-oids*
-                             (remove (pg-class-oid previous) *expanding-view-oids*)))
-                       (setf legacy-targets
-                             (coerce (getf (prepare-view-select-source
-                                            previous (pg-class-name previous) nil 0)
-                                           :origins)
-                                     'vector))))
-                   (let ((target (aref legacy-targets position)))
-                     (or (getf target :collation-oid)
-                         (expr-collation (getf target :expr)))))
-                 0)))
-      (loop for old across old-columns for new across columns for position from 0
-            unless (string= (pg-column-name old) (pg-column-name new))
-              do (ereport "42P16" "cannot change name of view column \"~a\" to \"~a\""
-                          (pg-column-name old) (pg-column-name new))
-            unless (and (eq (pg-column-type old) (pg-column-type new))
-                        (eql (pg-column-typmod old) (pg-column-typmod new)))
-              do (ereport "42P16" "cannot change data type of view column \"~a\""
-                          (pg-column-name old))
-            do (let ((old-oid (previous-collation old position))
-                     (new-oid (sql-column-collation-oid new)))
-                 (unless (= old-oid new-oid)
-                   (ereport "42P16" "cannot change collation of view column \"~a\" from ~a to ~a"
-                            (pg-column-name old)
-                            (sql-collation-display-name old-oid)
-                            (sql-collation-display-name new-oid))))))))
+    (loop for old across old-columns for new across columns
+          unless (string= (pg-column-name old) (pg-column-name new))
+            do (ereport "42P16" "cannot change name of view column \"~a\" to \"~a\""
+                        (pg-column-name old) (pg-column-name new))
+          unless (and (eq (pg-column-type old) (pg-column-type new))
+                      (eql (pg-column-typmod old) (pg-column-typmod new)))
+            do (ereport "42P16" "cannot change data type of view column \"~a\""
+                        (pg-column-name old))
+          do (let ((old-oid (sql-column-collation-oid old))
+                   (new-oid (sql-column-collation-oid new)))
+               (unless (= old-oid new-oid)
+                 (ereport "42P16" "cannot change collation of view column \"~a\" from ~a to ~a"
+                          (pg-column-name old)
+                          (sql-collation-display-name old-oid)
+                          (sql-collation-display-name new-oid)))))))
 
 (defun exec-stage-create-view (stream ast)
   (let* ((name (view-ddl-relation-name (getf ast :name) t))

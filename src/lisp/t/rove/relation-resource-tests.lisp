@@ -24,6 +24,55 @@
   (handler-case (progn (funcall function) nil)
     (pg-error (condition) condition)))
 
+(rove:deftest relation-release-preserves-other-owners
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (register-relation-accesses '(1 2) '(3 4) 11)
+       (register-relation-accesses '(1 2 5) '(3 4 6) -1)
+       (register-relation-accesses '(2) '(4) 22)
+       (release-relation-writer-xid -1)
+       (loop for table in (list *relation-writers* *relation-readers*)
+             for first in '(1 3)
+             do (rove:ok (= 2 (hash-table-count table)))
+                (rove:ok (equal '(11) (gethash first table)))
+                (rove:ok (equal '(11 22) (sort (copy-list (gethash (1+ first) table)) #'<)))))))
+
+(cl-spec:defproperty relation-admission-keeps-modes-and-quota
+    ((writers (range integer 0 15)) (readers (range integer 0 15))
+                                    (limit (range integer 1 5)))
+  (:about register-relation-accesses)
+  (:trials (:normal 200))
+  (call-with-relation-resource-fixture
+   (lambda ()
+     (flet ((nodes (mask)
+              (loop for i downfrom 3 to 0 when (logbitp i mask) append (list i i))))
+       (let* ((writes (nodes writers))
+              (reads (nodes readers))
+              (needed (logcount (logior readers writers)))
+              (failure (relation-resource-error
+                        (lambda () (register-relation-accesses writes reads -42)))))
+         (and (equal writes (nodes writers))
+              (equal reads (nodes readers))
+              (zerop (hash-table-count *relation-resource-requests*))
+              (if (> needed limit)
+                  (and failure (equal "53200" (pg-error-sqlstate failure))
+                       (zerop (hash-table-count *relation-writers*))
+                       (zerop (hash-table-count *relation-readers*)))
+                  (and (null failure)
+                       (equal (list needed needed) (multiple-value-list (relation-resource-footprint)))
+                       (loop for i below 4
+                             always (and (equal (gethash i *relation-writers*)
+                                                (when (logbitp i writers) '(-42)))
+                                         (equal (gethash i *relation-readers*)
+                                                (when (logbitp i readers) '(-42)))))))))))
+   :objects limit :owners limit))
+
+(rove:deftest generated-relation-admission-modes-and-quota
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'relation-admission-keeps-modes-and-quota :seed 52))))
+      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
+      (rove:ok (= 200 (getf data :trials)))))
+
 (rove:deftest relation-resource-multi-relation-admission-is-atomic
     (call-with-relation-resource-fixture
      (lambda ()
@@ -228,6 +277,37 @@
       (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
       (rove:ok (= 200 (getf data :trials)))))
 
+(cl-spec:defproperty relation-admission-matches-distinct-pairs
+    ((count (range integer 0 30)) (limit (range integer 0 15)))
+  (:about relation-resource-check-under-lock)
+  (:trials (:normal 200))
+  (call-with-relation-resource-fixture
+   (lambda ()
+     (let ((pairs (list '(1 1) '(2 1))))
+       (dotimes (index count)
+         (let ((node (mod index 5)) (actor (1+ (mod index 3))))
+           (push actor (gethash node *relation-readers*))
+           (push actor (gethash node *relation-writers*))
+           (pushnew (list node actor) pairs :test #'equal)))
+       (let ((objects (length (remove-duplicates (mapcar #'first pairs))))
+             (owners (length pairs)))
+         (flet ((fits (object-limit owner-limit)
+                  (let ((*relation-lock-object-limit* object-limit)
+                        (*relation-lock-owner-limit* owner-limit))
+                    (null (relation-resource-error
+                           (lambda ()
+                             (sb-thread:with-mutex (*relation-lock-mutex*)
+                               (relation-resource-check-under-lock '(1 2) 1))))))))
+           (and (eq (<= objects limit) (fits limit nil))
+                (eq (<= owners limit) (fits nil limit))
+                (fits objects owners))))))))
+
+(rove:deftest generated-relation-admission
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'relation-admission-matches-distinct-pairs :seed 42))))
+      (rove:ok (eq :passed (getf data :status)) (format nil "~s" data))
+      (rove:ok (= 200 (getf data :trials)))))
+
 (rove:deftest relation-resource-gate-before-xid-reuses-the-later-owner
     (call-with-relation-resource-fixture
      (lambda ()
@@ -263,11 +343,32 @@
        (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint)))))
      :objects 2 :owners 2))
 
+(rove:deftest savepoint-releases-only-younger-transaction-gates
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (let ((*backend* (make-backend :xid 11)))
+         (unwind-protect
+              (progn
+                (acquire-transaction-relation-locks '(1))
+                (let ((saved (capture-savepoint-relation-access *backend*)))
+                  (acquire-transaction-relation-locks '(1 2))
+                  (acquire-transaction-relation-locks '(3))
+                  (rove:ok (equal '(3 3) (multiple-value-list (relation-resource-footprint))))
+                  (restore-savepoint-relation-access *backend* saved)
+                  (rove:ok (transaction-held-relation-lock-p 1 *backend*))
+                  (rove:ok (equal '(11) (gethash 1 *relation-writers*)))
+                  (dolist (node '(2 3))
+                    (rove:ok (not (transaction-held-relation-lock-p node *backend*)))
+                    (rove:ok (null (gethash node *relation-writers*))))
+                  (rove:ok (equal '(1 1) (multiple-value-list (relation-resource-footprint))))))
+           (release-transaction-relation-locks *backend*)
+           (release-relation-writer-xid 11))
+         (rove:ok (equal '(0 0) (multiple-value-list (relation-resource-footprint))))))))
+
 (rove:deftest relation-resource-transaction-gate-and-writer-publish-one-owner
     (call-with-relation-resource-fixture
      (lambda ()
-       (let ((*backend* (make-backend :xid 11))
-             (*transaction-exclusive-relation-locks* (make-hash-table :test #'eq :synchronized t)))
+       (let ((*backend* (make-backend :xid 11)))
          (unwind-protect
               (progn
                 (acquire-transaction-relation-locks '(1))
@@ -385,10 +486,98 @@
 (defun await-relation-resource-request ()
   (loop repeat 1000
         when (sb-thread:with-mutex (*relation-lock-mutex*)
-               (= 1 (hash-table-count *relation-resource-requests*)))
+               (and (= 1 (hash-table-count *relation-resource-requests*))
+                    (= 1 *relation-lock-waiter-count*)))
           do (return-from await-relation-resource-request t)
         do (sleep 0.005))
-  (error "fixture request did not reserve queued ownership"))
+  (error "fixture request did not reserve ownership and enter the wait queue"))
+
+(rove:deftest relation-resource-mixed-request-keeps-both-modes-after-wait
+    (call-with-relation-resource-fixture
+     (lambda ()
+       (let ((token (acquire-relation-build-locks '(2) 11 t)))
+         (unwind-protect
+              (call-with-relation-resource-waiter
+               (lambda () (register-relation-accesses '(1 1) '(2 1 2) 22))
+               (lambda (worker outcome)
+                 (await-relation-resource-request)
+                 (rove:ok (equal '(2 3) (multiple-value-list (relation-resource-footprint))))
+                 (rove:ok (sb-thread:with-mutex (*relation-lock-mutex*)
+                            (and (zerop (hash-table-count *relation-writers*))
+                                 (zerop (hash-table-count *relation-readers*)))))
+                 (release-relation-build-locks '(2) token)
+                 (sb-thread:join-thread worker :timeout 5 :default :timeout)
+                 (rove:ok (eq :returned (car outcome)))
+                 (rove:ok (zerop (hash-table-count *relation-resource-requests*)))
+                 (rove:ok (equal '(22) (gethash 1 *relation-writers*)))
+                 (rove:ok (equal '(22) (gethash 1 *relation-readers*)))
+                 (rove:ok (equal '(22) (gethash 2 *relation-readers*)))
+                 (rove:ok (equal '(2 2) (multiple-value-list (relation-resource-footprint))))))
+           (release-relation-build-locks '(2) token))))
+     :objects 2 :owners 3))
+
+(rove:deftest relation-readers-refresh-toast-storage-after-drop
+    (let* ((table (make-pg-class :relfilenode 101))
+           (index (make-pg-index :relfilenode 102))
+           (path (make-select-scan-path :kind :index-scan :index index))
+           (spec (list :table table :path path))
+           (relations (list spec)))
+      (flet ((capture () (select-relation-reader-relfilenodes relations)))
+        (rove:ok (equal '(101 102) (capture)))
+        (setf (pg-class-toast table)
+              (make-pg-toast :oid 100 :relfilenode 103 :index-relfilenode 104))
+        (multiple-value-bind (nodes toast toast-nodes) (select-relation-reader-nodes spec)
+          (rove:ok (equal '(101 103 104 102) nodes))
+          (rove:ok (eq toast (pg-class-toast table)))
+          (rove:ok (equal '(103 104) toast-nodes))
+          (rove:ok (not (get-properties spec '(:registered-toast :registered-toast-nodes)))
+                   "a cached scan captures TOAST without changing the shared spec"))
+        (rove:ok (equal '(101 103 104 102) (capture)))
+        (rove:ok (equal '(103 104) (getf spec :registered-toast-nodes)))
+        (setf (pg-class-toast table) nil)
+        (rove:ok (equal '(101 102) (capture)))
+        (rove:ok (null (getf spec :registered-toast)))
+        (rove:ok (null (getf spec :registered-toast-nodes))))))
+
+(cl-spec:defproperty relation-access-set-preserves-order
+    ((size (range integer 0 16)) (period (range integer 1 11)))
+  (:about relation-access-set)
+  (:trials (:normal 64))
+  (let* ((nodes (loop for i below size collect (mod i period)))
+         (before (copy-list nodes))
+         (result (relation-access-set nodes)))
+    (and (equal nodes before)
+         (equal result (remove-duplicates before :test #'=))
+         (or (> size (min 4 period)) (eq result nodes)))))
+
+(rove:deftest parameter-scan-verifies-each-storage-identity
+    (unit-check-property 'relation-access-set-preserves-order)
+  (let* ((table (make-pg-class :relfilenode 101))
+         (index (make-pg-index :relfilenode 102))
+         (path (make-select-scan-path :kind :index-scan :index index))
+         (spec (list :table table :path path))
+         (plain (parameter-scan-reader-nodes spec))
+         (toast (make-pg-toast :oid 100 :relfilenode 103 :index-relfilenode 104)))
+    (rove:ok (parameter-scan-storage-current-p spec plain))
+    (setf (pg-class-toast table) toast)
+    (rove:ok (not (parameter-scan-storage-current-p spec plain)))
+    (select-relation-reader-relfilenodes (list spec))
+    (let ((nodes (parameter-scan-reader-nodes spec)))
+      (rove:ok (equal nodes '(101 102 103 104)))
+      (rove:ok (parameter-scan-storage-current-p spec nodes))
+      (setf (pg-class-relfilenode table) 201)
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes)))
+      (setf (pg-class-relfilenode table) 101 (pg-index-relfilenode index) 202)
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes)))
+      (setf (pg-index-relfilenode index) 102 (pg-toast-relfilenode toast) 203)
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes)))
+      (setf (pg-toast-relfilenode toast) 103 (pg-toast-index-relfilenode toast) 204)
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes)))
+      (setf (pg-class-toast table)
+            (make-pg-toast :oid 100 :relfilenode 103 :index-relfilenode 104))
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes)))
+      (setf (pg-class-toast table) nil)
+      (rove:ok (not (parameter-scan-storage-current-p spec nodes))))))
 
 (rove:deftest relation-resource-queued-writer-reserves-capacity-and-transfers-on-grant
     (call-with-relation-resource-fixture
@@ -427,6 +616,8 @@
                  (sb-thread:interrupt-thread worker (lambda () (error "fixture reader cancelled")))
                  (sb-thread:join-thread worker :timeout 5 :default :timeout)
                  (rove:ok (typep (car outcome) 'simple-error))
+                 (rove:ok (sb-thread:with-mutex (*relation-lock-mutex*)
+                            (= 0 *relation-lock-waiter-count*)))
                  (rove:ok (zerop (hash-table-count *relation-resource-requests*)))
                  (rove:ok (equal '(1 1) (multiple-value-list (relation-resource-footprint))))))
            (release-relation-build-locks '(1) token)))

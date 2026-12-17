@@ -34,8 +34,10 @@
       (finish-output stream)
       (progn
         (session-report-parameters stream)
-        (with-backend-message (stream #\Z p)
-          (payload-push-byte p (char-code status))))))
+        (let ((payload (make-array 1 :element-type '(unsigned-byte 8)
+                                     :initial-element (char-code status))))
+          (declare (dynamic-extent payload))
+          (write-message stream #\Z payload)))))
 
 (defun send-empty-query-response (stream)
   (write-message stream #\I (make-payload)))
@@ -44,16 +46,56 @@
 
 (defvar *deferred-command-completes* nil)
 
-(defun send-command-complete (stream tag)
-  "Send a command tag or defer it for the enclosing response boundary."
-  (when *defer-command-complete-p*
-    (push (list stream tag) *deferred-command-completes*)
-    (return-from send-command-complete nil))
-  (if *logical-ddl-responses-deferred-p*
-      (push (list :command-complete stream tag)
-            *logical-ddl-deferred-responses*)
-      (with-backend-message (stream #\C p)
-        (payload-push-cstring p tag))))
+(defun wire-integer-size (value)
+  "Count bytes for a base-ten integer including its optional minus sign."
+  (declare (type (integer -9223372036854775808 18446744073709551615) value)
+           (optimize (speed 3)))
+  (loop with size of-type fixnum = (if (minusp value) 2 1)
+        for magnitude of-type (unsigned-byte 64) = (abs value) then (truncate magnitude 10)
+        while (>= magnitude 10) do (incf size)
+        finally (return size)))
+
+(defun store-wire-integer (value buffer end)
+  "Write decimal digits backwards from END into space reserved by WIRE-INTEGER-SIZE."
+  (declare (type (integer -9223372036854775808 18446744073709551615) value)
+           (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum end)
+           (optimize (speed 3)))
+  (loop with magnitude of-type (unsigned-byte 64) = (abs value)
+        do (multiple-value-bind (quotient digit) (truncate magnitude 10)
+             (setf (aref buffer (decf end)) (+ (char-code #\0) digit)
+                   magnitude quotient))
+        until (zerop magnitude))
+  (when (minusp value)
+    (setf (aref buffer (1- end)) (char-code #\-)))
+  (values))
+
+(defun counted-command-payload (tag count)
+  "Encode an ASCII command name and row count with the protocol's trailing NUL."
+  (declare (type (unsigned-byte 64) count))
+  (let* ((space (length tag))
+         (end (+ space 1 (wire-integer-size count)))
+         (payload (make-array (1+ end) :element-type '(unsigned-byte 8))))
+    (unless (try-copy-ascii-string-to-octets tag payload 0 space)
+      (error "Non-ASCII command tag ~s" tag))
+    (setf (aref payload space) (char-code #\Space)
+          (aref payload end) 0)
+    (store-wire-integer count payload end)
+    payload))
+
+(defun send-command-complete (stream tag &optional count)
+  "With an unsigned 64-bit COUNT, encode the ASCII TAG and count directly.
+Deferred responses retain the complete tag as a string."
+  (flet ((complete-tag () (if count (format nil "~a ~d" tag count) tag)))
+    (cond (*defer-command-complete-p*
+           (push (list stream (complete-tag)) *deferred-command-completes*)
+           nil)
+          (*logical-ddl-responses-deferred-p*
+           (push (list :command-complete stream (complete-tag)) *logical-ddl-deferred-responses*))
+          (t (write-message stream #\C
+                            (if count
+                                (counted-command-payload tag count)
+                                (sb-ext:string-to-octets tag :external-format :utf-8 :null-terminate t)))))))
 
 (defun send-diagnostic-response (stream kind severity sqlstate message detail position hint)
   "Serialize the fields shared by ErrorResponse and NoticeResponse."

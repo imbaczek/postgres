@@ -48,10 +48,10 @@ def install_boundary(server, pid, phase, crash):
                  'reset': ':after-relation-resets'}.get(phase, ':after-wal-flush')
         action = f'(setf *page-test-paused* t) {release}' if crash else '(error "injected PAGE publication failure")'
         server.control(
-            '(setf (symbol-function \'wal-test-pause) (lambda (point) '
+            '(setf (symbol-function \'wal-test-pause) (lambda (point &rest options) '
             f'(when (and {selected} (eq point {point})) '
             '(setf *page-test-owner* *wal-pending-page-publication*) '
-            f'{action}) (funcall *page-test-pause* point)))')
+            f'{action}) (apply *page-test-pause* point options)))')
     if not crash:
         server.control(
             '(setf (symbol-function \'wal-fail-stop) (lambda (condition) '
@@ -347,11 +347,11 @@ def run_queued_predecessor_case(maintenance=False, reset=False):
             '(assert (null (wal-page-publication-next current))) '
             f'(assert (eq {kind} (wal-page-publication-kind current)))) ')
         server.control(
-            '(setf (symbol-function \'wal-test-pause) (lambda (point) '
+            '(setf (symbol-function \'wal-test-pause) (lambda (point &rest options) '
             f'(when (and *backend* (= (backend-pid *backend*) {pid}) '
             '(eq point :after-page-publication-transfer) (not *queue-test-seen*)) '
             f'{inspect}'
-            '(setf *queue-test-seen* t)) (funcall *queue-test-pause* point)))')
+            '(setf *queue-test-seen* t)) (apply *queue-test-pause* point options)))')
         if maintenance:
             run_with_predecessor_after_snapshot(server, actor, pid, 'VACUUM queued_prefix_rows', oid)
             expected = [['1']]

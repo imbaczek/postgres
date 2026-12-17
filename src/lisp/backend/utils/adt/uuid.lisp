@@ -9,10 +9,16 @@
   (bytes (error "UUID octets required")
    :type (simple-array (unsigned-byte 8) (16)) :read-only t))
 
-(defun sql-uuid-from-octets (source &optional (start 0))
-  "Read one UUID from SOURCE without retaining the input buffer."
+(defun sql-uuid-from-octets (source &optional (start 0) reuse)
+  "Read one UUID from SOURCE without retaining the input buffer.
+REUSE may supply an exclusively owned UUID whose previous value is dead."
   (unless (<= 0 start (+ start +sql-uuid-size+) (length source))
     (error "invalid UUID byte range"))
+  (when (and (sql-uuid-p reuse) (typep start 'fixnum)
+             (typep source '(simple-array (unsigned-byte 8) (*))))
+    (locally (declare (optimize (speed 3)))
+      (replace (sql-uuid-bytes reuse) source :start2 start :end2 (+ start +sql-uuid-size+)))
+    (return-from sql-uuid-from-octets reuse))
   (%make-sql-uuid
    (if (typep source '(simple-array (unsigned-byte 8) (*)))
        (subseq source start (+ start +sql-uuid-size+))

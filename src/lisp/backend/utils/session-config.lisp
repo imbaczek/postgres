@@ -183,13 +183,20 @@ Return the escaped value, whether clipping occurred, and the clipped input text.
         (setf (gethash name reported) value)))))
 
 (defun session-report-parameters (stream)
-  "Emit changed parameters before ReadyForQuery, using connection-wide wire history.
-Search-path reporting is an existing native extension."
+  "Check session settings after changes, as in ReportChangedGUCOptions.
+A session change clears the saved descriptor table. Reloading the
+descriptors replaces the table, so new defaults are checked as well.
+The application name can also change on a configuration reload. Keep
+publishing it at each boundary, even when the session made no changes."
   (when *backend*
-    (session-report-parameter stream "DateStyle" (session-extra-setting-value "datestyle"))
-    (session-report-parameter stream "TimeZone"
-                              (gethash "timezone" (backend-settings *backend*) "UTC"))
-    (session-report-parameter stream "search_path" (session-search-path))
+    (let ((specs *session-setting-specs-by-name*))
+      (when (and (not (eq (backend-reported-setting-specs *backend*) specs))
+                 (not *session-setting-reports-suppressed-p*))
+        (session-report-parameter stream "DateStyle" (session-extra-setting-value "datestyle"))
+        (session-report-parameter stream "TimeZone"
+                                  (gethash "timezone" (backend-settings *backend*) "UTC"))
+        (session-report-parameter stream "search_path" (session-search-path))
+        (setf (backend-reported-setting-specs *backend*) specs)))
     (session-report-parameter stream "application_name"
                               (session-publish-application-name))))
 
@@ -222,7 +229,8 @@ Treat the four-field snapshot as immutable; transaction undo copies are shallow.
   binding)
 
 (defun session-remember-settings ()
-  "Save the transaction's settings once so abort can restore the whole settings table."
+  "Mark a possible change for ReadyForQuery and save transaction undo on first write."
+  (setf (backend-reported-setting-specs *backend*) nil)
   (when (and (eq (backend-state *backend*) :in-progress)
              (null (backend-settings-transaction-start *backend*)))
     (setf (backend-settings-transaction-start *backend*)
@@ -256,20 +264,13 @@ the absence marker preserves present NIL entries in one allocated vector."
            (application-name (gethash "application_name" settings))
            (temp-file-limit (gethash "temp_file_limit" settings)))
       (sb-sys:without-interrupts
-        (etypecase bindings
-          (simple-vector
-           (loop for key in (svref bindings 0)
-                 for index from 1
-                 for value = (svref bindings index)
-                 do (if (eq value +savepoint-setting-absent+)
-                        (remhash key settings)
-                        (setf (gethash key settings) value))))
-          (list
-           ;; An idle transaction can retain savepoints across a live reload.
-           (loop for (name value local) in bindings
-                 for key = (list :local name)
-                 do (session-install-raw-binding settings name value)
-                    (if local (setf (gethash key settings) local) (remhash key settings)))))
+        (setf (backend-reported-setting-specs backend) nil)
+        (loop for key in (svref bindings 0)
+              for index from 1
+              for value = (svref bindings index)
+              do (if (eq value +savepoint-setting-absent+)
+                     (remhash key settings)
+                     (setf (gethash key settings) value)))
         (unless (equal application-name (gethash "application_name" settings))
           (session-publish-application-name))
         (unless (eql temp-file-limit (gethash "temp_file_limit" settings))
@@ -382,18 +383,21 @@ LOCAL-P is used only within a transaction."
       (session-publish-application-name))))
 
 (defun session-finish-transaction-settings (commit-p)
-  "Restore supported LOCAL bindings at commit or transaction-start bindings on abort.
-This changes in-memory state only; client reporting occurs later."
+  "Restore LOCAL bindings on commit or the original bindings on abort.
+SESSION-REMEMBER-SETTINGS takes the snapshot before the first change.
+A configuration reload can change the application name even without SET."
   (let ((settings (backend-settings *backend*))
         (start (backend-settings-transaction-start *backend*)))
     (sb-sys:without-interrupts
-      (dolist (name *session-local-setting-names*)
-        (let* ((key (list :local name))
-               (restore (if commit-p
-                            (gethash key settings)
-                            (when start (session-capture-raw-binding start name)))))
-          (when restore (session-install-raw-binding settings name restore))
-          (remhash key settings)))
+      (when start
+        (setf (backend-reported-setting-specs *backend*) nil)
+        (dolist (name *session-local-setting-names*)
+          (let* ((key (list :local name))
+                 (restore (if commit-p
+                              (gethash key settings)
+                              (session-capture-raw-binding start name))))
+            (when restore (session-install-raw-binding settings name restore))
+            (remhash key settings))))
       (session-publish-application-name))))
 
 (defun session-application-name-settings-row (&optional configuration)
@@ -445,6 +449,8 @@ The saved settings allow an abort to restore the values in effect at transaction
     (session-extra-setting-value name)))
 
 (defun session-extra-setting-value (name &optional (root nil root-p))
+  "Return the effective setting text and a presence flag.
+Treat returned strings as read-only. They can belong to session or startup state."
   (when *backend*
     (let ((spec (find-session-setting name)))
       (when (or spec (session-custom-setting-p name))
@@ -470,7 +476,9 @@ The saved settings allow an abort to restore the values in effect at transaction
             (spec
              (let ((value (if present-p value (startup-setting-descriptor-boot spec)))
                    (unit (startup-setting-descriptor-unit spec)))
-               (values (if unit (startup-format-unit value unit) (princ-to-string value)) t)))
+               (values (cond (unit (startup-format-unit value unit))
+                             ((stringp value) value)
+                             (t (princ-to-string value))) t)))
             (present-p (values value t))
             (t (gethash name (backend-settings-reset *backend*)))))))))
 

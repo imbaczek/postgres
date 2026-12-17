@@ -159,6 +159,17 @@
       (rove:ok (every (lambda (octet) (= octet 201)) (subseq arena end)))
       (rove:ok (rove:signals (decode-query-sort-spill-item arena (1- end) nil start) 'error))))
 
+(rove:deftest compact-frame-reserves-the-text-marker
+    (let* ((limit +query-compact-spill-max-frame-size+)
+           (buffer (make-query-sort-spill-buffer (+ limit 2)))
+           ;; Two header bytes, a string tag and a two-byte field length.
+           (value (make-string (- limit 5) :initial-element #\a)))
+      (rove:ok (= limit (encode-query-sort-spill-item value buffer 1)))
+      (rove:ok (= #xfe (aref buffer 1)))
+      (rove:ok (= #xff (aref buffer 2)))
+      (rove:ok (string= value (decode-query-sort-spill-item buffer (1+ limit) nil 1)))
+      (rove:ok (null (encode-query-sort-spill-item (concatenate 'string value "b") buffer 1)))))
+
 (rove:deftest compact-sort-growth-reuses-the-run-builder-workspace
     (let* ((budget (* 8 +query-sort-spill-buffer-size+))
            (buffer (make-query-sort-run-buffer :memory-limit budget))
@@ -1114,6 +1125,62 @@
                      (rove:ok (eq +null+ (aref row 0)))
                      (rove:ok (equalp #() presence))))
               (close-query-replay-store store)))))))
+
+(cl-spec:defproperty mapping-chain-owns-one-iterator
+    ((size (range integer 0 64)) (stop (range integer 0 33)))
+  (:about make-mapping-sql-iterator sql-iterator-next close-sql-iterator)
+  (:trials (:normal 64))
+  (let* ((*sql-open-iterators* (make-sql-iterator-registry))
+         (position 0) (closed 0) (released 0)
+         (source (make-sql-iterator
+                  (lambda () (when (< position size) (values (incf position) t)))
+                  (lambda () (incf closed))
+                  (lambda () (incf released))))
+         (filtered (make-mapping-sql-iterator source (lambda (x) (values x (oddp x)))))
+         (mapped (make-mapping-sql-iterator filtered (lambda (x) (values (* 2 x) t))))
+         (expected (loop for i from 1 to size by 2 collect (* 2 i))))
+    (and (unwind-protect
+              (and (eq source filtered) (eq filtered mapped)
+                   (equal (list mapped) (open-sql-iterators *sql-open-iterators*))
+                   (equal (subseq expected 0 (min stop (length expected)))
+                          (loop repeat stop
+                                for (row present) = (multiple-value-list (sql-iterator-next mapped))
+                                while present collect row)))
+           (close-sql-iterator mapped)
+           (close-sql-iterator mapped))
+         (= 1 closed released)
+         (null (open-sql-iterators *sql-open-iterators*)))))
+
+(rove:deftest mapped-iterator-ownership-and-cancellation
+    (unit-check-property 'mapping-chain-owns-one-iterator)
+  (let* ((*backend* (make-backend))
+         (pulls 0)
+         (source (make-sql-iterator
+                  (lambda () (when (< pulls 2) (values (incf pulls) t)))))
+         (mapped (make-mapping-sql-iterator
+                  source (lambda (x)
+                           (setf (backend-cancel-pending *backend*) t)
+                           (values x nil)))))
+    (unwind-protect
+         (progn
+           (rove:ok (handler-case (progn (sql-iterator-next mapped) nil)
+                      (pg-error (condition) (equal (pg-error-sqlstate condition) "57014"))))
+           (rove:ok (= 1 pulls)))
+      (close-sql-iterator mapped))))
+
+(rove:deftest rejecting-mapper-stops-after-close
+    (let* ((pulls 0)
+           (source (make-sql-iterator
+                    (lambda () (when (< pulls 2) (values (incf pulls) t)))))
+           (mapped (make-mapping-sql-iterator
+                    source (lambda (x)
+                             (close-sql-iterator source)
+                             (values x nil)))))
+      (unwind-protect
+           (progn
+             (rove:ok (not (nth-value 1 (sql-iterator-next mapped))))
+             (rove:ok (= 1 pulls)))
+        (close-sql-iterator mapped))))
 
 (rove:deftest iterator-mapping-preserves-toast-and-row-presence-separately
     (let* ((done nil)

@@ -66,8 +66,8 @@
           (ash (aref bytes (+ offset 3)) 24)))
 
 (defun wal-u64 (bytes offset)
-  (logior (wal-u32 bytes offset)
-          (ash (wal-u32 bytes (+ offset 4)) 32)))
+  "WAL and page words share the same little-endian layout, even at unaligned offsets."
+  (page-u64 bytes offset))
 
 (defun wal-i64 (bytes offset)
   (let ((raw (wal-u64 bytes offset)))
@@ -86,9 +86,7 @@
   value)
 
 (defun wal-set-u64 (bytes offset value)
-  (wal-set-u32 bytes offset (logand value #xFFFFFFFF))
-  (wal-set-u32 bytes (+ offset 4) (logand (ash value -32) #xFFFFFFFF))
-  value)
+  (page-set-u64 bytes offset value))
 
 (defun wal-set-i64 (bytes offset value)
   (unless (typep value '(signed-byte 64)) (error "unrepresentable signed WAL integer"))
@@ -338,28 +336,21 @@ copying the complete image."
     (values count length)))
 
 (defun wal-encode-commit-timestamp (timestamp)
-  (unless (and (integerp timestamp) (<= (- (ash 1 63)) timestamp (1- (ash 1 63))))
-    (error "invalid WAL commit timestamp"))
   (let ((payload (make-array 8 :element-type '(unsigned-byte 8))))
-    (dotimes (index 8 payload)
-      (setf (aref payload index) (ldb (byte 8 (* index 8)) timestamp)))))
+    (wal-set-i64 payload 0 timestamp)
+    payload))
 
 (defun wal-decode-commit-timestamp (payload)
-  ;; Earlier commit records have an empty payload. An eight-byte payload adds
-  ;; signed microseconds without changing the record header or row-change codec.
-  (case (length payload)
-    (0 nil)
-    (8 (let ((value (loop for index below 8
-                          sum (ash (aref payload index) (* index 8)))))
-         (if (logbitp 63 value) (- value (ash 1 64)) value)))
-    (otherwise (error "WAL commit record has an invalid payload"))))
+  (unless (= (length payload) 8)
+    (error "WAL commit record has an invalid payload"))
+  (wal-i64 payload 0))
 
 (defun wal-encode-catalog-transaction-commit (timestamp catalog-payload)
   "Encode the XID terminal payload after WAL catalog chunks have been staged."
   (let ((count (wal-catalog-chunk-count catalog-payload))
         (bytes (make-array 20 :element-type '(unsigned-byte 8))))
     (unless (plusp count) (error "WAL catalog transaction requires a catalog image"))
-    (replace bytes (wal-encode-commit-timestamp timestamp))
+    (wal-set-i64 bytes 0 timestamp)
     (wal-set-u32 bytes 8 count)
     (wal-set-u64 bytes 12 (length catalog-payload))
     bytes))
@@ -372,7 +363,7 @@ copying the complete image."
         (size (wal-u64 payload 12)))
     (unless (and (plusp count) (plusp size))
       (error "WAL catalog transaction commit has an invalid image size or chunk count"))
-    (values count size (wal-decode-commit-timestamp (subseq payload 0 8)))))
+    (values count size (wal-i64 payload 0))))
 
 (defun wal-normal-transaction-xid-p (xid)
   (and (typep xid '(unsigned-byte 64))
@@ -387,7 +378,7 @@ copying the complete image."
       (= type +wal-record-catalog-transaction-commit+)))
 
 (defun wal-record-commit-timestamp (record)
-  "Read a transaction terminal's timestamp, including the legacy empty payload."
+  "Read the signed commit time from either transaction terminal."
   (let ((payload (wal-record-payload record)))
     (if (= (wal-record-type record) +wal-record-catalog-transaction-commit+)
         (nth-value 2 (wal-decode-catalog-transaction-commit payload))

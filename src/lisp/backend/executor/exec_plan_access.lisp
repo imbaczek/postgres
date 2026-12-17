@@ -246,14 +246,8 @@ for the same slot still requires a decoded inline value."
 (defun reconcile-query-plan-access-paths (plan registered-relations)
   "Keep the physical tree in sync with admitted access paths and ordering guarantees."
   (labels ((downgrade-scan (node)
-             (let* ((relation (physical-scan-relation node registered-relations))
-                    (path (getf relation :path))
-                    (table (getf relation :table))
-                    (index (and (eq (select-scan-path-kind path) :index-scan)
-                                (select-scan-path-index path))))
-               (unless (and index
-                            (= (pg-index-oid index) (fourth node))
-                            (= (pg-index-table-oid index) (pg-class-oid table)))
+             (let ((relation (physical-scan-relation node registered-relations)))
+               (unless (matching-physical-index-path node relation)
                  (setf (first node) :seq-scan
                        (cdddr node) nil)
                  (let ((metadata (gethash node (query-plan-metadata plan))))

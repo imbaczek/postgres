@@ -123,32 +123,21 @@ READ WRITE outside recovery."
 (defvar *statement-snapshot-override* nil
   "The Bind-time SELECT snapshot to use for this portal's Execute.")
 
-(defvar *backend-used-command-ids* (make-hash-table :test #'eq :weakness :key)
-  "Last command IDs used by modifying commands, cleared at Sync or transaction reset.")
-
-(defvar *backend-used-command-ids-lock*
-  (sb-thread:make-mutex :name "pg used command ids"))
-
 (defun note-backend-command-id-used (&optional (backend *backend*))
   ;; ExecutorStart marks modifying commands even when no tuple qualifies.
-  (sb-thread:with-mutex (*backend-used-command-ids-lock*)
-    (setf (gethash backend *backend-used-command-ids*) (backend-command-id backend)))
+  (setf (backend-used-command-id backend) (backend-command-id backend))
   (values))
 
 (defun clear-backend-command-id-used (backend)
-  (sb-thread:with-mutex (*backend-used-command-ids-lock*)
-    (remhash backend *backend-used-command-ids*))
+  (setf (backend-used-command-id backend) nil)
   (values))
 
 (defun advance-used-backend-command-id (&optional (backend *backend*))
   ;; Sync completes a transaction command without completing a suspended portal.
   ;; A Parse or completed Execute may already have advanced past this mark.
-  (sb-thread:with-mutex (*backend-used-command-ids-lock*)
-    (multiple-value-bind (used present) (gethash backend *backend-used-command-ids*)
-      (when (and present (= used (backend-command-id backend)))
-        (incf (backend-command-id backend)))
-      (remhash backend *backend-used-command-ids*)))
-  (values))
+  (when (eql (backend-used-command-id backend) (backend-command-id backend))
+    (incf (backend-command-id backend)))
+  (clear-backend-command-id-used backend))
 
 (defvar *statement-command-start-advance-p* t)
 
@@ -160,7 +149,16 @@ Portal initialization can retain the current command ID by disabling advance."
     (when (eq (backend-state b) :aborted)
       (ereport "25P02"
                "current transaction is aborted, commands ignored until end of transaction block"))
-    (unless (recovery-in-progress-p)
+    ;; A backend with a real or virtual XID cannot coordinate wraparound. For a
+    ;; fresh RC snapshot, BEGIN-STATEMENT-SNAPSHOT checks the wrap gate
+    ;; under its mutex through capture. Keep the early check before any
+    ;; command advance or transaction start, and for reused horizons.
+    (unless (or (recovery-in-progress-p)
+                (and (not advance-command-p)
+                     (eq (backend-state b) :in-progress)
+                     (eq (backend-isolation-level b) :read-committed)
+                     (null *statement-snapshot-override*)
+                     (or (backend-virtual-reader-xid b) (backend-xid b))))
       (prepare-xid-wraparound-for-statement b))
     (setf (backend-read-only b) (backend-transaction-read-only-p b))
     (when (eq (backend-state b) :idle)

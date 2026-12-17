@@ -17,6 +17,7 @@
   (replication-source-id nil)
   (application-name nil)
   (reported-settings (make-hash-table :test #'equal))
+  reported-setting-specs
   (xid nil)
   (logical-info-cache nil)
   (state :idle)                 ; :idle | :in-progress | :aborted
@@ -25,6 +26,11 @@
   (isolation-level :read-committed)
   (read-only (recovery-in-progress-p))
   (command-id 0)
+  ;; Only the owning backend thread changes these transaction lists and mark.
+  ;; Shared gate and export registries still require their respective locks.
+  used-command-id
+  transaction-relation-gates
+  transaction-exports
   (snapshot nil)
   (transaction-snapshot nil)
   (transaction-snapshot-registration nil)
@@ -32,6 +38,10 @@
   (transaction-schema-write-token nil)
   (first-snapshot-set nil)
   (dirty-relations '())
+  ;; Only the owner installs or clears this EQUAL table of (relfilenode fork)
+  ;; keys, so reset can skip the WAL lock when there is no table. Changes
+  ;; to private page references still require the WAL lock.
+  (relation-replacements nil)
   (role-changes nil)
   (catalog-transaction nil)
   relation-name-cache
@@ -51,6 +61,14 @@
   (logical-spool nil)
   (logical-change-bytes 0)
   (sequence-currvals (make-hash-table :test #'eql))
+  ;; The backend owns its protocol state across transaction boundaries.
+  extended-query-state
+  ;; Count registered owners, including pending cleanup. Update the count
+  ;; and the global census together under *QUERY-EXECUTION-OWNER-LOCK*.
+  (query-owner-count 0)
+  temp-quota
+  select-data-row-buffer
+  fetch-wire-buffer
   (settings (make-hash-table :test #'equal))
   (settings-transaction-start nil)
   (transaction-start-unix nil)
@@ -60,6 +78,8 @@
   ;; Interrupt state: the equivalents of QueryCancelPending and the
   ;; backend's own thread, used by pg_cancel_backend()/pg_terminate_backend().
   (executing nil)
+  ;; Under *LIVE-OPERATION-LOCK*. Never reset or wrap on the same backend.
+  (query-generation 0 :type (integer 0 *))
   (activity-backend-start nil :read-only t)
   (client-hostname nil)
   activity-starting-p
@@ -180,13 +200,21 @@ durable boundaries count. An XID alone does not require a WAL obligation."
       (let ((context (backend-wal-obligation backend)))
         (and context (or (transaction-wal-obligation-catalog-end context)
                          (transaction-wal-obligation-user-end context))))
-      (let ((replacements (gethash backend *transaction-relation-replacements*)))
-        (and replacements (plusp (hash-table-count replacements))))))
+      (transaction-has-relation-replacements-p backend)))
 
 (declaim (special *live-operation-lock*))
 (declaim (special *live-operation-cv*))
-(declaim (special *live-operation-backend-query-tokens*))
 (declaim (notinline get-database database-oid))
+
+(defun notify-live-operation-drain ()
+  "Called under *LIVE-OPERATION-LOCK* when active work changes.
+Only a closed gate waits for backend or credit changes. A closer takes
+the same mutex before inspecting them, so it cannot miss a transition.
+Other waiters still need their own broadcasts for parking, admission changes,
+cancellation and shutdown even when the gate is open."
+  (declare (special *live-operation-admission-open*))
+  (unless *live-operation-admission-open*
+    (sb-thread:condition-broadcast *live-operation-cv*)))
 
 (defun set-backend-state (backend state)
   "Publish transaction state atomically with reload admission."
@@ -199,7 +227,7 @@ durable boundaries count. An XID alone does not require a WAL obligation."
       (setf (backend-transaction-start-unix backend) nil
             (backend-transaction-start-unix-microseconds backend) nil))
     (setf (backend-state backend) state)
-    (sb-thread:condition-broadcast *live-operation-cv*))
+    (notify-live-operation-drain))
   state)
 
 (defmacro with-backend-wait-state ((backend accessor value) &body body)
@@ -319,15 +347,19 @@ After a WAL failure, leave pending interrupts alone so they cannot replace it."
   (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
     (+ (* seconds 1000000) microseconds)))
 
-(defun publish-backend-activity-query (backend text &optional queryid)
-  "Publish a bounded query independently of statement statistics collection."
+(defun publish-backend-activity-query (backend text &key queryid immutable-p)
+  "Publish activity and return the bounded text for read-only reuse.
+Copy caller storage unless IMMUTABLE-P guarantees it cannot change. Always
+refresh the timestamp and query ID, even when Bind and Execute share text."
   (when (and backend text)
-    (let ((copy (subseq text 0 (min 1024 (length text)))))
+    (let ((published (if (and immutable-p (<= (length text) 1024))
+                         text
+                         (subseq text 0 (min 1024 (length text))))))
       (sb-thread:with-mutex (*live-operation-lock*)
-        (setf (backend-activity-query backend) copy
+        (setf (backend-activity-query backend) published
               (backend-activity-queryid backend) queryid
-              (backend-activity-query-start backend) (backend-activity-now)))))
-  (values))
+              (backend-activity-query-start backend) (backend-activity-now)))
+      published)))
 
 (defun finish-backend-activity-startup (backend)
   "Publish the transition to idle before the first ReadyForQuery."
@@ -336,17 +368,25 @@ After a WAL failure, leave pending interrupts alone so they cannot replace it."
           (backend-activity-state-change backend) (backend-activity-now)))
   (values))
 
+(defun backend-active-query-generation (backend)
+  "Identify the cancellable command under the admission lock, including while parked."
+  (when (backend-executing backend)
+    (backend-query-generation backend)))
+
+(defun begin-backend-query-execution-locked (backend)
+  "Publish one generation under the admission mutex before checking cancellation."
+  ;; Clear an idle cancel before publishing EXECUTING. A cancel request
+  ;; arriving after this transition will be observed by admission waiters.
+  (incf (backend-query-generation backend))
+  (setf (backend-cancel-pending backend) nil
+        (backend-activity-state-change backend) (backend-activity-now)
+        (backend-executing backend) t)
+  (values))
+
 (defun begin-backend-query-execution (backend)
-  "Mark a frontend query active before it waits for reload admission."
   (when backend
     (sb-thread:with-mutex (*live-operation-lock*)
-      ;; Clear an idle cancel before publishing EXECUTING. A cancel request
-      ;; arriving after this transition will be observed by admission waiters.
-      (setf (backend-cancel-pending backend) nil
-            (backend-executing backend) t
-            (backend-activity-state-change backend) (backend-activity-now)
-            (gethash backend *live-operation-backend-query-tokens*)
-            (cons nil nil))))
+      (begin-backend-query-execution-locked backend)))
   (values))
 
 (defun end-backend-query-execution (backend)
@@ -357,15 +397,16 @@ After a WAL failure, leave pending interrupts alone so they cannot replace it."
       (setf (backend-executing backend) nil
             (backend-activity-state-change backend) (backend-activity-now)
             (backend-cancel-pending backend) nil)
-      (remhash backend *live-operation-backend-query-tokens*)
-      (sb-thread:condition-broadcast *live-operation-cv*)))
+      (notify-live-operation-drain)))
   (values))
 
 (defmacro with-backend-query-execution
     ((&key (backend '*backend*) (start t) (finish t) (cleanup :direct)) &body body)
   "Capture query lifecycle controls once and guard cleanup before publication.
 START and FINISH are independent. CLEANUP selects :DIRECT for in-image callers
-or :QUERY-STATE for the wire dispatch's existing reload/shutdown cleanup lane."
+or :QUERY-STATE for the wire dispatch's reload/shutdown cleanup lane.
+:DISPATCH admits one frontend operation and finishes it before
+returning its credit. A failed admission still needs the cleanup lane."
   (let ((captured (gensym "BACKEND-"))
         (start-p (gensym "START-"))
         (finish-p (gensym "FINISH-")))
@@ -373,14 +414,22 @@ or :QUERY-STATE for the wire dispatch's existing reload/shutdown cleanup lane."
            (,start-p ,start)
            (,finish-p ,finish))
        (unwind-protect
-            (progn
-              (when (and ,captured ,start-p)
-                (begin-backend-query-execution ,captured))
-              ,@body)
+            ,(if (eq cleanup :dispatch)
+                 `(with-live-operation-query-dispatch (t :start-query (and ,start-p ,captured))
+                    (unwind-protect
+                         (progn ,@body)
+                      (when (and ,captured ,finish-p)
+                        (sb-sys:without-interrupts
+                          (end-backend-query-execution ,captured)
+                          (setf ,finish-p nil)))))
+                 `(progn
+                    (when (and ,captured ,start-p)
+                      (begin-backend-query-execution ,captured))
+                    ,@body))
          (when (and ,captured ,finish-p)
            ,(ecase cleanup
               (:direct `(end-backend-query-execution ,captured))
-              (:query-state
+              ((:query-state :dispatch)
                `(let ((*backend* ,captured))
                   (with-live-operation-query-state-cleanup
                     (end-backend-query-execution ,captured))))))))))

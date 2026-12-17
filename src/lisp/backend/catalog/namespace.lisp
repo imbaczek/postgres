@@ -661,12 +661,23 @@ Report its captured priority and synchronous state; unknown positions and lag ar
     (unless (string= schema "public")
       (ereport "0A000" "creation in schema \"~a\" is not supported" schema))))
 
+(defvar *sql-search-path-cache* nil
+  "One (setting . effective path) entry per connection. NIL disables caching.")
+
 (defun effective-sql-search-path ()
-  "Include pg_catalog implicitly unless its explicit position already exists."
-  (let ((schemas (explicit-sql-search-path)))
-    (if (member "pg_catalog" schemas :test #'string=)
-        schemas
-        (cons "pg_catalog" schemas))))
+  "Return the read-only lookup order, including implicit pg_catalog.
+The supported schemas are fixed and independent of role. Compare the raw
+setting on every use so SET LOCAL and rollback take effect immediately."
+  (let ((text (session-search-path)))
+    (if (and *sql-search-path-cache* (equal text (car *sql-search-path-cache*)))
+        (cdr *sql-search-path-cache*)
+        (let* ((schemas (parse-sql-search-path text))
+               (path (if (member "pg_catalog" schemas :test #'string=)
+                         schemas
+                         (cons "pg_catalog" schemas))))
+          (when *sql-search-path-cache*
+            (setf *sql-search-path-cache* (cons (copy-seq text) path)))
+          path))))
 
 (defun sql-system-relation-p (table)
   "Identify executor-backed catalogs by identity, not a user table name."
@@ -1025,10 +1036,16 @@ Report its captured priority and synchronous state; unknown positions and lag ar
                                         'sql-replication-slot-rows
                                         +sql-replication-slot-fields+)))
 
+(defparameter *sql-system-relation-index*
+  (let ((index (make-hash-table :test #'equal)))
+    (dolist (entry +sql-system-relations+ index)
+      (setf (gethash (sql-system-relation-descriptor-name entry) index) entry
+            (gethash (sql-system-relation-descriptor-oid entry) index) entry)))
+  "Index the static pg_catalog descriptors by exact name and OID. Rebuild
+with the descriptor list on reload. Public relations use the live catalog.")
+
 (defun sql-system-relation-definition (identity)
-  (if (stringp identity)
-      (find identity +sql-system-relations+ :key #'sql-system-relation-descriptor-name :test #'string=)
-      (find identity +sql-system-relations+ :key #'sql-system-relation-descriptor-oid :test #'eql)))
+  (values (gethash identity *sql-system-relation-index*)))
 
 (defun sql-system-row-source (table)
   (let ((descriptor (sql-system-relation-definition (pg-class-oid table))))
@@ -1877,7 +1894,7 @@ The read-only rule OID is the view OID within this catalog."
   "Keep private relation definitions out of the committed observation cache."
   (let* ((names (when transaction (catalog-transaction-names transaction)))
          (entries (when (and names (plusp (hash-table-count names))) names))
-         (replacements (when *backend* (gethash *backend* *transaction-relation-replacements*)))
+         (replacements (when *backend* (backend-relation-replacements *backend*)))
          (oid (unless (stringp key) (if (consp key) (cdr key) key)))
          (table (when (or entries replacements)
                   (if oid (find-table-by-oid oid) (lookup-table-by-name key))))
@@ -1923,7 +1940,7 @@ The caller holds the catalog write lock."
         (let ((database (current-database))
               (private-changes-p
                 (or (and transaction (plusp (hash-table-count (catalog-transaction-names transaction))))
-                    (gethash *backend* *transaction-relation-replacements*))))
+                    (backend-relation-replacements *backend*))))
           (let ((committed-name-maps-p
                   (and (not private-changes-p)
                        (or (null transaction) (eq database (catalog-transaction-database transaction)))))
@@ -2731,7 +2748,7 @@ and synthesized array coercions without a pg_cast row are omitted.")
     (otherwise 0)))
 
 (defun sql-column-collation-oid (column)
-  "Return the stored collation or the type default for legacy columns."
+  "Return the explicit collation or the column type default."
   (or (pg-column-collation-oid column)
       (sql-type-collation-oid (pg-column-type column))))
 
@@ -3098,11 +3115,6 @@ Ordinary indexes have no predicate and need no table lookup."
                        (and (= (aref left 0) (aref right 0))
                             (< (aref left 3) (aref right 3)))))))))
 
-(defun sql-key-constraint-oid (index)
-  ;; An old catalog reserved no separate OID. Its owning index has a globally
-  ;; allocated OID and provides a stable identifier across restart.
-  (or (pg-index-constraint-oid index) (pg-index-oid index)))
-
 (defun sql-table-constraint-rows ()
   "Snapshot the table constraints visible to this catalog transaction."
   (with-write-lock
@@ -3153,9 +3165,9 @@ Ordinary indexes have no predicate and need no table lookup."
          (current-database) :table)
         (catalog-map-visible-relations
          (lambda (name index)
-           (when (pg-index-constraint-owned-p index)
+           (when (pg-index-constraint-p index)
              (let ((space (char-code #\Space)))
-               (push (vector (sql-key-constraint-oid index) name 2200
+               (push (vector (pg-index-constraint-oid index) name 2200
                              (char-code (if (pg-index-primary-p index) #\p #\u))
                              nil nil t t (pg-index-table-oid index) (pg-index-oid index)
                              0 space space space (attnum-array (pg-index-columns index))
@@ -3220,7 +3232,7 @@ Ordinary indexes have no predicate and need no table lookup."
     (catalog-map-visible-relations
      (lambda (name index)
        (declare (ignore name))
-       (when (and (pg-index-constraint-owned-p index) (= oid (sql-key-constraint-oid index)))
+       (when (and (pg-index-constraint-p index) (= oid (pg-index-constraint-oid index)))
          (let ((table (find-table-by-oid (pg-index-table-oid index))))
            (unless table
              (ereport "XX000" "missing relation for constraint ~a" oid))

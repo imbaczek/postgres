@@ -179,6 +179,11 @@
               (copy-list (getf (query-plan-prepared (sql-cte-plan definition)) :relations))))
           (getf prepared :ctes)))
 
+(defun open-cte-execution-states ()
+  "Snapshot the registered producers before closing any of them."
+  (when (hash-table-p *cte-open-states*)
+    (loop for state being the hash-keys of *cte-open-states* collect state)))
+
 (defun close-cte-execution-state (state)
   (sb-sys:without-interrupts
     (unless (cte-execution-state-closed-p state)
@@ -190,7 +195,7 @@
         (let ((cache (cte-execution-state-cache state))
               (definition (cte-execution-state-definition state)))
           (when (and cache (eq state (gethash definition cache))) (remhash definition cache)))
-        (when *cte-open-states* (remhash state *cte-open-states*))
+        (when (hash-table-p *cte-open-states*) (remhash state *cte-open-states*))
         (setf (cte-execution-state-store state) nil
               (cte-execution-state-cache state) nil
               (cte-execution-state-definition state) nil))))
@@ -230,10 +235,17 @@
        (let ((*cte-execution-context* context)) (sql-iterator-next input)))
      (lambda () (close-sql-iterator input) (setf context nil)))))
 
+(defun query-subquery-cache ()
+  "Create the query owner's cache on its first uncorrelated subplan or shared CTE.
+Nested pulls share that binding. NIL outside a cache scope disables caching."
+  (if (eq *subquery-result-cache* :deferred)
+      (setf *subquery-result-cache* (make-hash-table :test #'eq))
+      *subquery-result-cache*))
+
 (defun cte-state-cache (definition frames)
   (when (sql-cte-shared-p definition)
     (let* ((dependencies (sql-cte-dependencies definition))
-           (owner (if (null dependencies) *subquery-result-cache*
+           (owner (if (null dependencies) (query-subquery-cache)
                       (or (cdr (nth (- (first dependencies) 2) frames))
                           (error "CTE producer has no live dependency owner"))))
            (generation (prepared-query-worktable-cache (sql-cte-prepared definition))))
@@ -272,6 +284,8 @@
   prepared)
 
 (defun make-cte-producer-state (definition frames context cache &optional reference-plan)
+  (when (eq *cte-open-states* :deferred)
+    (setf *cte-open-states* (make-hash-table :test #'eq)))
   (let* ((capture-p *datum-origin-capture*)
          ;; A cached producer can outlive a reader and be pulled under another
          ;; lease group. Buffer its index TIDs within the producing scan's scope.
@@ -338,16 +352,18 @@
 
 (defun call-with-query-cte-execution (root-p function)
   (if (not root-p) (funcall function)
-      (let ((*cte-execution-context* nil)
+      ;; A nested pull can be the first user of a statement-wide cache.
+      ;; Only a new root gets a new binding for that cache.
+      (let ((*subquery-result-cache* :deferred)
+            (*cte-execution-context* nil)
             (*cte-open-states* (make-hash-table :test #'eq))
-            (*sql-open-iterators* (make-hash-table :test #'eq)))
+            (*sql-open-iterators* (make-sql-iterator-registry)))
         (with-query-temp-files ()
                                (unwind-protect (funcall function)
-                                 (dolist (iterator (loop for iterator being the hash-keys of *sql-open-iterators*
-                                                         collect iterator))
+                                 (dolist (iterator (open-sql-iterators *sql-open-iterators*))
                                    (handler-case (close-sql-iterator iterator)
                                      (error () nil) (sb-ext:timeout () nil)))
-                                 (dolist (state (loop for state being the hash-keys of *cte-open-states* collect state))
+                                 (dolist (state (open-cte-execution-states))
                                    (handler-case (close-cte-execution-state state)
                                      (error () nil) (sb-ext:timeout () nil))))))))
 
