@@ -68,9 +68,43 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 compact hash builds
+
+The [current phase table](performance-v1-current.csv) covers the same v1
+manifest and CPU as the point-read run. All 161 jobs finished in 1,072 s,
+including 29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-join.ZMMR52`.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 148/167 | 1,205/1,285 | 167/167 | 1,285/1,285 | 148/167 |
+| 2× | 80/167 | 497/1,285 | 166/167 | 1,284/1,285 | 79/167 |
+
+CPU at 3× rose from 141 phases and 1,183 observations at `c2a36aaa0e4`
+and 112 and 1,120 originally. P05 rose from 14 to 20 of 24 phases.
+Compact buckets let narrow builds retain rows within 64 KiB. Median
+residual CPU fell from 6.90 to 2.78 ms for int4 and 7.55 to 3.03 ms for
+int8 (2.41× and 2.38× C). Median allocations per three executions fell
+from 3.27 to 1.37 MB and 3.47 to 1.47 MB. Text, right join and int8 row
+output also crossed 3×. The parameterized index barely passed at 2.98×
+worst and uses a different path. Full join and projection missed at
+3.15× and 3.07× worst. Int4 and mixed scans still cost 4.15× and 6.54×
+at the median.
+
+P08 stayed at 36/41. Text pipeline hits and short misses passed while
+both int8 pipeline phases slipped above 3× with lower C and higher Lisp
+CPU. P11 rose to 18/28 with 806/868 passing observations. One spike each
+cost primary int4 and int8 nested, primary UUID direct and shuffled UUID
+join. At 2×, P11 lost 38 observations, accounting for the overall decline
+from 528 to 497. P07, P09 and P10 retained all 3× passes.
+
+Maximum absolute peaks were 227.59 MiB Lisp and 109.06 MiB C. Wide left
+was the only 2× RSS loss. Lisp peak growth rose across the three samples
+from 10,116 to 26,004 KiB against 9,672 KiB C (2.69× worst), despite
+median allocations falling from 25.75 to 21.02 MB in the separate probe.
+
 ## December 18, 2026 simple point reads
 
-The [current phase table](performance-v1-current.csv) uses the frozen v1
+The phase table at `c2a36aaa0e4` uses the frozen v1
 manifest, CPU and binaries. All 161 jobs finished in 1,072 seconds with
 29/29 diagnostics validated. The local archive is
 `../pg-ha-artifacts/pg-point.6lhPXG`. CPU passed 141/167 phases and

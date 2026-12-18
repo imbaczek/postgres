@@ -215,6 +215,107 @@
       (when (or (null residual) (eq t (funcall residual row)))
         (values row t origins nil presence)))))
 
+;; Like nodeHash.c, keep bucket links separate from the tuple payload.
+;; Index zero terminates a chain. A single scratch entry exposes each retained
+;; scan row to the normal key recheck, residual and null-extension machinery.
+(defstruct (compact-hash-build
+            (:constructor make-compact-hash-build (rows heads links hashes matched charge)))
+  (rows #() :type simple-vector)
+  (heads nil :type (simple-array (unsigned-byte 32) (*)))
+  (links nil :type (simple-array (unsigned-byte 32) (*)))
+  (hashes nil :type (simple-array (unsigned-byte 32) (*)))
+  (matched #* :type simple-bit-vector)
+  (count 0 :type fixnum)
+  (charge 0 :type fixnum)
+  (entry (make-hash-join-row)))
+
+(defconstant +compact-null-hash+ #xffffffff
+  "Mark a preserved NULL key outside the 30-bit domain of HASH-JOIN-ROW-HASH.")
+
+(defun bounded-hash-build (limit estimated-rows)
+  "Estimate capacity from a two-field vector (32 bytes), a pointer, two
+32-bit words and a rounded-up match bit. Charge heads and actual row sizes
+against LIMIT separately. Reserve 512 bytes for headers and scan metadata."
+  (let* ((capacity (min (ash 1 (integer-length (1- estimated-rows)))
+                        (1- +compact-null-hash+) (floor (- limit 512) (+ 32 8 4 4 1))))
+         (size (1+ capacity))
+         (buckets (ash 1 (1- (integer-length capacity)))))
+    (flet ((words (n) (make-array n :element-type '(unsigned-byte 32) :initial-element 0)))
+      (make-compact-hash-build
+       (make-array size :initial-element nil) (words buckets) (words size) (words size)
+       (make-array size :element-type 'bit :initial-element 0)
+       (+ 512 (* 4 buckets) (* 16 size) (ceiling size 8))))))
+
+(defun compact-hash-row (row prior)
+  "Copy a borrowed row, sharing immutable duplicate fields with its bucket head.
+Charge actual flat object sizes here. The generic spill estimate includes
+overhead even for unboxed integers stored directly in the row vector."
+  (let ((copy (copy-seq row))
+        (bytes 0)
+        (same (not (null prior))))
+    (dotimes (i (length copy))
+      (let ((value (svref copy i)))
+        (cond ((and prior (or (integerp value) (typep value 'simple-string))
+                    (equal value (svref prior i)))
+               (setf (svref copy i) (svref prior i)))
+              ((or (typep value 'fixnum) (symbolp value)))
+              ((or (integerp value) (typep value 'simple-string))
+               (incf bytes (sb-ext:primitive-object-size value)))
+              (t (incf bytes (query-spill-value-size value))))
+        (when (and same (not (eq (svref copy i) (svref prior i))))
+          (setf same nil))))
+    (if same (values prior 0)
+        (values copy (+ bytes (sb-ext:primitive-object-size copy))))))
+
+(defun compact-hash-insert (table hash row origins presence limit)
+  (let* ((index (1+ (compact-hash-build-count table)))
+         (rows (compact-hash-build-rows table))
+         (heads (compact-hash-build-heads table))
+         (bucket (logand (or hash 0) (1- (length heads))))
+         (previous (aref heads bucket))
+         (prior (svref rows previous))
+         (entry (compact-hash-build-entry table)))
+    (when (or origins (not (simple-vector-p row)) (>= index (length rows)) (> (length presence) 1)
+              (and (> index 1) (not (eq presence (hash-join-row-presence entry)))))
+      (return-from compact-hash-insert nil))
+    (multiple-value-bind (copy bytes)
+        (compact-hash-row row (and prior (= (length prior) (length row)) prior))
+      (when (<= (+ (compact-hash-build-charge table) bytes) limit)
+        (setf (hash-join-row-presence entry) presence
+              (svref rows index) copy
+              (aref (compact-hash-build-links table) index) previous
+              (aref (compact-hash-build-hashes table) index) (or hash +compact-null-hash+)
+              (aref heads bucket) index
+              (compact-hash-build-count table) index)
+        (incf (compact-hash-build-charge table) bytes)))))
+
+(defun compact-hash-chain (table hash &optional after)
+  (let ((heads (compact-hash-build-heads table))
+        (links (compact-hash-build-links table))
+        (hashes (compact-hash-build-hashes table)))
+    (loop for index = (if after (aref links after)
+                          (aref heads (logand hash (1- (length heads)))))
+            then (aref links index)
+          until (zerop index)
+          when (= hash (aref hashes index)) return index)))
+
+(defun compact-hash-entry (table index)
+  (let ((entry (compact-hash-build-entry table)))
+    (setf (hash-join-row-values entry) (svref (compact-hash-build-rows table) index)
+          (hash-join-row-matched-p entry) (= 1 (sbit (compact-hash-build-matched table) index)))
+    entry))
+
+(defun spill-compact-hash-build (table partitions filter)
+  "Only the default fanout reserves all writers alongside a live table."
+  (loop for index from (compact-hash-build-count table) downto 1
+        for word = (aref (compact-hash-build-hashes table) index)
+        for hash = (unless (= word +compact-null-hash+) word)
+        do (check-for-interrupts)
+           (record-hash-join-spill-hash filter hash)
+           (append-hash-join-partition partitions (logand (or hash 0) (1- (length partitions)))
+                                       hash (shiftf (svref (compact-hash-build-rows table) index) nil)
+                                       nil (hash-join-row-presence (compact-hash-build-entry table)) t)))
+
 (defun spill-hash-join-build-table (buckets partitions filter)
   (maphash (lambda (hash entries)
              (record-hash-join-spill-hash filter hash)
@@ -305,9 +406,10 @@
   (let ((filter (when filter-p
                   (make-array +hash-join-spill-filter-bits+ :element-type 'bit :initial-element 0)))
         (mask (1- (length build-batches))))
-    (if (> (length build-batches) +hash-join-batch-count+)
-        (drain-hash-join-build-table buckets build-batches build-slots types filter)
-        (progn (spill-hash-join-build-table buckets build-batches filter) (clrhash buckets)))
+    (cond ((compact-hash-build-p buckets) (spill-compact-hash-build buckets build-batches filter))
+          ((> (length build-batches) +hash-join-batch-count+)
+           (drain-hash-join-build-table buckets build-batches build-slots types filter))
+          (t (spill-hash-join-build-table buckets build-batches filter) (clrhash buckets)))
     (record-hash-join-spill-hash filter hash)
     (append-hash-join-partition build-batches (logand (or hash 0) mask) hash row origins presence t)
     (partition-hash-join-input build build-batches build-slots types
@@ -444,8 +546,44 @@
         (unwind-protect (release-hash-join-match-map (hash-join-replay-match-map replay))
           (close-hash-join-batches (hash-join-replay-batches replay)))))))
 
+(defun initial-hash-join-table (limit estimated-rows batch-count)
+  ;; Allocate compact arrays only if row overhead alone predicts a spill.
+  ;; A few wide rows can fit the ordinary table despite a large byte estimate.
+  ;; Larger fanouts must free lists as writers open.
+  (if (and estimated-rows (> (* estimated-rows (hash-join-row-charge #() nil nil)) limit)
+           (>= limit 8192) (= batch-count +hash-join-batch-count+) (not *datum-origin-capture*))
+      (bounded-hash-build limit estimated-rows)
+      (make-hash-table :test #'eql)))
+
+(defun add-hash-join-entry (table hash row origins presence replay-p preserve-p limit charged unmatched)
+  "Return the new charge and unmatched cursor, or NIL to spill this tuple."
+  (if (compact-hash-build-p table)
+      (values (compact-hash-insert table hash row origins presence limit)
+              (compact-hash-build-count table))
+      (let ((total (+ charged (hash-join-row-charge row origins presence))))
+        ;; Replay can process a single oversized tuple as its own block.
+        (when (or (<= total limit) (and replay-p (zerop charged)))
+          (let ((entry (retain-hash-join-row row origins presence replay-p)))
+            (push entry (gethash hash table))
+            (values total (if preserve-p (cons entry unmatched) unmatched)))))))
+
+(defun hash-join-chain (table hash)
+  (when (and table hash)
+    (if (compact-hash-build-p table)
+        (compact-hash-chain table hash)
+        (gethash hash table))))
+
+(defun next-hash-join-entry (table cursor unmatched-p)
+  "Walk either a bucket chain or the preserved build side in reverse order."
+  (if (compact-hash-build-p table)
+      (when (and cursor (plusp cursor))
+        (values (compact-hash-entry table cursor)
+                (if unmatched-p (1- cursor)
+                    (compact-hash-chain table (aref (compact-hash-build-hashes table) cursor) cursor))))
+      (values (car cursor) (cdr cursor))))
+
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
-                                &key residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes
+                                &key residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
                                   (memory-limit (effective-query-work-memory-bytes)))
   "Join equal resolved key types. The iterator owns both children and all spill files."
   (unless (and (= (length probe-slots) (length build-slots) (length types))
@@ -455,6 +593,7 @@
          (match-map-limit (when preserve-probe-width (max 1 (floor memory-limit 8))))
          (replay-limit (hash-join-replay-build-memory memory-limit match-map-limit))
          (build-limit (hash-join-initial-build-memory memory-limit preserve-probe-width))
+         (batch-count (hash-join-initial-batch-count memory-limit estimated-build-bytes replay-limit filter-p))
          (buckets nil) (phase :build) (charged 0) (replay nil)
          (active-probe probe) (unmatched-build nil) (presence-cache (list nil))
          (single-block-batch-p nil)
@@ -463,45 +602,37 @@
                                            :presence #())))
          (null-probe (when preserve-build-width (make-array preserve-build-width :initial-element +null+)))
          (probe-row nil) (probe-origins nil) (probe-presence nil) (chain nil) (probe-index -1) (matched-p nil))
-    (labels ((reset-table ()
-               (unless buckets (setf buckets (make-hash-table :test #'eql)))
-               (clrhash buckets)
-               (setf charged 0 unmatched-build nil))
-             (add-row (hash row origins presence)
-               (let ((bytes (hash-join-row-charge row origins presence)))
-                 ;; Replay can process a single oversized tuple as its own block.
-                 (when (or (<= (+ charged bytes) build-limit)
-                           (and (eq phase :load-batch) (zerop charged)))
-                   (incf charged bytes)
+    (labels ((add-row (hash row origins presence)
+               (unless buckets (setf buckets (initial-hash-join-table build-limit estimated-build-rows batch-count)))
+               (multiple-value-bind (total cursor)
+                   (add-hash-join-entry buckets hash row origins presence (eq phase :load-batch)
+                                        null-probe build-limit charged unmatched-build)
+                 (when total
                    (when stats (setf (hash-join-stats-peak-build-bytes stats)
-                                     (max charged (hash-join-stats-peak-build-bytes stats))))
-                   (let ((entry (retain-hash-join-row row origins presence (eq phase :load-batch))))
-                     (push entry (gethash hash buckets))
-                     (when null-probe (push entry unmatched-build)))
-                   t)))
+                                     (max total (hash-join-stats-peak-build-bytes stats))))
+                   (setf unmatched-build cursor charged total))))
              (spill-inputs (hash row origins presence)
                (setf unmatched-build nil)
-               (let ((batch-count (hash-join-initial-batch-count
-                                   memory-limit estimated-build-bytes replay-limit filter-p)))
-                 (collect-hash-join-batches
-                  (1- batch-count)
-                  (lambda (build-batches probe-batches)
-                    (spill-hash-join-inputs (shiftf buckets nil) build-batches probe-batches
-                                            hash row origins presence build build-slots preserve-build-width
-                                            probe probe-slots
-                                            preserve-probe-width types filter-p))
-                  (lambda (batches)
-                    (setf replay (make-hash-join-replay :batches batches))
-                    (record-hash-join-spill-batches stats batches))
-                  batch-count))
+               (collect-hash-join-batches
+                (1- batch-count)
+                (lambda (build-batches probe-batches)
+                  (spill-hash-join-inputs (shiftf buckets nil) build-batches probe-batches
+                                          hash row origins presence build build-slots preserve-build-width
+                                          probe probe-slots
+                                          preserve-probe-width types filter-p))
+                (lambda (batches)
+                  (setf replay (make-hash-join-replay :batches batches))
+                  (record-hash-join-spill-batches stats batches))
+                batch-count)
                ;; Size the replay table from its own build blocks.
                (setf active-probe nil phase :load-batch build-limit replay-limit))
              (build-table ()
-               (reset-table)
                (setf phase (feed-hash-join-build build build-slots types #'add-row #'spill-inputs preserve-build-width))
                (when (and stats (eq phase :probe) (plusp charged)) (incf (hash-join-stats-build-blocks stats))))
              (load-batch ()
-               (reset-table)
+               (unless buckets (setf buckets (make-hash-table :test #'eql)))
+               (clrhash buckets)
+               (setf charged 0 unmatched-build nil)
                (multiple-value-setq (phase active-probe single-block-batch-p)
                  (load-hash-join-replay replay build-limit match-map-limit build-slots probe-slots types
                                         preserve-build-width stats #'add-row
@@ -526,7 +657,8 @@
                      (:load-batch (load-batch))
                      (:done (return))
                      (:unmatched-build
-                      (let ((entry (pop unmatched-build)))
+                      (multiple-value-bind (entry rest) (next-hash-join-entry buckets unmatched-build t)
+                        (setf unmatched-build rest)
                         (cond ((null entry) (finish-block))
                               ((not (hash-join-row-matched-p entry))
                                (return (emit-hash-join-row null-probe nil #() entry nil build-left-p presence-cache))))))
@@ -540,14 +672,18 @@
                             (advance-hash-join-replay replay))))
                      (:probe
                       (cond (chain
-                             (multiple-value-bind (row present origins toast presence)
-                                 (probe-hash-join-entry probe-row probe-origins probe-presence (pop chain)
-                                                        probe-slots build-slots types residual build-left-p
-                                                        null-probe stats presence-cache)
-                               (when present
-                                 (when (and match-map (not matched-p)) (query-match-map-mark match-map probe-index))
-                                 (setf matched-p t)
-                                 (return (values row t origins toast presence)))))
+                             (multiple-value-bind (entry rest) (next-hash-join-entry buckets chain nil)
+                               (multiple-value-bind (row present origins toast presence)
+                                   (probe-hash-join-entry probe-row probe-origins probe-presence entry
+                                                          probe-slots build-slots types residual build-left-p
+                                                          null-probe stats presence-cache)
+                                 (when (and present null-probe (compact-hash-build-p buckets))
+                                   (setf (sbit (compact-hash-build-matched buckets) chain) 1))
+                                 (setf chain rest)
+                                 (when present
+                                   (when (and match-map (not matched-p)) (query-match-map-mark match-map probe-index))
+                                   (setf matched-p t)
+                                   (return (values row t origins toast presence))))))
                             ((and null-build (or (not replay) single-block-batch-p) probe-row (not matched-p))
                              (setf matched-p t)
                              (return (emit-hash-join-row probe-row probe-origins probe-presence null-build nil build-left-p presence-cache)))
@@ -555,7 +691,7 @@
                              (when (and match-map (= probe-index (query-match-map-count match-map)))
                                (query-match-map-append match-map))
                              (let ((hash (hash-join-row-hash probe-row probe-slots types)))
-                               (setf chain (when hash (gethash hash buckets)))))
+                               (setf chain (hash-join-chain buckets hash))))
                             (null-probe (setf phase :unmatched-build))
                             (t (finish-block))))))))
              (close-join ()

@@ -351,6 +351,7 @@ Use a simple equality with statistics so the estimate has a match rate."
                       (list :hash-join (list* :hash-keys keys :hash-residual residual
                                               :build-left-p build-left-p
                                               :estimated-build-bytes (min left-bytes right-bytes)
+                                              :estimated-build-rows (if build-left-p left-rows right-rows)
                                               :hash-spill-pages spill-pages join)
                             left-node right-node))))))))))))
 

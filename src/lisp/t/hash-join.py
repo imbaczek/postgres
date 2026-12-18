@@ -614,6 +614,13 @@ def verify_smaller_build_side(server):
         plan = connection.query("EXPLAIN (FORMAT JSON) " + query)[0][0]
         assert '"Build Side":"Left"' in plan, plan
         assert connection.query(query) == [["2604", "2402", "2602"]]
+        assert peak_temp_bytes(connection, query) == 0
+        # A FULL join must retain null keys even when they cross the memory limit.
+        connection.query("INSERT INTO hash_left SELECT generate_series(600, 1149), NULL")
+        connection.query("ANALYZE hash_left")
+        plan = connection.query("EXPLAIN (FORMAT JSON) " + query)[0][0]
+        assert '"Build Side":"Left"' in plan, plan
+        assert connection.query(query) == [["3154", "2952", "2602"]]
         assert peak_temp_bytes(connection, query) > 0
 
 
@@ -669,10 +676,18 @@ def verify_width_aware_build_side(server):
             assert peak == 0, (width, peak, plan)
 
 
-def populate_reference_keys(connection, name, key_type, literals):
-    connection.query(f"CREATE TABLE {name} (id int, k {key_type})")
-    rows = ",".join(f"({idx},{literals[idx % len(literals)]})" for idx in range(320))
-    connection.query(f"INSERT INTO {name} VALUES " + rows)
+def populate_reference_keys(connection, name, key_type, literals, padded=False):
+    extra = ", payload text" if padded else ""
+    connection.query(f"CREATE TABLE {name} (id int, k {key_type}{extra})")
+    rows = []
+    for idx in range(320):
+        payload = f",'{idx:0160d}'" if padded else ""
+        rows.append(f"({idx},{literals[idx % len(literals)]}{payload})")
+        # Consecutive duplicates can share a bucket head's row. Keep the
+        # integer LATERAL fixture's unique ids and original row count.
+        if key_type != "integer" and idx < len(literals):
+            rows.append(rows[-1])
+    connection.query(f"INSERT INTO {name} VALUES " + ",".join(rows))
     connection.query(f"ANALYZE {name}")
 
 
@@ -744,21 +759,26 @@ def verify_reference_keys(connection, reference):
     )
     for key_type, (first, second, left_only, right_only) in constants.items():
         first_right = "1.0" if key_type == "numeric" else first
-        for peer in (connection, reference):
-            populate_reference_keys(peer, "diff_left", key_type, (first, second, left_only, "NULL"))
-            populate_reference_keys(peer, "diff_right", key_type, (first_right, second, right_only, "NULL"))
-        for work_mem in ("4MB", "64kB"):
+        # Exercise ordinary, compact and forced spill builds on the same keys.
+        for work_mem, padded in (("64kB", True), ("4MB", False), ("64kB", False)):
             for peer in (connection, reference):
+                if work_mem == "4MB":
+                    peer.query("DROP TABLE diff_left, diff_right")
+                if work_mem == "4MB" or padded:
+                    populate_reference_keys(peer, "diff_left", key_type, (first, second, left_only, "NULL"), padded)
+                    populate_reference_keys(peer, "diff_right", key_type, (first_right, second, right_only, "NULL"), padded)
                 peer.query(f"SET work_mem = '{work_mem}'")
-            node, _ = hash_join_metrics(connection, queries[0])
-            assert (node["Native Hash Spill Batches"] > 0) == (work_mem == "64kB"), (key_type, node)
-            for query in queries:
+            projected = (f"SELECT l.id, r.id, l.payload, r.payload {source} ORDER BY l.id, r.id"
+                         if padded else queries[0])
+            node, _ = hash_join_metrics(connection, projected)
+            assert (node["Native Hash Spill Batches"] > 0) == padded, (key_type, node)
+            for query in (projected, queries[1]):
                 plan = explain_text(connection, "EXPLAIN " + query)
                 assert "Hash Full Join" in plan, (key_type, plan)
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
             for query in covered:
                 node, _ = hash_join_metrics(connection, query)
-                assert (node["Native Hash Spill Batches"] > 0) == (work_mem == "64kB"), (key_type, node)
+                assert (node["Native Hash Spill Batches"] > 0) == padded, (key_type, node)
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
         if key_type == "integer":
             verify_reference_lateral(connection, reference)
@@ -770,7 +790,7 @@ def verify_reference_keys(connection, reference):
         for peer in (connection, reference):
             peer.query("DROP TABLE diff_left, diff_right")
     connection.query("RESET work_mem")
-    print("88 join differential cases matched PostgreSQL C", flush=True)
+    print("128 join differential cases matched PostgreSQL C", flush=True)
 
 
 def verify_compact_hash_count(server, connection, reference=None, key_type="int4"):

@@ -2478,6 +2478,7 @@ that can be reused on the next pull. Copy any values retained after the callback
                     probe build probe-slots build-slots types
                     :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
                     :estimated-build-bytes (getf join :estimated-build-bytes)
+                    :estimated-build-rows (getf join :estimated-build-rows)
                     :stats (when metadata
                              (or (plan-node-metadata-hash-join-stats metadata)
                                  (setf (plan-node-metadata-hash-join-stats metadata) (make-hash-join-stats))))
