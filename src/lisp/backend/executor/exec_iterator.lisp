@@ -270,8 +270,10 @@ Hash spill has its own scalar codec for triples. Adopted raw rows carry no metad
        (not (query-row-spool-hash-spill-p (query-replay-store-spool store)))))
 
 (defun append-query-replay-row (store row &optional (origins *query-row-origins*)
-                                            (presence *query-row-presence*))
-  "Copy borrowed values only when the replay spool can retain them in memory."
+                                            (presence *query-row-presence*) owned-row-p)
+  "Copy borrowed values only when the replay spool can retain them in memory.
+OWNED-ROW-P transfers ROW and its contents to the store. Origins and
+presence remain borrowed and follow the ordinary copying rules."
   (let* ((spool (query-replay-store-spool store))
          (capture-origins-p (query-replay-store-capture-origins-p store))
          (capture-presence-p (query-replay-store-capture-presence-p store))
@@ -281,7 +283,7 @@ Hash spill has its own scalar codec for triples. Adopted raw rows carry no metad
     (flet ((retained (value)
              (if copy-p (copy-query-sort-value value) value)))
       (declare (inline retained))
-      (let* ((payload (retained row))
+      (let* ((payload (if owned-row-p row (retained row)))
              (item (cond ((replay-presence-pair-p store) (cons payload (retained presence)))
                          ((or capture-origins-p capture-presence-p)
                           (list payload
@@ -318,7 +320,7 @@ Hash spill has its own scalar codec for triples. Adopted raw rows carry no metad
                      (query-row-spool-seal spool)))))))
 
 (defun scalar-replay-row-p (row)
-  "Can a join copy just the slots without exposing mutable spool data?"
+  "Can the slot values be shared without exposing mutable spool data?"
   (and (simple-vector-p row)
        (loop for value across row
              always (or (numberp value) (symbolp value)))))

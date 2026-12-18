@@ -410,6 +410,43 @@
               (when path (delete-query-temp-file path))))
           (rove:ok (not (probe-file path)))))))
 
+(rove:deftest window-partition-transfers-only-private-scalar-rows
+    (let* ((*query-work-memory-bytes* 65536)
+           (*datum-origin-capture* nil)
+           (scalar (cons (vector 1) (vector 2 +null+)))
+           (text (copy-seq "abc"))
+           (rows (list scalar (cons (vector text) (vector 3)) (cons (vector 4) (vector text))))
+           (presence (vector 7))
+           (source (make-sql-iterator (lambda () (when rows (values (pop rows) t nil nil presence)))))
+           (store (funcall (make-window-partition-store-reader source 0))))
+      (unwind-protect
+           (let ((borrowed (make-query-replay-reader store :values-only-p t :borrow-memory-p t))
+                 (output (make-query-replay-reader store)))
+             (setf (char text 0) #\z (svref presence 0) 9)
+             (rove:ok (eq scalar (sql-iterator-next borrowed)))
+             (multiple-value-bind (row present origins toast metadata) (sql-iterator-next output)
+               (declare (ignore origins toast))
+               (rove:ok (and present (equalp metadata #(7))))
+               (setf (svref (cdr row) 0) 8)
+               (rove:ok (= 2 (svref (cdr scalar) 0))))
+             (rove:ok (string= "abc" (svref (car (sql-iterator-next borrowed)) 0)))
+             (rove:ok (string= "abc" (svref (cdr (sql-iterator-next borrowed)) 0))))
+        (close-query-replay-store store)
+        (close-sql-iterator source))))
+
+(rove:deftest window-projection-isolates-aggregate-results-between-peers
+    (let* ((array (make-sql-array :element-type-id :int4 :elements (vector 1 2)
+                                  :dimensions '(2) :lower-bounds '(1)))
+           (results (vector array))
+           (functions '((:kind :array-agg :slot 1)))
+           (first (vector 7 +null+))
+           (second (vector 8 +null+)))
+      (rove:ok (eq first (window-project-row first functions results 1 1 1)))
+      (setf (aref (sql-array-elements (aref first 1)) 0) 99)
+      (window-project-row second functions results 2 1 1)
+      (rove:ok (equalp #(1 2) (sql-array-elements (aref second 1))))
+      (rove:ok (equalp #(99 2) (sql-array-elements (aref first 1))))))
+
 (rove:deftest window-spilled-array-prefix
     (let* ((directory (merge-pathnames
                        (format nil "pg-window-spill-~d-~d/" (sb-posix:getpid) (random 1000000))

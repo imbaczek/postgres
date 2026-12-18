@@ -2505,6 +2505,43 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Window replay ownership
+
+Window decoration allocates private key and row vectors. Eager partition
+and peer buffers can keep those vectors when all slots are immutable
+scalars. Mutable payloads and metadata still follow the ordinary copying
+rules. Window projection fills the private output vector after transition
+evaluation, copying shared aggregate values for each peer. An independent
+experiment removing duplicate sort keys saved about 32 KB per query but
+showed no consistent CPU benefit, so the sort implementation is unchanged.
+
+The local archive `../pg-ha-artifacts/pg-window-sort.58Ke5w` uses the
+same five moving queries as the [decimal comparison](#decimal-division-in-moving-aggregates).
+Five ABBA rounds on CPU 6 alternated the buffered iterator and projector
+from `72b35bb8541` with the revised functions. Every result matched C.
+Median GC CPU was zero for both. CPU and elapsed times are milliseconds,
+and allocation is MB per query.
+
+| Case | CPU before / after | Wall before / after | Allocation before / after | Faster pairs | Fresh CPU median vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int2 | 1.96 / 1.93 | 5.39 / 5.34 | 1.40 / 1.24 | 7/10 | 3.25× |
+| int4 | 2.06 / 1.90 | 5.53 / 5.27 | 1.41 / 1.24 | 10/10 | 3.43× |
+| int8 | 2.03 / 1.97 | 5.49 / 5.38 | 1.42 / 1.24 | 8/10 | 3.38× |
+| Mixed | 2.74 / 2.63 | 6.30 / 6.47 | 1.54 / 1.33 | 8/10 | 3.61× |
+| SUM and COUNT | 1.70 / 1.64 | 5.33 / 5.27 | 1.08 / 0.88 | 6/10 | 2.91× |
+
+On CPU 9 the three fresh server pairs met 3× CPU in 3/15 observations,
+down from 8/15. Median C CPU fell for all five cases, including 0.72 to
+0.58 ms on int2. Median Lisp CPU fell in four cases but rose from 2.09
+to 2.15 ms on int4. All 15 growth ratios were below 0.16× C. Absolute
+peaks were 159,276 KiB Lisp and 17,460 KiB C. Suite v1 is unchanged.
+
+Three more ABBA rounds used the ten [compact replay window cases](#compact-replay-for-window-aggregates)
+with one query per sample. All ten allocated less. Resident allocation
+fell from 3.18 to 2.56 MB and CPU improved in six of six pairs from
+3.34 to 2.99 ms at the median. Spilling partition, whole and peer CPU
+medians changed by less than 1%.
+
 ## Decimal division in moving aggregates
 
 The [mixed window profile](#moving-integer-averages) attributed 13.3%

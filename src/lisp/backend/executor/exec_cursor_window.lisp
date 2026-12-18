@@ -180,7 +180,9 @@ The caller consumes the borrowed result vector before advancing either reader."
        (lambda () (close-aggregate-transition-states states))))))
 
 (defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p)
-  "Transfer one bounded partition store, pulling its remaining rows on demand when LAZY-P."
+  "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
+SOURCE must yield a fresh pair of private key and row vectors on every
+pull. Only their immutable scalar contents can be shared with the source."
   (let ((pending nil))
     (labels ((read-source ()
                (multiple-value-bind (row present origins toast presence) (sql-iterator-next source)
@@ -215,7 +217,14 @@ The caller consumes the borrowed result vector before advancing either reader."
                        (unless lazy-p
                          (sb-sys:with-local-interrupts
                            (loop for item = first-item then (next-row key (read-source))
-                                 while item do (apply #'append-query-replay-row store item))
+                                 while item
+                                 do (destructuring-bind (row origins presence) item
+                                      ;; Window decoration allocates both vectors per row.
+                                      ;; The sort retains them or returns detached spill rows.
+                                      (append-query-replay-row
+                                       store row origins presence
+                                       (and (scalar-replay-row-p (car row))
+                                            (scalar-replay-row-p (cdr row))))))
                            (query-row-spool-seal (query-replay-store-spool store)))
                          (setf (query-replay-store-eof-p store) t))
                        (setf complete t)
@@ -509,7 +518,7 @@ The caller consumes the borrowed result vector before advancing either reader."
                                (frame-head key bookmark))
                              (when (or tail peer-end) (frame-tail key))
                              (values nil nil)))
-                     (values (window-project-row (cdr item) width frame-functions results row-position row-rank dense)
+                     (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
                              t (window-output-origins origins width frame-functions aggregate-origins)
                              nil presence))))))
       (make-sql-iterator
@@ -687,8 +696,12 @@ The caller consumes the borrowed result vector before advancing either reader."
                  (advance-window-transition transition aggregates environment
                                             (row-partition item) (row-peer item) restart-frame)
                (list environment position rank dense))))
+         (buffer-row (item origins presence)
+           (let ((row (advance item origins presence)))
+             ;; ADVANCE packages a fresh padded vector and scalar ranks.
+             (append-query-replay-row buffer row origins presence (scalar-replay-row-p (first row)))))
          (project (row values)
-           (window-project-row (first row) (getf stage :width) functions values
+           (window-project-row (first row) functions values
                                (second row) (third row) (fourth row))))
       (make-sql-iterator
        (lambda ()
@@ -713,7 +726,7 @@ The caller consumes the borrowed result vector before advancing either reader."
              ;; survives iterator calls and closes after replay or on iterator close.
              (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t))
              (let ((group-partition (row-partition first)) (group-peer (row-peer first)))
-               (append-query-replay-row buffer (advance first origins presence) origins presence)
+               (buffer-row first origins presence)
                (loop
                  (multiple-value-bind (item present item-origins toast item-presence) (sql-iterator-next source)
                    (declare (ignore toast))
@@ -722,7 +735,7 @@ The caller consumes the borrowed result vector before advancing either reader."
                                 (or whole-p (window-key-equal-p group-peer (row-peer item))))
                      (setf pending (list item item-origins item-presence))
                      (return))
-                   (append-query-replay-row buffer (advance item item-origins item-presence) item-origins item-presence))))
+                   (buffer-row item item-origins item-presence))))
              (query-row-spool-seal (query-replay-store-spool buffer))
              (setf (query-replay-store-eof-p buffer) t
                    results (aggregate-transition-results (window-transition-states transition) aggregates nil)

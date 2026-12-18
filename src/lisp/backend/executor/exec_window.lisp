@@ -129,18 +129,19 @@ Merge with an existing stage only when its keys and retained offset expressions 
           if (not (aggregate-filter-passes-p filter environment))
             do (setf (aref values i) :aggregate-filter-rejected)
           else when expression
-            do (multiple-value-bind (value origin)
-                   (if *datum-origin-capture*
-                       (eval-expr-with-origin expression environment *query-row-origins*)
-                       (values (eval-expr expression environment) nil))
-                 (setf (aref values i) (copy-query-sort-value value))
-                 (when origins (setf (aref origins i) origin))))
+                 do (multiple-value-bind (value origin)
+                        (if *datum-origin-capture*
+                            (eval-expr-with-origin expression environment *query-row-origins*)
+                            (values (eval-expr expression environment) nil))
+                      (setf (aref values i) (copy-query-sort-value value))
+                      (when origins (setf (aref origins i) origin))))
     (values values origins)))
 
-(defun window-project-row (environment width functions results position rank dense)
-  ;; Copy the outer row vector and each aggregate result; base-column values
-  ;; remain shared with ENVIRONMENT and are not deep-copied here.
-  (let ((result (subseq environment 0 width)) (aggregate-index 0))
+(defun window-project-row (result functions results position rank dense)
+  "Fill a private padded output vector after transition evaluation.
+Decoration and the output replay reader both return a fresh vector.
+Aggregate values can still be shared across peers and need their own copy."
+  (let ((aggregate-index 0))
     (dolist (function functions result)
       (setf (aref result (getf function :slot))
             (case (getf function :kind)
