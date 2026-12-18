@@ -680,6 +680,49 @@
                                     (rove:ok (equalp (sql-iterator-next aggregate) #("alpha" "beta" 2)))
                                  (close-sql-iterator aggregate))))))
 
+(rove:deftest count-join-switches-to-page-multiplicities-after-rewind
+    (let* ((*backend* nil)
+           (*query-work-memory-bytes* (* 4 1024 1024))
+           (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
+           (columns (vector (make-pg-column :attnum 1 :type :int4)
+                            (make-pg-column :attnum 2 :type :int8)))
+           (relation (list :table (make-pg-class :columns columns)))
+           (probe (make-count-join-probe :slot 1))
+           (join '(:type :inner :left-width 2 :right-width 1
+                   :qual (:binop "=" (:col 2 :type :int8) (:col 3 :type :int4) :type :bool)))
+           (right (list #(3) #(3) (vector +null+) #(4)))
+           (empty (page-init (make-page)))
+           (mixed (page-init (make-page)))
+           (left (list #(7 4) empty mixed)))
+      (page-add-item empty (form-heap-tuple #(1 3) columns +frozen-xid+ 0 0 0 0))
+      (dolist (row (list #(8 3) #(9 3) #(7 4) #(8 5) (vector 8 +null+) (vector +null+ 4)))
+        (page-add-item mixed (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)))
+      (page-add-item mixed (form-heap-tuple #(7 4) columns 100 0 0 0 0))
+      (multiple-value-bind (test slot accept span)
+          (make-scalar-column-comparison-filter
+           '(:binop ">=" (:col 1 :type :int4) (:const 7 :type :int4) :type :bool) t)
+        (let ((counter (make-join-page-counter relation probe test slot accept span)))
+          (rove:ok (null (funcall counter mixed)))
+          (with-query-temp-files ()
+                                 (let ((iterator
+                                         (make-nested-loop-iterator
+                                          join
+                                          (make-sql-iterator
+                                           (lambda ()
+                                             (when left
+                                               (let ((item (pop left)))
+                                                 (values (if (simple-vector-p item) item (funcall counter item)) t)))))
+                                          (make-sql-iterator (lambda () (when right (values (pop right) t))))
+                                          nil t nil probe)))
+                                   (unwind-protect
+                                        (progn
+                                          (rove:ok (equalp #() (sql-iterator-next iterator)))
+                                          (rove:ok (eql 0 (sql-iterator-next iterator)))
+                                          (rove:ok (eql 5 (sql-iterator-next iterator)))
+                                          (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
+                                     (close-sql-iterator iterator))
+                                   (rove:ok (null (count-join-probe-counts probe)))))))))
+
 (rove:deftest nested-loop-polls-between-rejected-replay-rows
     (let* ((*backend* nil)
            (*query-work-memory-bytes* (* 4 1024 1024))

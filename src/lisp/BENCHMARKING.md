@@ -68,9 +68,41 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
-## December 18, 2026 prepared unique lookups
+## December 18, 2026 count joins over filtered pages
 
 The [current phase table](performance-v1-current.csv) uses the frozen v1
+manifest and CPU 6. All 161 jobs passed validation in 1,072 s, including
+29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-keypages.dqhwyz`.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 159/167 | 1,269/1,285 | 167/167 | 1,285/1,285 | 159/167 |
+| 2× | 79/167 | 783/1,285 | 166/167 | 1,284/1,285 | 78/167 |
+
+CPU gained seven phases and 24 observations at 3× over `eb937b4a98f`,
+up from 112 phases and 1,120 observations originally. P11 reached 26/28.
+All 248 join observations passed. Once the inner replay has a frequency
+table, the outer scan counts matches on each new page. Ordered and
+shuffled varchar join medians fell from 1.98/2.01 to 1.55/1.58 ms.
+Worst ratios fell from 9.03/8.21 to 2.79/2.73. Across all eight joins,
+alternating the page counter on and off saved 24–38% median CPU
+(`fwab2.log`) and 75–84% allocated bytes per query (`fwalloc.log`).
+Primary varchar direct and view counts missed six and two samples.
+
+P05 reached 21/24. Projection, full join and nested cross recovered.
+Int4 right slipped to 3.004× worst. Text join and parameterized index
+each missed once. P08 stayed at 38/41. Both text hit phases recovered,
+UUID hits still missed once and int8 and UUID pipeline misses lost their
+passes. Only UUID misses exceeded 3× at the median (3.25×). Lisp rose
+from 36.87 to 43.57 ms while C stayed near 13.4 ms. P07, P09 and P10
+retained all passes. At 2× CPU gained 151 observations but lost one
+phase (P05 +1, P08 −3, P10 −2, P11 +3). Absolute RSS peaked at
+230.71 MiB Lisp and 109.44 MiB C. Wide left had the largest growth
+ratio at 2.72×.
+
+## December 18, 2026 prepared unique lookups
+
+The phase table at `eb937b4a98f` uses the frozen v1
 manifest and CPU 6. All 161 jobs passed validation in 1,077 s, including
 29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-singleton.szea4X`
 also retains an interrupted attempt and a discarded implementation that

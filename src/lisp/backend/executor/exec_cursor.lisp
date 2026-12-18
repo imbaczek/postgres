@@ -1165,10 +1165,15 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                                           (aref (car scratch) slot))))))))
     layout))
 
+(defstruct count-join-probe
+  "Share the integer probe slot with an outer scan. COUNTS becomes
+available only after the join seals its small inner replay."
+  slot counts)
+
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector borrow-text-p)
+                                               rejector borrow-text-p page-count)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1271,6 +1276,11 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                                              (pg-class-relfilenode table) current :main scan-page)))
            (incf block)
            (when page
+             (when page-count
+               (let ((matches (funcall page-count page)))
+                 (when matches
+                   (buf-release-page page-handle)
+                   (return (values matches t)))))
              (setf page-reader (make-visible-heap-page-reader
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
                                 count-only-p page-predicate key-projection scratch
@@ -1982,6 +1992,15 @@ replay spool we need keyed lookups and never spill speculative results."
           ((and (integerp a) (integerp b)) (values (= a b) t))
           (t t))))
 
+(defun count-join-probe-matches (probe row)
+  "Use a whole-page count or look up a single ordinary left row."
+  (let ((counts (count-join-probe-counts probe)))
+    (when counts
+      (if (integerp row) row
+          (let ((key (aref row (count-join-probe-slot probe))))
+            (when (or (integerp key) (eq key +null+))
+              (gethash key counts 0)))))))
+
 (defun cached-integer-join-counts (store right-offset)
   "Index a small, sealed inner replay by non-NULL integer key."
   (let ((rows (query-replay-store-memory-rows store))
@@ -2000,7 +2019,7 @@ replay spool we need keyed lookups and never spill speculative results."
 ;; The join owns LEFT and a replay store owning RIGHT.  A fresh reader scans
 ;; RIGHT for each left row; right/full joins make one final pass for unmatched
 ;; rows.  Closing the join closes the active reader, both inputs and match map.
-(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p)
+(defun make-nested-loop-iterator (join left right &optional metadata count-only-p reuse-row-p probe)
   "Join LEFT with RIGHT, retaining the inner rows for successive outer rows.
 The iterator owns both inputs and its replay store. A sealed replay reader can
 rewind for reuse, and closing the iterator releases the reader and store.
@@ -2015,8 +2034,9 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (store (make-query-replay-store right spool-memory nil t))
          (reader nil) (rewind-reader nil) (current-left nil) (left-origins nil) (left-presence nil) (left-present nil)
          (key-offsets (integer-join-key-offsets join qual))
-         (batch-count-p (and count-only-p key-offsets (eq (getf join :type) :inner)))
-         (inner-counts :unbuilt)
+         (probe (when (and count-only-p key-offsets (eq (getf join :type) :inner))
+                  (or probe (make-count-join-probe :slot (car key-offsets)))))
+         (build-counts-p probe)
          (candidate-proven-p nil)
          (candidate-p (when key-offsets
                         (lambda (row)
@@ -2046,15 +2066,10 @@ retain a replayed datum since refilling the row overwrites only its slots."
              (when (and outer-p (not left-seen))
                (setf matches (make-query-match-map match-memory)))
              (setf left-seen t matched nil right-index 0)
-             ;; A retained reader has finished its first pass and rewound.
-             (when (and batch-count-p reader)
-               (when (eq inner-counts :unbuilt)
-                 (setf inner-counts (cached-integer-join-counts store (cdr key-offsets))))
-               (when inner-counts
-                 (let ((key (aref current-left (car key-offsets))))
-                   (when (or (integerp key) (eq key +null+))
-                     (setf left-present nil)
-                     (return (values (gethash key inner-counts 0) t))))))
+             (let ((count (and probe (count-join-probe-matches probe current-left))))
+               (when count
+                 (setf left-present nil)
+                 (return (values count t))))
              (unless reader
                (multiple-value-setq (reader rewind-reader)
                  (make-query-replay-reader store :candidate-p candidate-p :rewind-p t :join-mode join-mode)))))
@@ -2101,9 +2116,13 @@ retain a replayed datum since refilling the row overwrites only its slots."
                         (metadata
                          (incf (plan-node-metadata-filtered-row-count metadata)))))))
              (t
-              (unless (and rewind-reader (funcall rewind-reader))
-                (close-sql-iterator reader)
-                (setf reader nil rewind-reader nil))
+              (if (and rewind-reader (funcall rewind-reader))
+                  (when build-counts-p
+                    (setf build-counts-p nil
+                          (count-join-probe-counts probe) (cached-integer-join-counts store (cdr key-offsets))))
+                  (progn
+                    (close-sql-iterator reader)
+                    (setf reader nil rewind-reader nil)))
               (setf left-present nil)
               (when (and (not matched) (member (getf join :type) '(:left :full)))
                 (multiple-value-bind (values origins)
@@ -2112,6 +2131,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
      (lambda ()
        (close-sql-iterator reader)
        (close-sql-iterator left)
+       (when probe (setf (count-join-probe-counts probe) nil))
        (close-query-replay-store store)
        (when matches
          (close-query-match-map matches)
@@ -2416,7 +2436,7 @@ that can be reused on the next pull. Copy any values retained after the callback
              (progn (close-sql-iterator input) (values nil nil)))))
      (lambda () (close-sql-iterator input)))))
 
-(defun make-subquery-scan-iterator (node relations &optional count-only-p key-slot scratch)
+(defun make-subquery-scan-iterator (node relations &optional count-only-p probe scratch)
   (multiple-value-bind (frame presence)
       (make-physical-subquery-scan-frame node relations *lateral-outer-environment*)
     (let* ((frames (cons frame *subquery-outer-frames*))
@@ -2433,8 +2453,8 @@ that can be reused on the next pull. Copy any values retained after the callback
              (let ((*subquery-outer-frames* frames))
                (setf input (cond ((and raw-input count-only-p)
                                   (make-count-input-iterator raw-input relations))
-                                 ((and raw-input key-slot)
-                                  (make-count-join-probe-iterator raw-input relations key-slot))
+                                 ((and raw-input probe (not ordinal))
+                                  (make-count-join-probe-iterator raw-input relations probe))
                                  ((and raw-input scratch)
                                   (make-reusable-identity-scan-iterator raw-input relations scratch))
                                  (routine-call
@@ -2516,11 +2536,11 @@ that can be reused on the next pull. Copy any values retained after the callback
         (unwind-protect (close-sql-iterator probe)
           (close-sql-iterator build))))))
 
-(defun make-count-join-probe-iterator (node relations key-slot)
+(defun make-count-join-probe-iterator (node relations probe)
   "Carry a count-only equality join's key demand through transparent view projections."
   (case (first node)
-    (:subquery-scan (make-subquery-scan-iterator node relations nil key-slot))
-    (:filter (make-physical-filter-iterator node relations nil key-slot))
+    (:subquery-scan (make-subquery-scan-iterator node relations nil probe))
+    (:filter (make-physical-filter-iterator node relations nil probe))
     (otherwise (make-physical-plan-iterator node relations))))
 
 (defvar *from-item-prefix* nil
@@ -2662,13 +2682,14 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                (left-node (third node))
                (offsets (when (and count-only-p (eq (getf join :type) :inner)
                                    (not *datum-origin-capture*))
-                          (integer-join-key-offsets join (getf join :qual)))))
+                          (integer-join-key-offsets join (getf join :qual))))
+               (probe (when offsets (make-count-join-probe :slot (car offsets)))))
           (make-nested-loop-iterator
-           join (if offsets
-                    (make-count-join-probe-iterator left-node relations (car offsets))
+           join (if probe
+                    (make-count-join-probe-iterator left-node relations probe)
                     (make-physical-plan-iterator left-node relations))
            (make-physical-plan-iterator (fourth node) relations)
-           metadata count-only-p reuse-row-p)))))
+           metadata count-only-p reuse-row-p probe)))))
 
 (defun make-distinct-on-sort-filter (order indices)
   "Keep the first sorted item for each DISTINCT ON key, detaching only its key values."
@@ -4051,7 +4072,7 @@ cannot decode those rows because another column may be external."
            (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
              (values nil (and handled (not match))))))))))
 
-(defun make-physical-filter-iterator (node relations &optional count-only-p key-slot
+(defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot)
   (let* ((qual (second node))
          (child (third node))
@@ -4074,7 +4095,14 @@ cannot decode those rows because another column may be external."
                 (t (make-scalar-column-comparison-filter qual heap-p))))
       (or (and accept-value (not *query-plan-instrumentation-p*)
                (eq (first child) :seq-scan)
-               (make-select-scan-iterator child relations slot accept-value count-only-p span-compare key-slot))
+               (let ((relation (physical-scan-relation child relations)))
+                 (make-sequential-select-scan-iterator
+                  child relations relation :filter-slot slot :accept-value accept-value
+                  :count-only-p count-only-p :span-compare span-compare
+                  :key-slot (and probe (count-join-probe-slot probe))
+                  :page-count (when (and probe fast-filter (eq (first qual) :binop)
+                                         (member (second qual) '("=" "<>" "<" "<=" ">" ">=") :test #'equal))
+                                (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
           (make-mapping-sql-iterator
            (or (make-prefiltered-text-scan child relations slot span-compare)
                (funcall make-input child relations))
@@ -4194,61 +4222,100 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
              (when (canonical-inline-heap-row-p page start limit infomask width)
                (values (funcall accept (funcall reader page start limit)) t)))))))))
 
-(defun make-aggregate-value-reader (table slot qual snapshot)
+(defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
   "Return a canonical reader and a fallback for rows requiring deformation.
 The reader returns a value and a handled flag. A handled NIL rejects
 the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
   (let* ((columns (pg-class-columns table))
          (width (length columns))
          (scratch nil))
-    (multiple-value-bind (test filter-slot accept span)
-        (when qual (make-scalar-column-comparison-filter qual t))
-      (let* ((predicate (aggregate-filter-predicate columns filter-slot accept span))
-             (text-slot (when (and predicate (member (pg-column-type (aref columns filter-slot))
-                                                     '(:text :varchar)))
-                          filter-slot))
-             (read-key (when slot (make-inline-integer-reader columns text-slot slot)))
-             (materialize (when text-slot
-                            (make-select-filter-materializer table snapshot text-slot nil)))
-             (last (max (or filter-slot 0) (or slot 0))))
-        (when (and (or (not qual) predicate) (or (not slot) read-key))
-          (values
-           (if slot
-               (lambda (page start limit infomask)
-                 (if predicate
-                     (multiple-value-bind (accepted handled) (funcall predicate page start limit infomask)
-                       (values (and handled accepted (funcall read-key page start limit)) handled))
-                     (when (canonical-inline-heap-row-p page start limit infomask width)
-                       (values (funcall read-key page start limit) t))))
-               predicate)
-           (lambda (page start limit)
-             (let ((row (deform-heap-tuple page columns :start start :limit limit
-                                                        :metadata :none :destination (or scratch (setf scratch (make-array width)))
-                                                        :demand (or filter-slot slot) :decode-through last)))
-               (when (and materialize (heap-external-varlena-p (aref row text-slot)))
-                 (funcall materialize row))
-               (and (or (not test) (funcall test row)) (or (not slot) (aref row slot)))))))))))
+    (let* ((predicate (aggregate-filter-predicate columns filter-slot accept span))
+           (text-slot (when (and predicate (member (pg-column-type (aref columns filter-slot))
+                                                   '(:text :varchar)))
+                        filter-slot))
+           (read-key (when slot (make-inline-integer-reader columns text-slot slot)))
+           (materialize (when text-slot
+                          (make-select-filter-materializer table snapshot text-slot nil)))
+           (last (max (or filter-slot 0) (or slot 0))))
+      (when (and (or (not test) predicate) (or (not slot) read-key))
+        (values
+         (if slot
+             (lambda (page start limit infomask)
+               (if predicate
+                   (multiple-value-bind (accepted handled) (funcall predicate page start limit infomask)
+                     (values (and handled accepted (funcall read-key page start limit)) handled))
+                   (when (canonical-inline-heap-row-p page start limit infomask width)
+                     (values (funcall read-key page start limit) t))))
+             predicate)
+         (lambda (page start limit)
+           (let ((row (deform-heap-tuple page columns :start start :limit limit
+                                                      :metadata :none :destination (or scratch (setf scratch (make-array width)))
+                                                      :demand (or filter-slot slot) :decode-through last)))
+             (when (and materialize (heap-external-varlena-p (aref row text-slot)))
+               (funcall materialize row))
+             (and (or (not test) (funcall test row)) (or (not slot) (aref row slot))))))))))
+
+(defun make-aggregate-value-reader (table slot qual snapshot)
+  "Decline unsupported filters before opening the scalar scan."
+  (if qual
+      (multiple-value-bind (test filter-slot accept span) (make-scalar-column-comparison-filter qual t)
+        (when test (make-scalar-page-reader table slot snapshot test filter-slot accept span)))
+      (make-scalar-page-reader table slot snapshot)))
+
+(defmacro do-visible-scalar-values ((value page snapshot my-xid cache read-value fallback) &body body)
+  "Apply BODY to each accepted scalar on one page, preserving visibility
+and fallback decoding without a per-row callback for the consumer."
+  (assert (every #'symbolp (list value page snapshot my-xid cache read-value fallback)))
+  (let ((state (gensym)) (offnum (gensym)) (offset (gensym)) (length (gensym))
+                         (limit (gensym)) (visible (gensym)) (infomask (gensym)) (handled (gensym)))
+    `(let ((,state (make-heap-page-visibility ,cache)))
+       (declare (dynamic-extent ,state))
+       (do-live-page-items (,page ,offnum ,offset ,length t)
+         (multiple-value-bind (,visible ,infomask)
+             (heap-page-item-visibility ,page ,offset ,snapshot ,my-xid ,state)
+           (when ,visible
+             (let ((,limit (+ ,offset ,length)))
+               (multiple-value-bind (,value ,handled)
+                   (funcall ,read-value ,page ,offset ,limit ,infomask)
+                 (unless ,handled (setf ,value (funcall ,fallback ,page ,offset ,limit)))
+                 (when ,value ,@body)))))))))
+
+(defun make-join-page-counter (relation probe test filter-slot accept span)
+  "After the first replay, count a complete new page against the sealed
+inner frequencies. Return NIL while the caller still needs individual rows."
+  (let* ((table (getf relation :table))
+         (columns (and table (pg-class-columns table)))
+         (slot (count-join-probe-slot probe))
+         (snapshot *current-snapshot*)
+         (cache (list nil)))
+    (when (and table (not *statement-statistics-store*) (not *select-toast-slice-plan*)
+               (not (getf relation :row-source)) (not (getf relation :virtual-p))
+               (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns)
+               (< -1 slot (length columns)))
+      (multiple-value-bind (reader fallback) (make-scalar-page-reader table slot snapshot test filter-slot accept span)
+        (when reader
+          (lambda (page)
+            (let ((counts (count-join-probe-counts probe))
+                  (my-xid (and *backend* (backend-xid *backend*)))
+                  (matches 0))
+              (when counts
+                (do-visible-scalar-values (key page snapshot my-xid cache reader fallback)
+                  (incf matches (gethash key counts 0)))
+                matches))))))))
 
 (defun reduce-scalar-heap (table snapshot read-value fallback descriptors)
   "Accumulate a count marker or apply ordered transitions in physical tuple order."
   (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
         (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors)))
     (flet ((reduce-page (page my-xid cache)
-             (let ((visibility (make-heap-page-visibility cache))
-                   (accepted 0))
-               (declare (dynamic-extent visibility) (type fixnum accepted))
-               (do-live-page-items (page offnum offset length t)
-                 (multiple-value-bind (visible infomask)
-                     (heap-page-item-visibility page offset snapshot my-xid visibility)
-                   (when visible
-                     (multiple-value-bind (value handled) (funcall read-value page offset (+ offset length) infomask)
-                       (unless handled (setf value (funcall fallback page offset (+ offset length))))
-                       (when value
-                         (incf accepted)
-                         (when states
-                           (dotimes (index (length kinds))
-                             (advance-scalar-aggregate states index (svref states index)
-                                                       value (svref kinds index)))))))))
+             (let ((accepted 0))
+               (declare (type fixnum accepted))
+               (do-visible-scalar-values (value page snapshot my-xid cache read-value fallback)
+                 (incf accepted)
+                 (when states
+                   (dotimes (index (length kinds))
+                     (advance-scalar-aggregate states index (svref states index)
+                                               value (svref kinds index)))))
                accepted)))
       (declare (dynamic-extent #'reduce-page))
       (unwind-protect
