@@ -2,6 +2,35 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing checked B-tree leaves
+
+Batch uniqueness probes can identify several consecutive keys on one
+leaf. While holding the same writer lock, validate its items once and
+insert into the private page in input order. Search each slot again
+because earlier keys can move line pointers. Stop before a posting
+overlap or a full page and let scalar insertion handle it. Record every
+mutation even though the run writes one page.
+
+The local archive `../pg-ha-artifacts/pg-leaf-run.N8ILBn` compares the
+batch loop from `3415f1d25fe` with this change. Separate instrumented
+runs of the P01 indexed UPDATE showed 532 then 220 leaf validations.
+Both made 20 packed rebuild attempts. In four ABBA rounds on CPU 6,
+all eight UPDATE pairs improved. Median CPU fell from 5.23 to 4.69 ms
+and wall time from 5.72 to 5.14 ms. Median allocation increased from
+2.39 to 2.43 MB. Median GC CPU was zero for both. Concurrent and serial
+mixed CPU medians changed by less than 0.4%.
+
+The three fresh UPDATE pairs on CPU 9 used 2.94×, 2.92× and 2.75× C CPU.
+Peak growth above ready was 40–304 KiB for Lisp and 3,788–3,852 KiB for
+C. Absolute peaks were 159,036 KiB and 18,188 KiB respectively. This
+diagnostic does not change the Suite v1 score.
+
+The P10 control covered all 66 phases including holdouts. All 198
+observations met 3× CPU and 2× RSS growth. At 2× CPU, 187 observations
+and 63 phase medians passed. Absolute peaks were 159,176 KiB for Lisp
+and 21,180 KiB for C. The storage test compares scalar and batched page
+contents and mutation counts through splits, repeats and reversed keys.
+
 ## Batching indexed UPDATE by heap page
 
 Simple integer updates can group up to 64 rows from one page. Under

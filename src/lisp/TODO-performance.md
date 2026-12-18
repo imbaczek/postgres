@@ -93,14 +93,16 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 
 ## Performance and coverage follow-ups
 
-- [ ] Reduce CPU for indexed UPDATE. [Reusing retired pages](BENCHMARKING-writes.md#reusing-retired-pages-during-indexed-updates)
+- [x] Reach 3× CPU for the P01 indexed UPDATE diagnostic. [Reusing retired pages](BENCHMARKING-writes.md#reusing-retired-pages-during-indexed-updates)
   cut allocation by 76% in the P01 diagnostic. [Preparing the visibility
   path](BENCHMARKING-writes.md#preparing-the-visibility-fork-path-for-dml)
   reduced the 512-row UPDATE median from 9.67× to 7.53× C CPU in separate
   comparisons. [Batching by heap page](BENCHMARKING-writes.md#batching-indexed-update-by-heap-page)
-  reached 3.02× in a fresh comparison. Investigate repeated packed B-tree
-  leaf rebuilds during index maintenance, including unchanged keys with
-  new tuple versions. Preserve conflict rechecks, rollback and WAL replay.
+  reached 3.02×. [Reusing checked leaves](BENCHMARKING-writes.md#reusing-checked-b-tree-leaves)
+  brought all three fresh comparisons within 2.75–2.94× C CPU.
+- [ ] For the 2× stretch target, investigate repeated packed B-tree leaf
+  rebuilds during index maintenance, including unchanged keys with new
+  tuple versions. Preserve conflict rechecks, rollback and WAL replay.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

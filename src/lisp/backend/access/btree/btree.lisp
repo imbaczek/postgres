@@ -1617,12 +1617,9 @@ The pinned path shares the portable bounds checks across direct word loads."
           (return-from btree-plain-leaf-items-valid-p nil)))
       t)))
 
-(defun btree-plain-leaf-insert-slot (page key block offset)
-  "Find a slot for a plain key without crossing an existing posting's TID range.
-A segmented key, non-normal pointer or overlapping posting needs a rebuild."
+(defun btree-validated-leaf-insert-slot (page key block offset)
+  "Search a leaf whose item shapes were checked before the current run of plain inserts."
   (let ((count (page-lp-count page)))
-    (unless (btree-plain-leaf-items-valid-p page count)
-      (return-from btree-plain-leaf-insert-slot nil))
     (flet ((before-or-at-p (position)
              (let ((other-block (page-u32 page position)))
                (or (< block other-block)
@@ -1648,8 +1645,14 @@ A segmented key, non-normal pointer or overlapping posting needs a rebuild."
                      (first-tid (+ start 2 key-length)))
                 (when (and (zerop (compare-octet-vector-to-span key page (+ start 2) key-length))
                            (not (before-or-at-p first-tid)))
-                  (return-from btree-plain-leaf-insert-slot nil))))))
+                  (return-from btree-validated-leaf-insert-slot nil))))))
         low))))
+
+(defun btree-plain-leaf-insert-slot (page key block offset)
+  "Find a slot for a plain key without crossing an existing posting's TID range.
+A segmented key, non-normal pointer or overlapping posting needs a rebuild."
+  (when (btree-plain-leaf-items-valid-p page (page-lp-count page))
+    (btree-validated-leaf-insert-slot page key block offset)))
 
 (declaim (inline btree-leaf-page-layout-p))
 
@@ -2087,22 +2090,50 @@ must strictly exceed its predecessor so no equal-key TID can intervene."
       (setf (btree-insert-route-last-key route) last))
     added))
 
+(defun btree-insert-checked-run (node leaves row keys position stride tids)
+  "Consume consecutive probes for one leaf under the same writer lock.
+Only plain insertions preserve both the validated item shapes and the
+probe routes. Stop before any posting overlap, rebuild or split."
+  (let ((target (svref leaves row))
+        (added 0))
+    (when (and target (cdr tids) (eql target (svref leaves (1+ row))))
+      (with-wal-page-batch
+        (let ((page (buf-read node target)))
+          (when (and page (btree-leaf-page-layout-p page)
+                     (btree-plain-leaf-room-p page (svref keys position))
+                     (btree-plain-leaf-items-valid-p page (page-lp-count page)))
+            (loop for (block . offset) in tids
+                  for i from position by stride
+                  for key = (svref keys i)
+                  for slot = (and (eql target (svref leaves (+ row added)))
+                                  (btree-plain-leaf-room-p page key)
+                                  (btree-validated-leaf-insert-slot page key block offset))
+                  while (and slot (page-add-item page (encode-leaf-entry key block offset)
+                                                 :offset-number slot))
+                  do (incf added))
+            (when (plusp added)
+              (buf-write node target page :main :insert-leaf)
+              (mark-dirty node)
+              (btree-record-mutation node added))))))
+    added))
+
 (defun btree-insert-batch-unlocked (node route keys position stride tids scratch)
   "Insert one index's column of the prepared key matrix in input order.
 The writer lock protects ROUTE through every page batch and split."
   (loop with row = 0
         while tids
         for leaves = (btree-insert-route-checked-leaves route)
-        do (btree-insert-unlocked node (svref keys position) (caar tids) (cdar tids)
-                                  (and leaves (svref leaves row)) scratch route)
-           (pop tids)
-           (incf row)
-           (incf position stride)
-           (when (btree-insert-route-rightmost-leaf route)
-             (let ((added (btree-append-rightmost-run node route keys position stride tids)))
-               (setf tids (nthcdr added tids))
-               (incf row added)
-               (incf position (* added stride)))))
+        for added = (cond (leaves (btree-insert-checked-run node leaves row keys position stride tids))
+                          ((btree-insert-route-rightmost-leaf route)
+                           (btree-append-rightmost-run node route keys position stride tids))
+                          (t 0))
+        do (when (zerop added)
+             (btree-insert-unlocked node (svref keys position) (caar tids) (cdar tids)
+                                    (and leaves (svref leaves row)) scratch route)
+             (setf added 1))
+           (setf tids (nthcdr added tids))
+           (incf row added)
+           (incf position (* added stride)))
   (values))
 
 (defun btree-private-build-key-p (key)

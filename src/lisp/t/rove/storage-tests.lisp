@@ -366,7 +366,7 @@
              (key (index-storage-key index table (list bytes))))
         (rove:ok (equalp key (encode-index-key (list bytes) '(:bytea)))))))
 
-(rove:deftest rightmost-batches-match-scalar-insertion
+(rove:deftest rightmost-and-checked-batches-match-scalar-insertion
     (call-with-wal-scan-test-files
      nil 0
      (lambda ()
@@ -375,18 +375,23 @@
              (*backend* (make-backend :xid 44))
              (scalar 8813)
              (batched 8814)
+             (checked 8815)
              (payload (make-string 120 :initial-element #\x))
              (record (symbol-function 'btree-record-mutation))
-             (largest 0))
+             (largest 0)
+             (first-checked nil))
          (unwind-protect
               (progn
                 (btree-init scalar)
                 (btree-init batched)
+                (btree-init checked)
                 (setf (symbol-function 'btree-record-mutation)
                       (lambda (node &optional (count 1))
                         (when (= node batched) (setf largest (max largest count)))
+                        (when (and (= node checked) (null first-checked))
+                          (setf first-checked count))
                         (funcall record node count)))
-                (with-btree-relation-locks ((list scalar batched))
+                (with-btree-relation-locks ((list scalar batched checked))
                   ;; Begin below an existing maximum, then cross it, split,
                   ;; repeat a key across batch boundaries and reverse order.
                   (loop for base from 0 below 1280 by 64
@@ -402,15 +407,28 @@
                                             (btree-insert-unlocked scalar key tid 1)
                                          collect (cons tid 1))
                         do (btree-insert-batch-unlocked batched (make-btree-insert-route)
-                                                        keys 1 2 tids nil))
+                                                        keys 1 2 tids nil)
+                           (let ((leaves (make-array 64)))
+                             (call-with-btree-equal-tid-probe-unlocked
+                              checked
+                              (lambda (probe)
+                                (dotimes (i 64)
+                                  (setf (svref leaves i)
+                                        (nth-value 1 (funcall probe (svref keys (1+ (* 2 i)))
+                                                              (constantly nil)))))))
+                             (btree-insert-batch-unlocked checked (make-btree-insert-route :checked-leaves leaves)
+                                                          keys 1 2 tids nil)))
                   (rove:ok (> largest 2))
-                  (rove:ok (= (btree-split-generation scalar) (btree-split-generation batched)))
-                  (rove:ok (= (buf-nblocks scalar) (buf-nblocks batched)))
-                  (let ((start (+ +pd-checksum-off+ 2)))
-                    (rove:ok (loop for block below (buf-nblocks scalar)
-                                   always (null (mismatch (buf-read scalar block)
-                                                          (buf-read batched block)
-                                                          :start1 start :start2 start)))))))
+                  ;; The first two keys descend. Only checked probes can group them.
+                  (rove:ok (> first-checked 1))
+                  (dolist (node (list batched checked))
+                    (rove:ok (= (btree-split-generation scalar) (btree-split-generation node)))
+                    (rove:ok (= (buf-nblocks scalar) (buf-nblocks node)))
+                    (let ((start (+ +pd-checksum-off+ 2)))
+                      (rove:ok (loop for block below (buf-nblocks scalar)
+                                     always (null (mismatch (buf-read scalar block)
+                                                            (buf-read node block)
+                                                            :start1 start :start2 start))))))))
            (setf (symbol-function 'btree-record-mutation) record)
            (smgr-close-all))))))
 
