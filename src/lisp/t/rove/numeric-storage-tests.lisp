@@ -1,6 +1,34 @@
 ;;;; Numeric packed-format regressions against numeric.c layout.
 (in-package #:pg)
 
+(cl-spec:defproperty numeric-scaled-quotient-matches-rational
+    ((a (range integer -1000000000 1000000000)) (b (range integer 1 1000000))
+                                                (negative boolean) (shift (range integer -40 40)))
+  (:about sql-numeric-scaled-quotient)
+  (:trials (:normal 500))
+  (let* ((divisor (if negative (- b) b))
+         (scaled (* (/ a divisor) (expt 10 shift))))
+    (and (= (truncate scaled) (sql-numeric-scaled-quotient a divisor shift nil))
+         (= (* (signum scaled) (floor (+ (abs scaled) 1/2)))
+            (sql-numeric-scaled-quotient a divisor shift t)))))
+
+(rove:deftest numeric-quotient-rounding-and-weight-limits
+    (unit-check-property 'numeric-scaled-quotient-matches-rational)
+  (dolist (a '(-1 1 -5 5))
+    (dolist (b '(-2 2))
+      (rove:ok (= (sql-numeric-scaled-quotient a b 0 t)
+                  (* (signum (* a b)) (ceiling (abs a) 2))))))
+  (rove:ok (= 1 (sql-numeric-digit-count 0)))
+  (dolist (n '(1 4 9 18 19 38 1000 16383 131072))
+    (let ((power (expt 10 n)))
+      (rove:ok (= n (sql-numeric-digit-count (1- power))))
+      (rove:ok (= (1+ n) (sql-numeric-digit-count (- power))))))
+  (let ((limit (expt 10 131072)))
+    (rove:ok (= (1- limit) (sql-numeric-coefficient (sql-numeric-result (1- limit) 0))))
+    (rove:ok (= limit (sql-numeric-coefficient (sql-numeric-result limit 1))))
+    (rove:ok (equal "22003" (handler-case (sql-numeric-result (- limit) 0)
+                              (pg-error (condition) (pg-error-sqlstate condition)))))))
+
 (rove:deftest test-packed-numeric-known-values
     (dolist (case '(("0" (24 0 0 0 0 128))
                     ("1.23" (40 0 0 0 0 129 1 0 252 8))

@@ -121,8 +121,8 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   against C and first-row demand against native scan counts under LIMIT.
 - [x] Apply inverse transitions and estimate total cost for
   [moving integer AVG](BENCHMARKING-joins.md#moving-integer-averages)
-  alongside COUNT and integer SUM. The moving-frame diagnostic still
-  exceeds 3× C CPU even for the SUM and COUNT control.
+  alongside COUNT and integer SUM. After [decimal division changes](BENCHMARKING-joins.md#decimal-division-in-moving-aggregates)
+  the int4 and mixed moving-frame medians still exceed 3× C CPU.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

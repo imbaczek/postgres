@@ -2505,6 +2505,40 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Decimal division in moving aggregates
+
+The [mixed window profile](#moving-integer-averages) attributed 13.3%
+of samples to numeric division. The numeric routines now count decimal
+digits using integer bit lengths and exact comparisons against powers
+of ten. They preserve [PostgreSQL's scale choice](../backend/utils/adt/numeric.c)
+and use integer quotient and remainder for division, rounding and DIV.
+The same bounds check covers input exponents and finite results.
+
+The local archive `../pg-ha-artifacts/pg-numeric-division.3UGFkd`
+uses the five queries below. Five ABBA rounds on CPU 6 alternated the
+division and result routines from `933ce414458` with the revised ones.
+Both used the current parser and all rows matched C. Times are median
+server CPU and elapsed milliseconds. Allocation is MB per query.
+
+| Case | CPU before / after | Wall before / after | Allocation before / after | Faster pairs | Fresh CPU median vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int2 | 2.26 / 2.00 | 5.69 / 5.52 | 1.57 / 1.41 | 9/10 | 2.72× |
+| int4 | 2.28 / 2.04 | 5.80 / 5.52 | 1.57 / 1.41 | 9/10 | 3.47× |
+| int8 | 2.38 / 2.07 | 5.66 / 5.52 | 1.54 / 1.41 | 10/10 | 2.97× |
+| Mixed | 3.14 / 2.86 | 6.93 / 6.87 | 1.80 / 1.54 | 8/10 | 3.15× |
+| SUM and COUNT | 1.77 / 1.70 | 5.49 / 5.33 | 1.08 / 1.08 | 7/10 | 2.75× |
+
+Median GC CPU was zero throughout. Three fresh server pairs on CPU 9
+met 3× CPU in 8/15 observations and 2× RSS growth in all 15. Absolute
+peaks were 159,156 KiB Lisp and 17,652 KiB C. CPU ratios varied from
+1.79× to 5.47× across these short queries. The control does no division.
+Use the paired changes to assess the improvement. Suite v1 is unchanged.
+
+The archive includes 272 additional C comparisons for division, DIV,
+ROUND and TRUNC, covering signed ties at the 1,000-digit display cap
+and inputs down to exponent −16,383. A generated property checks the
+scaled integer quotient against exact rational arithmetic.
+
 ## Moving integer averages
 
 The [window iterator](backend/executor/exec_cursor_window.lisp) can now

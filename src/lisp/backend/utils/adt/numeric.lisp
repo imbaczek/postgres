@@ -97,6 +97,25 @@ Finite values become SQL decimals; NaN and infinities pass through unchanged."
 
 (defparameter +sql-numeric-whitespace+ (mapcar #'code-char '(9 10 11 12 13 32)))
 
+(defun sql-numeric-digit-count (coefficient)
+  "Count decimal digits without rendering the coefficient.
+Use a lower bound for log10(2) and correct at exact powers of ten.
+The comparison avoids floating-point rounding near a decimal boundary."
+  (let ((magnitude (abs coefficient)))
+    (if (< magnitude 10) 1
+        (loop for digits from (1+ (floor (* (1- (integer-length magnitude)) 301029995) 1000000000))
+              for limit = (expt 10 digits) then (* limit 10)
+              when (< magnitude limit) return digits))))
+
+(defun check-sql-numeric-weight (coefficient scale)
+  "Enforce the 131072 integral digit limit for results and unscaled input coefficients.
+A coefficient with at most three bits per available digit always fits."
+  (let ((digits (+ 131072 scale)))
+    (when (and (not (zerop coefficient))
+               (> (integer-length (abs coefficient)) (* 3 digits))
+               (> (sql-numeric-digit-count coefficient) digits))
+      (ereport "22003" "value overflows numeric format"))))
+
 (defun sql-numeric-input (text)
   "Read decimal or radix-prefixed integer input and numeric special values without the Lisp reader."
   (let* ((input (string-trim +sql-numeric-whitespace+ text))
@@ -173,17 +192,27 @@ Finite values become SQL decimals; NaN and infinities pass through unchanged."
           (setf exponent (* exponent-sign exponent))))
       (unless (= position length) (bad))
       (let ((scale (- fractional exponent)))
-        (when (or (> scale 16383) (and (not (zerop coefficient))
-                                       (> (- (length (format nil "~d" coefficient)) scale) 131072)))
+        (when (> scale 16383)
           (ereport "22003" "value overflows numeric format"))
+        (check-sql-numeric-weight coefficient scale)
         (if (minusp scale)
             (make-sql-decimal (if (zerop coefficient) 0 (* sign coefficient (expt 10 (- scale)))) 0)
             (make-sql-decimal (* sign coefficient) scale))))))
 
+(defun sql-numeric-scaled-quotient (dividend divisor shift round-p)
+  "Divide integer coefficients after shifting the decimal point by SHIFT.
+TRUNCATE gives the remainder for exact tie handling without constructing
+and reducing an intermediate rational. DIV drops the remainder."
+  (cond ((plusp shift) (setf dividend (* dividend (expt 10 shift))))
+        ((minusp shift) (setf divisor (* divisor (expt 10 (- shift))))))
+  (multiple-value-bind (quotient remainder) (truncate dividend divisor)
+    (if (and round-p (>= (* 2 (abs remainder)) (abs divisor)))
+        (if (eq (minusp dividend) (minusp divisor)) (1+ quotient) (1- quotient))
+        quotient)))
+
 (defun sql-numeric-rounded-coefficient (value scale)
   "Round at the requested decimal scale, with ties away from zero."
-  (let ((scaled (* (sql-numeric-rational value) (expt 10 scale))))
-    (* (signum scaled) (floor (+ (abs scaled) 1/2)))))
+  (sql-numeric-scaled-quotient (sql-numeric-coefficient value) 1 (- scale (sql-numeric-scale value)) t))
 
 (defun sql-numeric-apply-typmod (value typmod)
   "Round and check a finite numeric value using PostgreSQL's packed typmod."
@@ -204,7 +233,7 @@ Finite values become SQL decimals; NaN and infinities pass through unchanged."
   (let ((coefficient (abs (sql-numeric-coefficient value)))
         (scale (sql-numeric-scale value)))
     (if (zerop coefficient) (values 0 0)
-        (let* ((digits (length (format nil "~d" coefficient)))
+        (let* ((digits (sql-numeric-digit-count coefficient))
                (weight (floor (- digits scale 1) 4))
                (shift (+ scale (* 4 weight))))
           (values weight (if (minusp shift)
@@ -273,13 +302,9 @@ Finite values become SQL decimals; NaN and infinities pass through unchanged."
 (defun sql-numeric-result (coefficient scale)
   "Apply numeric's finite result bounds and multiplication scale limit."
   (when (> scale 16383)
-    (let* ((divisor (expt 10 (- scale 16383)))
-           (scaled (/ coefficient divisor)))
-      (setf coefficient (* (signum scaled) (floor (+ (abs scaled) 1/2)))
-            scale 16383)))
-  (when (and (not (zerop coefficient))
-             (> (- (length (format nil "~d" (abs coefficient))) scale) 131072))
-    (ereport "22003" "value overflows numeric format"))
+    (setf coefficient (sql-numeric-scaled-quotient coefficient 1 (- 16383 scale) t)
+          scale 16383))
+  (check-sql-numeric-weight coefficient scale)
   (make-sql-decimal coefficient scale))
 
 ;; Defined later in backend/access/transam/xact.lisp.
@@ -377,20 +402,13 @@ underscores and special values that PostgreSQL rejects as sizes."
 
 (defun sql-numeric-rational-weight (value)
   "Return the normalized base-10000 weight of a positive rational."
-  (when (zerop value) (return-from sql-numeric-rational-weight 0))
-  (let* ((numerator (numerator value))
-         (denominator (denominator value))
-         (decimal-weight (- (length (format nil "~d" numerator))
-                            (length (format nil "~d" denominator)))))
-    (when (< value (expt 10 decimal-weight))
-      (decf decimal-weight))
-    (floor decimal-weight 4)))
+  (if (zerop value) 0 (floor (sql-numeric-rational-decimal-weight value) 4)))
 
 (defun sql-numeric-rational-decimal-weight (value)
   "Return the decimal weight of the first significant digit of VALUE."
   (let* ((value (abs value))
-         (weight (- (length (format nil "~d" (numerator value)))
-                    (length (format nil "~d" (denominator value))))))
+         (weight (- (sql-numeric-digit-count (numerator value))
+                    (sql-numeric-digit-count (denominator value)))))
     (if (< value (expt 10 weight)) (1- weight) weight)))
 
 (defun sql-numeric-estimate-ln-weight (value)
@@ -669,27 +687,20 @@ with estimated result and guard scales, restoring the sign for odd exponents."
         (if negative (sql-numeric-negate result) result)))))
 
 (defun sql-numeric-round-or-trunc (value scale round-p)
-  "Round or truncate a numeric at SCALE, retaining PostgreSQL display scale.
-Negative scales operate before the decimal point and produce display scale zero.
-Rounding ties go away from zero.  Clamp the scale as numeric.c does, with one
-extra integer digit allowed for rounding; special values pass through."
+  "Clamp the requested scale as in numeric.c, allowing a carry for ROUND.
+Negative scales operate before the decimal point and return display scale zero."
   (when (sql-numeric-special-p value)
     (return-from sql-numeric-round-or-trunc value))
   (let* ((scale (max (if round-p -131073 -131072) (min scale 16383)))
          (coefficient (sql-numeric-coefficient value))
-         (integer-digits (- (length (format nil "~d" (abs coefficient)))
-                            (sql-numeric-scale value))))
-    ;; A scale beyond all significant digits cannot round up.
-    (when (and (minusp scale) (> (- scale) integer-digits))
-      (return-from sql-numeric-round-or-trunc (sql-numeric-result 0 0))))
-  (let* ((scale (max (if round-p -131073 -131072) (min scale 16383)))
-         (scaled (* (sql-numeric-rational value) (expt 10 scale)))
-         (coefficient (if round-p
-                          (* (signum scaled) (floor (+ (abs scaled) 1/2)))
-                          (truncate scaled))))
-    (if (minusp scale)
-        (sql-numeric-result (* coefficient (expt 10 (- scale))) 0)
-        (sql-numeric-result coefficient scale))))
+         (shift (- scale (sql-numeric-scale value))))
+    ;; Do not construct a large divisor when even rounding must yield zero.
+    (when (and (minusp scale) (> (- shift) (sql-numeric-digit-count coefficient)))
+      (return-from sql-numeric-round-or-trunc (sql-numeric-result 0 0)))
+    (let ((rounded (sql-numeric-scaled-quotient coefficient 1 shift round-p)))
+      (if (minusp scale)
+          (sql-numeric-result (* rounded (expt 10 (- scale))) 0)
+          (sql-numeric-result rounded scale)))))
 
 (defun sql-numeric-basic-function (name value &optional (scale 0))
   "Apply a basic numeric function to VALUE, using SCALE for round and trunc.
@@ -727,9 +738,10 @@ infinity.  Numeric sign preserves NaN, unlike the floating-point version."
       (let* ((qweight (- weight1 weight2 (if (<= digit1 digit2) 1 0)))
              (scale (min 1000 (max 0 (- 16 (* 4 qweight))
                                    (sql-numeric-scale left) (sql-numeric-scale right))))
-             (quotient (/ (sql-numeric-rational left) (sql-numeric-rational right)))
-             (scaled (* quotient (expt 10 scale))))
-        (sql-numeric-result (* (signum scaled) (floor (+ (abs scaled) 1/2))) scale)))))
+             (shift (- (+ scale (sql-numeric-scale right)) (sql-numeric-scale left))))
+        (sql-numeric-result (sql-numeric-scaled-quotient (sql-numeric-coefficient left)
+                                                         (sql-numeric-coefficient right) shift t)
+                            scale)))))
 
 (defun sql-numeric-div-trunc (left right)
   "Divide numeric operands as numeric_div_trunc: truncate finite quotients toward zero.
@@ -739,7 +751,10 @@ unless NaN takes precedence."
     (return-from sql-numeric-div-trunc (sql-numeric-special-arithmetic "/" left right)))
   (when (zerop (sql-numeric-coefficient right))
     (ereport "22012" "division by zero"))
-  (sql-numeric-result (truncate (/ (sql-numeric-rational left) (sql-numeric-rational right))) 0))
+  (sql-numeric-result (sql-numeric-scaled-quotient (sql-numeric-coefficient left)
+                                                   (sql-numeric-coefficient right)
+                                                   (- (sql-numeric-scale right) (sql-numeric-scale left)) nil)
+                      0))
 
 (defun sql-numeric-arithmetic (operator left right)
   (unless (and (sql-numeric-p left) (sql-numeric-p right))
