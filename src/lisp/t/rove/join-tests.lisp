@@ -46,6 +46,19 @@
 (rove:deftest hash-join-rechecks-bound-keys
     (unit-check-property 'bound-hash-keys-recheck-every-component))
 
+(rove:deftest hash-join-uses-compatible-equality-families
+    (flet ((keys (left right)
+             (let ((on (list :binop "=" (list :col 2 :type right) (list :col 1 :type left) :type :bool)))
+               (merge-hash-join-keys (list :on on) 1 1))))
+      (dolist (left '(:int2 :int4 :int8))
+        (dolist (right '(:int2 :int4 :int8))
+          (let ((types (third (keys left right))))
+            (rove:ok (equalp types (vector (if (eq left right) left :int8)))))))
+      (rove:ok (equalp (keys :text :varchar) '(#(0) #(0) #(:text))))
+      (rove:ng (keys :int4 :oid))
+      (rove:ng (keys :int8 :numeric))
+      (rove:ng (keys :float4 :float8))))
+
 (rove:deftest hash-join-separates-keys-from-residuals
     (let* ((key '(:binop "=" (:col 3 :type :int4) (:col 1 :type :int4) :type :bool))
            (test '(:binop "<" (:col 2 :type :int4) (:col 4 :type :int4) :type :bool))

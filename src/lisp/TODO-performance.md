@@ -100,9 +100,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Count each key pair once and preserve the outer row floor after ON filters.
   [Join tests](t/hash-join.py) compare independent keys and unmatched left
   rows with C. Correlated keys can still skew the independence estimate.
+- [x] Use compatible integer widths and TEXT/VARCHAR as hash keys in
+  P02/P05/P06. Include those equalities in composite estimates. Check
+  [cross-type joins](t/hash-join.py) against C in memory and after spill.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Hash join estimates still omit residual column equalities outside
-  the hash keys. Window costs still need lazy row lookups, complex expressions,
+  widths. Hash joins still need estimates for non-key expressions outside
+  the supported comparisons. Window costs still need lazy row lookups, complex expressions,
   filters, non-invertible moving frame replay and spill I/O.
 - [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
   growth. Keep tracking absolute peaks separately. All 18 additional

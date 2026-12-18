@@ -178,18 +178,12 @@ term to be an equality before estimating matches from the key distribution."
             for left across (first hash-keys) for right across (second hash-keys)
             do (pushnew (cons left right) pairs :test #'equal)
             finally (return (nreverse pairs)))
-      (flet ((compatible-p (left right)
-               (or (and (eq left right) (hash-join-key-type-p left))
-                   (and (member left '(:int2 :int4 :int8))
-                        (member right '(:int2 :int4 :int8)))
-                   (and (member left '(:text :varchar))
-                        (member right '(:text :varchar))))))
-        (loop with pairs = nil
-              for term in (where-conjuncts (getf join :qual))
-              for offsets = (equality-join-key-offsets join term #'compatible-p)
-              unless offsets return nil
-                do (pushnew offsets pairs :test #'equal)
-              finally (return (nreverse pairs))))))
+      (loop with pairs = nil
+            for term in (where-conjuncts (getf join :qual))
+            for offsets = (equality-join-key-offsets join term #'common-hash-join-key-type)
+            unless offsets return nil
+              do (pushnew offsets pairs :test #'equal)
+            finally (return (nreverse pairs)))))
 
 (defun planner-key-match-fraction (left-stats right-stats left-rows right-rows left-table right-table)
   "Use eqjoinsel_inner's matched MCVs or its non-NULL distinct-count estimate."

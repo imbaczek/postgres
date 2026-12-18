@@ -7,6 +7,16 @@
   (member type '(:int2 :int4 :int8 :oid :float4 :float8 :interval
                  :date :time :timestamp :timestamptz :text :varchar :numeric :inet :uuid)))
 
+(defun common-hash-join-key-type (left right)
+  "Select a hash and equality implementation without converting the input values.
+Signed integers of every width use Lisp integers, and TEXT and VARCHAR both
+use strings. Equal values within each family therefore share an SXHASH."
+  (cond ((eq left right) (and (hash-join-key-type-p left) left))
+        ((and (member left '(:int2 :int4 :int8))
+              (member right '(:int2 :int4 :int8))) :int8)
+        ((and (member left '(:text :varchar))
+              (member right '(:text :varchar))) :text)))
+
 (defun hash-join-row-hash (row slots types)
   "Hash the indexed components without allocating an intermediate key."
   (let ((hash 0))
@@ -600,7 +610,7 @@ overhead even for unboxed integers stored directly in the row vector."
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
                                 &key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
                                   (memory-limit (effective-query-work-memory-bytes)))
-  "Join equal resolved key types. The iterator owns both children and all spill files.
+  "Join keys with a common hash and equality implementation. The iterator owns both children and all spill files.
 Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or close."
   (unless (and (= (length probe-slots) (length build-slots) (length types))
                (plusp (length types)) (every #'hash-join-key-type-p types))

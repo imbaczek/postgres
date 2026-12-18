@@ -2,6 +2,43 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Cross-type hash keys
+
+PostgreSQL's hashint8 deliberately agrees with hashint4 and hashint2 for
+equal keys. The Lisp executor already hashes equal integers identically,
+and TEXT and VARCHAR use the same string representation. Use these
+families for planning and equality rechecks. Preserve the datum and
+declared type on each side, including through spill and MERGE.
+
+The local archive `../pg-ha-artifacts/pg-mixedkeys.ykybhV` contains an
+admission A/B in `gkab.log` using the existing differential fixture on
+CPU 6. Alternate same-type admission and shared families in ABBA order
+four times. Each measurement averages eight FULL JOIN queries for a
+single key or 60 with an additional ID equality. These are diagnostics
+outside the frozen Suite v1 scoreboard.
+
+| Key types | Single key CPU ms before / after | Bytes per query before / after | Two keys CPU ms before / after |
+|---|---|---|---|
+| Integer and bigint | 4.641 / 1.486 | 139,683 / 110,147 | 0.391 / 0.361 |
+| Bigint and smallint | 4.674 / 1.504 | 142,107 / 110,249 | 0.384 / 0.380 |
+| Varchar and text | 21.424 / 1.612 | 10,258,157 / 122,794 | 0.452 / 0.397 |
+
+The single-key plans changed from nested loops to hash joins. Composite
+plans now hash both equalities. In `gkc.log`, five paired batches of
+20 queries per case gave single-key CPU medians of 2.34×, 2.21× and
+2.00× C in table order. All 15 pairs met 3×. Composite medians were
+2.50×, 2.66× and 2.88×, with 10/15 pairs meeting 3× and a maximum of
+3.80×. Each type pair ran on fresh servers. Peak RSS growth stayed
+below 0.22× C, with absolute peaks of 159,160 KiB Lisp and 18,544 KiB C.
+Both planners estimated 324 rows for each composite full join. Single-key
+estimates were 2.0–3.4% higher in Lisp.
+
+In the nine unchanged P05 cases in
+`gkpaired.log`, all CPU medians and 25/27 CPU pairs met 3×. Int4
+projection reached 3.005× and parameterized index reached 3.004×.
+All RSS growth pairs met 2×. Absolute peaks across these cases were
+172,180 KiB Lisp and 26,376 KiB C.
+
 ## Binding integer column pairs
 
 Like ExecInitExprRec in execExpr.c, bind the operand slots once. A binary

@@ -767,6 +767,43 @@ def verify_composite_estimates(connection, reference):
         peer.query("DROP TABLE keys_left, keys_right")
 
 
+def verify_cross_type_keys(connection, reference):
+    """Keep both source types through equality, unmatched output and spill."""
+    for left, right, shared, a, b in (
+        ("integer", "bigint", ("1", "-3"), "2147483647", "9000000000000000000"),
+        ("bigint", "smallint", ("1", "-3"), "9000000000000000000", "4"),
+        ("varchar", "text", ("'λ'", "'abc'"), "'A'", "'a'"),
+    ):
+        for peer in (connection, reference):
+            populate_reference_keys(peer, "diff_left", left, (*shared, a, "NULL"), True)
+            populate_reference_keys(peer, "diff_right", right, (*shared, b, "NULL"), True)
+        for memory in ("4MB", "64kB"):
+            for peer in (connection, reference):
+                peer.query(f"SET work_mem = '{memory}'")
+            for extra in ("", " AND l.id = r.id"):
+                query = ("SELECT l.k, r.k, pg_typeof(l.k)::text, pg_typeof(r.k)::text, "
+                         "count(l.id), count(r.id) FROM diff_left l "
+                         "FULL JOIN diff_right r ON r.k = l.k" + extra + " GROUP BY l.k, r.k")
+                node, _ = hash_join_metrics(connection, query)
+                assert (node["Native Hash Spill Batches"] > 0) == (memory == "64kB"), node
+                assert sorted(connection.query(query), key=repr) == sorted(reference.query(query), key=repr)
+        for peer in (connection, reference):
+            peer.query("DROP TABLE diff_left, diff_right")
+            peer.query("RESET work_mem")
+    print("12 cross-type join cases matched PostgreSQL C", flush=True)
+
+    for peer in (connection, reference):
+        peer.query("CREATE TABLE merge_widths (k bigint, v int)")
+        peer.query("INSERT INTO merge_widths VALUES (-3,0),(4294967297,0),(NULL,0)")
+        peer.query("MERGE INTO merge_widths t USING (VALUES (-3),(1),(NULL)) s(k) "
+                   "ON s.k = t.k WHEN MATCHED THEN UPDATE SET v = 1 "
+                   "WHEN NOT MATCHED THEN INSERT (k,v) VALUES (s.k,2)")
+    query = "SELECT k,v FROM merge_widths ORDER BY k,v"
+    assert connection.query(query) == reference.query(query)
+    for peer in (connection, reference):
+        peer.query("DROP TABLE merge_widths")
+
+
 def verify_reference_keys(connection, reference):
     constants = {
         "smallint": ("1", "2", "-3", "4"),
@@ -1059,6 +1096,7 @@ def main(reference_bin=None):
                 reference_server = runpy.run_path(str(Path(__file__).with_name("btree-range.py")))["reference_server"]
                 with reference_server(reference_bin) as reference:
                     verify_reference_keys(connection, reference)
+                    verify_cross_type_keys(connection, reference)
                     verify_compact_hash_count(server, connection, reference)
                     verify_compact_hash_count(server, connection, reference, key_type="int8")
                     verify_compact_temporal_counts(connection, reference)
