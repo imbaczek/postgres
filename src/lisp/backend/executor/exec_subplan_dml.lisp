@@ -207,6 +207,29 @@
 (defun eval-subquery-assignment (expression environment)
   (coerce-subquery-assignment-value expression (eval-expr (second expression) environment)))
 
+(defun bind-row-assignment (expression)
+  "Prepare a repeated assignment over a projected or materialized row.
+EVAL-SUBQUERY-ASSIGNMENT resolves type metadata on each call. Bind it once
+here. Only fold a direct cast to the destination integer type, where the
+assignment performs the same conversion. Widening trusts the declared
+width of stored integers. Other explicit casts retain their own typmod
+and run before the destination coercion."
+  (let* ((target (expr-type expression))
+         (typmod (expr-typmod expression))
+         (input (second expression))
+         (value (if (and (eq (first input) :cast)
+                         (eq (first (second input)) :col)
+                         (member target '(:int2 :int4 :int8))
+                         (eq (expr-type input) target)
+                         (member (expr-type (second input)) '(:int2 :int4 :int8 :text :varchar)))
+                    (second input)
+                    input))
+         (source (expr-type value)))
+    (if (eq (first value) :col)
+        (let ((slot (1- (second value))))
+          (lambda (row) (coerce-dml-assignment-value (aref row slot) source target typmod)))
+        (lambda (row) (coerce-dml-assignment-value (eval-expr value row) source target typmod)))))
+
 (defun prepare-dml-returning (ast table &optional source row-identities (whole-row-table table))
   (when (getf ast :returning)
     (let* ((base (make-base-select-scope (getf ast :table) (getf ast :alias) table whole-row-table))
@@ -1347,6 +1370,7 @@ bytes before releasing the batch, so tuple buffers can be reused. Pending
 indexed rows are (values tuple) publisher entries. Unindexed batches retain
 value vectors for replay and tuples in a separate list."
   (let* ((columns (pg-class-columns table))
+         (readers nil)
          (branch-scratch (and indexes (make-buf-spill-read-cache)))
          (cid (backend-command-id *backend*))
          (width (length columns))
@@ -1393,8 +1417,9 @@ value vectors for replay and tuples in a separate list."
                          (replay-rows publish-rows))))))
              (append-row (expressions environment)
                (check-for-interrupts)
-               (let ((values (map 'vector (lambda (expr) (eval-subquery-assignment expr environment))
-                                  expressions)))
+               (unless readers (setf readers (mapcar #'bind-row-assignment expressions)))
+               (let ((values (map 'vector (lambda (read-value) (funcall read-value environment))
+                                  readers)))
                  (check-not-null values columns)
                  (let ((tuple
                          (when (and batching-p

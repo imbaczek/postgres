@@ -2,6 +2,39 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Binding repeated row assignments
+
+Prepare column positions and assignment metadata before processing
+successive rows, as ATRewriteTable prepares expression states once.
+For a direct cast from a signed integer or string column to the destination
+integer type, assignment already performs the required conversion. Keep
+separate conversions when the intermediate width differs or the explicit
+cast applies a length limit.
+
+On CPU 6, alternate the functions from `2f037e04df4` and the candidate in
+ABBA order four times per workload. Time the statement inside a transaction
+and roll back outside the timer. The local archive
+`../pg-ha-artifacts/pg-assignment.X9k55D` contains the rewrite A/B in
+`gmfold.log` and two generated INSERT SELECT controls in `gmfoldhold.log`.
+The controls use 1,200 rows from hash-join.py and 16,000 indexed rows
+from autovacuum-freeze.py. Allocation includes measurement overhead.
+
+| Workload | Median CPU ms before / after | Allocated MB before / after | CPU vs C median / max | Max RSS growth vs C | Peak KiB Lisp / C |
+|---|---|---|---|---|---|
+| Integer to bigint | 23.78 / 22.46 | 9.06 / 9.04 | 1.996 / 2.019 | 0.45 | 165,432 / 30,000 |
+| Text to integer | 29.83 / 26.89 | 8.36 / 8.36 | 2.093 / 2.497 | 0.31 | 163,688 / 30,340 |
+| Shuffled integer to bigint | 26.94 / 24.89 | 9.04 / 9.07 | 2.033 / 2.058 | 0.49 | 166,556 / 30,636 |
+| Plain insert | 1.02 / 0.99 | 0.60 / 0.60 | — | — | — |
+| Indexed insert | 21.47 / 19.52 | 23.43 / 23.48 | — | — | — |
+
+GC contributed to the text and indexed differences. Subtracting separately
+sampled GC CPU per observation reduced the estimated improvements there
+to 6.5% and 4.7%. All five medians improved with either calculation.
+The earlier binder without cast folding increased shuffled median CPU
+by 2% in `gmtrial.log`. Separate fresh-server comparisons including commit
+(`gmpaired.log`) passed all nine P09 pairs at 3× CPU and 2× RSS growth.
+Three CPU pairs met 2×. These checks leave Suite v1 unchanged.
+
 ## Page insertion during ALTER TYPE
 
 Compute the slot and fit from the current page boundaries, refreshing

@@ -418,6 +418,7 @@ Only formed tuples survive the scan callback. TOAST writes and constraint
 checks still happen for each row before evaluating the next expression."
   (let* ((columns (pg-class-columns target))
          (width (length columns))
+         (convert (bind-row-assignment expression))
          (layout (cons (make-array width) (make-array width)))
          (toast (pg-class-toast target))
          (toast-locks (when toast (list (pg-toast-index-relfilenode toast))))
@@ -450,7 +451,7 @@ checks still happen for each row before evaluating the next expression."
        (lambda (values)
          (check-for-interrupts)
          (when materialize-p (materialize-select-row source values protection nil))
-         (setf (aref values (1- attnum)) (eval-subquery-assignment expression values))
+         (setf (aref values (1- attnum)) (funcall convert values))
          (check-not-null values columns)
          (check-table-constraints target values)
          (when varlena-p

@@ -76,6 +76,43 @@
                         (handler-case (progn (cook-check-constraint table raw) nil)
                           (pg-error (e) (pg-error-sqlstate e))))))))
 
+(cl-spec:defproperty bound-integer-assignments-preserve-cast-results
+    ((n (range integer -90000 90000)))
+  (:about bind-row-assignment eval-subquery-assignment)
+  (:trials (:normal 48))
+  (flet ((outcome (read-value row)
+           (handler-case (funcall read-value row)
+             (pg-error (condition) (pg-error-sqlstate condition)))))
+    (loop for target in '(:int2 :int4 :int8)
+          always (loop for source in '(:int4 :text :varchar)
+                       for column = (list :col 2 :type source)
+                       for cast = (list :cast column :type target :typmod -1)
+                       for assignment = (list :assignment cast :type target :typmod -1)
+                       for reader = (bind-row-assignment assignment)
+                       always (loop for value in (if (eq source :int4)
+                                                     (list n +null+)
+                                                     (list (write-to-string n) "bad" "9223372036854775808" +null+))
+                                    for row = (vector 42 value)
+                                    always (equal (outcome reader row)
+                                                  (outcome (lambda (r) (eval-subquery-assignment assignment r)) row)))))))
+
+(rove:deftest repeated-row-assignments-keep-explicit-cast-and-parameter-semantics
+    (unit-check-property 'bound-integer-assignments-preserve-cast-results)
+  (let ((narrow (bind-row-assignment
+                 '(:assignment (:cast (:col 1 :type :int4) :type :int2 :typmod -1)
+                   :type :int8 :typmod -1))))
+    (rove:ok (equal "22003" (handler-case (funcall narrow #(32768))
+                              (pg-error (condition) (pg-error-sqlstate condition))))))
+  (let ((truncate (bind-row-assignment
+                   '(:assignment (:cast (:col 1 :type :text) :type :varchar :typmod 7)
+                     :type :varchar :typmod 8)))
+        (parameter (bind-row-assignment
+                    '(:assignment (:parameter 1 :type :int4) :type :int8 :typmod -1))))
+    (rove:ok (equal "abc" (funcall truncate #("abcdef"))))
+    (dolist (n (list 42 +null+ -1))
+      (let ((*query-parameter-values* (vector n)))
+        (rove:ok (eql n (funcall parameter #())))))))
+
 (rove:deftest timestamp-assignment-uses-the-existing-date-cast
     (let ((column (make-pg-column :name "d" :type :date)))
       (dolist (source-type '(:timestamp :timestamptz))
