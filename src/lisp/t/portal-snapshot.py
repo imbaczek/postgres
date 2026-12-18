@@ -495,6 +495,34 @@ def check_parameter_plan(server, reader, writer):
 
     reader.query("BEGIN")
     bind("earlier", 1)
+    bind("old_snapshot", 3)
+    bind("absent", 999)
+    bind("binary_hit", 4, (1,))
+    writer.query("DELETE FROM probe_rows WHERE k = 3")
+    bind("deleted", 3)
+    # Verify both successful and invisible singleton probes bypass the
+    # streaming iterator. Keep the two Bind snapshots live at the same time.
+    server.control("""
+        (defparameter *probe-saved* (symbol-function 'probe-terminal-index-row))
+        (defparameter *probe-outcomes* nil)
+        (setf (symbol-function 'probe-terminal-index-row)
+              (lambda (&rest args)
+                (multiple-value-bind (row handled) (apply *probe-saved* args)
+                  (push (cond ((not handled) :fallback) (row :hit) (t :miss)) *probe-outcomes*)
+                  (values row handled))))""")
+    try:
+        assert reader.execute("deleted") == ([], ["SELECT 0"], b"T", [])
+        assert reader.execute("old_snapshot") == ([["13"]], ["SELECT 1"], b"T", [])
+        assert reader.execute("absent") == ([], ["SELECT 0"], b"T", [])
+        assert reader.execute("binary_hit", raw=True) == (
+            [struct.pack("!Hii", 1, 4, 14)], ["SELECT 1"], b"T", [])
+        # A second physical version requires the streaming visibility walk.
+        writer.query("INSERT INTO probe_rows VALUES (3, 300)")
+        bind("reinserted", 3)
+        assert reader.execute("reinserted") == ([["300"]], ["SELECT 1"], b"T", [])
+        server.control("(assert (equal *probe-outcomes* '(:fallback :hit :miss :hit :miss)))")
+    finally:
+        server.control("(setf (symbol-function 'probe-terminal-index-row) *probe-saved*)")
     writer.query("UPDATE probe_rows SET v = v + 100 WHERE k IN (1, 2)")
     bind("again", 1)
     bind("later", 2, (1,))
@@ -527,6 +555,21 @@ def check_parameter_plan(server, reader, writer):
     assert reader.execute("replaced") == ([["42"]], ["SELECT 1"], b"T", [])
     assert reader.execute("binary_first", raw=True) == ([struct.pack("!Hii", 1, 4, 42)], ["SELECT 1"], b"T", [])
     reader.query("COMMIT")
+    # Inject cancellation after DataRow, where an iterator would poll for EOF.
+    bind("cancel_hit", 1)
+    server.control("""
+        (defparameter *saved-row-send* (symbol-function 'send-materialized-portal-row))
+        (setf (symbol-function 'send-materialized-portal-row)
+              (lambda (&rest args)
+                (apply *saved-row-send* args)
+                (setf (backend-cancel-pending *backend*) t)))""")
+    try:
+        rows, commands, status, errors = reader.execute("cancel_hit")
+        assert (rows, commands, status) == ([["42"]], [], b"I"), (rows, commands, status)
+        assert [error["C"] for error in errors] == ["57014"], errors
+    finally:
+        server.control("(setf (symbol-function 'send-materialized-portal-row) *saved-row-send*)")
+    assert reader.query("SELECT 1") == [["1"]]
 
 
 def check_toast_parameter_plan(server, reader, writer):
@@ -546,7 +589,7 @@ def check_toast_parameter_plan(server, reader, writer):
     reader.through(b"1")
     reader.through(b"2")
     reader.through(b"2")
-    assert_shared_plan(server, "small", "external", same_description=True)
+    assert_shared_plan(server, "small", "external", same_description=True, require_rescan=True)
     actual = reader.execute("external")
     assert actual == ([[value]], ["SELECT 1"], b"T", []), actual[1:]
     assert reader.execute("small") == ([["short"]], ["SELECT 1"], b"T", [])

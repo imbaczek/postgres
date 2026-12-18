@@ -68,9 +68,45 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
-## December 18, 2026 scalar page scans
+## December 18, 2026 prepared unique lookups
 
 The [current phase table](performance-v1-current.csv) uses the frozen v1
+manifest and CPU 6. All 161 jobs passed validation in 1,077 s, including
+29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-singleton.szea4X`
+also retains an interrupted attempt and a discarded implementation that
+failed 13 cursor checks. Only the complete run contributes to this table.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 152/167 | 1,245/1,285 | 167/167 | 1,285/1,285 | 152/167 |
+| 2× | 80/167 | 632/1,285 | 166/167 | 1,284/1,285 | 79/167 |
+
+CPU gained four phases and one observation at 3× over `6064042083c`,
+up from 112 phases and 1,120 observations originally. P08 rose from
+32 to 38 phases and 106 to 117 observations. Eligible unbounded prepared reads
+use the leased index cursor directly for zero or one physical match.
+Suspension and multiple heap versions still use the iterator. Alternating
+both paths saved 926–1,023 bytes per read and lowered median CPU in
+13/14 pipeline, text127 and UTF-8 comparisons. UUID pipeline hits rose
+1.1% in that comparison and missed once in v1.
+
+In v1, int8 pipeline hits and misses fell from 46.14/38.69 ms to
+41.13/32.82 ms. Text127 fell from 193.65/163.18 to 165.35/136.56 ms.
+Variable-length text hits were the only medians above 3×. Prepared
+hits lost all three passes as Lisp rose from 177.67 to 190.76 ms and
+C fell from 64.97 to 61.01 ms (3.21×). Pipeline hits rose from
+52.91 to 53.52 ms (3.04×) despite improving in the alternating run.
+
+P05 fell to 19/24 as nested cross and full join missed one sample each.
+P11 held at 21/28 with 839 passing observations, down eight. Primary
+varchar view and nested counts and ordered UUID join lost passes while
+ordered int4 and int8 joins and shuffled int8 join recovered. P07, P09
+and P10 retained all passes. Maximum absolute RSS was 229.38 MiB Lisp
+and 109.26 MiB C. Wide left remained the worst growth ratio at 2.69×.
+
+## December 18, 2026 scalar page scans
+
+The phase table at `6064042083c` uses the frozen v1
 manifest and CPU 6. All 161 jobs finished in 1,075 s, including 29/29
 diagnostics. Local archive `../pg-ha-artifacts/pg-pages.gey7Tf`.
 

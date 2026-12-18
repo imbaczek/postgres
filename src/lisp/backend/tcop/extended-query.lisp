@@ -676,6 +676,13 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
           ;; Match stream-buffered delivery if a later row fails to decode.
           (when (plusp used) (drain nil)))))))
 
+(defun send-materialized-portal-row (stream row targets)
+  "Send a complete row outside the scan's TOAST demand and slice context."
+  (let ((*select-toast-demand* nil)
+        (*select-toast-slice-plan* nil)
+        (*toast-slice-current* nil))
+    (send-extended-portal-row stream row targets (not (eq stream *buffered-select-stream*)))))
+
 (defun extended-send-portal-rows (stream iterator targets limit &key values-only-p batch-p row-receiver)
   (when (and stream batch-p (<= limit 0))
     (return-from extended-send-portal-rows
@@ -690,16 +697,25 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
                (let ((values (if values-only-p row (car row))))
                  (when row-receiver (funcall row-receiver values))
                  (when stream
-                   (let ((*select-toast-demand* nil)
-                         (*select-toast-slice-plan* nil)
-                         (*toast-slice-current* nil))
-                     (send-extended-portal-row stream values targets
-                                               (not (eq stream *buffered-select-stream*))))))
+                   (send-materialized-portal-row stream values targets)))
                (incf count)))
     (values count nil)))
 
 (defvar *scalar-fetch-receiver* nil
   "The exact row receiver that consumes a borrowed terminal projection.")
+
+(defun try-terminal-index-result (stream execution relations slot targets)
+  "Return a count only when an unbounded Execute consumed the entire result."
+  (let ((rescan (extended-select-execution-terminal-rescan execution)))
+    (when (and rescan slot stream (null *before-frontend-message*))
+      (check-for-interrupts)
+      (multiple-value-bind (row handled) (funcall rescan relations slot t)
+        (when handled
+          (when row
+            (send-materialized-portal-row stream row targets)
+            ;; The streaming path polls again on the final pull for EOF.
+            (check-for-interrupts))
+          (if row 1 0))))))
 
 (defun run-select-portal-slice (stream execution limit &optional row-receiver)
   "Send SELECT rows and return the count and whether the portal reached the end.
@@ -737,6 +753,11 @@ On completion or error, close the iterators while those leases are still held."
                    (suspend-p nil))
                (unwind-protect
                     (progn
+                      (when (and batch-p (null row-receiver))
+                        (let ((delivered (try-terminal-index-result stream execution relations terminal-slot targets)))
+                          (when delivered
+                            (setf (extended-select-execution-at-end-p execution) t)
+                            (return-from run-select-portal-slice (values delivered t)))))
                       (unless iterator
                         (setf iterator (make-resumable-query-plan-iterator
                                         plan relations

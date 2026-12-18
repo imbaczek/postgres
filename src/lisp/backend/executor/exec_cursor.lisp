@@ -963,6 +963,21 @@ later foreign writes. Own writes and private replacements must read afresh."
                      cached block))
              page)))))))
 
+(declaim (inline decode-visible-index-row))
+
+(defun decode-visible-index-row (page offset limit infomask table columns snapshot canonical-reader
+                                 &key destination only-slot reusable-p demand wire-text-slots)
+  "Decode an already visible index tuple with the scan's projection and TOAST demand."
+  (let ((row (and canonical-reader (funcall canonical-reader page offset limit infomask destination))))
+    (if row
+        (values row nil)
+        (multiple-value-bind (values physical-compressed)
+            (deform-heap-tuple page columns :start offset :limit limit
+              :metadata :compression :wire-text-slots wire-text-slots
+              :destination (and (or only-slot reusable-p) destination)
+              :demand only-slot :decode-through only-slot)
+          (materialize-select-row table values snapshot physical-compressed :demand demand)))))
+
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
                                         &optional row-destination only-slot rescan reusable-p)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
@@ -1039,21 +1054,14 @@ cleanup. A bound join can reopen a probe with its own scratch row and page."
                                page offset snapshot (and *backend* (backend-xid *backend*))
                                visibility terminal-status-cache)
                             (when visible-p
-                              (let* ((limit (+ offset length))
-                                     (canonical-row (and canonical-reader
-                                                         (funcall canonical-reader page offset limit infomask row-destination))))
-                                (multiple-value-bind (row origins)
-                                    (if canonical-row
-                                        (values canonical-row nil)
-                                        (multiple-value-bind (values physical-compressed)
-                                            (deform-heap-tuple page columns :start offset :limit limit
-                                              :metadata :compression :wire-text-slots wire-text-slots
-                                              :destination (and (or only-slot reopen-state) row-destination)
-                                              :demand only-slot :decode-through only-slot)
-                                          (materialize-select-row table values snapshot physical-compressed :demand demand)))
-                                  (multiple-value-bind (projected-row projected-origins)
-                                      (if placement (funcall placement row origins) (values row origins))
-                                    (return (values projected-row t projected-origins nil presence))))))))))))
+                              (multiple-value-bind (row origins)
+                                  (decode-visible-index-row page offset (+ offset length) infomask table columns
+                                                            snapshot canonical-reader :destination row-destination
+                                                            :only-slot only-slot :reusable-p reopen-state
+                                                            :demand demand :wire-text-slots wire-text-slots)
+                                (multiple-value-bind (projected-row projected-origins)
+                                    (if placement (funcall placement row origins) (values row origins))
+                                  (return (values projected-row t projected-origins nil presence)))))))))))
                 ;; Rejected or invisible tuples can require an unbounded walk.
                 (check-for-interrupts)
                 (unless (sql-iterator-next-function tids) (return (values nil nil nil)))))
@@ -3929,6 +3937,37 @@ The caller must check the actual value against the indexed width."
           type index-type)
          path)))
 
+(defun read-terminal-index-tid (table layout slot block offnum)
+  "Copy a single visible result before releasing the heap page and sending any output."
+  (with-buf-read-page (page (pg-class-relfilenode table) block)
+    (when page
+      (with-live-page-item (page offnum offset length)
+        (when (< length +size-of-heap-tuple-header+)
+          (ereport "XX001" "invalid heap tuple bounds"))
+        (when (heap-page-item-visible-p page offset *current-snapshot*)
+          (let ((row (decode-visible-index-row
+                      page offset (+ offset length) (page-u16 page (+ offset +heap-tuple-infomask-off+))
+                      table (pg-class-columns table) *current-snapshot*
+                      (index-rescan-layout-reader layout) :only-slot slot)))
+            (vector (svref row slot))))))))
+
+(defun probe-terminal-index-row (table index layout slot value)
+  "Use the normal leased index cursor without building a portal iterator.
+Only a singleton TID can finish here. Leave ambiguous versions to the
+streaming scan so it retains responsibility for multi-row visibility."
+  (let* ((node (pg-index-relfilenode index))
+         (lease (borrow-select-index-lease node))
+         (key (and lease (funcall (index-rescan-layout-key-reader layout) value))))
+    (when key
+      (let ((cursor (open-select-index-cursor-unlocked node key lease))
+            (tid (cons nil nil)))
+        (declare (dynamic-extent tid))
+        (unless (btree-cursor-next-tid cursor tid)
+          (return-from probe-terminal-index-row (values nil t)))
+        (let ((block (car tid)) (offnum (cdr tid)))
+          (unless (btree-cursor-next-tid cursor tid)
+            (values (read-terminal-index-tid table layout slot block offnum) t)))))))
+
 (defun bind-terminal-index-rescan (plan relations)
   "Bind invariant key and projection metadata for a prepared point lookup.
 As in ExecReScanIndexScan, fetch the current parameter for every probe.
@@ -3947,6 +3986,9 @@ Require the same admitted path and column layout before using the reader."
         (let* ((relation (first relations))
                (table (getf relation :table))
                (columns (pg-class-columns table))
+               (index (select-scan-path-index path))
+               (singleton (and slot (pg-index-unique-p index)
+                               (not (pg-column-dropped-p (aref columns slot)))))
                (number (second parameter))
                (types (list index-type)))
           (when (or (getf relation :join-order-base) (getf relation :row-source))
@@ -3956,7 +3998,7 @@ Require the same admitted path and column layout before using the reader."
                          :reader (make-canonical-heap-row-reader columns nil)
                          :presence (vector (ensure-select-source-identity relation))
                          :placement (bind-slot-projection (second root) :retain-input-p (null slot)))))
-            (lambda (registered current-slot)
+            (lambda (registered current-slot &optional probe-p)
               (when (and *iterator-index-scan-domain-p* (eql current-slot slot)
                          (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
                          (not *query-sort-project*)
@@ -3965,13 +4007,14 @@ Require the same admitted path and column layout before using the reader."
                          (eq (getf (first registered) :table) table)
                          (eq (pg-class-columns table) columns)
                          (eq (getf (first registered) :path) path))
-                ;; The streaming reader consumes this portal's checked value
-                ;; on first pull. A parameter needs no lateral environment.
+                ;; Read the current portal's key for both direct and streaming probes.
                 (let ((key (query-parameter-slot number *query-parameter-values*)))
                   (when (index-key-value-fits-p key type index-type)
-                    (make-select-index-scan-iterator
-                     table path *current-snapshot* (first registered) registered
-                     key nil *select-toast-demand* nil (when slot (make-array (length columns))) slot layout)))))))))))
+                    (if probe-p
+                        (when singleton (probe-terminal-index-row table index layout slot key))
+                        (make-select-index-scan-iterator
+                         table path *current-snapshot* (first registered) registered
+                         key nil *select-toast-demand* nil (when slot (make-array (length columns))) slot layout))))))))))))
 
 (defun index-scan-residual-filter (qual child relations)
   "Return the filter remaining after exact index equalities are enforced.
