@@ -11,7 +11,8 @@
 (let ((*compile-verbose* nil)
       (*load-verbose* nil)
       (*standard-output* *error-output*)
-      (saved-image (uiop:getenv "PG_LISP_CORE")))
+      (saved-image (uiop:getenv "PG_LISP_CORE"))
+      (loaded-p nil))
   ;; Bound transient allocations while loading. PG:MAIN also sets the
   ;; server ceiling for callers that bypass this launcher.
   (setf (sb-ext:bytes-consed-between-gcs)
@@ -19,7 +20,12 @@
   (dolist (system '("pg" "pg-swank"))
     (unless (and saved-image (plusp (length saved-image))
                  (asdf:component-loaded-p system))
-      (asdf:load-system system))))
+      (asdf:load-system system)
+      (setf loaded-p t)))
+  ;; Reclaim temporary loader objects before accepting queries. A saved
+  ;; image with both systems preloaded has no such work to collect.
+  (when loaded-p
+    (sb-ext:gc)))
 
 (handler-case
     (pg:main)

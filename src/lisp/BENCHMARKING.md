@@ -68,6 +68,34 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 loader collection
+
+The [second v1 run](performance-v1-loader.csv) used the same manifest,
+CPU and binaries as the baseline. All 161 jobs finished in 1,077 seconds.
+CPU passed 128/167 phases and 1,164/1,285 observations at 3×, up from
+112 and 1,120. At 2× it passed 75 phases and 475 observations. All 29
+diagnostics passed. RSS growth passed every pair at 2×, worst 1.439×.
+Independent maxima for ready / absolute peak / growth were
+14.5 / 109.1 / 94.9 MiB for C and 155.4 / 226.9 / 71.7 MiB for Lisp.
+Raw results are in the local archive `../pg-ha-artifacts/pg-p10.OaXlfs`.
+
+P10 rose from 44 to 66/66 phases and 136 to 198/198 observations.
+The worst ratio was 2.39×. The int8 cascade peaked at 1.58×.
+Collecting the nursery after loading shifts work into startup. In separate
+alternating fresh launches of float8, int4, varchar127, date_reverse and
+timestamp_fractional, measured statements spent 103 ms total in GC before
+and zero after across ten launches each. Allocations were 51.8 and 52.0 MB.
+Median launch times of 1.154 and 1.151 seconds are indistinguishable with
+50 ms polling. This measures early query latency, with no demonstrated
+reduction in total process work. Fully preloaded images skip the collection.
+
+P08 fell from 33 to 22/41. Thirteen point phases lost passes and two
+gained them. C median CPU fell for all thirteen losses and Lisp median CPU
+fell for nine. P05 fell to 13/24 as nested_cross reached 3.01×. P11 rose
+to 19/28, losing ordered int4 join and ordered UUID bounded at the tail.
+P07 and P09 retained every pass. All 39 misses count, including 15 with
+passing medians.
+
 ## December 18, 2026 baseline
 
 The [complete phase table](performance-v1.csv) records the first v1 run.
