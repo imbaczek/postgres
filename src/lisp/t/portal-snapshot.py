@@ -441,31 +441,45 @@ def check_simple_scan(server, reader, writer):
     query = "SELECT v FROM literal_probe WHERE k = "
     server.control("""
         (defparameter *probe-plans* nil)
-        (defparameter *probe-admit* (symbol-function 'call-with-admitted-select-plan))
-        (setf (symbol-function 'call-with-admitted-select-plan)
-              (lambda (plan function)
-                (push plan *probe-plans*)
-                (funcall *probe-admit* plan function)))""")
+        (defparameter *probe-keys* nil)
+        (defparameter *probe-prepare* (symbol-function 'prepare-simple-scan-result))
+        (defparameter *probe-row* (symbol-function 'probe-terminal-index-row))
+        (setf (symbol-function 'prepare-simple-scan-result)
+              (lambda (&rest args)
+                (multiple-value-bind (plan targets columns simple admitted) (apply *probe-prepare* args)
+                  (push plan *probe-plans*)
+                  (values plan targets columns simple admitted)))
+              (symbol-function 'probe-terminal-index-row)
+              (lambda (table index layout slot value)
+                (push value *probe-keys*)
+                (funcall *probe-row* table index layout slot value)))""")
     try:
         assert reader.query(query + "'1'") == [["12"]]
         assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'700'") == []
         server.control("""
             (assert (= 3 (length *probe-plans*)))
+            (assert (equal *probe-keys* '(700 2)))
             (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
         assert reader.observe(query + "'2147483648'") == ("error", "22003")
         assert reader.query(query + "2147483648") == []
         writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
+        assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'1'") == [["90"]]
+        assert reader.query("SELECT v, k, v FROM literal_probe WHERE k = '1'") == [["90", "1", "90"]]
+        assert reader.query("SELECT v, k, v FROM literal_probe WHERE k = '2'") == [["13", "2", "13"]]
         assert reader.query("SELECT k FROM literal_probe WHERE k = '1'") == [["1"]]
         writer.query("DROP INDEX literal_key")
         writer.query("INSERT INTO literal_probe VALUES (1, 91)")
         assert sorted(reader.query(query + "'1'")) == [["90"], ["91"]]
     finally:
         server.control("""
-            (setf (symbol-function 'call-with-admitted-select-plan) *probe-admit*)
+            (setf (symbol-function 'prepare-simple-scan-result) *probe-prepare*
+                  (symbol-function 'probe-terminal-index-row) *probe-row*)
             (makunbound '*probe-plans*)
-            (makunbound '*probe-admit*)""")
+            (makunbound '*probe-keys*)
+            (makunbound '*probe-prepare*)
+            (makunbound '*probe-row*)""")
         writer.query("DROP TABLE literal_probe")
 
 

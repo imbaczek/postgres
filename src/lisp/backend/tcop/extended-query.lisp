@@ -315,7 +315,7 @@ The state survives transaction boundaries until terminal backend cleanup."
                 (getf ast :targets)))))
 
 (defvar *simple-scan-cache* nil
-  "One plan slot owned by the connection loop, never shared across backends.")
+  "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
   generation index plan columns (planner #'plan-prepared-select))
@@ -351,15 +351,16 @@ literal costing for competing, partial, expression and nonunique indexes."
 
 (defun prepare-simple-scan-result (ast prepared cache generation index)
   "Reuse the physical shape after fresh parse and analysis, before normal admission.
-Reader registration, scan reconciliation, snapshot and literal values remain
-local to each execution. No literal is installed in the reusable predicate."
+Return an admitted scan only for an exact match. Each execution registers
+fresh readers and owns its snapshot and literal. Clear both cache entries
+until admission succeeds."
   (let* ((qual (getf prepared :where))
          (argument (fourth qual))
-         (cached (car cache))
+         (cached (shiftf (car cache) nil))
+         (admitted (shiftf (cdr cache) nil))
          (plan (and cached (simple-scan-plan-plan cached)))
          (previous (and plan (query-plan-prepared plan))))
-    (setf (car cache) nil
-          (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
+    (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
           (vector (second argument))
           (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
           (vector (expr-type argument))
@@ -373,7 +374,7 @@ local to each execution. No literal is installed in the reusable predicate."
                (equal (getf previous :where) (getf prepared :where))
                (equal (getf previous :targets) (getf prepared :targets)))
       (return-from prepare-simple-scan-result
-        (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached)))
+        (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
     (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
       (values plan targets columns
               (make-simple-scan-plan :generation generation :index index
@@ -473,7 +474,7 @@ and other dependencies outside the cached scan."
          (eql (pg-index-relfilenode index) (second nodes))
          (select-toast-storage-current-p table (getf spec :registered-toast) (cddr nodes)))))
 
-(defun call-with-current-parameter-scan (cached function)
+(defun call-with-current-parameter-scan (cached function &optional simple-plan)
   "Invoke FUNCTION after checking dependencies and registering fresh readers.
 As in CheckCachedPlan, check validity on both sides of reader registration.
 The cached scan has one physical relation. FUNCTION must treat the shared
@@ -493,7 +494,12 @@ description as read-only because another portal may still be executing it."
                    (accept-relation-catalog-changes))
                  (and (eql generation *catalog-durable-generation*)
                       (parameter-scan-storage-current-p spec nodes)
-                      (prepared-routine-bindings-current-p *prepared-routine-bindings*))))
+                      ;; Fresh analysis has just resolved the simple statement's
+                      ;; names and compared table, index, predicate and projection.
+                      (if simple-plan
+                          (and (null *prepared-routine-bindings*)
+                               (eq plan (simple-scan-plan-plan simple-plan)))
+                          (prepared-routine-bindings-current-p *prepared-routine-bindings*)))))
       (with-registered-relation-access
           (registered xid :read) nodes
           (unless (and (eql generation *catalog-durable-generation*)
@@ -503,6 +509,14 @@ description as read-only because another portal may still be executing it."
         (values (funcall function plan (getf prepared :targets)
                          (extended-parameter-scan-columns cached) relations cached)
                 t)))))
+
+(defun capture-admitted-parameter-scan (plan relations generation columns formats)
+  "Keep the validated access path and its storage identities for the next admission."
+  (make-extended-parameter-scan
+   :plan plan :bindings *prepared-routine-bindings*
+   :relations relations :nodes (parameter-scan-reader-nodes (first relations))
+   :generation generation :columns columns :formats formats
+   :terminal-rescan (bind-terminal-index-rescan plan relations)))
 
 (defun call-with-extended-select-plan (statement execution bind-p function &optional simple-cache)
   "Call FUNCTION with plan, targets, columns and registered relations.
@@ -527,22 +541,28 @@ portal columns and formats. Keep the first successful binding read-only."
     ;; the generation observed after planning or snapshot acquisition.
     (with-query-execution-owner ((extended-select-execution-owner execution))
       (let ((generation *catalog-durable-generation*))
-        (multiple-value-bind (plan targets columns simple-plan)
+        (multiple-value-bind (plan targets columns simple-plan admitted)
             (prepare-observed-select-result ast execution simple-cache generation)
+          ;; A freshly analyzed literal can reuse the same admission checks
+          ;; as Bind. The connection cache is empty until registration succeeds.
+          (when admitted
+            (multiple-value-bind (result reused-p)
+                (call-with-current-parameter-scan admitted function simple-plan)
+              (when reused-p
+                (setf (car simple-cache) simple-plan (cdr simple-cache) admitted)
+                (return-from call-with-extended-select-plan result))))
           (call-with-admitted-select-plan
            plan (lambda (relations)
                   (multiple-value-bind (bound-columns formats) (funcall function plan targets columns relations)
                     ;; Admission may downgrade an index scan. Never publish that plan.
                     (when (and simple-plan (eql generation *catalog-durable-generation*)
                                (eq (simple-scan-plan-index simple-plan) (select-reader-index (first relations))))
-                      (setf (car simple-cache) simple-plan))
+                      (setf (cdr simple-cache)
+                            (capture-admitted-parameter-scan plan relations generation bound-columns formats)
+                            (car simple-cache) simple-plan))
                     (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
                       (setf (extended-statement-parameter-scan statement)
-                            (make-extended-parameter-scan
-                             :plan plan :bindings *prepared-routine-bindings*
-                             :relations relations :nodes (parameter-scan-reader-nodes (first relations))
-                             :generation generation :columns bound-columns :formats formats
-                             :terminal-rescan (bind-terminal-index-rescan plan relations))))
+                            (capture-admitted-parameter-scan plan relations generation bound-columns formats)))
                     bound-columns))))))))
 
 (defun extended-bind-scan-columns (statement columns codes cached)
@@ -725,7 +745,9 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
   "Try a fresh, unbounded wire probe before entering resumable execution."
   (let ((owner (extended-select-execution-owner execution)))
     (when (and (extended-select-execution-terminal-rescan execution)
-               (not (query-execution-owner-temp-owner owner))
+               ;; Simple queries already have a temp owner from analysis.
+               ;; Never restart a portal that has pulled a partial result.
+               (null (extended-select-execution-iterator execution))
                (eq (query-execution-owner-state owner) :open))
       (call-with-query-execution-owner-context
        owner

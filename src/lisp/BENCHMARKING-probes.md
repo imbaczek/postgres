@@ -2,6 +2,42 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Revalidating simple-query index readers
+
+Each simple query still parses, resolves names and coerces the new literal.
+When the unique index, table, analyzed predicate and projection match,
+the connection can reuse Bind's reader registration and validation code.
+Each execution acquires fresh readers and keeps its own snapshot. An
+unbounded single-column result can use the existing singleton probe.
+Multiple physical versions still require normal iterator visibility checks.
+
+The local archive `../pg-ha-artifacts/pg-simple-path.XRdJlz` contains the
+previous admission function, scripts and raw logs. In `gsab.log`, alternate
+the previous and current functions on one warmed server per key type for
+three paired 3,000-read batches each of hits and misses. Each phase uses
+the median of the three within-pair CPU reductions. This limits the effect
+of large timing swings in the integer batches. Allocation columns give
+median decimal MB per batch before and after the change.
+
+| Key | Hit CPU saved | Miss CPU saved | Hit MB | Miss MB |
+|---|---:|---:|---:|---:|
+| int4 | 13.9% | 16.0% | 36.73 → 30.46 | 36.01 → 30.24 |
+| int8 | 6.0% | 5.2% | 37.22 → 30.93 | 36.44 → 30.67 |
+| UUID | 12.8% | 10.7% | 37.44 → 31.18 | 36.55 → 30.86 |
+| text | 7.9% | 9.5% | 39.24 → 32.82 | 38.73 → 32.57 |
+| varchar(127) | 8.2% | 9.0% | 37.77 → 31.76 | 37.26 → 31.57 |
+
+CPU improved in 28/30 pairs. One int8 miss and one varchar hit took longer.
+
+Separate comparisons against C used the frozen 50,000-row point fixture
+with three samples per phase (`gspairs.log`). All 30 simple-query pairs
+met 3× CPU, peaking at 2.775× on text hits. UUID hit and miss medians
+were 2.381× and 2.259×. The prepared int8, pipelined UUID and multibyte
+varchar controls passed 17/18 at 3×. One pipelined UUID hit took 3.095×.
+Across the 48 pairs only one met 2× CPU. All 48 met 2× RSS growth above
+ready, peaking at 1.300×. Absolute peaks reached 199.03 MiB for Lisp and
+48.30 MiB for C. These targeted comparisons leave Suite v1 unchanged.
+
 ## Random varchar primary-key reads
 
 Run `python3 src/lisp/t/varchar-point-read.py --reference-bin /path/to/pg/bin`

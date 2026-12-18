@@ -123,7 +123,7 @@ def check_rebound_scan(connection, server):
                                   + wire.frame(b"H", b""))
         connection.through(b"2")
     if server:
-        fixture.assert_shared_plan(server)
+        fixture.assert_shared_plan(server, "earlier", "later", same_description=True, require_rescan=True)
     connection.close_portal("earlier")
     connection.truncate_error()
     connection.query("ROLLBACK")
