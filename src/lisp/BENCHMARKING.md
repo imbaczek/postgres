@@ -69,9 +69,51 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## December 19, 2026 Suite v1 qualification
+
+The [current phase table](performance-v1-current.csv) covers `0c67efd907a`.
+One run on CPU 6 passed all 161 jobs in 1,054 seconds of job time. The
+local archive `../pg-ha-artifacts/pg-dml-suite.uQqad9` includes the frozen
+manifest, raw logs, statuses and independent counts. Regeneration reproduced
+the JSON and CSV byte for byte. All 29 diagnostics passed. Those jobs
+do not establish paired CPU or RSS ratios for P01–P04, P06 or extra P05 cases.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 167/167 | 1,285/1,285 | 167/167 | 1,285/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 101/167 | 1,019/1,285 | 167/167 | 1,285/1,285 | 101/167 | 1,019/1,285 |
+
+Every group passed every 3× pair. At 2× the CPU phase counts were P05
+14/24, P07 5/5, P08 8/41, P09 3/3, P10 60/66 and P11 11/28.
+CPU medians passed 2× in 120 phases, up from 114 at `18731a9657e`
+and 68 at baseline. The largest CPU ratio was 2.915× for a parameterized
+index join (median 2.169×). The highest CPU median was 2.759× for UUID
+pipeline hits. RSS growth peaked at 1.462× for a text127 miss, measured
+from each server's ready RSS. Absolute peaks during interval spill
+were 229.18 MiB Lisp and 109.26 MiB C.
+
+Against the index and wire run, P01 indexed UPDATE median allocation fell
+from 23.94 to 2.66 MB, elapsed time from 25.77 to 5.97 ms and RSS growth
+from 23,744 to 2,688 KiB. P01 point reads slowed from 49.98 to 57.48 ms
+with unchanged allocation of 2,190,672 bytes. Across the 38 P08 point
+phases the median change in Lisp CPU was −2.51% and elapsed time was
+−2.85%. Three phases increased CPU by over 10%, led by full hits at
++11.30%. All 114 point pairs passed. Track the diagnostic separately.
+
+All 45 P05 Lisp plans, 118 P06 reference records and nine P06 execution
+node sequences matched the prior run. The C mixed scan retained its
+sequential scan and filter with a changed row estimate. Separately,
+[moving window diagnostics](BENCHMARKING-joins.md#window-replay-ownership)
+still showed AVG medians of 3.25–3.61× C.
+
+Four report tests, portal snapshots, spill crash recovery, shutdown and
+streaming shutdown passed. The first physical replay attempt lost
+`wal-core.hot.fasl` during standby startup in a shared compilation cache.
+The same replay test passed on retry. Both attempts are archived.
+
 ## December 18, 2026 index and wire qualification
 
-The [current phase table](performance-v1-current.csv) covers `18731a9657e`.
+The [index and wire phase table](performance-v1-admission.csv) covers `18731a9657e`.
 All 161 jobs finished on CPU 6 in 1,061 seconds of job time. All 29
 diagnostics passed. The local archive `../pg-ha-artifacts/pg-admission-suite.WDPswl`
 contains the frozen manifest, raw logs, statuses and an independent count
@@ -118,7 +160,7 @@ median change was −1.92%, ranging from −12.97% for prepared UUID
 misses to +9.24% for prepared varchar(127) misses. The int4 pipeline
 miss changed by +0.33%. The widespread increases above 10% did not
 recur. One ABBA block per case leaves smaller changes uncertain.
-The [Suite v1 score](performance-v1-current.csv) excludes this diagnostic.
+The [Suite v1 score](performance-v1-admission.csv) excludes this diagnostic.
 The local archive `../pg-ha-artifacts/pg-prepared-ab.bFIe47` holds
 the commands, raw measurements and per-server medians.
 

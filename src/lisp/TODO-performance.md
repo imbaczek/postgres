@@ -18,6 +18,12 @@ at `18731a9657e` passed 164/167 CPU phases, 1,282/1,285 observations and
 P08 int8 pipeline misses, P11 int8 views and P11 nested UUID views each
 exceeded 3× once. None repeated from the previous qualification.
 
+The [December 19 qualification](BENCHMARKING.md#december-19-2026-suite-v1-qualification)
+at `0c67efd907a` passed 167/167 phases and 1,285/1,285 pairs at 3× for
+both metrics. At 2× all RSS growth pairs and 1,019 CPU pairs passed,
+covering 101 complete phases. All 29 diagnostics passed. Keep separate
+paired checks for workloads outside the scored groups, especially moving AVG.
+
 ## Shared page cache for pg-lisp workers
 
 SQL workers run as SBCL threads in one process and can share immutable page
@@ -131,8 +137,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   the supported comparisons. Window costs still need data-dependent
   lookups, RANGE offset lookups, function calls, casts, subplans,
   non-invertible moving frame replay and spill I/O.
-- [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
-  growth. Keep tracking absolute peaks separately. All 18 additional
+- [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
+  ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
+  Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
   met both limits after the iterator changes.
 - [x] Reduce P10 memory growth across repeated connections. The
@@ -148,11 +155,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed 198/198 CPU medians and 66/66 growth comparisons. Float4
   and nullable composite plain insert medians peaked at 2.277× and
   1.667× respectively.
-- [ ] Reduce individual P10 CPU spikes. Across the three new sweeps
+- [ ] Monitor individual P10 CPU spikes in longer connection sweeps.
+  Suite v1 passed 198/198 CPU pairs at 3×. Across three earlier sweeps
   81/1,782 samples exceeded 3×. All eight misses in a separate
   six-case instrumented repeat coincided with GC.
 - [x] Confirm P07 autocommit consistently meets the Suite v1 CPU target.
-  The last two qualifications passed all six pairs at 2×, peaking at 1.705×.
+  The last three qualifications passed all nine pairs at 2×, peaking at 1.705×.
   The latest [regression checks](BENCHMARKING-portals.md#regression-checks-with-a-32-mib-interval)
   passed 29 of 30 CPU pairs and all RSS comparisons. One autocommit
   pair reached 3.008×. With
@@ -179,11 +187,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The latest RAM disk check passed all 15 catalog pairs at 2×,
   with autocommit CPU reaching 1.797×.
 - [x] Meet the P07 2× CPU stretch goal across Suite v1 catalog workloads.
-  All 30 pairs passed across the [previous](performance-v1-joins.csv)
-  and [current](performance-v1-current.csv) qualifications.
+  All 45 pairs passed across the [join](performance-v1-joins.csv),
+  [index and wire](performance-v1-admission.csv) and
+  [current](performance-v1-current.csv) qualifications.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
+  All 868 Suite v1 pairs passed at 3× in the December 19 qualification.
   Investigate repeatable regressions across matched runs. Across three
   [paired sweeps](BENCHMARKING-storage.md#bounded-sort-and-ascii-validation),
   83 of 84 CPU comparisons passed. One nested varchar count reached
