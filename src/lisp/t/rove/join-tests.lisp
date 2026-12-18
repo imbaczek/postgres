@@ -974,6 +974,29 @@
                                           (rove:ok (equalp #(42) (sql-iterator-next reader)))))
                                    (close-query-replay-store store)))))))
 
+(cl-spec:defproperty slot-projection-borrowed-and-owned-results
+    ((a (range integer 1 4)) (b (range integer 1 4)))
+  (:about bind-slot-projection)
+  (:trials (:normal 64))
+  (let* ((targets (mapcar (lambda (n) (list :expr (list :col n))) (list a b a)))
+         (destination (make-array 3))
+         (borrow (bind-slot-projection targets :destination destination))
+         (own (bind-slot-projection targets :retain-input-p t))
+         (row (vector 1 "two" +null+ 4))
+         (next (vector +null+ 3 2 1))
+         (saved (funcall own row nil))
+         (expected (make-select-result-row row nil targets)))
+    (and (eq (cdr saved) row)
+         (eq destination (funcall borrow row nil))
+         (equalp destination (car expected))
+         (eq destination (funcall borrow next nil))
+         (equalp destination (car (make-select-result-row next nil targets)))
+         (equalp (funcall own next nil) (make-select-result-row next nil targets))
+         (equalp saved expected))))
+
+(rove:deftest slot-projection-respects-destination-lifetime
+    (unit-check-property 'slot-projection-borrowed-and-owned-results))
+
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)
              ;; A heap scan can overwrite its slot on every pull, including EOF.

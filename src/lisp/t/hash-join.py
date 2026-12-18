@@ -787,10 +787,17 @@ def verify_cross_type_keys(connection, reference):
                 node, _ = hash_join_metrics(connection, query)
                 assert (node["Native Hash Spill Batches"] > 0) == (memory == "64kB"), node
                 assert sorted(connection.query(query), key=repr) == sorted(reference.query(query), key=repr)
+            # Direct wire projection reorders and repeats slots, including
+            # NULL-extended fields. Keep the root free of Sort and Aggregate.
+            rows = ("SELECT r.k, l.id, r.id, l.k, r.k FROM diff_left l "
+                    "FULL JOIN diff_right r ON r.k = l.k AND l.id = r.id")
+            node, _ = hash_join_metrics(connection, rows)
+            assert (node["Native Hash Spill Batches"] > 0) == (memory == "64kB"), node
+            assert sorted(connection.query(rows), key=repr) == sorted(reference.query(rows), key=repr)
         for peer in (connection, reference):
             peer.query("DROP TABLE diff_left, diff_right")
             peer.query("RESET work_mem")
-    print("12 cross-type join cases matched PostgreSQL C", flush=True)
+    print("12 grouped and 6 projected cross-type join cases matched PostgreSQL C", flush=True)
 
     for peer in (connection, reference):
         peer.query("CREATE TABLE merge_widths (k bigint, v int)")

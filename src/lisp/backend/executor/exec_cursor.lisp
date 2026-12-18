@@ -2311,6 +2311,7 @@ use the ordinary iterator because they may retain input rows."
                          (make-project-set-projection-iterator
                           (make-physical-plan-iterator (third set-projection) relations)
                           set-projection (second node) :projected-only-p t))
+                        ((and terminal-wire-p (make-terminal-hash-project-iterator node relations)))
                         (t (make-physical-plan-iterator node relations)))))
       ;; The caller owns this fresh root. Wrap only its pull function so
       ;; close and release stay on the same registered iterator.
@@ -2588,16 +2589,34 @@ Require the same plain column, type and outer value throughout the plan."
                (eq (expr-type outer) (expr-type key)))
       (make-select-scan-path :kind :index-scan :index index :qual qual :parameter-expr key))))
 
-(defun bind-slot-projection (targets &key retain-input-p)
-  "Project bare columns into an owned result vector. RETAIN-INPUT-P
-requests the (values . environment) pair consumed by a general Project caller."
+(defun bind-slot-projection (targets &key retain-input-p destination)
+  "Project bare columns into DESTINATION or a fresh result vector. RETAIN-INPUT-P
+requests the (values . environment) pair consumed by a general Project caller.
+When supplied, DESTINATION is borrowed until the next call, even in a pair."
   (let ((slots (map 'vector (lambda (target) (1- (second (getf target :expr)))) targets)))
     (lambda (row origins)
       (declare (ignore origins))
-      (let ((result (make-array (length slots))))
+      (let ((result (or destination (make-array (length slots)))))
         (dotimes (i (length slots))
           (setf (svref result i) (aref row (svref slots i))))
         (values (if retain-input-p (cons result row) result) nil)))))
+
+(defun make-terminal-hash-project-iterator (node relations)
+  "Borrow both Join and Project slots until the wire encoder's next pull.
+Only bare columns can bypass expression evaluation. A wire batch consumes
+the values immediately and never needs the source environment for ordering."
+  (when (and (eq (first node) :project) (eq (first (third node)) :hash-join)
+             (not (fourth node)) (not *query-sort-project*)
+             (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
+             (every (lambda (target) (eq (first (getf target :expr)) :col)) (second node)))
+    (let* ((values (make-array (length (second node))))
+           (output (cons values nil))
+           (project (bind-slot-projection (second node) :destination values)))
+      (make-mapping-sql-iterator
+       (make-physical-hash-join-iterator (third node) relations t)
+       (lambda (row)
+         (funcall project row nil)
+         (values output t nil))))))
 
 (defun bind-join-index-key (table path key)
   "Bind the column admitted by JOIN-MEMO-KEY-OFFSET, as ExecIndexBuildScanKeys

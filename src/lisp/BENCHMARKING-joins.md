@@ -2,6 +2,37 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Hash join output for wire batches
+
+For a direct projection of bare columns over a hash join, bind the source
+slots once and reuse the projection vector until the next pull. The join
+can also reuse its output when its residual predicate permits it. Only a
+fresh unbounded wire batch without a row receiver can use this path.
+Suspended portals, expression evaluation, origin capture, instrumentation
+and sorting retain their ordinary ownership rules.
+
+The local archive `../pg-ha-artifacts/pg-row-joins.7HGNKM` contains the
+profile, paired scripts and logs. In one server per fixture, disable the
+terminal helper or use it in ABBA order four times. Each timing averages
+eight checked batches for `int8_rows` or 24 for each aggregate control.
+The table gives medians of eight timings per mode.
+
+| P05 case | CPU ms before / after | Allocated bytes before / after |
+|---|---:|---:|
+| int8_rows | 7.583 / 5.853 | 1,698,552 / 370,010 |
+| int4_projection | 2.747 / 2.774 | 265,784 / 265,915 |
+| wide_left | 19.444 / 19.361 | 20,647,018 / 20,645,634 |
+
+CPU fell 23% and allocation fell 78% for returned rows. The aggregate
+controls stayed within 1%. In separate paired checks against C,
+`int8_rows` measured 2.239×, 2.327× and 2.310× CPU and 0.080× RSS growth.
+The other eight cases were int4_projection, both integer residuals,
+mixed_scan, wide_left, text_join, parameterized_index and lateral_index.
+Across the nine cases 26/27 CPU pairs met 3×. The first parameterized
+index batch reached 3.123×. All 27 ready-relative RSS pairs met 2×,
+with a 1.431× maximum. Absolute peaks reached 168.33 MiB for Lisp and
+26.14 MiB for C. These targeted checks leave Suite v1 unchanged.
+
 ## Cross-type hash keys
 
 PostgreSQL's hashint8 deliberately agrees with hashint4 and hashint2 for
