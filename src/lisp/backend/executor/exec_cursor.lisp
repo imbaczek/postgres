@@ -839,12 +839,18 @@ borrowed group lease can donate storage. Detached scans retain their spool."
         (unless present-p (return (values nil nil)))
         (reset-select-index-tid-chunk-reader chunk-reader row)))))
 
+(defun select-index-probe-has-replay-p (state)
+  "Replay resources require a full close before the join can publish a result."
+  (declare (type select-index-tid-state state))
+  (with-slots (scan buffered store) state
+    (or buffered store (and scan (select-index-scan-spool scan)))))
+
 (defun release-select-index-tid-state (state)
   "Drop the outer row and any unread cursor or replay data even on early LIMIT.
 A join can keep the reopener alive through many subsequent memo hits."
   (declare (type select-index-tid-state state))
-  (with-slots (environment scan buffered store reader chunk-reader phase) state
-    (when (or buffered store (and scan (select-index-scan-spool scan)))
+  (with-slots (environment buffered store reader chunk-reader phase) state
+    (when (select-index-probe-has-replay-p state)
       (setf phase :retired buffered nil store nil reader nil chunk-reader nil))
     (unregister-select-index-probe state)
     (setf environment nil)))
@@ -902,25 +908,41 @@ owns its LIMIT counter, cursor, visibility state and page handle."
   key-reader presence placement reader limit)
 
 (defun make-index-probe-reopener (iterator state snapshot demand reset-heap)
-  "Reuse private callbacks and scratch only after the join closed its last probe.
-A fresh SQL iterator keeps registry ownership and stale handles independent.
-Buffered or detached scans own replay resources. Let their closed state die
-and let the caller build a new scan after a park or a context change."
+  "Reset an idle join-owned scan in place, like ExecReScanIndexScan.
+After an explicit close, allocate a new handle so stale callers cannot
+pull or close the next scan. Detached and buffered probes retire on close."
   (declare (type select-index-tid-state state))
-  (let ((next (sql-iterator-next-function iterator))
+  (let ((idle-p nil)
+        (next (sql-iterator-next-function iterator))
         (close (sql-iterator-close-function iterator))
         (release (sql-iterator-release-function iterator)))
-    (lambda (outer)
-      (with-slots (environment phase pull-tid) state
-        (when (and *iterator-index-scan-domain-p*
-                   (eq snapshot *current-snapshot*) (eq demand *select-toast-demand*)
-                   (null (sql-iterator-release-function iterator))
-                   (not (eq phase :retired)))
-          (setf phase :pending environment outer
-                pull-tid #'select-index-cursor-next-tid
-                iterator (make-sql-iterator next close release))
-          (funcall reset-heap iterator)
-          iterator)))))
+    (values
+     (lambda (outer)
+       (with-slots (environment phase pull-tid) state
+         (cond
+           ((and *iterator-index-scan-domain-p*
+                 (eq snapshot *current-snapshot*) (eq demand *select-toast-demand*)
+                 (not (eq phase :retired))
+                 (or (null (sql-iterator-release-function iterator))
+                     (and idle-p (eq *sql-open-iterators* (sql-iterator-registry iterator)))))
+            (unless (sql-iterator-release-function iterator)
+              (setf iterator (make-sql-iterator next close release)))
+            (setf idle-p nil phase :pending environment outer
+                  pull-tid #'select-index-cursor-next-tid)
+            (funcall reset-heap iterator)
+            iterator)
+           (idle-p
+            (close-sql-iterator iterator)
+            nil))))
+     (lambda (current)
+       ;; Only a private streaming probe can end with release alone.
+       ;; A detached or buffered scan also needs its replay close callback.
+       (sb-sys:without-interrupts
+         (when (and (eq current iterator) (not idle-p)
+                    (sql-iterator-release-function iterator)
+                    (not (select-index-probe-has-replay-p state)))
+           (funcall release)
+           (setf idle-p t)))))))
 
 (defun make-index-heap-rescan-reader (state node snapshot)
   "Keep one private heap image across repeated probes of a registered
@@ -989,7 +1011,9 @@ ROW-DESTINATION can be reused by a consumer that copies out its values before th
 ONLY-SLOT limits generic decoding when no remaining predicate needs other columns.
 The canonical reader may still decode the full row.
 The scan owns its TID iterator and extends its protected release with page
-cleanup. A bound join can reopen a probe with its own scratch row and page."
+cleanup. For streaming joins return the reopener and an optional function
+to finish one private probe without closing the iterator. If it returns NIL,
+the caller must close the iterator before reopening."
   (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment)
     (when (and state rescan)
       (setf (select-index-tid-state-key-reader state) (index-rescan-layout-key-reader rescan)))
@@ -1087,13 +1111,14 @@ cleanup. A bound join can reopen a probe with its own scratch row and page."
                   (when (plusp remaining)
                     (decf remaining)
                     (funcall pull))))))
-      (values tids
-              (when reopen-state
-                (make-index-probe-reopener
-                 tids state snapshot demand
-                 (lambda (new)
-                   (setf tids new
-                         remaining (index-rescan-layout-limit rescan)))))))))
+      (multiple-value-bind (reopen finish)
+          (when reopen-state
+            (make-index-probe-reopener
+             tids state snapshot demand
+             (lambda (new)
+               (setf tids new
+                     remaining (index-rescan-layout-limit rescan)))))
+        (values tids reopen finish)))))
 
 (defun single-int4-scan-layout-p (columns)
   (and (= (length columns) 1)
@@ -1939,7 +1964,10 @@ replay spool we need keyed lookups and never spill speculative results."
         (when memo-offset (make-join-memo-probe memo-offset index-kind))
       (let ((left-join-p (eq (getf join :type) :left))
             (borrow-p (eq mode :read-only))
-            (cached nil) (rows nil) (right nil)
+            ;; The factory's optional second value ends a private probe.
+            ;; On success RIGHT remains registered across memo hits until
+            ;; the next rescan or the parent join's final close.
+            (cached nil) (rows nil) (right nil) (finish-probe nil)
             (current-left nil) (left-origins nil) (left-presence nil) (left-present nil) (matched nil)
             (null-right (make-array (getf join :right-width) :initial-element +null+)))
         (make-sql-iterator
@@ -1955,7 +1983,8 @@ replay spool we need keyed lookups and never spill speculative results."
                      cached (and probe (funcall probe current-left))
                      rows (and cached (join-memo-entry-rows cached)))
                (unless cached
-                 (setf right (funcall right-factory current-left left-origins left-presence))))
+                 (multiple-value-setq (right finish-probe)
+                   (funcall right-factory current-left left-origins left-presence))))
              (multiple-value-bind (row present right-origins toast right-presence)
                  (if cached
                      (progn
@@ -1985,9 +2014,11 @@ replay spool we need keyed lookups and never spill speculative results."
                             (incf (plan-node-metadata-filtered-row-count metadata)))))
                    (progn
                      (unless cached
-                       (close-sql-iterator right)
+                       (unless (and finish-probe (funcall finish-probe right))
+                         (close-sql-iterator right)
+                         (setf right nil))
                        (when complete (funcall complete)))
-                     (setf right nil left-present nil)
+                     (setf left-present nil)
                      (when (and (not matched) left-join-p)
                        (return (funcall extend current-left left-origins left-presence null-right nil))))))))
          (lambda ()
@@ -2636,7 +2667,7 @@ The reader owns one page or less of key scratch until its next call."
 (defun bind-join-index-rescan (inner scan key relations)
   "Bind invariant lookup and projection metadata once, as in ExecReScanIndexScan.
 Only use this for admitted single-parameter joins. The parent holds the outer
-row until the inner iterator closes. Each pull still uses the normal TID,
+row until the inner probe ends. Each pull still uses the normal TID,
 visibility, parking and cleanup paths. Instrumented plans need every node."
   (when (or *query-plan-instrumentation-p* *query-sort-project*
             (wire-text-slots-for-scan scan))
@@ -2653,31 +2684,32 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                (or (not lateral)
                    (and (getf lateral :lateral-dependent) (not (getf lateral :ordinality))
                         (or (null limit) (<= 0 limit +int8-max+)))))
-      (let* ((reopen nil)
-             (columns (pg-class-columns table))
-             (template
-               (make-index-rescan-layout
-                :reader (make-canonical-heap-row-reader columns nil)
-                :presence (vector (ensure-select-source-identity (or lateral relation)))
-                :placement (when lateral (bind-slot-projection (second project)))
-                :limit limit)))
+      (let* ((reopen nil) (finish nil)
+                          (columns (pg-class-columns table))
+                          (template
+                            (make-index-rescan-layout
+                             :reader (make-canonical-heap-row-reader columns nil)
+                             :presence (vector (ensure-select-source-identity (or lateral relation)))
+                             :placement (when lateral (bind-slot-projection (second project)))
+                             :limit limit)))
         (lambda (environment origins outer-presence)
           (declare (ignore origins outer-presence))
-          (or (and reopen (funcall reopen environment))
-              ;; Buffered probes never use a key reader. Each fresh streaming
-              ;; scan owns its key until close, even if another scan is open.
-              (let ((layout template))
-                (when *iterator-index-scan-domain-p*
-                  (setf layout (copy-index-rescan-layout template)
-                        (index-rescan-layout-key-reader layout) (bind-join-index-key table probe key)))
-                (multiple-value-bind (iterator restart)
-                    (make-select-index-scan-iterator
-                     table probe *current-snapshot* relation relations environment
-                     nil *select-toast-demand* nil
-                     ;; Both join assembly and memo admission copy their input.
-                     (make-array (length columns)) nil layout t)
-                  (setf reopen restart)
-                  iterator))))))))
+          (let ((existing (and reopen (funcall reopen environment))))
+            (if existing (values existing finish)
+                ;; Buffered probes never use a key reader. Each fresh streaming
+                ;; scan owns its key until close, even if another scan is open.
+                (let ((layout template))
+                  (when *iterator-index-scan-domain-p*
+                    (setf layout (copy-index-rescan-layout template)
+                          (index-rescan-layout-key-reader layout) (bind-join-index-key table probe key)))
+                  (multiple-value-bind (iterator restart end-probe)
+                      (make-select-index-scan-iterator
+                       table probe *current-snapshot* relation relations environment
+                       nil *select-toast-demand* nil
+                       ;; Both join assembly and memo admission copy their input.
+                       (make-array (length columns)) nil layout t)
+                    (setf reopen restart finish end-probe)
+                    (values iterator finish))))))))))
 
 (defun make-physical-join-iterator (node relations &optional count-only-p reuse-row-p borrow-text-p)
   ;; Capture fresh outer parameters on a miss (cf. ExecReScanIndexScan).
@@ -2714,7 +2746,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                                                   presence))
                         (*from-item-prefix* (when (getf join :from-item-boundary)
                                               (list environment origins presence))))
-                   (make-physical-plan-iterator (fourth node) relations))))
+                   (values (make-physical-plan-iterator (fourth node) relations)))))
            metadata offset index-kind reuse-row-p))
         (let* ((join (second node))
                (left-node (third node))

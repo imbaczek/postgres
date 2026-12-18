@@ -2,6 +2,41 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Private index rescans in nested loops
+
+Like ExecReScanIndexScan, the join resets its private streaming scan for
+the next outer row. Release the previous probe's heap page, key and cursor
+before publishing a memo result. The idle SQL iterator stays registered
+until the join closes. Detached or buffered scans require full cleanup.
+An explicit close still forces a fresh handle so stale callers cannot
+affect the next probe.
+
+The local archive `../pg-ha-artifacts/pg-rescan-lifetime.GNGIDm` includes
+the previous factory, scripts, raw samples and summary. Compare the old
+factory closing each probe with the new factory on one live server per
+fixture. Use four ABBA rounds of 40 checked seven-query batches per timing.
+The final version keeps idle state in the callbacks so live reload can
+preserve the existing scan structure. Medians of the eight timings per
+mode in `grcompare.log` follow.
+
+| P05 case | CPU ms before / after | Allocated bytes before / after |
+|---|---:|---:|
+| parameterized_index | 5.613 / 5.261 | 898,562 / 628,715 |
+| lateral_index | 5.955 / 5.567 | 1,240,582 / 972,088 |
+
+Allocation fell 30% and 22% respectively. CPU medians fell 6.3% and 6.5%.
+For each workload all eight reuse timings were faster than the fastest
+control. A separate instrumented run recorded 2.19 ms and 2.42 ms of
+GC CPU in the first batches.
+
+The same nine cases as the wire batch check below ran against C
+(`grpairs.log`). Parameterized index CPU ratios were 1.970×, 2.749×
+and 2.356×. Lateral index ratios were 2.297×, 1.675× and 1.802×.
+All 27 CPU pairs met 3× and all 27 ready-relative RSS pairs met 2×,
+with a 1.430× maximum growth ratio. Absolute peaks reached 168.23 MiB
+for Lisp and 26.13 MiB for C. This targeted comparison leaves the
+frozen Suite v1 report unchanged.
+
 ## Hash join output for wire batches
 
 For a direct projection of bare columns over a hash join, bind the source
