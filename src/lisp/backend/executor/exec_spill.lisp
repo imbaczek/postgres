@@ -1587,12 +1587,12 @@ Adopt a simple compact address and normalize an adjustable general address."
 
 (defconstant +hash-spill-compact-tag+ 4)
 
-(defconstant +hash-spill-compact-frame-bytes+ 1024
-  "Bound transient scratch while fitting short rows with four-byte UTF-8 characters.")
+(defconstant +hash-spill-frame-limit+ +blcksz+
+  "Bound compact hash spill scratch to one page per call, independent of partition count.")
 
 (defun try-write-hash-spill-compact-record (stream pathname value)
   "Use bounded stack scratch so open partitions retain only their existing I/O buffers."
-  (let ((buffer (make-array +hash-spill-compact-frame-bytes+ :element-type '(unsigned-byte 8))))
+  (let ((buffer (make-array +hash-spill-frame-limit+ :element-type '(unsigned-byte 8))))
     (declare (dynamic-extent buffer))
     (let ((size (encode-query-sort-spill-item value buffer)))
       (when size
@@ -1608,9 +1608,9 @@ Adopt a simple compact address and normalize an adjustable general address."
   (let* ((high (hash-spill-read-octet stream state))
          (low (hash-spill-read-octet stream state))
          (size (and high low (logior (ash high 8) low))))
-    (unless (and size (<= 3 size +hash-spill-compact-frame-bytes+))
+    (unless (and size (<= 3 size +hash-spill-frame-limit+))
       (error "Invalid compact hash spill frame length"))
-    (let ((buffer (make-array +hash-spill-compact-frame-bytes+ :element-type '(unsigned-byte 8))))
+    (let ((buffer (make-array +hash-spill-frame-limit+ :element-type '(unsigned-byte 8))))
       (declare (dynamic-extent buffer))
       (unless (= size (hash-spill-read-bytes stream state buffer 2 size))
         (error "Truncated compact hash spill frame"))

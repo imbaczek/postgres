@@ -68,6 +68,26 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 compact hash spill
+
+The fourth v1 run used the same manifest, CPU and binaries and finished in
+1,095 seconds. CPU passed 138/167 phases and 1,179/1,285 observations at
+3×, and 73/167 and 479/1,285 at 2×. All 29 diagnostics passed. All RSS
+growth observations passed 2×, worst 1.450×. Independent maxima for ready /
+absolute peak / growth were 14.5 / 109.1 / 94.8 MiB for C and
+155.1 / 236.7 / 81.8 MiB for Lisp. The complete results are in the local
+archive `../pg-ha-artifacts/pg-wide.xlWaxh/v1`.
+
+A page-sized scratch buffer keeps wide records on the binary spill path.
+For wide_left the median Lisp CPU per batch fell from 93.15 to 29.44 ms,
+with 1.94× median and 2.15× worst paired CPU. Median diagnostic allocation
+fell from 51.90 to 25.75 MB and GC from 1 to 0 ms. P05 stayed at 13/24
+because nested_cross, a nested loop, lost its pass. The mixed scan still
+took 6.60× C. P08 reached 30/41 but lost text simple and pipeline hits
+and UTF-8 hits and misses. P11 reached 22/28 but lost the primary UUID
+view. P10 passed 65/66 with int4 cascade at 1.77× median and 3.10× worst.
+P07 and P09 passed throughout. Of 29 CPU misses, 18 exceeded 3× at the median.
+
 ## December 18, 2026 hash join residuals
 
 The third v1 run took 1,084 seconds on CPU 6 with the same binaries and

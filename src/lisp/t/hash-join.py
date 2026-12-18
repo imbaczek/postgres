@@ -953,7 +953,7 @@ def verify_interval_hash_skew(connection, reference):
 
 def verify_network_and_uuid_hash_equality(connection, reference):
     # Keep one matching row per side above the compact spill record limit.
-    wide_payload = "'" + "w" * 5000 + "'"
+    wide_payload = "'" + "w" * 9000 + "'"
     query = (
         "SELECT count(*), count(p.k), count(b.k), "
         "sum(length(p.payload)), sum(length(b.payload)) "

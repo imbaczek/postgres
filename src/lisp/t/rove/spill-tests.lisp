@@ -779,6 +779,27 @@
             (close-query-temp-owner destination))
           (rove:ok (and path (not (probe-file path))))))))
 
+(rove:deftest hash-spill-compact-frame-boundary
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           ;; Two length bytes and a three-byte header each for vector and string.
+           (payload (- +blcksz+ 8))
+           (exact (vector (make-string payload :initial-element #\x)))
+           (over (vector (make-string (1+ payload) :initial-element #\y))))
+      (with-query-temp-files
+        (multiple-value-bind (path output) (open-query-temp-output nil t)
+          (dolist (row (list exact over exact)) (query-spill-write-record output row))
+          (finish-query-temp-stream output t)
+          (with-query-temp-input (input path nil t)
+            (rove:ok (= (char-code (read-char input)) +hash-spill-compact-tag+))
+            (file-position input 0)
+            (rove:ok (equalp exact (query-spill-read-record input)))
+            (rove:ok (= (file-position input) (1+ +blcksz+)))
+            (rove:ok (= (char-code (read-char input)) +hash-spill-text-tag+))
+            (file-position input (1+ +blcksz+))
+            (rove:ok (equalp over (query-spill-read-record input)))
+            (rove:ok (equalp exact (query-spill-read-record input)))
+            (rove:ok (eq +query-spill-eof+ (query-spill-read-record input))))))))
+
 (rove:deftest hash-spill-mixed-records
     (let ((*query-temp-directory* (uiop:temporary-directory)))
       (with-query-temp-files
@@ -790,7 +811,7 @@
                                (list (vector (make-string 180 :initial-element (code-char #x1f642)))
                                      nil #(30))
                                ;; The large record uses the general reader between binary frames.
-                               (list (vector (make-string 600 :initial-element #\λ)) nil #(31))
+                               (list (vector (make-string (ceiling +hash-spill-frame-limit+ 2) :initial-element #\λ)) nil #(31))
                                (list #("γειά") nil #(32))
                                (list #(9223372036854775807) nil #(0))
                                (list #(2147483647) nil #(0)))))
