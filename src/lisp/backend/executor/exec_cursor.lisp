@@ -203,12 +203,10 @@ even when its full 64-bit heap value exceeds the fixnum range."
             (aref keys (+ index 1)) days
             (aref keys (+ index 2)) high))))
 
-(defun map-visible-fixed-heap-key-batches (table snapshot keys consume map-page &optional float-p)
-  "Visit a one-column fixed-width heap within the caller's relation and snapshot domain.
-KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
-  (declare (type (simple-array (signed-byte 32) (*)) keys)
-           (dynamic-extent consume))
-  (assert (plusp (length keys)))
+(defun map-heap-scan-pages (table map-page)
+  "Visit pinned heap pages under the caller's snapshot, polling between pages.
+Sum the row counts supplied by MAP-PAGE."
+  (declare (dynamic-extent map-page))
   (let* ((relfilenode (pg-class-relfilenode table))
          (nblocks (buf-nblocks relfilenode))
          (my-xid (and *backend* (backend-xid *backend*)))
@@ -223,8 +221,18 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
            (let ((page (buf-acquire-read-page handle relfilenode block :main scratch)))
              (when page
                (incf visible-count
-                     (funcall map-page page snapshot my-xid committed-xid-cache keys consume float-p))))
+                     (funcall map-page page my-xid committed-xid-cache))))
         (buf-release-page handle)))))
+
+(defun map-visible-fixed-heap-key-batches (table snapshot keys consume map-page &optional float-p)
+  "Visit a one-column fixed-width heap within the caller's relation and snapshot domain.
+KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
+  (declare (type (simple-array (signed-byte 32) (*)) keys)
+           (dynamic-extent consume))
+  (assert (plusp (length keys)))
+  (map-heap-scan-pages
+   table (lambda (page my-xid cache)
+           (funcall map-page page snapshot my-xid cache keys consume float-p))))
 
 (defun map-visible-int4-heap-key-batches (table snapshot keys consume)
   (declare (dynamic-extent consume))
@@ -251,26 +259,26 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
         (+ start (align-up prefix alignment))
         cursor)))
 
-(defun make-inline-text-key-reader (columns text-slot key-slot)
-  "Prepare an integer projection for tuples accepted by the inline text predicate."
+(defun make-inline-integer-reader (columns text-slot key-slot)
+  "Read an integer in a canonical fixed prefix or after one tested inline text field."
   (when key-slot
     (let* ((column (aref columns key-slot))
            (reader (case (pg-column-type column)
+                     (:int2 #'heap-read-int2)
                      (:int4 #'heap-read-int4)
                      (:int8 #'heap-read-int8)))
-           (text-prefix (heap-fixed-prefix-end columns text-slot)))
+           (text-prefix (heap-fixed-prefix-end columns (or text-slot key-slot))))
       (when (and reader text-prefix)
         (let ((alignment (column-align column))
               (width (column-fixed-size column))
-              (text-alignment (column-align (aref columns text-slot)))
-              (max-alignment (maxalign 1))
-              (natts (length columns)))
+              (text-alignment (and text-slot (column-align (aref columns text-slot))))
+              (max-alignment (maxalign 1)))
           (flet ((key-offset (first cursor)
                    (let ((prefix (heap-fixed-prefix-end columns key-slot first cursor)))
                      (when prefix (align-up prefix alignment)))))
-            (let* ((fixed-offset (when (< key-slot text-slot)
+            (let* ((fixed-offset (when (or (null text-slot) (< key-slot text-slot))
                                    (key-offset 0 (maxalign +size-of-heap-tuple-header+))))
-                   (offsets (when (> key-slot text-slot)
+                   (offsets (when (and text-slot (> key-slot text-slot))
                               (coerce
                                (loop for remainder below max-alignment
                                      for offset = (key-offset (1+ text-slot) remainder)
@@ -289,9 +297,16 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
                                 (+ end (svref offsets (mod (- end start) max-alignment)))))))
                     (unless (<= (+ offset width) limit)
                       (ereport "XX001" "truncated heap attribute"))
-                    (let ((row (make-array natts :initial-element +null+)))
-                      (setf (aref row key-slot) (funcall reader page offset))
-                      row)))))))))))
+                    (funcall reader page offset)))))))))))
+
+(defun make-inline-text-key-reader (columns text-slot key-slot)
+  "Project a sparse join row for an accepted inline text predicate."
+  (let ((read-key (make-inline-integer-reader columns text-slot key-slot)))
+    (when read-key
+      (lambda (page start limit)
+        (let ((row (make-array (length columns) :initial-element +null+)))
+          (setf (aref row key-slot) (funcall read-key page start limit))
+          row)))))
 
 (declaim (inline canonical-inline-heap-row-p))
 
@@ -1111,8 +1126,8 @@ cleanup. A bound join can reopen a probe with its own scratch row and page."
         (when reject-row-p
           (make-adaptive-top-n-page-predicate reject-row-p)))))
 
-(defun make-select-count-filter-materializer (table snapshot filter-slot pattern-slot)
-  "Materialize only the operand columns of an external-value count filter."
+(defun make-select-filter-materializer (table snapshot filter-slot pattern-slot)
+  "Materialize only the operand columns of a scan filter with external values."
   (let ((demand (if pattern-slot
                     (list table (1+ filter-slot) (1+ pattern-slot))
                     (list table (1+ filter-slot)))))
@@ -1174,7 +1189,7 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
          (always-materialize-p (and (not values-mode) (or capture-p (some #'pg-column-dropped-p columns))))
          (materialize-filter-row
            (when (eq values-mode :toast-count)
-             (make-select-count-filter-materializer table snapshot filter-slot pattern-slot)))
+             (make-select-filter-materializer table snapshot filter-slot pattern-slot)))
          (scratch (and (not placement) (not source)
                        (or ephemeral-slot (member values-mode '(:fixed :inline)))
                        (eql (length (car scratch)) (length columns)) scratch))
@@ -4034,7 +4049,8 @@ cannot decode those rows because another column may be external."
       (make-physical-plan-iterator node relations)
       (case (first node)
         (:seq-scan (make-select-scan-iterator node relations nil nil t))
-        (:filter (make-physical-filter-iterator node relations t))
+        (:filter (or (make-scalar-heap-reduction node relations)
+                     (make-physical-filter-iterator node relations t)))
         (:subquery-scan (make-subquery-scan-iterator node relations t))
         (:nested-loop-join (make-physical-join-iterator node relations t))
         (otherwise (make-physical-plan-iterator node relations)))))
@@ -4105,6 +4121,127 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                 do (setf (aref keys position) (query-sort-item-key item entry position))))))
      (lambda () keys))))
 
+(defun integer-aggregate-column (descriptors)
+  "Identify a single shared input column for unordered integer transitions."
+  (let ((column nil))
+    (dolist (descriptor descriptors column)
+      (unless (plain-scalar-aggregate-p descriptor) (return nil))
+      (unless (eq (getf descriptor :kind) :count)
+        (let ((input (getf descriptor :input)))
+          (unless (and (eq (first input) :col)
+                       (member (expr-type input) '(:int2 :int4 :int8))
+                       (or (not column) (eql (second input) (second column))))
+            (return nil))
+          (setf column input))))))
+
+(defun aggregate-filter-predicate (columns slot accept span)
+  "Return a page predicate with a handled flag for a canonical tuple."
+  (when (and accept slot (< -1 slot (length columns)))
+    (case (pg-column-type (aref columns slot))
+      ((:text :varchar)
+       (when span (make-inline-varlena-page-predicate columns slot span)))
+      (:uuid
+       (let ((layout (and span (make-fixed-heap-row-layout columns))))
+         (when layout (make-fixed-uuid-page-predicate layout slot span))))
+      ((:int2 :int4 :int8)
+       (let ((reader (make-inline-integer-reader columns nil slot))
+             (width (length columns)))
+         (when reader
+           (lambda (page start limit infomask)
+             (when (canonical-inline-heap-row-p page start limit infomask width)
+               (values (funcall accept (funcall reader page start limit)) t)))))))))
+
+(defun make-aggregate-value-reader (table slot qual snapshot)
+  "Return a canonical reader and a fallback for rows requiring deformation.
+The reader returns a value and a handled flag. A handled NIL rejects
+the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
+  (let* ((columns (pg-class-columns table))
+         (width (length columns))
+         (scratch nil))
+    (multiple-value-bind (test filter-slot accept span)
+        (when qual (make-scalar-column-comparison-filter qual t))
+      (let* ((predicate (aggregate-filter-predicate columns filter-slot accept span))
+             (text-slot (when (and predicate (member (pg-column-type (aref columns filter-slot))
+                                                     '(:text :varchar)))
+                          filter-slot))
+             (read-key (when slot (make-inline-integer-reader columns text-slot slot)))
+             (materialize (when text-slot
+                            (make-select-filter-materializer table snapshot text-slot nil)))
+             (last (max (or filter-slot 0) (or slot 0))))
+        (when (and (or (not qual) predicate) (or (not slot) read-key))
+          (values
+           (if slot
+               (lambda (page start limit infomask)
+                 (if predicate
+                     (multiple-value-bind (accepted handled) (funcall predicate page start limit infomask)
+                       (values (and handled accepted (funcall read-key page start limit)) handled))
+                     (when (canonical-inline-heap-row-p page start limit infomask width)
+                       (values (funcall read-key page start limit) t))))
+               predicate)
+           (lambda (page start limit)
+             (let ((row (deform-heap-tuple page columns :start start :limit limit
+                                                        :metadata :none :destination (or scratch (setf scratch (make-array width)))
+                                                        :demand (or filter-slot slot) :decode-through last)))
+               (when (and materialize (heap-external-varlena-p (aref row text-slot)))
+                 (funcall materialize row))
+               (and (or (not test) (funcall test row)) (or (not slot) (aref row slot)))))))))))
+
+(defun reduce-scalar-heap (table snapshot read-value fallback descriptors)
+  "Accumulate a count marker or apply ordered transitions in physical tuple order."
+  (let ((states (when descriptors (make-aggregate-transition-states descriptors)))
+        (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors)))
+    (flet ((reduce-page (page my-xid cache)
+             (let ((visibility (make-heap-page-visibility cache))
+                   (accepted 0))
+               (declare (dynamic-extent visibility) (type fixnum accepted))
+               (do-live-page-items (page offnum offset length t)
+                 (multiple-value-bind (visible infomask)
+                     (heap-page-item-visibility page offset snapshot my-xid visibility)
+                   (when visible
+                     (multiple-value-bind (value handled) (funcall read-value page offset (+ offset length) infomask)
+                       (unless handled (setf value (funcall fallback page offset (+ offset length))))
+                       (when value
+                         (incf accepted)
+                         (when states
+                           (dotimes (index (length kinds))
+                             (advance-scalar-aggregate states index (svref states index)
+                                                       value (svref kinds index)))))))))
+               accepted)))
+      (declare (dynamic-extent #'reduce-page))
+      (unwind-protect
+           (let ((count (map-heap-scan-pages table #'reduce-page)))
+             (if descriptors (aggregate-transition-results states descriptors) count))
+        (close-aggregate-transition-states states)))))
+
+(defun make-scalar-heap-reduction (child relations &optional descriptors)
+  "Consume an admitted sequential scan directly. With no descriptors the
+caller accepts a single COUNT(*) marker, including through identity views."
+  (let* ((filtered (eq (first child) :filter))
+         (scan (if filtered (third child) child)))
+    (when (and (or filtered descriptors) (eq (first scan) :seq-scan)
+               (not *query-plan-instrumentation-p*) (not *datum-origin-capture*)
+               (not *select-toast-slice-plan*) (not *statement-statistics-store*))
+      (let* ((column (integer-aggregate-column descriptors))
+             (slot (and column (1- (second column))))
+             (relation (physical-scan-relation scan relations))
+             (table (getf relation :table))
+             (columns (and table (pg-class-columns table)))
+             (snapshot *current-snapshot*))
+        (when (and table (or (null descriptors)
+                             (and slot (< -1 slot (length columns))
+                                  (eq (expr-type column) (pg-column-type (aref columns slot)))))
+                   (not (getf relation :row-source)) (not (getf relation :virtual-p))
+                   (not (getf relation :join-order-base)) (notany #'pg-column-dropped-p columns))
+          (multiple-value-bind (reader fallback)
+              (make-aggregate-value-reader table slot (and filtered (second child)) snapshot)
+            (when reader
+              (make-sql-iterator
+               (lambda ()
+                 (when reader
+                   ;; A suspended portal need not retain the last deformed row.
+                   (values (reduce-scalar-heap table snapshot (shiftf reader nil)
+                                               (shiftf fallback nil) descriptors) t)))))))))))
+
 (defun %make-physical-plan-iterator (node relations &optional sorted-item-consumer distinct-node)
   (case (first node)
     (:result
@@ -4164,7 +4301,9 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             (sorted (make-select-sort-iterator input order)))
        (make-sorted-distinct-iterator sorted keys)))
     (:sorted-aggregate
-     (or (make-regex-substring-count-iterator node relations)
+     (or (and (null (second node)) (third node)
+              (make-scalar-heap-reduction (fourth node) relations (third node)))
+         (make-regex-substring-count-iterator node relations)
          (let* ((groups (second node))
                 (child (fourth node))
                 (descriptors (aggregate-descriptors-for-admitted-input (third node) groups child relations)))

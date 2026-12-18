@@ -68,9 +68,42 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 scalar page scans
+
+The [current phase table](performance-v1-current.csv) uses the frozen v1
+manifest and CPU 6. All 161 jobs finished in 1,075 s, including 29/29
+diagnostics. Local archive `../pg-ha-artifacts/pg-pages.gey7Tf`.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 148/167 | 1,244/1,285 | 167/167 | 1,285/1,285 | 148/167 |
+| 2× | 78/167 | 574/1,285 | 166/167 | 1,284/1,285 | 77/167 |
+
+CPU held at 148 phases and gained 39 observations over `db6b75268c6`
+at 3×, up from 112 phases and 1,120 observations originally. P05 reached
+21/24. Reading scalar inputs on visible pages cut int4 scan CPU from
+67.81 to 31.84 ms (1.96× C) and mixed scan CPU from 57.11 to 22.52 ms
+(2.49×). Median allocations over seven executions fell from 23.56 to
+0.25 MB and 9.67 to 0.32 MB. Full join passed. Text and parameterized
+joins lost one sample each despite flat or lower median Lisp CPU.
+
+P11 rose from 18 to 21 phases and 806 to 847 observations. Alternating
+the reducer on and off saved 8–18% median CPU in all 12 primary counts.
+Only one of 372 primary samples missed 3×. Ordered integer joins and
+shuffled bounded int8 lost passes to spikes. P07, P09 and P10 passed.
+
+P08 fell from 36 to 32 phases and 113 to 106 observations. Int4 pipeline
+recovered. UUID pipeline hit/miss C medians fell from 23.59/22.04 to
+16.34/13.05 ms while Lisp rose from 46.47/38.35 to 49.88/40.53 ms.
+Text pipeline hit, varchar prepared and pipeline hits and text127 miss
+each lost one sample. All five CPU medians above 3× are P08. At 2× CPU
+gained 77 observations but lost two phases overall (P10 −1, P08 −2,
+P05 +1). Peak RSS was 224.81 MiB Lisp and 109.24 MiB C. Wide left
+still had the worst growth ratio at 2.68×.
+
 ## December 18, 2026 compact hash builds
 
-The [current phase table](performance-v1-current.csv) covers the same v1
+The phase table at `db6b75268c6` covers the same v1
 manifest and CPU as the point-read run. All 161 jobs finished in 1,072 s,
 including 29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-join.ZMMR52`.
 
