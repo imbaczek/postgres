@@ -1418,6 +1418,38 @@
                    (funcall read-row row)
                    (equalp scratch (aggregate-input-row row nil descriptors))))))
 
+(cl-spec:defproperty scalar-aggregate-consumes-borrowed-rows
+    ((size (range integer 0 16)) (mask (range integer 0 65535)))
+  (:about make-ungrouped-scalar-iterator)
+  (:trials (:normal 64))
+  (let* ((column '(:col 1 :type :int4))
+         (descriptors (list '(:kind :count :type :int8)
+                            (list :kind :count-expr :type :int8 :input column)
+                            (list :kind :sum :type :int8 :input column)
+                            (list :kind :min :type :int4 :input column)
+                            (list :kind :max :type :int4 :input column)))
+         (items (loop for i below size unless (logbitp i mask) collect (- i 7)))
+         (slot (vector +null+))
+         (index 0)
+         (closed 0)
+         (source (make-sql-iterator
+                  (lambda ()
+                    (when (< index size)
+                      (setf (svref slot 0) (if (logbitp index mask) +null+ (- index 7)))
+                      (incf index)
+                      (values slot t)))
+                  (lambda () (incf closed))))
+         (iterator (make-sorted-aggregate-iterator source nil descriptors)))
+    (and (unwind-protect
+              (multiple-value-bind (row present) (sql-iterator-next iterator)
+                (and present
+                     (equalp row (vector size (length items)
+                                         (if items (reduce #'+ items) +null+)
+                                         (or (first items) +null+) (or (car (last items)) +null+)))
+                     (not (nth-value 1 (sql-iterator-next iterator)))))
+           (close-sql-iterator iterator))
+         (= closed 1))))
+
 (cl-spec:defproperty scalar-transitions-preserve-slot-order
     ((a (range integer -1000000 1000000)) (b (range integer -1000000 1000000)))
   (:about step-scalar-aggregate-states)
@@ -1435,8 +1467,26 @@
          (= 2 (average-transition-count (svref states 5)))
          (= (+ a b) (sql-numeric-coefficient (average-transition-sum (svref states 5)))))))
 
+(rove:deftest scalar-aggregate-uses-current-source-presence
+    (let* ((*query-row-presence* #(7))
+           (*datum-origin-capture* nil)
+           (*statement-statistics-store* nil)
+           (presence (list #(7) #() #(8)))
+           (input (make-sql-iterator
+                   (lambda ()
+                     (when presence (values #() t nil nil (pop presence))))))
+           (descriptors '((:kind :count :type :int8)
+                          (:kind :count-expr :type :int8 :input (:tableoid 7 :table-oid 42 :type :oid))))
+           (iterator (make-sorted-aggregate-iterator input nil descriptors)))
+      (unwind-protect
+           (progn
+             (rove:ok (equalp #(3 1) (sql-iterator-next iterator)))
+             (rove:ok (equalp #(7) *query-row-presence*)))
+        (close-sql-iterator iterator))))
+
 (rove:deftest scalar-aggregate-arguments-preserve-row-semantics
     (unit-check-property 'scalar-transitions-preserve-slot-order)
+  (unit-check-property 'scalar-aggregate-consumes-borrowed-rows)
   (unit-check-property 'scalar-aggregate-readers-match-expression-evaluation)
   (rove:ok (equalp '((3 2 7 1 4))
                    (subquery-test-rows

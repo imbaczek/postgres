@@ -2,6 +2,49 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Pulling plain aggregate inputs directly
+
+The P05 cross join profile attributed 9.4% of self samples to the
+mapping iterator. The projection and text joins spent 5.3% and 4.4%
+there. The first experiment moved evaluation into a separate callback
+and left CPU essentially flat. The retained version pulls rows directly
+in the ungrouped scalar transition loop. Like PostgreSQL's
+[ExecBuildAggTrans](../backend/executor/execExpr.c), it binds argument
+evaluation and transition steps together. General expressions still
+receive row metadata. Ordered and filtered aggregates keep their existing
+input iterator.
+
+The local archive `../pg-ha-artifacts/pg-query-cost.tA6oXO` includes
+CPU profiles, the previous functions from `d315330ad77` and the trials
+in `gzab.log` and `gzloopab.log`. On CPU 6 with 64 kB work memory, use
+one warmed server per existing join case and alternate the previous and
+candidate functions in ABBA order four times. Each measurement averages
+three times the case's default repetition count. The table gives medians
+per query including GC. Allocation includes measurement overhead.
+
+| Case | CPU ms before → after | Faster batches | Allocated bytes before → after |
+|---|---|---|---|
+| Cross join | 4.122 → 3.509 | 8/8 | 87,438 → 87,406 |
+| int4 projection | 0.910 → 0.858 | 7/8 | 100,877 → 101,316 |
+| int4 full | 1.001 → 0.917 | 7/8 | 104,549 → 105,772 |
+| Text join | 1.116 → 1.047 | 7/8 | 172,799 → 173,689 |
+| int4 right | 0.972 → 0.904 | 7/8 | 107,370 → 102,547 |
+| int4 residual | 0.807 → 0.808 | 5/8 | 101,304 → 98,664 |
+| int8 residual | 0.892 → 0.901 | 3/8 | 135,240 → 136,347 |
+| Nested full | 1.244 → 1.161 | 7/8 | 71,514 → 71,949 |
+| Parameterized index | 0.776 → 0.755 | 7/8 | 95,226 → 95,546 |
+| Lateral index | 0.823 → 0.806 | 6/8 | 145,208 → 144,891 |
+
+The two residual medians were within 1% of baseline. Fresh C comparisons
+in `gzpairs.log` and `gzremaining.log` covered the nine comparable joins
+above plus mixed scan, wide left and int8 rows. The driver rejected nested
+full after cross join because C cannot execute this inequality FULL JOIN.
+Nested full remains a Lisp diagnostic. The remaining cases ran separately.
+All 12 CPU medians and 35/36 CPU pairs met 3×. The parameterized index
+miss measured 7.85 ms Lisp and 2.51 ms C (3.132×). Its median was 2.368×.
+All 36 RSS growth pairs met 2×, peaking at 1.397×. Independent absolute
+peaks were 172,244 KiB Lisp and 26,380 KiB C. Suite v1 scores are unchanged.
+
 ## Integer text output for returned rows
 
 The `int8_rows` profile in `../pg-ha-artifacts/pg-row-joins.7HGNKM`

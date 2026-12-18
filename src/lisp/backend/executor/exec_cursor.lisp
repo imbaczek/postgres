@@ -3182,21 +3182,63 @@ The private argument pairs are reused because stepping copies their contents."
      (lambda () (close-sql-iterator input)))))
 
 (defun bind-ungrouped-scalar-inputs (descriptors scratch)
-  "Bind plain aggregate arguments once, in descriptor order as in ExecBuildAggTrans.
-Fill SCRATCH before stepping any transition. FILTER, sorting, origin tracking
-and deferred TOAST arguments still use AGGREGATE-INPUT-ROW."
-  (when (every #'plain-scalar-aggregate-p descriptors)
-    (let ((readers
-            (mapcar (lambda (descriptor)
-                      (let ((input (getf descriptor :input)))
-                        (when input
-                          (or (prepare-aggregate-length-column-reader input)
-                              (prepare-aggregate-integer-expression-reader input)
-                              (lambda (row) (eval-expr input row))))))
-                    descriptors)))
-      (lambda (row)
-        (loop for reader in readers for slot from 0
-              when reader do (setf (svref scratch slot) (funcall reader row)))))))
+  "Bind plain scalar arguments in descriptor order as in ExecBuildAggTrans.
+Return a second value indicating whether evaluation needs row context."
+  (let* ((needs-context nil)
+         (readers
+           (mapcar (lambda (descriptor)
+                     (let ((input (getf descriptor :input)))
+                       (when input
+                         (or (prepare-aggregate-length-column-reader input)
+                             (prepare-aggregate-integer-expression-reader input)
+                             (progn
+                               (setf needs-context t)
+                               (lambda (row) (eval-expr input row)))))))
+                   descriptors)))
+    (values (lambda (row)
+              (loop for reader in readers for slot from 0
+                    when reader do (setf (svref scratch slot) (funcall reader row))))
+            needs-context)))
+
+(defun make-ungrouped-scalar-iterator (input descriptors)
+  "Consume the current row directly before pulling the next one.
+As in ExecBuildAggTrans, bind plain arguments and transitions together.
+Preserve descriptor order and evaluate all inputs before stepping any state."
+  (let* ((scratch (make-array (length descriptors) :initial-element +null+))
+         (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
+         (tracks-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
+         (done nil))
+    (multiple-value-bind (read-inputs needs-context)
+        (bind-ungrouped-scalar-inputs descriptors scratch)
+      (make-sql-iterator
+       (lambda ()
+         (unless done
+           (with-query-temp-files ()
+                                  (let ((states (make-aggregate-transition-states descriptors))
+                                        (retained (when *datum-origin-capture*
+                                                    (make-array (length descriptors) :initial-element nil))))
+                                    (unwind-protect
+                                         (progn
+                                           (loop
+                                             (multiple-value-bind (row present origins toast presence) (sql-iterator-next input)
+                                               (unless present (return))
+                                               (cond
+                                                 ((or *datum-origin-capture* toast *statement-statistics-store*)
+                                                  (multiple-value-bind (values input-origins)
+                                                      (with-sql-iterator-row-context (origins toast presence)
+                                                        (aggregate-input-row row nil descriptors scratch))
+                                                    (when (and retained tracks-origins-p)
+                                                      (step-aggregate-transition-origins
+                                                       states descriptors values input-origins retained 0))))
+                                                 (needs-context
+                                                  (with-sql-iterator-row-context (origins toast presence)
+                                                    (funcall read-inputs row)))
+                                                 (t (funcall read-inputs row)))
+                                               (step-scalar-aggregate-states states kinds scratch)))
+                                           (setf done t)
+                                           (values (aggregate-transition-results states descriptors) t retained))
+                                      (close-aggregate-transition-states states))))))
+       (lambda () (close-sql-iterator input))))))
 
 (defun make-sorted-aggregate-iterator (input group-keys descriptors &optional scan-polls-p)
   "Finalize one group per pull, preserving the first row of the next group.
@@ -3206,6 +3248,9 @@ including when finalization or input evaluation fails."
     (when sum
       (return-from make-sorted-aggregate-iterator
         (make-ungrouped-sum-iterator input (getf sum :input) (getf sum :type) scan-polls-p))))
+  (when (and (null group-keys) (every #'plain-scalar-aggregate-p descriptors))
+    (return-from make-sorted-aggregate-iterator
+      (make-ungrouped-scalar-iterator input descriptors)))
   (when (and (null group-keys) (not *datum-origin-capture*))
     (let ((order (shared-string-aggregate-sort-order descriptors)))
       (when order
@@ -3235,21 +3280,12 @@ including when finalization or input evaluation fails."
          (order-readers (bind-aggregate-order-readers descriptors))
          (read-string-input (when scratch-row
                               (bind-ungrouped-ordered-string-input descriptors order-readers)))
-         (read-scalars (when scratch-row
-                         (bind-ungrouped-scalar-inputs descriptors (cdr scratch-row))))
-         ;; The general evaluator fills the same scratch vector when row metadata is needed.
-         (scalar-kinds (when read-scalars
-                         (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors)))
          (evaluated (make-mapping-sql-iterator
                      input
                      (lambda (row)
                        (when missing-collation-p
                          (report-indeterminate-comparison-collation "<"))
                        (cond
-                         ((and read-scalars (not *datum-origin-capture*)
-                               (not *toast-slice-current*) (not *statement-statistics-store*))
-                          (funcall read-scalars row)
-                          (values scratch-row t nil))
                          ((and read-string-input (not *datum-origin-capture*))
                           (setf (svref (cdr scratch-row) 0) (funcall read-string-input row))
                           (values scratch-row t nil))
@@ -3288,8 +3324,6 @@ including when finalization or input evaluation fails."
                                                         (step-aggregate-transition-origins
                                                          states descriptors pending pending-origins transition-origins width))
                                                       (cond
-                                                        (scalar-kinds
-                                                         (step-scalar-aggregate-states states scalar-kinds pending))
                                                         ((and read-string-input (not *datum-origin-capture*))
                                                          ;; Sort accepted strings even when the argument is NULL.
                                                          (let ((value (svref pending 0)))
