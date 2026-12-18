@@ -1010,6 +1010,47 @@
                   (rove:ok (equalp pointers (list pointer)))))
            (smgr-close-all))))))
 
+(rove:deftest update-batch-relinks-same-page-and-restores-savepoint
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*heap-fsms* (make-hash-table :test #'eql))
+              (*combo-command-ids* (make-hash-table :test #'eql))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44 :savepoints (list t)))
+              (*current-snapshot* (make-snapshot-struct :xmin 44 :xmax 45 :curcid 0))
+              (node 7374)
+              (columns (vector (make-pg-column :attnum 1 :type :int4)))
+              (page (page-init))
+              (candidates (loop for i from 1 to 2 collect (make-htup :block 0 :offnum i)))
+              (tuples (loop for i from 11 to 12 collect (form-heap-tuple (vector i) columns 44 0 0 0 0))))
+         (unwind-protect
+              (progn
+                (smgr-create node)
+                (loop for i from 1 to 2
+                      do (heap-page-add-tuple page (form-heap-tuple (vector i) columns +frozen-xid+ 0 0 0 0)
+                                              0 nil))
+                (buf-write node 0 page)
+                (with-write-lock
+                  (rove:ok (null (heapam-update-page-candidates
+                                  node (list (first candidates) (make-htup :block 0 :offnum 3))
+                                  tuples 44 0)))
+                  (rove:ok (null (backend-heap-undo-log *backend*)))
+                  (rove:ok (equal '((0 . 3) (0 . 4)) (heapam-update-page-candidates node candidates tuples 44 0))))
+                (loop for i from 1 to 2
+                      for old = (heapam-get-tuple node 0 i columns)
+                      do (rove:ok (= 44 (htup-xmax old)))
+                         (rove:ok (= (+ i 2) (htup-ctid-offnum old)))
+                         (rove:ok (= (+ i 10) (aref (htup-values (heapam-get-tuple node 0 (+ i 2) columns)) 0))))
+                (undo-heap-to-savepoint nil)
+                (loop for i from 1 to 2
+                      for old = (heapam-get-tuple node 0 i columns)
+                      do (rove:ok (zerop (htup-xmax old)))
+                         (rove:ok (= i (htup-ctid-offnum old)))
+                         (rove:ok (null (heapam-get-tuple node 0 (+ i 2) columns)))))
+           (smgr-close-all))))))
+
 (rove:deftest literal-insert-unique-range-requires-empty-physical-span
     (call-with-wal-scan-test-files
      nil 0
@@ -1041,6 +1082,12 @@
                    (lambda ()
                      (with-write-lock
                        (btree-insert-unlocked node (key 10) 7 1)
+                       (let ((keys (vector (key +null+) (key 10)))
+                             (owner (make-htup :block 7 :offnum 1))
+                             (other (make-htup :block 7 :offnum 2)))
+                         ;; A skipped NULL still consumes its own row position.
+                         (rove:ok (insert-batch-unique-keys-free-p index 0 1 keys #*01 (list other owner)))
+                         (rove:ok (not (insert-batch-unique-keys-free-p index 0 1 keys #*01 (list owner other)))))
                        (rove:ok (empty-p 11 12))
                        (rove:ok (not (empty-p 9 11)))
                        (rove:ok (not (empty-p 10 11)))

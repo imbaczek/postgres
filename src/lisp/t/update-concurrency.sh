@@ -184,6 +184,23 @@ fi
 [ "$(scalar -c 'select value from update_increment where id = 1')" = 2 ] \
     || fail "concurrent increments did not both apply"
 
+# A conflict in the middle of a page must send the whole group through
+# scalar rechecks. The first and last increments must each happen once.
+run -c "create table update_batch (id int primary key, value int)" >/dev/null
+run -c "insert into update_batch values (1, 0), (2, 0), (3, 0)" >/dev/null
+start_writer "$TMP/batch.sql" "$TMP/batch-writer.out" 74110 \
+    "update update_batch set value = 10 where id = 2"
+run -c "update update_batch set value = value + 1 where id > 0" \
+    > "$TMP/batch-waiter.out" 2>&1 &
+WAITER=$!
+await_xid_wait
+finish_writer
+wait "$WAITER" || fail "batch waiter failed"
+WAITER=
+grep -q '^UPDATE 3$' "$TMP/batch-waiter.out" || fail "batch replay lost rows"
+[ "$(scalar -c 'select value from update_batch order by id')" = "$(printf '1\n11\n1')" ] \
+    || fail "batch replay did not use the committed version exactly once"
+
 # The old row matches B's predicate when its statement starts. A commits a
 # value that makes the predicate false; B must follow the chain and return 0.
 run -c "create table update_predicate (id int, value int)" >/dev/null
@@ -262,6 +279,13 @@ check_repeatable_read_conflict rr-update \
     "could not serialize access due to concurrent update" \
     "select value from rr_update_conflict where id = 1" 2 74104 74105
 
+check_repeatable_read_conflict rr-update-batch \
+    "select value from update_batch where id = 2" \
+    "update update_batch set value = 20 where id = 2" \
+    "update update_batch set value = value + 1 where id > 0" \
+    "could not serialize access due to concurrent update" \
+    "select sum(value) from update_batch" 22 74111 74112
+
 # DELETE uses the same heap update-chain result and must also abort on a
 # post-snapshot UPDATE instead of following the new version.
 run -c "create table rr_delete_conflict (id int, value int)" >/dev/null
@@ -283,5 +307,22 @@ check_repeatable_read_conflict rr-delete-row \
     "update rr_delete_row_conflict set value = 3 where id = 1" \
     "could not serialize access due to concurrent delete" \
     "select value from rr_delete_row_conflict where id = 1" "" 74108 74109
+
+# Preflight can see a later overflow before probing the first unique key.
+# Scalar replay must report the first failing row and undo any prior writes.
+run -c 'create table update_order (k int primary key, n int)' \
+    -c 'insert into update_order values (1,1),(2,2147483647),(3,3)' >/dev/null
+for assignment in 'k=k+1,n=n+1' 'n=n+1'; do
+    expected=23505
+    [ "$assignment" != 'n=n+1' ] || expected=22003
+    if run -v VERBOSITY=verbose -c "update update_order set $assignment" \
+        >"$TMP/update-order.out" 2>&1; then
+        fail "expected UPDATE error $expected"
+    fi
+    grep -q "$expected" "$TMP/update-order.out" || fail "$(cat "$TMP/update-order.out")"
+    [ "$(scalar -c 'select k,n from update_order order by k')" = '1|1
+2|2147483647
+3|3' ] || fail "partial UPDATE after $expected"
+done
 
 echo "update-concurrency: PASS"

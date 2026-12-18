@@ -234,12 +234,13 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
                                                      (make-btree-scan-bound :prefix last)))))))))
 
 
-(defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks)
+(defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks &optional candidates)
   "Prove that a prepared chunk needs no scalar uniqueness checks.
 The caller holds the index writer lock. Check only keys marked for uniqueness,
 first by range and then by individual probes. EQUALP compares the plain octet
-vectors accepted by batch preparation byte for byte. A repeated key or any
-physical TID requires scalar replay in input order for visibility, waits and errors.
+vectors accepted by batch preparation byte for byte. For UPDATE, ignore only the
+current row's own TID. A repeated key or any other physical match requires
+scalar replay in input order for visibility, waits and errors.
 Individual probes return a second value of leaf hints in row order. Skipped
 or ambiguous probes leave NIL slots. The empty-range shortcut returns no
 hint vector. Hints expire on full descent or release of the index writer lock."
@@ -252,21 +253,28 @@ hint vector. Hints expire on full descent or release of the index writer lock."
          (lambda (probe)
            (loop for i from index-position below (length keys) by index-count
                  for row from 0
+                 for candidate = (pop candidates)
                  when (= (sbit uniqueness-checks i) 1)
                    do (let ((key (svref keys i)))
                         (when (gethash key seen) (return nil))
-                        (multiple-value-bind (found leaf) (funcall probe key (constantly t))
+                        (multiple-value-bind (found leaf) (funcall probe key
+                                                                   (if candidate
+                                                                       (lambda (block offnum)
+                                                                         (not (and (= block (htup-block candidate))
+                                                                                   (= offnum (htup-offnum candidate)))))
+                                                                       (constantly t)))
                           (when found (return nil))
                           (setf (svref leaves row) leaf))
                         (setf (gethash key seen) t))
                  finally (return (values t leaves))))))))
 
 
-(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p)
+(defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates)
   "Publish the heap batch, then each index in row order under the writer locks.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
 that each physical tuple fits inline and contains no TOAST pointers or compressed values.
 BRANCH-SCRATCHES supplies statement-owned buffers in INDEXES order.
+UPDATE-CANDIDATES supplies the old versions in exactly the same order as PREPARED.
 All uniqueness checks run before any write. The scalar replay may wait only after
 the locks held here have been released."
   (multiple-value-bind (keys uniqueness-checks) (prepare-insert-batch-index-keys table indexes prepared)
@@ -286,11 +294,16 @@ the locks held here have been released."
                                (multiple-value-bind (free-p leaves)
                                    (if (pg-index-unique-p index)
                                        (insert-batch-unique-keys-free-p
-                                        index position index-count keys uniqueness-checks)
+                                        index position index-count keys uniqueness-checks update-candidates)
                                        t)
                                  (unless free-p (return-from publish-indexed-insert-batch nil))
                                  (make-btree-insert-route :checked-leaves leaves))))
-                       (tids (heapam-insert-formed-tuples relfilenode (mapcar #'second prepared) xid)))
+                       (tuples (mapcar #'second prepared))
+                       (tids (if update-candidates
+                                 (heapam-update-page-candidates relfilenode update-candidates tuples xid
+                                                                (backend-command-id *backend*))
+                                 (heapam-insert-formed-tuples relfilenode tuples xid))))
+                  (unless tids (return-from publish-indexed-insert-batch nil))
                   (loop for node in nodes for route in routes for position from 0
                         for scratches = branch-scratches then (cdr scratches)
                         do (btree-insert-batch-unlocked node route keys position index-count tids

@@ -2,6 +2,50 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Batching indexed UPDATE by heap page
+
+Simple integer updates can group up to 64 rows from one page. Under
+the index and heap writer locks, validate the original versions and
+unique keys before inserting successors. As in PostgreSQL's
+[`heap_update`](../backend/access/heap/heapam.c), link each old tuple to
+its replacement when setting xmax. Refresh the page first if insertion
+could have moved its tuples. Conflicts before publication return to
+scalar execution in scan order. Failures after publication starts abort.
+Compressed and external rows bypass the queue.
+
+The local archive `../pg-ha-artifacts/pg-update-batch.ZbL7kF` compares
+the old executor from `0cb2504f3a5` with batching in four ABBA rounds on
+the same server. Each UPDATE changed 512 of 2,048 freshly loaded rows.
+An early version more than doubled mixed-workload allocation by losing
+the equality prefilter. Preserving that path restored the mixed controls.
+In `hdtrial.log`, CPU improved in all eight pairs. Median CPU fell from
+12.67 to 5.18 ms, allocation from 4.10 to 2.37 MB and wall time from 13.28 to
+5.66 ms. Median GC CPU was zero for both. Concurrent and serial mixed CPU
+medians changed by less than 0.2%.
+
+After adding the compressed-row guard, `hdverified.log` showed eight
+UPDATE wins again. Median CPU fell from 12.03 to 5.23 ms and allocation
+from 4.11 to 2.36 MB. The separate three-server memory diagnostic recorded
+2.58 MB median UPDATE allocation. Serial mixed CPU fell 0.4%, but concurrent
+mixed CPU rose from 183.48 to 187.60 ms with all eight pairs slower.
+Reversing the order on CPU 9 in `hdmixed.log` gave 180.13 to 181.93 ms
+with seven of 16 pairs faster. Allow for a small concurrent CPU cost.
+Mixed allocation stayed within 1% in both runs.
+
+The three fresh Lisp/C CPU ratios in `hdref.log` were 3.02×, 3.03× and
+3.01×. All missed the target. Growth above ready was 40 KiB for Lisp
+and 3,728–4,112 KiB for C. Absolute peaks were 158,740 and 18,364 KiB.
+The P10 control had 66/66 CPU medians within 3× and 63 within 2×.
+Of 198 observations, 197 met 3× CPU, 184 met 2× CPU and all met 2×
+RSS growth. The int4 insert reached 3.08× once with a 1.33× median.
+These diagnostics precede the compressed-row guard and leave Suite v1
+unchanged.
+
+The live observer in `hdvalidatewire.log` counted all 512 replacements
+with a primary and secondary index. Results matched C after savepoint
+rollback and immediate restart. The fixture uses a literal because the
+first attempt called an unsupported SQL `repeat` overload.
+
 ## Preparing the visibility fork path for DML
 
 After target admission, DML on Linux can reuse the native pathname that

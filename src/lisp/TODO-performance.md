@@ -97,8 +97,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   cut allocation by 76% in the P01 diagnostic. [Preparing the visibility
   path](BENCHMARKING-writes.md#preparing-the-visibility-fork-path-for-dml)
   reduced the 512-row UPDATE median from 9.67× to 7.53× C CPU in separate
-  comparisons. Investigate batching heap and index changes while preserving
-  conflict rechecks, visibility, rollback and WAL replay.
+  comparisons. [Batching by heap page](BENCHMARKING-writes.md#batching-indexed-update-by-heap-page)
+  reached 3.02× in a fresh comparison. Investigate repeated packed B-tree
+  leaf rebuilds during index maintenance, including unchanged keys with
+  new tuple versions. Preserve conflict rechecks, rollback and WAL replay.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

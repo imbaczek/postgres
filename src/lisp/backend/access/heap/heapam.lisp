@@ -1201,17 +1201,27 @@ With OWNED-P, BODY must keep the private page local to the edit."
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
     (write-heap-delete-header page offset xmax cid)))
 
-(defun publish-heap-delete-items (relfilenode block page items xid cid)
-  "Apply validated (offnum . offset) pairs to a private page and publish it.
+(defun write-heap-successor (page offset block offnum)
+  (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
+  (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum)
+  t)
+
+(defun publish-heap-claims (relfilenode block page items xid cid &optional successors)
+  "Publish validated deletions or update links in a single private page edit.
+For UPDATE, SUCCESSORS supplies one TID per item in the same order.
 Keep undo entries local until publication succeeds so savepoint rollback only
 sees page edits that reached the buffer manager."
+  (when successors (assert (= (length items) (length successors))))
   (let* ((recording (heap-savepoint-recording-p))
          (journal (and recording (backend-heap-undo-log *backend*))))
     (dolist (item items)
       (when recording
         (push (heap-savepoint-header-entry relfilenode block (car item) page (cdr item))
               journal))
-      (write-heap-delete-header page (cdr item) xid cid))
+      (write-heap-delete-header page (cdr item) xid cid)
+      (when successors
+        (let ((tid (pop successors)))
+          (write-heap-successor page (cdr item) (car tid) (cdr tid)))))
     (sb-sys:without-interrupts
       (if *wal-dirty-page-recycle-pool*
           (publish-heap-page relfilenode block page :recycle)
@@ -1236,7 +1246,7 @@ A NIL result leaves ownership with the caller."
                   (ereport "XX001" "invalid heap tuple bounds"))
                 (push (cons offnum offset) items))
         (return-from heapam-set-page-xmax nil)))
-    (publish-heap-delete-items relfilenode block page (nreverse items) xmax cid)))
+    (publish-heap-claims relfilenode block page (nreverse items) xmax cid)))
 
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
   (heap-tuple-visible-p
@@ -1246,6 +1256,52 @@ A NIL result leaves ownership with the caller."
    snapshot (and *backend* (backend-xid *backend*))
    (page-u16 page (+ offset +heap-tuple-infomask-off+)) committed-xid-cache))
 
+(defun validate-heap-page-claims (relfilenode block candidates xid)
+  "Validate a page of distinct scan TIDs under the writer lock.
+Return live (offnum . offset) pairs and the private page, or NIL for scalar
+rechecks. The statement snapshot protects the candidates against slot reuse."
+  (let ((page (buf-read relfilenode block))
+        (items nil)
+        (committed-xid-cache (list nil)))
+    (unless page (return-from validate-heap-page-claims nil))
+    (dolist (candidate candidates)
+      (let ((offnum (htup-offnum candidate)))
+        (unless (with-live-page-item (page offnum offset length)
+                  (unless (and (>= length +size-of-heap-tuple-header+)
+                               (<= (+ offset length) (length page)))
+                    (ereport "XX001" "invalid heap tuple bounds"))
+                  ;; Leave conflicts, including an aborted xmax, to the scalar
+                  ;; path. No candidate is changed if any one needs rechecking.
+                  (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
+                             (not (on-conflict-row-lock-owner relfilenode block offnum xid))
+                             (heap-page-item-visible-p page offset *current-snapshot*
+                                                       committed-xid-cache))
+                    (push (cons offnum offset) items)))
+          (return-from validate-heap-page-claims nil))))
+    (values (nreverse items) page)))
+
+(defun heapam-update-page-candidates (relfilenode candidates tuples xid cid)
+  "Replace one scan page's candidates under the uninterrupted writer lock.
+Reject conflicts before writing. Like heap_update, install xmax and the
+successor TID together. Insertion may compact the original page, so reload
+its line pointers if any successor landed there. After insertion any failure
+must abort the statement, never retry the rows."
+  (assert (sb-thread:holding-mutex-p *write-lock*))
+  (let ((block (htup-block (first candidates))))
+    (assert (and (= (length candidates) (length tuples))
+                 (every (lambda (tuple) (= block (htup-block tuple))) candidates)))
+    (multiple-value-bind (items page) (validate-heap-page-claims relfilenode block candidates xid)
+      (when items
+        (let ((tids (heapam-insert-formed-tuples relfilenode tuples xid)))
+          (when (assoc block tids)
+            (multiple-value-setq (items page)
+              (validate-heap-page-claims relfilenode block candidates xid))
+            (unless items
+              (ereport "XX001" "lost update target during heap insertion")))
+          (assert tids)
+          (publish-heap-claims relfilenode block page items xid cid tids)
+          tids)))))
+
 (defun heapam-delete-page-candidates (relfilenode block candidates xid cid &key toast-columns)
   "Delete qualified same-page CANDIDATES in one publication, or return NIL.
 The statement retains the snapshot that protects candidate TIDs from reuse.
@@ -1254,25 +1310,8 @@ When TOAST-COLUMNS is supplied, also return the claimed versions' external point
 Collect them from physical tuples after validating the whole batch. Scan rows
 may omit attributes needed for cleanup, including dropped columns."
   (with-write-lock
-    (let ((page (buf-read relfilenode block))
-          (items nil)
-          (committed-xid-cache (list nil)))
-      (unless page (return-from heapam-delete-page-candidates nil))
-      (dolist (candidate candidates)
-        (let ((offnum (htup-offnum candidate)))
-          (unless (with-live-page-item (page offnum offset length)
-                    (unless (and (>= length +size-of-heap-tuple-header+)
-                                 (<= (+ offset length) (length page)))
-                      (ereport "XX001" "invalid heap tuple bounds"))
-                    ;; Leave conflicts, including an aborted xmax, to the scalar
-                    ;; path. No candidate is changed if any one needs rechecking.
-                    (when (and (zerop (page-u32 page (+ offset +heap-tuple-xmax-off+)))
-                               (not (on-conflict-row-lock-owner relfilenode block offnum xid))
-                               (heap-page-item-visible-p page offset *current-snapshot*
-                                                         committed-xid-cache))
-                      (push (cons offnum offset) items)))
-            (return-from heapam-delete-page-candidates nil))))
-      (setf items (nreverse items))
+    (multiple-value-bind (items page) (validate-heap-page-claims relfilenode block candidates xid)
+      (unless items (return-from heapam-delete-page-candidates nil))
       (let ((pointers
               (when toast-columns
                 (loop for (offnum . offset) in items
@@ -1283,15 +1322,13 @@ may omit attributes needed for cleanup, including dropped columns."
                                                                                  :start offset :limit limit)))
                                  (loop for value across row
                                        when (heap-external-varlena-p value) collect value))))))
-        (values (publish-heap-delete-items relfilenode block page items xid cid) pointers)))))
+        (values (publish-heap-claims relfilenode block page items xid cid) pointers)))))
 
 (defun heapam-set-ctid-unlocked (relfilenode block offnum ctid-block ctid-offnum)
   (unless (sb-thread:holding-mutex-p *write-lock*)
     (error "heap CTID mutation requires the writer lock"))
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
-    (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) ctid-block)
-    (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) ctid-offnum)
-    t))
+    (write-heap-successor page offset ctid-block ctid-offnum)))
 
 (defun heapam-set-ctid (relfilenode block offnum ctid-block ctid-offnum)
   (with-write-lock
