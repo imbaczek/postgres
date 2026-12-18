@@ -11,12 +11,12 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
-The [combined qualification](BENCHMARKING.md#december-18-2026-combined-qualification)
-at `979696800cd` reached 163/167 CPU phases and 1,281/1,285 observations.
-All CPU medians met 3× and all RSS growth pairs met 2×. P05 projection,
-text join and parameterized index and P08 text pipeline hits each missed
-one observation. Recheck P01 statistics in the next qualification. It
-passed separately after correcting the expected full-partition window cost.
+The [join and rewrite qualification](BENCHMARKING.md#december-18-2026-join-and-rewrite-qualification)
+at `8401161848e` passed 162/167 CPU phases, 1,280/1,285 observations and
+29/29 diagnostics, including P01 statistics. All CPU medians met 3× and
+all RSS growth pairs met 2×. P05 parameterized index and int8 rows,
+P08 simple and pipelined UUID hits and P10 timestamptz plain insert each
+missed once. Only parameterized index also missed in the preceding run.
 
 ## Shared page cache for pg-lisp workers
 

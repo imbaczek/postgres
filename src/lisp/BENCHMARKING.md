@@ -69,9 +69,52 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## December 18, 2026 join and rewrite qualification
+
+The [current phase table](performance-v1-current.csv) covers `8401161848e`.
+All 161 jobs finished on CPU 6 in 1,063 seconds of job time. All 29
+diagnostics passed, including P01 statistics. The local archive
+`../pg-ha-artifacts/pg-qualification.FSlTAt` contains both engine logs,
+the unchanged manifest, job statuses and an independent tally from the raw
+measurements. Regeneration reproduced the JSON and CSV byte for byte.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 162/167 | 1,280/1,285 | 167/167 | 1,285/1,285 | 162/167 |
+| 2× | 85/167 | 893/1,285 | 167/167 | 1,285/1,285 | 85/167 |
+
+All 167 CPU medians met 3×. The number meeting 2× rose from 112 to
+114 since the combined qualification. The all-sample CPU score fell by
+one phase at each limit. The original 3× baseline was 112 phases and
+1,120 observations. The largest RSS growth ratio was 1.47×. Absolute
+peaks were 227.71 MiB Lisp and 109.29 MiB C.
+
+Each phase below missed once in three CPU comparisons. Only the
+parameterized index also missed in the preceding qualification.
+
+| Phase | Previous median | Current median | Current worst |
+|---|---:|---:|---:|
+| P05 parameterized index | 2.538 | 2.432 | 3.363 |
+| P05 int8 rows | 2.820 | 2.836 | 3.257 |
+| P08 UUID simple hit | 2.615 | 2.930 | 3.040 |
+| P08 UUID pipeline hit | 2.707 | 2.963 | 3.161 |
+| P10 timestamptz plain insert | 1.924 | 1.882 | 3.978 |
+
+UUID simple hits took less CPU on both engines. Median Lisp CPU fell
+from 341 to 321 ms and C fell from 131 to 109 ms. Pipeline hits went
+from 39.9 to 42.7 ms Lisp and 15.6 to 14.7 ms C. The suite does not
+isolate a cause for these changes. P11 passed all 868 comparisons at 3×.
+
+P09 median Lisp CPU fell 16–20% across the three rewrites. The CPU
+ratios were 2.006× for integer widening, 2.020× for text conversion and
+1.991× for shuffled widening. P05 allocation per query fell 39–40% for
+int4 projection, residual, right and full joins, 25% for the text join
+and 20% for parameterized index. See the [join](BENCHMARKING-joins.md)
+and [storage](BENCHMARKING-storage.md) A/B measurements for individual changes.
+
 ## December 18, 2026 combined qualification
 
-The [combined phase table](performance-v1-current.csv) covers `979696800cd`
+The [combined phase table](performance-v1-combined.csv) covers `979696800cd`
 on CPU 6. The 161 frozen jobs took 1,045 seconds. All 1,285 paired
 observations were present. The suite exited with one failed diagnostic
 (28/29 passed). Local archive `../pg-ha-artifacts/pg-combined.Kg2FLr`
