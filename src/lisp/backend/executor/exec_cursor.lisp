@@ -3660,29 +3660,43 @@ Check the first byte before loading words, which skip shared UUID prefixes."
         ((string= operator "<=") (if reversed-p #'>= #'<=))
         ((string= operator ">=") (if reversed-p #'<= #'>=))))
 
+(defun array-span-member-p (probe type page data end)
+  "Search a validated span of packed non-NULL array elements.
+SQL-ARRAY-READ-FIXED-ELEMENT boxes large int8s and copies UUIDs. Compare
+integer words directly, splitting int8 so neither half needs a bignum."
+  (declare (type fixnum data end)
+           (inline page-u16 page-u32)
+           (optimize (speed 3) (safety 1)))
+  (ecase type
+    (:int2
+     (let ((key (ldb (byte 16 0) probe)))
+       (loop for i fixnum from data below end by 2 thereis (= key (page-u16 page i)))))
+    (:int4
+     (let ((key (ldb (byte 32 0) probe)))
+       (loop for i fixnum from data below end by 4 thereis (= key (page-u32 page i)))))
+    (:int8
+     (let ((lo (ldb (byte 32 0) probe))
+           (hi (ldb (byte 32 32) probe)))
+       (loop for i fixnum from data below end by 8
+               thereis (and (= lo (page-u32 page i))
+                            (= hi (page-u32 page (+ i 4)))))))
+    (:uuid
+     (let ((key (sql-uuid-bytes probe)))
+       (loop for i fixnum from data below end by +sql-uuid-size+
+               thereis (zerop (compare-octet-vector-to-span key page i +sql-uuid-size+)))))))
+
 (defun make-array-span-test (array overlap-p)
-  "Compare fixed-width elements with unique binary representations.
-PostgreSQL packs only non-NULL elements, so containment and overlap can
-scan the validated data span without expanding dimensions or NULL slots.
-Keep one encoded probe per scan regardless of the literal's size."
-  (let* ((type (sql-array-element-type-id array))
-         (width (sql-array-fixed-element-width type))
-         (probes (sql-array-elements array))
-         (key (make-array width :element-type '(unsigned-byte 8)))
-         (encoded +null+))
+  "Apply array_contain_compare's strict NULL semantics to packed elements."
+  (let ((type (sql-array-element-type-id array))
+        (probes (sql-array-elements array)))
     (lambda (page start end)
       (let ((data (sql-array-payload-layout page start end type nil)))
-        (flet ((matches (probe)
-                 (unless (eq probe +null+)
-                   (unless (eql probe encoded)
-                     (sql-array-write-fixed-element probe type key 0)
-                     (setf encoded probe))
-                   (loop for offset from data below end by width
-                           thereis (zerop (compare-octet-vector-to-span key page offset width))))))
-          (loop for probe across probes for i from 1
-                when (zerop (logand i 4095)) do (check-for-interrupts)
-                  when (eq overlap-p (matches probe)) return overlap-p
-                    finally (return (not overlap-p))))))))
+        (loop for probe across probes for i from 1
+              when (zerop (logand i 4095)) do (check-for-interrupts)
+                when (eq overlap-p (and (not (eq probe +null+))
+                                        (array-span-member-p probe type page data end)))
+                  return overlap-p
+              finally (return (not overlap-p)))))))
 
 (defun make-array-column-filter (qual heap-filter-p)
   "Use the stored array as the superset and retain ordinary decoding for TOAST."

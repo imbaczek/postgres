@@ -535,6 +535,33 @@ allocation fell from 210, 552 and 190 MB to 14.0, 15.3 and 13.6 MB
 GC CPU. All nine measured pairs met both 3× targets. The narrow int4 CPU
 margin warrants another sweep with the broader regression workloads.
 
+### Packed array membership
+
+On December 18, 2026, compare the packed word search against
+`c7b4fe2c965` using the three containment cases above. Run one sample per
+case on CPU 6 in ABBA ABBA order with fresh servers and precompiled builds.
+A is the parent and B is the candidate. Each run checks the sequential
+plan and 400 measured counts after 400 warmup scans. This targeted
+comparison leaves the frozen Suite v1 report unchanged.
+
+| Case | A CPU ms median (range) | B CPU ms median (range) | B / C CPU median (worst) | B / C wall ms | Allocation A / B bytes per scan |
+|---|---|---|---|---|---|
+| int4 | 181.0 (178.6–184.9) | 162.2 (157.9–165.1) | 1.80 (1.82) | 232 / 151 | 26,785 / 27,090 |
+| int8 | 183.3 (182.7–187.0) | 163.8 (160.6–177.6) | 1.77 (1.88) | 234 / 159 | 29,280 / 29,278 |
+| nullable int2 | 198.3 (196.4–306.2) | 179.6 (177.8–182.8) | 2.06 (2.11) | 253 / 150 | 26,107 / 26,179 |
+
+| Case | B / C ready KiB | B / C peak KiB | B / C growth KiB | Worst paired growth ratio |
+|---|---|---|---|---|
+| int4 | 158,696 / 14,688 | 159,572 / 19,174 | 860 / 4,454 | 0.20 |
+| int8 | 158,670 / 14,712 | 159,626 / 19,470 | 952 / 4,756 | 0.22 |
+| nullable int2 | 158,552 / 14,716 | 159,022 / 19,140 | 470 / 4,520 | 0.17 |
+
+Each column uses its own median unless marked otherwise. All 12 candidate
+pairs met both 3× limits. CPU pairs within 2× rose from 4 to 8. The
+306 ms parent observation is included. Separate allocation runs recorded
+zero GC CPU on both builds, with int4 allocation up 1.1%. These scans
+read packed heap values directly and require no spill.
+
 ## Column schema evolution
 
 In three 36,000-row runs, reusing the current heap page during index builds

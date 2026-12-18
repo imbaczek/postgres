@@ -2935,7 +2935,10 @@
                  (cond ((zerop (mod n 5)) +null+)
                        ((eq element :uuid)
                         (sql-uuid-input (format nil "abcdabcd-1234-5678-0000-~12,'0x" (mod n 7))))
-                       (t (+ (if (eq element :int8) (ash 1 62) -4) (mod n 7))))))
+                       ((eq element :int8)
+                        ;; Exercise both signs and collisions in either 32-bit half.
+                        (+ (ash (if (evenp n) -1 1) 62) (- (mod n 7) 3)))
+                       (t (- (mod n 7) 4)))))
           (let* ((values (map 'vector #'sample (loop for i below size collect (+ seed i))))
                  (array (make-sql-array :element-type-id element :elements values
                                         :dimensions (when (plusp size) (list size))
@@ -2944,10 +2947,10 @@
                  (end (+ padding (length payload)))
                  (page (make-array (+ end 3) :element-type '(unsigned-byte 8) :initial-element 255)))
             (replace page payload :start1 padding)
-            (loop for n below 4
+            (loop for n below 5
                   for probes = (make-sql-array
                                 :element-type-id element
-                                :elements (coerce (loop for i below n collect (sample (+ seed (* 3 i)))) 'vector)
+                                :elements (coerce (loop for i below n collect (sample (+ seed (if (= n 4) 7 0) (* 3 i)))) 'vector)
                                 :dimensions (when (plusp n) (list n))
                                 :lower-bounds (when (plusp n) '(1)))
                   always (loop for overlap in '(nil t)
