@@ -597,15 +597,19 @@ may provide the validated byte length of an inline datum instead of its data."
 #+sbcl
 (declaim (sb-ext:maybe-inline heap-inline-varlena-range))
 
-(defun heap-inline-varlena-range (bytes offset &optional (limit (length bytes)))
+(defun heap-inline-varlena-range (bytes offset &optional (limit (length bytes)) decline-p)
   "Return inclusive start and exclusive end offsets into BYTES, without copying.
 Accept only little-endian inline short or uncompressed four-byte headers;
-reject external and compressed datums and lengths outside BYTES."
+reject external and compressed datums and lengths outside BYTES.
+With DECLINE-P return NIL for missing headers or non-inline values so
+scan predicates can request ordinary deformation and TOAST handling."
   (when (>= offset limit)
+    (when decline-p (return-from heap-inline-varlena-range nil))
     (error "Truncated varlena header"))
   (let* ((header (aref bytes offset))
          (shortp (oddp header)))
     (when (or (= header 1) (and (not shortp) (logbitp 1 header)))
+      (when decline-p (return-from heap-inline-varlena-range nil))
       (error "Unsupported external or compressed varlena datum"))
     (unless (or shortp (<= (+ offset 4) limit))
       (error "Truncated varlena header"))
@@ -1507,10 +1511,8 @@ Return true for external or compressed values so ordinary deformation qualifies 
                         cursor
                         (+ start (align-up (- cursor start) 4)))))
         (when (>= offset limit) (ereport "XX001" "truncated heap attribute"))
-        (let ((header (aref page offset)))
-          (or (= header 1) (= (logand header 3) 2)
-              (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit)
-                (funcall matches page begin end))))))))
+        (multiple-value-bind (begin end) (heap-inline-varlena-range page offset limit t)
+          (or (not begin) (funcall matches page begin end)))))))
 
 (defun heapam-scan-page (page block columns snapshot callback &optional prefilter demand values-filter raw-filter decode-through row-buffer fixed-layout)
   ;; Check visibility from the tuple header before copying or deforming attributes.

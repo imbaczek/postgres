@@ -609,10 +609,19 @@
 
 (rove:deftest unit-inline-varlena-invalid-lengths
     (dolist (bytes (list #(0) #(0 0 0 0) #(8 0 0 0) #(40 0 0 0 1)))
-      (rove:ok (handler-case
-                   (progn (heap-inline-varlena-range bytes 0) nil)
-                 (error () t))
-               "truncated and invalid four-byte varlena lengths are rejected")))
+      (dolist (decline-p '(nil t))
+        (rove:ok (handler-case
+                     (progn (heap-inline-varlena-range bytes 0 (length bytes) decline-p) nil)
+                   (error () t))
+                 "invalid four-byte lengths are errors even during predicate evaluation")))
+  (rove:ok (null (heap-inline-varlena-range #(0 3) 1 1 t))
+           "a valid header beyond the tuple limit is unavailable")
+  (dolist (bytes (list #() #(1) #(2) #(6)))
+    (rove:ok (null (heap-inline-varlena-range bytes 0 (length bytes) t))
+             "a missing, external or compressed header requires full deformation")
+    (rove:ok (handler-case (progn (heap-inline-varlena-range bytes 0) nil)
+               (error () t))
+             "strict readers require an inline value")))
 
 (cl-spec:defproperty unit-external-varlena-roundtrip
     ((raw-size (range integer 4 1073741823))

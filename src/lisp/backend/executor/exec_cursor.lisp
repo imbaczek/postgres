@@ -250,13 +250,14 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
     (lambda (offset my-xid)
       (heap-page-item-visibility page offset snapshot my-xid state terminal-status-cache))))
 
-(declaim (inline inline-text-field-cursor))
+(declaim (inline inline-varlena-field-cursor))
 
-(defun inline-text-field-cursor (page start limit prefix alignment)
-  "Locate an inline text header, skipping padding when present."
+(defun inline-varlena-field-cursor (page start limit prefix aligned)
+  "Use the padded offset only when a zero byte follows the fixed prefix.
+Short varlena headers may start at the unaligned offset."
   (let ((cursor (+ start prefix)))
-    (if (and (< cursor limit) (zerop (aref page cursor)))
-        (+ start (align-up prefix alignment))
+    (if (and (/= aligned prefix) (< cursor limit) (zerop (aref page cursor)))
+        (+ start aligned)
         cursor)))
 
 (defun make-inline-integer-reader (columns text-slot key-slot)
@@ -271,7 +272,7 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
       (when (and reader text-prefix)
         (let ((alignment (column-align column))
               (width (column-fixed-size column))
-              (text-alignment (and text-slot (column-align (aref columns text-slot))))
+              (aligned (and text-slot (align-up text-prefix (column-align (aref columns text-slot)))))
               (max-alignment (maxalign 1)))
           (flet ((key-offset (first cursor)
                    (let ((prefix (heap-fixed-prefix-end columns key-slot first cursor)))
@@ -291,8 +292,8 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
                   (let ((offset
                           (if fixed-offset
                               (+ start fixed-offset)
-                              (let* ((cursor (inline-text-field-cursor
-                                              page start limit text-prefix text-alignment))
+                              (let* ((cursor (inline-varlena-field-cursor
+                                              page start limit text-prefix aligned))
                                      (end (nth-value 1 (heap-inline-varlena-range page cursor limit))))
                                 (+ end (svref offsets (mod (- end start) max-alignment)))))))
                     (unless (<= (+ offset width) limit)
@@ -437,16 +438,16 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
 
 (defun make-inline-octet-column-reader (columns slot row)
   "Read the raw length of one inline value after a fixed prefix, or fall back."
-  (let ((prefix (heap-fixed-prefix-end columns slot))
-        (natts (length columns))
-        (alignment (column-align (aref columns slot))))
+  (let* ((prefix (heap-fixed-prefix-end columns slot))
+         (natts (length columns))
+         (aligned (when prefix (align-up prefix (column-align (aref columns slot))))))
     (when prefix
       (lambda (page start limit infomask)
         (declare (type (vector (unsigned-byte 8)) page)
                  (type fixnum start limit infomask)
                  #+sbcl (inline heap-varlena-physical-end-and-raw-size heap-inline-varlena-range))
         (when (canonical-inline-heap-row-p page start limit infomask natts)
-          (let ((cursor (inline-text-field-cursor page start limit prefix alignment)))
+          (let ((cursor (inline-varlena-field-cursor page start limit prefix aligned)))
             (when (and (< cursor limit) (/= (aref page cursor) 1))
               (multiple-value-bind (end raw-size)
                   (heap-varlena-physical-end-and-raw-size page cursor limit)
@@ -468,21 +469,22 @@ such as regex programs and Top-N cutoffs require ASCII."
          (alignment (column-align (aref columns slot)))
          (text-p (member (pg-column-type (aref columns slot)) '(:text :varchar))))
     (when prefix
-      (lambda (page start limit infomask)
-        (when (canonical-inline-heap-row-p page start limit infomask natts)
-          (multiple-value-bind (first end)
-              (inline-uncompressed-varlena-range
-               page (inline-text-field-cursor page start limit prefix alignment) limit)
-            (when first
-              (cond (utf8-p (funcall compare page first end))
-                    ((or (not text-p) (%octet-span-ascii-p page first end))
-                     (values (funcall compare page first end) t))))))))))
-
-(defun inline-uncompressed-varlena-range (page cursor limit)
-  (when (< cursor limit)
-    (let ((tag (aref page cursor)))
-      (unless (or (= tag 1) (= (logand tag 3) 2))
-        (heap-inline-varlena-range page cursor limit)))))
+      (let ((aligned (align-up prefix alignment)))
+        (declare (type fixnum prefix aligned natts))
+        (lambda (page start limit infomask)
+          (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                   (type fixnum start limit infomask)
+                   (inline page-u16 page-u32 heap-inline-varlena-range)
+                   (optimize (speed 3)))
+          (when (canonical-inline-heap-row-p page start limit infomask natts)
+            (multiple-value-bind (first end)
+                (heap-inline-varlena-range
+                 page (inline-varlena-field-cursor page start limit prefix aligned)
+                 limit t)
+              (when first
+                (cond (utf8-p (funcall compare page first end))
+                      ((or (not text-p) (%octet-span-ascii-p page first end))
+                       (values (funcall compare page first end) t)))))))))))
 
 (defun make-inline-text-pair-predicate (columns subject-slot pattern-slot compare)
   "Locate adjacent inline text operands after a fixed-width tuple prefix."
@@ -492,20 +494,22 @@ such as regex programs and Top-N cutoffs require ASCII."
     (when (and (= next-slot (1+ slot)) (< next-slot natts)
                (member (pg-column-type (aref columns slot)) '(:text :varchar))
                (member (pg-column-type (aref columns next-slot)) '(:text :varchar)))
-      (let ((prefix (heap-fixed-prefix-end columns slot))
-            (alignment (column-align (aref columns slot)))
-            (next-alignment (column-align (aref columns next-slot)))
-            (subject-first (< subject-slot pattern-slot)))
+      (let* ((prefix (heap-fixed-prefix-end columns slot))
+             (aligned (when prefix (align-up prefix (column-align (aref columns slot)))))
+             (next-alignment (column-align (aref columns next-slot)))
+             (subject-first (< subject-slot pattern-slot)))
         (when prefix
           (lambda (page start limit infomask)
             (when (canonical-inline-heap-row-p page start limit infomask natts)
               (multiple-value-bind (first end)
-                  (inline-uncompressed-varlena-range
-                   page (inline-text-field-cursor page start limit prefix alignment) limit)
+                  (heap-inline-varlena-range
+                   page (inline-varlena-field-cursor page start limit prefix aligned) limit t)
                 (when first
                   (multiple-value-bind (second finish)
-                      (inline-uncompressed-varlena-range
-                       page (inline-text-field-cursor page start limit (- end start) next-alignment) limit)
+                      (heap-inline-varlena-range
+                       page (let ((offset (- end start)))
+                              (inline-varlena-field-cursor page start limit offset (align-up offset next-alignment)))
+                       limit t)
                     (when (and second (%octet-span-ascii-p page first end)
                                (%octet-span-ascii-p page second finish))
                       (if subject-first
