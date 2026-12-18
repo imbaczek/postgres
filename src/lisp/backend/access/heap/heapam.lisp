@@ -1017,13 +1017,13 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
 
 (defun heap-page-add-tuple (page tuple block allow-reuse &optional (reuse-start-slot 1) compaction-scratch-cell)
   "Add TUPLE and associate its header with the stable line pointer."
-  (multiple-value-bind (offnum reused-p)
+  (declare (inline page-set-u32))
+  (multiple-value-bind (offnum reused-p offset)
       (page-add-item page tuple :allow-reuse allow-reuse :reuse-start-slot reuse-start-slot
                                 :compaction-scratch-cell compaction-scratch-cell)
     (when offnum
-      (let ((offset (page-get-lp page offnum)))
-        (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
-        (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum)))
+      (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
+      (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum))
     (values offnum reused-p)))
 
 (defun heap-insert-space (tuple)

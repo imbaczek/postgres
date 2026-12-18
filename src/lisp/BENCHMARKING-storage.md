@@ -2,6 +2,36 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Page insertion during ALTER TYPE
+
+Compute the slot and fit from the current page boundaries, refreshing
+both boundaries after compaction. Like PageAddItemExtended, keep the
+aligned item offset available when updating the page. Return that offset
+to the heap so it can write the tuple's CTID directly. B-tree callers
+still receive the line pointer number.
+
+The local archive `../pg-ha-artifacts/pg-rewrite.QWe81w` holds
+`glfinal.log`. On CPU 6, alternate the insertion functions from
+`a20febea532` and the candidate in ABBA order four times per case.
+Time ALTER on 36,000 rows inside a transaction, roll back outside the
+timer and verify a committed rewrite afterward. Allocation includes
+the measurement calls. Separately, `glpaired.log` records three fresh
+server pairs per frozen storage case with commit included.
+
+| Rewrite | A/B median CPU ms | Allocated MB before / after | CPU vs C median / max | Max RSS growth vs C | Peak KiB Lisp / C |
+|---|---|---|---|---|---|
+| Integer to bigint | 26.37 / 24.08 | 9.05 / 9.02 | 2.23 / 2.24 | 0.43 | 165,240 / 30,176 |
+| Text to integer | 32.14 / 29.07 | 8.36 / 8.35 | 2.24 / 2.24 | 0.31 | 163,648 / 30,588 |
+| Shuffled integer to bigint | 29.57 / 27.12 | 9.07 / 9.05 | 2.21 / 2.31 | 0.48 | 166,068 / 30,828 |
+
+CPU fell 8–10% with little allocation change. All nine rewrite pairs
+met 3× CPU and 2× RSS growth. All 15 P07 catalog pairs met 2× for
+both metrics. Catalog peak RSS reached 162,116 KiB Lisp and 26,116 KiB C.
+After a checkpoint before each ALTER and an immediate shutdown after
+commit, all three cases preserved the new type, row count, sums, index
+plan and point result on restart (`glrestart.log`). These targeted checks
+leave the full Suite v1 result unchanged.
+
 ## Planner statistics and costing
 
 The same harness accepts `--analyze-memory` and an optional

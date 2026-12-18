@@ -1,6 +1,36 @@
 ;;;; primitives-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(cl-spec:defproperty inserted-page-offset-survives-compaction
+    ((size (range integer 1 255)))
+  (:about page-add-item page-get-lp)
+  (:trials (:normal 64))
+  (let* ((page (page-init))
+         (span (make-array (+ size 2) :element-type '(unsigned-byte 8) :initial-element 13))
+         (keep (make-array (- +blcksz+ +size-of-page-header+ (* 2 +size-of-item-id+) (maxalign size))
+                           :element-type '(unsigned-byte 8) :initial-element 17)))
+    (setf (aref span 0) 11 (aref span (1+ size)) 19)
+    (page-add-item page span :start 1 :end (1+ size))
+    (page-add-item page keep)
+    (page-mark-unused page 1)
+    (multiple-value-bind (slot recycled offset)
+        (page-add-item page span :allow-reuse t :start 1 :end (1+ size))
+      (and recycled (= slot 1) (= offset (page-get-lp page slot))
+           (zerop (page-free-space page))
+           (equalp (page-item-data page slot) (subseq span 1 (1+ size)))
+           (equalp (page-item-data page 2) keep)
+           (null (page-add-item page span))))))
+
+(rove:deftest page-insertion-returns-physical-offset
+    (unit-check-property 'inserted-page-offset-survives-compaction)
+  (let ((page (page-init)))
+    (page-add-item page #(1 2 3))
+    (multiple-value-bind (slot reused offset)
+        (page-add-item page #(4 5 6 7) :offset-number 1)
+      (rove:ok (and (= slot 1) (not reused) (= offset (page-get-lp page 1))))
+      (rove:ok (equalp (page-item-data page 1) #(4 5 6 7)))
+      (rove:ok (equalp (page-item-data page 2) #(1 2 3))))))
+
 (rove:deftest test-page-roundtrip
     (let ((p (page-init (make-page))))
       (rove:ok (= (page-lp-count p) 0) "empty page has no line pointers")

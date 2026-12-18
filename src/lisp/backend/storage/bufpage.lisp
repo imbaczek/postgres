@@ -173,8 +173,13 @@ both spans in bytes. Word equality is independent of byte order."
        (= special +blcksz+)
        (zerop (mod (- lower +size-of-page-header+) +size-of-item-id+))))
 
+(declaim (inline line-pointer-count-for-lower))
+
+(defun line-pointer-count-for-lower (lower)
+  (floor (- lower +size-of-page-header+) +size-of-item-id+))
+
 (defun page-lp-count (page)
-  (floor (- (page-lower page) +size-of-page-header+) +size-of-item-id+))
+  (line-pointer-count-for-lower (page-lower page)))
 
 #+sbcl
 (declaim (sb-ext:maybe-inline page-get-lp))
@@ -305,21 +310,12 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
           (locally (declare (optimize (speed 3))) (compact page new))
           (compact page new)))))
 
-(defun page-ensure-space (page extra aligned &optional compaction-scratch-cell)
-  (when (>= (page-free-space page) (+ extra aligned))
-    (return-from page-ensure-space t))
-  (page-compact page
-                (when compaction-scratch-cell
-                  (or (car compaction-scratch-cell)
-                      (setf (car compaction-scratch-cell) (make-page)))))
-  (>= (page-free-space page) (+ extra aligned)))
-
 (defun page-first-unused-slot (page &optional (start-slot 1))
   "Return the first reusable line pointer at or after the 1-based START-SLOT.
 Return NIL when no slot remains, including when START-SLOT is past the end."
   (check-type start-slot (integer 1 #.most-positive-fixnum))
   (let* ((lower (the fixnum (page-lower page)))
-         (slot-count (floor (- lower +size-of-page-header+) +size-of-item-id+))
+         (slot-count (line-pointer-count-for-lower lower))
          (start (if (<= start-slot slot-count)
                     (+ +size-of-page-header+ (* (1- start-slot) +size-of-item-id+))
                     (return-from page-first-unused-slot nil)))
@@ -350,37 +346,51 @@ index entry that can reference them and changed them to LP_UNUSED.
 A caller can advance REUSE-START-SLOT after consuming the earliest free slot
 on a private page. The car of COMPACTION-SCRATCH-CELL holds a separate private
 page allocated on demand.
-The second value indicates whether the slot was recycled."
+The second value indicates slot reuse. The third gives the new item's byte offset."
+  (declare (inline page-set-lp page-set-u32 maxalign))
   (when (or start-p end-p)
     (unless (and (integerp start) (integerp end) (<= 0 start end (length data)))
       (error "invalid page item span [~s, ~s)" start end)))
   (let* ((len (- end start))
          (aligned (maxalign len))
+         (lower (page-lower page))
+         (upper (page-upper page))
+         (next-slot (1+ (line-pointer-count-for-lower lower)))
          (slot nil)
          (reused-p nil))
     (cond
       (offset-number
-       (unless (<= 1 offset-number (1+ (page-lp-count page)))
+       (unless (<= 1 offset-number next-slot)
          (return-from page-add-item nil)))
       (allow-reuse
        (setf slot (page-first-unused-slot page reuse-start-slot)
              reused-p (not (null slot)))))
-    (unless (page-ensure-space page (if slot 0 +size-of-item-id+) aligned compaction-scratch-cell)
-      (return-from page-add-item nil))
+    ;; Compaction rebuilds both boundaries while preserving slot numbers.
+    (let ((required (+ (if slot 0 +size-of-item-id+) aligned)))
+      (when (> required (- upper lower))
+        (page-compact page
+                      (when compaction-scratch-cell
+                        (or (car compaction-scratch-cell)
+                            (setf (car compaction-scratch-cell) (make-page)))))
+        (setf lower (page-lower page) upper (page-upper page))
+        (when (> required (- upper lower)) (return-from page-add-item nil))))
     (unless slot
-      (setf slot (or offset-number (1+ (page-lp-count page))))
+      (setf slot (or offset-number next-slot))
       (when offset-number
-        (let ((pointer-start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+)))
-              (lower (page-lower page)))
+        (let ((pointer-start (+ +size-of-page-header+ (* (1- slot) +size-of-item-id+))))
           (when (< pointer-start lower)
             (replace page page :start1 (+ pointer-start +size-of-item-id+)
                                :start2 pointer-start :end2 lower))))
-      (incf (page-lower page) +size-of-item-id+))
-    (let ((newoff (- (page-upper page) aligned)))
+      (setf (page-lower page) (+ lower +size-of-item-id+)))
+    (let ((newoff (- upper aligned)))
       (setf (page-upper page) newoff)
-      (replace page data :start1 newoff :start2 start :end2 end)
+      (if (and (typep page '(simple-array (unsigned-byte 8) (*)))
+               (typep data '(simple-array (unsigned-byte 8) (*))))
+          (locally (declare (optimize (speed 3)))
+            (replace page data :start1 newoff :start2 start :end2 end))
+          (replace page data :start1 newoff :start2 start :end2 end))
       (page-set-lp page slot newoff +lp-normal+ len)
-      (values slot reused-p))))
+      (values slot reused-p newoff))))
 
 (defun page-item-data (page offnum)
   "Return a copy of the tuple bytes at 1-based OFFNUM, or NIL if not live."
