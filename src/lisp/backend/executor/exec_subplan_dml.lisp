@@ -1379,6 +1379,7 @@ value vectors for replay and tuples in a separate list."
                                      (member (pg-column-type column) '(:text :varchar)))
                                    columns)
                          (make-array width :initial-element nil)))
+         (write-row (make-heap-batch-writer columns xid cid layout text-scratch))
          (batch-size 64)
          (compaction-scratch-cell (unless indexes (list nil)))
          (tuple-buffers (make-array batch-size :initial-element nil))
@@ -1425,8 +1426,7 @@ value vectors for replay and tuples in a separate list."
                          (when (and batching-p
                                     (inline-insert-values-p values))
                            (flet ((form-tuple ()
-                                    (form-heap-tuple values columns xid 0 cid 0 0 nil layout
-                                                     (svref tuple-buffers pending) text-scratch)))
+                                    (funcall write-row values (svref tuple-buffers pending))))
                              (if indexes
                                  (handler-case (form-tuple)
                                    (pg-error (condition)

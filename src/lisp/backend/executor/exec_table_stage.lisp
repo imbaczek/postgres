@@ -427,10 +427,9 @@ checks still happen for each row before evaluating the next expression."
                                     (heap-varlena-type-p (pg-column-type column))))
                               (pg-class-columns source)))
          (varlena-p (some (lambda (column) (heap-varlena-type-p (pg-column-type column))) columns))
-         (fixed-layout (unless varlena-p
-                         (multiple-value-list (heap-tuple-layout (make-array width :initial-element 0) columns))))
          (xid (backend-xid *backend*))
          (cid (backend-command-id *backend*))
+         (write-row (make-heap-batch-writer columns xid cid layout))
          (protection (statement-protection-snapshot))
          (pending nil)
          (workspace (make-array 256 :initial-element nil))
@@ -458,7 +457,7 @@ checks still happen for each row before evaluating the next expression."
            (with-btree-relation-locks (toast-locks)
              (with-write-lock
                (setf values (toast-externalize-tuple-unlocked toast values columns xid cid)))))
-         (let ((bytes (form-heap-tuple values columns xid 0 cid 0 0 nil layout (aref workspace count) nil fixed-layout)))
+         (let ((bytes (funcall write-row values (aref workspace count))))
            (when (> (heap-insert-space bytes)
                     (- +blcksz+ +size-of-page-header+))
              (ereport "54000" "row is too large for a heap page"))

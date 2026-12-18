@@ -402,7 +402,69 @@ Its encoded payloads are valid until the caller reuses that scratch."
     (unless end (ereport "XX001" "unterminated name datum"))
     (bytes->string bytes :start start :end end)))
 
-(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch fixed-layout)
+(defun write-heap-tuple-header (bytes xmin xmax cid block off natts infomask hoff)
+  ;; HeapTupleHeaderData stores 32-bit TransactionIds. The allocator keeps
+  ;; full XIDs and advances the epoch when these low 32 bits wrap.
+  (page-set-u32 bytes +heap-tuple-xmin-off+ (xid32-of xmin))
+  (page-set-u32 bytes +heap-tuple-xmax-off+ (xid32-of xmax))
+  (page-set-u32 bytes +heap-tuple-cid-off+ cid)
+  (page-set-u32 bytes +heap-tuple-ctid-block-off+ block)
+  (page-set-u16 bytes +heap-tuple-ctid-offnum-off+ off)
+  (page-set-u16 bytes +heap-tuple-natts-off+ natts)
+  (page-set-u16 bytes +heap-tuple-infomask-off+ infomask)
+  (setf (aref bytes +heap-tuple-hoff-off+) hoff)
+  bytes)
+
+(defun fill-heap-tuple (bytes values columns offsets varlena-data)
+  "Fill attributes and the NULL bitmap in a zeroed tuple body, as in heap_fill_tuple."
+  (loop for i from 0 below (length columns)
+        for v = (aref values i)
+        for off = (aref offsets i)
+        for col = (aref columns i)
+        do (if (eq v +null+)
+               (let ((byte-index (+ +size-of-heap-tuple-header+ (floor i 8))))
+                 (setf (aref bytes byte-index)
+                       (logior (aref bytes byte-index) (ash 1 (mod i 8)))))
+               (case (pg-column-type col)
+                 (:timetz
+                  (page-set-u64 bytes off (logand (sql-timetz-microseconds v) #xffffffffffffffff))
+                  (page-set-u32 bytes (+ off 8) (logand (sql-timetz-zone-west v) #xffffffff)))
+                 (:interval
+                  (page-set-u64 bytes off (logand (sql-interval-microseconds v) #xffffffffffffffff))
+                  (page-set-u32 bytes (+ off 8) (logand (sql-interval-days v) #xffffffff))
+                  (page-set-u32 bytes (+ off 12) (logand (sql-interval-months v) #xffffffff)))
+                 (:float4 (page-set-u32 bytes off (sql-float-bits v :float4)))
+                 (:float8 (page-set-u64 bytes off (sql-float-bits v :float8)))
+                 (:bool (setf (aref bytes off) (if v 1 0)))
+                 (:uuid (sql-uuid-copy-octets v bytes off))
+                 (:name (heap-write-name v bytes off))
+                 (:int2
+                  (page-set-u16 bytes off (logand v #xffff)))
+                 ((:oid :xid :regcollation)
+                  (check-type v (unsigned-byte 32))
+                  (page-set-u32 bytes off v))
+                 ((:oid8 :xid8 :pg-lsn)
+                  (check-type v (unsigned-byte 64))
+                  (page-set-u64 bytes off v))
+                 ((:int4 :date)
+                  (page-set-u32 bytes off (logand v #xFFFFFFFF)))
+                 ((:int8 :time :timestamp :timestamptz)
+                  (page-set-u64 bytes off (logand v #xFFFFFFFFFFFFFFFF)))
+                 (otherwise
+                  (when (heap-varlena-type-p (pg-column-type col))
+                    (let ((data (aref varlena-data i)))
+                      (ecase (heap-varlena-header-size v data col)
+                        (0 (replace bytes data :start1 off))
+                        (1
+                         (setf (aref bytes off) (logior (ash (1+ (length data)) 1) 1))
+                         (replace bytes data :start1 (1+ off)))
+                        (4
+                         (page-set-u32 bytes off (logior (ash (+ 4 (length data)) 2)
+                                                         (if (heap-compressed-varlena-p v) 2 0)))
+                         (replace bytes data :start1 (+ off 4))))))))))
+  bytes)
+
+(defun form-heap-tuple (values columns xmin xmax cid block off &optional return-varlena-p layout-scratch destination text-scratch)
   "Build a HeapTupleHeaderData + null bitmap + attribute data byte vector.
 Inline :bytea values are octet vectors copied into the returned tuple; callers
 must keep them stable during this call. :varchar, :text, :json, :jsonb, :bytea and :numeric may instead be
@@ -412,81 +474,38 @@ the encoded varlena payloads for reuse within this row. A caller supplying
 LAYOUT-SCRATCH may reuse it once it has consumed the returned payloads.
 An octet DESTINATION must be private and disjoint from the input payloads.
 Reuse it when its size matches exactly, or allocate without changing it.
-TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are returned.
-FIXED-LAYOUT holds the five results of HEAP-TUPLE-LAYOUT for these fixed-width
-columns without NULLs. It must not alias mutable LAYOUT-SCRATCH."
+TEXT-SCRATCH may reuse bounded inline text encodings when no payloads are returned."
   (multiple-value-bind (cursor offsets varlena-data infomask hoff)
-      (if (and fixed-layout (not (find +null+ values)))
-          (values-list fixed-layout)
-          (heap-tuple-layout values columns nil layout-scratch
-                             (unless return-varlena-p text-scratch)))
-    (let ((natts (length columns))
-          (bytes (if (and destination (= (length destination) cursor))
+      (heap-tuple-layout values columns nil layout-scratch (unless return-varlena-p text-scratch))
+    (let ((bytes (if (and destination (= (length destination) cursor))
                      (fill destination 0)
-                     (make-array cursor :element-type '(unsigned-byte 8)
-                                        :initial-element 0))))
-      ;; HeapTupleHeaderData stores 32-bit TransactionIds. The allocator keeps
-      ;; full XIDs and advances the epoch when these low 32 bits wrap.
-      (page-set-u32 bytes +heap-tuple-xmin-off+ (xid32-of xmin))
-      (page-set-u32 bytes +heap-tuple-xmax-off+ (xid32-of xmax))
-      (page-set-u32 bytes +heap-tuple-cid-off+ cid)
-      (page-set-u32 bytes +heap-tuple-ctid-block-off+ block)
-      (page-set-u16 bytes +heap-tuple-ctid-offnum-off+ off)
-      (page-set-u16 bytes +heap-tuple-natts-off+ natts)
-      (page-set-u16 bytes +heap-tuple-infomask-off+ infomask)
-      (setf (aref bytes +heap-tuple-hoff-off+) hoff)
-      ;; Null bitmap.
-      (loop for i from 0 below natts
-            when (eq (aref values i) +null+)
-              do (let ((byte-index (+ +size-of-heap-tuple-header+
-                                      (floor i 8)))
-                       (bit (mod i 8)))
-                   (setf (aref bytes byte-index)
-                         (logior (aref bytes byte-index) (ash 1 bit)))))
-      ;; Attribute data.
-      (loop for i from 0 below natts
-            for v = (aref values i)
-            for off = (aref offsets i)
-            for col = (aref columns i)
-            do (unless (eq v +null+)
-                 (case (pg-column-type col)
-                   (:timetz
-                    (page-set-u64 bytes off (logand (sql-timetz-microseconds v) #xffffffffffffffff))
-                    (page-set-u32 bytes (+ off 8) (logand (sql-timetz-zone-west v) #xffffffff)))
-                   (:interval
-                    (page-set-u64 bytes off (logand (sql-interval-microseconds v) #xffffffffffffffff))
-                    (page-set-u32 bytes (+ off 8) (logand (sql-interval-days v) #xffffffff))
-                    (page-set-u32 bytes (+ off 12) (logand (sql-interval-months v) #xffffffff)))
-                   (:float4 (page-set-u32 bytes off (sql-float-bits v :float4)))
-                   (:float8 (page-set-u64 bytes off (sql-float-bits v :float8)))
-                   (:bool (setf (aref bytes off) (if v 1 0)))
-                   (:uuid (sql-uuid-copy-octets v bytes off))
-                   (:name (heap-write-name v bytes off))
-                   (:int2
-                    (page-set-u16 bytes off (logand v #xffff)))
-                   ((:oid :xid :regcollation)
-                    (check-type v (unsigned-byte 32))
-                    (page-set-u32 bytes off v))
-                   ((:oid8 :xid8 :pg-lsn)
-                    (check-type v (unsigned-byte 64))
-                    (page-set-u64 bytes off v))
-                   ((:int4 :date)
-                    (page-set-u32 bytes off (logand v #xFFFFFFFF)))
-                   ((:int8 :time :timestamp :timestamptz)
-                    (page-set-u64 bytes off (logand v #xFFFFFFFFFFFFFFFF)))
-                   (otherwise
-                    (when (heap-varlena-type-p (pg-column-type col))
-                      (let ((data (aref varlena-data i)))
-                        (ecase (heap-varlena-header-size v data col)
-                          (0 (replace bytes data :start1 off))
-                          (1
-                           (setf (aref bytes off) (logior (ash (1+ (length data)) 1) 1))
-                           (replace bytes data :start1 (1+ off)))
-                          (4
-                           (page-set-u32 bytes off (logior (ash (+ 4 (length data)) 2)
-                                                           (if (heap-compressed-varlena-p v) 2 0)))
-                           (replace bytes data :start1 (+ off 4))))))))))
+                     (make-array cursor :element-type '(unsigned-byte 8) :initial-element 0))))
+      (write-heap-tuple-header bytes xmin xmax cid block off (length columns) infomask hoff)
+      (fill-heap-tuple bytes values columns offsets varlena-data)
       (if return-varlena-p (values bytes varlena-data) bytes))))
+
+(defun make-heap-batch-writer (columns xid cid scratch &optional text-scratch)
+  "Bind the invariant header and offsets for a batch of new heap tuples.
+The template resets padding and unused name bytes on each reuse. A NULL
+can shift every later field, so keep its scratch separate from cached offsets.
+Each row must have exactly one value per column. The destination must
+be private until page insertion has copied the tuple."
+  (let ((width (length columns)))
+    (flet ((encode (values destination)
+             (form-heap-tuple values columns xid 0 cid 0 0 nil scratch destination text-scratch)))
+      (if (every #'column-fixed-size columns)
+          (multiple-value-bind (size offsets data mask hoff)
+              (heap-tuple-layout (make-array width :initial-element 0) columns)
+            (let ((template (make-array size :element-type '(unsigned-byte 8) :initial-element 0)))
+              (write-heap-tuple-header template xid 0 cid 0 0 width mask hoff)
+              (lambda (values destination)
+                (if (find +null+ values)
+                    (encode values destination)
+                    (let ((bytes (if (and destination (= (length destination) size))
+                                     (replace destination template)
+                                     (copy-seq template))))
+                      (fill-heap-tuple bytes values columns offsets data))))))
+          #'encode))))
 
 (defun heap-encode-external-varlena (pointer)
   "Return a fresh little-endian physical descriptor, validating field widths.

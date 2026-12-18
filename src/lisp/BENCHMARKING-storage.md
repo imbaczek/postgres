@@ -2,6 +2,36 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing heap tuple headers and layouts
+
+The P09 profiles from the page field trials below attributed 16–18% of
+CPU samples to tuple formation including callees. ALTER TYPE and generated
+INSERT SELECT now prepare a zeroed tuple with its transaction header and
+fixed offsets once per statement. Rows with NULLs or variable-width columns
+still compute their own layout. Both paths write attributes and bitmap bits
+in the same pass, following PostgreSQL's `heap_fill_tuple`.
+
+The local archive `../pg-ha-artifacts/pg-tuple-batch.8g9ySy` contains
+the previous functions from `87fd28793ca`, scripts and logs. On CPU 6,
+`gytrial.log` and `gyhold.log` use the same BAAB method and controls as
+the page field trials. Each measurement averages eight statements with
+GC included and rollback outside the timer. The table shows medians per
+statement. Allocation changed little.
+
+| Workload | CPU ms A → B | Faster batches | Allocated MB A → B | CPU vs C median / max | Max RSS growth vs C | Peak KiB Lisp / C |
+|---|---|---|---|---|---|---|
+| Integer to bigint | 21.23 → 19.73 | 8/8 | 9.06 → 9.05 | 1.796 / 1.841 | 0.45 | 165,608 / 30,268 |
+| Text to integer | 26.57 → 25.09 | 8/8 | 8.37 → 8.38 | 1.864 / 1.874 | 0.31 | 163,348 / 30,704 |
+| Shuffled integer to bigint | 24.15 → 22.98 | 7/8 | 9.05 → 9.05 | 1.803 / 1.840 | 0.52 | 166,688 / 30,388 |
+| Plain insert | 0.98 → 0.85 | 6/8 | 0.58 → 0.57 | — | — | — |
+| Indexed insert | 19.67 → 18.10 | 8/8 | 23.46 → 23.45 | — | — | — |
+
+Fresh-server comparisons including commit in `gypair.log` passed all
+nine P09 pairs at 2× CPU and RSS growth. After a checkpoint before
+each rewrite and an immediate stop after commit, all three cases
+recovered with the expected type, values and index scan. These targeted
+results leave the frozen Suite v1 score unchanged.
+
 ## Writing 16-bit page fields
 
 CPU profiles of the three P09 rewrites attributed 12–14% of samples
