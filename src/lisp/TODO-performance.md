@@ -11,6 +11,13 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [combined qualification](BENCHMARKING.md#december-18-2026-combined-qualification)
+at `979696800cd` reached 163/167 CPU phases and 1,281/1,285 observations.
+All CPU medians met 3× and all RSS growth pairs met 2×. P05 projection,
+text join and parameterized index and P08 text pipeline hits each missed
+one observation. Recheck P01 statistics in the next qualification. It
+passed separately after correcting the expected full-partition window cost.
+
 ## Shared page cache for pg-lisp workers
 
 SQL workers run as SBCL threads in one process and can share immutable page

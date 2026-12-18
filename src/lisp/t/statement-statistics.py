@@ -659,7 +659,8 @@ def verify_window_statistics(connection):
     for query, costs in (
         ("SELECT row_number() OVER () FROM observed_index", (0, 90.08)),
         ("SELECT rank() OVER (ORDER BY y) FROM observed_index", (177.12, 212.96)),
-        ("SELECT sum(x) OVER () FROM observed_index", (None, None)),
+        # cost_windowagg charges 2047/2048 of the run cost before the first full-partition sum.
+        ("SELECT sum(x) OVER () FROM observed_index", (90.04, 90.08)),
     ):
         [[estimate]] = connection.query("EXPLAIN (FORMAT JSON) " + query)
         plan = json.loads(estimate)[0]["Plan"]

@@ -69,11 +69,49 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## December 18, 2026 combined qualification
+
+The [combined phase table](performance-v1-current.csv) covers `979696800cd`
+on CPU 6. The 161 frozen jobs took 1,045 seconds. All 1,285 paired
+observations were present. The suite exited with one failed diagnostic
+(28/29 passed). Local archive `../pg-ha-artifacts/pg-combined.Kg2FLr`
+retains the original failure and logs. Regenerating the report reproduced
+both JSON and CSV byte for byte.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 163/167 | 1,281/1,285 | 167/167 | 1,285/1,285 | 163/167 |
+| 2× | 86/167 | 896/1,285 | 167/167 | 1,285/1,285 | 86/167 |
+
+All 167 CPU medians met 3× and 112 met 2×. Absolute peaks reached
+226.40 MiB Lisp and 109.20 MiB C. The largest growth ratio was 1.47×.
+P07, P09, P10 and P11 passed every 3× pair, including all 868 view
+comparisons. Each of the four remaining phases missed once in three pairs.
+
+| Phase | Median CPU ratio | Worst CPU ratio |
+| --- | ---: | ---: |
+| P05 int4 projection | 2.61 | 3.06 |
+| P05 text join | 2.75 | 3.09 |
+| P05 parameterized index | 2.54 | 3.24 |
+| P08 text pipeline hit | 2.72 | 3.01 |
+
+Compared with [the previous run](performance-v1-keypages.csv), 3× CPU
+gained four phases and twelve observations. At 2×, CPU gained seven phases
+and 113 observations overall, while P10 fell from 181 to 178 of 198.
+P05 allocation diagnostics recorded 42–58% fewer median bytes per query
+on projection, text join, int4 right and full joins and both residual joins.
+
+P01 statistics expected absent costs for `sum(x) OVER ()`. The new
+WindowAgg estimate charges 2047/2048 of the 90.08 total before first
+output, giving 90.04 startup. The diagnostic passed separately after
+updating that assertion. The 325 C window comparisons, buffered cost
+checks, spill, cancellation and recovery checks also passed separately.
+
 ## December 18, 2026 scan and portal changes
 
 These are separate frozen v1 runs against `81a7983e12d` on CPU 6.
-The [phase table](performance-v1-current.csv) still records that reference.
-No combined score was measured. Each run passed 29/29 diagnostics and
+The [phase table](performance-v1-keypages.csv) records that reference.
+Each separate run passed 29/29 diagnostics and
 1,285/1,285 observations at 3× RSS growth. Absolute peaks are in MiB.
 
 | Change and local archive under `../pg-ha-artifacts/` | CPU medians ≤3× /167 | CPU phases ≤3× /167 | CPU pairs ≤3× /1,285 | CPU pairs ≤2× /1,285 | RSS phases ≤2× /167 | Peak Lisp / C |
@@ -94,7 +132,7 @@ misses to GC (`spikes.txt`). Keep the order and denominator fixed.
 
 ## December 18, 2026 count joins over filtered pages
 
-The [reference phase table](performance-v1-current.csv) uses the frozen v1
+The [reference phase table](performance-v1-keypages.csv) uses the frozen v1
 manifest and CPU 6. All 161 jobs passed validation in 1,072 s, including
 29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-keypages.dqhwyz`.
 
