@@ -21,23 +21,35 @@
                (setf hash (logand #x3fffffff (logxor (* hash 33) value-hash)))))
     hash))
 
+(declaim (inline hash-join-key-equal-p))
+
+(defun hash-join-key-equal-p (lhs rhs type)
+  "Recheck a hash collision with the admitted type's SQL equality."
+  (and (not (eq lhs +null+)) (not (eq rhs +null+))
+       (case type
+         ((:text :varchar) (string= lhs rhs))
+         (:numeric (zerop (sql-numeric-compare lhs rhs)))
+         (:inet (zerop (compare-sql-inet lhs rhs)))
+         (:uuid (zerop (sql-uuid-compare lhs rhs)))
+         ((:float4 :float8) (zerop (sql-float-compare lhs rhs)))
+         (:interval (= (sql-interval-comparison-value lhs)
+                       (sql-interval-comparison-value rhs)))
+         (otherwise (= lhs rhs)))))
+
 (defun hash-join-keys-equal-p (left right left-slots right-slots types)
-  "Recheck every component using SQL equality for the admitted type."
   (loop for left-slot across left-slots
         for right-slot across right-slots
         for type across types
-        for lhs = (aref left left-slot)
-        for rhs = (aref right right-slot)
-        always (and (not (eq lhs +null+)) (not (eq rhs +null+))
-                    (case type
-                      ((:text :varchar) (string= lhs rhs))
-                      (:numeric (zerop (sql-numeric-compare lhs rhs)))
-                      (:inet (zerop (compare-sql-inet lhs rhs)))
-                      (:uuid (zerop (sql-uuid-compare lhs rhs)))
-                      ((:float4 :float8) (zerop (sql-float-compare lhs rhs)))
-                      (:interval (= (sql-interval-comparison-value lhs)
-                                    (sql-interval-comparison-value rhs)))
-                      (otherwise (= lhs rhs))))))
+        always (hash-join-key-equal-p (aref left left-slot) (aref right right-slot) type)))
+
+(defun bind-hash-join-key-test (left-slots right-slots types)
+  "Resolve a single key once instead of walking three vectors per candidate."
+  (if (= (length types) 1)
+      (let ((a (aref left-slots 0)) (b (aref right-slots 0)) (type (aref types 0)))
+        (lambda (left right)
+          (hash-join-key-equal-p (aref left a) (aref right b) type)))
+      (lambda (left right)
+        (hash-join-keys-equal-p left right left-slots right-slots types))))
 
 (defstruct hash-join-row
   values origins presence matched-p)
@@ -429,10 +441,12 @@ overhead even for unboxed integers stored directly in the row vector."
                                      index)))
                                nil)))
 
-(defun probe-hash-join-entry (row origins presence entry probe-slots build-slots types residual
+(declaim (inline probe-hash-join-entry next-hash-join-entry))
+
+(defun probe-hash-join-entry (row origins presence entry key-test residual
                               build-left-p null-probe stats presence-cache output-row)
   (when stats (incf (hash-join-stats-candidates stats)))
-  (when (hash-join-keys-equal-p row (hash-join-row-values entry) probe-slots build-slots types)
+  (when (funcall key-test row (hash-join-row-values entry))
     (multiple-value-bind (joined present joined-origins toast joined-presence)
         (emit-hash-join-row row origins presence entry residual build-left-p presence-cache output-row)
       (when present
@@ -591,7 +605,8 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
   (unless (and (= (length probe-slots) (length build-slots) (length types))
                (plusp (length types)) (every #'hash-join-key-type-p types))
     (error "invalid hash join key definition"))
-  (let* ((filter-p (hash-join-spill-filter-p memory-limit preserve-probe-width))
+  (let* ((key-test (bind-hash-join-key-test probe-slots build-slots types))
+         (filter-p (hash-join-spill-filter-p memory-limit preserve-probe-width))
          (match-map-limit (when preserve-probe-width (max 1 (floor memory-limit 8))))
          (replay-limit (hash-join-replay-build-memory memory-limit match-map-limit))
          (build-limit (hash-join-initial-build-memory memory-limit preserve-probe-width))
@@ -677,7 +692,7 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
                              (multiple-value-bind (entry rest) (next-hash-join-entry buckets chain nil)
                                (multiple-value-bind (row present origins toast presence)
                                    (probe-hash-join-entry probe-row probe-origins probe-presence entry
-                                                          probe-slots build-slots types residual build-left-p
+                                                          key-test residual build-left-p
                                                           null-probe stats presence-cache output-row)
                                  (when (and present null-probe (compact-hash-build-p buckets))
                                    (setf (sbit (compact-hash-build-matched buckets) chain) 1))

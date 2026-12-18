@@ -336,6 +336,12 @@ def verify_hash_spill_cost(connection):
         node, temp = hash_join_metrics(connection, aggregate)
         assert (temp > 0) == (work_mem == "64kB"), node
         assert connection.query(aggregate) == [["7200"]]
+        # The second key selects one of six matches. The NULL pair still fails the first key.
+        composite = "SELECT count(*) " + source + " AND r.id = l.id"
+        paired, usage = hash_join_metrics(connection, composite)
+        assert (usage > 0) == (work_mem == "64kB"), paired
+        assert paired["Actual Rows"] == 1200, paired
+        assert connection.query(composite) == [["1200"]]
         costs.append((node["Startup Cost"], node["Total Cost"]))
         limited = projection + " LIMIT 1"
         plan = explain_text(connection, "EXPLAIN " + limited)
@@ -490,7 +496,8 @@ def verify_phase_cancellation(server, query, expected):
         ("spill", "append-hash-join-partition", 16, "t", "64kB"),
         ("repartition", "repartition-hash-join-side", 2, "t", "64kB"),
         ("load", "load-hash-join-build-block", 1, "t", "64kB"),
-        ("probe", "probe-hash-join-entry", 1, "t", "64kB"),
+        # A matched candidate reaches the residual ON test. Null extensions skip it.
+        ("probe", "emit-hash-join-row", 1, "(functionp (fifth args))", "64kB"),
         ("unmatched build", "emit-hash-join-row", 1,
          f"(and {unjoined} (zerop (length (third args))))", "64kB"),
         ("unmatched probe", "emit-hash-join-row", 1,

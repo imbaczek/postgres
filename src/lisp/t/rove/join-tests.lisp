@@ -25,6 +25,27 @@
     (rove:ok (equal (planner-equality-key-pairs join (hash-join-key-slots join))
                     '((0 . 1) (1 . 0))))))
 
+(cl-spec:defproperty bound-hash-keys-recheck-every-component
+    ((key (range integer -50000 50000)) (slot (range integer 0 3)))
+  (:about bind-hash-join-key-test)
+  (:trials (:normal 64))
+  (let* ((other (- 3 slot))
+         (left (make-array 5 :initial-element +null+))
+         (right (make-array 5 :initial-element +null+))
+         (single (bind-hash-join-key-test (vector slot) (vector other) #(:numeric)))
+         (both (bind-hash-join-key-test (vector slot 4) (vector other 4) #(:numeric :text))))
+    (setf (svref left slot) key (svref right other) (make-sql-decimal (* key 100) 2)
+          (svref left 4) "a" (svref right 4) "A")
+    (and (funcall single left right)
+         (not (funcall both left right))
+         (progn (setf (svref right 4) "a") (funcall both left right))
+         (loop for value in (list (1+ key) +null+)
+               do (setf (svref right other) value)
+               never (or (funcall single left right) (funcall both left right))))))
+
+(rove:deftest hash-join-rechecks-bound-keys
+    (unit-check-property 'bound-hash-keys-recheck-every-component))
+
 (rove:deftest hash-join-separates-keys-from-residuals
     (let* ((key '(:binop "=" (:col 3 :type :int4) (:col 1 :type :int4) :type :bool))
            (test '(:binop "<" (:col 2 :type :int4) (:col 4 :type :int4) :type :bool))

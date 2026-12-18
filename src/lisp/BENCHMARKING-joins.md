@@ -2,6 +2,46 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Binding hash join equality keys
+
+Resolve the two column positions and type of a single equality once at
+iterator creation. Like ExecScanHashBucket, recheck equality before
+applying the residual condition. Composite keys use the same per-value
+comparator. Inline the cursor advance and candidate check in the probe
+loop. The same test applies to resident rows and replayed partitions.
+
+On CPU 6 with 64 KiB work_mem, alternate the parent (`e38089a3985`) and
+candidate iterators in ABBA order four times per case. Each observation
+averages 100 batches of three queries, or 20 batches for wide left and
+int8 rows. The local archive `../pg-ha-artifacts/pg-hashchain.3WI5oR`
+contains `ghfinal.log` (off and original respectively). Measure C ratios
+separately using the frozen commands.
+
+| Case | CPU ms per batch before / after | CPU change | CPU vs C median / max |
+|---|---|---:|---|
+| int4 projection | 2.892 / 2.632 | −9.0% | 2.53 / 2.80 |
+| int4 residual | 2.672 / 2.470 | −7.5% | 2.07 / 2.40 |
+| text join | 3.585 / 3.250 | −9.3% | 2.19 / 2.37 |
+| wide left | 18.971 / 19.254 | +1.5% | 1.29 / 1.48 |
+| int4 right | 3.108 / 2.866 | −7.8% | 2.58 / 2.59 |
+| int4 full | 3.229 / 2.951 | −8.6% | 2.16 / 2.45 |
+| int8 rows | 7.082 / 6.792 | −4.1% | 2.74 / 2.79 |
+| int8 residual | 2.860 / 2.593 | −9.3% | 2.18 / 2.36 |
+
+The six largest gains held in all eight adjacent comparisons per case.
+Wide left was faster four times and slower four times. Its median paired
+change was −0.3%, while the table compares the two separate medians.
+Median allocated bytes per batch changed by less than 0.2% throughout.
+
+The targeted check ran all 24 paired P05 phases in two groups
+(`ghpairs.log` and `ghrest.log`). The frozen validator counted 23/24
+CPU phases and 71/72 observations within 3×, with 13/24 and 44/72
+within 2×. All growth pairs passed 2×. Peak RSS reached 239,136 KiB
+Lisp and 111,724 KiB C. All nine million-row spill cases passed both
+2× limits. The only 3× miss was the separate parameterized nested loop
+on its first batch, at 9.15 ms Lisp / 2.72 ms C (3.36×). Its three-pair
+median was 2.31×. These checks leave the full Suite v1 report unchanged.
+
 ## Binding length arguments in scalar aggregate lists
 
 The P05 text join profile at `d55a9d9cffd` put 8.2% of self samples
