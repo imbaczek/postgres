@@ -329,10 +329,10 @@ INTEGER-ONLY-P requires the batch integer qualification proof for EXPRESSION."
 
 (defun merge-hash-join-keys (prepared target-width source-width)
   "Use the SELECT hash-join key rules when equality covers MERGE's entire ON clause."
-  (multiple-value-bind (keys complete-p)
+  (multiple-value-bind (keys residual)
       (hash-join-key-slots (list :left-width target-width :right-width source-width
                                  :qual (getf prepared :on)))
-    (when complete-p keys)))
+    (unless residual keys)))
 
 (defun stream-merge-nested-candidates (prepared table source-width function)
   "Offer ON matches and needed unmatched rows from the statement snapshot.

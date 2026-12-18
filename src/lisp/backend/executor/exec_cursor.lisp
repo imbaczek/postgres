@@ -2446,7 +2446,9 @@ that can be reused on the next pull. Copy any values retained after the callback
 
 (defun make-physical-hash-join-iterator (node relations)
   (let* ((join (second node))
-         (qual (unless (getf join :hash-qual-covered-p) (getf join :qual)))
+         ;; Only an explicit NIL proves that the keys cover the whole ON clause.
+         (qual (getf join :hash-residual (getf join :qual)))
+         (test (bind-integer-row-comparison qual))
          (build-left-p (getf join :build-left-p))
          (probe-width (when (member (getf join :type) '(:left :full)) (getf join :right-width)))
          (build-width (when (member (getf join :type) '(:right :full)) (getf join :left-width)))
@@ -2481,7 +2483,8 @@ that can be reused on the next pull. Copy any values retained after the callback
                                  (setf (plan-node-metadata-hash-join-stats metadata) (make-hash-join-stats))))
                     :residual (when qual
                                 (lambda (row)
-                                  (let ((matched (true-p (eval-expr qual row))))
+                                  (let ((matched (if test (funcall test row)
+                                                     (true-p (eval-expr qual row)))))
                                     (when (and metadata (not matched))
                                       (incf (plan-node-metadata-filtered-row-count metadata)))
                                     matched)))))))

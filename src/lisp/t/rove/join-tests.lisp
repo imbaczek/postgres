@@ -1,6 +1,26 @@
 ;;;; join-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest hash-join-separates-keys-from-residuals
+    (let* ((key '(:binop "=" (:col 3 :type :int4) (:col 1 :type :int4) :type :bool))
+           (test '(:binop "<" (:col 2 :type :int4) (:col 4 :type :int4) :type :bool))
+           (same-side '(:binop "=" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool))
+           (disjunction (list :or key test :type :bool))
+           (qual (list :and (list :and same-side key :type :bool) disjunction :type :bool)))
+      (flet ((split (on)
+               (hash-join-key-slots (list :left-width 2 :right-width 2 :qual on))))
+        (multiple-value-bind (keys residual) (split qual)
+          (rove:ok (equalp keys '(#(0) #(0) #(:int4))))
+          (rove:ok (equal residual (list :and same-side disjunction :type :bool))))
+        (multiple-value-bind (keys residual) (split (list :and key test :type :bool))
+          (rove:ok keys)
+          (let ((accept (bind-integer-row-comparison residual)))
+            (rove:ok (funcall accept #(1 2 1 3)))
+            (rove:ng (funcall accept #(1 3 1 2)))
+            (rove:ng (funcall accept (vector 1 +null+ 1 3))))))
+      (rove:ok (merge-hash-join-keys (list :on key) 2 2))
+      (rove:ng (merge-hash-join-keys (list :on qual) 2 2))))
+
 (rove:deftest test-lazy-join-skips-inner-for-empty-outer
     (let ((right-opened 0)
           (emitted 0))

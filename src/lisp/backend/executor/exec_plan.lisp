@@ -224,27 +224,35 @@ physical two-way nested loop can apply a supported integer equality at the join.
       (t (list :seq-scan relation-index (pg-class-oid table))))))
 
 (defun hash-join-key-slots (join)
-  "Extract bare equijoin keys and indicate whether they cover the full qualifier."
+  "Return the hash slots and the ON condition left after the bucket equality checks."
   (let ((width (getf join :left-width))
         (right-width (getf join :right-width))
-        (terms (where-conjuncts (getf join :qual)))
         (left nil) (right nil) (types nil))
-    (dolist (qual terms)
-      (multiple-value-bind (a b equality-p) (equality-column-references qual)
-        (when (and equality-p (eq (expr-type a) (expr-type b))
-                   (hash-join-key-type-p (expr-type a)))
-          (when (> (second a) (second b)) (rotatef a b))
-          (when (and (<= 1 (second a) width)
-                     (< width (second b) (1+ (+ width right-width))))
-            (push (1- (second a)) left)
-            (push (- (second b) width 1) right)
-            (push (expr-type a) types)))))
-    (when types
-      (let ((covered-p (= (length types) (length terms))))
-        (values (list (coerce (nreverse left) 'vector)
-                      (coerce (nreverse right) 'vector)
-                      (coerce (nreverse types) 'vector))
-                covered-p)))))
+    (labels ((collect-key (qual)
+               (multiple-value-bind (a b equality-p) (equality-column-references qual)
+                 (when (and equality-p (eq (expr-type a) (expr-type b))
+                            (hash-join-key-type-p (expr-type a)))
+                   (when (> (second a) (second b)) (rotatef a b))
+                   (when (and (<= 1 (second a) width)
+                              (< width (second b) (1+ (+ width right-width))))
+                     (push (1- (second a)) left)
+                     (push (- (second b) width 1) right)
+                     (push (expr-type a) types)))))
+             (residual (qual)
+               (cond ((eq (first qual) :and)
+                      (let ((a (residual (second qual)))
+                            (b (residual (third qual))))
+                        (cond ((null a) b)
+                              ((null b) a)
+                              (t (list* :and a b (cdddr qual))))))
+                     ((collect-key qual) nil)
+                     (t qual))))
+      (let ((filter (residual (getf join :qual))))
+        (when types
+          (values (list (coerce (nreverse left) 'vector)
+                        (coerce (nreverse right) 'vector)
+                        (coerce (nreverse types) 'vector))
+                  filter))))))
 
 (defconstant +hash-join-entry-overhead-bytes+ 112)
 
@@ -319,7 +327,7 @@ Use a simple equality with statistics so the estimate has a match rate."
                       relations)
                (every (lambda (path) (eq (select-scan-path-kind path) :seq-scan)) paths)
                (hash-join-qual-reorderable-p (getf join :qual)))
-      (multiple-value-bind (keys covered-p) (hash-join-key-slots join)
+      (multiple-value-bind (keys residual) (hash-join-key-slots join)
         (when keys
           (with-write-lock
             (let ((left (getf (first relations) :table))
@@ -340,7 +348,7 @@ Use a simple equality with statistics so the estimate has a match rate."
                          (right-node (select-scan-plan-form 1 (second relations) (second paths) t)))
                     (unless (prefer-streaming-nested-loop-p prepared join left-node right-node relations
                                                             spill-pages left-rows right-rows)
-                      (list :hash-join (list* :hash-keys keys :hash-qual-covered-p covered-p
+                      (list :hash-join (list* :hash-keys keys :hash-residual residual
                                               :build-left-p build-left-p
                                               :estimated-build-bytes (min left-bytes right-bytes)
                                               :hash-spill-pages spill-pages join)

@@ -49,4 +49,4 @@
 
 (let ((original (symbol-function 'hash-join-key-slots)))
   (setf (symbol-function 'hash-join-key-slots)
-        (lambda (join) (values (funcall original join) nil))))
+        (lambda (join) (values (funcall original join) (getf join :qual)))))

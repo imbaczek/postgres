@@ -68,6 +68,35 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 hash join residuals
+
+The third v1 run took 1,084 seconds on CPU 6 with the same binaries and
+manifest. All 29 diagnostics passed. The local archive
+`../pg-ha-artifacts/pg-p05.xIqpbG/v1` contains the complete phase table,
+report and raw samples.
+
+| CPU limit | Original baseline | Loader collection | Hash join residuals |
+| --- | ---: | ---: | ---: |
+| 3× phases | 112/167 | 128/167 | 137/167 |
+| 3× observations | 1,120/1,285 | 1,164/1,285 | 1,171/1,285 |
+| 2× phases | 54/167 | 75/167 | 70/167 |
+| 2× observations | 430/1,285 | 475/1,285 | 456/1,285 |
+
+Hash joins now evaluate only predicates left after checking bucket keys.
+Median Lisp CPU per batch fell from 12.03 to 6.74 ms for int4 and 11.79 to
+7.21 ms for int8. Both still fail at 5.42× and 5.51×. Allocation remained
+near 3.27 and 3.47 MB with zero reported GC ms in the separate diagnostics.
+P05 stayed at 13/24. P08 reached 29/41 and P11 reached 21/28, though P11
+observations fell from 818 to 810/868. The unrelated pass changes do not
+establish a join speedup. Newly failing phases were parameterized_index,
+int8 pipeline hit and direct UUID view-suite query, all with passing medians.
+P07, P09 and P10 retained every pass at 3×. P10 fell from 58 to 52 passes
+at 2×. Of 30 misses, 19 exceeded 3× at the median.
+
+All RSS growth observations passed 2×, worst 1.439×. Independent maxima
+for ready / absolute peak / growth were 14.5 / 109.1 / 94.8 MiB for C and
+155.2 / 226.0 / 71.2 MiB for Lisp.
+
 ## December 18, 2026 loader collection
 
 The [second v1 run](performance-v1-loader.csv) used the same manifest,
