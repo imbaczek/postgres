@@ -1174,10 +1174,19 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
 available only after the join seals its small inner replay."
   slot counts)
 
+(defun select-scan-row-scratch (columns mode scratch ephemeral-slot reuse-row-p)
+  "A borrowing consumer needs only a fresh vector, with no mutable keys.
+Caller-supplied storage can also carry a Top-N cutoff, so keep its existing
+layout restrictions unless the consumer requested a single ephemeral slot."
+  (cond (reuse-row-p (list (make-array (length columns))))
+        ((and (or ephemeral-slot (member mode '(:fixed :inline)))
+              (eql (length (car scratch)) (length columns)))
+         scratch)))
+
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector borrow-text-p page-count)
+                                               rejector borrow-text-p page-count reuse-row-p)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1208,8 +1217,8 @@ available only after the join seals its small inner replay."
            (when (eq values-mode :toast-count)
              (make-select-filter-materializer table snapshot filter-slot pattern-slot)))
          (scratch (and (not placement) (not source)
-                       (or ephemeral-slot (member values-mode '(:fixed :inline)))
-                       (eql (length (car scratch)) (length columns)) scratch))
+                       (select-scan-row-scratch columns values-mode scratch ephemeral-slot
+                                                (and reuse-row-p (not capture-p) (not slice-plan)))))
          (reuse-key (top-n-reusable-key columns scratch))
          (fixed-layout (when (eq values-mode :fixed)
                          (make-scan-fixed-layout columns scratch reuse-key)))
@@ -2491,6 +2500,16 @@ that can be reused on the next pull. Copy any values retained after the callback
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
+(defun make-hash-join-input (node relations)
+  "Reuse the scan vector like a TupleTableSlot. Both build tables copy
+retained rows, partition writers consume them synchronously and a probe
+finishes its bucket before the next pull. Keep individual datums owned."
+  (if (eq (first node) :seq-scan)
+      (instrument-physical-plan-iterator
+       node (make-sequential-select-scan-iterator
+             node relations (physical-scan-relation node relations) :reuse-row-p t))
+      (make-physical-plan-iterator node relations)))
+
 (defun make-physical-hash-join-iterator (node relations &optional reuse-row-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
@@ -2510,12 +2529,12 @@ that can be reused on the next pull. Copy any values retained after the callback
                                     copy)
                                   relation))
                             relations))
-         (probe (make-physical-plan-iterator (if build-left-p (fourth node) (third node)) relations))
+         (probe (make-hash-join-input (if build-left-p (fourth node) (third node)) relations))
          (build nil)
          (iterator nil))
     (unwind-protect
          (progn
-           (setf build (make-physical-plan-iterator (if build-left-p (third node) (fourth node)) relations))
+           (setf build (make-hash-join-input (if build-left-p (third node) (fourth node)) relations))
            (destructuring-bind (probe-slots build-slots types) (getf join :hash-keys)
              (when build-left-p
                (rotatef probe-slots build-slots)

@@ -924,12 +924,17 @@
 
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)
-             (make-sql-iterator (lambda () (when rows (values (pop rows) t))))))
-      (dolist (scratch (list nil (make-array 3)))
+             ;; A heap scan can overwrite its slot on every pull, including EOF.
+             (let ((slot (make-array (length (first rows)))))
+               (make-sql-iterator
+                (lambda ()
+                  (fill slot +null+)
+                  (when rows (values (replace slot (pop rows)) t)))))))
+      (dolist (scratch (list nil (make-array 4)))
         (let ((join (make-hash-join-iterator
-                     (input #(1 "a") #(2 "b")) (input #(1) #(3))
+                     (input #(1 "a") #(2 "b")) (input #(1 "c") #(3 "d") #(1 "e"))
                      #(0) #(0) #(:int4) :output-row scratch
-                     :preserve-probe-width 1 :preserve-build-width 2))
+                     :preserve-probe-width 2 :preserve-build-width 2))
               (seen nil) (retained nil))
           (unwind-protect
                (map-sql-iterator
@@ -937,12 +942,13 @@
                        (push row seen)
                        (push (if scratch (copy-seq row) row) retained)))
             (close-sql-iterator join))
-          (rove:ok (= (length seen) 3))
+          (rove:ok (= (length seen) 4))
           (rove:ok (if scratch (every (lambda (row) (eq row scratch)) seen)
-                       (= (length (remove-duplicates seen :test #'eq)) 3)))
+                       (= (length (remove-duplicates seen :test #'eq)) 4)))
           (rove:ok (null (set-exclusive-or retained
-                                           (list #(1 "a" 1) (vector 2 "b" +null+)
-                                                 (vector +null+ +null+ 3))
+                                           (list #(1 "a" 1 "c") #(1 "a" 1 "e")
+                                                 (vector 2 "b" +null+ +null+)
+                                                 (vector +null+ +null+ 3 "d"))
                                            :test #'equalp)))))))
 
 (rove:deftest hash-join-preserves-real-origins-and-presence-across-repartition

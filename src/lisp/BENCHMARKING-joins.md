@@ -2,6 +2,38 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing sequential scan rows in hash joins
+
+On December 18, 2026, the join began borrowing one vector per physical
+heap scan. Build tables copy retained rows as in C's ExecHashTableInsert.
+Spill writers serialize each row before the next pull. The probe consumes
+its bucket before advancing. Origin and TOAST slice contexts keep owned
+rows, and the scan never overwrites a retained datum.
+
+The local archive `../pg-ha-artifacts/pg-hashinput.J4qgvp` contains
+`gffinal.sh` and `gfpairs.sh`. On CPU 6 with 64 KiB work_mem, alternate
+ordinary and reusable inputs in ABBA order four times per case. Each
+sample averages 100 batches of three queries, or 20 batches for wide left
+and int8 rows. Measure C ratios separately with the frozen join commands.
+
+| Case | CPU ms per batch before / after | Bytes per batch before / after | CPU vs C median / max | Max growth vs C |
+|---|---|---|---|---|
+| int4 projection | 2.890 / 2.876 | 471,956 / 261,211 | 2.63 / 3.11 | 0.07 |
+| int4 residual | 2.712 / 2.665 | 470,631 / 259,679 | 2.26 / 2.29 | 0.07 |
+| text join | 4.379 / 4.370 | 691,558 / 480,765 | 2.68 / 3.27 | 0.06 |
+| wide left | 19.090 / 19.209 | 20,753,453 / 20,645,646 | 1.32 / 1.52 | 1.46 |
+| int4 right | 3.179 / 3.173 | 487,096 / 276,227 | 2.50 / 2.95 | 0.07 |
+| int4 full | 3.244 / 3.207 | 487,192 / 276,649 | 2.51 / 2.81 | 0.07 |
+| int8 rows | 7.162 / 7.164 | 1,899,806 / 1,688,987 | 2.77 / 2.87 | 0.08 |
+| int8 residual | 2.867 / 2.858 | 578,799 / 368,003 | 2.35 / 2.49 | 0.07 |
+
+Allocation fell 30–45% on six cases. Median CPU differences stayed
+within 2%. An earlier short trial showed a 5% int4 residual slowdown
+that did not repeat. Among these 24 targeted pairs, 22 passed 3× CPU
+and all passed 2× RSS growth. Peak RSS reached 172,348 KiB Lisp and
+24,008 KiB C. Projection and text join still exceeded 3× on the third
+pair, as in the combined qualification. Suite v1 scores are unchanged.
+
 ## Binding scalar aggregate arguments
 
 In a 120-query cross join profile, GETF accounted for 23% of resident
