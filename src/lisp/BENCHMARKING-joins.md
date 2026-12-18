@@ -2505,6 +2505,51 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Moving integer averages
+
+The [window iterator](backend/executor/exec_cursor_window.lisp) can now
+remove outgoing rows for integer AVG in the same pass as SUM and COUNT.
+It follows the [C transitions](../backend/utils/adt/numeric.c) for int2
+and int4 with a checked bigint accumulator. Bigint inputs use a wider
+total. The result uses numeric division, including its rounding and scale.
+Inputs must be columns or constants with replayable filters. Other AVG
+inputs keep the ordinary frame replay path. The planner uses the same
+eligibility test for moving-frame costs.
+
+The local archive `../pg-ha-artifacts/pg-window-avg.OGOB6R` uses the
+1,000-row window cost fixture with smallint and bigint copies of the
+integer column. Each query orders by the integer column with
+`RANGE BETWEEN 100 PRECEDING AND CURRENT ROW`. The mixed case combines
+filtered AVG, SUM and COUNT. The control uses SUM and COUNT. All rows
+were checked against C. These diagnostics leave the frozen suite unchanged.
+
+Three ABBA rounds on CPU 6 swapped the eligibility predicate and
+aggregator from `a7535708f30` with the revised functions on one server.
+In `hffinal.log`, all 24 AVG pairs improved. Median CPU fell from
+21.63–23.76 to 2.14–2.18 ms for the three integer widths and from
+50.26 to 3.26 ms for mixed. Allocation fell from 17.75–17.77 to
+1.56 MB and from 20.96 to 1.81 MB respectively. Median GC CPU was zero
+afterward. The first implementation increased control allocation by
+125 KB per query. Final control allocation stayed near 1.08 MB and
+CPU went from 1.77 to 1.71 ms with three of six pairs faster.
+
+In `hfref.log`, three fresh server pairs each ran the five queries on CPU 9
+after a correctness pass. Median CPU ratios were 4.16× for int2, 4.00× for
+int4, 4.02× for int8, 4.23× for mixed and 3.34× for the control. All 15
+missed 3× CPU. Peak growth stayed below 0.43× C and absolute peaks were
+159,864 KiB Lisp and 17,644 KiB C. These comparisons preceded the final
+change to identify AVG slots once per partition.
+
+The final mixed profile over 500 queries collected 398 samples. Frame
+adjustment appeared in 13.6%, numeric division in 13.3%, copying sort
+values in 11.8% and estimating spill size in 8.3%. These inclusive
+figures can overlap. See `mixed.flat` and `mixed.graph` in the archive.
+
+The window differential passed 331 cases plus cost, binary portal
+resume, spill, cancellation and recovery checks. A cold build exceeded
+the test server startup timeout. After compilation the same script
+passed with the final code.
+
 ## Compact replay for window aggregates
 
 The [preceding table](#wider-sequential-replay-frames) measures the

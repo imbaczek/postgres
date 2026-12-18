@@ -23,6 +23,17 @@
                (setf rank next-rank dense next-dense))
           always (and (= rank start) (= dense groups)))))
 
+(rove:deftest moving-average-requires-replayable-integer-input
+    (flet ((admitted (input &optional filter)
+             (invertible-window-range-aggregate-p
+              (list :kind :avg :input input :type :numeric :aggregate-filter filter))))
+      (dolist (type '(:int2 :int4 :int8))
+        (rove:ok (admitted (list :col 1 :type type))))
+      (dolist (type '(:numeric :float4 :float8 :interval))
+        (rove:ok (not (admitted (list :col 1 :type type)))))
+      (rove:ok (not (admitted '(:func "nextval" nil :type :int8))))
+      (rove:ok (not (admitted '(:col 1 :type :int4) '(:func "random" nil :type :float8))))))
+
 (rove:deftest moving-window-small-integer-sum-checks-each-input
     (flet ((transition (start type direction &rest input)
              (let* ((totals (vector start))

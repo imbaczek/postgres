@@ -290,6 +290,17 @@ CASES += [
     "SELECT sum(DISTINCT v) OVER() FROM win_input",
 ]
 
+for datatype, high in (("int2", 32767), ("int4", 2147483647), ("int8", 9223372036854775807)):
+    # Keep the input a column so that moving frames can use inverse transitions.
+    # The first peer total exceeds the input width, including for bigint.
+    source = (f"(VALUES (1,1,{high}::{datatype}),(2,1,{high}::{datatype}),"
+              f"(3,2,NULL::{datatype}),(4,4,(-7)::{datatype}),(5,5,2::{datatype}),"
+              f"(6,5,1::{datatype})) s(id,k,v)")
+    for frame in ("1 PRECEDING AND CURRENT ROW", "1 FOLLOWING AND 2 FOLLOWING"):
+        CASES.append(f"SELECT id,avg(v) OVER w,avg(v) FILTER (WHERE id > 2) OVER w,"
+                     f"sum(v) OVER w,count(v) OVER w FROM {source} "
+                     f"WINDOW w AS (ORDER BY k RANGE BETWEEN {frame}) ORDER BY id")
+
 for mode in ("ROWS", "RANGE"):
     for tail in ("CURRENT ROW", "UNBOUNDED FOLLOWING"):
         for expression in ("sum(v)", "count(*)", "array_agg(v::text)"):
@@ -366,7 +377,8 @@ def check_resumed_relative_windows(peers, base, socket):
     sql = (
         "SELECT lead(id, 17, -1) OVER w, "
         "lag(CASE WHEN id % 7 = 0 THEN NULL ELSE payload END, id % 23) IGNORE NULLS OVER w, "
-        "first_value(payload) RESPECT NULLS OVER w, last_value(id) OVER w, nth_value(id, 4) OVER w "
+        "first_value(payload) RESPECT NULLS OVER w, last_value(id) OVER w, nth_value(id, 4) OVER w, "
+        "avg(id) FILTER (WHERE id % 3 <> 0) OVER w "
         f"FROM (SELECT id, '{'x' * 500}'::text || id::text AS payload "
         "FROM generate_series(1,2048) AS rows(id)) AS input "
         "WINDOW w AS (PARTITION BY id % 2 ORDER BY id RANGE BETWEEN 9 PRECEDING AND 5 FOLLOWING)"
@@ -507,6 +519,9 @@ def check_window_costs(peers):
     reference, native = [costs(peer, "lead(v, 300) OVER (ORDER BY k)") for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
     assert abs((native[1] - native[0]) - (reference[1] - reference[0]) * 700 / 900) <= 0.02, (reference, native)
+    moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
+    reference, native = [costs(peer, moving) for peer in peers]
+    assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
     for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node

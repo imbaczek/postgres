@@ -61,24 +61,24 @@ values-only reader also rules out expressions that need source presence."
          (case (getf descriptor :kind)
            (:count t)
            (:count-expr (member (first input) '(:col :const)))
-           (:sum (and (member (first input) '(:col :const))
-                      (member (expr-type input) '(:int2 :int4 :int8))))))))
+           ((:sum :avg) (and (member (first input) '(:col :const))
+                             (member (expr-type input) '(:int2 :int4 :int8))))))))
 
 (declaim (inline adjust-window-integer-sum))
 
 (defun adjust-window-integer-sum (total value type direction)
-  "Match the checked forward and wrapping inverse steps of C's int4 moving SUM."
+  "Match C's checked addition and wrapping inverse for moving int2/int4 SUM and AVG."
   (let ((updated (if (plusp direction) (+ total value) (- total value))))
     (cond ((or (not (eq type :int8)) (typep updated '(signed-byte 64))) updated)
           ((minusp direction) (sql-wrap-signed-int64 updated))
           (t (ereport "22003" "bigint out of range")))))
 
-(defun adjust-integer-window-frame (reader rows inputs sum-types counts totals direction &optional filters)
+(defun adjust-integer-window-frame (reader rows inputs accumulator-types counts totals direction &optional filters)
   "Add or remove rows according to each integer transition's arithmetic."
   (dotimes (index rows)
     (multiple-value-bind (item present) (sql-iterator-next reader)
       (unless present (error "Window frame exceeded its partition"))
-      (loop for input across inputs for sum-type across sum-types for slot from 0
+      (loop for input across inputs for accumulator-type across accumulator-types for slot from 0
             for filter = (and filters (aref filters slot))
             for environment = (cdr item)
             for value = (cond ((not (aggregate-filter-passes-p filter environment)) +null+)
@@ -86,12 +86,12 @@ values-only reader also rules out expressions that need source presence."
                               (t t))
             unless (eq value +null+)
               do (incf (aref counts slot) direction)
-                 (when sum-type
+                 (when accumulator-type
                    (setf (aref totals slot)
-                         (adjust-window-integer-sum (aref totals slot) value sum-type direction)))))))
+                         (adjust-window-integer-sum (aref totals slot) value accumulator-type direction)))))))
 
 (defun make-invertible-window-range-aggregator (store aggregates)
-  "Maintain exact COUNT and integer SUM with one forward reader per boundary.
+  "Maintain COUNT, integer SUM and integer AVG with one forward reader per boundary.
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
       (make-query-replay-reader store :bookmark-p t :values-only-p t
@@ -104,9 +104,14 @@ The caller consumes the borrowed result vector before advancing either reader."
       (let* ((inputs (map 'vector (lambda (item) (getf item :input)) aggregates))
              (filters (when (some (lambda (item) (getf item :aggregate-filter)) aggregates)
                         (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
-             (sum-types (map 'vector (lambda (item)
-                                       (when (eq (getf item :kind) :sum) (getf item :type)))
-                             aggregates))
+             (accumulator-types (map 'vector (lambda (item)
+                                               ;; AVG returns numeric even with a checked int8 accumulator.
+                                               (case (getf item :kind)
+                                                 (:sum (getf item :type))
+                                                 (:avg (if (eq (expr-type (getf item :input)) :int8)
+                                                           :numeric :int8))))
+                                     aggregates))
+             (averages (map 'vector (lambda (item) (eq (getf item :kind) :avg)) aggregates))
              (counts (make-array (length aggregates) :initial-element 0))
              (totals (make-array (length aggregates) :initial-element 0))
              (results (make-array (length aggregates)))
@@ -121,17 +126,19 @@ The caller consumes the borrowed result vector before advancing either reader."
                    (funcall leave-position head-bookmark)
                    (setf next new-head))
                   ((> new-head head)
-                   (adjust-integer-window-frame leaving (- new-head head) inputs sum-types counts totals -1 filters)))
+                   (adjust-integer-window-frame leaving (- new-head head) inputs accumulator-types counts totals -1 filters)))
             (setf head new-head)
             (when (> tail next)
-              (adjust-integer-window-frame entering (- tail next) inputs sum-types counts totals 1 filters)
+              (adjust-integer-window-frame entering (- tail next) inputs accumulator-types counts totals 1 filters)
               (setf next tail))
-            (map-into results
-                      (lambda (sum-type count total)
-                        (cond ((not sum-type) count)
-                              ((zerop count) +null+)
-                              (t total)))
-                      sum-types counts totals)))))))
+            (loop for average-p across averages for slot from 0
+                  for count across counts for total across totals for accumulator-type across accumulator-types
+                  do (setf (aref results slot)
+                           (cond ((not accumulator-type) count)
+                                 ((zerop count) +null+)
+                                 (average-p (sql-numeric-division total count))
+                                 (t total))))
+            results))))))
 
 (defun make-window-frame-aggregator (store aggregates moving-head-p)
   "Reuse an append-only prefix, use exact inverse steps, or replay from the head."
