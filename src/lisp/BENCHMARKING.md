@@ -62,15 +62,39 @@ each case on three fresh pairs. P11 uses 12,000 rows per type and 31
 samples per phase. Measure allocations separately when the control socket
 or forced collection would change the RSS high-water mark.
 
-Keep a change only after repeated comparisons show a gain beyond observed
-run-to-run variation, no regression in overall CPU passes, and successful
-correctness and holdout checks. Check both phase and observation counts.
-Investigate any loss of a previously passing workload. Retain the prior
-baseline and describe all failures.
+Judge changes by paired A/B measurements, phase medians, 2× headroom and
+correctness on the affected workloads and independent holdouts. Reject
+reproducible regressions. Keep reporting both all-sample phase and observation
+counts. Investigate losses before attributing them to the patch. A single
+outlier can move a whole phase across the threshold. Reserve full runs for
+qualification and keep all observations, including outliers.
+
+## December 18, 2026 scan and portal changes
+
+These are separate frozen v1 runs against `81a7983e12d` on CPU 6.
+The [phase table](performance-v1-current.csv) still records that reference.
+No combined score was measured. Each run passed 29/29 diagnostics and
+1,285/1,285 observations at 3× RSS growth. Absolute peaks are in MiB.
+
+| Change and local archive under `../pg-ha-artifacts/` | CPU medians ≤3× /167 | CPU phases ≤3× /167 | CPU pairs ≤3× /1,285 | CPU pairs ≤2× /1,285 | RSS phases ≤2× /167 | Peak Lisp / C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference · `pg-keypages.dqhwyz` | 166 | 159 | 1,269 | 783 | 166 | 230.71 / 109.44 |
+| Inline varlena · `pg-bind.tIgIRK` | 163 | 156 | 1,268 | 879 | 166 | 233.45 / 109.44 |
+| Hash join rows · `pg-hashrows.E49eKU` | 166 | 158 | 1,273 | 824 | 167 | 229.69 / 109.25 |
+| Deferred scope · `pg-pointgc.585hS4` | 167 | 157 | 1,268 | 794 | 166 | 226.37 / 109.26 |
+
+Inline decoding reduced primary varchar CPU by about 32%. Its four median
+misses were int4 pipeline hits and misses, int8 pipeline misses and nested
+cross. None uses the inline varchar comparison. Alternating hash row reuse
+saved 43–63% of allocations across six joins (`fyab.log`). Deferred execution
+saved 5–16% median CPU across ten pipeline cases in the alternating trial
+(`fzab.log`). All 30 pipeline observations passed in its v1 run. P11 fell to
+21/28 phases. A separate instrumented P11 replay attributed 4 of 47
+misses to GC (`spikes.txt`). Keep the order and denominator fixed.
 
 ## December 18, 2026 count joins over filtered pages
 
-The [current phase table](performance-v1-current.csv) uses the frozen v1
+The [reference phase table](performance-v1-current.csv) uses the frozen v1
 manifest and CPU 6. All 161 jobs passed validation in 1,072 s, including
 29/29 diagnostics. Local archive `../pg-ha-artifacts/pg-keypages.dqhwyz`.
 

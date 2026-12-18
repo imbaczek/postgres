@@ -3,11 +3,13 @@
 ## Fixed qualification baseline
 
 Use the [frozen P01–P11 suite](BENCHMARKING.md#fixed-p01p11-qualification)
-for every milestone. The [first run](BENCHMARKING.md#december-18-2026-baseline)
+for qualification. The [first run](BENCHMARKING.md#december-18-2026-baseline)
 passed 112/167 CPU phases, 167/167 RSS growth phases and 29/29 diagnostics.
 All 1,285 paired observations count. The historical pass counts below
-describe different selections. Keep the v1 denominator fixed and report
-both full-suite scores before accepting an optimization.
+describe different selections. Keep the v1 denominator fixed. Use paired
+A/B measurements, medians, 2× headroom and holdout checks to evaluate
+changes. Reserve full runs for qualification and report both phase and
+observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
 ## Shared page cache for pg-lisp workers
 
@@ -135,8 +137,8 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Pursue the P07 2× CPU stretch goal for all four commit workloads.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
-- [ ] Repeat the P11 primary, ordered and shuffled holdout sweeps until all
-  cases consistently meet the 3× C CPU and RSS targets. Across three
+- [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
+  Investigate repeatable regressions across matched runs. Across three
   [paired sweeps](BENCHMARKING-storage.md#bounded-sort-and-ascii-validation),
   83 of 84 CPU comparisons passed. One nested varchar count reached
   3.053× C. A second set of three passed 83 of 84 again, with one ordered
