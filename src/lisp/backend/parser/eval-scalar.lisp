@@ -472,6 +472,8 @@ before STRING/= on long character strings."
                               "cannot subtract NaN from pg_lsn")))
   (sql-numeric-to-pg-lsn (sql-numeric-arithmetic operator (sql-numeric-result lsn 0) amount)))
 
+(declaim (sb-ext:maybe-inline sql-arith))
+
 (defun sql-arith (op a b &optional arithmetic)
   "Apply SQL integer arithmetic with common operand checks.
 Compiled expressions can provide the resolved operator to skip string dispatch."

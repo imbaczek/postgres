@@ -609,6 +609,35 @@
       (rove:ok (= 1 (run-plpgsql-block nil body routine '(3))))
       (rove:ok (= 100 (run-plpgsql-block nil body routine '(0))))))
 
+(cl-spec:defproperty binary-row-readers-match-expression-evaluation
+    ((a (range integer -30000 30000)) (b (range integer -30000 30000)))
+  (:about make-simple-routine-expression-evaluator eval-expr)
+  (:trials (:normal 32))
+  (flet ((outcome (reader row)
+           (handler-case (funcall reader row)
+             (pg-error (condition) (pg-error-sqlstate condition)))))
+    (loop for type in '(:int2 :int4 :int8)
+          always (loop for operator in '("+" "-" "*" "/" "%" "<" "=")
+                       for expression = (list :binop operator (list :col 3 :type type)
+                                              (list :col 1 :type type) :type
+                                              (if (member operator '("<" "=") :test #'equal) :bool type))
+                       for reader = (make-simple-routine-expression-evaluator expression :row)
+                       always (loop for row in (list (vector a 99 b) (vector 0 99 b)
+                                                     (vector +null+ 99 b) (vector a 99 +null+)
+                                                     (make-array 3 :adjustable t :initial-contents (list b 99 a)))
+                                    always (equal (outcome reader row)
+                                                  (outcome (lambda (r) (eval-expr expression r)) row)))))))
+
+(rove:deftest binary-row-readers-check-each-integer-width
+    (loop for type in '(:int2 :int4 :int8)
+          for maximum in (list 32767 2147483647 +int8-max+)
+          for expression = (list :binop "+" (list :col 1 :type type) (list :col 2 :type type) :type type)
+          for reader = (make-simple-routine-expression-evaluator expression :row)
+          do (rove:ok (= maximum (funcall reader (vector (1- maximum) 1))))
+             (rove:ok (equal "22003" (handler-case (funcall reader (vector maximum 1))
+                                       (pg-error (condition) (pg-error-sqlstate condition))))))
+  (unit-check-property 'binary-row-readers-match-expression-evaluation))
+
 (rove:deftest compiled-integer-routine-comparisons-preserve-null-and-errors
     (let* ((condition '(:binop "<" (:parameter 1 :type :int4)
                         (:parameter 2 :type :int4) :type :bool))

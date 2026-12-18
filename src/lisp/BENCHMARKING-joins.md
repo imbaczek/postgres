@@ -2,6 +2,36 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Binding integer column pairs
+
+Like ExecInitExprRec in execExpr.c, bind the operand slots once. A binary
+operator over two columns reads both directly. Computed operands still
+use child evaluators. Both paths use the same SQL arithmetic and width
+checks. A separate attempt to bypass the aggregate mapping iterator did
+not produce repeatable gains and was dropped.
+
+The local archive `../pg-ha-artifacts/pg-cross.4Pe6cf` contains the
+parent evaluator from `7ea5d7b5e42` in `old.lisp`. In `gjfinal.log`,
+alternate parent and candidate on CPU 6 in ABBA order four times per
+fixture with 64 KiB work_mem. Each observation averages six batches for
+nested loops or twelve for hash joins.
+
+| Case | CPU ms per batch before / after | Change | Allocated bytes before / after |
+|---|---|---:|---|
+| Nested cross | 22.497 / 20.270 | −9.9% | 420,171 / 420,000 |
+| Nested full | 6.612 / 6.263 | −5.3% | 332,701 / 332,771 |
+| Text join | 3.352 / 3.395 | +1.3% | 491,525 / 489,846 |
+| Wide left | 19.444 / 19.066 | −1.9% | 20,649,533 / 20,651,428 |
+
+An earlier A/B measured −6.7% and −6.1% for the nested loops. The two
+controls changed direction between runs. In separate comparisons with C
+(`gjpaired.log`), nested cross measured 2.67× median and 2.80× maximum
+CPU, 0.062× RSS growth and absolute peaks of 158,660 KiB Lisp and
+17,672 KiB C. Across the nine selected P05 cases, all CPU medians and
+26/27 CPU pairs met 3×. The first parameterized index sample reached
+3.26×. All RSS growth pairs met 2×, with absolute peaks across these
+cases of 172,564 KiB Lisp and 26,764 KiB C. Suite v1 remains unchanged.
+
 ## Nested loop input and unmatched output slots
 
 Scalar consumers can reuse the outer scan slot across index probes and
