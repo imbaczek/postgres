@@ -811,6 +811,32 @@
          (= (bytes-to-u32 buffer 7) (length expected))
          (equalp expected (subseq buffer 11)))))
 
+(defun wire-integer-matches-p (value)
+  (let* ((expected (format nil "~d" value))
+         (size (wire-integer-size value))
+         (end (+ 2 size))
+         (buffer (make-array (1+ end) :element-type '(unsigned-byte 8) :initial-element 255)))
+    (store-wire-integer value buffer end)
+    (and (= size (length expected))
+         (= 255 (aref buffer 1) (aref buffer end))
+         (string= expected (bytes->string buffer :start 2 :end end)))))
+
+(cl-spec:defproperty wire-integer-agrees-with-decimal-printing
+    ((value (range integer -9223372036854775808 18446744073709551615)))
+  (:about wire-integer-size store-wire-integer)
+  (:trials (:normal 256))
+  (wire-integer-matches-p value))
+
+(rove:deftest wire-integer-digit-boundaries
+    (unit-check-property 'wire-integer-agrees-with-decimal-printing)
+  ;; Check every transition in the bit estimate and its decimal correction.
+  (dolist (base '(2 10))
+    (loop for power = 1 then (* power base) while (<= power (ash 1 64))
+          do (loop for n from (1- power) to (1+ power)
+                   do (dolist (value (list n (- n)))
+                        (when (<= +int8-min+ value (1- (ash 1 64)))
+                          (rove:ok (wire-integer-matches-p value))))))))
+
 (rove:deftest integer-text-rows-respect-frame-boundaries
     (unit-check-property 'integer-text-row-matches-decimal-printing)
   (let ((*select-result-formats* #(0)))

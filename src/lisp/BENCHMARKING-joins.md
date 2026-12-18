@@ -2,6 +2,35 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Integer text output for returned rows
+
+The `int8_rows` profile in `../pg-ha-artifacts/pg-row-joins.7HGNKM`
+attributed 19.7% of self samples to integer sizing and formatting.
+Use the bit-length estimate and power-of-ten correction from PostgreSQL's
+[decimalLength64](../backend/utils/adt/numutils.c) and emit pairs of digits
+backwards. DataRow text fields and command counts share the encoder.
+
+The local archive `../pg-ha-artifacts/pg-wire-decimal.yHRsej` includes the
+previous functions and scripts. In `gtcompare.log`, switch both functions
+in ABBA order four times per warmed server. Each timing averages eight
+three-query batches for returned rows and the 2,048-row workload-memory
+sort, or 24 batches for the aggregate control. The table gives medians.
+
+| Workload | CPU ms before / after | Allocated bytes before / after |
+|---|---:|---:|
+| int8_rows | 5.628 / 4.953 | 367,023 / 369,585 |
+| sort | 4.826 / 4.699 | 2,082,665 / 2,081,785 |
+| int4_projection | 2.659 / 2.658 | 264,937 / 265,940 |
+
+CPU fell 12% for returned int8 rows and 2.6% for the sort returning short
+integers. Allocation stayed within 1% on each workload. The same nine
+P05 cases as the wire batch check below ran separately against C.
+The three int8_rows samples measured 2.175×, 2.062× and 2.877× CPU.
+Across the nine cases 26/27 CPU pairs met 3×. One parameterized index
+sample reached 3.103×. All 27 ready-relative RSS pairs met 2×, peaking at
+1.419×. Absolute peaks reached 168.21 MiB for Lisp and 25.76 MiB for C.
+These targeted checks leave the full Suite v1 report unchanged.
+
 ## Private index rescans in nested loops
 
 Like ExecReScanIndexScan, the join resets its private streaming scan for

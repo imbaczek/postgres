@@ -47,27 +47,47 @@
 (defvar *deferred-command-completes* nil)
 
 (defun wire-integer-size (value)
-  "Count bytes for a base-ten integer including its optional minus sign."
+  "Count bytes for a base-ten integer including its optional minus sign.
+Use numutils.c's decimalLength64 estimate from the bit count, then
+correct the possible one-digit overestimate at the power of ten.
+The zero threshold counts a digit even for an empty bit string."
   (declare (type (integer -9223372036854775808 18446744073709551615) value)
            (optimize (speed 3)))
-  (loop with size of-type fixnum = (if (minusp value) 2 1)
-        for magnitude of-type (unsigned-byte 64) = (abs value) then (truncate magnitude 10)
-        while (>= magnitude 10) do (incf size)
-        finally (return size)))
+  (let* ((magnitude (abs value))
+         (power (ash (* 1233 (integer-length magnitude)) -12))
+         (thresholds (load-time-value
+                      (make-array 20 :element-type '(unsigned-byte 64)
+                                     :initial-contents (cons 0 (loop for i from 1 to 19 collect (expt 10 i)))) t)))
+    (declare (type (simple-array (unsigned-byte 64) (20)) thresholds))
+    (+ (if (minusp value) 1 0) power
+       (if (>= magnitude (aref thresholds power)) 1 0))))
 
 (defun store-wire-integer (value buffer end)
-  "Write decimal digits backwards from END into space reserved by WIRE-INTEGER-SIZE."
+  "Write backwards from END using pairs of digits, as in pg_ulltoa_n.
+WIRE-INTEGER-SIZE reserves the exact space, including any minus sign."
   (declare (type (integer -9223372036854775808 18446744073709551615) value)
            (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum end)
            (optimize (speed 3)))
-  (loop with magnitude of-type (unsigned-byte 64) = (abs value)
-        do (multiple-value-bind (quotient digit) (truncate magnitude 10)
-             (setf (aref buffer (decf end)) (+ (char-code #\0) digit)
-                   magnitude quotient))
-        until (zerop magnitude))
-  (when (minusp value)
-    (setf (aref buffer (1- end)) (char-code #\-)))
+  (let ((magnitude (abs value))
+        (pairs (load-time-value
+                (let ((digits (make-array 200 :element-type '(unsigned-byte 8))))
+                  (dotimes (i 100 digits)
+                    (multiple-value-bind (tens ones) (truncate i 10)
+                      (setf (aref digits (* 2 i)) (+ (char-code #\0) tens)
+                            (aref digits (1+ (* 2 i))) (+ (char-code #\0) ones))))) t)))
+    (declare (type (unsigned-byte 64) magnitude)
+             (type (simple-array (unsigned-byte 8) (200)) pairs))
+    (loop while (>= magnitude 100)
+          do (multiple-value-bind (quotient pair) (truncate magnitude 100)
+               (setf (aref buffer (decf end)) (aref pairs (1+ (* 2 pair)))
+                     (aref buffer (decf end)) (aref pairs (* 2 pair))
+                     magnitude quotient)))
+    (setf (aref buffer (decf end)) (aref pairs (1+ (* 2 magnitude))))
+    (when (>= magnitude 10)
+      (setf (aref buffer (decf end)) (aref pairs (* 2 magnitude))))
+    (when (minusp value)
+      (setf (aref buffer (1- end)) (char-code #\-))))
   (values))
 
 (defun counted-command-payload (tag count)
