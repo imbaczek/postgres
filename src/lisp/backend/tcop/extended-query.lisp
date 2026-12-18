@@ -244,7 +244,7 @@ The state survives transaction boundaries until terminal backend cleanup."
             (ereport "58030" "portal cleanup remains incomplete"))
           (remhash name portals))))))
 
-(defun make-extended-portal-execution-owner (portal &key suppress-datum-origins)
+(defun make-extended-portal-execution-owner (portal &key suppress-datum-origins defer-temp-p)
   "Capture the portal's parameters and result settings in its owner."
   (let ((*query-parameter-types* (extended-statement-types (extended-portal-statement portal)))
         (*query-parameter-values* (extended-portal-values portal))
@@ -252,7 +252,7 @@ The state survives transaction boundaries until terminal backend cleanup."
         (*select-expected-result-columns* (extended-portal-result-columns portal))
         (*select-suppress-description* t)
         (*datum-origin-capture* (unless suppress-datum-origins *datum-origin-capture*)))
-    (make-query-execution-owner)))
+    (make-query-execution-owner :defer-temp-p defer-temp-p)))
 
 (defmacro with-extended-portal-initialization ((portal execution) &body body)
   "Attach the execution before acquisition so cleanup can retire a partial Bind."
@@ -517,30 +517,33 @@ portal columns and formats. Keep the first successful binding read-only."
     (when cached
       ;; Failed registration or result setup must leave a cold retry.
       (setf (extended-statement-parameter-scan statement) nil)
-      (multiple-value-bind (columns reused-p) (call-with-current-parameter-scan cached function)
+      (multiple-value-bind (columns reused-p) (call-with-query-execution-owner-context
+                                               (extended-select-execution-owner execution)
+                                               (lambda () (call-with-current-parameter-scan cached function)) t)
         (when reused-p
           (setf (extended-statement-parameter-scan statement) cached)
           (return-from call-with-extended-select-plan columns))))
     ;; ANALYZE can publish while readers run. Never label an old plan with
     ;; the generation observed after planning or snapshot acquisition.
-    (let ((generation *catalog-durable-generation*))
-      (multiple-value-bind (plan targets columns simple-plan)
-          (prepare-observed-select-result ast execution simple-cache generation)
-        (call-with-admitted-select-plan
-         plan (lambda (relations)
-                (multiple-value-bind (bound-columns formats) (funcall function plan targets columns relations)
-                  ;; Admission may downgrade an index scan. Never publish that plan.
-                  (when (and simple-plan (eql generation *catalog-durable-generation*)
-                             (eq (simple-scan-plan-index simple-plan) (select-reader-index (first relations))))
-                    (setf (car simple-cache) simple-plan))
-                  (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
-                    (setf (extended-statement-parameter-scan statement)
-                          (make-extended-parameter-scan
-                           :plan plan :bindings *prepared-routine-bindings*
-                           :relations relations :nodes (parameter-scan-reader-nodes (first relations))
-                           :generation generation :columns bound-columns :formats formats
-                           :terminal-rescan (bind-terminal-index-rescan plan relations))))
-                  bound-columns)))))))
+    (with-query-execution-owner ((extended-select-execution-owner execution))
+      (let ((generation *catalog-durable-generation*))
+        (multiple-value-bind (plan targets columns simple-plan)
+            (prepare-observed-select-result ast execution simple-cache generation)
+          (call-with-admitted-select-plan
+           plan (lambda (relations)
+                  (multiple-value-bind (bound-columns formats) (funcall function plan targets columns relations)
+                    ;; Admission may downgrade an index scan. Never publish that plan.
+                    (when (and simple-plan (eql generation *catalog-durable-generation*)
+                               (eq (simple-scan-plan-index simple-plan) (select-reader-index (first relations))))
+                      (setf (car simple-cache) simple-plan))
+                    (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
+                      (setf (extended-statement-parameter-scan statement)
+                            (make-extended-parameter-scan
+                             :plan plan :bindings *prepared-routine-bindings*
+                             :relations relations :nodes (parameter-scan-reader-nodes (first relations))
+                             :generation generation :columns bound-columns :formats formats
+                             :terminal-rescan (bind-terminal-index-rescan plan relations))))
+                    bound-columns))))))))
 
 (defun extended-bind-scan-columns (statement columns codes cached)
   "Share the checked row description for default text output.
@@ -560,39 +563,40 @@ The owner retains the plan, relations and snapshot until the portal closes.
 SNAPSHOT is the active simple-query snapshot. Otherwise start the snapshot
 for an extended-protocol portal and validate its result against Parse."
   (let* ((statement (extended-portal-statement portal))
-         (owner (make-extended-portal-execution-owner portal :suppress-datum-origins t))
+         (owner (make-extended-portal-execution-owner portal :suppress-datum-origins t
+                                                             :defer-temp-p (and (null snapshot) (extended-statement-parameter-scan statement))))
          (execution (make-extended-select-execution :owner owner)))
     (with-extended-portal-initialization (portal execution)
       (if snapshot
           (query-execution-owner-pin-snapshot owner snapshot)
           (recovery-check-statement (extended-statement-ast statement)))
-      (with-query-execution-owner (owner)
-        (call-with-extended-select-plan
-         statement execution (null snapshot)
-         (lambda (plan targets columns relations &optional cached)
-           (setf (extended-select-execution-plan execution) plan
-                 (extended-select-execution-targets execution) targets
-                 (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
-           (unless snapshot
-             ;; Wait for recipe-changing writers before taking the RC snapshot.
-             (query-execution-owner-acquire-snapshot
-              owner (lambda (registration) (statement-start registration nil)))
-             (multiple-value-bind (bound-columns formats)
-                 (extended-bind-scan-columns statement columns result-format-codes cached)
-               (setf columns bound-columns
-                     (extended-portal-result-columns portal) columns
-                     (extended-portal-result-formats portal) formats
-                     (query-execution-owner-binding owner '*select-result-formats*) formats)))
-           ;; The reusable scan has one physical table and no lazy child plans
-           ;; with additional tables, so retain that table directly.
-           (if cached
-               (progn
-                 (setf (extended-select-execution-terminal-rescan execution)
-                       (extended-parameter-scan-terminal-rescan cached))
-                 (pushnew (getf (first relations) :table) *query-executor-tables* :test #'eq))
-               (retain-query-plan-executor-tables plan relations))
-           (values columns (extended-portal-result-formats portal)))
-         (and snapshot (not (extended-portal-sql-cursor-p portal)) *simple-scan-cache*))))))
+      (call-with-extended-select-plan
+       statement execution (null snapshot)
+       (lambda (plan targets columns relations &optional cached)
+         (setf (extended-select-execution-plan execution) plan
+               (extended-select-execution-targets execution) targets
+               (query-execution-owner-binding owner '*subquery-registered-relations*) relations)
+         (unless snapshot
+           ;; Wait for recipe-changing writers before taking the RC snapshot.
+           (query-execution-owner-acquire-snapshot
+            owner (lambda (registration) (statement-start registration nil)))
+           (multiple-value-bind (bound-columns formats)
+               (extended-bind-scan-columns statement columns result-format-codes cached)
+             (setf columns bound-columns
+                   (extended-portal-result-columns portal) columns
+                   (extended-portal-result-formats portal) formats
+                   (query-execution-owner-binding owner '*select-result-formats*) formats)))
+         ;; The reusable scan has one physical table and no lazy child plans
+         ;; with additional tables, so retain that table directly.
+         (if cached
+             (progn
+               (setf (extended-select-execution-terminal-rescan execution)
+                     (extended-parameter-scan-terminal-rescan cached))
+               (setf (query-execution-owner-binding owner '*query-executor-tables*)
+                     (list (getf (first relations) :table))))
+             (retain-query-plan-executor-tables plan relations))
+         (values columns (extended-portal-result-formats portal)))
+       (and snapshot (not (extended-portal-sql-cursor-p portal)) *simple-scan-cache*)))))
 
 (defvar *extended-data-row-buffer-in-use-p* nil
   "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
@@ -717,6 +721,27 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
             (check-for-interrupts))
           (if row 1 0))))))
 
+(defun try-parameter-scan-portal (stream execution)
+  "Try a fresh, unbounded wire probe before entering resumable execution."
+  (let ((owner (extended-select-execution-owner execution)))
+    (when (and (extended-select-execution-terminal-rescan execution)
+               (not (query-execution-owner-temp-owner owner))
+               (eq (query-execution-owner-state owner) :open))
+      (call-with-query-execution-owner-context
+       owner
+       (lambda ()
+         (let* ((plan (extended-select-execution-plan execution))
+                (relations *subquery-registered-relations*)
+                (slot (terminal-wire-column-slot (query-plan-physical plan))))
+           (when slot
+             (call-with-select-index-lease-domain
+              (query-plan-index-relfilenodes plan relations)
+              (lambda ()
+                (let ((*iterator-index-scan-domain-p* t))
+                  (try-terminal-index-result stream execution relations slot
+                                             (extended-select-execution-targets execution))))))))
+       t))))
+
 (defun run-select-portal-slice (stream execution limit &optional row-receiver)
   "Send SELECT rows and return the count and whether the portal reached the end.
 A nonpositive LIMIT requests all remaining rows. Keep the iterator in the
@@ -739,6 +764,11 @@ On completion or error, close the iterators while those leases are still held."
     (when (extended-select-execution-failed-p execution)
       (ereport "55000" "portal cannot be run"))
     (unless (extended-select-execution-at-end-p execution)
+      (when (and stream (<= limit 0) (null row-receiver))
+        (let ((delivered (try-parameter-scan-portal stream execution)))
+          (when delivered
+            (setf (extended-select-execution-at-end-p execution) t)
+            (return-from run-select-portal-slice (values delivered t)))))
       (with-query-execution-owner ((extended-select-execution-owner execution))
         (let* ((plan (extended-select-execution-plan execution))
                (relations *subquery-registered-relations*)
@@ -753,11 +783,6 @@ On completion or error, close the iterators while those leases are still held."
                    (suspend-p nil))
                (unwind-protect
                     (progn
-                      (when (and batch-p (null row-receiver))
-                        (let ((delivered (try-terminal-index-result stream execution relations terminal-slot targets)))
-                          (when delivered
-                            (setf (extended-select-execution-at-end-p execution) t)
-                            (return-from run-select-portal-slice (values delivered t)))))
                       (unless iterator
                         (setf iterator (make-resumable-query-plan-iterator
                                         plan relations

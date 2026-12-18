@@ -845,6 +845,30 @@
         (retry-pending-query-temp-cleanup)
         (uiop:delete-directory-tree *query-temp-directory* :validate t :if-does-not-exist :ignore))))
 
+(rove:deftest deferred-query-owner-promotes-with-original-directory
+    (let* ((directory (uiop:temporary-directory))
+           (owner (let ((*query-temp-directory* directory))
+                    (make-query-execution-owner :defer-temp-p t))))
+      (unwind-protect
+           (let ((*query-temp-directory* nil))
+             (call-with-query-execution-owner-context
+              owner
+              (lambda ()
+                (rove:ok (null (query-execution-owner-temp-owner owner)))
+                (rove:ok (handler-case (with-query-execution-owner (owner) nil)
+                           (error (condition)
+                             (search "cannot enter the general executor" (princ-to-string condition))))))
+              t)
+             (with-query-execution-owner (owner)
+               (rove:ok (eq directory *query-temp-directory*)))
+             (let ((scope (query-execution-owner-temp-owner owner)))
+               (rove:ok scope)
+               (with-query-execution-owner (owner)
+                 (rove:ok (eq scope *query-temp-cleanup-owner*)))
+               (rove:ok (close-query-execution-owner owner))
+               (rove:ok (eq :resolved (query-temp-cleanup-owner-state scope)))))
+        (close-query-execution-owner owner))))
+
 (rove:deftest query-owner-private-directory-is-not-restored-after-close
     (let* ((*query-temp-directory* nil)
            (*query-temp-instance-directory*

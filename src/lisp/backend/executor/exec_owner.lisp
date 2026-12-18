@@ -85,7 +85,13 @@ dynamic value. An explicit initializer gives each owner private state."
   (let* ((bindings (loop for spec in specifications
                          collect (if (consp spec) spec
                                      `(,spec (and (boundp ',spec) (symbol-value ',spec))))))
-         (symbols (mapcar #'first bindings)))
+         (symbols (mapcar #'first bindings))
+         (scan-symbols '(*query-parameter-types* *query-parameter-values*
+                         *subquery-registered-relations* *query-executor-tables*
+                         *datum-origin-capture* *select-toast-demand* *select-toast-slice-plan*
+                         *toast-slice-current* *select-wire-text-demand* *query-plan-instrumentation-p*
+                         *select-result-formats* *select-suppress-description* *select-expected-result-columns*
+                         *select-index-lease-domain* *select-index-lease-groups*)))
     (flet ((resume-form (save-form)
              `(flet ((resume ()
                        (unwind-protect (funcall function)
@@ -106,6 +112,21 @@ dynamic value. An explicit initializer gives each owner private state."
                    (let ((position (position symbol (svref bindings 0) :test #'eq)))
                      (when position (1+ position))))
                (error "query owner does not retain ~s" symbol)))
+         (defun current-parameter-scan-bindings (owner)
+           (let ((bindings (query-owner-binding-vector owner)))
+             (unless (equal (svref bindings 0) ',symbols)
+               (error "parameter scan retained a stale executor layout"))
+             bindings))
+         (defun call-with-parameter-scan-bindings (owner function)
+           ;; Only the admitted reader and direct wire probe run here.
+           ;; Neither may open an iterator, spill, or run user expressions.
+           ;; Bind publishes retained values with (SETF QUERY-EXECUTION-OWNER-BINDING).
+           (let* ((bindings (current-parameter-scan-bindings owner))
+                  ,@(loop for symbol in scan-symbols
+                          collect `(,symbol (svref bindings ,(1+ (position symbol symbols))))))
+             (declare (special ,@scan-symbols))
+             (retry-pending-query-temp-cleanup)
+             (funcall function)))
          (defun call-with-query-execution-owner-bindings (owner function)
            (let* ((bindings (query-owner-binding-vector owner))
                   (layout (svref bindings 0)))
@@ -140,7 +161,7 @@ dynamic value. An explicit initializer gives each owner private state."
   *query-plan-instrumentation-p*
   (*select-index-scans* nil) (*select-index-lease-domain* nil) (*select-index-lease-groups* nil)
   *select-result-formats* *select-suppress-description* *select-expected-result-columns*
-  *query-temp-session-id* *dml-column-defaults* *dml-returning-spool*)
+  *query-temp-session-id* *query-temp-directory* *dml-column-defaults* *dml-returning-spool*)
 
 (defun query-execution-owner-closed-p (owner)
   (eq (query-execution-owner-state owner) :closed))
@@ -216,15 +237,24 @@ Execute or Close. The next closed census checks later arrivals."
                                         check-cancel)))
   (values))
 
-(defun make-query-execution-owner (&key (backend *backend*) bindings)
+(defun ensure-query-execution-temp-owner (owner)
+  "Allocate a spill scope before the first general executor entry.
+A cached index probe can finish without ever opening an iterator."
+  (or (query-execution-owner-temp-owner owner)
+      (let ((temporary (make-query-temp-scope-owner
+                        (backend-query-temp-quota (query-execution-owner-backend owner)))))
+        (setf (query-temp-cleanup-owner-temporary-directory temporary)
+              (let ((bindings (query-owner-binding-vector owner)))
+                (svref bindings (query-owner-binding-index bindings '*query-temp-directory*)))
+              (query-execution-owner-temp-owner owner) temporary))))
+
+(defun make-query-execution-owner (&key (backend *backend*) bindings defer-temp-p)
   "Publish ownership before snapshot, iterator, or temporary-file acquisition."
   (let* ((context (capture-query-owner-bindings))
-         (quota (backend-query-temp-quota backend))
-         (temporary (make-query-temp-scope-owner quota))
          (owner (%make-query-execution-owner
                  :backend backend :thread sb-thread:*current-thread* :bindings context
-                 :snapshot-registration (make-snapshot-registration) :temp-owner temporary)))
-    (setf (query-temp-cleanup-owner-temporary-directory temporary) *query-temp-directory*)
+                 :snapshot-registration (make-snapshot-registration))))
+    (unless defer-temp-p (ensure-query-execution-temp-owner owner))
     (sb-sys:without-interrupts
       ;; A new owner cannot release a waiter on an earlier census.
       (sb-thread:with-mutex (*query-execution-owner-lock*)
@@ -239,7 +269,7 @@ Execute or Close. The next closed census checks later arrivals."
                owner)
           (unless complete (close-query-execution-owner owner)))))))
 
-(defun call-with-query-execution-owner-context (owner function)
+(defun call-with-query-execution-owner-context (owner function &optional parameter-scan-p)
   ;; Nested use of the same owner already has its dynamic bindings.
   (unless (eq (query-execution-owner-thread owner) sb-thread:*current-thread*)
     (error "query owner belongs to another thread"))
@@ -251,14 +281,21 @@ Execute or Close. The next closed census checks later arrivals."
             (*statement-snapshot-registrations*
               (cons (query-execution-owner-snapshot-registration owner)
                     *statement-snapshot-registrations*)))
-        (call-with-query-execution-owner-bindings owner function))))
+        (if (and parameter-scan-p (not (query-execution-owner-temp-owner owner)))
+            (call-with-parameter-scan-bindings owner function)
+            (progn
+              (ensure-query-execution-temp-owner owner)
+              (call-with-query-execution-owner-bindings owner function))))))
 
 (defun call-with-query-execution-owner (owner function)
   "Resume a query with its original dynamic state, retaining it on return."
   (unless (eq (query-execution-owner-state owner) :open)
     (error "query owner is not open"))
   (if (eq owner *query-execution-owner*)
-      (funcall function)
+      (progn
+        (unless (query-execution-owner-temp-owner owner)
+          (error "cannot enter the general executor during a parameter scan"))
+        (funcall function))
       (flet ((resume ()
                (unwind-protect (funcall function)
                  (detach-select-index-scans))))
@@ -280,11 +317,15 @@ created by BODY can survive suspension or a failed close."
     (when (or (snapshot-registration-active-p registration)
               (snapshot-registration-releasing-p registration))
       (error "query owner already retains a snapshot"))
-    (with-query-execution-owner (owner)
-      (let ((snapshot (funcall acquire-function registration)))
-        (unless (eq snapshot (snapshot-registration-snapshot registration))
-          (error "snapshot acquisition did not publish the owner's token"))
-        (setf *current-snapshot* snapshot)))))
+    (flet ((acquire ()
+             (let ((snapshot (funcall acquire-function registration)))
+               (unless (eq snapshot (snapshot-registration-snapshot registration))
+                 (error "snapshot acquisition did not publish the owner's token"))
+               (setf *current-snapshot* snapshot))))
+      (declare (dynamic-extent #'acquire))
+      (if (and (eq owner *query-execution-owner*) (eq (query-execution-owner-state owner) :open))
+          (acquire)
+          (call-with-query-execution-owner owner #'acquire)))))
 
 (defun query-execution-owner-pin-snapshot (owner snapshot)
   "Copy an already protected snapshot before the enclosing registration releases.
@@ -358,7 +399,12 @@ Retain the snapshot and census entry while any closer needs a retry."
                         (attempt 'release-snapshot-registration
                                  (query-execution-owner-snapshot-registration owner)))))
              (declare (dynamic-extent #'retire))
-             (call-with-query-execution-owner-context owner #'retire)
+             (if (or (query-execution-owner-temp-owner owner)
+                     (query-execution-owner-cleanup-functions owner))
+                 (call-with-query-execution-owner-context owner #'retire)
+                 ;; No executor entry, so the snapshot is the only resource.
+                 (attempt 'release-snapshot-registration
+                          (query-execution-owner-snapshot-registration owner)))
              (setf (query-execution-owner-cleanup-functions owner) (nreverse retry))
              (if (or retry
                      (snapshot-registration-active-p

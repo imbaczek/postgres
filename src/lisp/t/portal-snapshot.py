@@ -37,8 +37,8 @@ class Connection(wire.Connection):
         self.send(b"B", portal.encode() + b"\0" + statement.encode()
                   + b"\0" + struct.pack("!HHH", 0, 0, 0))
 
-    def execute(self, portal="portal", *, raw=False):
-        self.send(b"E", portal.encode() + b"\0" + struct.pack("!I", 0))
+    def execute(self, portal="portal", *, raw=False, limit=0):
+        self.send(b"E", portal.encode() + b"\0" + struct.pack("!I", limit))
         self.send(b"S")
         rows, commands, errors = [], [], []
         while True:
@@ -493,11 +493,27 @@ def check_parameter_plan(server, reader, writer):
         description = reader.through(b"T")
         assert description.startswith(b"\0\1v\0") and description[-2:] == struct.pack("!H", fmt), description
 
+    def check_scope(name, deferred):
+        server.control(
+            "(assert (loop for backend in (list-backends) "
+            " for state = (backend-extended-query-state backend) "
+            f' for portal = (and state (gethash "{name}" (extended-query-state-portals state))) '
+            " for execution = (and portal (extended-select-execution-for portal)) "
+            " for owner = (and execution (extended-select-execution-owner execution)) "
+            " thereis (and owner (query-execution-owner-snapshot owner) "
+            f" (eq (null (query-execution-owner-temp-owner owner)) {'t' if deferred else 'nil'}))))")
+
     reader.query("BEGIN")
     bind("earlier", 1)
     bind("old_snapshot", 3)
     bind("absent", 999)
     bind("binary_hit", 4, (1,))
+    check_scope("binary_hit", True)
+    bind("bounded", 5)
+    check_scope("bounded", True)
+    assert reader.execute("bounded", limit=1) == ([["15"]], [], b"T", [])
+    check_scope("bounded", False)
+    assert reader.execute("bounded") == ([], ["SELECT 0"], b"T", [])
     writer.query("DELETE FROM probe_rows WHERE k = 3")
     bind("deleted", 3)
     # Verify both successful and invisible singleton probes bypass the
@@ -516,10 +532,12 @@ def check_parameter_plan(server, reader, writer):
         assert reader.execute("absent") == ([], ["SELECT 0"], b"T", [])
         assert reader.execute("binary_hit", raw=True) == (
             [struct.pack("!Hii", 1, 4, 14)], ["SELECT 1"], b"T", [])
+        check_scope("binary_hit", True)
         # A second physical version requires the streaming visibility walk.
         writer.query("INSERT INTO probe_rows VALUES (3, 300)")
         bind("reinserted", 3)
         assert reader.execute("reinserted") == ([["300"]], ["SELECT 1"], b"T", [])
+        check_scope("reinserted", False)
         server.control("(assert (equal *probe-outcomes* '(:fallback :hit :miss :hit :miss)))")
     finally:
         server.control("(setf (symbol-function 'probe-terminal-index-row) *probe-saved*)")
