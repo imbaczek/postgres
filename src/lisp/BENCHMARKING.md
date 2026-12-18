@@ -68,6 +68,54 @@ correctness and holdout checks. Check both phase and observation counts.
 Investigate any loss of a previously passing workload. Retain the prior
 baseline and describe all failures.
 
+## December 18, 2026 simple point reads
+
+The [current phase table](performance-v1-current.csv) uses the frozen v1
+manifest, CPU and binaries. All 161 jobs finished in 1,072 seconds with
+29/29 diagnostics validated. The local archive is
+`../pg-ha-artifacts/pg-point.6lhPXG`. CPU passed 141/167 phases and
+1,183/1,285 observations at 3×, up from 138 and 1,179 at the previous
+commit and 112 and 1,120 originally. At 2×, 75 phases and 528 observations
+passed. Every RSS growth observation passed 2×, worst 1.456×. Independent
+maxima for ready / absolute peak / growth were 14.5 / 109.2 / 94.8 MiB
+for C and 155.2 / 235.7 / 80.3 MiB for Lisp.
+
+Simple queries still parse and analyze each literal. One connection-local
+plan can serve successive equalities on a sole plain unique index. Each
+execution binds its own value, registers readers and revalidates the plan.
+All ten simple point phases and 30 observations passed. Median Lisp CPU
+fell 7–24% across the ten phases. P08 reached 36/41. The failures were
+int4 pipeline hits and misses, text pipeline hits, short varchar misses
+and text127 hits. The latter two and int4 pipeline hits lost prior passes.
+
+An alternating comparison enabled and disabled the simple-query cache
+path in the same server. All 30 paired batches across the
+five simple key types used 11–18% less CPU with reuse enabled. Median
+allocation fell by 9.6–9.7 MB per 3,000 reads for each type.
+
+P05 reached 14/24, P07 5/5, P09 3/3 and P10 66/66. P11 fell to 17/28
+and 806/868 observations. New losses were direct int4 and int8, the int8
+view, ordered int4 join, ordered varchar bounded scan and shuffled int8
+join. Of the 26 CPU misses overall, 13 failed at the median.
+
+The discarded aggregate scan trial in `../pg-ha-artifacts/pg-scan.yLMYOA`
+passed int4 scan and reduced mixed scan to 3.21×. It failed the overall
+gate at 134/167 and 1,165/1,285. Its changes are absent from this run.
+
+### Tail diagnosis
+
+Two separate diagnostic passes on 30aac112cd9 sampled allocations and
+SBCL GC CPU around each Simple Query frame. The probes add overhead and
+cannot attribute individual historical spikes. Of 132 P11 observations
+over 3× across those passes, six coincided with GC. Both passes recorded
+4.5–4.9 ms of GC in the varchar127 view and the ordered and shuffled
+varchar127 joins. Of the other 126 misses, one allocated over 1.5× its
+phase median. Median allocation matched the phase median, Lisp process
+CPU was 5% higher and C backend CPU was 10% lower. Those are medians of
+per-observation ratios. Neither pass reproduced the original 25.77× int8
+cascade. One int8 cascade reached 3.18× with no GC and 90,528 bytes
+allocated, equal to its phase median.
+
 ## December 18, 2026 compact hash spill
 
 The fourth v1 run used the same manifest, CPU and binaries and finished in

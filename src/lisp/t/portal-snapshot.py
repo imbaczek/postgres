@@ -431,6 +431,44 @@ def assert_scan_cached(server, name, cached):
         f"                (extended-portal-statement portal)))) {'t' if cached else 'nil'}))))")
 
 
+def check_simple_scan(server, reader, writer):
+    """Reuse a plan across literals while resolving every value and admission anew."""
+    writer.query("CREATE TABLE literal_probe(k int, v int)")
+    writer.query("CREATE UNIQUE INDEX literal_key ON literal_probe(k)")
+    writer.query("INSERT INTO literal_probe VALUES " +
+                 ",".join(f"({i},{i + 11})" for i in range(500)))
+    writer.query("ANALYZE literal_probe")
+    query = "SELECT v FROM literal_probe WHERE k = "
+    server.control("""
+        (defparameter *probe-plans* nil)
+        (defparameter *probe-admit* (symbol-function 'call-with-admitted-select-plan))
+        (setf (symbol-function 'call-with-admitted-select-plan)
+              (lambda (plan function)
+                (push plan *probe-plans*)
+                (funcall *probe-admit* plan function)))""")
+    try:
+        assert reader.query(query + "'1'") == [["12"]]
+        assert reader.query(query + "'2'") == [["13"]]
+        assert reader.query(query + "'700'") == []
+        server.control("""
+            (assert (= 3 (length *probe-plans*)))
+            (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
+        assert reader.observe(query + "'2147483648'") == ("error", "22003")
+        assert reader.query(query + "2147483648") == []
+        writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
+        assert reader.query(query + "'1'") == [["90"]]
+        assert reader.query("SELECT k FROM literal_probe WHERE k = '1'") == [["1"]]
+        writer.query("DROP INDEX literal_key")
+        writer.query("INSERT INTO literal_probe VALUES (1, 91)")
+        assert sorted(reader.query(query + "'1'")) == [["90"], ["91"]]
+    finally:
+        server.control("""
+            (setf (symbol-function 'call-with-admitted-select-plan) *probe-admit*)
+            (makunbound '*probe-plans*)
+            (makunbound '*probe-admit*)""")
+        writer.query("DROP TABLE literal_probe")
+
+
 def check_parameter_plan(server, reader, writer):
     """Live portals share a plan but retain independent snapshots, parameters and formats."""
     writer.query("CREATE TABLE probe_rows(k bigint, v integer)")
@@ -610,6 +648,7 @@ def run():
         writer, reader = Connection(server.port), Connection(server.port)
         [[runtime]] = writer.query("SELECT pg_catalog.pg_lisp_runtime()")
         assert runtime.startswith("SBCL "), runtime
+        check_simple_scan(server, reader, writer)
         check_parameter_plan(server, reader, writer)
         check_toast_parameter_plan(server, reader, writer)
         check_filtered_parameter_plan(server, reader, writer)

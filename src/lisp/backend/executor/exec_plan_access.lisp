@@ -39,13 +39,21 @@ original expression objects because slice lookup uses EQ."
             (values (simple-select-toast-demand projection relations)
                     (when (eq (first aggregate) :sorted-aggregate) projection))))))))
 
+(defun bound-scan-parameter-p (expr)
+  "An already bound parameter needs no columns from the scanned heap row.
+Outer references and other runtime key expressions still require full fetch."
+  (and (consp expr) (eq (first expr) :parameter)
+       (integerp (second expr)) (vectorp *query-parameter-values*)
+       (<= 1 (second expr) (length *query-parameter-values*))))
+
 (defun walk-toast-demand-expression (expression demand-column mode)
   "Record known column dependencies, returning NIL if the expression needs full fetch."
   (labels ((walk (node)
              (and (consp node)
                   (case (first node)
                     ((:const :bool) t)
-                    (:parameter (member mode '(:update :wire)))
+                    (:parameter (or (member mode '(:update :wire))
+                                    (and (eq mode :select) (bound-scan-parameter-p node))))
                     (:col (funcall demand-column (second node)))
                     (:assignment (and (eq mode :update) (walk (second node))))
                     ((:cast :not :is-null :is-bool :unary :and :or :concat :binop)
@@ -71,7 +79,8 @@ Unrecognized plans and expression forms require full materialization."
               do (push (second scan) filters)
                  (setf scan (third scan)))
         (when (and (member (first scan) '(:seq-scan :index-scan))
-                   (or (eq (first scan) :seq-scan) (null (physical-index-scan-parameter scan))))
+                   (or (eq (first scan) :seq-scan) (null (physical-index-scan-parameter scan))
+                       (bound-scan-parameter-p (physical-index-scan-parameter scan))))
           (let* ((relation (physical-scan-relation scan relations))
                  (table (getf relation :table))
                  (slots nil))
@@ -95,7 +104,8 @@ Unrecognized plans and expression forms require full materialization."
                          (every #'walk-order order)
                          (or (eq (first scan) :seq-scan)
                              (let ((path (physical-scan-path scan relation)))
-                               (and (null (select-scan-path-parameter-expr path))
+                               (and (or (null (select-scan-path-parameter-expr path))
+                                        (bound-scan-parameter-p (select-scan-path-parameter-expr path)))
                                     (or (null (select-scan-path-qual path))
                                         (walk (select-scan-path-qual path)))))))
                 (cons table slots)))))))))

@@ -299,12 +299,99 @@ The state survives transaction boundaries until terminal backend cleanup."
        prepared)))
   prepared)
 
-(defun prepare-observed-select-result (ast execution)
+(defun plain-scan-projection-p (ast relations)
+  "Exclude extra relations, computed targets and clauses with their own dependencies."
+  (let ((spec (first relations)))
+    (and spec (null (rest relations))
+         (not (getf spec :virtual-p))
+         (stringp (getf ast :from))
+         (getf spec :table)
+         (not (pg-class-view-definition (getf spec :table)))
+         (loop for (key value) on ast by #'cddr
+               always (or (null value)
+                          (member key '(:type :targets :from :from-alias :where :normalized-statement-text))))
+         (every (lambda (target) (let ((expr (getf target :expr)))
+                                   (and (consp expr) (eq (first expr) :column))))
+                (getf ast :targets)))))
+
+(defvar *simple-scan-cache* nil
+  "One plan slot owned by the connection loop, never shared across backends.")
+
+(defstruct simple-scan-plan
+  generation index plan columns (planner #'plan-prepared-select))
+
+(defun simple-scan-index (ast prepared)
+  "Admit only a direct equality with a freshly coerced scalar literal.
+A single plain unique index caps lookup cardinality at one. Keep ordinary
+literal costing for competing, partial, expression and nonunique indexes."
+  (let ((raw (getf ast :where))
+        (qual (getf prepared :where))
+        (table (getf prepared :table)))
+    (when (and table (eq (first raw) :binop) (equal (second raw) "=")
+               (eq (first (third raw)) :column) (eq (first (fourth raw)) :const)
+               (eq (first qual) :binop) (equal (second qual) "=")
+               (eq (first (third qual)) :col) (eq (first (fourth qual)) :const)
+               (plain-scan-projection-p ast (getf prepared :relations))
+               (eq table (getf (first (getf prepared :relations)) :table)))
+      (let* ((column (third qual))
+             (argument (fourth qual))
+             (type (expr-type column)))
+        (when (and (member type '(:int2 :int4 :int8 :uuid :text :varchar))
+                   (eq type (expr-type argument))
+                   (index-key-value-fits-p (second argument) type type))
+          (with-write-lock
+            (let* ((indexes (table-indexes table))
+                   (index (first indexes)))
+              (when (and index (null (rest indexes)) (pg-index-valid-p index)
+                         (pg-index-unique-p index) (not (pg-index-predicate index))
+                         (not (index-has-expressions-p index))
+                         (null (rest (pg-index-columns index)))
+                         (eql (first (pg-index-columns index)) (second column)))
+                index))))))))
+
+(defun prepare-simple-scan-result (ast prepared cache generation index)
+  "Reuse the physical shape after fresh parse and analysis, before normal admission.
+Reader registration, scan reconciliation, snapshot and literal values remain
+local to each execution. No literal is installed in the reusable predicate."
+  (let* ((qual (getf prepared :where))
+         (argument (fourth qual))
+         (cached (car cache))
+         (plan (and cached (simple-scan-plan-plan cached)))
+         (previous (and plan (query-plan-prepared plan))))
+    (setf (car cache) nil
+          (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
+          (vector (second argument))
+          (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
+          (vector (expr-type argument))
+          (getf prepared :where)
+          (list* :binop "=" (third qual) (list* :parameter 1 (cddr argument)) (cddddr qual)))
+    (when (and cached (eq index (simple-scan-plan-index cached))
+               (eq #'plan-prepared-select (simple-scan-plan-planner cached))
+               (eql generation (simple-scan-plan-generation cached))
+               (eql generation *catalog-durable-generation*)
+               (eq (getf previous :table) (getf prepared :table))
+               (equal (getf previous :where) (getf prepared :where))
+               (equal (getf previous :targets) (getf prepared :targets)))
+      (return-from prepare-simple-scan-result
+        (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached)))
+    (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
+      (values plan targets columns
+              (make-simple-scan-plan :generation generation :index index
+                                     :plan plan :columns columns)))))
+
+(defun prepare-observed-select-result (ast execution cache generation)
   "Fingerprint the analyzed query before planning can rewrite it."
   (multiple-value-bind (store toplevel) (statement-tracking-store)
     (unless (and *backend* *statement-statistics-store*)
       (return-from prepare-observed-select-result
-        (prepare-select-result ast (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))))
+        (let* ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
+               (index (and cache (not *query-plan-instrumentation-p*)
+                           (not *prepared-routine-bindings*)
+                           (not (backend-catalog-transaction *backend*))
+                           (simple-scan-index ast prepared))))
+          (if index
+              (prepare-simple-scan-result ast prepared cache generation index)
+              (prepare-select-result ast prepared)))))
     (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
                               (query-id (statement-select-fingerprint prepared))
                               ((plan targets columns) (prepare-select-result ast prepared))
@@ -363,20 +450,11 @@ and other dependencies outside the cached scan."
   (let* ((spec (first relations))
          (path (getf spec :path))
          (qual (getf ast :where)))
-    (and path (null (rest relations))
-         (not (getf spec :virtual-p))
+    (and path (plain-scan-projection-p ast relations)
          (eq (select-scan-path-kind path) :index-scan)
          (select-scan-path-parameter-expr path)
          (not (pg-index-predicate (select-scan-path-index path)))
          (not (index-has-expressions-p (select-scan-path-index path)))
-         (stringp (getf ast :from))
-         (not (pg-class-view-definition (getf spec :table)))
-         (loop for (key value) on ast by #'cddr
-               always (or (null value)
-                          (member key '(:type :targets :from :from-alias :where :normalized-statement-text))))
-         (every (lambda (target) (let ((expr (getf target :expr)))
-                                   (and (consp expr) (eq (first expr) :column))))
-                (getf ast :targets))
          (reusable-scan-qualification-p qual (getf prepared :where)
                                         (select-scan-path-qual path)))))
 
@@ -426,7 +504,7 @@ description as read-only because another portal may still be executing it."
                          (extended-parameter-scan-columns cached) relations cached)
                 t)))))
 
-(defun call-with-extended-select-plan (statement execution bind-p function)
+(defun call-with-extended-select-plan (statement execution bind-p function &optional simple-cache)
   "Call FUNCTION with plan, targets, columns and registered relations.
 On reuse the fifth argument is the validated scan. FUNCTION returns the
 portal columns and formats. Keep the first successful binding read-only."
@@ -446,10 +524,15 @@ portal columns and formats. Keep the first successful binding read-only."
     ;; ANALYZE can publish while readers run. Never label an old plan with
     ;; the generation observed after planning or snapshot acquisition.
     (let ((generation *catalog-durable-generation*))
-      (multiple-value-bind (plan targets columns) (prepare-observed-select-result ast execution)
+      (multiple-value-bind (plan targets columns simple-plan)
+          (prepare-observed-select-result ast execution simple-cache generation)
         (call-with-admitted-select-plan
          plan (lambda (relations)
                 (multiple-value-bind (bound-columns formats) (funcall function plan targets columns relations)
+                  ;; Admission may downgrade an index scan. Never publish that plan.
+                  (when (and simple-plan (eql generation *catalog-durable-generation*)
+                             (eq (simple-scan-plan-index simple-plan) (select-reader-index (first relations))))
+                    (setf (car simple-cache) simple-plan))
                   (when (and cacheable (reusable-parameter-scan-p ast relations (query-plan-prepared plan)))
                     (setf (extended-statement-parameter-scan statement)
                           (make-extended-parameter-scan
@@ -508,7 +591,8 @@ for an extended-protocol portal and validate its result against Parse."
                        (extended-parameter-scan-terminal-rescan cached))
                  (pushnew (getf (first relations) :table) *query-executor-tables* :test #'eq))
                (retain-query-plan-executor-tables plan relations))
-           (values columns (extended-portal-result-formats portal))))))))
+           (values columns (extended-portal-result-formats portal)))
+         (and snapshot (not (extended-portal-sql-cursor-p portal)) *simple-scan-cache*))))))
 
 (defvar *extended-data-row-buffer-in-use-p* nil
   "Keep nested encoders from overwriting the backend buffer while a batch is pending.")

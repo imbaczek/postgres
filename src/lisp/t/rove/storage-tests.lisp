@@ -2391,6 +2391,32 @@
         (rove:ok (eq (car demand) scan))
         (rove:ok (equal (cdr demand) '(1))))))
 
+(rove:deftest bound-point-lookup-skips-unrelated-toast
+    (let* ((columns (vector (make-pg-column :attnum 1 :type :int4)
+                            (make-pg-column :attnum 2 :type :text)
+                            (make-pg-column :attnum 3 :type :int4)))
+           (table (make-pg-class :oid 42 :columns columns))
+           (index (make-pg-index :oid 99 :table-oid 42))
+           (param '(:parameter 1 :type :int4))
+           (qual (list :binop "=" '(:col 1 :type :int4) param :type :bool))
+           (path (make-select-scan-path :kind :index-scan :index index :qual qual :parameter-expr param))
+           (relations (list (list :table table :path path)))
+           (targets '((:expr (:col 1 :type :int4)) (:expr (:col 3 :type :int4))))
+           (pointer (make-heap-external-varlena :raw-size 5004 :external-info 5000
+                                                :value-id 42 :relation-id 7 :id-width 4))
+           (row (vector 3 pointer 9)))
+      (dolist (scan (list (list :index-scan 0 42 99 qual nil param) '(:seq-scan 0 42)))
+        (let* ((node (list :project targets (list :filter qual scan)))
+               (*query-parameter-values* nil))
+          (rove:ng (simple-select-toast-demand node relations))
+          (let* ((*query-parameter-values* #(3))
+                 (*select-toast-demand* (simple-select-toast-demand node relations)))
+            (rove:ok (equal (sort (copy-list (cdr *select-toast-demand*)) #'<) '(1 3)))
+            ;; Fetching the unused pointer would fail because no TOAST relation exists.
+            (let ((tuple (make-htup :values (copy-seq row))))
+              (materialize-select-tuple table tuple nil :demand *select-toast-demand*)
+              (rove:ok (equalp (htup-values tuple) (vector 3 +null+ 9)))))))))
+
 (rove:deftest test-simple-select-toast-demand
     (let* ((columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)
                             (make-pg-column :name "payload" :type :text :attnum 2)))
