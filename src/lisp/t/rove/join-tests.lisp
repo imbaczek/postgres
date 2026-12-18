@@ -1,6 +1,30 @@
 ;;;; join-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(cl-spec:defproperty join-estimate-preserves-outer-sides
+    ((left (range integer 1 5000)) (right (range integer 1 5000))
+                                   (matches (range integer 0 10000)))
+  (:about explain-join-row-estimate)
+  (:trials (:normal 150))
+  (flet ((estimate (kind)
+           (explain-join-row-estimate (list :type kind) left right matches)))
+    (and (= (estimate :inner) (max 1 matches))
+         (= (estimate :left) (max left matches))
+         (= (estimate :right) (max right matches))
+         (= (estimate :full) (max (estimate :left) (estimate :right))))))
+
+(rove:deftest join-estimates-use-distinct-cross-input-keys
+    (unit-check-property 'join-estimate-preserves-outer-sides)
+  (let* ((a '(:binop "=" (:col 4 :type :int4) (:col 1 :type :int4) :type :bool))
+         (b '(:binop "=" (:col 2 :type :int8) (:col 3 :type :int8) :type :bool))
+         (residual '(:binop "<" (:col 2 :type :int8) (:col 3 :type :int8) :type :bool))
+         (join (list :left-width 2 :right-width 2 :qual (list :and a (list :and b a)))))
+    (rove:ok (equal (planner-equality-key-pairs join nil) '((0 . 1) (1 . 0))))
+    (setf (getf join :qual) (list :and (getf join :qual) residual))
+    (rove:ok (null (planner-equality-key-pairs join nil)))
+    (rove:ok (equal (planner-equality-key-pairs join (hash-join-key-slots join))
+                    '((0 . 1) (1 . 0))))))
+
 (rove:deftest hash-join-separates-keys-from-residuals
     (let* ((key '(:binop "=" (:col 3 :type :int4) (:col 1 :type :int4) :type :bool))
            (test '(:binop "<" (:col 2 :type :int4) (:col 4 :type :int4) :type :bool))

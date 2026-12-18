@@ -89,8 +89,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
+- [x] Estimate P02/P06 composite equality joins from per-column statistics.
+  Count each key pair once and preserve the outer row floor after ON filters.
+  [Join tests](t/hash-join.py) compare independent keys and unmatched left
+  rows with C. Correlated keys can still skew the independence estimate.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
-  widths. Window costs still need lazy row lookups, complex expressions,
+  widths. Hash join estimates still omit residual column equalities outside
+  the hash keys. Window costs still need lazy row lookups, complex expressions,
   filters, non-invertible moving frame replay and spill I/O.
 - [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
   growth. Keep tracking absolute peaks separately. All 18 additional

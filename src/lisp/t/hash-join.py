@@ -731,6 +731,35 @@ def verify_reference_lateral(connection, reference):
         peer.query("DELETE FROM diff_right WHERE id >= 320")
 
 
+def verify_composite_estimates(connection, reference):
+    """Keep the full distribution within the ANALYZE sample on both servers."""
+    for peer in (connection, reference):
+        for side in ("left", "right"):
+            peer.query(f"CREATE TABLE keys_{side} (id int, k int)")
+            peer.query(f"INSERT INTO keys_{side} SELECT id % 3, k FROM diff_{side} WHERE id < 240")
+            peer.query(f"ANALYZE keys_{side}")
+    # Two shared non-NULL keys with three independent buckets of 20 rows each.
+    sql = "SELECT l.id, r.k FROM keys_left l JOIN keys_right r ON l.k = r.k AND r.id = l.id"
+    for suffix in ("", " AND r.k = l.k", " LIMIT 1"):
+        node, _ = hash_join_metrics(connection, sql + suffix)
+        assert node["Plan Rows"] == 2400, node
+        assert node["Actual Rows"] == (1 if "LIMIT" in suffix else 2400), node
+    plan = json.loads(reference.query("EXPLAIN (FORMAT JSON) " + sql)[0][0])[0]["Plan"]
+    assert plan["Plan Rows"] == 2400, plan
+    # Leave only the right-only key. A small inner now favors a nested loop.
+    for peer in (connection, reference):
+        peer.query("DELETE FROM keys_right WHERE k IS NULL OR k <> 4")
+        peer.query("ANALYZE keys_right")
+    outer = sql.replace(" JOIN ", " LEFT JOIN ")
+    nodes, _ = explain_plan_nodes(connection, outer)
+    node = next(n for n in nodes if n["Node Type"] == "Nested Loop")
+    assert node["Plan Rows"] == node["Actual Rows"] == 240, node
+    assert node["Total Cost"] > node["Startup Cost"], node
+    assert sorted(connection.query(outer)) == sorted(reference.query(outer))
+    for peer in (connection, reference):
+        peer.query("DROP TABLE keys_left, keys_right")
+
+
 def verify_reference_keys(connection, reference):
     constants = {
         "smallint": ("1", "2", "-3", "4"),
@@ -782,6 +811,7 @@ def verify_reference_keys(connection, reference):
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
         if key_type == "integer":
             verify_reference_lateral(connection, reference)
+            verify_composite_estimates(connection, reference)
             for statement in ("UPDATE diff_left SET k = NULL", "DELETE FROM diff_left"):
                 for peer in (connection, reference):
                     peer.query(statement)

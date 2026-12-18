@@ -289,8 +289,11 @@ physical two-way nested loop can apply a supported integer equality at the join.
 Use a simple equality with statistics so the estimate has a match rate."
   (let* ((limit (and spill-pages (eq (getf join :type) :inner)
                      (hash-join-streaming-limit prepared)))
-         (selectivity (and limit (explain-equality-join-selectivity
-                                  join left right relations left-rows right-rows t))))
+         ;; Composite keys estimate total matches, not how long a lazy
+         ;; loop will scan before its first qualifying pair.
+         (selectivity (and limit (eq (first (getf join :qual)) :binop)
+                           (explain-equality-join-selectivity
+                            join left right relations left-rows right-rows t))))
     (when (and selectivity (plusp selectivity))
       (let ((candidates (/ limit selectivity)))
         ;; Charge both full scans to both paths. The lazy loop can stop

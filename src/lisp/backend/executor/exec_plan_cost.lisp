@@ -168,45 +168,63 @@ or filter expressions need separate evaluation costs."
              (pg-column-statistics-distinct-count statistics)
              (min 200 (or rows (table-row-estimate table))))))
 
+(defun planner-equality-key-pairs (join hash-keys)
+  "Normalize cross-input equalities into distinct pairs of zero-based slots.
+Left slots address the possibly reordered environment, right slots the
+local input. Hash candidates use only the proven keys. Other callers require every ON
+term to be an equality before estimating matches from the key distribution."
+  (if hash-keys
+      (loop with pairs = nil
+            for left across (first hash-keys) for right across (second hash-keys)
+            do (pushnew (cons left right) pairs :test #'equal)
+            finally (return (nreverse pairs)))
+      (flet ((compatible-p (left right)
+               (or (and (eq left right) (hash-join-key-type-p left))
+                   (and (member left '(:int2 :int4 :int8))
+                        (member right '(:int2 :int4 :int8)))
+                   (and (member left '(:text :varchar))
+                        (member right '(:text :varchar))))))
+        (loop with pairs = nil
+              for term in (where-conjuncts (getf join :qual))
+              for offsets = (equality-join-key-offsets join term #'compatible-p)
+              unless offsets return nil
+                do (pushnew offsets pairs :test #'equal)
+              finally (return (nreverse pairs))))))
+
+(defun planner-key-match-fraction (left-stats right-stats left-rows right-rows left-table right-table)
+  "Use eqjoinsel_inner's matched MCVs or its non-NULL distinct-count estimate."
+  (let ((left-mcv (when left-stats (pg-column-statistics-most-common-values left-stats)))
+        (right-mcv (when right-stats (pg-column-statistics-most-common-values right-stats))))
+    (if (and left-mcv right-mcv)
+        (explain-equality-join-mcv-selectivity left-stats right-stats left-mcv right-mcv)
+        (/ (* (if left-stats (- 1.0d0 (pg-column-statistics-null-fraction left-stats)) 1.0d0)
+              (if right-stats (- 1.0d0 (pg-column-statistics-null-fraction right-stats)) 1.0d0))
+           (max (planner-join-distinct-estimate left-stats left-rows left-table)
+                (planner-join-distinct-estimate right-stats right-rows right-table))))))
+
 (defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p hash-keys)
-  "Estimate typed equality without applying a full-table distribution to a filtered input."
-  (let ((offsets (if (and hash-keys (= (length (first hash-keys)) 1))
-                     ;; A residual ON clause does not change a single hash key's distribution.
-                     (cons (aref (first hash-keys) 0) (aref (second hash-keys) 0))
-                     (equality-join-key-offsets
-                      join (getf join :qual)
-                      (lambda (left right)
-                        (or (and (eq left right) (hash-join-key-type-p left))
-                            (and (member left '(:int2 :int4 :int8))
-                                 (member right '(:int2 :int4 :int8)))
-                            (and (member left '(:text :varchar))
-                                 (member right '(:text :varchar)))))))))
-    (when offsets
-      (let* ((left-scan (planner-join-base-scan left))
-             (right-scan (planner-join-base-scan right))
-             (left-relation (when left-scan (nth (second left-scan) relations)))
-             (right-relation (when right-scan (nth (second right-scan) relations)))
-             (left-table (getf left-relation :table))
-             (right-table (getf right-relation :table)))
-        (when (and left-table right-table)
-          (let* ((left-attnum (- (1+ (car offsets))
-                                 (if (getf join :reordered) (getf left-relation :offset 0) 0)))
-                 (left-stats (when (eq (first left) :seq-scan)
-                               (table-statistics-column left-table left-attnum)))
-                 (right-stats (when (eq (first right) :seq-scan)
-                                (table-statistics-column right-table (1+ (cdr offsets)))))
-                 (left-mcv (when left-stats (pg-column-statistics-most-common-values left-stats)))
-                 (right-mcv (when right-stats (pg-column-statistics-most-common-values right-stats))))
-            (when (and require-statistics-p (not (and left-stats right-stats)))
-              (return-from explain-equality-join-selectivity nil))
-            (if (and left-mcv right-mcv)
-                (explain-equality-join-mcv-selectivity left-stats right-stats left-mcv right-mcv)
-                ;; eqjoinsel_inner uses the non-NULL fraction of each input and
-                ;; the greater distinct count when paired MCV lists are absent.
-                (/ (* (if left-stats (- 1.0d0 (pg-column-statistics-null-fraction left-stats)) 1.0d0)
-                      (if right-stats (- 1.0d0 (pg-column-statistics-null-fraction right-stats)) 1.0d0))
-                   (max (planner-join-distinct-estimate left-stats left-rows left-table)
-                        (planner-join-distinct-estimate right-stats right-rows right-table))))))))))
+  "Combine key selectivities as in clauselist_selectivity without joint statistics.
+Only unfiltered base scans can use full-table distributions."
+  (let* ((pairs (planner-equality-key-pairs join hash-keys))
+         (left-scan (and pairs (planner-join-base-scan left)))
+         (right-scan (and pairs (planner-join-base-scan right)))
+         (left-relation (when left-scan (nth (second left-scan) relations)))
+         (right-relation (when right-scan (nth (second right-scan) relations)))
+         (left-table (getf left-relation :table))
+         (right-table (getf right-relation :table)))
+    (when (and left-table right-table)
+      (let ((base (if (getf join :reordered) (getf left-relation :offset 0) 0))
+            (fraction 1.0d0))
+        (loop for (a . b) in pairs
+              for left-stats = (when (eq (first left) :seq-scan)
+                                 (table-statistics-column left-table (- (1+ a) base)))
+              for right-stats = (when (eq (first right) :seq-scan)
+                                  (table-statistics-column right-table (1+ b)))
+              do (when (and require-statistics-p (not (and left-stats right-stats)))
+                   (return-from explain-equality-join-selectivity nil))
+                 (setf fraction (* fraction (planner-key-match-fraction
+                                             left-stats right-stats left-rows right-rows left-table right-table))))
+        fraction))))
 
 (defun hash-join-inequality-count (join)
   "Count bare cross-input scalar inequalities using C's scalar join default."
@@ -223,6 +241,15 @@ or filter expressions need separate evaluation costs."
                (and (<= 1 a left-width) (< left-width b (1+ width))))))))
      (where-conjuncts (getf join :qual)))))
 
+(defun explain-join-row-estimate (join left-rows right-rows matches)
+  "Apply calc_joinrel_size_estimate's preserved-side floor after all ON terms."
+  (max (case (getf join :type)
+         (:left left-rows)
+         (:right right-rows)
+         (:full (max left-rows right-rows))
+         (otherwise 1))
+       (round matches)))
+
 (defun explain-hash-join-estimates (node outer inner relations)
   "Estimate input, hash and match work, including spill before the first output."
   (let* ((join (second node))
@@ -237,16 +264,15 @@ or filter expressions need separate evaluation costs."
              (candidates (* outer-rows inner-rows selectivity))
              (candidate-count (max 1 (round candidates)))
              (inequalities (hash-join-inequality-count join))
-             (row-floor (case (getf join :type)
-                          (:left outer-rows) (:right inner-rows) (:full (max outer-rows inner-rows)) (t 1)))
              (qual (getf join :qual))
              (routine-selectivity (loop with selectivity = 1.0d0
                                         for term in (where-conjuncts qual)
                                         for factor = (explain-routine-qual-selectivity term)
                                         when factor do (setf selectivity (* selectivity factor))
                                           finally (return selectivity)))
-             (rows (max row-floor (round (* candidates (expt (/ 1.0d0 3) inequalities)
-                                            routine-selectivity))))
+             (rows (explain-join-row-estimate
+                    join outer-rows inner-rows
+                    (* candidates (expt (/ 1.0d0 3) inequalities) routine-selectivity)))
              (routine-cost (explain-stored-scalar-cost (list qual)))
              (spill-pages (getf join :hash-spill-pages)))
         (if (and outer-cost inner-cost routine-cost)
@@ -275,8 +301,7 @@ or filter expressions need separate evaluation costs."
          (outer-rows (plan-node-metadata-estimated-rows outer))
          (inner-rows (plan-node-metadata-estimated-rows inner)))
     (when (and outer-rows inner-rows
-               (or (member (getf join :type) '(:inner :cross))
-                   (and routine-selectivity (eq (getf join :type) :left)))
+               (member (getf join :type) '(:inner :cross :left))
                (not (physical-join-rescans-inner-p join right)))
       (let* ((cartesian-p (or (null qual) (and (eq (first qual) :bool) (eq (second qual) t))))
              (selectivity (or (when cartesian-p 1)
@@ -284,9 +309,7 @@ or filter expressions need separate evaluation costs."
                               (explain-equality-join-selectivity join left right relations outer-rows inner-rows))))
         (when selectivity
           (let* ((candidates (* outer-rows inner-rows))
-                 (rows (if cartesian-p candidates
-                           (max (if (eq (getf join :type) :left) outer-rows 1)
-                                (round (* candidates selectivity)))))
+                 (rows (explain-join-row-estimate join outer-rows inner-rows (* candidates selectivity)))
                  (routine-cost (if routine-selectivity (explain-stored-scalar-cost (list qual)) 0.0d0))
                  (relation (when (member (first right) '(:seq-scan :index-scan))
                              (nth (second right) relations)))
@@ -298,7 +321,8 @@ or filter expressions need separate evaluation costs."
                            (plan-node-metadata-estimated-startup-cost inner))
                         (+ outer-total
                            (nested-loop-inner-path-cost (getf relation :table) (getf relation :path) outer-rows)
-                           (* (+ (if (or cartesian-p routine-selectivity) 0.01d0 0.0125d0)
+                           (* (+ 0.01d0 (if (or cartesian-p routine-selectivity) 0.0d0
+                                            (* 0.0025d0 (length (where-conjuncts qual))))
                                  routine-cost)
                               candidates)))
                 rows)))))))
