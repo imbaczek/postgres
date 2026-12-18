@@ -93,6 +93,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 
 ## Performance and coverage follow-ups
 
+- [ ] Reduce CPU for indexed UPDATE. [Reusing retired pages](BENCHMARKING-writes.md#reusing-retired-pages-during-indexed-updates)
+  cut allocation by 76% in the P01 diagnostic. The same 512-row update
+  still used 9.67× C CPU at the median. Check repeated visibility-map
+  lookups for absent forks, preserving invalidation and WAL visibility.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

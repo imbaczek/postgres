@@ -1497,12 +1497,8 @@ value vectors for replay and tuples in a separate list."
       (values values block off))))
 
 (defun exec-insert-subqueries-body (stream ast)
-  ;; Successive rows can reuse retired copies without changing any page
-  ;; borrowed by another reader or still owned by WAL.
-  (let ((*wal-dirty-page-recycle-pool*
-          (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
-        (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
-        (*datum-origin-capture* nil) (*query-row-origins* nil)
+  (let ((*datum-origin-capture* nil)
+        (*query-row-origins* nil)
         (prepared (dml-execution-preparation ast)))
     (call-with-dml-subqueries
      prepared

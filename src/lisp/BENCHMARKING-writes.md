@@ -2,6 +2,45 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing retired pages during indexed updates
+
+PostgreSQL's [heap_update](../backend/access/heap/heapam.c) sets xmax
+and the successor TID on the locked old buffer. Here each edit publishes
+a private page. The shared DML statement scope now keeps INSERT's two
+retired buffers and empty WAL batch maps available to UPDATE, MERGE and
+COPY FROM. Both header edits surrender their private copy after saving
+scalar undo fields. The WAL retirement check excludes pages still borrowed
+by scans. The change leaves publication and visibility-map ordering intact.
+
+The local archive `../pg-ha-artifacts/pg-probe-cost.su0gfW` contains the
+profiles, scripts and raw logs. Buffer reads accounted for 56% of the
+allocation samples in the P01 indexed UPDATE. For `hbtrial.log`, compare
+the functions from `972f9014d11` with the new ones on CPU 6 in four ABBA
+rounds per workload. Each trial starts with a freshly populated table and
+checks every ID and group after timing. Medians include GC. Concurrent
+mixed CPU uses process ticks because workers exit before the final
+per-thread sample. The earlier exploration in `hbab.log` missed those
+workers and its concurrent CPU readings are invalid.
+
+| P01 workload | CPU ms | Wall ms | Allocated MB | GC CPU ms |
+|---|---|---|---|---|
+| UPDATE 512 of 2,048 rows | 20.15 → 16.45 | 20.89 → 17.08 | 23.90 → 5.71 | 2.02 → 0.00 |
+| Mixed concurrent | 190 → 190 | 226.49 → 224.36 | 38.19 → 34.74 | 3.22 → 2.67 |
+| Mixed serial | 202.88 → 202.42 | 340.41 → 335.95 | 39.92 → 37.85 | 2.61 → 2.53 |
+
+UPDATE improved in all eight CPU pairs. The full P01 memory diagnostic
+reported median UPDATE allocation of 5.92 MB across three fresh servers.
+A separate comparison of that same UPDATE on CPU 9 (`hbref.log`) measured
+8.86–10.08× C CPU, median 9.67×. Growth above ready stayed below 0.011× C.
+Absolute peaks were 158,908 KiB Lisp and 18,252 KiB C. In a follow-up
+profile of 80 prepared tables, clearing visibility bits accounted for
+37% of CPU samples, including repeated filesystem checks.
+
+All 198 P10 pairs met 3× CPU and 179 met 2×. The highest median across
+66 phases was 2.321× on plain boolean inserts. All pairs met 2× RSS
+growth, with a maximum ratio of 0.026× and absolute peaks of 159,044 KiB
+Lisp and 21,180 KiB C. These diagnostics leave Suite v1 unchanged.
+
 ## Reusing leaves from batch uniqueness checks
 
 PostgreSQL's [B-tree insertion](../backend/access/nbtree/nbtinsert.c)

@@ -195,6 +195,33 @@
          (rove:ok (null (wal-take-recycled-dirty-page)))
          (rove:ok (eq third (wal-dirty-reference-page (gethash key *wal-page-cache*))))))))
 
+(rove:deftest heap-header-edits-recycle-retired-pages
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((page (page-init (make-page)))
+              (tuple (make-array +size-of-heap-tuple-header+ :element-type '(unsigned-byte 8)
+                                                             :initial-element 0))
+              (key (wal-page-key 7310 0)))
+         (page-add-item page tuple)
+         (wal-buffer-write 7310 0 page :main :recycle)
+         (call-with-maintenance-statement
+          (lambda ()
+            (with-buf-read-page (original 7310 0)
+              (let ((offset (page-get-lp original 1)))
+                (heapam-set-xmax 7310 0 1 44 0)
+                (let ((xmax-page (wal-dirty-reference-page (gethash key *wal-page-cache*))))
+                  (heapam-set-ctid 7310 0 1 7 3)
+                  (rove:ok (wal-dirty-reference-recyclable-p (gethash key *wal-page-cache*))
+                           "the CTID edit also surrenders its private page")
+                  (let ((copy (buf-read 7310 0)))
+                    (rove:ok (eq xmax-page copy) "reused the retired xmax page for an owned read")
+                    (rove:ok (= 44 (page-u32 copy (+ offset +heap-tuple-xmax-off+))))
+                    (rove:ok (= 7 (page-u32 copy (+ offset +heap-tuple-ctid-block-off+))))
+                    (rove:ok (= 3 (page-u16 copy (+ offset +heap-tuple-ctid-offnum-off+)))))
+                  (rove:ok (zerop (page-u32 original (+ offset +heap-tuple-xmax-off+))))
+                  (rove:ok (zerop (page-u32 original (+ offset +heap-tuple-ctid-block-off+)))))))))))
+     :resident-limit 64))
+
 (rove:deftest insert-initializes-retired-wal-buffer-as-a-fresh-heap-page
     (let* ((*wal-dirty-page-recycle-pool* (make-array 1 :fill-pointer 0 :initial-element nil))
            (retired (make-page))

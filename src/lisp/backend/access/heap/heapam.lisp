@@ -1198,7 +1198,7 @@ With OWNED-P, BODY must keep the private page local to the edit."
     t))
 
 (defun heapam-set-xmax (relfilenode block offnum xmax cid)
-  (with-heap-tuple-edit (page offset relfilenode block offnum :take-ownership)
+  (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
     (write-heap-delete-header page offset xmax cid)))
 
 (defun publish-heap-delete-items (relfilenode block page items xid cid)
@@ -1288,7 +1288,7 @@ may omit attributes needed for cleanup, including dropped columns."
 (defun heapam-set-ctid-unlocked (relfilenode block offnum ctid-block ctid-offnum)
   (unless (sb-thread:holding-mutex-p *write-lock*)
     (error "heap CTID mutation requires the writer lock"))
-  (with-heap-tuple-edit (page offset relfilenode block offnum :take-ownership)
+  (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
     (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) ctid-block)
     (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) ctid-offnum)
     t))
