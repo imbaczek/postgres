@@ -2,6 +2,39 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Binding length arguments in scalar aggregate lists
+
+The P05 text join profile at `d55a9d9cffd` put 8.2% of self samples
+in GETF and 6.2% in EVAL-EXPR. Plain ungrouped aggregates now bind
+native column length readers once, as single SUM already did. TOAST
+slices, origin tracking and statement statistics retain general evaluation.
+
+On CPU 6 at 64 KiB work_mem, alternate A, B, C, C, B, A four times.
+A uses the parent evaluator, B adds length binding and C also bypasses
+the mapping iterator. Each sample averages 50 batches of three queries.
+The local archive `../pg-ha-artifacts/pg-hashcpu.iq0Q3l` contains the
+profile and `ggabc.log` (off, bound and original respectively).
+
+| Case | A CPU ms | B CPU ms | C CPU ms | A / B bytes per batch |
+|---|---:|---:|---:|---:|
+| text join | 4.412 | 3.606 | 3.600 | 481,853 / 482,180 |
+| int4 projection | 2.989 | 2.969 | 2.995 | 262,443 / 262,096 |
+| int4 right | 3.177 | 3.147 | 3.196 | 277,859 / 277,873 |
+| int4 full | 3.262 | 3.233 | 3.223 | 278,056 / 278,092 |
+
+Keep B. Text join median CPU fell 18.3% with essentially flat allocation.
+The extra iterator change added no consistent benefit. In a separate
+paired check the text join reached 2.25× median and 2.57× worst C CPU,
+with 256 / 4,300 KiB growth and 158,604 / 18,960 KiB peak RSS (Lisp / C).
+
+Across the same eight cases below, 22/24 targeted pairs passed 3× CPU
+and 21/24 passed 3× growth. Projection and full join missed CPU once
+each. The first server recompiled after copying source files and recorded
+318,980 KiB peak and 28,736 KiB growth for all three projection pairs.
+A separate warm projection check reached 158,900 KiB peak and 244 KiB
+growth (0.07× C), with worst CPU 2.94×. Both runs are archived separately
+from the frozen Suite v1 report.
+
 ## Reusing sequential scan rows in hash joins
 
 On December 18, 2026, the join began borrowing one vector per physical

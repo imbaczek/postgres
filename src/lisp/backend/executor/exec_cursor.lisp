@@ -2921,7 +2921,7 @@ Stored routines still resolve their descriptor for every invocation."
                           (lookup-stored-routine-for-call expression signature)
                           (list value) collation nil expected-fields))))))))))))
 
-(defun prepare-sum-length-column-reader (expression)
+(defun prepare-aggregate-length-column-reader (expression)
   "Bind the inline column and length mode before the aggregate consumes its rows."
   (when (eq (first expression) :func)
     (multiple-value-bind (mode argument) (native-length-input expression)
@@ -2943,7 +2943,7 @@ Stored routines still resolve their descriptor for every invocation."
 SCAN-POLLS-P means INPUT checks for interrupts during each pull."
   (let ((done nil)
         (evaluate-input (or (prepare-sum-routine-column-reader expression)
-                            (prepare-sum-length-column-reader expression)
+                            (prepare-aggregate-length-column-reader expression)
                             (prepare-aggregate-integer-expression-reader expression))))
     (labels ((read-value (input-polls-p)
                (multiple-value-bind (row present origins toast-context presence)
@@ -3145,7 +3145,8 @@ and deferred TOAST arguments still use AGGREGATE-INPUT-ROW."
             (mapcar (lambda (descriptor)
                       (let ((input (getf descriptor :input)))
                         (when input
-                          (or (prepare-aggregate-integer-expression-reader input)
+                          (or (prepare-aggregate-length-column-reader input)
+                              (prepare-aggregate-integer-expression-reader input)
                               (lambda (row) (eval-expr input row))))))
                     descriptors)))
       (lambda (row)

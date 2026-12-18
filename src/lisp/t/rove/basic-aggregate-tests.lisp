@@ -1384,6 +1384,16 @@
                     ("SELECT avg(d.x)::integer FROM (SELECT 0 AS x UNION ALL SELECT -1) d" -1)))
       (rove:ok (equalp (list (list (second case))) (subquery-test-rows (first case))) (first case))))
 
+(rove:deftest aggregate-length-reader-requires-native-column-binding
+    (let* ((column '(:col 1 :type :text))
+           (call (list :func "length" (list column) :type :int4))
+           (native (append call '(:builtin-argument-types (:text)))))
+      (rove:ng (prepare-aggregate-length-column-reader call))
+      (rove:ok (functionp (prepare-aggregate-length-column-reader native)))
+      (rove:ng (prepare-aggregate-length-column-reader
+                '(:func "length" ((:const "abc" :type :text))
+                  :type :int4 :builtin-argument-types (:text))))))
+
 (cl-spec:defproperty scalar-aggregate-readers-match-expression-evaluation
     ((a (range integer -50000 50000)) (b (range integer -50000 50000)))
   (:about bind-ungrouped-scalar-inputs aggregate-input-row)
@@ -1392,12 +1402,18 @@
            '((:kind :count)
              (:kind :sum :input (:binop "+" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4))
              (:kind :min :input (:col 3 :type :text))
-             (:kind :max :input (:col 4 :type :text))))
-         (scratch (make-array 4 :initial-element +null+))
+             (:kind :max :input (:col 4 :type :text))
+             (:kind :sum :input (:func "length" ((:col 3 :type :text))
+                                 :type :int4 :builtin-argument-types (:text)))
+             (:kind :max :input (:func "octet_length" ((:col 3 :type :text))
+                                 :type :int4 :builtin-argument-types (:text)))
+             (:kind :count-expr :input (:func "length" ((:col 5 :type :bytea))
+                                        :type :int4 :builtin-argument-types (:bytea)))))
+         (scratch (make-array (length descriptors) :initial-element +null+))
          (read-row (bind-ungrouped-scalar-inputs descriptors scratch)))
-    (loop for row in (list (vector a b "alpha" "omega")
-                           (vector +null+ b "beta" +null+)
-                           (vector b a +null+ "gamma"))
+    (loop for row in (list (vector a b (make-string (mod a 10) :initial-element #\月) "omega" (string->bytes "é"))
+                           (vector +null+ b "βeta" +null+ +null+)
+                           (vector b a +null+ "gamma" (string->bytes "")))
           always (progn
                    (funcall read-row row)
                    (equalp scratch (aggregate-input-row row nil descriptors))))))
