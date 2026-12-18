@@ -2491,7 +2491,7 @@ that can be reused on the next pull. Copy any values retained after the callback
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
-(defun make-physical-hash-join-iterator (node relations)
+(defun make-physical-hash-join-iterator (node relations &optional reuse-row-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
          (qual (getf join :hash-residual (getf join :qual)))
@@ -2524,6 +2524,8 @@ that can be reused on the next pull. Copy any values retained after the callback
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
                     :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
+                    :output-row (when (and reuse-row-p (or (null qual) test) (not *datum-origin-capture*))
+                                  (make-array (+ (getf join :left-width) (getf join :right-width))))
                     :estimated-build-bytes (getf join :estimated-build-bytes)
                     :estimated-build-rows (getf join :estimated-build-rows)
                     :stats (when metadata
@@ -2971,16 +2973,21 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
 (defun make-sorted-aggregate-input (child relations groups descriptors)
   "Borrow input rows for immediate scalar evaluation and prune direct SUM scans."
   (when (and (null groups)
-             (or (eq (first child) :nested-loop-join)
+             (or (member (first child) '(:nested-loop-join :hash-join))
                  (and (eq (first child) :filter)
-                      (eq (first (third child)) :nested-loop-join)
+                      (member (first (third child)) '(:nested-loop-join :hash-join))
                       (simple-routine-expression-p (second child) t t)))
              (every (lambda (descriptor)
                       (let ((input (getf descriptor :input)))
                         (and (plain-scalar-aggregate-p descriptor)
-                             (or (null input) (simple-routine-expression-p input t t)))))
+                             (or (null input) (simple-routine-expression-p input t t)
+                                 (and (eq (first input) :func)
+                                      (eq (first (nth-value 1 (native-length-input input))) :col))))))
                     descriptors))
     (flet ((join-input (node relations)
+             (when (eq (first node) :hash-join)
+               (return-from join-input
+                 (instrument-physical-plan-iterator node (make-physical-hash-join-iterator node relations t))))
              ;; MIN and MAX can retain a text value across pulls. Restrict
              ;; string reuse to direct inputs with no intervening filter.
              (let ((borrow-text-p
@@ -4127,6 +4134,7 @@ cannot decode those rows because another column may be external."
         (:filter (or (make-scalar-heap-reduction node relations)
                      (make-physical-filter-iterator node relations t)))
         (:subquery-scan (make-subquery-scan-iterator node relations t))
+        (:hash-join (make-physical-hash-join-iterator node relations t))
         (:nested-loop-join (make-physical-join-iterator node relations t))
         (otherwise (make-physical-plan-iterator node relations)))))
 

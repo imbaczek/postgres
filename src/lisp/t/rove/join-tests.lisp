@@ -898,6 +898,29 @@
                                           (rove:ok (equalp #(42) (sql-iterator-next reader)))))
                                    (close-query-replay-store store)))))))
 
+(rove:deftest hash-join-reuses-only-explicit-output-rows
+    (flet ((input (&rest rows)
+             (make-sql-iterator (lambda () (when rows (values (pop rows) t))))))
+      (dolist (scratch (list nil (make-array 3)))
+        (let ((join (make-hash-join-iterator
+                     (input #(1 "a") #(2 "b")) (input #(1) #(3))
+                     #(0) #(0) #(:int4) :output-row scratch
+                     :preserve-probe-width 1 :preserve-build-width 2))
+              (seen nil) (retained nil))
+          (unwind-protect
+               (map-sql-iterator
+                join (lambda (row)
+                       (push row seen)
+                       (push (if scratch (copy-seq row) row) retained)))
+            (close-sql-iterator join))
+          (rove:ok (= (length seen) 3))
+          (rove:ok (if scratch (every (lambda (row) (eq row scratch)) seen)
+                       (= (length (remove-duplicates seen :test #'eq)) 3)))
+          (rove:ok (null (set-exclusive-or retained
+                                           (list #(1 "a" 1) (vector 2 "b" +null+)
+                                                 (vector +null+ +null+ 3))
+                                           :test #'equalp)))))))
+
 (rove:deftest hash-join-preserves-real-origins-and-presence-across-repartition
     (let ((*datum-origin-capture* t)
           (*query-temp-directory* (uiop:temporary-directory)))

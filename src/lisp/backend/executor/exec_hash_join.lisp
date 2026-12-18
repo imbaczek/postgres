@@ -195,7 +195,7 @@
           (unwind-protect (release-hash-join-partitions build)
             (release-hash-join-partitions probe)))))))
 
-(defun emit-hash-join-row (left left-origins left-presence entry residual build-left-p presence-cache)
+(defun emit-hash-join-row (left left-origins left-presence entry residual build-left-p presence-cache output-row)
   (let ((right (hash-join-row-values entry))
         (right-origins (hash-join-row-origins entry))
         (right-presence (hash-join-row-presence entry)))
@@ -203,7 +203,8 @@
       (rotatef left right)
       (rotatef left-origins right-origins)
       (rotatef left-presence right-presence))
-    (let* ((row (concatenate 'simple-vector left right))
+    (let* ((row (if output-row (combine-select-join-environment left right nil output-row)
+                    (concatenate 'simple-vector left right)))
            (origins (when *datum-origin-capture*
                       (let ((result (make-array (length row) :initial-element nil)))
                         (when left-origins (replace result left-origins))
@@ -429,11 +430,11 @@ overhead even for unboxed integers stored directly in the row vector."
                                nil)))
 
 (defun probe-hash-join-entry (row origins presence entry probe-slots build-slots types residual
-                              build-left-p null-probe stats presence-cache)
+                              build-left-p null-probe stats presence-cache output-row)
   (when stats (incf (hash-join-stats-candidates stats)))
   (when (hash-join-keys-equal-p row (hash-join-row-values entry) probe-slots build-slots types)
     (multiple-value-bind (joined present joined-origins toast joined-presence)
-        (emit-hash-join-row row origins presence entry residual build-left-p presence-cache)
+        (emit-hash-join-row row origins presence entry residual build-left-p presence-cache output-row)
       (when present
         (when null-probe (setf (hash-join-row-matched-p entry) t))
         (values joined t joined-origins toast joined-presence)))))
@@ -583,9 +584,10 @@ overhead even for unboxed integers stored directly in the row vector."
       (values (car cursor) (cdr cursor))))
 
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
-                                &key residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
+                                &key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
                                   (memory-limit (effective-query-work-memory-bytes)))
-  "Join equal resolved key types. The iterator owns both children and all spill files."
+  "Join equal resolved key types. The iterator owns both children and all spill files.
+Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or close."
   (unless (and (= (length probe-slots) (length build-slots) (length types))
                (plusp (length types)) (every #'hash-join-key-type-p types))
     (error "invalid hash join key definition"))
@@ -655,17 +657,17 @@ overhead even for unboxed integers stored directly in the row vector."
                    (ecase phase
                      (:build (build-table))
                      (:load-batch (load-batch))
-                     (:done (return))
+                     (:done (setf output-row nil) (return))
                      (:unmatched-build
                       (multiple-value-bind (entry rest) (next-hash-join-entry buckets unmatched-build t)
                         (setf unmatched-build rest)
                         (cond ((null entry) (finish-block))
                               ((not (hash-join-row-matched-p entry))
-                               (return (emit-hash-join-row null-probe nil #() entry nil build-left-p presence-cache))))))
+                               (return (emit-hash-join-row null-probe nil #() entry nil build-left-p presence-cache output-row))))))
                      (:unmatched
                       (if (read-probe)
                           (unless (and match-map (query-match-map-matched-p match-map probe-index))
-                            (return (emit-hash-join-row probe-row probe-origins probe-presence null-build nil build-left-p presence-cache)))
+                            (return (emit-hash-join-row probe-row probe-origins probe-presence null-build nil build-left-p presence-cache output-row)))
                           (progn
                             (release-hash-join-match-map match-map)
                             (setf (hash-join-replay-match-map replay) nil phase :load-batch)
@@ -676,7 +678,7 @@ overhead even for unboxed integers stored directly in the row vector."
                                (multiple-value-bind (row present origins toast presence)
                                    (probe-hash-join-entry probe-row probe-origins probe-presence entry
                                                           probe-slots build-slots types residual build-left-p
-                                                          null-probe stats presence-cache)
+                                                          null-probe stats presence-cache output-row)
                                  (when (and present null-probe (compact-hash-build-p buckets))
                                    (setf (sbit (compact-hash-build-matched buckets) chain) 1))
                                  (setf chain rest)
@@ -686,7 +688,7 @@ overhead even for unboxed integers stored directly in the row vector."
                                    (return (values row t origins toast presence))))))
                             ((and null-build (or (not replay) single-block-batch-p) probe-row (not matched-p))
                              (setf matched-p t)
-                             (return (emit-hash-join-row probe-row probe-origins probe-presence null-build nil build-left-p presence-cache)))
+                             (return (emit-hash-join-row probe-row probe-origins probe-presence null-build nil build-left-p presence-cache output-row)))
                             ((read-probe)
                              (when (and match-map (= probe-index (query-match-map-count match-map)))
                                (query-match-map-append match-map))
@@ -695,7 +697,7 @@ overhead even for unboxed integers stored directly in the row vector."
                             (null-probe (setf phase :unmatched-build))
                             (t (finish-block))))))))
              (close-join ()
-               (setf phase :done buckets nil chain nil unmatched-build nil
+               (setf phase :done output-row nil buckets nil chain nil unmatched-build nil
                      probe-row nil probe-origins nil probe-presence nil)
                (unwind-protect (close-hash-join-resources probe build replay)
                  (setf replay nil active-probe nil))))
