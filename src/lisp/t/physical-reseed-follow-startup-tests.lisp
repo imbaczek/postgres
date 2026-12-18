@@ -366,6 +366,7 @@
               (pg::*max-slot-wal-keep-bytes* pg::*max-slot-wal-keep-bytes*)
               (noops '(pg::startup-handle-meta-request pg::authentication-preflight-startup
                        pg::startup-install-initial-settings pg::startup-install-resource-capacity
+                       pg::initialize-statement-statistics
                        pg::physical-backup-cleanup-stages pg::startup-complete-authentication
                        pg::physical-promotion-initialize-requests pg::call-with-query-sort-arena
                        pg::capture-server-streams))
