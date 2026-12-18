@@ -152,6 +152,50 @@
         (rove:ok (eq key (second (second (third planned)))))
         (rove:ok (eq key (getf (cdddr planned) :saved))))))
 
+(cl-spec:defproperty window-buffering-cost-bounds
+    ((rows (range integer 1 100000)) (base (range integer 0 1000)))
+  (:about explain-window-cost)
+  (:trials (:normal 150))
+  (let ((prefix '(:functions ((:kind :sum)) :frame (:rows :current)))
+        (whole '(:functions ((:kind :sum)) :frame (:rows :unbounded-following))))
+    (multiple-value-bind (stream-count stream-start stream-cost)
+        (explain-window-cost prefix rows base (+ base rows) nil)
+      (multiple-value-bind (buffer-count buffer-start buffer-cost)
+          (explain-window-cost whole rows base (+ base rows) nil)
+        (and (= rows stream-count buffer-count)
+             (= stream-cost buffer-cost)
+             (= stream-start base)
+             (<= base buffer-start buffer-cost)
+             (if (= rows 1) (= stream-start buffer-start) (< stream-start buffer-start)))))))
+
+(rove:deftest window-cost-follows-first-frame
+    (unit-check-property 'window-buffering-cost-bounds)
+  (let* ((column (make-pg-column-statistics :distinct-count 9 :null-fraction 0.1d0))
+         (stats (make-pg-table-statistics :columns (vector column)))
+         (table (make-pg-class :statistics stats))
+         (key '(:col 3 :type :int4 :window-input-expression (:col 1 :type :int4)))
+         (partition (list key))
+         (order (list (list key)))
+         (count '((:kind :count))))
+    (flet ((demand (functions frame partition order)
+             (explain-window-startup-rows
+              (list :functions functions :frame frame :partition partition :order order)
+              1000 table)))
+      (rove:ok (= 1000 (demand count '(:range :current) nil nil)))
+      (rove:ok (= 101 (demand count '(:range :current) nil order)))
+      (rove:ok (= 100 (demand count '(:range :current) partition order)))
+      (rove:ok (= 100 (demand '((:kind :cume-dist)) '(:rows :current) partition order)))
+      (rove:ok (= 1 (demand count '(:rows :current) partition order))))
+    (let* ((frame '(:range-offset :current (:preceding (:const 5 :type :int4))))
+           (stage (list :functions count :frame frame :order order)))
+      (rove:ok (= 1000 (explain-window-startup-rows stage 1000 table)))
+      (rove:ok (third (multiple-value-list (explain-window-cost stage 1000 0 15 table))))
+      (setf (getf stage :functions) '((:kind :min :input (:col 1 :type :int4))))
+      (rove:ok (equal '(1000) (multiple-value-list (explain-window-cost stage 1000 0 15 table)))))
+    (rove:ok (equal '(1000)
+                    (multiple-value-list
+                     (explain-window-cost '(:functions ((:kind :lead))) 1000 0 15 table))))))
+
 (rove:deftest window-ranking-contracts
     (let ((data (cl-spec:result-data
                  (cl-spec:check-function 'window-rank-step :trials 300 :seed 42))))

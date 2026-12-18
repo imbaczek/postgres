@@ -1,4 +1,5 @@
 """Window SQL and resource behavior against the repository C implementation."""
+import json
 import re
 import random
 import sys
@@ -447,6 +448,31 @@ def check_named_window_view_round_trip(peers):
     print("windows: named view definition round trip PASS", flush=True)
 
 
+def check_window_costs(peers):
+    """Compare WindowAgg estimates on ten equally sized groups."""
+    for peer in peers:
+        peer.query("CREATE TABLE win_cost(k integer, v integer)")
+        peer.query("INSERT INTO win_cost SELECT i%10,i FROM generate_series(1,1000) g(i)")
+        peer.query("ANALYZE win_cost")
+
+    def costs(peer, expression):
+        sql = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT " + expression + " FROM win_cost"
+        node = json.loads(peer.query(sql)[0][0])[0]["Plan"]
+        while node["Node Type"] == "Project":
+            node = node["Plans"][0]
+        assert node["Node Type"] == "WindowAgg" and node["Plan Rows"] == node["Actual Rows"] == 1000, node
+        return node["Startup Cost"], node["Total Cost"]
+
+    for expression in ("count(*) OVER ()", "sum(v) OVER (PARTITION BY k)", "count(*) OVER (ORDER BY k)"):
+        reference, native = [costs(peer, expression) for peer in peers]
+        assert all(abs(a - b) <= 0.02 for a, b in zip(reference, native)), (expression, reference, native)
+    # Native distribution functions read the partition before emitting a row.
+    # C estimates startup from the normalized ROWS frame alone.
+    reference, native = [costs(peer, "cume_dist() OVER (PARTITION BY k ORDER BY v)") for peer in peers]
+    assert reference[0] < native[0] < native[1] and abs(reference[1] - native[1]) <= 0.02, (reference, native)
+    print("windows: buffered startup and total costs PASS", flush=True)
+
+
 def check(reference_port, native_port, base, socket):
     peers = [QueryConnection(reference_port, "windows"), QueryConnection(native_port, "windows")]
     try:
@@ -474,6 +500,7 @@ def check(reference_port, native_port, base, socket):
         check_resumed_distribution_windows(peers, base, socket)
         check_resumed_relative_windows(peers, base, socket)
         check_named_window_view_round_trip(peers)
+        check_window_costs(peers)
     finally:
         for peer in peers:
             peer.close()

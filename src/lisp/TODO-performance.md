@@ -86,8 +86,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 
 ## Performance and coverage follow-ups
 
-- [ ] Extend P02/P06 estimates to more join shapes, buffered-window costs,
-  and additional selectivity and row-width cases.
+- [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
+  and distribution windows. Use analyzed group counts for partition and
+  peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
+- [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
+  widths. Window costs still need lazy row lookups, complex expressions,
+  filters, non-invertible moving frame replay and spill I/O.
 - [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
   growth. Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)

@@ -757,15 +757,9 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                                   (sql-text-octet-length (subseq field (1+ newline)))
                                   (+ line-width field-width))))))
 
-(defun view-window-input-expression (expression)
-  "Recover the analyzed input expression cached in a window replay slot."
-  (or (when (eq (first expression) :col)
-        (getf (cddr expression) :window-input-expression))
-      expression))
-
 (defun pretty-view-target-p (expression columns grouped-p &optional set-arm-p)
   "Recognize targets supported by the single-relation view formatter."
-  (let ((input (view-window-input-expression expression)))
+  (let ((input (window-input-expression expression)))
     (if grouped-p
         (eq (first input) :col)
         (or (pretty-view-projection-p input columns)
@@ -779,7 +773,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
 (defun pretty-view-order-supported-p (order prepared columns grouped-p)
   "Check that every sort expression is representable in the view's input scope."
   (every (lambda (item)
-           (let ((key (view-window-input-expression
+           (let ((key (window-input-expression
                        (pretty-view-constant-order-key (car item) prepared))))
              (if grouped-p (eq (first key) :col)
                  (pretty-view-projection-p key columns))))
@@ -795,7 +789,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
 
 (defun pretty-view-window-key-sql (render key)
   "Label naturally typed constants in a window's partition or order list."
-  (let* ((key (view-window-input-expression key))
+  (let* ((key (window-input-expression key))
          (sql (funcall render key)))
     (cond ((or (eq (first key) :bool)
                (and (eq (first key) :const) (equal (expr-type key) :bool)
@@ -953,7 +947,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                       (getf prepared :targets)))
       (labels ((render-input (expression)
                  (catalog-canonical-expression-sql
-                  (view-window-input-expression expression) table
+                  (window-input-expression expression) table
                   (when (or qualified-p windows set-functions) #'render-input-column) nil nil
                   (when qualified-p #'render-row) display-mode))
                (render-row (index &optional attribute)
@@ -966,7 +960,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                        (if qualified-p (pretty-view-qualified-column-sql slot relations)
                            (catalog-render-expression-column slot table nil display-mode)))))
                (input-column (expression)
-                 (setf expression (view-window-input-expression expression))
+                 (setf expression (window-input-expression expression))
                  (when (eq (first expression) :col)
                    (if grouped-p (nth (1- (second expression)) (getf prepared :group-keys))
                        (when (<= 1 (second expression) (length columns)) expression))))
@@ -986,7 +980,7 @@ With OUTPUT-EXPRESSION, render that expression using the same output slots."
                         (render-input (getf (cddr expression) :set-function-expression)))
                        (t (render-input expression))))
                (write-key (stream key)
-                 (let* ((key (view-window-input-expression key))
+                 (let* ((key (window-input-expression key))
                         (column (when grouped-p (input-column key))))
                    (cond ((not grouped-p)
                           (write-pretty-view-sort-key stream key prepared #'render

@@ -556,6 +556,12 @@
         (t (map-local-expression-operands
             (lambda (part) (lower-window-references part width)) expression))))
 
+(defun window-input-expression (expression)
+  "Recover the analyzed input expression cached in a window replay slot."
+  (or (when (eq (first expression) :col)
+        (getf (cddr expression) :window-input-expression))
+      expression))
+
 (defun window-specification-keys (spec)
   (append (mapcar #'car (getf spec :order)) (copy-list (getf spec :partition))))
 

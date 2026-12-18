@@ -47,22 +47,83 @@ charge sequential I/O for the payload on each estimated merge pass."
          (startup (+ input-cost (* 0.005d0 tuples (log comparison-width 2.0d0)) io-cost)))
     (values output-rows startup (+ startup (* 0.0025d0 output-rows)))))
 
+(defun explain-column-groups (table column rows)
+  "Count analyzed values including the NULL group, capped by the input."
+  (let ((statistics (when table (table-statistics-column table column))))
+    (when statistics
+      (max 1 (min rows (+ (pg-column-statistics-distinct-count statistics)
+                          (if (plusp (pg-column-statistics-null-fraction statistics)) 1 0)))))))
+
+(defun explain-window-group-size (table keys rows)
+  "Estimate rows per partition or peer group from the underlying columns.
+Collapse repeated keys and constants. In the absence of joint statistics,
+assume independent columns and cap the product at the available rows."
+  (let ((columns nil) (groups 1))
+    (dolist (key keys)
+      (let ((input (window-input-expression key)))
+        (case (first input)
+          (:const)
+          (:col
+           (let ((column (second input)))
+             (unless (member column columns)
+               (push column columns)
+               ;; DEFAULT_NUM_DISTINCT in utils/selfuncs.h.
+               (setf groups (min rows (* groups (or (explain-column-groups table column rows) 200)))))))
+          (otherwise (return-from explain-window-group-size nil)))))
+    (/ rows groups)))
+
+(defun explain-window-startup-rows (stage rows table)
+  "Model the first pull of make-window-plan-iterator.
+Distribution functions require partition cardinality even after their
+frame has been normalized to ROWS. Cap peer lookahead at the estimated partition size,
+as in get_windowclause_startup_tuples."
+  (let* ((functions (getf stage :functions))
+         (frame (getf stage :frame))
+         (partition (getf stage :partition))
+         (order (getf stage :order))
+         (whole (or (some #'window-distribution-function-p functions)
+                    (eq (second frame) :unbounded-following)
+                    (eq (first frame) :range-offset))))
+    (when (and (not whole) (eq (first frame) :rows))
+      (return-from explain-window-startup-rows 1))
+    (let ((size (explain-window-group-size table partition rows)))
+      (when size
+        (if (or whole (null order))
+            size
+            (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
+              (when peers (min size (1+ peers)))))))))
+
 (defun explain-window-cost (stage rows startup total table)
-  "Cost ranking windows that emit rows without buffering peers or partitions.
-Following cost_windowagg in costsize.c, charge each window function, key
-comparison, and output tuple. A required internal sort is blocking."
-  (let ((functions (getf stage :functions)))
-    (unless (and rows total
+  "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
+Keep the internal sort blocking. Lazy offset lookups and arbitrary argument
+or filter expressions need separate evaluation costs."
+  (let* ((functions (getf stage :functions))
+         (frame (getf stage :frame))
+         (moving-offset-p (and (eq (first frame) :range-offset)
+                               (not (eq (third frame) :unbounded-preceding)))))
+    (unless (and rows startup total (plusp rows)
                  (every (lambda (function)
-                          (member (getf function :kind) '(:row-number :rank :dense-rank)))
+                          (and (or (member (getf function :kind) '(:row-number :rank :dense-rank))
+                                   (window-distribution-function-p function)
+                                   ;; A moving frame without an inverse can replay
+                                   ;; all its rows on every head change.
+                                   (if moving-offset-p
+                                       (invertible-window-range-aggregate-p function)
+                                       (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
+                               (not (getf function :aggregate-filter))
+                               (member (first (getf function :input)) '(nil :col :const))))
                         functions))
       (return-from explain-window-cost rows))
     (when (getf stage :sort-required)
       (unless table (return-from explain-window-cost rows))
       (multiple-value-setq (rows startup total) (explain-sort-cost total rows rows table)))
-    (let ((operators (+ (length functions) (length (getf stage :partition))
-                        (length (getf stage :order)))))
-      (values rows startup (+ total (* rows (+ 0.01d0 (* 0.0025d0 operators))))))))
+    (let* ((operators (+ (length functions) (length (getf stage :partition))
+                         (length (getf stage :order))))
+           (cost (+ total (* rows (+ 0.01d0 (* 0.0025d0 operators)))))
+           (first-rows (explain-window-startup-rows stage rows table)))
+      (if first-rows
+          (values rows (+ startup (* (- cost startup) (/ (1- (max 1 (round first-rows))) rows))) cost)
+          rows))))
 
 (defun explain-equality-join-mcv-selectivity (left-stats right-stats left-mcv right-mcv)
   "Combine exact common-value matches and C's residual eqjoinsel_inner estimate."
@@ -183,9 +244,9 @@ comparison, and output tuple. A required internal sort is blocking."
                                         for term in (where-conjuncts qual)
                                         for factor = (explain-routine-qual-selectivity term)
                                         when factor do (setf selectivity (* selectivity factor))
-                                        finally (return selectivity)))
+                                          finally (return selectivity)))
              (rows (max row-floor (round (* candidates (expt (/ 1.0d0 3) inequalities)
-                                             routine-selectivity))))
+                                            routine-selectivity))))
              (routine-cost (explain-stored-scalar-cost (list qual)))
              (spill-pages (getf join :hash-spill-pages)))
         (if (and outer-cost inner-cost routine-cost)
@@ -352,13 +413,7 @@ comparison, and output tuple. A required internal sort is blocking."
         (child (fourth node)))
     (when (and rows (eq (first child) :seq-scan)
                (consp keys) (null (rest keys)) (eq (caar keys) :col))
-      (let* ((table (explain-sort-input-table child relations))
-             (statistics (when table (table-statistics-column table (second (first keys))))))
-        (when statistics
-          ;; Like estimate_num_groups in selfuncs.c, cap the number of groups
-          ;; by the input rows. Native statistics count non-null values only.
-          (max 1 (min rows (+ (pg-column-statistics-distinct-count statistics)
-                              (if (plusp (pg-column-statistics-null-fraction statistics)) 1 0)))))))))
+      (explain-column-groups (explain-sort-input-table child relations) (second (first keys)) rows))))
 
 (defparameter +hash-aggregate-entry-overhead-bytes+ 128)
 
@@ -618,7 +673,7 @@ as well. A physical ordered limit can use the bounded top-N node."
               (cond (with-ties-p (list :limit limit input nil offset :with-ties))
                     (offset (list :limit limit input (when ordered-input-p (getf prepared :order)) offset))
                     ((and physical-p order (not distinct-on) (integerp limit)
-                           (not (postponable-sort-project-set input (third input))))
+                          (not (postponable-sort-project-set input (third input))))
                      (list :top-n order limit (third input)))
                     (t (list* :limit limit input
                               (when ordered-input-p (list (getf prepared :order)))))))))
@@ -637,9 +692,9 @@ as well. A physical ordered limit can use the bounded top-N node."
 
 (defun plan-prepared-union (prepared)
   (let* ((relations nil) (logical-arms nil) (physical-arms nil)
-         (kind (getf prepared :set-operation))
-         (spec (when (member kind '(:intersect :intersect-all :except :except-all))
-                 (set-operation-plan-specification prepared))))
+                         (kind (getf prepared :set-operation))
+                         (spec (when (member kind '(:intersect :intersect-all :except :except-all))
+                                 (set-operation-plan-specification prepared))))
     (loop for arm in (list (getf prepared :left) (getf prepared :right))
           for coercions in (getf prepared :coercions)
           for child = (plan-prepared-select arm)
@@ -663,6 +718,6 @@ as well. A physical ordered limit can use the bounded top-N node."
                    (setf tree (list (select-distinct-plan-kind prepared physical-p)
                                     (select-distinct-keys prepared)
                                     tree)))
-                  (finish-select-plan-tree tree prepared physical-p))))
+                 (finish-select-plan-tree tree prepared physical-p))))
       (finish-query-plan prepared relations (union-tree logical-arms nil)
                          (union-tree physical-arms t) nil))))
