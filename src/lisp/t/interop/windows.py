@@ -463,7 +463,14 @@ def check_window_costs(peers):
         assert node["Node Type"] == "WindowAgg" and node["Plan Rows"] == node["Actual Rows"] == 1000, node
         return node["Startup Cost"], node["Total Cost"]
 
-    for expression in ("count(*) OVER ()", "sum(v) OVER (PARTITION BY k)", "count(*) OVER (ORDER BY k)"):
+    for expression in (
+        "count(*) OVER ()",
+        "sum(v) OVER (PARTITION BY k)",
+        "count(*) OVER (ORDER BY k)",
+        "count(*) FILTER (WHERE v > 100 AND k < 5) OVER ()",
+        "sum(v * 2 + k) FILTER (WHERE v > 100) OVER (PARTITION BY k)",
+        "sum(v + k) OVER (ORDER BY k), count(*) FILTER (WHERE k IS NOT NULL) OVER (ORDER BY k)",
+    ):
         reference, native = [costs(peer, expression) for peer in peers]
         assert all(abs(a - b) <= 0.02 for a, b in zip(reference, native)), (expression, reference, native)
     # Native distribution functions read the partition before emitting a row.

@@ -103,10 +103,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Use compatible integer widths and TEXT/VARCHAR as hash keys in
   P02/P05/P06. Include those equalities in composite estimates. Check
   [cross-type joins](t/hash-join.py) against C in memory and after spill.
+- [x] Charge P02/P06 WindowAgg for arithmetic and comparison operators in
+  arguments and FILTER predicates. [Window tests](t/interop/windows.py)
+  compare combined, partitioned and peer frames with C.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need lazy row lookups, complex expressions,
-  filters, non-invertible moving frame replay and spill I/O.
+  the supported comparisons. Window costs still need lazy row lookups,
+  function calls, casts, subplans, non-invertible moving frame replay and spill I/O.
 - [ ] Bring P08 indexed scalar probes within 3× C CPU and ready-relative RSS
   growth. Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)

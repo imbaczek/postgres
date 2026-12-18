@@ -168,6 +168,31 @@
              (<= base buffer-start buffer-cost)
              (if (= rows 1) (= stream-start buffer-start) (< stream-start buffer-start)))))))
 
+(cl-spec:defproperty window-operator-cost-scales-with-input
+    ((rows (range integer 1 5000)) (depth (range integer 1 10)))
+  (:about window-function-operator-count explain-window-cost)
+  (:trials (:normal 64))
+  (let* ((column '(:col 1 :type :int4))
+         (argument (loop with expr = column repeat depth
+                         do (setf expr (list :binop "+" expr column :type :int4))
+                         finally (return expr)))
+         (filter (list :not (list :binop "<" column '(:const 0 :type :int4) :type :bool)))
+         (sum (list :kind :sum :input argument :aggregate-filter filter))
+         (stage (list :functions (list sum) :frame '(:rows :current))))
+    (multiple-value-bind (estimated startup total) (explain-window-cost stage rows 0 15 nil)
+      (and (= estimated rows) (zerop startup)
+           (< (abs (- total (+ 15 (* rows 0.0025d0 (+ depth 6))))) 1d-9)))))
+
+(rove:deftest window-operator-cost-coverage
+    (unit-check-property 'window-operator-cost-scales-with-input)
+  (let ((function '(:kind :sum
+                    :input (:binop "+" (:col 1) (:parameter 1 :type :int4))
+                    :aggregate-filter (:binop "<" (:parameter 2 :type :int4) (:col 2)))))
+    (rove:ok (eql 3 (window-function-operator-count function nil))))
+  (dolist (field '(:input :aggregate-filter))
+    (let ((function (list :kind :sum field '(:binop "+" (:col 1) (:func "unknown" nil)))))
+      (rove:ok (null (window-function-operator-count function nil))))))
+
 (rove:deftest window-cost-follows-first-frame
     (unit-check-property 'window-buffering-cost-bounds)
   (let* ((column (make-pg-column-statistics :distinct-count 9 :null-fraction 0.1d0))

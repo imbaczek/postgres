@@ -93,32 +93,46 @@ as in get_windowclause_startup_tuples."
             (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
               (when peers (min size (1+ peers)))))))))
 
+(defun window-function-operator-count (function moving-offset-p)
+  "Count the call and its per-row operators as in cost_windowagg.
+Count operators retained by window-aggregate-inputs even if C would
+fold constant operands. Boolean and null tests add no CPU charge. Return
+NIL for unpriced expressions or a moving frame requiring aggregate replay."
+  (unless (or (member (getf function :kind) '(:row-number :rank :dense-rank))
+              (window-distribution-function-p function)
+              (if moving-offset-p
+                  (invertible-window-range-aggregate-p function)
+                  (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
+    (return-from window-function-operator-count nil))
+  (let ((operators 1))
+    (flet ((unpriced-p (node walk)
+             (declare (ignore walk))
+             (case (first node)
+               ((:binop :unary) (incf operators) nil)
+               ((:col :const :bool :parameter) (values nil t))
+               ((:and :or :not :is-null :is-bool) nil)
+               (otherwise t))))
+      (unless (or (some-local-plan-expression #'unpriced-p (getf function :input))
+                  (some-local-plan-expression #'unpriced-p (getf function :aggregate-filter)))
+        operators))))
+
 (defun explain-window-cost (stage rows startup total table)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
-Keep the internal sort blocking. Lazy offset lookups and arbitrary argument
-or filter expressions need separate evaluation costs."
+Keep the internal sort blocking."
   (let* ((functions (getf stage :functions))
          (frame (getf stage :frame))
          (moving-offset-p (and (eq (first frame) :range-offset)
                                (not (eq (third frame) :unbounded-preceding)))))
-    (unless (and rows startup total (plusp rows)
-                 (every (lambda (function)
-                          (and (or (member (getf function :kind) '(:row-number :rank :dense-rank))
-                                   (window-distribution-function-p function)
-                                   ;; A moving frame without an inverse can replay
-                                   ;; all its rows on every head change.
-                                   (if moving-offset-p
-                                       (invertible-window-range-aggregate-p function)
-                                       (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
-                               (not (getf function :aggregate-filter))
-                               (member (first (getf function :input)) '(nil :col :const))))
-                        functions))
+    (unless (and rows startup total (plusp rows))
       (return-from explain-window-cost rows))
     (when (getf stage :sort-required)
       (unless table (return-from explain-window-cost rows))
       (multiple-value-setq (rows startup total) (explain-sort-cost total rows rows table)))
-    (let* ((operators (+ (length functions) (length (getf stage :partition))
-                         (length (getf stage :order))))
+    (let* ((calls (loop for function in functions
+                        for count = (window-function-operator-count function moving-offset-p)
+                        unless count do (return-from explain-window-cost rows)
+                          sum count))
+           (operators (+ calls (length (getf stage :partition)) (length (getf stage :order))))
            (cost (+ total (* rows (+ 0.01d0 (* 0.0025d0 operators)))))
            (first-rows (explain-window-startup-rows stage rows table)))
       (if first-rows
