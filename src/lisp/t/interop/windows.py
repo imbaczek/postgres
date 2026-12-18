@@ -455,18 +455,27 @@ def check_window_costs(peers):
         peer.query("INSERT INTO win_cost SELECT i%10,i FROM generate_series(1,1000) g(i)")
         peer.query("ANALYZE win_cost")
 
-    def costs(peer, expression):
+    def window_node(peer, expression):
         sql = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT " + expression + " FROM win_cost"
         node = json.loads(peer.query(sql)[0][0])[0]["Plan"]
         while node["Node Type"] == "Project":
             node = node["Plans"][0]
         assert node["Node Type"] == "WindowAgg" and node["Plan Rows"] == node["Actual Rows"] == 1000, node
+        return node
+
+    def costs(peer, expression):
+        node = window_node(peer, expression)
         return node["Startup Cost"], node["Total Cost"]
 
     for expression in (
         "count(*) OVER ()",
         "sum(v) OVER (PARTITION BY k)",
         "count(*) OVER (ORDER BY k)",
+        "last_value(v) OVER ()",
+        "first_value(v) OVER (ORDER BY k), lag(v) OVER (ORDER BY k)",
+        "lead(v + 1, 3, k * 2) OVER (ORDER BY k)",
+        "nth_value(v, 20) OVER (ORDER BY k)",
+        "lead(v) OVER (), sum(v) OVER ()",
         "count(*) FILTER (WHERE v > 100 AND k < 5) OVER ()",
         "sum(v * 2 + k) FILTER (WHERE v > 100) OVER (PARTITION BY k)",
         "sum(v + k) OVER (ORDER BY k), count(*) FILTER (WHERE k IS NOT NULL) OVER (ORDER BY k)",
@@ -477,6 +486,30 @@ def check_window_costs(peers):
     # C estimates startup from the normalized ROWS frame alone.
     reference, native = [costs(peer, "cume_dist() OVER (PARTITION BY k ORDER BY v)") for peer in peers]
     assert reference[0] < native[0] < native[1] and abs(reference[1] - native[1]) <= 0.02, (reference, native)
+    # C estimates the whole unordered frame. Native lookup reads only
+    # through the furthest requested row, capped at partition cardinality.
+    for expression, demand in (
+        ("first_value(v) OVER ()", 1),
+        ("lag(v, -101) OVER ()", 102),
+        ("lead(v, 300) OVER (), nth_value(v, 501) OVER ()", 501),
+        ("lead(v, 2000) OVER ()", 1000),
+    ):
+        reference, native = [costs(peer, expression) for peer in peers]
+        assert abs(reference[1] - native[1]) <= 0.02, (expression, reference, native)
+        sql = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT " + expression + " FROM win_cost LIMIT 1"
+        scan = json.loads(peers[1].query(sql)[0][0])[0]["Plan"]
+        while scan.get("Plans"):
+            scan = scan["Plans"][0]
+        assert scan["Node Type"] == "Seq Scan" and scan["Actual Rows"] == demand, (expression, scan)
+        assert abs(native[0] - native[1] * (demand - 1) / 1000) <= 0.02, (expression, native)
+    # C prices 101 rows through the first peer boundary. A 300-row
+    # lookahead leaves 700 of those 900 remaining rows after startup.
+    reference, native = [costs(peer, "lead(v, 300) OVER (ORDER BY k)") for peer in peers]
+    assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
+    assert abs((native[1] - native[0]) - (reference[1] - reference[0]) * 700 / 900) <= 0.02, (reference, native)
+    for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()"):
+        node = window_node(peers[1], expression)
+        assert "Startup Cost" not in node and "Total Cost" not in node, node
     print("windows: buffered startup and total costs PASS", flush=True)
 
 

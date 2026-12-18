@@ -218,6 +218,11 @@ The caller consumes the borrowed result vector before advancing either reader."
 (defun window-row-value-function-p (descriptor)
   (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value)))
 
+(defun window-aggregate-descriptor-p (function)
+  (not (or (window-distribution-function-p function)
+           (window-row-value-function-p function)
+           (member (getf function :kind) '(:row-number :rank :dense-rank)))))
+
 (defun scan-window-nonnull-values (cache start direction remaining fetch eligible-p evaluate)
   "Cache each row's first nullness result, and re-evaluate a cached nonnull target."
   (loop for index = start then (+ index direction)
@@ -636,11 +641,7 @@ The caller consumes the borrowed result vector before advancing either reader."
                      decorated))
          (functions (getf stage :functions))
          (invalid-null-treatment (find-if #'window-invalid-null-treatment-p functions))
-         (aggregates (remove-if (lambda (function)
-                                  (or (window-distribution-function-p function)
-                                      (window-row-value-function-p function)
-                                      (member (getf function :kind) '(:row-number :rank :dense-rank))))
-                                functions))
+         (aggregates (remove-if-not #'window-aggregate-descriptor-p functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))

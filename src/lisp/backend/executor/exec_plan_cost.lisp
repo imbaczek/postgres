@@ -72,34 +72,59 @@ assume independent columns and cap the product at the available rows."
           (otherwise (return-from explain-window-group-size nil)))))
     (/ rows groups)))
 
+(defun window-lookup-startup-rows (function)
+  "Count the rows pulled by the first ordinal lookup before testing frame membership.
+LAST_VALUE uses the frame tail, accounted for separately. Dynamic offsets
+and IGNORE NULLS need data-dependent searches and remain unpriced."
+  (unless (eq (getf function :null-treatment) :ignore)
+    (let* ((offset (second (getf function :input)))
+           (n (cond ((null offset) 1)
+                    ((eq (first offset) :const) (second offset)))))
+      (when (integerp n)
+        (ecase (getf function :kind)
+          (:lead (max 1 (1+ n)))
+          (:lag (max 1 (- 1 n)))
+          (:nth-value (when (plusp n) n))
+          ((:first-value :last-value) 1))))))
+
 (defun explain-window-startup-rows (stage rows table)
-  "Model the first pull of make-window-plan-iterator.
-Distribution functions require partition cardinality even after their
-frame has been normalized to ROWS. Cap peer lookahead at the estimated partition size,
-as in get_windowclause_startup_tuples."
+  "Combine the furthest lazy lookup with frame demand on the first pull.
+The buffered iterator advances ordered peer boundaries even for a
+lookup alone. Without ordering only aggregates and LAST_VALUE need the
+frame tail. Cap lookahead as in get_windowclause_startup_tuples."
   (let* ((functions (getf stage :functions))
          (frame (getf stage :frame))
          (partition (getf stage :partition))
          (order (getf stage :order))
+         (tail (or (some #'window-aggregate-descriptor-p functions)
+                   (find :last-value functions :key (lambda (f) (getf f :kind)))))
          (whole (or (some #'window-distribution-function-p functions)
-                    (eq (second frame) :unbounded-following)
-                    (eq (first frame) :range-offset))))
-    (when (and (not whole) (eq (first frame) :rows))
+                    (and tail (or (eq (second frame) :unbounded-following)
+                                  (and (null order) (eq (first frame) :range))))))
+         (peers-p (and order (eq (first frame) :range) (eq (second frame) :current)))
+         (lookup 1))
+    (dolist (function functions)
+      (when (window-row-value-function-p function)
+        (let ((demand (window-lookup-startup-rows function)))
+          (unless (and demand (not (eq (first frame) :range-offset)))
+            (return-from explain-window-startup-rows nil))
+          (setf lookup (max lookup demand)))))
+    (when (and (= lookup 1) (not whole) (not peers-p) (not (eq (first frame) :range-offset)))
       (return-from explain-window-startup-rows 1))
     (let ((size (explain-window-group-size table partition rows)))
       (when size
-        (if (or whole (null order))
-            size
-            (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
-              (when peers (min size (1+ peers)))))))))
+        (cond ((or whole (eq (first frame) :range-offset)) size)
+              (peers-p
+               (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
+                 (when peers (min size (max lookup (1+ peers))))))
+              (t (min size lookup)))))))
 
 (defun window-function-operator-count (function moving-offset-p)
   "Count the call and its per-row operators as in cost_windowagg.
 Count operators retained by window-aggregate-inputs even if C would
 fold constant operands. Boolean and null tests add no CPU charge. Return
 NIL for unpriced expressions or a moving frame requiring aggregate replay."
-  (unless (or (member (getf function :kind) '(:row-number :rank :dense-rank))
-              (window-distribution-function-p function)
+  (unless (or (not (window-aggregate-descriptor-p function))
               (if moving-offset-p
                   (invertible-window-range-aggregate-p function)
                   (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
@@ -112,7 +137,8 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
                ((:col :const :bool :parameter) (values nil t))
                ((:and :or :not :is-null :is-bool) nil)
                (otherwise t))))
-      (unless (or (some-local-plan-expression #'unpriced-p (getf function :input))
+      (unless (or (some (lambda (arg) (some-local-plan-expression #'unpriced-p arg))
+                        (aggregate-window-call-arguments (getf function :kind) (getf function :input)))
                   (some-local-plan-expression #'unpriced-p (getf function :aggregate-filter)))
         operators))))
 

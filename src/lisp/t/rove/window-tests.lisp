@@ -219,7 +219,9 @@
       (rove:ok (equal '(1000) (multiple-value-list (explain-window-cost stage 1000 0 15 table)))))
     (rove:ok (equal '(1000)
                     (multiple-value-list
-                     (explain-window-cost '(:functions ((:kind :lead))) 1000 0 15 table))))))
+                     (explain-window-cost '(:functions ((:kind :lead :input ((:col 1) (:col 1))))
+                                            :frame (:range :current))
+                                          1000 0 15 table))))))
 
 (rove:deftest window-ranking-contracts
     (let ((data (cl-spec:result-data
