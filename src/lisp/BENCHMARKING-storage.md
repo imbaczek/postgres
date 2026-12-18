@@ -2,6 +2,38 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Writing 16-bit page fields
+
+CPU profiles of the three P09 rewrites attributed 12–14% of samples
+to `page-add-item` including callees. PostgreSQL's `PageAddItemExtended`
+writes page boundaries directly. Specialize the existing two byte stores
+for simple octet vectors, also used in tuple headers and index entries.
+Keep the same low bits and return value for large and negative integers.
+
+The local archive `../pg-ha-artifacts/pg-rewrite-profile.TIZJYC` holds
+the profiles, scripts and logs. On CPU 6 alternate the setter from
+`ea7ce429c4b` (A) and the candidate (B) on one warmed server per case.
+Single statements in `gxtrial.log` showed mixed results with GC included.
+In `gxbatch.log` and `gxcontrol.log`, repeat BAAB four times, averaging
+eight timed statements per batch with rollback outside each timer.
+Report medians per statement including GC. The two INSERT SELECT controls
+use the same fixtures as the assignment trials below.
+
+| Workload | CPU ms A → B | Faster batches | Allocated MB A → B | CPU vs C median / max | Max RSS growth vs C | Peak KiB Lisp / C |
+|---|---|---|---|---|---|---|
+| Integer to bigint | 22.19 → 20.83 | 8/8 | 9.06 → 9.06 | 1.900 / 1.945 | 0.43 | 165,296 / 30,252 |
+| Text to integer | 28.33 → 26.79 | 8/8 | 8.38 → 8.39 | 2.021 / 2.097 | 0.30 | 163,496 / 30,664 |
+| Shuffled integer to bigint | 25.33 → 24.00 | 8/8 | 9.05 → 9.07 | 1.953 / 1.973 | 0.49 | 166,396 / 30,444 |
+| Plain insert | 1.00 → 0.97 | 7/8 | 0.58 → 0.59 | — | — | — |
+| Indexed insert | 20.69 → 19.98 | 7/8 | 23.45 → 23.46 | — | — | — |
+
+Separate fresh-server comparisons including commit in `gxpair.log`
+passed all nine CPU pairs at 3× and seven at 2×. The one text pair
+within 2× included a 28.17 ms C sample versus 14.56 and 15.14 ms
+in the other two. All nine RSS growth ratios were below 0.5×.
+All three rewrites passed crash recovery, value and index plan checks.
+These diagnostics leave the frozen Suite v1 score unchanged.
+
 ## Binding repeated row assignments
 
 Prepare column positions and assignment metadata before processing

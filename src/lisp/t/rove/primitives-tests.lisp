@@ -1,6 +1,15 @@
 ;;;; primitives-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(cl-spec:defproperty page-word-write-preserves-neighbors
+    ((value (range integer -131072 131071)))
+  (:about page-set-u16 page-u16)
+  (:trials (:normal 64))
+  (let ((page (make-array 4 :element-type '(unsigned-byte 8) :initial-element 17)))
+    (and (= value (page-set-u16 page 1 value))
+         (= (page-u16 page 1) (mod value 65536))
+         (equalp page (vector 17 (mod value 256) (mod (floor value 256) 256) 17)))))
+
 (cl-spec:defproperty inserted-page-offset-survives-compaction
     ((size (range integer 1 255)))
   (:about page-add-item page-get-lp)
@@ -20,6 +29,15 @@
            (equalp (page-item-data page slot) (subseq span 1 (1+ size)))
            (equalp (page-item-data page 2) keep)
            (null (page-add-item page span))))))
+
+(rove:deftest page-word-writes
+    (unit-check-property 'page-word-write-preserves-neighbors)
+  (dolist (page (list (make-array 2 :element-type '(unsigned-byte 8))
+                      (make-array 2 :element-type '(unsigned-byte 8) :adjustable t)
+                      (vector 0 0)))
+    (dolist (value (list #x1234 -1 (+ (ash 1 80) #x5678)))
+      (rove:ok (= (page-set-u16 page 0 value) value))
+      (rove:ok (= (page-u16 page 0) (mod value 65536))))))
 
 (rove:deftest page-insertion-returns-physical-offset
     (unit-check-property 'inserted-page-offset-survives-compaction)

@@ -120,8 +120,14 @@ both spans in bytes. Word equality is independent of byte order."
         (compare-slice left right right-start right-length 0))))
 
 (defun page-set-u16 (page off v)
-  (setf (aref page off) (logand v #xFF)
-        (aref page (1+ off)) (logand (ash v -8) #xFF))
+  (flet ((store-word (page off v)
+           (setf (aref page off) (ldb (byte 8 0) v)
+                 (aref page (1+ off)) (ldb (byte 8 8) v))))
+    (declare (inline store-word))
+    (if (and (typep page '(simple-array (unsigned-byte 8) (*)))
+             (typep off 'fixnum) (typep v 'fixnum))
+        (locally (declare (optimize (speed 3))) (store-word page off v))
+        (store-word page off v)))
   v)
 
 (defun page-set-u32 (page off v)
