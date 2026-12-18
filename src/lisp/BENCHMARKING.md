@@ -69,9 +69,54 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## December 18, 2026 index and wire qualification
+
+The [current phase table](performance-v1-current.csv) covers `18731a9657e`.
+All 161 jobs finished on CPU 6 in 1,061 seconds of job time. All 29
+diagnostics passed. The local archive `../pg-ha-artifacts/pg-admission-suite.WDPswl`
+contains the frozen manifest, raw logs, statuses and an independent count
+of the 1,285 pairs. Regeneration reproduced the JSON and CSV byte for byte.
+
+| Limit | CPU phases | CPU observations | RSS growth phases | RSS growth observations | Both phases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 164/167 | 1,282/1,285 | 167/167 | 1,285/1,285 | 164/167 |
+| 2× | 89/167 | 928/1,285 | 167/167 | 1,285/1,285 | 89/167 |
+
+CPU medians held at 167/167 within 3× and 114/167 within 2×.
+The largest RSS growth ratio was 1.47×. Independent absolute peaks
+were 230.09 MiB Lisp and 109.26 MiB C.
+
+All five previous misses passed. Each new miss occurred once.
+The two view phases together passed 60/62 pairs. The int8 pipeline
+miss exceeded the limit by 18 µs in one of three pairs.
+
+| Phase | Previous CPU median | Current median | Current worst |
+|---|---:|---:|---:|
+| P08 int8 pipeline miss | 2.681 | 2.901 | 3.002 |
+| P11 int8 view | 1.903 | 1.885 | 3.850 |
+| P11 UUID nested view | 1.919 | 1.912 | 3.433 |
+
+P05 passed 72/72 CPU comparisons at 3×. Median Lisp CPU for int8 rows
+fell from 6.70 to 4.98 ms and allocation fell from 598,069 to 151,141
+bytes per query. Parameterized and lateral index joins allocated 29%
+and 21% less. Parameterized index CPU changed little on Lisp (5.79 to
+5.76 ms) while C rose from 2.49 to 2.67 ms.
+
+P08 simple reads passed 30/30 CPU pairs at 3×. Median Lisp CPU fell
+in all ten phases. In 11 of 20 prepared and pipelined phases, median
+Lisp CPU rose by more than 10%. The largest increase was the int4
+pipeline miss, from 27.56 to 36.09 ms (+31%). These separate runs
+cannot isolate the cause. Check this pattern with paired trials.
+
+P01 point reads with tracking off dropped from 13,453
+to 11,410 bytes per query and P02 plain reads from 13,028 to 10,732.
+Tracking on stayed at 17,552. Both engines varied between qualifications.
+See the [join and wire trials](BENCHMARKING-joins.md) and [index trials](BENCHMARKING-probes.md)
+for isolated comparisons.
+
 ## December 18, 2026 join and rewrite qualification
 
-The [current phase table](performance-v1-current.csv) covers `8401161848e`.
+The [join and rewrite phase table](performance-v1-joins.csv) covers `8401161848e`.
 All 161 jobs finished on CPU 6 in 1,063 seconds of job time. All 29
 diagnostics passed, including P01 statistics. The local archive
 `../pg-ha-artifacts/pg-qualification.FSlTAt` contains both engine logs,
