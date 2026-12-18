@@ -78,6 +78,8 @@
   next-sequence
   item-size-function
   last-replacement-at-leaf-p
+  ;; Worst row of a worst-to-best ring, or NIL once we need a heap.
+  (ring-head 0)
   (bytes 0))
 
 (defun make-select-top-n-collector (limit order &optional item-size-function)
@@ -183,11 +185,37 @@
     ;; than checking both ends, so use ordinary descent in small heaps.
     (and (>= heap-length 8) (>= index parents))))
 
+(defun select-top-n-replace-worst (collector heap less-p item head)
+  "Replace the worst retained row, returning it for reuse."
+  (let* ((evicted (aref heap (or head 0)))
+         (limit (length heap)))
+    (cond
+      ((and head (funcall less-p item (aref heap (1- (if (zerop head) limit head)))))
+       (setf (aref heap head) item
+             (select-top-n-collector-ring-head collector)
+             (if (= (1+ head) limit) 0 (1+ head))))
+      (t
+       (when head
+         ;; Restore worst-to-best order once. This is already a max-heap.
+         (unless (zerop head)
+           (flet ((reverse-span (start end)
+                    (loop for i from start for j downfrom (1- end) while (< i j)
+                          do (rotatef (aref heap i) (aref heap j)))))
+             (reverse-span 0 head)
+             (reverse-span head limit)
+             (reverse-span 0 limit)))
+         (setf (select-top-n-collector-ring-head collector) nil))
+       (setf (select-top-n-collector-last-replacement-at-leaf-p collector)
+             (select-top-n-replace-root
+              heap less-p item (select-top-n-collector-last-replacement-at-leaf-p collector)))))
+    evicted))
+
 (defun offer-select-top-n-row (collector row &optional scratch)
   "Reuse the candidate outside the sort heap so only admitted items retain rows."
   (let* ((order (select-top-n-collector-order collector))
          (heap (select-top-n-collector-heap collector))
          (less-p (select-top-n-collector-item-order collector))
+         (head (select-top-n-collector-ring-head collector))
          (limit (select-top-n-collector-limit collector))
          (item (select-top-n-collector-candidate collector))
          (keys (select-top-n-item-keys item)))
@@ -202,7 +230,7 @@
     (cond
       ((and (plusp limit)
             (or (< (length heap) limit)
-                (funcall less-p item (aref heap 0))))
+                (funcall less-p item (aref heap (or head 0)))))
        (setf (select-top-n-item-row item) row
              (select-top-n-item-presence item)
              ;; A bare row comes from a scan with immutable source presence.
@@ -219,17 +247,17 @@
              (setf (select-top-n-collector-heap collector) expanded
                    (select-top-n-collector-candidate collector)
                    (make-select-top-n-item :keys (make-array (length keys))))
-             (select-top-n-sift-up expanded less-p (1- (length expanded))))
-           (let ((evicted (aref heap 0)))
+             (let ((index (1- (length expanded))))
+               (unless (and head (or (zerop index)
+                                     (funcall less-p item (aref expanded (1- index)))))
+                 (setf (select-top-n-collector-ring-head collector) nil)
+                 (select-top-n-sift-up expanded less-p index))))
+           (let ((evicted (select-top-n-replace-worst collector heap less-p item head)))
              ;; A borrowing iterator yields only its current scratch vector.
              ;; Transfer the accepted vector and reuse the evicted one.
              (when (and scratch (eq row (car scratch)))
                (setf (car scratch) (select-top-n-item-row evicted)))
              (decf (select-top-n-collector-bytes collector) (select-top-n-item-bytes evicted))
-             (setf (select-top-n-collector-last-replacement-at-leaf-p collector)
-                   (select-top-n-replace-root
-                    heap less-p item
-                    (select-top-n-collector-last-replacement-at-leaf-p collector)))
              (setf (select-top-n-collector-candidate collector) evicted
                    (select-top-n-item-row evicted) nil
                    (select-top-n-item-origins evicted) nil
@@ -241,7 +269,8 @@
                   (= (length (select-top-n-collector-heap collector)) limit))
          (setf (top-n-key-cutoff-value (cdr scratch))
                (svref (select-top-n-item-keys
-                       (aref (select-top-n-collector-heap collector) 0)) 0))))
+                       (aref (select-top-n-collector-heap collector)
+                             (or (select-top-n-collector-ring-head collector) 0))) 0))))
       (t (fill keys nil) nil))))
 
 (defun select-top-n-collector-rows (collector &optional with-origins with-presence)

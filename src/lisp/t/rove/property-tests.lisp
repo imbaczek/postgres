@@ -307,6 +307,33 @@
                            (select-top-n-collector-rows collector))))
       (and bounded (equal actual expected)))))
 
+(cl-spec:defproperty unit-top-n-changing-order
+    ((limit (range integer 2 65)) (extra (range integer 0 128)))
+  (:about offer-select-top-n-row select-top-n-collector-rows)
+  (:trials (:normal 150))
+  ;; Rotate past capacity, reject a worse key, then accept a tie with
+  ;; the best key. The tie must stay behind the original through heap repair.
+  (let* ((start (+ (* 2 limit) extra))
+         (values (append (loop for i downfrom start to 1 collect i)
+                         (list start 1 0)))
+         (collector (make-select-top-n-collector limit (list (cons '(:col 1) nil))))
+         (cutoff (make-top-n-key-cutoff))
+         (scratch (cons (make-array 2) cutoff))
+         (expected nil))
+    (loop for value in values for id from 0
+          do (setf (aref (car scratch) 0) value (aref (car scratch) 1) id)
+             (offer-select-top-n-row collector (car scratch) scratch)
+             (setf expected (merge 'list expected (list (cons value id)) #'< :key #'car))
+             (when (> (length expected) limit) (setf expected (butlast expected)))
+          always (and (if (<= id start)
+                          (select-top-n-collector-ring-head collector)
+                          (null (select-top-n-collector-ring-head collector)))
+                      (or (< (length expected) limit)
+                          (= (top-n-key-cutoff-value cutoff) (caar (last expected)))))
+          finally (return (equal (mapcar #'cdr expected)
+                                 (mapcar (lambda (row) (aref row 1))
+                                         (select-top-n-collector-rows collector)))))))
+
 (defun unit-check-property (name)
   "Run a registered property and retain its seed/counterexample in failure output."
   (let* ((data (cl-spec:result-data (cl-spec:run-property name :seed 42)))
@@ -411,7 +438,8 @@
     (unit-check-property 'unit-logical-row-images-roundtrip))
 
 (rove:deftest generated-unit-top-n
-    (unit-check-property 'unit-top-n-matches-stable-sort))
+    (unit-check-property 'unit-top-n-matches-stable-sort)
+  (unit-check-property 'unit-top-n-changing-order))
 
 (rove:deftest top-n-single-key-order-matches-generic-order
     (loop for (type . keys) in

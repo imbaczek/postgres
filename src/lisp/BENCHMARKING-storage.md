@@ -2,6 +2,45 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Bounded sorts on improving input
+
+For ORDER BY with a bound, the executor keeps the best rows in the
+existing vector. While each admitted row beats the previous best, it
+replaces the worst in constant time and advances the first retained slot.
+The first admitted row that breaks this order restores the vector to
+worst-first order once. That gives the ordinary max-heap used for the
+rest of the scan, following the bounded sort in PostgreSQL's `tuplesort.c`.
+Sequence numbers preserve input order among ties.
+
+On the ordered P11 inputs, heap replacement accounted for 26–35% of CPU
+samples including callees. The table compares the previous collector
+from `2e8a48c3636` with the new one on CPU 6 in the same server per case.
+Each median covers eight batches of 24 bounded queries, with GC included,
+in four ABBA rounds. All 32 ordered batches improved. Median allocation
+changed by less than 1% in every case.
+
+| Key | Ordered CPU ms A → B | Shuffled CPU ms A → B |
+|---|---|---|
+| int4 | 2.634 → 1.887 | 1.567 → 1.574 |
+| int8 | 2.690 → 1.932 | 1.614 → 1.629 |
+| UUID | 3.831 → 2.421 | 1.052 → 1.030 |
+| varchar(127) | 6.288 → 4.400 | 1.307 → 1.308 |
+
+The local archive `../pg-ha-artifacts/pg-bounded-sort.Y7mwHg` contains
+the profiles, patches, scripts and raw logs. The eight P11 holdout cases
+in `hapair.log` use the frozen arguments and include their join controls.
+All 496 pairs met 3× CPU and 444 met 2×. Every ordered bounded pair met
+2×. Shuffled int4 and int8 bounded medians were 2.04× and 2.22×.
+
+RSS growth met 2× in 434/496 pairs. The first ordered int4 server started
+during recompilation and recorded a high-water mark of 298,296 KiB against
+193,952 KiB ready, giving 16.79× growth for both phases. Remaining Lisp
+peaks were at most 161,644 KiB. C peaked at 25,836 KiB across all cases.
+A separate ordered int4 check with the compiled cache ready
+(`hacached.log`) peaked at 159,868 / 20,664 KiB Lisp / C, with all 62
+growth ratios at 0.24×. CPU met 3× in 61/62 pairs with one 3.57× join.
+These diagnostics leave the full Suite v1 score unchanged.
+
 ## Reusing heap tuple headers and layouts
 
 The P09 profiles from the page field trials below attributed 16–18% of
