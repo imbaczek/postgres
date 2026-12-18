@@ -194,6 +194,24 @@
 (rove:deftest lateral-join-replays-complete-results
     (unit-check-property 'lateral-replay-preserves-owned-results))
 
+(rove:deftest unmatched-join-slot-ownership-and-origins
+    (let ((*datum-origin-capture* t) (presence #(42)) (origin (gensym)))
+      (dolist (reuse '(nil t))
+        (multiple-value-bind (qualify mode extend)
+            (bind-select-join-pair '(:type :full :qual (:bool t)) reuse)
+          (declare (ignore qualify mode))
+          (multiple-value-bind (left present origins toast sources)
+              (funcall extend #(7) (vector origin) presence (vector +null+ +null+) nil)
+            (rove:ok (and present (null toast) (eq sources presence)))
+            (rove:ok (equalp left (vector 7 +null+ +null+)))
+            (rove:ok (equalp origins (vector origin nil nil)))
+            (multiple-value-bind (right found padded)
+                (funcall extend #(8 9) (vector nil origin) presence (vector +null+) t)
+              (rove:ok (and found (equalp right (vector +null+ 8 9))))
+              (rove:ok (equalp padded (vector nil nil origin)))
+              (rove:ok (eq reuse (eq left right)))
+              (unless reuse (rove:ok (equalp left (vector 7 +null+ +null+))))))))))
+
 (rove:deftest scalar-lateral-replay-refreshes-borrowed-rows
     (let* ((*backend* nil) (*query-work-memory-bytes* 65536)
                            (join '(:type :left :qual (:bool t :type :bool :typmod -1) :left-width 2 :right-width 1))
@@ -226,7 +244,7 @@
                                           (case (svref expected 1)
                                             (2 (setf first-hit (svref row 2)))
                                             (0 (rove:ok (eq first-hit (svref row 2)))))
-                                          (unless (= (svref expected 0) 9) (rove:ok (eq first-row row)))))
+                                          (rove:ok (eq first-row row))))
                                       (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
                                       (rove:ok (= opens 3)))
                                  (close-sql-iterator iterator))))))

@@ -126,16 +126,6 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
      (or right-origins (make-array (length right) :initial-element nil))
      offset)))
 
-(defun null-extend-select-join-row (row origins null-row null-first-p capture-p)
-  "Pad an unmatched join row and its optional origin vector on the missing side."
-  (let* ((values (if null-first-p (concatenate 'vector null-row row)
-                     (concatenate 'vector row null-row)))
-         (padded-origins (when (and capture-p origins)
-                           (make-array (length values) :initial-element nil))))
-    (when padded-origins
-      (replace padded-origins origins :start1 (if null-first-p (length null-row) 0)))
-    (values values padded-origins)))
-
 (defun bind-integer-row-comparison (expression)
   "Prepare a checked row predicate for a join or filter. SQL NULL rejects the row."
   (when (and (consp expression) (eq (first expression) :binop)
@@ -147,7 +137,8 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
 (defun bind-select-join-pair (join &optional reuse-row-p)
   "Bind the row layout and qualification once per nested or lateral join.
 REUSE-ROW-P permits a scalar consumer to borrow the current row until its next pull.
-Only simple predicates may inspect a reused row. Return the replay mode as a second value."
+Only simple predicates may inspect a reused row. Return the replay mode and
+a null-extension function that shares the same output slot without testing ON."
   (let* ((qual (getf join :qual))
          (offset (and (getf join :reordered) (getf join :right-offset)))
          (prefix (getf join :qual-prefix-width))
@@ -175,7 +166,17 @@ Only simple predicates may inspect a reused row. Return the replay mode as a sec
                                                                     joined))))
                              (true-p (eval-expr qual joined))))))
            (values joined origins presence))))
-     (if reuse :read-only :copy-slots))))
+     (if reuse :read-only :copy-slots)
+     (lambda (row origins presence null-row null-first-p)
+       (let* ((joined (if null-first-p
+                          (combine-select-join-environment null-row row nil scratch)
+                          (combine-select-join-environment row null-row nil scratch)))
+              (padded (when (and *datum-origin-capture* origins)
+                        (make-array (length joined) :initial-element nil))))
+         (when reuse (setf scratch joined))
+         (when padded
+           (replace padded origins :start1 (if null-first-p (length null-row) 0)))
+         (values joined t padded nil presence))))))
 
 (defun nested-loop-spool-memory (track-right-p)
   "Reserve half the work memory for right-row matches when the join needs them."

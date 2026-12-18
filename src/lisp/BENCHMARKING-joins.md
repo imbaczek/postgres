@@ -2,6 +2,32 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Nested loop input and unmatched output slots
+
+Scalar consumers can reuse the outer scan slot across index probes and
+the join output slot across matches and NULL-extended rows. Each inner
+scan still closes before its outer row changes.
+
+On CPU 6 with 64 KiB work_mem, alternate parent `1ebb0a2162f` and candidate
+in the same server in ABBA order four times. Each observation averages
+40 batches of seven queries for indexed joins, or six batches of five
+for the controls. The local archive `../pg-ha-artifacts/pg-rescan.0Vu7CR`
+contains the paired medians' inputs in `gifinal.log` and separate C
+comparisons in `gipaired.log`. These targeted checks leave Suite v1 unchanged.
+
+| Case | CPU ms per batch before / after | Allocated bytes before / after | CPU vs C median / max | Max RSS growth vs C | Peak KiB Lisp / C |
+|---|---|---|---|---|---|
+| Parameterized index | 5.674 / 5.701 | 1,162,005 / 897,926 | 2.45 / 2.87 | 0.24 | 159,988 / 19,820 |
+| Lateral index | 6.028 / 5.986 | 1,475,345 / 1,239,384 | 1.84 / 2.49 | 0.24 | 159,896 / 19,964 |
+| Nested cross | 21.475 / 21.606 | 419,937 / 420,117 | 3.17 / 3.20 | 0.06 | 158,976 / 17,496 |
+| Nested full | 6.759 / 6.772 | 332,537 / 332,628 | — | — | — |
+
+Allocation fell 23% and 16% on indexed joins. All four A/B CPU changes
+were under 1%. The cross join exceeded 3× in all three C comparisons.
+C rejects the full inequality join. Separate instrumented runs still
+showed 2.35 and 2.24 ms of GC CPU around the first indexed batches and
+none around the next nine per case.
+
 ## Binding hash join equality keys
 
 Resolve the two column positions and type of a single equality once at

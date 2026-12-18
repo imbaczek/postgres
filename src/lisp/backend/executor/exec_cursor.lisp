@@ -1934,7 +1934,7 @@ replay spool we need keyed lookups and never spill speculative results."
 
 (defun make-lateral-join-iterator (join left right-factory &optional metadata memo-offset index-kind reuse-row-p)
   ;; A hit replays only the inner rows. The join qual still sees every left row.
-  (multiple-value-bind (qualify mode) (bind-select-join-pair join reuse-row-p)
+  (multiple-value-bind (qualify mode extend) (bind-select-join-pair join reuse-row-p)
     (multiple-value-bind (probe remember complete)
         (when memo-offset (make-join-memo-probe memo-offset index-kind))
       (let ((left-join-p (eq (getf join :type) :left))
@@ -1989,9 +1989,7 @@ replay spool we need keyed lookups and never spill speculative results."
                        (when complete (funcall complete)))
                      (setf right nil left-present nil)
                      (when (and (not matched) left-join-p)
-                       (multiple-value-bind (values origins)
-                           (null-extend-select-join-row current-left left-origins null-right nil *datum-origin-capture*)
-                         (return (values values t origins nil left-presence)))))))))
+                       (return (funcall extend current-left left-origins left-presence null-right nil))))))))
          (lambda ()
            (close-sql-iterator right)
            (close-sql-iterator left)
@@ -2060,10 +2058,10 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (left-done nil) (left-seen nil) (matched nil) (right-phase nil)
          (right-index 0)
          (matches nil)
-         (qualify nil) (join-mode nil)
+         (qualify nil) (join-mode nil) (extend nil)
          (null-left (make-array (getf join :left-width) :initial-element +null+))
          (null-right (make-array (getf join :right-width) :initial-element +null+)))
-    (multiple-value-setq (qualify join-mode) (bind-select-join-pair join reuse-row-p))
+    (multiple-value-setq (qualify join-mode extend) (bind-select-join-pair join reuse-row-p))
     (make-sql-iterator
      (lambda ()
        ;; Entry already polled. Only forward that check to a resumed inner scan.
@@ -2107,9 +2105,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
               (let ((index right-index))
                 (incf right-index)
                 (unless (and left-seen (query-match-map-matched-p matches index))
-                  (multiple-value-bind (values origins)
-                      (null-extend-select-join-row row right-origins null-left t *datum-origin-capture*)
-                    (return (values values t origins nil right-presence))))))
+                  (return (funcall extend row right-origins right-presence null-left t)))))
              (present
               (when (and matches (= (query-match-map-count matches) right-index))
                 (query-match-map-append matches))
@@ -2138,9 +2134,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
                     (setf reader nil rewind-reader nil)))
               (setf left-present nil)
               (when (and (not matched) (member (getf join :type) '(:left :full)))
-                (multiple-value-bind (values origins)
-                    (null-extend-select-join-row current-left left-origins null-right nil *datum-origin-capture*)
-                  (return (values values t origins nil left-presence)))))))))
+                (return (funcall extend current-left left-origins left-presence null-right nil))))))))
      (lambda ()
        (close-sql-iterator reader)
        (close-sql-iterator left)
@@ -2682,7 +2676,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                     (eq (first (third node)) :seq-scan))
                (make-sequential-select-scan-iterator
                 (third node) relations (physical-scan-relation (third node) relations)
-                :scratch (list (make-array (getf join :left-width)))
+                :reuse-row-p t
                 :borrow-text-p (and borrow-text-p (eq index-kind :direct)
                                     (member (expr-type key) '(:text :varchar))))
                (make-physical-plan-iterator (third node) relations))
