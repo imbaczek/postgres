@@ -1396,7 +1396,7 @@
            (smgr-close-all))))))
 
 #+linux
-(rove:deftest insert-visibility-probe-sees-staged-and-persisted-forks-after-a-miss
+(rove:deftest dml-visibility-probe-sees-staged-and-persisted-forks-after-a-miss
     (call-with-wal-scan-test-files
      nil 0
      (lambda ()
@@ -1426,6 +1426,11 @@
                   (visibilitymap-set-status node 1 3)
                   (smgr-forget node)
                   (rove:ok (null (gethash (list node :visibility) *relation-streams*)))
+                  ;; Cascading writes can visit a second relation whose
+                  ;; visibility fork exists while the statement target's does not.
+                  (let ((*smgr-visibility-probe* (make-smgr-visibility-probe (1+ node))))
+                    (rove:ok (eql (visibilitymap-status node 0) 3)))
+                  (smgr-forget node)
                   (visibilitymap-clear node 0)
                   (rove:ok (eql (visibilitymap-status node 0) 0))
                   (rove:ok (eql (visibilitymap-status node 1) 3))))

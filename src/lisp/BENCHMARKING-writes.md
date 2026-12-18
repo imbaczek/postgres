@@ -2,6 +2,38 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Preparing the visibility fork path for DML
+
+After target admission, DML on Linux can reuse the native pathname that
+INSERT SELECT already prepared. Each lookup still checks WAL and tests for
+a missing file on a storage miss. A different relation or data directory
+uses normal storage lookup. A live observer in `hcwire.log` verified that
+the P01 UPDATE used one matching probe for all its visibility clears.
+The storage test checks a different target with a persisted visibility map
+as well as same-target creation after a miss.
+
+The local archive `../pg-ha-artifacts/pg-visibility-path.E7rRmG` uses the
+same workloads and ABBA method as the retired-page trials below. Against
+`5a2a600adcd`, the indexed UPDATE improved in all eight CPU pairs. Median
+CPU fell from 16.84 to 12.32 ms, wall time from 17.46 to 12.91 ms and
+allocation from 5.72 to 4.07 MB. Median GC CPU was zero for both. In the
+80-table profile, visibility clears fell from 37% to 15% of CPU samples.
+
+Mixed serial CPU went from 204.73 to 202.69 ms. Concurrent CPU rose from
+180 to 190 ms at 10 ms resolution. A separate eight-round ABBA check on
+CPU 9 used the server process CPU clock to include short-lived workers
+at higher resolution. The medians were 196.78 and 191.40 ms, with eight
+of 16 pairs faster. Neither mixed workload showed a consistent CPU change.
+
+The three fresh UPDATE comparisons in `hcref.log` used 7.19–11.17× C CPU
+with a median of 7.53×. Growth above ready stayed below 0.011× C. Absolute
+peaks were 158,840 KiB Lisp and 18,528 KiB C.
+The complete P01 memory diagnostic recorded 4.28 MB median UPDATE
+allocation over three fresh servers. All 198 P10 observations met 3× CPU
+and 186 met 2×. All met 2× RSS growth, with a maximum ratio of 0.026×
+and absolute peaks of 159,040 KiB Lisp and 20,988 KiB C. These are
+targeted comparisons outside the full Suite v1 score.
+
 ## Reusing retired pages during indexed updates
 
 PostgreSQL's [heap_update](../backend/access/heap/heapam.c) sets xmax

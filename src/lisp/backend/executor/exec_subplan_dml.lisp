@@ -1047,7 +1047,10 @@ and run before the destination coercion."
 (defun call-with-dml-subqueries (prepared function)
   (multiple-value-bind (table relfilenode xid relations domain)
       (register-dml-subquery-relations prepared)
-    (let ((*dml-column-defaults* (getf prepared :column-defaults))
+    ;; Heap mutations can check the visibility fork several times per row.
+    ;; Reuse its path, leaving WAL lookup and file existence checks live.
+    (let ((*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
+          (*dml-column-defaults* (getf prepared :column-defaults))
           (*subquery-execution-active-p* t)
           (*subquery-result-cache* :deferred)
           (*subquery-registered-relations* relations)
@@ -1285,7 +1288,6 @@ Generated input with no heap scan has no compressed datum origin to reuse."
            (and capture-origins-p (simple-datum-origin-plan-p physical relations)))
          (*query-row-origins* nil)
          (*btree-equality-probe-pages* (cons nil nil))
-         (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
          (*wal-insert-spill-buffer* (make-wal-insert-spill-buffer :relfilenode relfilenode)))
     (map-query-plan-rows source relations
                          (if borrow-row-values-p
