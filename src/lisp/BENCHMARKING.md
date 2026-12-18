@@ -106,7 +106,21 @@ P08 simple reads passed 30/30 CPU pairs at 3×. Median Lisp CPU fell
 in all ten phases. In 11 of 20 prepared and pipelined phases, median
 Lisp CPU rose by more than 10%. The largest increase was the int4
 pipeline miss, from 27.56 to 36.09 ms (+31%). These separate runs
-cannot isolate the cause. Check this pattern with paired trials.
+cannot isolate the cause.
+
+A separate CPU check compared `8401161848e` (A) and `18731a9657e`
+(B) in ABBA order on CPU 6. Each of the ten key and protocol
+combinations used four fresh Lisp servers. Each server ran five
+3,000-read batches each for hits and misses against 50,000 rows.
+All 400 batches passed result checks. For each phase, compare the
+mean of the two server medians per revision. Across 20 phases the
+median change was −1.92%, ranging from −12.97% for prepared UUID
+misses to +9.24% for prepared varchar(127) misses. The int4 pipeline
+miss changed by +0.33%. The widespread increases above 10% did not
+recur. One ABBA block per case leaves smaller changes uncertain.
+The [Suite v1 score](performance-v1-current.csv) excludes this diagnostic.
+The local archive `../pg-ha-artifacts/pg-prepared-ab.bFIe47` holds
+the commands, raw measurements and per-server medians.
 
 P01 point reads with tracking off dropped from 13,453
 to 11,410 bytes per query and P02 plain reads from 13,028 to 10,732.
