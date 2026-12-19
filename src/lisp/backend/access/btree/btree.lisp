@@ -2136,6 +2136,56 @@ The writer lock protects ROUTE through every page batch and split."
            (incf position (* added stride)))
   (values))
 
+(defun btree-try-build-posting (node posting)
+  "Insert a whole sorted posting into one gap during a single-writer build.
+Use the normal insertion descent for equal separators. If either endpoint
+overlaps a posting or the page needs a split, leave it to scalar insertion."
+  (let* ((key (btree-leaf-posting-key posting))
+         (entries (btree-leaf-posting-entries posting))
+         (first (car entries))
+         (last (car (last entries))))
+    (with-wal-page-batch
+      (multiple-value-bind (level block) (btree-read-meta node)
+        (loop repeat level do (setf block (btree-insert-branch-child node block key)))
+        (let* ((page (buf-read node block))
+               (slot (and page (btree-leaf-page-layout-p page)
+                          (>= (page-free-space page)
+                              (+ +size-of-item-id+
+                                 (maxalign (+ 2 (length key) (* 6 (btree-leaf-posting-count posting))))))
+                          (btree-plain-leaf-insert-slot page key (second first) (third first)))))
+          (when (and slot
+                     (eql slot (btree-validated-leaf-insert-slot page key (second last) (third last)))
+                     (page-add-item page (encode-leaf-posting posting) :offset-number slot))
+            (buf-write node block page :main :take-ownership)
+            (mark-dirty node)
+            (btree-record-mutation node (btree-leaf-posting-count posting))
+            t))))))
+
+(defun btree-insert-build-batch (node keys count tids unique remaining)
+  "Pack dense duplicates in a bounded nonunique build batch under the writer lock.
+Sample both halves so a short repeated prefix cannot force a sort. Allow
+128 bytes per row for the three-cell entry, list cells and posting groups.
+Unique checks and ordinary DML require their original insertion order."
+  (flet ((repeats-p (start)
+           (loop for i from (1+ start) below (min count (+ start 17))
+                   thereis (key= (svref keys start) (svref keys i)))))
+    (let ((packed
+            (when (and (not unique) (>= remaining (* count 128))
+                       (repeats-p 0) (repeats-p (floor count 2)))
+              (btree-pack-leaf-entries
+               (sort (loop for (block . offset) in tids for i from 0
+                           collect (list (svref keys i) block offset))
+                     #'leaf-entry-less-p)))))
+      ;; Keep the routed writer unless packing removes at least half the items.
+      (if (and packed (<= (* 2 (length packed)) count))
+          (dolist (entry packed)
+            (if (btree-leaf-posting-p entry)
+                (unless (btree-try-build-posting node entry)
+                  (loop for (key block offset) in (btree-leaf-posting-entries entry)
+                        do (btree-insert-unlocked node key block offset)))
+                (btree-insert-unlocked node (first entry) (second entry) (third entry))))
+          (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil)))))
+
 (defun btree-private-build-key-p (key)
   "Keep compressed keys on the posting-aware path and leave room for
 multiple downlinks on every full internal page."

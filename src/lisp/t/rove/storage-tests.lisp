@@ -432,6 +432,46 @@
            (setf (symbol-function 'btree-record-mutation) record)
            (smgr-close-all))))))
 
+(rove:deftest dense-build-postings-preserve-every-tid-across-splits
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 8816))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (btree-init 8817)
+                (with-btree-relation-locks ((list node 8817))
+                  ;; Both samples repeat, but two pairs do not justify losing
+                  ;; routed insertion for the rest of the batch.
+                  (let* ((keys (make-array 64))
+                         (tids (loop for i below 64
+                                     for k = (if (= (mod i 32) 1) (1- i) i)
+                                     do (setf (svref keys i) (encode-index-key (list k) '(:int4)))
+                                     collect (cons i 1))))
+                    (btree-insert-build-batch 8817 keys 64 tids nil 49152)
+                    (rove:ok (= 64 (page-lp-count (buf-read 8817 1)))))
+                  (loop for base from 0 below 4096 by 256
+                        for keys = (make-array 256)
+                        for tids = (loop for i below 256
+                                         do (setf (svref keys i) (encode-index-key (list (mod i 4)) '(:int4)))
+                                         collect (cons (+ base i) 1))
+                        do (btree-insert-build-batch node keys 256 tids nil 49152)
+                           (when (zerop base)
+                             (rove:ok (= 4 (page-lp-count (buf-read node 1))))))
+                  (rove:ok (plusp (btree-read-meta node)))
+                  (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                    (rove:ok (loop for k below 4
+                                   always (loop for i from k below 4096 by 4
+                                                always (equal (cons i 1) (btree-scan-next-tid cursor)))))
+                    (rove:ok (null (btree-scan-next-tid cursor))))))
+           (smgr-close-all)
+           (btree-forget 8817)
+           (btree-forget node))))))
+
 (rove:deftest rightmost-insert-route-preserves-btree-pages
     (call-with-wal-scan-test-files
      nil 0

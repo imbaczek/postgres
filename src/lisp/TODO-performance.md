@@ -98,8 +98,9 @@ paired checks for workloads outside the scored groups.
   still missed twice each, and unindexed inserts missed 11/12.
   [Concurrent index scans](BENCHMARKING-diagnostics.md#p04-concurrent-index-scans)
   brought unique and external creation below 3× CPU in all six pairs.
-  Repeated keys still missed all three at 6.02–6.32×. Prioritize
-  duplicate-heavy B-tree writes and ordinary expression builds.
+  [Duplicate posting builds](BENCHMARKING-diagnostics.md#p04-duplicate-posting-builds)
+  brought repeated keys from 6.22× to 2.83× median CPU with one
+  miss at 3.95×. Prioritize ordinary expression builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

@@ -282,6 +282,46 @@ down from 8,000 full decodes. The four-group build still called the
 individual B-tree inserter 2,469 times against 36 for unique keys.
 The local archive is `../pg-ha-artifacts/pg-index-postings.uVOcIW`.
 
+## P04 duplicate posting builds
+
+The [B-tree builder](backend/access/btree/btree.lisp) groups equal keys
+into posting lists as in PostgreSQL's [sorted build](../backend/access/nbtree/nbtsort.c).
+Lisp sorts only within a bounded nonunique batch when both samples
+show repeats and the remaining memory budget permits it. Packing must
+halve the item count. The writer checks both ends of each posting against
+the same leaf gap and falls back to individual inserts on overlap or
+insufficient room. Unique checks retain their original order.
+
+On CPU 9 four blocks alternated the batch writer from `de1c2a86342`,
+new, new, parent on 4,000 rows. All 40 dense duplicate pairs used less
+CPU and allocated less. Times are medians per arm and percentages are
+medians of paired changes. Builds were concurrent unless marked ordinary.
+
+| Bigint keys | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| One group | 9.71 → 4.79 | −50.47% | −18.53% |
+| Four interleaved groups | 10.44 → 4.41 | −57.80% | −20.30% |
+| Eight interleaved groups | 10.94 → 4.15 | −62.53% | −18.68% |
+| Forty clusters of 100 | 9.82 → 4.07 | −58.82% | −19.99% |
+| Four interleaved groups, ordinary | 10.21 → 4.28 | −57.83% | −17.34% |
+
+A first draft sampled only the leading key. Three equal keys followed
+by increasing keys in each batch raised CPU by 180% over 16 pairs.
+The final version measured +4.09% on that control and +3.93% on
+500-byte trailing text in the first eight pairs. A further 16 pairs
+each measured +0.27% and −1.84% respectively. Shuffled and descending
+keys measured +0.81% and +0.61% initially, then −0.89% and −1.01%.
+
+The four-group integer fixture took 464 individual insertions, down
+from 2,469. Unique keys stayed at 36. On CPU 11 the six concurrent
+and external P04 phases passed 17/18 CPU pairs at 3× and 18/18 RSS
+growth pairs at 2×. Four-group creation went from 6.22× median CPU
+to 2.83×. The three pairs were 3.95×, 2.83× and 2.62×. The miss had
+no recorded GC CPU. Absolute peaks across the six phases were 170,844
+KiB on Lisp and 31,524 KiB on C. This targeted diagnostic leaves
+Suite v1 unchanged. The local archive is
+`../pg-ha-artifacts/pg-index-pack.CTL6ZS`.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

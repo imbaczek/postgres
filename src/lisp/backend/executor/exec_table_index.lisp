@@ -117,8 +117,7 @@ Neither expression evaluation nor heap access runs under the batch lock."
     (labels ((flush-run ()
                (when tids
                  (with-btree-relation-lock (node)
-                   (btree-insert-batch-unlocked node (make-btree-insert-route)
-                                                keys 0 1 (nreverse tids) nil))
+                   (btree-insert-build-batch node keys count (nreverse tids) unique remaining))
                  (fill keys nil :end count)
                  (setf tids nil count 0 remaining limit)))
              (add-key (block offset key tuple values)
