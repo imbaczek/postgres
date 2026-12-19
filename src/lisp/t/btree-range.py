@@ -164,6 +164,17 @@ def verify_timestamp_acceptance(connection):
     expected = [[str(i), str(epoch + datetime.timedelta(seconds=i - 1200))] for i in range(1200, 2000, 8)]
     assert connection.query(query) == expected
 
+    # Only tenant_id is an index condition. Older tuples need the missing
+    # value for score, and the NULL bitmap requires ordinary deformation.
+    connection.query("ALTER TABLE events ADD COLUMN score bigint DEFAULT 7")
+    connection.query("INSERT INTO events VALUES (16000,42,NULL,8), (16001,42,NULL,NULL), "
+                     "(16002,42,'2026-11-02',11), (16003,42,'2026-11-02',9)")
+    query = ("SELECT id, score FROM events WHERE tenant_id = 42 AND id >= 15990 "
+             "AND score >= 7 AND score < 10 ORDER BY id")
+    plan = explain_text(connection, "EXPLAIN " + query)
+    assert "Index Scan using events_tenant_time" in plan, plan
+    assert connection.query(query) == [["15992", "7"], ["16000", "8"], ["16003", "9"]]
+
 
 @contextlib.contextmanager
 def reference_server(binary):

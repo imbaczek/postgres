@@ -146,6 +146,9 @@ paired checks for workloads outside the scored groups.
   cut allocation 79–95% on broad sorted scans. The 30 sorted cases
   passed 76/90 CPU pairs and 90/90 RSS pairs at 3×. Six CPU medians
   still missed, including the broad sequential LIMIT 10 at 3.49×.
+  [Index residual prefiltering](BENCHMARKING-diagnostics.md#p03-index-residual-prefilter)
+  brought the equality-index cases to 44/45 CPU pairs and 15/15 medians
+  at 3×. The broad sequential LIMIT 10 case remains open.
   [Partial index fallback](t/portal-snapshot.py) restores the original
   WHERE when admission rejects an index that proved a routine predicate.
   Ordered literal reuse still excludes partial indexes.

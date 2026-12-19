@@ -1250,6 +1250,21 @@
                       (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
                       (rove:ok (zerop (hash-table-count *buf-borrowed-pages*))))
                  (close-sql-iterator iterator)))
+             ;; A rejected TID must never reach the decoder. The next row
+             ;; still uses the ordinary decoding path on the same heap page.
+             (let* ((fetches-before fetches)
+                    (reject-first (lambda (image start end mask)
+                                    (declare (ignore end mask))
+                                    (values nil (= start (page-get-lp image 1)))))
+                    (iterator (make-select-index-scan-iterator
+                               table nil nil relation (list relation) nil nil (cons table '(1)) nil
+                               :rejector reject-first)))
+               (unwind-protect
+                    (progn
+                      (rove:ok (nth-value 1 (sql-iterator-next iterator)))
+                      (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+                      (rove:ok (= (1+ fetches-before) fetches)))
+                 (close-sql-iterator iterator)))
              ;; Cancellation during visibility testing must stop before
              ;; another TID is fetched, even if no row has been returned.
              (setf cancel-p t pulls 0)
@@ -1262,7 +1277,7 @@
                  (close-sql-iterator iterator)))
              (rove:ok (= pulls 1))
              (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
-             (rove:ok (= released 3))
+             (rove:ok (= released 4))
              (rove:ok (null (open-sql-iterators *sql-open-iterators*))))
         (setf (symbol-function 'make-select-index-tid-iterator) old-tids
               (symbol-function 'buf-acquire-read-page) old-acquire
@@ -1374,7 +1389,7 @@
                      (buf-borrow-page handle page)))
              (multiple-value-bind (first reopen finish)
                  (make-select-index-scan-iterator
-                  table path *current-snapshot* nil nil #(1) nil nil nil scratch nil layout t)
+                  table path *current-snapshot* nil nil #(1) nil nil nil :row-destination scratch :rescan layout :reusable-p t)
                (rove:ok (eq scratch (sql-iterator-next first)))
                (rove:ok (equalp #(11) scratch))
                (rove:ok (not (nth-value 1 (sql-iterator-next first))))
@@ -1545,7 +1560,7 @@
                      (if (= xid 6) +clog-committed+ +clog-in-progress+)))
              (multiple-value-bind (first reopen)
                  (make-select-index-scan-iterator
-                  table path *current-snapshot* nil nil #(6) nil nil nil nil nil layout t)
+                  table path *current-snapshot* nil nil #(6) nil nil nil :rescan layout :reusable-p t)
                (flet ((probe (iterator expected)
                         (unwind-protect
                              (progn

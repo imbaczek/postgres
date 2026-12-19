@@ -860,6 +860,48 @@ All 135 RSS growth pairs passed 3×. At 2×, three CPU pairs and 75 RSS
 growth pairs passed. Peak RSS reached 384,172 KiB Lisp and 99,248 KiB
 C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
 
+## P03 index residual prefilter
+
+[PostgreSQL's IndexNext](../backend/executor/nodeIndexscan.c) fetches
+visible tuples for the executor to qualify. The [Lisp index iterator](backend/executor/exec_cursor.lisp)
+now applies the heap scanner's integer rejection test after visibility
+and before decoding the row. It uses simple integer comparisons left
+after removing exact index equalities. Survivors, NULL-bearing rows
+and older tuple layouts still pass through the ordinary residual filter.
+Instrumented execution retains full row accounting.
+
+On CPU 11 each case ran a warmup pair and three ABBA blocks on one
+server, switching the index prefilter off and on. Both arms used the
+same planner, predicate binding and row reuse. Every result was checked.
+The first version cost 2.68–5.72% CPU on four controls with no page-level
+rejections. The iterator now stops prefiltering if none of its
+first eight visible tuples avoided decoding. A match-heavy prefix can
+therefore forgo later savings, with no change to row qualification.
+
+| Basis points | LIMIT | Median paired CPU change | Faster pairs |
+|---:|---:|---:|---:|
+| 1 | 10 | −37.72% | 6/6 |
+| 10 | 100 | −39.38% | 6/6 |
+| 100 | 10000 | −36.42% | 6/6 |
+| 1000 | 10 | −25.90% | 6/6 |
+| 5000 | 10 | −0.27% | 3/6 |
+| 5000 | 10000 | −0.98% | 4/6 |
+
+Across 36 pairs, median CPU fell 33.39% and allocation changed +0.10%.
+The independent 16,000-row smallint, bigint, nullable and wide varchar
+controls ran three BAAB blocks of 20 queries each. Selective probes
+improved CPU in 23/24 pairs, by 27–49% on case medians. Allocation
+fell 45–87%. Full-range CPU medians changed −2.51% to +2.80%.
+
+Three fresh server pairs ran all 15 equality-index cases from
+[range-reference.py](t/range-reference.py) independently of the other
+variants. CPU passed 44/45 comparisons and 15/15 medians at 3×,
+36/45 and 13/15 at 2×. The only 3× miss was 3.045× for one basis
+point and LIMIT 100, with a 1.735× median. All 45 RSS growth pairs
+met 2×. Absolute peaks were 294,300 KiB Lisp and 82,340 KiB C.
+The local archive is `../pg-ha-artifacts/pg-prefilter.iWXgBL`.
+This supplemental run leaves Suite v1 unchanged.
+
 ## P03 reusable top-N projection slots
 
 [PostgreSQL's bounded heap](../backend/utils/sort/tuplesort.c) discards

@@ -1045,12 +1045,29 @@ later foreign writes. Own writes and private replacements must read afresh."
               :demand only-slot :decode-through only-slot)
           (materialize-select-row table values snapshot physical-compressed :demand demand)))))
 
+(defun reset-index-page-visibility (visibility)
+  "Keep visibility scratch but discard its proofs when the index changes heap pages."
+  (if visibility
+      (progn
+        (setf (heap-page-visibility-cached-xmin visibility) nil
+              (heap-page-visibility-cached-reference visibility) nil
+              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
+        visibility)
+      (make-heap-page-visibility)))
+
+(defun index-scan-row-reader (columns destination only-slot capture-p wire-text-slots)
+  "Choose the decoder lazily on the first TID. Empty probes need no layout."
+  (unless capture-p
+    (or (and destination (make-fixed-slot-reader columns only-slot))
+        (make-canonical-heap-row-reader columns wire-text-slots))))
+
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
-                                        &optional row-destination only-slot rescan reusable-p)
+                                        &key row-destination only-slot rescan reusable-p rejector)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
 ROW-DESTINATION can be reused by a consumer that copies out its values before the next pull.
 ONLY-SLOT permits reading one fixed field or limiting generic decoding
 when no remaining predicate needs other columns.
+REJECTOR's second value skips decoding a visible tuple on a proven mismatch.
 The scan owns its TID iterator and extends its protected release with page
 cleanup. For streaming joins return the reopener and an optional function
 to finish one private probe without closing the iterator. If it returns NIL,
@@ -1073,6 +1090,7 @@ the caller must close the iterator before reopening."
            (cached-block nil)
            (visibility nil)
            (page-acquisitions 0)
+           (trial-rows 8)
            (terminal-status-cache nil)
            (remaining (and rescan (index-rescan-layout-limit rescan))))
       (setf (sql-iterator-next-function tids)
@@ -1090,9 +1108,7 @@ the caller must close the iterator before reopening."
                     (setf handle (make-buf-page-handle))
                     (when (eq canonical-reader :unbound)
                       (setf canonical-reader
-                            (unless capture-p
-                              (or (and row-destination (make-fixed-slot-reader columns only-slot))
-                                  (make-canonical-heap-row-reader columns wire-text-slots))))))
+                            (index-scan-row-reader columns row-destination only-slot capture-p wire-text-slots))))
                   (let ((block (aref tid 0))
                         (offnum (aref tid 1))
                         (*datum-origin-capture* capture-p))
@@ -1103,11 +1119,7 @@ the caller must close the iterator before reopening."
                       (let ((page (if rescan-reader (funcall rescan-reader handle block)
                                       (buf-acquire-read-page handle node block))))
                         (when page
-                          (if visibility
-                              (setf (heap-page-visibility-cached-xmin visibility) nil
-                                    (heap-page-visibility-cached-reference visibility) nil
-                                    (car (heap-page-visibility-committed-xid-cache visibility)) nil)
-                              (setf visibility (make-heap-page-visibility)))
+                          (setf visibility (reset-index-page-visibility visibility))
                           ;; Count acquisitions across a join's probes. Like TransactionLogFetch,
                           ;; only final XID statuses survive a page change. Reopen requires
                           ;; the same snapshot and resets page-local visibility separately.
@@ -1124,7 +1136,14 @@ the caller must close the iterator before reopening."
                               (heap-page-item-visibility
                                page offset snapshot (and *backend* (backend-xid *backend*))
                                visibility terminal-status-cache)
-                            (when visible-p
+                            (when (and visible-p
+                                       (or (not rejector)
+                                           ;; Stop calling a prefilter that saved no decoding
+                                           ;; during its initial sample. Survivors still run WHERE.
+                                           (cond ((nth-value 1 (funcall rejector page offset (+ offset length) infomask))
+                                                  (setf trial-rows nil) nil)
+                                                 (t (when (and trial-rows (zerop (decf trial-rows))) (setf rejector nil))
+                                                    t))))
                               (multiple-value-bind (row origins)
                                   (decode-visible-index-row page offset (+ offset length) infomask table columns
                                                             snapshot canonical-reader :destination row-destination
@@ -1394,24 +1413,29 @@ requires the physical column count to equal the number of decoded slots."
        (setf rows nil page-reader nil scan-page nil terminal-status-cache nil)
        (buf-release-page page-handle)))))
 
+(defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector)
+  "Capture the outer environment before later rows can change the index key.
+A residual filter needs full rows, even when the receiver reads one slot."
+  (let* ((table (getf relation :table))
+         (path (physical-scan-path node relation))
+         (destination (and scratch (not (getf relation :join-order-base))
+                           (not (getf relation :row-source))
+                           (= (length (car scratch)) (length (pg-class-columns table)))
+                           (car scratch))))
+    (make-select-index-scan-iterator
+     table path *current-snapshot* relation relations
+     (copy-query-sort-value *lateral-outer-environment*)
+     *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node)
+     :row-destination destination :rejector rejector
+     :only-slot (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot))))
+
 (defun make-select-scan-iterator (node relations &optional filter-slot accept-value count-only-p span-compare key-slot scratch toast-count-p pattern-slot ephemeral-slot)
-  "Initialize only the chosen scan. Capture the outer environment for an
-index scan before later outer rows can change the key."
+  "Initialize only the chosen scan."
   (let ((relation (physical-scan-relation node relations)))
     (ecase (first node)
       (:index-scan
        (unless accept-value
-         (let* ((table (getf relation :table))
-                (path (physical-scan-path node relation))
-                (destination (and scratch (not (getf relation :join-order-base))
-                                  (not (getf relation :row-source))
-                                  (= (length (car scratch)) (length (pg-class-columns table)))
-                                  (car scratch))))
-           (make-select-index-scan-iterator
-            table path *current-snapshot* relation relations
-            (copy-query-sort-value *lateral-outer-environment*)
-            *datum-origin-capture* *select-toast-demand* (wire-text-slots-for-scan node) destination
-            (and destination (null (rest relations)) (not *datum-origin-capture*) ephemeral-slot)))))
+         (make-physical-index-iterator node relations relation :scratch scratch :ephemeral-slot ephemeral-slot)))
       (:seq-scan
        (make-sequential-select-scan-iterator
         node relations relation :filter-slot filter-slot :accept-value accept-value
@@ -2793,7 +2817,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                        table probe *current-snapshot* relation relations environment
                        nil *select-toast-demand* nil
                        ;; Both join assembly and memo admission copy their input.
-                       (make-array (length columns)) nil layout t)
+                       :row-destination (make-array (length columns)) :rescan layout :reusable-p t)
                     (setf reopen restart finish end-probe)
                     (values iterator finish))))))))))
 
@@ -4328,7 +4352,8 @@ Require the same admitted path and column layout before using the reader."
                         (when singleton (probe-terminal-index-row table index layout slot key))
                         (make-select-index-scan-iterator
                          table path *current-snapshot* (first registered) registered
-                         key nil *select-toast-demand* nil (when slot (make-array (length columns))) slot layout))))))))))))
+                         key nil *select-toast-demand* nil :row-destination (when slot (make-array (length columns)))
+                                                           :only-slot slot :rescan layout))))))))))))
 
 (defun index-scan-residual-filter (qual child relations)
   "Return the filter remaining after exact index equalities are enforced.
@@ -4444,7 +4469,9 @@ variable-width field."
 (defun make-prefiltered-scan (node relations qual slot comparison &optional bindings reuse-row-p)
   "Reject mismatches before projection or TOAST materialization.
 The ordinary filter checks survivors and tuples with a noncanonical layout."
-  (when (and (eq (first node) :seq-scan) (not *query-plan-instrumentation-p*)
+  (when (and (or (eq (first node) :seq-scan)
+                 (and bindings (eq (first node) :index-scan)))
+             (not *query-plan-instrumentation-p*)
              (not *datum-origin-capture*) (not *select-toast-slice-plan*))
     (multiple-value-bind (index accept row-test)
         (cond (bindings nil)
@@ -4455,6 +4482,7 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
                (columns (pg-class-columns (getf relation :table)))
                (rejector
                  (when (and (not (getf relation :row-source))
+                            (not (getf relation :join-order-base))
                             (notany #'pg-column-dropped-p columns))
                    (cond (bindings (make-integer-conjunction-rejector columns bindings))
                          (accept (make-integer-column-page-predicate columns index accept t))
@@ -4464,8 +4492,12 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
                                   (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
                                     (values nil (and handled (not match))))))))))))
           (when rejector
-            (values (make-sequential-select-scan-iterator node relations relation :rejector rejector :reuse-row-p reuse-row-p)
-                    row-test)))))))
+            (if (eq (first node) :index-scan)
+                (make-physical-index-iterator node relations relation :rejector rejector
+                                                                      :scratch (when reuse-row-p (list (make-array (length columns)))))
+                (values (make-sequential-select-scan-iterator node relations relation :rejector rejector
+                                                                                      :reuse-row-p reuse-row-p)
+                        row-test))))))))
 
 (defun bind-integer-scan-conjunction (qual &optional page-tests-p)
   "Prepare a WHERE test for a conjunction of simple integer comparisons.
@@ -4508,7 +4540,9 @@ Return column/literal tests separately for early rejection on heap pages."
         (let ((heap-p (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan)))
               (operator (and (eq (first qual) :binop) (second qual))))
           (cond ((eq (first qual) :and)
-                 (multiple-value-bind (test checks) (bind-integer-scan-conjunction residual heap-p)
+                 (multiple-value-bind (test checks) (bind-integer-scan-conjunction
+                                                     residual (and (not *query-plan-instrumentation-p*)
+                                                                   (member (first child) '(:seq-scan :index-scan))))
                    (values test nil nil nil checks)))
                 ((and operator (regex-operator-p operator)) (make-regex-column-filter qual heap-p))
                 ((member operator '("@>" "<@" "&&") :test #'equal) (make-array-column-filter qual heap-p))
