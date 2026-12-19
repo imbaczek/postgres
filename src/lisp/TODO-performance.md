@@ -75,7 +75,10 @@ paired checks for workloads outside the scored groups.
   [Four-session diagnostics](BENCHMARKING-diagnostics.md#p01-four-session-diagnostics)
   passed all nine CPU pairs at 3×. Serial mixed transactions still
   missed all three pairs at 3.45× median.
-  Prioritize serial commit costs, P02 scan execution and TOAST.
+  [TOAST character counts](BENCHMARKING-writes.md#p01-toast-character-counts)
+  brought all three TOAST pairs below 2× CPU and RSS growth.
+  Prioritize serial commit costs, P02 scan execution and the allocation
+  cost of counting characters in compressed text.
   Keep the 30 cases separate
   from the frozen score.
 

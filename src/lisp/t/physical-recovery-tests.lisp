@@ -1037,6 +1037,20 @@
                         ;; Byte length follows pointer metadata even if contents
                         ;; are corrupt; character count validates the full UTF-8.
                         (ok (= (pg::toast-raw-value-size toast bad snapshot) (1+ (length raw))))
+                        ;; An ASCII chunk cannot be skipped between a lead byte
+                        ;; and its continuation in the following chunk.
+                        (let* ((size pg::+toast-oid-chunk-size+)
+                               (bytes (make-array (1+ (* 2 size)) :element-type '(unsigned-byte 8)
+                                                                  :initial-element 65)))
+                          (setf (aref bytes (1- size)) #xc2 (aref bytes (* 2 size)) #x80)
+                          (let ((pointer
+                                  (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
+                                    (pg::with-write-lock
+                                      (pg::toast-store-value-unlocked toast bytes nil 42 0)))))
+                            (ok (handler-case
+                                    (progn (pg::toast-map-text-characters toast pointer snapshot nil) nil)
+                                  (simple-error (condition)
+                                    (string= "invalid UTF-8 in TOAST text" (princ-to-string condition)))))))
                         (ok (intake-fails-p (lambda () (pg::toast-map-text-characters toast bad snapshot nil))))
                         (ok (intake-fails-p (lambda () (pg::toast-raw-value-size toast bad nil))))
                         (let ((wrong (pg::copy-heap-external-varlena plain)))

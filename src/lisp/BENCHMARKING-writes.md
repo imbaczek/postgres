@@ -244,6 +244,49 @@ reached 160,300 KiB on Lisp and 19,356 KiB on C. The local archive
 before the pressure and fixture fixes, and recovery logs. These P01
 diagnostics leave Suite v1 unchanged.
 
+## P01 TOAST character counts
+
+The [C text length function](../backend/utils/adt/varlena.c) counts
+characters for multibyte encodings. The [Lisp reader](backend/catalog/catalog-toast.lisp)
+streams the value under the parent snapshot. A specialized octet vector
+already guarantees the element type. For counts, a complete ASCII chunk
+contributes its byte length if the previous chunk ended on a character
+boundary. The existing UTF-8 decoder still handles other chunks,
+compressed bytes and slices. The reader keeps checking index identity,
+sequence, size, interrupts and the final character boundary.
+
+On CPU 9 with `b83e7f346cd` as parent, five alternating blocks switched
+the old and new readers in one server. Each batch inserted 32 deterministic
+hexadecimal strings on a fresh table and counted characters three times.
+Median CPU fell from 20.45 to 14.76 ms. The median paired change was
+−29.74%, with nine wins in ten pairs. Allocation stayed near 4.69 MB.
+Three fresh C pairs measured 1.82–1.86× CPU and 0.103–0.109× RSS growth.
+Lisp grew 404 KiB above ready in every pair. Absolute peaks reached
+159,232 KiB for Lisp and 18,376 KiB for C.
+
+Six pairs per holdout measured six counts over 32 rows per batch.
+
+| Input | Median paired CPU change | CPU wins |
+|---|---:|---:|
+| Random hexadecimal text | −83.91% | 6/6 |
+| Multibyte characters among ASCII chunks | −59.62% | 6/6 |
+| Random CJK characters | −23.62% | 6/6 |
+| Repetitive compressed Unicode | +2.09% | 2/6 |
+
+Compressed Unicode still allocated 75.44 MB per batch. The allocation
+profile in `ikalloc.log` traced 82.6% of samples to UTF-8 string creation
+and 16.5% to decompressing inline data. This control uses the ordinary
+heap decoder. Insert and full-value projection controls
+changed by −11.95% for repeated Unicode, +0.05% for random bytea and
+−10.69% for partially compressible text. The earlier compressor trials
+had mixed results across holdouts and stayed outside the tree.
+
+Local archive `../pg-ha-artifacts/pg-toast-history.5KBbbR` contains
+`ikabtoast`, `ikablength`, `ikabhold` and `ikref`. SQL checks against C
+and Python covered 32 values each for length, byte count, two substrings
+and full projection. The physical regression places a full ASCII chunk
+between a UTF-8 lead byte and a continuation and requires a decoding error.
+
 ## P01 TOAST compression
 
 On `fa647049524`, PGLZ accounted for 27.5% of CPU samples. In the

@@ -338,7 +338,8 @@ The caller holds the TOAST index and write locks and must abort after errors."
                (ereport "XX001" "TOAST index points to the wrong chunk"))
              (unless (and (eql sequence expected) (< expected total)
                           (vectorp data)
-                          (every (lambda (octet) (typep octet '(unsigned-byte 8))) data)
+                          (or (typep data '(vector (unsigned-byte 8)))
+                              (every (lambda (octet) (typep octet '(unsigned-byte 8))) data))
                           (= (length data) expected-size))
                (ereport "XX001" "invalid TOAST chunk ~a" sequence))
              (funcall function data expected)
@@ -396,9 +397,11 @@ The returned inline wrapper owns a validated PGLZ payload, not a foreign pointer
                      (toast-decompress-payload payload raw-size)
                      (make-heap-compressed-varlena :payload payload))))))))
 
-(defun toast-map-value-octets (toast pointer snapshot function
+(defun toast-map-value-octets (toast pointer snapshot consume-byte consume-chunk
                                &key (index-reader #'call-with-btree-relation-read-lock))
-  "Visit every validated raw octet under the parent snapshot and index lease."
+  "Visit validated chunks under the parent snapshot and index lease.
+PGLZ emits individual bytes to CONSUME-BYTE. Uncompressed values can
+pass whole spans to CONSUME-CHUNK without a callback per byte."
   (unless (and snapshot
                (sb-thread:with-mutex (*snapshot-count-lock*)
                  (gethash snapshot *active-snapshot-set*)))
@@ -421,13 +424,13 @@ The returned inline wrapper owns a validated PGLZ payload, not a foreign pointer
                                (ereport "XX001" "invalid compressed TOAST header")))
                            (loop for i from (if (zerop sequence) 4 0) below (length data)
                                  do (funcall consume (aref data i))))))
-                      :octet-consumer function)
+                      :octet-consumer consume-byte)
                      (toast-map-value-chunks-unlocked
                       toast pointer size
                       (lambda (data sequence)
                         (declare (ignore sequence))
                         (check-for-interrupts)
-                        (loop for byte across data do (funcall function byte)))))))))
+                        (funcall consume-chunk data))))))))
   (values))
 
 (defun toast-raw-value-size (toast pointer snapshot)
@@ -461,8 +464,16 @@ Like PostgreSQL toast_raw_datum_size, this does not inspect TOAST chunks."
                        (unless (and (<= minimum code #x10ffff)
                                     (not (<= #xd800 code #xdfff)))
                          (error "invalid UTF-8 in TOAST text"))
-                       (emit code))))))
-      (toast-map-value-octets toast pointer snapshot #'consume :index-reader index-reader)
+                       (emit code)))))
+             (consume-chunk (data)
+               ;; A pending continuation must be checked even if this entire
+               ;; chunk is ASCII. Slices still need each character position.
+               (if (and (null function) (zerop needed)
+                        (typep data '(simple-array (unsigned-byte 8) (*)))
+                        (%octet-span-ascii-p data 0 (length data)))
+                   (incf position (length data))
+                   (loop for byte across data do (consume byte)))))
+      (toast-map-value-octets toast pointer snapshot #'consume #'consume-chunk :index-reader index-reader)
       (unless (zerop needed) (error "truncated UTF-8 in TOAST text"))
       position)))
 
