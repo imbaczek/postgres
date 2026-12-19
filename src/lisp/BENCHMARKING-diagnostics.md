@@ -1335,6 +1335,48 @@ passed only four bounded CPU medians. Repetition changes both the
 sampling frequency and execution conditions. The difference cannot
 be attributed to leaf storage reuse.
 
+## P03 short probe startup
+
+At `4ae39a45594`, parsing, analysis and planning accounted for about
+40% of CPU samples on two bounded scans. These are inclusive SB-SPROF
+counts from simple queries on the existing million-row fixture. The
+portal initialization column includes analysis and planning. Portal
+execution includes producing the rows. The two profiles use different
+selectivities and cannot isolate the effect of LIMIT.
+
+| Basis points | LIMIT | Samples | Parse | Prepare SELECT | Plan prepared SELECT | Portal initialization | Portal execution |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 10 | 1,077 | 136 | 117 | 187 | 380 | 219 |
+| 5,000 | 100 | 814 | 116 | 84 | 122 | 266 | 212 |
+
+The local archive `../pg-ha-artifacts/pg-range-startup.7Ikajl` contains
+the profiles (`kpprobe`), protocol comparison (`kpprep`) and
+`summarize.sh`. On one Lisp server, compare simple queries, unnamed
+Parse/Bind/Execute/Sync and named Bind/Execute/Sync after a single Parse
+per literal query. Each of the five existing selectivities used four
+batches of 100 executions per mode, alternating forward and reverse order.
+The simple-query plan used the composite index without sorting. Every
+mode checked every result against the workload's ordered rows.
+
+| LIMIT | Simple CPU µs | Unnamed CPU µs | Named CPU µs | Named vs simple, paired | Faster pairs |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 159.53 | 198.50 | 138.09 | −13.07% | 19/20 |
+| 100 | 180.49 | 221.33 | 158.38 | −12.42% | 20/20 |
+
+CPU columns are medians per query across 20 batches. Named execution
+also reduced median allocation from about 22.6 to 17.3 kB at LIMIT 10.
+Protocol differences include response metadata. These Lisp-only
+measurements cannot establish a change against C or Suite v1.
+
+The [scan reuse checks](backend/tcop/extended-query.lisp) exclude ORDER
+BY and LIMIT. A named statement saves parsing while repeating analysis
+and path selection. PostgreSQL's [plan cache](../backend/utils/cache/plancache.c)
+can use generic plans for parameterless prepared queries, while one-shot
+queries still plan individually. For simple queries, investigate sharing
+relation and index analysis across probes while costing each set of
+bounds and its LIMIT separately. Verify plan changes across selectivities,
+ANALYZE and index replacement before extending reuse.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

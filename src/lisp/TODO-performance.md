@@ -130,8 +130,10 @@ paired checks for workloads outside the scored groups.
   [Reusing a private leaf image](BENCHMARKING-diagnostics.md#p03-range-scan-leaf-storage)
   reduced allocation 26.07% across 90 pairs. A separate repeated-query
   diagnostic passed 15/15 bounded CPU medians and 40/45 pairs at 3×.
-  Keep the single-query gap open. Separate parsing, analysis and scan
-  startup costs on short probes.
+  Keep the single-query gap open. [Short probe profiles](BENCHMARKING-diagnostics.md#p03-short-probe-startup)
+  put about 40% of CPU samples in parsing, analysis and planning.
+  Investigate reuse of relation and index analysis across simple queries
+  while preserving value-sensitive planning for bounds and LIMIT.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
