@@ -259,9 +259,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Header-only unique checks](BENCHMARKING-writes.md#p01-unique-checks-on-historical-versions)
   reduced CPU by 7–18% across repeated updates, including wide rows
   and rollback. Serial mixed transactions stayed flat against the parent.
-- [ ] Profile P01 serial mixed transactions across statement boundaries.
-  All three supplemental C pairs exceeded 3× CPU (median 3.18×).
-  Check visibility fork probes and transaction completion costs separately.
+- [x] Profile P01 serial mixed transactions across statement boundaries.
+  WAL commit took 22.5% of CPU samples, visibility fork absence checks
+  under 1%. [Control field reuse](BENCHMARKING-writes.md#reusing-control-fields-between-flushes)
+  saved 3–5% CPU and 6% allocation on mixed writes.
+- [ ] Close the remaining serial mixed gap. All three supplemental C pairs
+  exceeded 3× CPU (median 3.33×). Measure statement setup and repeated
+  analysis alongside WAL, including an independent bulk UPDATE control.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

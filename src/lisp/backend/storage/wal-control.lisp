@@ -21,19 +21,54 @@ Reject extra lines before decoding its CRC and checkpoint metadata."
         (unless (= sb-posix:enoent (sb-posix:syscall-errno condition))
           (error condition))))))
 
+(defstruct wal-control-template
+  "Validated fields for repeated flushes under the primary WAL lock.
+Both plists encode only numbers, symbols and lists. COPY-TREE isolates all
+encoded fields from in-place changes. DURABLE is the validation floor."
+  checkpoint durable timeline checkpoint-timeline snapshot metadata suffix pgdata writer)
+
+(defun wal-control-template-matches-p (template checkpoint durable time)
+  "A later durable position still covers every previously validated resource LSN."
+  (and template
+       (eq *pgdata* (wal-control-template-pgdata template))
+       (eql checkpoint (wal-control-template-checkpoint template))
+       (typep durable '(unsigned-byte 64))
+       (>= durable (wal-control-template-durable template))
+       (eq *wal-segment-namespace* :timeline)
+       (eql *wal-insert-timeline* (wal-control-template-timeline template))
+       (eql *wal-checkpoint-timeline* (wal-control-template-checkpoint-timeline template))
+       (eql time (getf *wal-control-metadata* :state-time))
+       (equal *wal-control-metadata* (wal-control-template-metadata template))
+       (equal *wal-checkpoint-snapshot* (wal-control-template-snapshot template))))
+
 (defun wal-save-control-fields (checkpoint-lsn durable-lsn)
-  "Save WAL positions and retain any known primary identity and lifecycle state.
-Refresh its modification time. Update memory only after atomic publication."
-  (let ((metadata (when *wal-control-metadata*
-                    (wal-refresh-control-metadata
-                     *wal-control-metadata* (getf *wal-control-metadata* :db-state)))))
-    (wal-atomic-write-bytes
-     (wal-control-path)
-     (wal-encode-control-image checkpoint-lsn durable-lsn *wal-checkpoint-snapshot*
-                               :timeline *wal-insert-timeline*
-                               :checkpoint-timeline *wal-checkpoint-timeline*
-                               :namespace *wal-segment-namespace* :metadata metadata))
-    (setf *wal-control-metadata* metadata))
+  "Save WAL positions and update lifecycle metadata after atomic publication.
+Descriptor-backed physical images resolve paths against a live context each time."
+  (let* ((buffers (when (and (null *physical-image-context*) (pathnamep *pgdata*)
+                             (sb-thread:holding-mutex-p *wal-lock*))
+                    (wal-transaction-buffers-under-lock)))
+         (template (when buffers (wal-transaction-buffers-control-template buffers)))
+         (time (when *wal-control-metadata* (- (get-universal-time) 2208988800))))
+    (when (wal-control-template-matches-p template checkpoint-lsn durable-lsn time)
+      (funcall (wal-control-template-writer template)
+               (wal-pack-control-image checkpoint-lsn durable-lsn (wal-control-template-suffix template)))
+      (return-from wal-save-control-fields (values)))
+    (let* ((metadata (when *wal-control-metadata*
+                       (wal-refresh-control-metadata
+                        *wal-control-metadata* (getf *wal-control-metadata* :db-state) time)))
+           (suffix (wal-control-image-suffix checkpoint-lsn durable-lsn *wal-checkpoint-snapshot*
+                                             *wal-insert-timeline* *wal-segment-namespace*
+                                             metadata *wal-checkpoint-timeline*))
+           (writer (prepare-wal-atomic-writer (wal-control-path)))
+           (next (when buffers
+                   (make-wal-control-template
+                    :checkpoint checkpoint-lsn :durable durable-lsn :timeline *wal-insert-timeline*
+                    :checkpoint-timeline *wal-checkpoint-timeline* :suffix suffix
+                    :metadata (copy-tree metadata) :snapshot (copy-tree *wal-checkpoint-snapshot*)
+                    :pgdata *pgdata* :writer writer))))
+      (funcall writer (wal-pack-control-image checkpoint-lsn durable-lsn suffix))
+      (setf *wal-control-metadata* metadata)
+      (when buffers (setf (wal-transaction-buffers-control-template buffers) next))))
   (values))
 
 (defun wal-save-durable-lsn (lsn)

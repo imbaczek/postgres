@@ -206,6 +206,52 @@ seven in `pg-ha-artifacts/pg-command-cpu.IdMxv0/hxcount.log`. Over
 Allocation was flat. The trial remains outside the tree in
 `pg-ha-artifacts/pg-dml-visibility.7TuQCM`.
 
+### Reusing control fields between flushes
+
+On `196e0ae2bd6`, WAL commit accounted for 151 of 672 mixed serial CPU
+samples and saving control fields for 683 of 8,074 allocation samples.
+The [control writer](backend/storage/wal-control.lisp) can reuse validated
+fields after the LSNs and the names for atomic replacement. Reuse requires
+the primary WAL lock, same data directory, checkpoint, snapshot, timelines,
+metadata and timestamp. The new durable position must cover the validated
+one. Each flush still packs both current LSNs, recomputes the CRC, writes
+and syncs a fresh file, renames it and syncs the directory. Physical image
+contexts resolve paths on every write. **Restart the Lisp image** for the
+new transaction buffer slot. Disk bytes are unchanged. All 480 encoder
+comparisons against the parent matched and decoded.
+
+On CPU 9 the same server switched control-save functions on fresh
+2,048-row tables. The parent arm used the parent encoder and the running
+server's generic atomic writer. In `kcfab` four blocks ran new, parent,
+parent, new.
+The final run (`kcverify`) alternated block order after inlining writer
+preparation to avoid a one-use closure on other atomic writes. Cells show
+median paired changes in process CPU and allocation. Each run improved CPU
+in 22/24 pairs. The earlier `kcab` trial reused fields alone and saved
+under 1% CPU across the three workloads.
+
+| Mixed workload | First CPU | First allocation | Final CPU | Final allocation |
+|---|---:|---:|---:|---:|
+| 192 serial transactions | −3.38% | −5.43% | −3.21% | −6.53% |
+| 768 serial transactions | −3.36% | −6.20% | −5.13% | −6.00% |
+| 768 transactions, four clients | −2.67% | −5.42% | −3.24% | −5.67% |
+
+Bulk controls on CPU 10 were less consistent. Indexed insert and rollback
+changed +0.15% and −1.65% CPU in the final run. Standard and wide updates
+rose 10.48% and 7.84% over eight pairs. Standard updates also rose 4.35%
+initially and 2.33% over 16 more pairs. A timed check over 16 pairs per
+case measured −2.21% and −0.73% overall. Median CPU inside control saves
+fell from 353 to 277 µs and 423 to 298 µs per five updates respectively.
+The highest observed total in control saves was 590 µs. The several-ms
+variation in bulk updates remains unexplained.
+
+Before inlining, fresh supplemental C pairs passed 9/12 CPU at 3× and
+12/12 RSS growth at 2×. Median CPU ratios were 2.68× indexed insert,
+2.78× UPDATE, 2.15× DELETE and 3.33× serial mixed. All three serial
+mixed pairs exceeded 3×. Absolute peaks reached 159,344 KiB Lisp and
+19,420 KiB C. Suite v1 is unchanged. The local archive
+`../pg-ha-artifacts/pg-mixed-wal.YCJs7v` includes the trace and checks.
+
 ## P01 synchronous WAL admission
 
 On `ab480eaee4c`, six serial batches of 192 transactions on fresh

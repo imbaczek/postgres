@@ -828,7 +828,8 @@ Taking it transfers exclusive ownership. A record is eligible only after
 its transaction spool closes."
   (lock *wal-lock*)
   (pages (make-array 512 :fill-pointer 0 :initial-element nil))
-  (events (cons 0 nil)))
+  (events (cons 0 nil))
+  control-template)
 
 (defvar *wal-transaction-buffers* (make-wal-transaction-buffers))
 
@@ -2558,13 +2559,19 @@ Follow a symlink at DIRECTORY itself. Enumeration errors are reported."
     (error "WAL XID reset record has an invalid length"))
   (wal-u64 payload 0))
 
-(defun wal-atomic-write-bytes (path bytes &key mode)
-  "Durably replace PATH with BYTES. Reserve the tmp type for staging."
+(declaim (inline prepare-wal-atomic-writer))
+
+(defun prepare-wal-atomic-writer (path &optional mode)
+  "Resolve staging names once. Each invocation still creates and syncs a fresh file."
   (when (equal (pathname-type path) "tmp")
     (error "WAL atomic write destination uses reserved temporary file type: ~a" path))
-  (atomic-replace-file path (make-pathname :type "tmp" :defaults path)
-                       (make-pathname :name nil :type nil :defaults path)
-                       bytes :mode mode))
+  (let ((temporary (make-pathname :type "tmp" :defaults path))
+        (directory (make-pathname :name nil :type nil :defaults path)))
+    (lambda (bytes) (atomic-replace-file path temporary directory bytes :mode mode))))
+
+(defun wal-atomic-write-bytes (path bytes &key mode)
+  "Durably replace PATH with BYTES. Reserve the tmp type for staging."
+  (funcall (prepare-wal-atomic-writer path mode) bytes))
 
 (defun wal-retired-segment-name-p (name)
   "Recognize an old primary WAL filename solely for startup refusal."

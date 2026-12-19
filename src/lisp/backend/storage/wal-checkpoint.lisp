@@ -464,17 +464,8 @@ FORMAT builds intermediate strings and requires encoding the prefix twice."
       (setf (aref bytes (1+ offset)) (char-code #\Newline)))
     bytes))
 
-(defun wal-encode-control-image (checkpoint durable snapshot
-                                 &key (timeline 1) (namespace :timeline) metadata
-                                   (checkpoint-timeline (if snapshot (getf snapshot :timeline) 1)))
-  "Encode a CRC-bound control image with independent insertion/checkpoint TLIs.
-
-PGWAL6 has eight fields without metadata and eleven with lifecycle metadata.
-A retained reference adds six fields; resource metadata adds R, tuple hex, LSN
-and timeline, giving 15 fields alone or 21 with a reference. Reference values
-follow the fixed key order. Optional C1 adds one field for native checksum mode.
-An optional X token records the locally fsynced CLOG byte extent. The CRC covers
-all fields before the CRC itself."
+(defun wal-control-image-suffix (checkpoint durable snapshot timeline namespace metadata checkpoint-timeline)
+  "Validate the entire control image and return the fields after the two LSNs."
   (unless (and (typep checkpoint '(unsigned-byte 64))
                (typep durable '(unsigned-byte 64)) (<= checkpoint durable)
                (typep timeline '(integer 1 4294967295))
@@ -491,19 +482,36 @@ all fields before the CRC itself."
         (parameters (wal-control-resource-parameters metadata))
         (digest (getf metadata :logical-slot-evidence-digest))
         (extent (getf metadata :checkpoint-clog-bytes)))
-    (wal-control-field-bytes
-     (nconc (list "PGWAL6" checkpoint durable timeline checkpoint-timeline "timeline"
-                  (if snapshot (wal-checkpoint-snapshot-hex snapshot) "-"))
-            (when metadata
-              (list (getf metadata :system-id) (getf metadata :db-state) (getf metadata :state-time)))
-            (when reference
-              (mapcar (lambda (key) (getf reference key)) *wal-retained-reference-keys*))
-            (when parameters
-              (list "R" (wal-resource-parameters-hex parameters)
-                    (getf metadata :resource-lsn) (getf metadata :resource-timeline)))
-            (when digest (list "L" digest))
-            (when extent (list (format nil "X~d" extent)))
-            (when (getf metadata :page-checksum-version) (list "C1"))))))
+    (nconc (list timeline checkpoint-timeline "timeline"
+                 (if snapshot (wal-checkpoint-snapshot-hex snapshot) "-"))
+           (when metadata
+             (list (getf metadata :system-id) (getf metadata :db-state) (getf metadata :state-time)))
+           (when reference
+             (mapcar (lambda (key) (getf reference key)) *wal-retained-reference-keys*))
+           (when parameters
+             (list "R" (wal-resource-parameters-hex parameters)
+                   (getf metadata :resource-lsn) (getf metadata :resource-timeline)))
+           (when digest (list "L" digest))
+           (when extent (list (format nil "X~d" extent)))
+           (when (getf metadata :page-checksum-version) (list "C1")))))
+
+(defun wal-pack-control-image (checkpoint durable suffix)
+  (wal-control-field-bytes (list* "PGWAL6" checkpoint durable suffix)))
+
+(defun wal-encode-control-image (checkpoint durable snapshot
+                                 &key (timeline 1) (namespace :timeline) metadata
+                                   (checkpoint-timeline (if snapshot (getf snapshot :timeline) 1)))
+  "Encode a CRC-bound control image with independent insertion/checkpoint TLIs.
+
+PGWAL6 has eight fields without metadata and eleven with lifecycle metadata.
+A retained reference adds six fields; resource metadata adds R, tuple hex, LSN
+and timeline, giving 15 fields alone or 21 with a reference. Reference values
+follow the fixed key order. Optional C1 adds one field for native checksum mode.
+An optional X token records the locally fsynced CLOG byte extent. The CRC covers
+all fields before the CRC itself."
+  (wal-pack-control-image
+   checkpoint durable
+   (wal-control-image-suffix checkpoint durable snapshot timeline namespace metadata checkpoint-timeline)))
 
 (defun wal-decode-control-line (line)
   "Decode a CRC-bound control image, including the optional native C1 mode.

@@ -2,6 +2,52 @@
 
 (in-package #:pg)
 
+(rove:deftest durable-control-reuse-tracks-in-place-changes
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*wal-transaction-buffers* (make-wal-transaction-buffers))
+              (*wal-checkpoint-snapshot* nil)
+              (*wal-checkpoint-timeline* 1)
+              (*wal-insert-timeline* 1)
+              (*wal-segment-namespace* :timeline)
+              (*wal-control-metadata*
+                (append (make-wal-control-metadata 42 +db-in-production+)
+                        (list :resource-parameters (list 8 2 0 0 16)
+                              :resource-lsn 50 :resource-timeline 1))))
+         (sb-thread:with-mutex (*wal-lock*)
+           (flet ((save (position)
+                    (wal-save-control-fields 0 position)
+                    (rove:ok (equalp (read-bounded-regular-file (wal-control-path)
+                                                                +wal-control-maximum-bytes+)
+                                     (wal-encode-control-image 0 position nil
+                                                               :timeline *wal-insert-timeline*
+                                                               :metadata *wal-control-metadata*)))))
+             ;; With no timestamp a clock tick cannot obscure a hit.
+             (let ((*wal-control-metadata* nil))
+               (save 9)
+               (let ((template (wal-transaction-buffers-control-template *wal-transaction-buffers*)))
+                 (save 10)
+                 (rove:ok (and template
+                               (eq template (wal-transaction-buffers-control-template
+                                             *wal-transaction-buffers*))))))
+             (save 99)
+             (let ((template (wal-transaction-buffers-control-template *wal-transaction-buffers*))
+                   (time (getf *wal-control-metadata* :state-time)))
+               (rove:ok (wal-control-template-matches-p template 0 100 time))
+               (rove:ok (not (wal-control-template-matches-p template 0 100 (1+ time))))
+               (rove:ok (not (wal-control-template-matches-p template 0 49 time))))
+             (save 100)
+             (let ((template (wal-transaction-buffers-control-template *wal-transaction-buffers*)))
+               (incf (first (getf *wal-control-metadata* :resource-parameters)))
+               (rove:ok (not (wal-control-template-matches-p
+                              template 0 101 (getf *wal-control-metadata* :state-time)))))
+             (save 101)
+             (incf *wal-insert-timeline*)
+             (save 102)
+             (setf (getf *wal-control-metadata* :resource-lsn) 104)
+             (rove:ok (rove:signals (wal-save-control-fields 0 103) 'error))
+             (rove:ok (= 102 (nth-value 1 (wal-read-control-fields))))))))))
+
 (rove:deftest primary-page-receipt-validates-exact-record
     (let* ((prefix (wal-encode-record +wal-record-batch-start+ 0 0 #()))
            (start (length prefix))
