@@ -4347,10 +4347,11 @@ tuples with NULL attributes."
                                 (true-p (eval-expr qual row))
                                 (and (funcall test row) (true-p (eval-expr rest row)))))))))))))))
 
-(defun make-integer-column-page-predicate (columns slot accept &optional adaptive-rejector-p)
+(defun make-integer-column-page-predicate (columns slot accept &optional adaptive-rejector-p further-checks)
   "Bind the canonical layout check to the caller's page protocol.
 Direct consumers get a match flag. A prefilter can only reject mismatches,
-and pauses when most rows would still need full decoding."
+and pauses when most rows would still need full decoding. Check later
+fixed fields only if the leading comparison passes."
   (let ((offset (and accept (< -1 slot (length columns)) (fixed-integer-column-offset columns slot)))
         (width (length columns)))
     (when offset
@@ -4365,52 +4366,86 @@ and pauses when most rows would still need full decoding."
                           (optimize (speed 3)))
                  (when (canonical-inline-heap-row-p page start limit infomask width)
                    (let ((match (funcall accept (read-inline-heap-integer page (the fixnum (+ start offset)) limit reader size))))
-                     (values (if adaptive-rejector-p (not match) match) t)))))
+                     (values (if adaptive-rejector-p
+                                 (or (not match)
+                                     (and further-checks
+                                          (nth-value 1 (funcall further-checks page start limit infomask))))
+                                 match)
+                             t)))))
           (declare (inline test))
           (if adaptive-rejector-p (make-adaptive-page-rejector #'test) #'test))))))
 
-(defun make-prefiltered-scan (node relations qual slot comparison)
+(defun make-integer-conjunction-rejector (columns bindings)
+  "Use the leading comparison directly and group adjacent later bounds.
+The full row test still checks every term, including slots past a
+variable-width field."
+  (let ((first (pop bindings))
+        (checks nil))
+    (loop for slot = (caar bindings) while slot
+          do (let ((reader (make-inline-integer-reader columns nil slot))
+                   (tests (loop while (eql slot (caar bindings)) collect (cdr (pop bindings)))))
+               (when reader (push (cons reader tests) checks))))
+    ;; A selective leading term can mask useless extra reads. Pause
+    ;; those independently when most of its survivors pass them.
+    (setf checks (nreverse checks))
+    (make-integer-column-page-predicate
+     columns (car first) (cdr first) t
+     (when checks
+       (make-adaptive-page-rejector
+        (lambda (page start limit infomask)
+          (declare (ignore infomask))
+          (values (loop for (read-value . tests) in checks
+                        for value = (funcall read-value page start limit)
+                          thereis (loop for test in tests thereis (not (funcall test value))))
+                  t)))))))
+
+(defun make-prefiltered-scan (node relations qual slot comparison &optional bindings)
   "Reject mismatches before projection or TOAST materialization.
 The ordinary filter checks survivors and tuples with a noncanonical layout."
   (when (and (eq (first node) :seq-scan) (not *query-plan-instrumentation-p*)
              (not *datum-origin-capture*) (not *select-toast-slice-plan*))
     (multiple-value-bind (index accept row-test)
-        (if (text-span-comparison-p comparison)
-            (values slot nil)
-            (bind-leading-integer-comparison qual))
-      (when index
+        (cond (bindings nil)
+              ((text-span-comparison-p comparison) (values slot nil))
+              (t (bind-leading-integer-comparison qual)))
+      (when (or bindings index)
         (let* ((relation (physical-scan-relation node relations))
                (columns (pg-class-columns (getf relation :table)))
                (rejector
                  (when (and (not (getf relation :row-source))
                             (notany #'pg-column-dropped-p columns))
-                   (if accept
-                       (make-integer-column-page-predicate columns index accept t)
-                       (let ((predicate (make-column-page-predicate columns index nil comparison)))
-                         (when predicate
-                           (lambda (page start limit infomask)
-                             (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
-                               (values nil (and handled (not match)))))))))))
+                   (cond (bindings (make-integer-conjunction-rejector columns bindings))
+                         (accept (make-integer-column-page-predicate columns index accept t))
+                         (t (let ((predicate (make-column-page-predicate columns index nil comparison)))
+                              (when predicate
+                                (lambda (page start limit infomask)
+                                  (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
+                                    (values nil (and handled (not match))))))))))))
           (when rejector
             (values (make-sequential-select-scan-iterator node relations relation :rejector rejector)
                     row-test)))))))
 
-(defun bind-integer-scan-conjunction (qual)
+(defun bind-integer-scan-conjunction (qual &optional page-tests-p)
   "Prepare a WHERE test for a conjunction of simple integer comparisons.
 A NULL can reject the row immediately only when later terms cannot
-raise errors or have side effects. Leave mixed expressions to EVAL-EXPR."
+raise errors or have side effects. Leave mixed expressions to EVAL-EXPR.
+Return column/literal tests separately for early rejection on heap pages."
   (flet ((integer-operand-p (operand)
            (and (member (first operand) '(:col :const))
                 (member (expr-type operand) '(:int2 :int4 :int8)))))
-    (let ((tests
-            (loop for term in (where-conjuncts qual)
-                  for test = (and (eq (first term) :binop)
-                                  (integer-operand-p (third term))
-                                  (integer-operand-p (fourth term))
-                                  (make-scalar-column-comparison-filter term))
-                  unless test do (return-from bind-integer-scan-conjunction nil)
-                    collect test)))
-      (lambda (row) (loop for test in tests always (funcall test row))))))
+    (let ((tests nil) (bindings nil))
+      (dolist (term (where-conjuncts qual))
+        (multiple-value-bind (test slot accept)
+            (when (and (eq (first term) :binop)
+                       (integer-operand-p (third term))
+                       (integer-operand-p (fourth term)))
+              (make-scalar-column-comparison-filter term))
+          (unless test (return-from bind-integer-scan-conjunction nil))
+          (push test tests)
+          (when (and page-tests-p accept) (push (cons slot accept) bindings))))
+      (setf tests (nreverse tests))
+      (values (lambda (row) (loop for test in tests always (funcall test row)))
+              (nreverse bindings)))))
 
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot)
@@ -4427,10 +4462,13 @@ raise errors or have side effects. Leave mixed expressions to EVAL-EXPR."
         ;; A surviving filter must see the full row.
         (if only-slot (funcall make-input child relations only-slot)
             (funcall make-input child relations))))
-    (multiple-value-bind (fast-filter slot accept-value span-compare)
+    (multiple-value-bind (fast-filter slot accept-value span-compare bindings)
         (let ((heap-p (and (not *query-plan-instrumentation-p*) (eq (first child) :seq-scan)))
               (operator (and (eq (first qual) :binop) (second qual))))
-          (cond ((and operator (regex-operator-p operator)) (make-regex-column-filter qual heap-p))
+          (cond ((eq (first qual) :and)
+                 (multiple-value-bind (test checks) (bind-integer-scan-conjunction residual heap-p)
+                   (values test nil nil nil checks)))
+                ((and operator (regex-operator-p operator)) (make-regex-column-filter qual heap-p))
                 ((member operator '("@>" "<@" "&&") :test #'equal) (make-array-column-filter qual heap-p))
                 (t (make-scalar-column-comparison-filter qual heap-p))))
       (or (and accept-value (not *query-plan-instrumentation-p*)
@@ -4444,10 +4482,8 @@ raise errors or have side effects. Leave mixed expressions to EVAL-EXPR."
                                          (member (second qual) '("=" "<>" "<" "<=" ">" ">=") :test #'equal))
                                 (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
           (multiple-value-bind (scan row-test)
-              (make-prefiltered-scan child relations qual slot span-compare)
-            (setf fast-filter (or (and (eq (first qual) :and) (bind-integer-scan-conjunction residual))
-                                  (and scan row-test)
-                                  fast-filter))
+              (make-prefiltered-scan child relations qual slot span-compare bindings)
+            (when (and scan row-test (not fast-filter)) (setf fast-filter row-test))
             (make-mapping-sql-iterator
              (or scan (funcall make-input child relations))
              (lambda (row)

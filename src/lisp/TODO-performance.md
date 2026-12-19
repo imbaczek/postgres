@@ -92,9 +92,11 @@ paired checks for workloads outside the scored groups.
 - [ ] Close the [P03 million-row range gaps](BENCHMARKING-diagnostics.md#p03-million-row-range-comparison).
   [Binding integer comparisons](BENCHMARKING-diagnostics.md#p03-bound-integer-conjunctions)
   raised CPU passes from 6/135 to 29/135 at 3×. All RSS growth pairs
-  passed. Sequential scans still missed 45/45 pairs. Check more than
-  the leading integer comparison before heap decoding, then address
-  top-N spill costs and ordered composite probes across the same matrix.
+  passed. [Heap rejection](BENCHMARKING-diagnostics.md#p03-heap-rejection)
+  brought sequential scans from 0/45 to 28/45 CPU pairs and the full
+  matrix to 65/135 with 135/135 RSS growth pairs passing. Address
+  ordered composite probes (4.60× median across the 15 phases) and
+  top-N spill costs on the same matrix.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

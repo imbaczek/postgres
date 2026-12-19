@@ -777,6 +777,47 @@ KiB Lisp and 99,608 KiB C. The narrow sequential query still allocated
 18.1 MB and took 81.43 ms with zero median GC CPU. It rejects only
 the first comparison before decoding heap rows. Suite v1 is unchanged.
 
+## P03 heap rejection
+
+A sequential scan can now reject a tuple on later integer comparisons
+before decoding the row. As in [ExecScanExtended](../include/executor/execScan.h),
+the full qualification still runs on surviving tuples. Only pure integer
+conjunctions qualify. The leading comparison retains its direct reader.
+Adjacent later bounds on the same field share a read. If too many rows
+pass the later tests, those tests pause independently. This matters when
+a selective first comparison hides how little the other tests save.
+NULL bitmaps, dropped columns and fields beyond a variable-width prefix
+keep the ordinary row checks.
+
+The local archive `../pg-ha-artifacts/pg-range-reject.wZZ5rQ` contains
+the paired trials against `62d0e103249` on CPU 6. The first design added
+16–19% CPU on the smallint and bigint controls. Preserving the direct
+reader fixed that but still cost 6.7% on the broad sequential scan.
+With independent pauses, `jpgab.log` records three ABBA blocks on one
+million rows. The broad scan split 4/6 and the narrow scan won 6/6.
+The indexed controls bypass page rejection and varied by +0.9 to +2.6%
+on paired CPU. The tenant equality controls changed sign across trials.
+
+| Sequential case | Parent CPU ms | New CPU ms | Paired CPU change | Paired allocation change |
+|---|---:|---:|---:|---:|
+| 0.01%, LIMIT 10 | 86.40 | 47.26 | −44.5% | −88.4% |
+| 50%, LIMIT 10,000 | 262.18 | 261.42 | −0.9% | +0.05% |
+
+Four ABBA blocks on the existing 16,384-row controls in `jpghold.log`
+reduced paired CPU by 6.9% on smallint and 15.1% on bigint. Both saved
+about 18% of allocation. With an always-true first term, CPU fell 75.8%
+and allocation fell 95.1%. Nullable rows split 5/8 at −0.6% CPU and
+−3.0% allocation.
+
+In the [fresh C comparison](range-reference-prefix.csv), 65/135 CPU
+pairs, 12/45 complete phases and 22/45 medians passed 3×. Sequential
+scans passed 28/45 pairs, up from zero. The median of their phase
+ratios fell from 4.49× to 2.75×. Tenant equality passed 29/45 at 2.87×
+and bounded scans passed 8/45 at 4.60×. The latter two paths serve as
+controls. All 135 RSS growth pairs passed 3×. At 2×, 45 RSS pairs and
+zero CPU pairs passed. Absolute peak RSS was 386,460 KiB for Lisp and
+100,244 KiB for C. These diagnostics leave Suite v1 unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
