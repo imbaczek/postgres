@@ -91,6 +91,10 @@ paired checks for workloads outside the scored groups.
   The [30-case follow-up](BENCHMARKING-diagnostics.md#p01p03-after-bounded-sort-changes)
   passed all 30 CPU medians, 88/90 CPU pairs and 90/90 RSS growth pairs
   at 3×. Serial mixed and the counters scan missed once each.
+  [Batched literal lookups](BENCHMARKING-diagnostics.md#p01-transaction-boundaries-and-batched-lookups)
+  reduced CPU 10.77% for single-message mixed transactions and 43.52%
+  for four reads per message. The standard serial workload was flat
+  in paired tests. Backend WAL commit took about a quarter of batch CPU.
 
 - [ ] Close the [P03 million-row range gaps](BENCHMARKING-diagnostics.md#p03-million-row-range-comparison).
   [Binding integer comparisons](BENCHMARKING-diagnostics.md#p03-bound-integer-conjunctions)

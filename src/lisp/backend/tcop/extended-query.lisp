@@ -522,6 +522,10 @@ until admission succeeds."
       (let* ((eligible (and cache (not *query-plan-instrumentation-p*)
                             (not *prepared-routine-bindings*)
                             (not (backend-catalog-transaction *backend*))))
+             ;; PARSE-STATEMENTS prepends the batch activity text. It has already
+             ;; been published and includes the literal that varies between scans.
+             ;; Leave the original statement intact for reporting and reload.
+             (ast (if (and eligible (eq (first ast) :activity-statement-text)) (cddr ast) ast))
              (cached (and eligible (car cache)))
              (template (and cached (simple-scan-plan-literal-template cached))))
         (when (and template (cdr cache) (simple-scan-plan-current-p cached generation))

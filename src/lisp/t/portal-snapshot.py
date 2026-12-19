@@ -480,6 +480,7 @@ def check_simple_scan(server, reader, writer):
     server.control("""
         (defparameter *probe-plans* nil)
         (defparameter *probe-keys* nil)
+        (defparameter *probe-activity* nil)
         (defparameter *probe-template-hits* 0)
         (defparameter *probe-prepare* (symbol-function 'prepare-simple-scan-result))
         (defparameter *probe-row* (symbol-function 'probe-terminal-index-row))
@@ -492,6 +493,7 @@ def check_simple_scan(server, reader, writer):
               (symbol-function 'probe-terminal-index-row)
               (lambda (table index layout slot value)
                 (push value *probe-keys*)
+                (push (backend-activity-query *backend*) *probe-activity*)
                 (funcall *probe-row* table index layout slot value)))""")
     try:
         check_literal_inputs(server, reader, writer)
@@ -504,8 +506,23 @@ def check_simple_scan(server, reader, writer):
             (assert (= 2 *probe-template-hits*))
             (assert (equal *probe-keys* '(700 2)))
             (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
+        # Activity text differs for each batched statement. Reuse the plan,
+        # but observe writes made by an earlier command in the same message.
+        assert reader.query("BEGIN; UPDATE literal_probe SET v = 81 WHERE k = 3; "
+                            + query + "'3'; ROLLBACK") == [["81"]]
+        assert reader.query("BEGIN; " + query + "'4'; COMMIT") == [["15"]]
+        server.control("""
+            (assert (= 4 *probe-template-hits*))
+            (assert (equal *probe-keys* '(4 3 700 2)))
+            (assert (equal (first *probe-activity*) "SELECT v FROM literal_probe WHERE k = '4'"))
+            (assert (equal (second *probe-activity*) "SELECT v FROM literal_probe WHERE k = '3'"))""")
+        assert reader.query(query + "'3'") == [["14"]]
         assert reader.observe(query + "'2147483648'") == ("error", "22003")
         assert reader.query(query + "2147483648") == []
+        server.control("(setf *probe-template-hits* 0)")
+        assert reader.query("SELECT k FROM literal_probe WHERE k = 6; "
+                            "SELECT k FROM literal_probe WHERE k = 7") == [["6"], ["7"]]
+        server.control("(assert (= 1 *probe-template-hits*))")
         writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
         assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'1'") == [["90"]]

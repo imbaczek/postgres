@@ -171,6 +171,46 @@ Control publication accounted for 6.4% of sampled CPU. Skipping it
 would break the recovery contract. Evaluate the full
 WAL admission and publication path together before changing that design.
 
+### P01 transaction boundaries and batched lookups
+
+At `49156527641`, inclusive timers on CPU 9 put 23.16 of 81.57 ms in
+COMMIT for 192 serial transactions. Backend WAL commit took 20.38 ms,
+including 5.16 ms saving the durable position and 3.55 ms applying pages.
+These medians over three batches include instrumentation overhead.
+Grouping the same 192 read/update pairs into transactions of 1, 4, 16
+and 192 pairs gave median Lisp/C CPU ratios of 2.65×, 2.51×, 2.44×
+and 2.20×. Each grouping ran on a fresh table in each of four server
+pairs, rotating the order. Grouping changes both visibility and the
+number of commands, so it cannot isolate WAL cost.
+
+Keeping all 192 transaction boundaries and sending each transaction as
+one Query message exposed a second cost. The parser prepends the text
+for activity reporting to each statement in a batch. This extra field
+prevented a simple scan from entering the plan cache. After the executor
+publishes the text, the [scan selector](backend/tcop/extended-query.lisp)
+can use the remaining query for plan matching. The original statement
+stays intact. The [wire test](t/portal-snapshot.py) checks actual probe
+keys, activity text, visibility of earlier writes, and rollback.
+
+`../pg-ha-artifacts/pg-commit-cost.sXHcr4/ab.log` alternates the old and
+new selectors on one Lisp server in ABBA and BAAB order. Each arm uses
+a fresh 2,048-row table. Checks cover command tags, selected values
+and the complete final mixed table. Changes are median paired ratios.
+
+| Messages per batch | CPU | Allocated bytes | Wall | Faster CPU pairs |
+|---|---:|---:|---:|---:|
+| 192 mixed transactions, four messages each | −1.06% | −0.56% | −1.18% | 4/8 |
+| 192 mixed transactions, one message each | −10.77% | −21.59% | −7.30% | 8/8 |
+| 192 messages of four point reads each | −43.52% | −59.45% | −20.66% | 8/8 |
+
+Separate C comparisons used four fresh server pairs per version.
+Median CPU ratios for serial, pipelined and single-message transactions
+were 3.00×, 3.30× and 4.67× before and 3.18×, 3.58× and 3.87× after.
+The first two controls do not carry batch activity text. CPU passes at 3×
+were 2/12 before and 0/12 after. The latter run overlapped test builds.
+All 24 RSS growth pairs passed 2×, with absolute peaks of 160,900 KiB
+Lisp and 22,896 KiB C. These diagnostics leave Suite v1 unchanged.
+
 ### WAL volume and transaction compression
 
 On `2da27c69391`, the same 192 transactions advanced the WAL insertion
