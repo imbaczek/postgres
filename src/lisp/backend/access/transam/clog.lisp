@@ -405,11 +405,13 @@ truncation."
   (values))
 
 (defvar *clog-terminal-status-cache* nil
-  "Optional scan-local cache keyed by full XID.")
+  "Bounded visibility cache for terminal statuses keyed by full XID.")
 
 (defconstant +clog-terminal-cache-buckets+ 128)
 
 (defconstant +clog-terminal-cache-bucket-offset+ 4)
+
+(declaim (inline make-clog-terminal-status-cache))
 
 (defun make-clog-terminal-status-cache ()
   "Allocate two hot XID/status pairs followed by power-of-two direct-mapped buckets."

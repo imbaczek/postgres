@@ -252,13 +252,16 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   comparisons. [Batching by heap page](BENCHMARKING-writes.md#batching-indexed-update-by-heap-page)
   reached 3.02×. [Reusing checked leaves](BENCHMARKING-writes.md#reusing-checked-b-tree-leaves)
   brought all three fresh comparisons within 2.75–2.94× C CPU.
-- [ ] For the 2× stretch target, investigate repeated packed B-tree leaf
-  rebuilds during index maintenance, including unchanged keys with new
-  tuple versions. Preserve conflict rechecks, rollback and WAL replay.
+- [x] Investigate packed B-tree leaf rebuilds on updates to unchanged keys.
+  Five updates caused 26 packed rebuilds. [Reusing terminal transaction
+  statuses](BENCHMARKING-writes.md#p01-terminal-status-reuse-during-writes)
+  reduced raw CLOG reads from 24,866 to 100 and paired CPU by 14.85%.
   [Header-only unique checks](BENCHMARKING-writes.md#p01-unique-checks-on-historical-versions)
   reduced CPU by 7–18% across repeated updates, including wide rows
   and rollback. Serial mixed transactions stayed flat against the parent.
-  The remaining page rebuild and insertion work is separate.
+- [ ] Profile P01 serial mixed transactions across statement boundaries.
+  All three supplemental C pairs exceeded 3× CPU (median 3.18×).
+  Check visibility fork probes and transaction completion costs separately.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

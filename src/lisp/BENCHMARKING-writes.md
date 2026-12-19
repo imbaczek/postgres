@@ -87,6 +87,44 @@ measured 2.94×, 3.35× and 2.95×. Absolute peaks reached 159,252 KiB
 on Lisp and 19,484 KiB on C. Suite v1 is unchanged. Local archive
 `../pg-ha-artifacts/pg-mixed-tx.3EkalX` includes the trace and raw pairs.
 
+## P01 terminal status reuse during writes
+
+Five updates of the same 512 keys on `a7ccd0be482` reached 2,243 plain
+leaf slot searches and 26 packed rebuilds. In a separate profile including
+setup, rebuilds accounted for 9 of 642 samples inclusive and CLOG reads
+for 70. Like [TransactionLogFetch](../backend/access/transam/transam.c),
+the [DML executor](backend/executor/exec_subplan_dml.lisp) can reuse
+terminal transaction statuses. UPDATE, DELETE and MERGE share the existing
+bounded full-XID cache across target scans and uniqueness probes. A wait
+still requires fresh checks of any in-progress XID. Allocating a vector on
+the heap cost 11% extra allocation on fresh mixed transactions, so the
+statement uses a dynamic-extent vector when no enclosing cache exists.
+
+Same workload and pairing as above. The trace counts raw CLOG status reads
+separately. CPU and allocation changes are medians of paired changes.
+
+| Five updates | Raw reads before → after | CPU change | Allocation change | Faster pairs |
+|---|---:|---:|---:|---:|
+| Standard | 24,866 → 100 | −14.85% | +0.20% | 8/8 |
+| After rollback | 35,570 → 105 | −14.85% | +0.12% | 8/8 |
+| Wide | 51,664 → 105 | +3.88% | +3.12% | 4/8 |
+| Wide, alternating block order | Same trace | −17.68% | +0.15% | 15/16 |
+
+On wide rows the parent alternated between 83–96 and 59–65 ms within
+each block. A separate sensitivity check alternated new-first and
+parent-first blocks. The indexed insert control changed by +0.53% CPU
+and by −1.37% over 24 additional pairs. Mixed transaction CPU changed
+by +0.20% serially, −5.50% with four clients and −3.12% on fresh serial
+transactions. Allocation changed by −0.32%, −2.52% and −0.28%.
+
+The supplemental C comparison passed 8/12 CPU pairs at 3× and 12/12
+RSS growth pairs at 2×. Median CPU ratios were 2.99× for indexed insert,
+2.91× for UPDATE, 2.32× for DELETE and 3.18× for serial mixed. All three
+serial mixed samples missed and indexed insert reached 3.53× once.
+Absolute peaks were 159,092 KiB for Lisp and 19,612 KiB for C.
+Local archive `../pg-ha-artifacts/pg-packed-maintenance.QxjpvT` contains
+the profiles, raw comparisons and checks. Suite v1 is unchanged.
+
 ## P01 simple query response buffering
 
 The [C destination](../backend/tcop/dest.c) flushes at ReadyForQuery.

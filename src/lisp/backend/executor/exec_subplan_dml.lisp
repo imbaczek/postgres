@@ -1059,17 +1059,23 @@ and run before the destination coercion."
 (defun call-with-dml-subqueries (prepared function)
   (multiple-value-bind (table relfilenode xid relations domain)
       (register-dml-subquery-relations prepared)
-    ;; Heap mutations can check the visibility fork several times per row.
-    ;; Reuse its path, leaving WAL lookup and file existence checks live.
-    (let ((*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
-          (*dml-column-defaults* (getf prepared :column-defaults))
-          (*subquery-execution-active-p* t)
-          (*subquery-result-cache* :deferred)
-          (*subquery-registered-relations* relations)
-          (*subquery-outer-frames* nil)
-          (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
-          (*iterator-index-scan-domain-p* t)
-          (*select-index-scans* *select-index-scans*))
+    ;; Target scans and unique probes repeatedly check the same XIDs.
+    ;; Keep the cache on the stack even for a single-row statement.
+    (let* ((cache (when (and (null *clog-terminal-status-cache*)
+                             (member (getf prepared :dml-type) '(:update :delete :merge)))
+                    (make-clog-terminal-status-cache)))
+           (*clog-terminal-status-cache* (or cache *clog-terminal-status-cache*))
+           ;; Reuse the path while keeping WAL and file existence checks live.
+           (*smgr-visibility-probe* (make-smgr-visibility-probe relfilenode))
+           (*dml-column-defaults* (getf prepared :column-defaults))
+           (*subquery-execution-active-p* t)
+           (*subquery-result-cache* :deferred)
+           (*subquery-registered-relations* relations)
+           (*subquery-outer-frames* nil)
+           (*correlated-set-subplans* (getf prepared :correlated-set-subplans))
+           (*iterator-index-scan-domain-p* t)
+           (*select-index-scans* *select-index-scans*))
+      (declare (dynamic-extent cache))
       (call-with-query-cte-execution
        (null *query-execution-owner*)
        (lambda ()

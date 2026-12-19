@@ -258,18 +258,18 @@
            (rove:ok (eq :free (probe 5))))))))
 
 (rove:deftest unique-probe-observes-delete-commit-between-status-reads
-    (let ((reader (symbol-function 'clog-get))
-          (*clog-terminal-status-cache* nil)
-          (first t))
-      (unwind-protect
-           (progn
-             (setf (symbol-function 'clog-get)
-                   (lambda (xid)
-                     (cond ((/= xid 43) (funcall reader xid))
-                           (first (setf first nil) +clog-in-progress+)
-                           (t +clog-committed+))))
-             (rove:ok (eq :free (unique-xid-conflict-status +frozen-xid+ 43 44))))
-        (setf (symbol-function 'clog-get) reader))))
+    (dolist (*clog-terminal-status-cache* (list nil (make-clog-terminal-status-cache)))
+      (let ((reader (symbol-function 'clog-get))
+            (first t))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'clog-get)
+                     (lambda (xid)
+                       (cond ((/= xid 43) (funcall reader xid))
+                             (first (setf first nil) +clog-in-progress+)
+                             (t +clog-committed+))))
+               (rove:ok (eq :free (unique-xid-conflict-status +frozen-xid+ 43 44))))
+          (setf (symbol-function 'clog-get) reader)))))
 
 (rove:deftest heap-refill-advances-through-reusable-line-pointers
     (call-with-queued-clog-test
