@@ -86,6 +86,18 @@ and two permutation arrays, which ordinary runs do not own."
         (end (and order last (query-sort-item-key last (first order) 0))))
     (values path (and (typep start 'fixnum) start) (and (typep end 'fixnum) end))))
 
+(defun append-sort-spill-record (output pathname buffer used item)
+  "Batch complete frames in a private run, flushing before a large or textual record."
+  (let ((size (encode-query-sort-spill-item item buffer used)))
+    (cond (size (+ used size))
+          (t
+           (if (zerop used)
+               (write-text-sort-spill-item output pathname item)
+               (progn
+                 (write-compact-sort-spill-frame output pathname buffer 0 used)
+                 (write-query-sort-spill-item output pathname buffer item)))
+           0))))
+
 (defun write-query-sort-run (items order &optional (buffer (make-query-sort-spill-buffer)))
   "Write a stable sorted run and return its path and leading fixnum bounds."
   (let ((sorted (sb-sys:with-interrupts
@@ -102,13 +114,7 @@ and two permutation arrays, which ordinary runs do not own."
                    ;; together, flushing before a large or textual record.
                    (let ((used 0))
                      (dolist (item sorted)
-                       (let ((size (encode-query-sort-spill-item item buffer used)))
-                         (cond (size (incf used size))
-                               ((zerop used) (write-text-sort-spill-item output pathname item))
-                               (t
-                                (write-compact-sort-spill-frame output pathname buffer 0 used)
-                                (setf used 0)
-                                (write-query-sort-spill-item output pathname buffer item))))
+                       (setf used (append-sort-spill-record output pathname buffer used item))
                        (setf last-item item))
                      (when (plusp used)
                        (write-compact-sort-spill-frame output pathname buffer 0 used)))
@@ -541,7 +547,7 @@ and the 256-entry histogram in BUCKETS."
                   (sort-key keys reverse-p 32 '(0 8 16 24)))
                  ((simple-array (signed-byte 64) (*))
                   (sort-key keys reverse-p 64 '(0 8 16 24 32 40 48 56))))))
-        (order trailing descending-trailing-p)
+        (when trailing (order trailing descending-trailing-p))
         (order leading descending-leading-p)))
     input))
 
@@ -587,7 +593,7 @@ and the 256-entry histogram in BUCKETS."
   (leading (make-array 0 :element-type '(signed-byte 32)))
   (trailing (make-array 0 :element-type '(signed-byte 32)))
   (offsets (make-array 0 :element-type '(unsigned-byte 32)))
-  (key-bytes 4) (count 0) (used 0))
+  (key-bytes 4) (count 0) (used 0) pack-row unpack-row)
 
 (defconstant +compact-sort-run-fixed-bytes+
   (+ +query-sort-spill-buffer-size+ 1024 512))
@@ -686,7 +692,83 @@ and the 256-entry histogram in BUCKETS."
   (let ((start (aref (compact-sort-run-offsets run) index)))
     (values start (compact-sort-frame-end (compact-sort-run-frames run) start))))
 
-(defun read-compact-sort-run-item (run index)
+(defun make-integer-window-run (item order budget)
+  "Store decorated integer rows without a recursive frame per input.
+Window keys are already evaluated. Keep one or two radix columns and
+a flat array of row values, omitting only the shared trailing NULLs.
+The sequence is implicit in append order. Reject a layout change before
+advancing the count so ordinary sorting can resume with the same item."
+  (let* ((pair (query-sort-item-row item))
+         (row (and (consp pair) (cdr pair)))
+         (presence (query-sort-item-with-metadata-presence item))
+         (keys (length order)))
+    (unless (and (simple-vector-p row) (simple-vector-p (car pair))
+                 (= keys (length (car pair))) (null (query-sort-item-keys item))
+                 (null (query-sort-item-with-metadata-origins item))
+                 (or (null presence)
+                     (and (simple-vector-p presence) (= 1 (length presence))
+                          (typep (aref presence 0) 'fixnum))))
+      (return-from make-integer-window-run nil))
+    (let* ((width (length row))
+           (fields (1+ (or (position +null+ row :test-not #'eq :from-end t) -1)))
+           (stride (* 4 (+ keys fields)))
+           (capacity (floor (- budget +compact-sort-run-fixed-bytes+)
+                            (+ stride +compact-sort-run-permutation-entry-bytes+))))
+      (unless (and (plusp capacity)
+                   (loop for i below fields always (typep (aref row i) '(signed-byte 32))))
+        (return-from make-integer-window-run nil))
+      (let* ((values (make-array (* capacity fields) :element-type '(signed-byte 32)))
+             (first-key (make-array capacity :element-type '(signed-byte 32)))
+             (second-key (when (= keys 2) (make-array capacity :element-type '(signed-byte 32))))
+             (base 0)
+             (saved-presence (when presence (copy-seq presence))))
+        (labels ((pack (next index)
+                   (when (= index capacity) (return-from pack :full))
+                   (let* ((pair (query-sort-item-row next))
+                          (key (car pair))
+                          (data (cdr pair))
+                          (sequence (query-sort-item-sequence next))
+                          (offset (* index fields)))
+                     (unless (and (simple-vector-p key) (= keys (length key))
+                                  (simple-vector-p data) (= width (length data))
+                                  (null (query-sort-item-keys next))
+                                  (null (query-sort-item-with-metadata-origins next))
+                                  (equalp saved-presence (query-sort-item-with-metadata-presence next))
+                                  (or (zerop index) (= sequence (+ base index)))
+                                  (every (lambda (k) (typep k '(signed-byte 32))) key)
+                                  (loop for i from fields below width always (eq +null+ (aref data i))))
+                       (return-from pack :unsupported))
+                     (dotimes (i fields)
+                       (let ((value (aref data i)))
+                         (unless (typep value '(signed-byte 32)) (return-from pack :unsupported))
+                         (setf (aref values (+ offset i)) value)))
+                     (when (zerop index) (setf base sequence))
+                     (setf (aref first-key index) (aref key 0))
+                     (when second-key (setf (aref second-key index) (aref key 1)))
+                     :accepted))
+                 (unpack (index &optional envelope private-p)
+                   ;; Only the synchronous writer owns every field after a call.
+                   (let* ((item (or envelope (make-query-sort-item-with-metadata 0 nil nil nil nil)))
+                          (reuse (and private-p envelope))
+                          (pair (if reuse (query-sort-item-row item)
+                                    (cons (make-array keys) (make-array width :initial-element +null+))))
+                          (key (car pair))
+                          (data (cdr pair)))
+                     (setf (aref key 0) (aref first-key index))
+                     (when second-key (setf (aref key 1) (aref second-key index)))
+                     (dotimes (i fields)
+                       (setf (aref data i) (aref values (+ (* index fields) i))))
+                     (setf (query-sort-item-sequence item) (+ base index))
+                     (unless reuse
+                       (setf (query-sort-item-row item) pair
+                             (query-sort-item-with-metadata-presence item) (when saved-presence (copy-seq saved-presence))))
+                     item)))
+          (make-compact-sort-run :leading first-key :trailing second-key
+                                 :pack-row #'pack :unpack-row #'unpack))))))
+
+(defun read-compact-sort-run-item (run index &optional envelope)
+  (when (compact-sort-run-unpack-row run)
+    (return-from read-compact-sort-run-item (funcall (compact-sort-run-unpack-row run) index envelope)))
   (multiple-value-bind (start end) (compact-sort-run-frame-bounds run index)
     (decode-query-sort-spill-item (compact-sort-run-frames run) end nil start)))
 
@@ -713,14 +795,22 @@ and the 256-entry histogram in BUCKETS."
                (let ((metadata
                        (sb-sys:allow-with-interrupts
                          (let* ((indices (compact-sort-run-permutation run order))
-                                (leading (compact-sort-run-leading run)))
+                                (leading (compact-sort-run-leading run))
+                                (unpack (compact-sort-run-unpack-row run))
+                                (workspace (when unpack (query-sort-run-spill-workspace buffer)))
+                                (used 0) (envelope nil))
                            (with-query-temp-output (path output t #'register)
                              (loop for index across indices
                                    do (check-for-interrupts)
-                                      (multiple-value-bind (start end)
-                                          (compact-sort-run-frame-bounds run index)
-                                        (write-compact-sort-spill-frame
-                                         output path (compact-sort-run-frames run) start end)))
+                                      (if unpack
+                                          (setf envelope (funcall unpack index envelope t)
+                                                used (append-sort-spill-record output path workspace used envelope))
+                                          (multiple-value-bind (start end)
+                                              (compact-sort-run-frame-bounds run index)
+                                            (write-compact-sort-spill-frame
+                                             output path (compact-sort-run-frames run) start end))))
+                             (when (plusp used)
+                               (write-compact-sort-spill-frame output path workspace 0 used))
                              (list path (aref leading (aref indices 0))
                                    (aref leading (aref indices (1- (length indices))))))))))
                  (push metadata (query-sort-run-buffer-runs buffer))
@@ -742,6 +832,12 @@ and the 256-entry histogram in BUCKETS."
           (query-sort-run-buffer-compact-run buffer) nil)
     (when run (setf (query-sort-run-buffer-bytes buffer) 0))
     (when (and run (plusp (compact-sort-run-count run)))
+      (when (compact-sort-run-unpack-row run)
+        (dotimes (index (compact-sort-run-count run))
+          (check-for-interrupts)
+          (let ((item (read-compact-sort-run-item run index)))
+            (offer-query-sort-run-item buffer item (projected-sort-item-charge item))))
+        (return-from disable-compact-sort-run nil))
       (let ((frames (compact-sort-run-frames run)))
         (setf (compact-sort-run-leading run) nil
               (compact-sort-run-trailing run) nil
@@ -776,7 +872,45 @@ and the 256-entry histogram in BUCKETS."
           (query-sort-run-buffer-compact-run buffer) run)
     run))
 
+(defun offer-integer-window-item (buffer item bytes)
+  "Switch from the ordinary list when the prefix fills an eighth of work_mem.
+Reserve its actual charge during packing. Keep the usual spill file format
+for a full run and fall back without evaluating input expressions again."
+  (let* ((limit (query-sort-run-buffer-memory-limit buffer))
+         (used (query-sort-run-buffer-bytes buffer))
+         (run (query-sort-run-buffer-compact-run buffer)))
+    (flet ((append-item (current)
+             (let* ((count (compact-sort-run-count run))
+                    (status (funcall (compact-sort-run-pack-row run) current count)))
+               (when (eq status :accepted) (incf (compact-sort-run-count run)))
+               status)))
+      (unless run
+        (when (< used (floor limit 8)) (return-from offer-integer-window-item nil))
+        (let* ((prefix (query-sort-run-buffer-items buffer))
+               ;; REVERSE needs a temporary cons per item until the prefix is accepted.
+               (budget (- (min limit #x100000000 array-total-size-limit) used bytes (* 16 (length prefix)))))
+          (unless (and (plusp budget)
+                       (setf run (make-integer-window-run item (query-sort-run-buffer-order buffer) budget))
+                       (loop for old in (reverse prefix)
+                             do (check-for-interrupts)
+                             always (eq :accepted (append-item old))))
+            (setf (query-sort-run-buffer-compact-key-slots buffer) nil)
+            (return-from offer-integer-window-item nil)))
+        (setf (query-sort-run-buffer-items buffer) nil
+              (query-sort-run-buffer-compact-run buffer) run))
+      (let ((status (append-item item)))
+        (when (and (eq status :full) (>= used limit))
+          (flush-compact-sort-run buffer)
+          (setf status (append-item item)))
+        (when (eq status :accepted)
+          (incf (query-sort-run-buffer-bytes buffer) bytes)
+          (return-from offer-integer-window-item t)))))
+  (disable-compact-sort-run buffer)
+  nil)
+
 (defun offer-compact-sort-run-item (buffer item bytes)
+  (when (eq (query-sort-run-buffer-compact-key-slots buffer) :window)
+    (return-from offer-compact-sort-run-item (offer-integer-window-item buffer item bytes)))
   (let* ((slots (query-sort-run-buffer-compact-key-slots buffer))
          (limit (query-sort-run-buffer-memory-limit buffer))
          ;; Frame offsets and row indices use unsigned 32-bit arrays.
@@ -803,11 +937,13 @@ and the 256-entry histogram in BUCKETS."
 
 (defun make-compact-sort-run-reader (run order)
   (let ((indices (compact-sort-run-permutation run order))
+        (envelope nil)
         (position 0))
     (make-sql-iterator
      (lambda ()
        (when (< position (length indices))
-         (values (read-compact-sort-run-item run (aref indices (prog1 position (incf position)))) t))))))
+         (let ((index (aref indices (prog1 position (incf position)))))
+           (values (setf envelope (read-compact-sort-run-item run index envelope)) t)))))))
 
 (defun copy-sort-run-into-arena (items arena)
   ;; Batch allocations to avoid switching arenas for each item.
@@ -933,12 +1069,20 @@ the temporary-file scope for the lifetime of the result and must close the
 iterator. In-memory arena items are copied out before the arena is destroyed."
   (check-query-sort-collations order)
   (let* ((sequence 0)
+         (window-item nil)
          (single-order-key (and (null (cdr order)) (caar order)))
          ;; Both row layouts retain the projection through merge and spill.
          ;; Keep a separate vector only when the order includes computed keys.
          (projected-keys-p (projected-sort-keys-p order))
          (memory-limit (max 1 (or memory-limit (effective-query-work-memory-bytes))))
-         (buffer (make-query-sort-run-buffer :order order :memory-limit memory-limit))
+         (buffer (make-query-sort-run-buffer
+                  :order order :memory-limit memory-limit
+                  :compact-key-slots
+                  (when (and (eq reuse-envelope-p :window)
+                             (not (or limit arena projected-only-p *datum-origin-capture*))
+                             projected-keys-p (<= 1 (length order) 2)
+                             (loop for entry in order for i from 1 always (eql i (second (car entry)))))
+                    :window)))
          (item-size-bound (and (cdr scratch) (top-n-key-cutoff-item-size-bound (cdr scratch))))
          (retain (if projected-only-p #'projected-top-n-item #'top-n-spill-item))
          (top-n (when limit
@@ -973,12 +1117,22 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                          (loop for item across heap
                                do (offer-query-sort-run-item buffer (funcall retain item)
                                                              (select-top-n-item-bytes item) arena)))))
-                   (let ((item (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row))))
+                   (let ((item (if window-item
+                                   (progn
+                                     (setf (query-sort-item-sequence window-item) sequence
+                                           (query-sort-item-row window-item) row
+                                           (query-sort-item-with-metadata-presence window-item) *query-row-presence*)
+                                     (incf sequence)
+                                     window-item)
+                                   (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row)))))
                      (offer-query-sort-run-item
                       buffer item (if (and (not arena) (null limit))
                                       (projected-sort-item-charge item)
                                       (query-spill-record-size item))
-                      arena)))
+                      arena)
+                     ;; A packed run copied the fields. Fallback retained ITEM.
+                     (when (eq reuse-envelope-p :window)
+                       (setf window-item (and (query-sort-run-buffer-compact-run buffer) item)))))
                nil))
       (unwind-protect
            (progn

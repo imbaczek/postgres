@@ -381,10 +381,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced spill bytes 10.59% and CPU 3.77%. [Buffered prefix transitions](BENCHMARKING-joins.md#buffered-window-prefix-transitions)
   saved 8.13% CPU and 13.45% allocation on mixed at 64 kB.
   [Reusing sort envelopes](BENCHMARKING-joins.md#reusing-external-sort-envelopes)
-  reduced allocation 6.49% across all six queries. None of the 18 spill
-  pairs met 3× CPU. Mixed collected in all three trials and took 3.92×
-  C CPU excluding GC. Reduce the data retained for sorting and replay
-  while preserving early termination, resume and cleanup.
+  reduced allocation 6.49% across all six queries.
+  [Packed integer runs](BENCHMARKING-joins.md#packed-integer-window-runs)
+  reduced CPU 12–26% across five cases and improved all 40 paired blocks.
+  The final 64 kB comparison passed 3/18 CPU pairs and 18/18 RSS pairs.
+  Only bigint lag met the 3× median CPU target. The remaining cases
+  include variable-width rows and the final output sort.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

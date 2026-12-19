@@ -923,6 +923,39 @@
              (rove:ok (= (aref buckets 7) 65536)))
         (setf (symbol-function 'check-for-interrupts) original))))
 
+(rove:deftest packed-window-runs-preserve-ties-and-late-fallback
+    (dolist (size '(81 1000 4000))
+      (let* ((*query-temp-directory* (uiop:temporary-directory))
+             (*query-temp-quota* (make-query-temp-quota (if (> size 1000) 4194304 0)))
+             (buffer (make-query-sort-run-buffer
+                      :order '(((:sort-output 1) . t) ((:sort-output 2)))
+                      :memory-limit 65536 :compact-key-slots :window))
+             (reader nil))
+        (with-query-temp-files ()
+                               (unwind-protect
+                                    (flet ((row (i)
+                                             (cons (vector (- (mod i 3) 1) (mod i 2))
+                                                   (vector i (if (and (= size 81) (= i 80)) (ash 1 40) (- i)) +null+))))
+                                      (dotimes (i size)
+                                        (let ((item (make-query-sort-item-with-metadata i nil (row i) nil #(77))))
+                                          (offer-query-sort-run-item buffer item (projected-sort-item-charge item)))
+                                        (when (= i 79) (rove:ok (query-sort-run-buffer-compact-run buffer))))
+                                      (rove:ok (eq (= size 81) (null (query-sort-run-buffer-compact-run buffer))))
+                                      (rove:ok (eq (> size 1000) (not (null (query-sort-run-buffer-runs buffer)))))
+                                      (setf reader (finish-query-sort-run-buffer buffer))
+                                      (let ((actual (loop for item = (sql-iterator-next reader)
+                                                          while item collect (list (query-sort-item-sequence item)
+                                                                                   (query-sort-item-row item)
+                                                                                   (query-sort-item-with-metadata-presence item)))))
+                                        (rove:ok (equalp actual
+                                                         (loop for k downfrom 2 to 0 append
+                                                                                     (loop for v below 2 append
+                                                                                                         (loop for i from k below size by 3
+                                                                                                               when (= v (mod i 2)) collect (list i (row i) #(77)))))))))
+                                 (close-sql-iterator reader)
+                                 (close-query-sort-run-buffer buffer)))
+        (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*))))))
+
 (rove:deftest compact-ordered-run-hands-off-without-a-temp-file
     (dolist (fallback-p '(nil t))
       (let ((*query-temp-directory* (uiop:temporary-directory))

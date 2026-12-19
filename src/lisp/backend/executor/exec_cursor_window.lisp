@@ -736,7 +736,7 @@ starts from the next output row. Nullness cache indexes stay absolute."
          decorated
          (loop for entry in order for position from 1
                collect (cons (list :sort-output position) (cdr entry)))
-         :resident-items-consumer resident-items-consumer)
+         :resident-items-consumer resident-items-consumer :window-p (null resident-items-consumer))
         decorated)))
 
 (defun make-window-group-reader (store)

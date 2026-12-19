@@ -3417,6 +3417,47 @@ at 2×. Peaks were 160,904 and 20,192 KiB respectively. The mixed query
 collected in all three trials, with median CPU 6.86× including GC and
 3.92× excluding GC. These diagnostics leave Suite v1 unchanged.
 
+## Packed integer window runs
+
+The mixed window charged 264 bytes per decorated row and required four
+initial runs at 64 kB. Following the separate tuple and sort workspace
+accounting in [tuplesort.c](../backend/utils/sort/tuplesort.c), reserve
+space for the ordinary prefix, radix permutation, histogram and spill
+workspace. Store one or two integer keys and the non-padding fields in
+signed 32-bit arrays when the observed values fit. The reader rebuilds
+private rows. Only the synchronous spill writer can reuse their fields.
+Keep the resident list when a window requests two read positions.
+Late fallback may temporarily hold packed and reconstructed rows together.
+
+`pg-update-stages.MBL2yu/writerab.log` alternates the sort entry point
+from `1fcfc93ea7b` and the packed version on CPU 9 with the shared writer.
+Each of eight pairs per case runs ten queries per side and checks the
+1,000 ordered rows against C. The last column uses three fresh server
+pairs per case in `verified.log`.
+
+| 64 kB case | Median paired CPU change | Allocated bytes change | Median CPU vs C |
+|---|---:|---:|---:|
+| bigint lag | −26.47% | −9.44% | 2.70× |
+| smallint lead | −11.88% | −3.03% | 3.87× |
+| nullable lead | −23.08% | −7.25% | 3.53× |
+| frame | −18.38% | −5.77% | 3.87× |
+| mixed | −14.36% | −5.91% | 3.06× |
+| varchar(127) control | −1.91% | +0.02% | 3.43× |
+
+All 40 integer pairs improved CPU and allocation. The varchar control
+split 4/8 on CPU. At 4 MB the six cases measured −0.42% median CPU and
+−0.01% allocation across 48 pairs (`resident.log`). With 4,000 rows,
+the first writer increased allocation 6.7–7.8% on lag, lead and mixed.
+Sharing the block encoder and reusing private rows brought the median
+to −9.15% allocation and −1.77% CPU over 24 pairs (`fullrun.log`).
+
+The final comparison passed 3/18 CPU pairs at 3× and 18/18 RSS growth
+pairs at 2×. Absolute peaks were 161,188 KiB Lisp and 20,576 KiB C.
+Before the writer change, `warm.log` passed 7/18 CPU and 18/18 RSS.
+The first run (`pairs.log`) passed 5/18 CPU and 12/18 RSS. Its first
+server already had a 332,724 KiB peak before measurement, well above
+202,144 KiB ready RSS. All three reports are supplemental to Suite v1.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

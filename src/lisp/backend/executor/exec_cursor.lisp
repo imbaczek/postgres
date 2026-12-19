@@ -2919,7 +2919,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
      (lambda () (close-sql-iterator winners)))))
 
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch source raw-projection-p
-                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node)
+                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node window-p)
   "Prepare the sort on the first pull and return one sorted row per call.
 SOURCE can replace INPUT for a blocking sort. It calls the sort consumer
 synchronously for each row and owns its scan resources.
@@ -2971,7 +2971,7 @@ owner, the iterator creates one and closes it after the reader and input."
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator))
-                                             (not (or distinct-node sorted-item-consumer)) source)))
+                                             (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source)))
                    (setf reader sorted)
                    (when (and items resident-items-consumer (eq method :in-memory))
                      (funcall resident-items-consumer items))
