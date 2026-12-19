@@ -123,7 +123,11 @@ paired checks for workloads outside the scored groups.
   pairs. Eight of 15 bounded CPU medians still exceed 3×.
   [Sharing scan path inputs](BENCHMARKING-diagnostics.md#p03-scan-path-inputs)
   reduced allocation in all 84 short-query pairs with little change in
-  end-to-end CPU. Profile parsing and execution separately on the short probes.
+  end-to-end CPU. [Physical portal roots](BENCHMARKING-diagnostics.md#p03-portal-root-planning)
+  reduced CPU 4.42% and 2.86% at LIMIT 10 and 100 across five selectivities.
+  The supplemental comparison passed 88/135 CPU and 135/135 RSS growth
+  pairs, with 11/15 bounded CPU medians above 3×. Separate parsing,
+  analysis and scan startup costs on short probes.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

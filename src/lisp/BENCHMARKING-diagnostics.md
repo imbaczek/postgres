@@ -1224,6 +1224,57 @@ short-query allocation savings. After measurement the fallback lookup
 for callers without an index list moved inside the local column check
 to avoid catalog reads for other join inputs. Suite v1 is unchanged.
 
+## P03 portal root planning
+
+The short-query profile at `d85c76e2481`
+(`../pg-ha-artifacts/pg-range-cost.9ehCBK/jygprof.log`) attributed 554/1,513 samples
+to portal initialization including callees. Only one was in the
+initializer itself. An indexed portal built the logical tree, the
+winning physical tree, a second copy of that tree and a sequential
+alternative. Like [PostgreSQL's planner](../backend/optimizer/plan/planner.c)
+calling `create_plan` on the winning path, ordinary SELECT portals now
+build only the physical root and skip per-node metadata. Admission can
+still replace stale index paths and restore ordering. Planning children
+for rebasing, set operations, inspection, instrumentation and EXPLAIN
+still builds the full plans.
+
+The local archive `../pg-ha-artifacts/pg-portal-root.v8CABV` contains
+the scripts and raw logs. In `jzmatrix.log`, the same server alternated
+the full planner and the portal change across all 15 bounded cases.
+Each case used a warmup pair and three ABBA blocks, checking every
+answer. Changes are medians of paired relative differences across
+five selectivities per limit.
+
+| LIMIT | Queries per batch | CPU change | Faster pairs | Allocation change | Lower allocation |
+|---|---:|---:|---:|---:|---:|
+| 10 | 160 | −4.42% | 21/30 | −5.39% | 30/30 |
+| 100 | 160 | −2.86% | 21/30 | −5.53% | 30/30 |
+| 10,000 | 12 | −0.38% | 16/30 | −0.83% | 19/30 |
+
+Across 90 pairs, CPU fell 1.72% and allocation fell 5.38%. In the
+initial three probes (`jzab.log`, five ABBA blocks), CPU changed by
+−3.73%, −3.37% and −0.26% and allocation fell across all 30 pairs.
+The 16,384-row controls (`jzhold.log`, four BAAB blocks of 640 queries
+per trial) changed CPU by −3.93% for smallint, −2.77% for bigint,
++1.82% for dense predicates and −4.79% for nullable input. Allocation
+fell 4.90–5.04% across those medians, with 31/32 pairs lower.
+
+The [supplemental C comparison](range-reference-portal.csv) passed
+88/135 CPU pairs at 3×, down from 105, with 20/45 complete phases
+and 31/45 passing medians. Sequential, equality and bounded scans
+passed 39, 35 and 14 of 45 pairs. Only 4/15 bounded medians passed.
+Since the [previous comparison](range-reference-drain.csv), median
+bounded Lisp CPU rose from 0.392 to 0.420 ms while C fell from 0.140
+to 0.089 ms. The same-server comparison above isolates the portal
+change. RSS growth passed 135/135 pairs at 3×. At 2×, 34 CPU and
+90 RSS growth pairs passed. Absolute peaks were 389,040 KiB Lisp and
+111,752 KiB C. Suite v1 is unchanged.
+
+The initial HAVING/LATERAL and index regression fixtures failed their
+server ownership checks. Both passed on separate ports. The first
+nested Rove fixture passed NIL as its relation list and failed the
+physical scan check. Passing the planned relations fixed the fixture.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

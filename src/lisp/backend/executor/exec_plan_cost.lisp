@@ -706,7 +706,7 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   ;; Registration IDs identify relations across local child handles; metadata
   ;; remains tied to each physical node for independent instrumentation.
   (setf registered (append registered (query-cte-relations prepared))
-        logical (wrap-query-cte-plan logical prepared)
+        logical (when logical (wrap-query-cte-plan logical prepared))
         physical (wrap-query-cte-plan physical prepared))
   (setf registered
         (mapcar (lambda (relation)
@@ -717,6 +717,9 @@ input cost. Nodes with unmodeled work do not publish a total cost."
   (setf (getf prepared :relations) registered)
   (let ((plan (%make-query-plan :logical logical :physical physical
                                 :alternatives alternatives :prepared prepared)))
+    ;; Only an uninstrumented portal root omits its logical tree.
+    ;; Admission still consults the map when it downgrades an index scan.
+    (unless logical (return-from finish-query-plan plan))
     (dolist (node (collect-query-plan-nodes physical))
       (let ((metadata (make-plan-node-metadata)))
         (when (member (first node) '(:seq-scan :index-scan) :test #'eq)

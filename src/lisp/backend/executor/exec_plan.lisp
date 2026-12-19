@@ -170,8 +170,8 @@ physical two-way nested loop can apply a supported integer equality at the join.
                                              (select-scan-path-row-estimate table path))))))))))
     (nreverse paths)))
 
-(defun select-plan-path-candidates (prepared &optional outer-relations)
-  "Cost scan paths and retain a SeqScan-only fallback alternative."
+(defun select-plan-path-candidates (prepared &key outer-relations physical-only-p)
+  "Cost scan paths and retain a sequential fallback for plan inspection."
   (when *cte-pull-planning-p*
     (return-from select-plan-path-candidates
       (values (loop repeat (length (getf prepared :relations))
@@ -191,13 +191,13 @@ physical two-way nested loop can apply a supported integer equality at the join.
               (list (with-write-lock
                       (choose-select-scan-path table prepared :outer-relations outer-relations))))
              (t (choose-source-order-select-paths prepared))))
-         (seq-paths (loop repeat (length relations)
-                          collect (make-select-scan-path :kind :seq-scan)))
          (alternatives
-           (if (some (lambda (path)
-                       (eq (select-scan-path-kind path) :index-scan)) selected)
-               (list selected seq-paths)
-               (list seq-paths))))
+           (unless physical-only-p
+             (let ((seq-paths (loop repeat (length relations)
+                                    collect (make-select-scan-path :kind :seq-scan))))
+               (if (some (lambda (path) (eq (select-scan-path-kind path) :index-scan)) selected)
+                   (list selected seq-paths)
+                   (list seq-paths))))))
     (values selected alternatives)))
 
 (defun select-scan-plan-form (relation-index relation path physical-p)

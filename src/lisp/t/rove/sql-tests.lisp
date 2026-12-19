@@ -2408,6 +2408,43 @@
                                           (format-query-plan-json plan relations t nil 0.0d0)))))))
         (reset-backend-transaction *backend*))))
 
+(rove:deftest ordinary-portal-builds-only-the-executable-root
+    (flet ((portal-plan ()
+             (prepare-select-result (first (parse-statements "select count(*)")))))
+      (let* ((plan (portal-plan))
+             (full (plan-select-query (first (parse-statements "select count(*)"))))
+             (rows nil))
+        (rove:ok (equalp (query-plan-physical plan) (query-plan-physical full)))
+        (rove:ok (query-plan-logical full))
+        (rove:ok (query-plan-alternatives full))
+        (rove:ok (null (query-plan-logical plan)))
+        (rove:ok (null (query-plan-alternatives plan)))
+        (rove:ok (zerop (hash-table-count (query-plan-metadata plan))))
+        (map-query-plan-rows plan nil (lambda (row) (push (aref (car row) 0) rows)))
+        (rove:ok (equal rows '(1))))
+      (let* ((ast (first (parse-statements "select s.x from (select 7 as x) s")))
+             (plan (prepare-select-result ast))
+             (relations (getf (query-plan-prepared plan) :relations))
+             (source (first relations))
+             (rows nil))
+        (rove:ok (null (query-plan-logical plan)))
+        (rove:ok (getf source :subquery-logical))
+        (rove:ok (getf source :subquery-physical))
+        (map-query-plan-rows plan relations (lambda (row) (push (aref (car row) 0) rows)))
+        (rove:ok (equal rows '(7))))
+      (dolist (mode '(:rows :estimates))
+        (let* ((*query-plan-instrumentation-p* (and (eq mode :rows) :rows))
+               (*explain-estimates-p* (eq mode :estimates))
+               (plan (portal-plan))
+               (root (query-plan-physical plan)))
+          (rove:ok (query-plan-logical plan))
+          (rove:ok (gethash root (query-plan-metadata plan)))
+          (if *explain-estimates-p*
+              (rove:ok (plan-node-metadata-estimated-rows (gethash root (query-plan-metadata plan))))
+              (progn
+                (map-query-plan-rows plan nil (lambda (row) (declare (ignore row))))
+                (rove:ok (= 1 (plan-node-metadata-actual-rows (gethash root (query-plan-metadata plan)))))))))))
+
 (rove:deftest test-query-plan-ir-and-count-aggregate
     (let* ((ast (first (parse-statements
                         "select category, count(*) as n from events group by category order by n desc limit 2")))

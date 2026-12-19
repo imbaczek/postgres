@@ -319,10 +319,16 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          '(:ctes :set-operation :sublinks :set-functions :windows)))
         body))))
 
-(defun plan-prepared-select (prepared &optional outer-relations &aux (*planner-relation-sizes* nil))
+(defun plan-prepared-select (prepared &key outer-relations portal-root-p
+                             &aux (*planner-relation-sizes* nil)
+                               (physical-only-p (and portal-root-p (not *query-plan-instrumentation-p*)
+                                                     (not *explain-estimates-p*))))
   "Build child plans without the catalog lock, then flatten their registration.
 OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
-The resulting scan range retains only the estimated probe count."
+The resulting scan range retains only the estimated probe count.
+An ordinary portal executes only the winning physical tree. Child plans
+still need their logical trees for rebasing into the parent. Set operations
+use the full union planner to combine the arms."
   ;; A false or null gate suppresses input; retain it above grouping when it
   ;; came from HAVING.  An all-true HAVING becomes a canonical true qual.
   (when (getf prepared :has-having)
@@ -358,13 +364,14 @@ The resulting scan range retains only the estimated probe count."
              (pull-up-body (or body (plain-derived-sum-body relation)))
              (pulled (and pull-up-body (pull-up-inline-set-sum prepared relation pull-up-body))))
         (when pulled
-          (return-from plan-prepared-select (plan-prepared-select pulled)))
+          (return-from plan-prepared-select (plan-prepared-select pulled :portal-root-p portal-root-p)))
         (when (and body
                    (notany (lambda (key) (getf body key)) '(:order :aggregate-p :distinct :has-having))
                    (inline-set-output-unused-p prepared))
           (prune-inline-set-output body))
         (setf (getf relation :subquery-plan)
               (plan-prepared-select (or body (getf relation :subquery-prepared))
+                                    :outer-relations
                                     ;; Earlier joins, filters or early stops can change the probe count.
                                     (when (and (getf relation :lateral-dependent)
                                                (eq relation (second (getf prepared :relations)))
@@ -372,7 +379,7 @@ The resulting scan range retains only the estimated probe count."
                                                (null (getf prepared :limit)))
                                       (getf prepared :relations)))))))
   (multiple-value-bind (selected-paths alternatives)
-      (select-plan-path-candidates prepared outer-relations)
+      (select-plan-path-candidates prepared :outer-relations outer-relations :physical-only-p physical-only-p)
     (setf (getf prepared :relations)
           (loop for relation in (getf prepared :relations)
                 for path in selected-paths for relation-index from 0
@@ -385,7 +392,7 @@ The resulting scan range retains only the estimated probe count."
                             (setf (getf copy :join-order-base) t))
                           copy)))
     (let* ((registered (flatten-select-subplans prepared))
-           (logical (build-select-plan-tree prepared nil selected-paths))
+           (logical (unless physical-only-p (build-select-plan-tree prepared nil selected-paths)))
            (physical (build-select-plan-tree prepared t selected-paths))
            (alternative-plans (mapcar (lambda (paths) (build-select-plan-tree prepared t paths))
                                       alternatives)))
