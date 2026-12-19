@@ -128,11 +128,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Apply inverse transitions and estimate total cost for
   [moving integer AVG](BENCHMARKING-joins.md#moving-integer-averages)
   alongside COUNT and integer SUM.
-- [ ] Reduce moving-frame CPU across integer widths. After the
-  [resident reader changes](BENCHMARKING-joins.md#resident-window-partition-readers),
-  AVG medians still cost 3.18–3.33× C despite lower CPU in 43 of 50
-  paired Lisp comparisons across the five moving cases. Keep the
-  existing spill and resident controls.
+- [ ] Reduce moving-frame CPU across integer widths. After
+  [preparing aggregate inputs](BENCHMARKING-joins.md#moving-aggregate-inputs),
+  mixed AVG reached 2.87× C but int4 and int8 AVG medians still cost
+  3.20–3.24× C. Keep the existing spill and resident controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

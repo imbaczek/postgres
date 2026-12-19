@@ -2505,6 +2505,44 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Moving aggregate inputs
+
+Like [C WindowAgg](../backend/executor/nodeWindowAgg.c),
+the [window executor](backend/executor/exec_cursor_window.lisp) prepares
+the argument and FILTER for reuse on both frame boundaries. Rejected rows
+skip argument evaluation. Integer comparisons use the existing row predicate
+and other filters retain ordinary expression evaluation.
+
+The local archive `../pg-ha-artifacts/pg-frame-inputs.RSFnqc` compares
+the compiled change with the functions from `97f40e54ca1`. Five ABBA rounds
+on CPU 6 measured median CPU and elapsed ms and decimal MB per query.
+Median GC CPU was zero for both paths. All rows matched C.
+
+| Case | CPU before / after | Wall before / after | Allocation before / after | Faster pairs | Fresh CPU median vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int2 | 1.69 / 1.75 | 4.95 / 5.10 | 1.21 / 1.21 | 4/10 | 2.903× |
+| int4 | 1.72 / 1.71 | 5.05 / 5.05 | 1.21 / 1.21 | 5/10 | 3.202× |
+| int8 | 1.73 / 1.66 | 5.07 / 5.00 | 1.21 / 1.21 | 10/10 | 3.240× |
+| Mixed | 2.48 / 2.07 | 6.10 / 5.71 | 1.29 / 1.31 | 9/10 | 2.870× |
+| SUM and COUNT | 1.40 / 1.45 | 4.95 / 4.97 | 0.85 / 0.84 | 4/10 | 3.021× |
+
+The mixed query improved 16.7%, consistent with 16.4% in the initial
+REPL trial. Unfiltered int2 and SUM with COUNT were slower in the compiled
+comparison and faster in the trial. The ten [replay controls](#compact-replay-for-window-aggregates)
+matched C. Their CPU medians varied from 3.63% faster to 3.73% slower.
+Those frames do not exercise inverse transitions.
+
+Three fresh pairs of servers on CPU 9 passed 4/15 CPU comparisons at 3×
+and 15/15 RSS growth comparisons at 2×. Maximum growth was 0.156× C.
+Absolute peaks were 159,236 KiB Lisp and 17,652 KiB C. These diagnostics
+are separate from Suite v1.
+
+After measurement, the input reader vectors were named explicitly and
+their construction was tightened to match the simple-vector declarations.
+The archive includes both patches. Verification covered 2,409 Rove tests,
+1,177 legacy checks, strict compilation, 331 window cases, 1,680 C
+comparisons for defaults, constraints and aggregates, and sort arena recovery.
+
 ## Resident window partition readers
 
 The [WindowAgg executor](backend/executor/exec_cursor_window.lisp) can

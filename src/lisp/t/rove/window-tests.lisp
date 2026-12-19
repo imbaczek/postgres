@@ -34,6 +34,23 @@
       (rove:ok (not (admitted '(:func "nextval" nil :type :int8))))
       (rove:ok (not (admitted '(:col 1 :type :int4) '(:func "random" nil :type :float8))))))
 
+(rove:deftest moving-aggregate-input-preserves-filter-and-null-semantics
+    (let* ((comparison '(:binop ">" (:col 1 :type :int4) (:const 0 :type :int4) :type :bool))
+           (column (bind-moving-aggregate-input
+                    (list :kind :avg :input '(:col 2 :type :int4) :aggregate-filter comparison)))
+           (star (bind-moving-aggregate-input
+                  '(:kind :count :aggregate-filter (:col 1 :type :bool))))
+           (constant (bind-moving-aggregate-input '(:kind :count-expr :input (:const nil :type :bool)))))
+      ;; A rejected row never needs the second column.
+      (rove:ok (eq +null+ (funcall column (vector +null+))))
+      (rove:ok (eq +null+ (funcall column #(0))))
+      (rove:ok (= 9 (funcall column #(1 9))))
+      (rove:ok (eq +null+ (funcall column (vector 1 +null+))))
+      (rove:ok (eq t (funcall star #(t))))
+      (rove:ok (eq +null+ (funcall star #(nil))))
+      (rove:ok (eq +null+ (funcall star (vector +null+))))
+      (rove:ok (null (funcall constant #())))))
+
 (rove:deftest moving-window-small-integer-sum-checks-each-input
     (flet ((transition (start type direction &rest input)
              (let* ((totals (vector start))
@@ -45,7 +62,7 @@
                (unwind-protect
                     (progn
                       (adjust-integer-window-frame reader (length input)
-                                                   #((:col 1 :type :int4))
+                                                   (vector (bind-moving-aggregate-input '(:kind :sum :input (:col 1 :type :int4))))
                                                    (vector type) (vector 1) totals direction)
                       (aref totals 0))
                  (close-sql-iterator reader)))))

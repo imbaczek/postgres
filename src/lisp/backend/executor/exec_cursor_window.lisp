@@ -107,17 +107,28 @@ values-only reader also rules out expressions that need source presence."
           ((minusp direction) (sql-wrap-signed-int64 updated))
           (t (ereport "22003" "bigint out of range")))))
 
-(defun adjust-integer-window-frame (reader rows inputs accumulator-types counts totals direction &optional filters)
+(defun bind-moving-aggregate-input (descriptor)
+  "Prepare a replayable input for both entering and leaving rows.
+Like advance_windowaggregate, reject a filtered row before reading the
+argument. COUNT(*) supplies a non-null value without reading a column."
+  (let* ((input (getf descriptor :input))
+         (read-value (if input (make-simple-routine-expression-evaluator input :row)
+                         (constantly t)))
+         (filter (getf descriptor :aggregate-filter))
+         (test (and filter (or (bind-integer-row-comparison filter)
+                               (lambda (row) (aggregate-filter-passes-p filter row))))))
+    (if test
+        (lambda (row) (if (funcall test row) (funcall read-value row) +null+))
+        read-value)))
+
+(defun adjust-integer-window-frame (reader rows input-readers accumulator-types counts totals direction)
   "Add or remove rows according to each integer transition's arithmetic."
+  (declare (type simple-vector input-readers accumulator-types counts totals))
   (dotimes (index rows)
     (multiple-value-bind (item present) (sql-iterator-next reader)
       (unless present (error "Window frame exceeded its partition"))
-      (loop for input across inputs for accumulator-type across accumulator-types for slot from 0
-            for filter = (and filters (aref filters slot))
-            for environment = (cdr item)
-            for value = (cond ((not (aggregate-filter-passes-p filter environment)) +null+)
-                              (input (eval-expr input environment))
-                              (t t))
+      (loop for read-value across input-readers for accumulator-type across accumulator-types for slot from 0
+            for value = (funcall read-value (cdr item))
             unless (eq value +null+)
               do (incf (aref counts slot) direction)
                  (when accumulator-type
@@ -131,17 +142,15 @@ The caller consumes the borrowed result vector before advancing either reader."
       (make-window-partition-reader store :bookmark-p t)
     (multiple-value-bind (leaving leave-position)
         (make-window-partition-reader store :bookmark-p t)
-      (let* ((inputs (map 'vector (lambda (item) (getf item :input)) aggregates))
-             (filters (when (some (lambda (item) (getf item :aggregate-filter)) aggregates)
-                        (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
-             (accumulator-types (map 'vector (lambda (item)
-                                               ;; AVG returns numeric even with a checked int8 accumulator.
-                                               (case (getf item :kind)
-                                                 (:sum (getf item :type))
-                                                 (:avg (if (eq (expr-type (getf item :input)) :int8)
-                                                           :numeric :int8))))
+      (let* ((input-readers (map 'simple-vector #'bind-moving-aggregate-input aggregates))
+             (accumulator-types (map 'simple-vector (lambda (item)
+                                                      ;; AVG returns numeric even with a checked int8 accumulator.
+                                                      (case (getf item :kind)
+                                                        (:sum (getf item :type))
+                                                        (:avg (if (eq (expr-type (getf item :input)) :int8)
+                                                                  :numeric :int8))))
                                      aggregates))
-             (averages (map 'vector (lambda (item) (eq (getf item :kind) :avg)) aggregates))
+             (averages (map 'simple-vector (lambda (item) (eq (getf item :kind) :avg)) aggregates))
              (counts (make-array (length aggregates) :initial-element 0))
              (totals (make-array (length aggregates) :initial-element 0))
              (results (make-array (length aggregates)))
@@ -156,10 +165,10 @@ The caller consumes the borrowed result vector before advancing either reader."
                    (funcall leave-position head-bookmark)
                    (setf next new-head))
                   ((> new-head head)
-                   (adjust-integer-window-frame leaving (- new-head head) inputs accumulator-types counts totals -1 filters)))
+                   (adjust-integer-window-frame leaving (- new-head head) input-readers accumulator-types counts totals -1)))
             (setf head new-head)
             (when (> tail next)
-              (adjust-integer-window-frame entering (- tail next) inputs accumulator-types counts totals 1 filters)
+              (adjust-integer-window-frame entering (- tail next) input-readers accumulator-types counts totals 1)
               (setf next tail))
             (loop for average-p across averages for slot from 0
                   for count across counts for total across totals for accumulator-type across accumulator-types
