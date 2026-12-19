@@ -860,6 +860,52 @@ All 135 RSS growth pairs passed 3×. At 2×, three CPU pairs and 75 RSS
 growth pairs passed. Peak RSS reached 384,172 KiB Lisp and 99,248 KiB
 C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
 
+## P03 terminal top-N projections
+
+[PostgreSQL's bounded heap](../backend/utils/sort/tuplesort.c) discards
+rows outside the bound. The Lisp collector also discards the source
+environment and presence metadata for retained rows when the caller
+needs just the terminal projection. It computes all sort keys first,
+including columns absent from the output. Ties still use the input
+sequence. Deferred projections and origin capture keep full rows.
+
+For the 50% sequential range with LIMIT 10,000, the last measured
+item charge fell from 575 to 313 bytes. The 4 MiB budget now holds
+the bounded heap throughout. Previously the collector switched to
+external runs and sorted the rest of the input. The regression test
+also forces a spill and checks both disjoint runs and a merge with
+duplicate hidden keys.
+
+The local archive `../pg-ha-artifacts/pg-range-sort.Cfldl3` includes
+method traces and three ABBA blocks on CPU 6 in `jrgab.log`. Both sides
+used the same server and checked every ordered ID. The control disabled
+projected storage for bounded sorts. At 50% selectivity, 35/36 pairs
+used less CPU and all 36 allocated less.
+
+| Path | LIMIT | Control CPU ms | New CPU ms | Paired CPU change | Paired allocation change |
+|---|---:|---:|---:|---:|---:|
+| Sequential | 10 | 190.51 | 165.91 | −14.75% | −27.53% |
+| Sequential | 100 | 196.99 | 163.97 | −13.72% | −27.49% |
+| Sequential | 10,000 | 283.12 | 174.73 | −36.43% | −48.40% |
+| Tenant equality | 10 | 162.14 | 137.52 | −18.52% | −24.96% |
+| Tenant equality | 100 | 171.74 | 149.48 | −12.39% | −24.87% |
+| Tenant equality | 10,000 | 237.83 | 137.54 | −41.47% | −45.19% |
+
+At 0.01% with LIMIT 10, paired CPU moved −0.03% for sequential
+and +2.27% for tenant equality. Four ABBA blocks on the 16,384-row
+controls moved −3.86% for smallint, +2.86% for bigint, −2.91% for
+a dense leading predicate and +0.32% for nullable input. These
+controls have few qualifying rows. Their allocation fell 0.22–1.72%.
+
+The [fresh C comparison](range-reference-top-n.csv) passed 78/135 CPU
+pairs, 16/45 complete phases and 26/45 medians at 3×. Sequential and
+tenant equality scans passed 39 and 31 of 45 CPU pairs respectively.
+At 50% with LIMIT 10,000 their median ratios were 1.91× and 1.88×.
+The bounded index control skips sorting and passed 8/45 at a median
+of 4.36× across its phases. All 135 RSS growth pairs passed 3×. At
+2×, CPU passed 13 pairs and RSS growth passed 45. Absolute peak RSS
+reached 394,964 KiB Lisp and 99,864 KiB C. Suite v1 is unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

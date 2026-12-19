@@ -954,6 +954,31 @@
                         (pg-error (condition) (pg-error-sqlstate condition))))))
   (rove:ok (eq :select (getf (first (parse-statements "SELECT 1")) :type))))
 
+(rove:deftest projected-top-n-retains-hidden-keys-across-spill
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (rows (list (cons #(4) #(3)) (cons #(5) #(1)) (cons #(6) #(1))
+                      (cons #(7) #(1)) (cons #(8) #(0)))))
+      (dolist (memory '(1 100000))
+        (dolist (hidden '(nil t))
+          (with-query-temp-files ()
+                                 (let* ((order (if hidden '(((:col 1 :type :int4))) '(((:sort-output 1 :type :int4) . t))))
+                                        (metadata (make-plan-node-metadata))
+                                        (sorted (make-select-sort-iterator
+                                                 (make-rove-row-iterator rows) order :limit 3 :memory-limit memory
+                                                 :projected-only-p t :metadata metadata))
+                                        (result nil))
+                                   (unwind-protect
+                                        (map-sql-iterator sorted
+                                                          (lambda (row)
+                                                            (rove:ok (null (cdr row)))
+                                                            (push (aref (car row) 0) result)))
+                                     (close-sql-iterator sorted))
+                                   (rove:ok (equal (nreverse result) (if hidden '(8 5 6) '(8 7 6))))
+                                   (rove:ok (member (cond ((> memory 1) :top-n-heap)
+                                                          (hidden :external-merge)
+                                                          (t :external-runs))
+                                                    (plan-node-metadata-sort-methods metadata)))))))))
+
 (rove:deftest top-n-spill-charge-matches-serialized-item-estimate
     (dolist (sequence '(0 256 65536))
       (dolist (row (list #()
@@ -967,6 +992,9 @@
             (let ((item (make-select-top-n-item
                          :sequence sequence :keys #("key" 4) :row row
                          :presence presence :origins origins)))
+              (when (simple-vector-p row)
+                (rove:ok (= (projected-top-n-item-size item)
+                            (query-spill-record-size (projected-top-n-item item)))))
               (rove:ok (= (top-n-spill-item-size item)
                           (query-spill-record-size (top-n-spill-item item))))))))))
 

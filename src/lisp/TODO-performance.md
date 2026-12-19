@@ -97,9 +97,13 @@ paired checks for workloads outside the scored groups.
   matrix to 65/135 with 135/135 RSS growth pairs passing.
   [Reuse of planner relation sizes](BENCHMARKING-diagnostics.md#p03-planner-relation-sizes)
   reduced extent requests from seven to two per bounded probe. The
-  refresh passed 69/135 CPU and 135/135 RSS growth pairs. Address
-  top-N spill costs and remaining ordered composite probes (3.72×
-  median across the 15 phases) on the same matrix.
+  refresh passed 69/135 CPU and 135/135 RSS growth pairs.
+  [Terminal top-N projections](BENCHMARKING-diagnostics.md#p03-terminal-top-n-projections)
+  kept the 10,000-row heap resident and brought the two broadest
+  sorted scans below 2× median CPU. The refresh passed 78/135 CPU
+  and 135/135 RSS growth pairs. Ordered composite scans still miss
+  37/45 CPU pairs. Separate their per-query overhead from heap access
+  and compare with PostgreSQL's index-only path.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

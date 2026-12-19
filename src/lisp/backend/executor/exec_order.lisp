@@ -83,17 +83,19 @@
   candidate
   next-sequence
   item-size-function
+  projected-only-p
   last-replacement-at-leaf-p
   ;; Worst row of a worst-to-best ring, or NIL once we need a heap.
   (ring-head 0)
   (bytes 0))
 
-(defun make-select-top-n-collector (limit order &optional item-size-function)
+(defun make-select-top-n-collector (limit order &optional item-size-function projected-only-p)
   (%make-select-top-n-collector
    :limit limit
    :order order
    :item-order (make-select-top-n-item-order order)
    :item-size-function item-size-function
+   :projected-only-p projected-only-p
    :heap (make-array (min limit 32) :adjustable t :fill-pointer 0)
    :candidate (make-select-top-n-item :keys (make-array (length order)))
    :next-sequence 0))
@@ -237,11 +239,15 @@
       ((and (plusp limit)
             (or (< (length heap) limit)
                 (funcall less-p item (aref heap (or head 0)))))
-       (setf (select-top-n-item-row item) row
-             (select-top-n-item-presence item)
-             ;; A bare row comes from a scan with immutable source presence.
-             (if (consp row) (copy-seq *query-row-presence*) *query-row-presence*)
-             (select-top-n-item-origins item) (and *datum-origin-capture* *query-row-origins*))
+       ;; All keys, including expressions over the source, are now independent
+       ;; of the row environment. A terminal projection needs only its values.
+       (if (select-top-n-collector-projected-only-p collector)
+           (setf (select-top-n-item-row item) (if (consp row) (car row) row))
+           (setf (select-top-n-item-row item) row
+                 (select-top-n-item-presence item)
+                 ;; A bare row comes from a scan with immutable source presence.
+                 (if (consp row) (copy-seq *query-row-presence*) *query-row-presence*)
+                 (select-top-n-item-origins item) (and *datum-origin-capture* *query-row-origins*)))
        (let ((size-function (select-top-n-collector-item-size-function collector)))
          (when size-function
            (setf (select-top-n-item-bytes item) (funcall size-function item))

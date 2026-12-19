@@ -355,6 +355,19 @@ is raised only if comparison reaches it."
                                 :descriptor (and (third origin) (copy-seq (third origin))))))
          origins)))
 
+(defun projected-top-n-item (item)
+  "Keep evaluated sort keys even when they refer to unprojected columns."
+  (make-query-sort-item (select-top-n-item-sequence item)
+                        (select-top-n-item-keys item)
+                        (select-top-n-item-row item)))
+
+(defun projected-top-n-item-size (item)
+  "Charge the projected run record without allocating it on every heap update."
+  (+ (load-time-value (query-spill-record-size #()) t)
+     (query-spill-value-size (select-top-n-item-sequence item))
+     (query-spill-value-size (select-top-n-item-keys item))
+     (query-spill-value-size (select-top-n-item-row item))))
+
 (defun top-n-spill-item (item)
   (let ((row (select-top-n-item-row item)))
     (make-query-sort-item-with-metadata (select-top-n-item-sequence item)
@@ -869,11 +882,13 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
          (memory-limit (max 1 (or memory-limit (effective-query-work-memory-bytes))))
          (buffer (make-query-sort-run-buffer :order order :memory-limit memory-limit))
          (item-size-bound (and (cdr scratch) (top-n-key-cutoff-item-size-bound (cdr scratch))))
+         (retain (if projected-only-p #'projected-top-n-item #'top-n-spill-item))
          (top-n (when limit
                   (make-select-top-n-collector
                    limit order
                    (unless (and item-size-bound (< (* limit item-size-bound) memory-limit))
-                     #'top-n-spill-item-size)))))
+                     (if projected-only-p #'projected-top-n-item-size #'top-n-spill-item-size))
+                   projected-only-p))))
     (labels ((make-item (row)
                (let ((sequence-number sequence)
                      (keys (unless projected-keys-p
@@ -898,7 +913,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                          (setf sequence (select-top-n-collector-next-sequence top-n)
                                top-n nil)
                          (loop for item across heap
-                               do (offer-query-sort-run-item buffer (top-n-spill-item item)
+                               do (offer-query-sort-run-item buffer (funcall retain item)
                                                              (select-top-n-item-bytes item) arena)))))
                    (let ((item (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row))))
                      (offer-query-sort-run-item
@@ -912,6 +927,6 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
              (map-sql-iterator input #'consume)
              (when top-n
                (setf (query-sort-run-buffer-items buffer)
-                     (map 'list #'top-n-spill-item (select-top-n-collector-heap top-n))))
+                     (map 'list retain (select-top-n-collector-heap top-n))))
              (finish-query-sort-run-buffer buffer arena top-n publish))
         (close-query-sort-run-buffer buffer)))))

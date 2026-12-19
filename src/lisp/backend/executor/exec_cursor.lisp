@@ -4838,7 +4838,6 @@ caller accepts a single COUNT(*) marker, including through identity views."
                           :distinct-node distinct-node :sort-node node
                           :projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
                                                  (eq (or distinct-node node) *select-terminal-sort-node*)
-                                                 (eq (first node) :sort)
                                                  (null deferred)
                                                  (not *datum-origin-capture*)))))
              (if deferred
