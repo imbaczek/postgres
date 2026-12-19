@@ -23,8 +23,18 @@
              (less-p (if descending-p start-p (not start-p))))
         (funcall (third bound) key current (second bound) subtract-p less-p))))
 
+(defun window-output-item (item)
+  "Keep the immutable key and give projection a private writable row."
+  (let ((row (cdr item)))
+    (cons (car item) (if (scalar-replay-row-p row) (copy-seq row) (copy-query-sort-value row)))))
+
+(defun window-lookup-item (item)
+  "A lookup can expose values to expressions, but never writes an output slot.
+Scalar payloads survive a spill unchanged. Detach mutable values first."
+  (if (scalar-replay-row-p (cdr item)) item (cons (car item) (copy-query-sort-value (cdr item)))))
+
 (defun make-window-partition-reader (store &key bookmark-p output-p)
-  "Borrow sealed partition keys for comparisons and give projection its own row.
+  "Borrow partition keys for comparisons and give projection its own row.
 Ordinary replay must copy the entire payload for writable consumers. Here
 the CAR of each output item is read-only. The store owns these readers
 and their borrowed keys until partition close."
@@ -35,6 +45,7 @@ and their borrowed keys until partition close."
     (unless (and sealed-p rows (replay-presence-pair-p store))
       (return-from make-window-partition-reader
         (make-query-replay-reader store :bookmark-p bookmark-p
+                                        :copy-resident-row (if output-p #'window-output-item #'window-lookup-item)
                                         :values-only-p (not output-p)
                                         :borrow-memory-p (and sealed-p (not output-p)))))
     (let ((reader
@@ -47,11 +58,7 @@ and their borrowed keys until partition close."
                         (item (car entry)))
                    (incf index)
                    (if output-p
-                       (let ((row (cdr item)))
-                         (values (cons (car item) (if (scalar-replay-row-p row)
-                                                      (copy-seq row)
-                                                      (copy-query-sort-value row)))
-                                 t nil nil (copy-query-sort-value (cdr entry))))
+                       (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry)))
                        (values item t))))))))
       (push reader (query-replay-store-readers store))
       (values reader
@@ -218,6 +225,10 @@ The caller consumes the borrowed result vector before advancing either reader."
          (values (aggregate-transition-results states aggregates nil) origins))
        (lambda () (close-aggregate-transition-states states))))))
 
+(defun window-item-transferable-p (item)
+  "Stage decoration owns both vectors, but mutable slots can belong to the source."
+  (and (scalar-replay-row-p (car item)) (scalar-replay-row-p (cdr item))))
+
 (defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
 SOURCE must yield a fresh pair of private key and row vectors on every
@@ -228,8 +239,7 @@ pull. Only their immutable scalar contents can be shared with the source."
                  (declare (ignore toast))
                  (when present (list row origins presence))))
              (same-partition-p (key item)
-               (loop for value across key for index from 0
-                     always (zerop (order-compare value (aref (car item) index)))))
+               (window-key-prefix-equal-p key (car item) key-count))
              (next-row (key item)
                (when item
                  (if (same-partition-p key (first item))
@@ -247,7 +257,8 @@ pull. Only their immutable scalar contents can be shared with the source."
                                     (let ((item (or (prog1 first-item (setf first-item nil))
                                                     (next-row key (read-source)))))
                                       (when item
-                                        (values (first item) t (second item) nil (third item))))))))
+                                        (values (first item) t (second item) nil (third item)
+                                                (when (window-item-transferable-p (first item)) :owned-replay-row))))))))
                      (store (make-query-replay-store producer (effective-query-work-memory-bytes)
                                                      nil t (or indexed-p lazy-p)))
                      (complete nil))
@@ -262,8 +273,7 @@ pull. Only their immutable scalar contents can be shared with the source."
                                       ;; The sort retains them or returns detached spill rows.
                                       (append-query-replay-row
                                        store row origins presence
-                                       (and (scalar-replay-row-p (car row))
-                                            (scalar-replay-row-p (cdr row))))))
+                                       (window-item-transferable-p row))))
                            (query-row-spool-seal (query-replay-store-spool store)))
                          (setf (query-replay-store-eof-p store) t))
                        (setf complete t)
@@ -304,7 +314,7 @@ pull. Only their immutable scalar contents can be shared with the source."
 
 (defun make-window-row-value-projector (store frame-head frame-tail in-tail-p)
   "Select a partition row by ordinal and evaluate the value in its row context."
-  (multiple-value-bind (reader bookmark) (make-query-replay-reader store :bookmark-p t)
+  (multiple-value-bind (reader bookmark) (make-query-replay-reader store :bookmark-p t :copy-resident-row #'window-lookup-item)
     (labels ((value-at (expression row origins presence)
                (let ((*query-row-origins* origins)
                      (*query-row-presence* presence))

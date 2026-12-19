@@ -238,8 +238,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   still took 3.61–4.01× even without GC in the four-case diagnostic.
   [Conditional readers](BENCHMARKING-joins.md#window-conditional-expressions)
   cut CPU by 19–30%. With the four queries alone, both CASE medians
-  passed 3×. Min/max took 3.09× and LEAD 4.15×. Investigate partition
-  replay copies for relative access, GC on searched CASE in full order
+  passed 3×. Min/max took 3.09× and LEAD 4.15×. [Lazy partition replay](BENCHMARKING-joins.md#lazy-window-partition-replay)
+  reduced LEAD CPU by 22.7% and allocation by 32.4%. LEAD reached
+  2.67× in the full order and 3.36× in isolation. Investigate remaining
+  relative access costs, GC on searched CASE in full order, FILTER
   and the variable whole and partition spill controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside

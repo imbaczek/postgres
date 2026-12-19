@@ -305,15 +305,17 @@ presence remain borrowed and follow the ordinary copying rules."
             (vector-push-extend item (query-replay-store-memory-rows store)))))))
 
 (defun ensure-query-replay-row (store index)
-  "Pull through INDEX, or drain this partition when INDEX is NIL."
+  "Pull through INDEX, or drain this partition when INDEX is NIL.
+A private replay producer may return :OWNED-REPLAY-ROW as a sixth
+value to transfer the complete payload. Metadata remains borrowed."
   (let ((spool (query-replay-store-spool store)))
     (loop while (and (or (null index) (>= index (query-row-spool-count spool)))
                      (not (query-replay-store-eof-p store)))
-          do (multiple-value-bind (row present origins toast-context presence)
+          do (multiple-value-bind (row present origins toast-context presence ownership)
                  (sql-iterator-next (query-replay-store-producer store))
                (declare (ignore toast-context))
                (if present
-                   (append-query-replay-row store row origins presence)
+                   (append-query-replay-row store row origins presence (eq ownership :owned-replay-row))
                    (progn
                      (setf (query-replay-store-eof-p store) t)
                      (close-sql-iterator (query-replay-store-producer store))
@@ -325,7 +327,7 @@ presence remain borrowed and follow the ordinary copying rules."
        (loop for value across row
              always (or (numberp value) (symbolp value)))))
 
-(defun restore-query-replay-row (store value candidate-p borrow-memory-p values-only-p join-mode)
+(defun restore-query-replay-row (store value candidate-p borrow-memory-p values-only-p join-mode copy-resident-row)
   "Apply candidate selection before copying a replay item into its consumer's row."
   (let* ((origins-p (query-replay-store-capture-origins-p store))
          (presence-p (query-replay-store-capture-presence-p store))
@@ -335,10 +337,10 @@ presence remain borrowed and follow the ordinary copying rules."
       ((nil) (values nil t))
       (:count-match (values #() t))
       (otherwise
-       (values (if (or disk-p borrow-memory-p (eq join-mode :read-only)
-                       (and join-mode (scalar-replay-row-p row)))
-                   row
-                   (copy-query-sort-value row))
+       (values (cond ((or disk-p borrow-memory-p (eq join-mode :read-only)
+                          (and join-mode (scalar-replay-row-p row))) row)
+                     (copy-resident-row (funcall copy-resident-row row))
+                     (t (copy-query-sort-value row)))
                t
                (when (and origins-p (not values-only-p))
                  (datum-origins-from-spill (second value)))
@@ -348,8 +350,11 @@ presence remain borrowed and follow the ordinary copying rules."
                    (if (or disk-p join-mode) presence (copy-query-sort-value presence)))))))))
 
 (defun make-query-replay-reader (store &key candidate-p rewind-p borrow-memory-p bookmark-p values-only-p
-                                         wire-text-slots join-mode)
+                                         wire-text-slots join-mode copy-resident-row)
   "By default return owned rows. BORROW-MEMORY-P requires a sealed spool.
+COPY-RESIDENT-ROW replaces the default deep copy for resident rows only.
+Spilled and borrowed rows bypass it. Shared parts must be read-only and
+remain valid after another reader causes the spool to spill.
 JOIN-MODE :COPY-SLOTS permits borrowing immutable scalars and presence vectors.
 :READ-ONLY also borrows mutable values for a synchronous scalar consumer.
 In both modes presence is immutable. No caller may mutate a borrowed value.
@@ -434,7 +439,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                    (if direct-p
                        (values (car value) t nil nil (cdr value))
                        (restore-query-replay-row store value candidate-p borrow-memory-p
-                                                 values-only-p join-mode))))))
+                                                 values-only-p join-mode copy-resident-row))))))
            (lambda ()
              (setf compact-buffer nil block-reader nil)
              (when input (finish-query-temp-stream input nil))

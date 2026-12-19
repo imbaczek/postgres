@@ -2806,6 +2806,56 @@ with peaks of 159,376 KiB Lisp and 17,856 KiB C. LEAD uses a separate
 path. Copying sort values accounted for 33.1% of its 242 profile samples
 before the change and 25.2% of 262 afterward (`jefprof.log`), inclusive.
 
+## Lazy window partition replay
+
+[window_gettupleslot](../backend/executor/nodeWindowAgg.c) requires fetched
+values to survive subsequent spool operations. Private decorated rows
+with scalar keys and payloads can transfer to the Lisp spool as they
+arrive. Lookup readers keep those immutable values. Output readers copy
+the writable row vector. Mutable payloads still need independent copies.
+Spilled rows follow the indexed decoder, and metadata keeps its existing
+copy and restore rules. The regression test holds a lookup across the
+first spill and seeks the output reader back to the original row.
+
+Local archive `../pg-ha-artifacts/pg-window-relative.aHHCKV` uses the
+[group replay](#window-group-replay) cases and ABBA schedule. Swap the
+partition producer, partition reader and row-value projector from
+`cb110d9219a` with the new versions in the same server. Both arms share
+the replay implementation. The prior versions use its default copies.
+LEAD saved 19.6% CPU in `jfab.log` and 22.7% in `jffab.log` after
+review. The final change saved 32.4% allocation. LEAD improved in
+seven of eight CPU pairs and all eight allocation pairs.
+
+The extra comparisons in `jfflookup.log` use the same 1,000-row inputs,
+four ABBA blocks on CPU 6 and 4 MB work memory except for the 64 kB
+spill control. Every query checks all rows against C. The varchar
+fixture uses explicit 118–127 character values after two setup attempts
+with unsupported SQL (`jfrel`, `jfrelative`). The table reports median
+paired changes.
+
+| Lookup | CPU | Allocation | Faster pairs |
+|---|---:|---:|---:|
+| bigint LAG | −17.6% | −28.1% | 8/8 |
+| Partitioned smallint LEAD | −22.4% | −28.7% | 7/8 |
+| LEAD IGNORE NULLS | −15.4% | −25.5% | 6/8 |
+| FIRST, LAST and NTH_VALUE | −21.4% | −32.2% | 7/8 |
+| LAG, SUM and RANK | −17.7% | −23.7% | 8/8 |
+| varchar(127) LAG | −2.0% | −3.5% | 6/8 |
+| bigint LAG at 64 kB | −0.1% | −2.3% | 4/8 |
+
+The full supplemental comparison (`jffpairs.log`) passed 30/39 CPU and
+39/39 ready-relative RSS pairs at 3×. At 2× the counts were 8/39 and
+39/39. Absolute peaks were 159,992 KiB Lisp and 18,232 KiB C.
+LEAD took 2.67× median CPU with a 3.19× worst pair. FILTER took
+3.22×. Searched CASE took 11.99× with 2.64 ms median GC CPU.
+
+In the separate four-case diagnostic (`jfisolate.log`), LEAD took
+3.36× and searched CASE 2.17× with no measured GC. At 3×, CPU
+passed 7/12 and RSS 12/12 with peaks of 159,016 KiB Lisp and
+17,908 KiB C. Suite v1 is unchanged. In the new LEAD profile
+(`jffprof.log`), copying sort values accounted for 5.6% of 214 samples
+and sizing spill values accounted for 20.1%, inclusive.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and
