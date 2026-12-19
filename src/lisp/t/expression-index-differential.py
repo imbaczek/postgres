@@ -148,6 +148,30 @@ def verify_sparse_probes(peers):
             compare(peers, query, [[str(i)]] if flag == target else [])
 
 
+def verify_expression_widths(peers):
+    compare(peers, "CREATE TABLE expr_width (id int, s smallint, w bigint, flag int)", [])
+    for start in range(0, 4000, 500):
+        compare(peers, "INSERT INTO expr_width VALUES " +
+                ",".join(f"({i},{-i},{-i},{i % 3})" for i in range(start, start + 500)), [])
+    compare(peers, "CREATE INDEX expr_small ON expr_width (abs(s))", [])
+    compare(peers, "CREATE INDEX expr_wide ON expr_width (abs(w)) WHERE flag=1", [])
+    compare(peers, "ANALYZE expr_width", [])
+    verify_expression_width_probes(peers)
+
+
+def verify_expression_width_probes(peers):
+    query = "SELECT id FROM expr_width WHERE "
+    for name, condition in (("expr_small", "abs(s)=7"), ("expr_small", "7::bigint=abs(s)"),
+                            ("expr_wide", "flag=1 AND abs(w)=7"),
+                            ("expr_wide", "7::bigint=abs(w) AND flag=1")):
+        plan = explain_text(peers[0], "EXPLAIN " + query + condition)
+        assert f"Index Scan using {name}" in plan, plan
+        compare(peers, query + condition, [["7"]])
+    compare(peers, query + "abs(s)=65543", [])
+    compare(peers, query + "abs(s)=65543::smallint", "22003")
+    compare(peers, query + "abs(w)=8", [["8"]])
+
+
 def verify_probe_width(peers):
     compare(peers, "CREATE TABLE probe_width (k int PRIMARY KEY)", [])
     compare(peers, "INSERT INTO probe_width VALUES (32768)," +
@@ -297,6 +321,7 @@ def main(reference_bin):
                 verify_build_order(peers)
                 verify_sparse_writes(peers)
                 verify_probe_width(peers)
+                verify_expression_widths(peers)
                 verify_maintenance(peers)
                 verify_copy_and_null_uniqueness(peers)
                 verify_unique_waits(peers)
@@ -309,6 +334,7 @@ def main(reference_bin):
             with contextlib.closing(Connection(server.port)) as native:
                 verify_restored_indexes((native, c))
                 verify_fixed_probes((native, c))
+                verify_expression_width_probes((native, c))
                 verify_build_probes((native, c))
                 verify_sparse_probes((native, c))
         print("P04 index DDL and DML matched PostgreSQL C")

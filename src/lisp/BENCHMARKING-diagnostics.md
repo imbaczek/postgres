@@ -415,6 +415,40 @@ and partial inserts at 1%, partial lookup at 1% and full lookup at 90%.
 Changes in lookup and build counts cannot be attributed to VALUES
 parsing. This diagnostic leaves the frozen Suite v1 score unchanged.
 
+## P04 integer expression index plans
+
+The [planner](backend/executor/exec_scan_paths.lisp) can match expression
+keys to equalities across signed integer widths. PostgreSQL's
+[index clause matcher](../backend/optimizer/path/indxpath.c) tests operator
+family membership and [integer_ops](../include/catalog/pg_amop.dat)
+includes cross-width equalities. Lisp checks representability before
+encoding the probe. A parameter's full range must fit the key. An
+explicit integer cast must also accept the literal without overflow.
+The partial predicate still requires independent proof.
+
+On CPU 9 four blocks alternated the equality matcher from `c7f586cedca`,
+new, new, parent. Each arm checked 100 ABS lookups over 4,000 rows.
+The first three cases switched from sequential scans to index scans.
+All 24 pairs used less CPU and allocated less. Times are medians per arm
+and changes are medians of eight paired differences per case.
+
+| Probe | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Bigint, integer literal | 80.75 → 15.58 | −80.21% | −82.72% |
+| Smallint, reversed equality | 78.07 → 15.33 | −80.49% | −82.71% |
+| Bigint, explicit bigint cast | 80.89 → 15.31 | −81.24% | −82.57% |
+| Int4 partial control | 14.85 → 15.12 | +1.13% | −0.01% |
+| Int4 full control | 15.01 → 15.11 | +1.67% | −0.78% |
+
+A separate CPU 11 diagnostic used three fresh server pairs and 200
+queries per measurement. Both engines used the partial index for all
+three widths with a plain literal and a reversed bigint cast. Median
+CPU still ranged from 3.35× to 3.73× C. Only 5/18 CPU pairs passed 3×.
+All 18 RSS growth pairs passed 2×. Absolute peaks reached 161,232 KiB
+on Lisp and 22,608 KiB on C. The local archive is
+`../pg-ha-artifacts/pg-index-plan.CzVL3X`. These probes are separate
+from both the 38-phase P04 diagnostic and frozen Suite v1.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

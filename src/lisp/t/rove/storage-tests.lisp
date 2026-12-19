@@ -605,6 +605,32 @@
            (smgr-close-all)
            (btree-forget node))))))
 
+(cl-spec:defproperty integer-expression-probes-fit-the-encoded-key
+    ((value (range integer -100000 100000)))
+  (:about expression-index-probe-value)
+  (:trials (:normal 150))
+  (let ((operand (list :const value :type :int4)))
+    (and (eql value (expression-index-probe-value operand :int8))
+         (eql (when (<= -32768 value 32767) value)
+              (expression-index-probe-value operand :int2)))))
+
+(rove:deftest expression-index-probes-respect-integer-widths
+    (unit-check-property 'integer-expression-probes-fit-the-encoded-key)
+  (dolist (input '(:int2 :int4 :int8))
+    (dolist (target '(:int2 :int4 :int8))
+      (let* ((parameter (list :parameter 1 :type input))
+             (term (list :binop "=" (list :col 1 :type target) parameter :type :bool))
+             (fits (<= (sql-integer-byte-width input) (sql-integer-byte-width target))))
+        (multiple-value-bind (value qual runtime)
+            (expression-index-key-equality 1 target (list term))
+          (rove:ok (null value))
+          (rove:ok (eq qual (and fits term)))
+          (rove:ok (eq runtime (and fits parameter)))))))
+  (dolist (n '(-32769 -32768 32767 32768))
+    (let ((cast (list :cast (list :const n :type :int4) :type :int2)))
+      (rove:ok (eql (when (<= -32768 n 32767) n)
+                    (expression-index-probe-value cast :int8))))))
+
 (rove:deftest test-btree-scan-boundaries
     (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
            (upper (make-btree-scan-bound :prefix #(4)))

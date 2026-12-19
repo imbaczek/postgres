@@ -509,16 +509,22 @@ Only a single outer equality has an unambiguous source and probe count here."
                  (setf upper (tighter-index-scan-bound bound upper -1))))
     (values lower upper)))
 
+(defun index-parameter-width-fits-p (input-type type)
+  "Every value of the parameter type must fit the encoded integer key."
+  (case type
+    (:int2 (eq input-type :int2))
+    (:int4 (member input-type '(:int2 :int4)))
+    (:int8 (member input-type '(:int2 :int4 :int8)))))
+
 (defun index-comparison-usable-p (comparison type)
   (if (sixth comparison)
       (let ((input-type (fourth comparison)))
         ;; Every value in a narrower integer type fits the wider key.
         ;; Values of wider types can be outside the encoded key range.
         (case type
-          (:int4 (member input-type '(:int2 :int4)))
-          (:int8 (member input-type '(:int2 :int4 :int8)))
-          ((:int2 :date :time :timestamp :timestamptz :numeric :float4 :float8
-            :bytea :interval :timetz :bool :uuid :inet :inet-array :pg-lsn :xid8 :oid8 :pg-lsn-array :xid8-array :oid8-array :text :varchar :bit :varbit)
+          ((:int2 :int4 :int8) (index-parameter-width-fits-p input-type type))
+          ((:date :time :timestamp :timestamptz :numeric :float4 :float8
+                  :bytea :interval :timetz :bool :uuid :inet :inet-array :pg-lsn :xid8 :oid8 :pg-lsn-array :xid8-array :oid8-array :text :varchar :bit :varbit)
            (or (eq input-type type) (mixed-datetime-index-pair-p type input-type)))))
       (index-key-value-fits-p (third comparison) (fourth comparison) type)))
 
@@ -857,18 +863,38 @@ back the NULL mass excluded by both comparisons."
                  (some (lambda (query) (index-conjunct-implies-p query term)) conjuncts))))
     (or (null predicate) (implied predicate))))
 
+(defun expression-index-probe-value (operand type)
+  "Match integer_ops across widths without narrowing an unknown parameter.
+A literal cast must fit its own target before it can become a probe.
+Leave failing casts to execution, where a preceding qual may skip them."
+  (let ((input-type (expr-type operand)))
+    (cond
+      ((eq (first operand) :parameter)
+       (when (or (eq type input-type) (index-parameter-width-fits-p input-type type))
+         (values nil operand)))
+      ((member type '(:int2 :int4 :int8))
+       (let* ((cast-p (eq (first operand) :cast))
+              (source (if cast-p (second operand) operand)))
+         (multiple-value-bind (value constant-p) (simple-equality-constant source)
+           (when (and constant-p
+                      (index-key-value-fits-p value input-type type)
+                      (or (not cast-p)
+                          (index-key-value-fits-p value (expr-type source) input-type)))
+             value))))
+      ((eq type input-type)
+       (multiple-value-bind (value constant-p) (simple-equality-constant operand)
+         (when (and constant-p (indexable-equality-value-p value type))
+           value))))))
+
 (defun expression-index-key-equality (key type conjuncts)
   "Return a constant or typed parameter and its matching equality clause."
   (flet ((match (indexed operand)
-           (when (and (eq type (expr-type operand))
-                      (if (integerp key)
-                          (and (eq (first indexed) :col) (eql key (second indexed)))
-                          (index-expression-identical-p key indexed)))
-             (if (eq (first operand) :parameter)
-                 (values nil operand)
-                 (multiple-value-bind (value constant-p) (simple-equality-constant operand)
-                   (when (and constant-p (indexable-equality-value-p value type))
-                     value))))))
+           (multiple-value-bind (value parameter) (expression-index-probe-value operand type)
+             (when (and (or value parameter)
+                        (if (integerp key)
+                            (and (eq (first indexed) :col) (eql key (second indexed)))
+                            (index-expression-identical-p key indexed)))
+               (values value parameter)))))
     (dolist (qual conjuncts)
       (when (and (eq (first qual) :binop) (string= (second qual) "="))
         (multiple-value-bind (value parameter) (match (third qual) (fourth qual))

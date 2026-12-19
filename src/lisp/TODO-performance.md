@@ -105,8 +105,10 @@ paired checks for workloads outside the scored groups.
   under 3×. [Signed VALUES parsing](BENCHMARKING-diagnostics.md#p04-signed-values-parsing)
   brought unindexed and sparse inserts from 4/18 to 11/18 CPU pairs.
   The full P04 diagnostic passes 96/114 CPU pairs and 114/114 RSS growth
-  pairs. Prioritize indexed lookups, bigint partial expression plan
-  selection and shared row preparation for inserts.
+  pairs. [Integer expression index plans](BENCHMARKING-diagnostics.md#p04-integer-expression-index-plans)
+  now use the partial index across integer widths. Only 5/18 separate
+  probe pairs passed 3× CPU. Prioritize indexed lookup overhead and
+  shared row preparation for inserts.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 
