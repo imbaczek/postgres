@@ -4395,6 +4395,23 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
             (values (make-sequential-select-scan-iterator node relations relation :rejector rejector)
                     row-test)))))))
 
+(defun bind-integer-scan-conjunction (qual)
+  "Prepare a WHERE test for a conjunction of simple integer comparisons.
+A NULL can reject the row immediately only when later terms cannot
+raise errors or have side effects. Leave mixed expressions to EVAL-EXPR."
+  (flet ((integer-operand-p (operand)
+           (and (member (first operand) '(:col :const))
+                (member (expr-type operand) '(:int2 :int4 :int8)))))
+    (let ((tests
+            (loop for term in (where-conjuncts qual)
+                  for test = (and (eq (first term) :binop)
+                                  (integer-operand-p (third term))
+                                  (integer-operand-p (fourth term))
+                                  (make-scalar-column-comparison-filter term))
+                  unless test do (return-from bind-integer-scan-conjunction nil)
+                    collect test)))
+      (lambda (row) (loop for test in tests always (funcall test row))))))
+
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot)
   (let* ((qual (second node))
@@ -4428,7 +4445,9 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
                                 (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
           (multiple-value-bind (scan row-test)
               (make-prefiltered-scan child relations qual slot span-compare)
-            (when (and scan row-test) (setf fast-filter row-test))
+            (setf fast-filter (or (and (eq (first qual) :and) (bind-integer-scan-conjunction residual))
+                                  (and scan row-test)
+                                  fast-filter))
             (make-mapping-sql-iterator
              (or scan (funcall make-input child relations))
              (lambda (row)

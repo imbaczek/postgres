@@ -90,9 +90,10 @@ paired checks for workloads outside the scored groups.
   indexed comparisons reached 2.976× median with one miss at 3.020×.
 
 - [ ] Close the [P03 million-row range gaps](BENCHMARKING-diagnostics.md#p03-million-row-range-comparison).
-  Only 6/135 CPU pairs passed 3×. All RSS growth pairs passed. Bind
-  residual integer comparisons for both sequential and equality scans
-  while preserving NULL, error and short-circuit semantics. Then check
+  [Binding integer comparisons](BENCHMARKING-diagnostics.md#p03-bound-integer-conjunctions)
+  raised CPU passes from 6/135 to 29/135 at 3×. All RSS growth pairs
+  passed. Sequential scans still missed 45/45 pairs. Check more than
+  the leading integer comparison before heap decoding, then address
   top-N spill costs and ordered composite probes across the same matrix.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)

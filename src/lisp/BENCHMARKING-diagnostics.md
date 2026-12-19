@@ -735,6 +735,48 @@ the measured runner. The final runner buffers each sample until both
 engines finish and validates the C index conditions. It checked the
 original log and ran the full matrix on a 10,000-row smoke fixture.
 
+## P03 bound integer conjunctions
+
+Like [ExecInitQual](../backend/executor/execExpr.c), the scan prepares
+tests before visiting rows. It binds the predicates left after index
+admission in source order. The heap prefilter still rejects only
+definite mismatches. The new WHERE test can stop at NULL because every
+term must compare integer columns or literals. A call, cast, arithmetic
+expression or OR anywhere in the conjunction keeps the original
+evaluation path, including errors after a NULL comparison.
+
+Local archive `../pg-ha-artifacts/pg-range-quals.2h946T` compares the
+filter constructor from `5d85e82c688` with this version in one server
+on CPU 6. The million-row cases in `jofab.log` use three ABBA blocks
+after warmup. Each query checks all ordered IDs. Both affected paths
+used less CPU in all 24 pairs. Median paired allocation changes stayed
+within 0.11% for those paths.
+
+| Path | Selectivity | LIMIT | Parent CPU ms | New CPU ms | Paired CPU change |
+|---|---:|---:|---:|---:|---:|
+| Sequential | 0.01% | 10 | 221.19 | 89.21 | −60.8% |
+| Sequential | 50% | 10,000 | 459.95 | 264.04 | −44.0% |
+| Tenant equality | 0.01% | 10 | 187.28 | 67.70 | −63.9% |
+| Tenant equality | 50% | 10,000 | 416.11 | 243.83 | −40.5% |
+
+The composite control bypasses the binder and split 4/6 at −1.7%.
+The [fixed-prefix controls](#p03-fixed-prefix-integer-filters) in
+`jofhold.log` use four alternating blocks each. Median paired CPU fell
+7.7% for smallint, 8.5% for bigint, 33.7% with an always-true first
+term and 40.3% with every fifth key NULL. Allocation changes stayed
+within 0.5%. Checks against C covered 144 composite range queries
+and 30 mixed-width queries with EXPLAIN row counts.
+
+On CPU 9 the [same 45 cases](range-reference-current.csv) passed
+29/135 CPU pairs, 5/45 complete phases and 10/45 medians at 3×.
+Sequential scans passed 0/45 pairs, tenant equality 24/45 and bounded
+scans 5/45. The median of the 15 CPU ratios per path was 4.49×, 2.98×
+and 4.75× respectively. All 135 RSS growth pairs passed 3×. At 2× no
+CPU pairs and 45/135 RSS pairs passed. Absolute peaks reached 383,380
+KiB Lisp and 99,608 KiB C. The narrow sequential query still allocated
+18.1 MB and took 81.43 ms with zero median GC CPU. It rejects only
+the first comparison before decoding heap rows. Suite v1 is unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
