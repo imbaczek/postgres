@@ -376,6 +376,43 @@
          (rove:ok (equal (nreverse visited) '((10 1 2) (20 1 3) (10 2 2))))
          (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))))))
 
+(rove:deftest range-leaf-reuse-excludes-live-cursors
+    (call-with-two-leaf-index
+     (lambda (node left right)
+       (declare (ignore left right))
+       (let ((*session-index-leaf-scratch* (list nil))
+             (*iterator-index-scan-domain-p* t)
+             (*select-index-scans* nil)
+             (*sql-open-iterators* (make-sql-iterator-registry))
+             (table (make-pg-class :oid 42 :name "ranges" :relfilenode 123))
+             (path (make-select-scan-path
+                    :kind :index-scan
+                    :index (make-pg-index :oid 51 :table-oid 42 :relfilenode node :columns '(1)))))
+         (flet ((start (backward-p)
+                  (multiple-value-bind (iterator state)
+                      (make-select-index-tid-iterator table path (make-select-index-range :backward-p backward-p))
+                    (setf (select-index-tid-state-key-reader state) #'identity)
+                    (rove:ok (equalp (if backward-p #(20 1) #(10 1)) (sql-iterator-next iterator)))
+                    (values iterator (car (select-index-scan-leaf-scratch (select-index-tid-state-scan state)))))))
+           (call-with-select-index-lease-domain
+            (list node)
+            (lambda ()
+              (multiple-value-bind (first page) (start t)
+                (close-sql-iterator first)
+                (rove:ok (eq page (car *session-index-leaf-scratch*)))
+                (multiple-value-bind (outer reused) (start nil)
+                  (rove:ok (eq page reused))
+                  (rove:ok (null (car *session-index-leaf-scratch*)))
+                  (multiple-value-bind (inner other) (start t)
+                    (rove:ok (not (eq reused other)))
+                    (close-sql-iterator inner))
+                  (rove:ok (equalp #(10 2) (sql-iterator-next outer)))
+                  (rove:ok (equalp #(20 1) (sql-iterator-next outer)))
+                  (rove:ok (null (sql-iterator-next outer)))
+                  (rove:ok (eq page (car *session-index-leaf-scratch*)))
+                  (close-sql-iterator outer)
+                  (rove:ok (null *select-index-scans*)))))))))))
+
 (rove:deftest closed-index-probe-discards-unread-tids
     (call-with-two-leaf-index
      (lambda (node left right)

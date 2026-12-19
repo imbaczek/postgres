@@ -126,8 +126,12 @@ paired checks for workloads outside the scored groups.
   end-to-end CPU. [Physical portal roots](BENCHMARKING-diagnostics.md#p03-portal-root-planning)
   reduced CPU 4.42% and 2.86% at LIMIT 10 and 100 across five selectivities.
   The supplemental comparison passed 88/135 CPU and 135/135 RSS growth
-  pairs, with 11/15 bounded CPU medians above 3×. Separate parsing,
-  analysis and scan startup costs on short probes.
+  pairs, with 11/15 bounded CPU medians above 3×.
+  [Reusing a private leaf image](BENCHMARKING-diagnostics.md#p03-range-scan-leaf-storage)
+  reduced allocation 26.07% across 90 pairs. A separate repeated-query
+  diagnostic passed 15/15 bounded CPU medians and 40/45 pairs at 3×.
+  Keep the single-query gap open. Separate parsing, analysis and scan
+  startup costs on short probes.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

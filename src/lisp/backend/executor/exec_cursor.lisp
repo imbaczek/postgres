@@ -809,9 +809,15 @@ allocating a separate closure cell for each mutable variable."
   (tid-row (make-array 2))
   (tid-scratch (cons nil nil)))
 
+(defvar *session-index-leaf-scratch* nil
+  "A backend-local cell holding at most one spare leaf image between scans.
+A live cursor takes the page out of the cell, so nested scans cannot overwrite
+its unread TIDs. Detaching clones keep their own scratch and never donate it.")
+
 (defun unregister-select-index-probe (state)
-  "Unlink the private scan on EOF or close. Only equality rescans with a
-borrowed group lease can donate storage. Detached scans retain their spool."
+  "Unlink the private scan on EOF or close. An equality rescan can keep its
+cursor. A range scan can return its private copy after discarding the stack.
+Detached scans retain their spool and no longer own a leaf."
   (declare (type select-index-tid-state state))
   (with-slots (scan spare-scan) state
     (when scan
@@ -819,11 +825,16 @@ borrowed group lease can donate storage. Detached scans retain their spool."
           (pop *select-index-scans*)
           (setf *select-index-scans* (remove scan *select-index-scans* :test #'eq)))
       (let ((cursor (select-index-scan-cursor scan)))
-        (when (and (btree-equal-cursor-p cursor) (btree-equal-cursor-lease cursor)
-                   (select-index-scan-borrowed-lease-p scan))
-          (clear-btree-equal-cursor cursor)
-          (setf (select-index-scan-lease scan) nil
-                spare-scan scan)))
+        (cond
+          ((and *session-index-leaf-scratch* (btree-scan-cursor-p cursor)
+                (car (select-index-scan-leaf-scratch scan)))
+           (setf (btree-scan-cursor-stack cursor) nil
+                 (car *session-index-leaf-scratch*) (shiftf (car (select-index-scan-leaf-scratch scan)) nil)))
+          ((and (btree-equal-cursor-p cursor) (btree-equal-cursor-lease cursor)
+                (select-index-scan-borrowed-lease-p scan))
+           (clear-btree-equal-cursor cursor)
+           (setf (select-index-scan-lease scan) nil
+                 spare-scan scan))))
       (setf scan nil))))
 
 (defun start-select-index-tids (state node table path environment)
@@ -842,8 +853,11 @@ borrowed group lease can donate storage. Detached scans retain their spool."
                   (setf (select-index-scan-cursor reuse) cursor
                         (select-index-scan-lease reuse) lease))
                 (setf scan (or reuse (make-select-index-scan :cursor cursor :lease lease :borrowed-lease-p t)))
-                #+x86-64
                 (when (btree-scan-cursor-p cursor)
+                  (when *session-index-leaf-scratch*
+                    (setf (car (select-index-scan-leaf-scratch scan))
+                          (shiftf (car *session-index-leaf-scratch*) nil)))
+                  #+x86-64
                   (setf pull-tid (make-btree-plain-leaf-tid-puller)))
                 (push scan *select-index-scans*))
               ;; A prior park may have released the surrounding group.

@@ -1275,6 +1275,66 @@ server ownership checks. Both passed on separate ports. The first
 nested Rove fixture passed NIL as its relation list and failed the
 physical scan check. Passing the planned relations fixed the fixture.
 
+## P03 range scan leaf storage
+
+The allocation profile in `pg-range-branch.wPW6yP/jwfalloc1.log`
+attributed 999/3,881 samples to `make-page` below the B-tree descent.
+[PostgreSQL's B-tree scan](../backend/access/nbtree/nbtsearch.c)
+keeps scan positions across pulls. Lisp retains a private leaf image
+so eviction and buffer reuse cannot invalidate unread entries. A session
+now keeps one spare 8 KiB image for streaming scans. The cursor takes
+exclusive ownership and clears its stack before returning the image on
+close or exhaustion. Detachment uses independent scratch and drops the
+old image. A single-page tree still copies its root at open time.
+
+The local archive `../pg-ha-artifacts/pg-leaf-scratch.HGVu8A` includes
+the scripts and raw logs. `kafmatrix.log` alternated the start and
+unregister functions from `ed1d01942dc` and the new versions in one
+server for all 15 bounded cases. Each used a warmup pair and three
+ABBA blocks, checking every result. Changes are medians of paired
+relative differences across five selectivities.
+
+| LIMIT | Queries per batch | CPU change | Faster pairs | Allocation change | Lower allocation |
+|---|---:|---:|---:|---:|---:|
+| 10 | 160 | −1.20% | 17/30 | −26.46% | 30/30 |
+| 100 | 160 | −0.91% | 16/30 | −26.64% | 30/30 |
+| 10,000 | 12 | +0.07% | 15/30 | −15.84% | 28/30 |
+
+Across 90 pairs allocation fell 26.07% and CPU changed by −0.59%.
+In the 16,384-row controls (`kafhold.log`, four BAAB blocks with 640
+queries per trial), allocation fell 23.40–24.97% across the four
+medians and was lower in all 32 pairs. CPU changed by +1.43% for
+smallint, +1.01% for bigint, −0.43% for dense predicates and +2.41%
+for nullable input. The first implementation before renaming the
+session cell and combining cleanup branches had CPU changes of −2.43%,
+−0.18%, −2.54% and −0.30% (`kahold.log`). The consistent result was
+less allocation, with little evidence of a CPU change.
+
+### Single queries and repeated execution
+
+To check sensitivity to sampling, `kafbatch.sh` used the original
+`range-reference.py` setup and checks on three fresh server pairs,
+repeating only the bounded queries inside each measurement as in the
+table above. An initial attempt skipping the preceding phases selected
+a bitmap scan with a sort on C and failed the plan check. The complete
+run (`kafbatch.log`) retained the sequential and equality phases.
+This diagnostic used the initial implementation before the cleanup
+refactor. It leaves the single-query results and Suite v1 unchanged.
+
+| LIMIT | Median Lisp CPU/query | Median C CPU/query | Median paired CPU | Pairs within 3× |
+|---|---:|---:|---:|---:|
+| 10 | 174 µs | 64 µs | 2.71× | 13/15 |
+| 100 | 194 µs | 78 µs | 2.51× | 14/15 |
+| 10,000 | 2,230 µs | 1,073 µs | 2.08× | 13/15 |
+
+All 15 bounded CPU medians and 10 complete phases passed 3× in batches.
+RSS growth passed 45/45 pairs at 3×. Four CPU and 15 RSS growth pairs
+passed 2×. Absolute peaks were 384,152 KiB Lisp and 111,520 KiB C.
+The [previous single-query comparison](range-reference-portal.csv)
+passed only four bounded CPU medians. Repetition changes both the
+sampling frequency and execution conditions. The difference cannot
+be attributed to leaf storage reuse.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
