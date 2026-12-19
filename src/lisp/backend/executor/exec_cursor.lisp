@@ -2291,13 +2291,31 @@ The dynamic binding follows nested pulls without allocating per row."
                  (null (project-set-projection-node node)))
         (1- (second expression))))))
 
+(defun portal-wire-column-slot (node)
+  "Recognize a single-column portal even under a plain LIMIT or OFFSET.
+Keep point-rescan and packed FETCH admission restricted to direct projects.
+WITH TIES needs the source environment to compare the boundary keys."
+  (if (eq (first node) :limit)
+      (let* ((project (third node))
+             (slot (terminal-wire-column-slot project)))
+        (and slot (not (eq (sixth node) :with-ties))
+             (null (fourth project)) (base-scan-through-filters (third project))
+             slot))
+      (terminal-wire-column-slot node)))
+
 (defvar *terminal-fetch-row* nil
-  "The single-column scratch row owned by the current FETCH receiver.")
+  "Single-column output borrowed by a synchronous wire or FETCH receiver.")
 
 (defun make-terminal-wire-column-iterator (node relations slot)
   "Project a terminal column, borrowing the row vector only for a synchronous receiver.
 Filters consume each borrowed scan row before the next pull. Other operators
 use the ordinary iterator because they may retain input rows."
+  (when (eq (first node) :limit)
+    (return-from make-terminal-wire-column-iterator
+      (instrument-physical-plan-iterator
+       node (make-limit-sql-iterator (second node)
+                                     (make-terminal-wire-column-iterator (third node) relations slot)
+                                     :lazy t :offset (fifth node)))))
   (instrument-physical-plan-iterator
    node
    (make-mapping-sql-iterator

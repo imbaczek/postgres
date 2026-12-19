@@ -906,6 +906,57 @@ of 4.36× across its phases. All 135 RSS growth pairs passed 3×. At
 2×, CPU passed 13 pairs and RSS growth passed 45. Absolute peak RSS
 reached 394,964 KiB Lisp and 99,864 KiB C. Suite v1 is unchanged.
 
+## P03 single-column LIMIT output
+
+An ordinary LIMIT or OFFSET over a single-column scan projection can
+use the terminal wire iterator. Like [ExecLimit](../backend/executor/nodeLimit.c),
+it resolves the count on first pull and skips opening the child for a
+zero count. Residual filters still see the full input row. WITH TIES
+keeps the original source environment. The synchronous encoder borrows
+one output vector per Execute. A receiver that can retain rows still
+gets owned vectors. The suspended cursor regression checks an external
+text value across a concurrent update, deletion, insertion and VACUUM.
+
+Archive `../pg-ha-artifacts/pg-range-cpu.cMV97R` contains five ABBA
+blocks in `jsgab.log` on CPU 8. The control restores direct-project
+admission, so both sides use the same physical plan. Each query checks
+all returned IDs. All 30 pairs allocated less. At LIMIT 10,000, the
+median batch allocation fell from 21.03 MB to 1.86 MB.
+
+| LIMIT | Queries per batch | Control CPU ms | New CPU ms | Paired CPU change | Paired allocation change |
+|---|---:|---:|---:|---:|---:|
+| 10 | 150 | 27.25 | 27.96 | +2.07% | −1.50% |
+| 100 | 150 | 31.04 | 30.99 | +2.68% | −12.17% |
+| 10,000 | 24 | 82.80 | 77.14 | −6.11% | −91.15% |
+
+The long scans won 10/10 CPU pairs. Short probes won 4/10 at each
+limit. The indexed 16,384-row controls moved −2.81% on smallint,
++4.75% on bigint, +0.40% on the dense predicate and −4.79% on nullable
+input. These short probes show no consistent CPU gain.
+
+The allocation and GC sampler contacts the control socket outside the
+CPU interval. In ten interleaved ABBA blocks on CPU 6 (`jsprobe.log`),
+omitting those calls reduced paired CPU by 15.26% and 16.64% for one
+LIMIT 10 and LIMIT 100 query respectively. Over batches of 100 queries
+the differences shrank to 2.71% and 1.16%. This sensitivity accounts
+for part of the single-query gap. No adjustment was applied to the
+reference results or Suite v1.
+
+The [fresh C comparison](range-reference-limit.csv) passed 81/135 CPU
+pairs, 20/45 complete phases and 29/45 medians at 3×. Sequential and
+tenant equality controls passed 37 and 35 of 45 CPU pairs respectively.
+The ordered composite path passed 9/45 at a median of 4.43× across
+its phases. The 50% LIMIT 10,000 case reached 2.84× median. RSS growth
+passed all 135 pairs at 3×. Six CPU and 30 RSS growth pairs passed 2×.
+Peak RSS reached 409,548 KiB Lisp and 99,892 KiB C.
+
+An independent C replay in `jsheap.log` ran EXPLAIN ANALYZE with
+buffers after checking each result. All 15 bounded plans used a
+backward index-only scan. The first 12 reported zero heap fetches.
+At 50% the three limits reported 10, 88 and 88 heap fetches for
+10, 100 and 10,000 output rows. Visibility coverage can change with
+maintenance timing. These counters describe that replay only.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

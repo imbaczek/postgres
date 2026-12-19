@@ -101,9 +101,13 @@ paired checks for workloads outside the scored groups.
   [Terminal top-N projections](BENCHMARKING-diagnostics.md#p03-terminal-top-n-projections)
   kept the 10,000-row heap resident and brought the two broadest
   sorted scans below 2× median CPU. The refresh passed 78/135 CPU
-  and 135/135 RSS growth pairs. Ordered composite scans still miss
-  37/45 CPU pairs. Separate their per-query overhead from heap access
-  and compare with PostgreSQL's index-only path.
+  and 135/135 RSS growth pairs. [Single-column LIMIT output](BENCHMARKING-diagnostics.md#p03-single-column-limit-output)
+  reduced allocation 91% for 10,000-row ordered probes. The refresh
+  passed 81/135 CPU and 135/135 RSS growth pairs. Ordered composite
+  scans still miss 36/45 CPU pairs. Account for sampler sensitivity
+  when investigating per-query overhead. C avoided all heap fetches
+  for 12/15 probes in a separate replay. Check visibility coverage
+  and safe index-only projection for ordered scans.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

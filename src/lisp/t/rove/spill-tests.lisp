@@ -1368,6 +1368,19 @@
              (rove:ok (not (nth-value 1 (sql-iterator-next iterator)))))
         (close-sql-iterator iterator))))
 
+(rove:deftest portal-column-limit-stays-lazy
+    (let* ((project '(:project ((:expr (:col 1 :type :int4) :type :int4)) (:index-scan 0 42)))
+           (node (list :limit 0 project))
+           (slot (portal-wire-column-slot node)))
+      (rove:ok (eql slot 0))
+      (rove:ok (null (terminal-wire-column-slot node)))
+      (rove:ok (null (portal-wire-column-slot (list :limit 1 project nil nil :with-ties))))
+      (rove:ok (null (portal-wire-column-slot (list :limit 1 (append project (list '((:col 2))))))))
+      ;; Opening the child would require a registered relation.
+      (let ((iterator (make-terminal-wire-column-iterator node nil slot)))
+        (unwind-protect (rove:ok (not (nth-value 1 (sql-iterator-next iterator))))
+          (close-sql-iterator iterator)))))
+
 (rove:deftest terminal-column-projection-retains-owned-values-across-pulls
     (let* ((column (make-pg-column :type :int4))
            (table (make-pg-class :oid 42 :name "wire" :columns (vector column column)))

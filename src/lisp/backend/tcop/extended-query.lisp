@@ -819,8 +819,6 @@ portal owner so a bounded Execute can resume the same plan and snapshot.
 Detach active index scans before a suspended execution releases its leases.
 On completion or error, close the iterators while those leases are still held."
   (let ((count 0)
-        (*terminal-fetch-row* (when (and row-receiver (eq row-receiver *scalar-fetch-receiver*))
-                                (make-array 1)))
         (*select-routine-evaluator-cache* :empty)
         (*select-plpgsql-body-cache* :empty)
         (*select-plpgsql-template-cache* :pending)
@@ -844,7 +842,13 @@ On completion or error, close the iterators while those leases are still held."
                (relations *subquery-registered-relations*)
                (targets (extended-select-execution-targets execution))
                (iterator (extended-select-execution-iterator execution))
-               (terminal-slot (terminal-wire-column-slot (query-plan-physical plan))))
+               (terminal-slot (portal-wire-column-slot (query-plan-physical plan)))
+               ;; Both wire encoders consume the complete row before pulling again.
+               ;; Other receivers can keep a vector beyond the current Execute.
+               (*terminal-fetch-row*
+                 (when (and terminal-slot
+                            (if row-receiver (eq row-receiver *scalar-fetch-receiver*) stream))
+                   (make-array 1))))
           (call-with-select-index-lease-domain
            (query-plan-index-relfilenodes plan relations)
            (lambda ()

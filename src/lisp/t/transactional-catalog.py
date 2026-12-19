@@ -2645,10 +2645,23 @@ def verify_suspended_ordered_index_snapshot(port):
             sql = "SELECT id, payload FROM index_snapshot WHERE id >= 101 ORDER BY id LIMIT 3"
             plan = writer.query("EXPLAIN " + sql)
             assert any("Index Scan" in row[0] for row in plan), plan
+            # A residual filter still needs the varlena column beyond the output slot.
+            filtered = ("SELECT id FROM index_snapshot WHERE id >= 101 AND id < 111 "
+                        "AND payload = 'old' ORDER BY id LIMIT 3")
+            plan = explain_text(writer, "EXPLAIN " + filtered)
+            assert "Index Scan" in plan and "Sort" not in plan, plan
+            assert writer.query(filtered) == [["101"], ["104"], ["105"]]
+            assert writer.query("SELECT payload FROM index_snapshot WHERE id = 101 LIMIT 1 OFFSET 1") == []
             reader.query("BEGIN")
             try:
                 reader.query("DECLARE snapshot_probe NO SCROLL CURSOR FOR " + sql)
                 assert reader.query("FETCH 1 FROM snapshot_probe") == [["101", "old"]]
+                scalar = ("SELECT payload FROM index_snapshot WHERE id >= 101 AND id < 111 "
+                          "ORDER BY id LIMIT 3")
+                plan = explain_text(reader, "EXPLAIN " + scalar)
+                assert "Index Scan" in plan and "Sort" not in plan, plan
+                reader.query("DECLARE scalar_probe NO SCROLL CURSOR FOR " + scalar)
+                assert reader.query("FETCH 1 FROM scalar_probe") == [["old"]]
                 writer.query("UPDATE index_snapshot SET payload = 'new' WHERE id = 103")
                 writer.query("DELETE FROM index_snapshot WHERE id = 104")
                 writer.query("INSERT INTO index_snapshot VALUES (102, 'added')")
@@ -2656,6 +2669,7 @@ def verify_suspended_ordered_index_snapshot(port):
                 assert reader.query("FETCH ALL FROM snapshot_probe") == [
                     ["103", external], ["104", "old"],
                 ]
+                assert reader.query("FETCH ALL FROM scalar_probe") == [[external], ["old"]]
             finally:
                 reader.query("ROLLBACK")
             assert writer.query(sql) == [["101", "old"], ["102", "added"], ["103", "new"]]

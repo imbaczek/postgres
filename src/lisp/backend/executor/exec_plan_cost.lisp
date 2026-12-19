@@ -233,7 +233,7 @@ Keep the internal sort blocking."
                      (contribution right-unmatched left-unmatched right-residual left-residual
                                    (pg-column-statistics-distinct-count left-stats) (length left-mcv)))))))))
 
-(defun planner-join-base-scan (node)
+(defun base-scan-through-filters (node)
   "Recognize an input with unchanged base-table column numbering."
   (loop while (eq (first node) :filter) do (setf node (third node)))
   (when (member (first node) '(:seq-scan :index-scan)) node))
@@ -276,8 +276,8 @@ term to be an equality before estimating matches from the key distribution."
   "Combine key selectivities as in clauselist_selectivity without joint statistics.
 Only unfiltered base scans can use full-table distributions."
   (let* ((pairs (planner-equality-key-pairs join hash-keys))
-         (left-scan (and pairs (planner-join-base-scan left)))
-         (right-scan (and pairs (planner-join-base-scan right)))
+         (left-scan (and pairs (base-scan-through-filters left)))
+         (right-scan (and pairs (base-scan-through-filters right)))
          (left-relation (when left-scan (nth (second left-scan) relations)))
          (right-relation (when right-scan (nth (second right-scan) relations)))
          (left-table (getf left-relation :table))
