@@ -2918,9 +2918,11 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                    nil (aref record (+ width 2))))))
      (lambda () (close-sql-iterator winners)))))
 
-(defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch raw-projection-p
+(defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch source raw-projection-p
                                                 memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node)
   "Prepare the sort on the first pull and return one sorted row per call.
+SOURCE can replace INPUT for a blocking sort. It calls the sort consumer
+synchronously for each row and owns its scan resources.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
 when a full sort fits in memory. Keep the keys and list structure intact
@@ -2969,7 +2971,7 @@ owner, the iterator creates one and closes it after the reader and input."
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator))
-                                             (not (or distinct-node sorted-item-consumer)))))
+                                             (not (or distinct-node sorted-item-consumer)) source)))
                    (setf reader sorted)
                    (when (and items resident-items-consumer (eq method :in-memory))
                      (funcall resident-items-consumer items))
@@ -4442,19 +4444,26 @@ fixed fields only if the leading comparison passes."
           (declare (inline test))
           (if adaptive-rejector-p (make-adaptive-page-rejector #'test) #'test))))))
 
+(defun integer-page-checks (columns bindings &optional projected-slot)
+  "Group adjacent tests on a fixed-prefix column behind one read.
+Return the checks, whether every binding is covered and the reader
+whose value can also supply a scalar projection."
+  (let ((checks nil) (complete t) (project nil))
+    (loop for slot = (caar bindings) while slot
+          do (let ((reader (make-inline-integer-reader columns nil slot))
+                   (tests (loop while (eql slot (caar bindings)) collect (cdr (pop bindings)))))
+               (when (eql projected-slot slot) (setf project reader))
+               (if reader (push (cons reader tests) checks) (setf complete nil))))
+    (values (nreverse checks) complete project)))
+
 (defun make-integer-conjunction-rejector (columns bindings)
   "Use the leading comparison directly and group adjacent later bounds.
 The full row test still checks every term, including slots past a
 variable-width field."
-  (let ((first (pop bindings))
-        (checks nil))
-    (loop for slot = (caar bindings) while slot
-          do (let ((reader (make-inline-integer-reader columns nil slot))
-                   (tests (loop while (eql slot (caar bindings)) collect (cdr (pop bindings)))))
-               (when reader (push (cons reader tests) checks))))
+  (let* ((first (pop bindings))
+         (checks (integer-page-checks columns bindings)))
     ;; A selective leading term can mask useless extra reads. Pause
     ;; those independently when most of its survivors pass them.
-    (setf checks (nreverse checks))
     (make-integer-column-page-predicate
      columns (car first) (cdr first) t
      (when checks
@@ -4503,11 +4512,12 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
   "Prepare a WHERE test for a conjunction of simple integer comparisons.
 A NULL can reject the row immediately only when later terms cannot
 raise errors or have side effects. Leave mixed expressions to EVAL-EXPR.
-Return column/literal tests separately for early rejection on heap pages."
+Return column/literal tests for early rejection and a third value indicating
+whether those bindings cover the whole conjunction."
   (flet ((integer-operand-p (operand)
            (and (member (first operand) '(:col :const))
                 (member (expr-type operand) '(:int2 :int4 :int8)))))
-    (let ((tests nil) (bindings nil))
+    (let ((tests nil) (bindings nil) (complete page-tests-p))
       (dolist (term (where-conjuncts qual))
         (multiple-value-bind (test slot accept)
             (when (and (eq (first term) :binop)
@@ -4516,10 +4526,10 @@ Return column/literal tests separately for early rejection on heap pages."
               (make-scalar-column-comparison-filter term))
           (unless test (return-from bind-integer-scan-conjunction nil))
           (push test tests)
-          (when (and page-tests-p accept) (push (cons slot accept) bindings))))
+          (if (and page-tests-p accept) (push (cons slot accept) bindings) (setf complete nil))))
       (setf tests (nreverse tests))
       (values (lambda (row) (loop for test in tests always (funcall test row)))
-              (nreverse bindings)))))
+              (nreverse bindings) complete))))
 
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot reuse-row-p)
@@ -4610,7 +4620,8 @@ projection needs its own vector, and every sort key must use that vector."
                 (when bound (make-top-n-key-cutoff :item-size-bound bound))))))))
 
 (defun make-top-n-input-iterator (project relations order projected-only-p)
-  "Return the input iterator and any mutable state shared with the collector.
+  "Return an input iterator, mutable collector state and an optional source.
+When the third value is present it replaces the iterator, which is NIL.
 The state's CAR holds a reusable row and its CDR holds an optional key cutoff.
 The sorter takes ownership of retained vectors before the scanner can overwrite them."
   (let* ((reuse-p (not (or *datum-origin-capture* *query-plan-instrumentation-p* *query-sort-project*)))
@@ -4618,6 +4629,8 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
          (scratch (and reuse-p projected-only-p (not input)
                        (projected-top-n-scratch project relations order))))
     (when scratch
+      (let ((source (make-scalar-sort-source project relations scratch)))
+        (when source (return-from make-top-n-input-iterator (values nil scratch source))))
       (let ((project-row (bind-slot-projection (second project) :scratch scratch)))
         (return-from make-top-n-input-iterator
           (values (make-mapping-sql-iterator
@@ -4765,6 +4778,70 @@ and fallback decoding without a per-row callback for the consumer."
                  (unless ,handled (setf ,value (funcall ,fallback ,page ,offset ,limit)))
                  (when ,value ,@body)))))))))
 
+(defun make-integer-scalar-reader (table slot qual)
+  "Read the selected integer directly after proving every WHERE term.
+Unlike an early rejector, this reader must decline the entire plan if
+any conjunct needs ordinary row evaluation. Noncanonical tuples still
+use the same bound tests on a deformed row."
+  (multiple-value-bind (test bindings covered) (bind-integer-scan-conjunction qual t)
+    (when (and bindings covered)
+      (let* ((columns (pg-class-columns table))
+             (first (first bindings))
+             (leading (make-integer-column-page-predicate columns (car first) (cdr first)))
+             (last (reduce #'max bindings :key #'car :initial-value slot))
+             (scratch nil))
+        (multiple-value-bind (checks complete shared) (integer-page-checks columns (rest bindings) slot)
+          (let ((project (or shared (make-inline-integer-reader columns nil slot))))
+            (when (and leading complete project)
+              (values
+               (lambda (page start limit infomask)
+                 (multiple-value-bind (accepted handled) (funcall leading page start limit infomask)
+                   (if accepted
+                       (loop with result = nil
+                             for (reader . tests) in checks
+                             for value = (funcall reader page start limit)
+                             unless (loop for accept in tests always (funcall accept value))
+                               return (values nil t)
+                             when (eq reader shared) do (setf result value)
+                               finally (return (values (or result (funcall project page start limit)) t)))
+                       (values nil handled))))
+               (lambda (page start limit)
+                 (let ((row (deform-heap-tuple page columns :start start :limit limit
+                                                            :metadata :none :decode-through last
+                                                            :destination (or scratch (setf scratch (make-array (length columns)))))))
+                   (and (funcall test row) (aref row slot))))))))))))
+
+(defun make-scalar-sort-source (project relations scratch)
+  "Feed an eligible terminal projection to the blocking sort one page at
+a time. The ordinary iterator supports suspension between input rows but
+requires separate scan, filter and projection pulls for each survivor."
+  (let* ((input (third project))
+         (filtered (eq (first input) :filter))
+         (scan (if filtered (third input) input)))
+    (when (and (= 1 (length (second project))) (eq (first scan) :seq-scan)
+               (not *statement-statistics-store*) (not *select-toast-slice-plan*))
+      (let* ((relation (physical-scan-relation scan relations))
+             (table (getf relation :table))
+             (columns (pg-class-columns table))
+             (slot (1- (second (getf (first (second project)) :expr))))
+             (snapshot *current-snapshot*))
+        (when (and (not (getf relation :row-source)) (notany #'pg-column-dropped-p columns)
+                   (scan-integer-column-p columns slot))
+          (multiple-value-bind (reader fallback)
+              (if filtered
+                  (make-integer-scalar-reader table slot (second input))
+                  (make-scalar-page-reader table slot snapshot))
+            (when reader
+              (lambda (consume)
+                (flet ((scan-page (page my-xid cache)
+                         (do-visible-scalar-values (value page snapshot my-xid cache reader fallback)
+                           ;; The collector exchanges SCRATCH on admission.
+                           (setf (svref (car scratch) 0) value)
+                           (funcall consume (car scratch)))
+                         0))
+                  (declare (dynamic-extent #'scan-page))
+                  (map-heap-scan-pages table #'scan-page))))))))))
+
 (defun make-join-page-counter (relation probe test filter-slot accept span)
   "After the first replay, count a complete new page against the sealed
 inner frequencies. Return NIL while the caller still needs individual rows."
@@ -4834,6 +4911,46 @@ caller accepts a single COUNT(*) marker, including through identity views."
                    ;; A suspended portal need not retain the last deformed row.
                    (values (reduce-scalar-heap table snapshot (shiftf reader nil)
                                                (shiftf fallback nil) descriptors) t)))))))))))
+
+(defun make-physical-sort-iterator (node relations sorted-item-consumer distinct-node)
+  "Select the input and projection strategy before building the blocking sort."
+  (let ((child (physical-buffered-node-child node))
+        (metadata (when (and *query-plan-instrumentation-p* *cte-active-plan*)
+                    (gethash node (query-plan-metadata *cte-active-plan*)))))
+    ;; If a key needs an SRF value, keep expansion below sort instead of
+    ;; moving it above the sort and changing the key's evaluation point.
+    (multiple-value-bind (set-node width calls)
+        (postponable-sort-project-set node child distinct-node)
+      (when set-node
+        (return-from make-physical-sort-iterator
+          (make-sorted-project-set-iterator node child set-node width calls relations metadata
+                                            sorted-item-consumer distinct-node))))
+    (let* ((deferred (unless (and distinct-node (eql (fourth distinct-node) 0))
+                       (sort-projection-deferred-slots node child)))
+           (*query-sort-project* (and deferred (cons child deferred)))
+           (bounded-p (eq (first node) :top-n))
+           (projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
+                                  (eq (or distinct-node node) *select-terminal-sort-node*)
+                                  (null deferred)
+                                  (not *datum-origin-capture*))))
+      (multiple-value-bind (input scratch source)
+          (if bounded-p
+              (make-top-n-input-iterator child relations (second node) projected-only-p)
+              (make-physical-plan-iterator child relations))
+        (let ((buffer (make-select-sort-iterator
+                       input (second node) :scratch scratch :source source
+                       :limit (and bounded-p (third node))
+                       :metadata metadata :sorted-item-consumer sorted-item-consumer
+                       :distinct-node distinct-node :sort-node node
+                       :projected-only-p projected-only-p)))
+          (if deferred
+              (make-mapping-sql-iterator
+               buffer
+               (lambda (row)
+                 (multiple-value-bind (projected origins)
+                     (finish-sort-project-row row (second child) deferred)
+                   (values projected t origins))))
+              buffer))))))
 
 (defun %make-physical-plan-iterator (node relations &optional sorted-item-consumer distinct-node)
   (case (first node)
@@ -4919,41 +5036,5 @@ caller accepts a single COUNT(*) marker, including through identity views."
                (make-hash-aggregate-iterator input groups (third node))
                (make-ungrouped-count-iterator input (third node))))))
     ((:sort :top-n)
-     (let ((child (physical-buffered-node-child node))
-           (metadata (when (and *query-plan-instrumentation-p* *cte-active-plan*)
-                       (gethash node (query-plan-metadata *cte-active-plan*)))))
-       ;; If a key needs an SRF value, keep expansion below sort instead of
-       ;; moving it above the sort and changing the key's evaluation point.
-       (multiple-value-bind (set-node width calls)
-           (postponable-sort-project-set node child distinct-node)
-         (when set-node
-           (return-from %make-physical-plan-iterator
-             (make-sorted-project-set-iterator node child set-node width calls relations metadata
-                                               sorted-item-consumer distinct-node))))
-       (let* ((deferred (unless (and distinct-node (eql (fourth distinct-node) 0))
-                          (sort-projection-deferred-slots node child)))
-              (*query-sort-project* (and deferred (cons child deferred)))
-              (bounded-p (eq (first node) :top-n))
-              (projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
-                                     (eq (or distinct-node node) *select-terminal-sort-node*)
-                                     (null deferred)
-                                     (not *datum-origin-capture*))))
-         (multiple-value-bind (input scratch)
-             (if bounded-p
-                 (make-top-n-input-iterator child relations (second node) projected-only-p)
-                 (make-physical-plan-iterator child relations))
-           (let ((buffer (make-select-sort-iterator
-                          input (second node) :scratch scratch
-                          :limit (and bounded-p (third node))
-                          :metadata metadata :sorted-item-consumer sorted-item-consumer
-                          :distinct-node distinct-node :sort-node node
-                          :projected-only-p projected-only-p)))
-             (if deferred
-                 (make-mapping-sql-iterator
-                  buffer
-                  (lambda (row)
-                    (multiple-value-bind (projected origins)
-                        (finish-sort-project-row row (second child) deferred)
-                      (values projected t origins))))
-                 buffer))))))
+     (make-physical-sort-iterator node relations sorted-item-consumer distinct-node))
     (otherwise (ereport "0A000" "unsupported resumable producer node ~a" (first node)))))

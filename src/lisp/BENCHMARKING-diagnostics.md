@@ -860,6 +860,51 @@ All 135 RSS growth pairs passed 3×. At 2×, three CPU pairs and 75 RSS
 growth pairs passed. Peak RSS reached 384,172 KiB Lisp and 99,248 KiB
 C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
 
+## P03 scalar input for bounded sorts
+
+The [sequential scan](backend/executor/exec_cursor.lisp) can now feed
+one projected integer directly from visible heap tuples to the
+[bounded sorter](backend/executor/exec_sort.lisp). The sorter consumes
+its input before returning the first row, so the scan can walk whole
+pages. Like [PostgreSQL tuplesort](../backend/utils/sort/tuplesort.c),
+the collector owns the retained values. It still handles ties, memory
+accounting, spills and merging.
+
+The reader requires every predicate term to have a fixed-prefix integer
+test. It checks the leading comparison first, groups adjacent bounds and
+reuses the decoded sort value when possible. NULL bitmaps and older tuple
+layouts use ordinary deformation. Incomplete bindings, computed projections
+and instrumented scans use the existing iterator. The wire test checks
+projected NULLs, a missing column and column comparisons against C
+with Lisp work memory set to 64 KiB and 4 MiB.
+
+On CPU 11 each case alternated the direct source off and on for a warmup
+pair and three ABBA blocks. Every ordered row matched. An initial version
+that looped over all groups including the first slowed the two narrowest
+cases by 4.57–5.61%. Binding the leading comparison separately improved
+all 36 pairs. Values are median paired changes from the iterator path.
+
+| Basis points | LIMIT | CPU | Allocation |
+|---:|---:|---:|---:|
+| 1 | 10 | −19.29% | −67.53% |
+| 100 | 10000 | −20.74% | −32.17% |
+| 1000 | 10 | −31.54% | −67.85% |
+| 5000 | 10 | −46.90% | −68.43% |
+| 5000 | 100 | −46.83% | −67.97% |
+| 5000 | 10000 | −41.86% | −33.31% |
+
+The existing smallint, bigint, dense and nullable controls used four
+BAAB blocks of 30-query batches per case. CPU improved in 31/32 pairs
+with median changes of −18.94% CPU and −78.55% allocation.
+
+Three fresh server pairs ran all 15 sequential cases from
+[range-reference.py](t/range-reference.py). All 45 CPU pairs passed
+3× and 22 passed 2×. At 5,000 basis points the CPU medians were 1.806×,
+1.280× and 1.034× for LIMIT 10, 100 and 10000 respectively.
+All 45 RSS growth pairs passed 2×. Absolute peaks reached 190,952 KiB
+Lisp and 60,812 KiB C. The local archive is
+`../pg-ha-artifacts/pg-scalar-sort.4z6XF5`. Suite v1 is unchanged.
+
 ## P03 index residual prefilter
 
 [PostgreSQL's IndexNext](../backend/executor/nodeIndexscan.c) fetches

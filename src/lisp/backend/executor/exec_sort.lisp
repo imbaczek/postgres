@@ -922,7 +922,7 @@ that would need another pass must first write the remaining rows."
   "True when every key can be read from the projected vector alone."
   (every (lambda (entry) (eq (caar entry) :sort-output)) order))
 
-(defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p)
+(defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p source)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
 A third value supplies the resident list for a second forward cursor when available.
@@ -982,7 +982,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                nil))
       (unwind-protect
            (progn
-             (map-sql-iterator input #'consume)
+             (if source (funcall source #'consume) (map-sql-iterator input #'consume))
              (when top-n
                (setf (query-sort-run-buffer-items buffer)
                      (map 'list retain (select-top-n-collector-heap top-n))))

@@ -241,6 +241,19 @@ def verify_reference(connection, reference):
         assert connection.query(query) == reference.query(query), query
     print("144 composite range queries matched C PostgreSQL")
     verify_ordered_rechecks(connection, reference)
+    for peer in (connection, reference):
+        peer.query("DROP INDEX bounds_ix")
+        peer.query("ALTER TABLE bounds ADD COLUMN rank_value bigint DEFAULT 7")
+        peer.query("INSERT INTO bounds VALUES (12,101,'late',9), (12,102,'skip',NULL)")
+    for memory in ("64kB", "4MB"):
+        connection.query(f"SET work_mem = '{memory}'")
+        for predicate in ("", "WHERE tenant = 12 AND seq >= 20 AND seq < 50",
+                          "WHERE tenant = 12 AND rank_value >= 7 AND rank_value < 9",
+                          "WHERE tenant >= 10 AND seq >= tenant"):
+            query = f"SELECT seq FROM bounds {predicate} ORDER BY seq DESC NULLS FIRST LIMIT 1200"
+            plan = explain_text(connection, "EXPLAIN " + query)
+            assert "Seq Scan" in plan and "Top-N Sort" in plan, plan
+            assert connection.query(query) == reference.query(query), query
 
 
 def main(reference_bin=None):
