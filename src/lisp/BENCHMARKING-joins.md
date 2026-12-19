@@ -3290,6 +3290,56 @@ The local archive `../pg-ha-artifacts/pg-sort-read.x4DIIl` contains
 the traces, comparisons, discarded read patch and regression logs.
 Suite v1 is unchanged.
 
+## Keeping the final sort run in memory
+
+The scalar spill codec accounted for many samples in the preceding
+profile. Inlining its scalar cases grew compiled encoder and decoder
+code from 11,038 to 26,170 bytes. CPU fell 1.44% across the six lookups
+and changed by +0.12% and −0.07% on the independent external sorts.
+That trial was discarded.
+
+[PostgreSQL tuplesort](../backend/utils/sort/tuplesort.c) flushes the
+last run before merging. The Lisp trace showed ordinary sorts with
+8–488 rows still resident at that point. The final merge now takes a
+sorted list directly if the input count fits the fan-in and the retained
+rows leave room for the shared 4 KiB decode buffer and a decoded item
+per file. This estimates row storage and omits small merge bookkeeping
+objects. The resident run participates in the disjoint range check
+and otherwise joins the merge heap with its original tie breakers.
+The 488-row LEAD output still required a file under this budget.
+
+The six lookups at 64 kB alternated the `d9a3f7b3e89` and candidate
+merge functions on CPU 6 in 12 balanced pairs of 20 executions each.
+Every row matched C. Total CPU fell 3.77% and allocation fell 3.38%.
+CPU improved in 52/72 pairs and allocation in all 72. A separate
+trace measured 532,317 spill bytes, down 10.59% from 595,340.
+
+| Lookup | Paired CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|
+| bigint LAG | −4.22% | −5.02% | 3.18× |
+| smallint LEAD | −5.90% | −4.81% | 4.62× |
+| LEAD IGNORE NULLS | −5.53% | −4.44% | 4.54× |
+| Frame | −1.77% | −2.34% | 4.72× |
+| Mixed | −1.49% | −2.11% | 7.15× |
+| varchar(127) LAG | −2.05% | −3.27% | 3.40× |
+
+The three independent 2,048-row sorts at 128 kB used eight pairs of ten
+executions per query. Terminal CPU fell 5.56% and allocation fell 6.93%.
+Derived tables used 0.13% more CPU and 0.44% less allocation. Reverse
+and forward order measured +9.49% and −9.54% CPU with opposing GC
+imbalances. Reversing the start order with 12 pairs of 20 executions
+gave +1.66% and +0.24%, with total derived CPU up 0.46%.
+
+Three fresh server pairs per lookup passed 2/18 CPU at 3× and 18/18
+ready-relative RSS at 2×, peaking at 160,652 KiB Lisp and 20,192 KiB C.
+Mixed collected in all three trials, spending 2.22–2.90 ms on GC.
+Its median ratio excluding GC was 4.18×. The table includes GC.
+The 13-expression control passed 35/39 CPU and 39/39 RSS growth, with
+all CPU medians below 3× and peaks of 159,564 and 18,044 KiB.
+Suite v1 is unchanged. The local archive
+`../pg-ha-artifacts/pg-spill-scalars.MHudgg` includes the discarded
+codec patch, timings, quota boundary and early-close test logs.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

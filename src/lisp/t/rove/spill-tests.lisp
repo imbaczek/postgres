@@ -1942,6 +1942,73 @@
                                   '(#("{\"id\":null}" 1) #("{\"id\":null}" 2)))))))
         (setf (symbol-function 'make-sql-set-function-iterator) original))))
 
+(cl-spec:defproperty resident-sort-run-order
+    ((middle (range integer 0 8)) (take (range integer 0 6)))
+  (:about finish-query-sort-run-buffer)
+  (:trials (:normal 24))
+  (let ((*query-temp-directory* (uiop:temporary-directory))
+        (*query-temp-file-limit-bytes* nil))
+    (loop for descending in '(nil t)
+          always
+          (with-query-temp-files ()
+                                 (let* ((order (list (cons '(:sort-output 1 :type :int4) descending)))
+                                        (buffer (make-query-sort-run-buffer :memory-limit 8192 :order order))
+                                        (keys (vector 2 1 7 6 middle middle))
+                                        (expected (stable-sort (loop for i below 6 collect i)
+                                                               (if descending #'> #'<) :key (lambda (i) (aref keys i))))
+                                        (reader nil))
+                                   (and
+                                    (unwind-protect
+                                         (progn
+                                           (loop for key across keys for i from 0
+                                                 for item = (make-query-sort-item i nil (vector key))
+                                                 do (offer-query-sort-run-item buffer item (projected-sort-item-charge item))
+                                                    (when (member i '(1 3)) (flush-query-sort-run buffer nil)))
+                                           ;; Only the first two runs can use temp space.
+                                           (setf (query-temp-quota-limit *query-temp-quota*)
+                                                 (query-temp-quota-used-bytes *query-temp-quota*))
+                                           (setf reader (finish-query-sort-run-buffer buffer))
+                                           (and (loop repeat take for index in expected
+                                                      for item = (sql-iterator-next reader)
+                                                      always (and item (= index (query-sort-item-sequence item))
+                                                                  (= (aref keys index) (aref (query-sort-item-row item) 0))))
+                                                (or (< take 6) (not (nth-value 1 (sql-iterator-next reader))))))
+                                      (close-sql-iterator reader)
+                                      (close-query-sort-run-buffer buffer))
+                                    (zerop (query-temp-quota-used-bytes *query-temp-quota*))))))))
+
+(rove:deftest resident-sort-run-order-check
+    (unit-check-property 'resident-sort-run-order))
+
+(rove:deftest resident-sort-run-budget
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (*query-temp-file-limit-bytes* nil)
+           (order '(((:sort-output 1 :type :int4))))
+           (charge (projected-sort-item-charge (make-query-sort-item 0 nil #(1)))))
+      (dolist (key '(1 2))
+        (dolist (shortfall '(0 1))
+          (with-query-temp-files ()
+                                 ;; One decoded disk item, one resident item and the shared buffer.
+                                 (let* ((limit (- (+ +query-sort-spill-buffer-size+ (* 2 charge)) shortfall))
+                                        (buffer (make-query-sort-run-buffer :memory-limit limit :order order))
+                                        (reader nil))
+                                   (unwind-protect
+                                        (progn
+                                          (offer-query-sort-run-item buffer (make-query-sort-item 0 nil #(1)) charge)
+                                          (flush-query-sort-run buffer nil)
+                                          (let ((bytes (query-temp-quota-used-bytes *query-temp-quota*)))
+                                            (offer-query-sort-run-item buffer (make-query-sort-item 1 nil (vector key)) charge)
+                                            (multiple-value-bind (iterator method) (finish-query-sort-run-buffer buffer)
+                                              (setf reader iterator)
+                                              (rove:ok (eq method (if (= key 1) :external-merge :external-runs)))
+                                              (rove:ok (= (query-temp-quota-used-bytes *query-temp-quota*)
+                                                          (* bytes (1+ shortfall))))
+                                              (rove:ok (equal '(0 1)
+                                                              (loop for item = (sql-iterator-next reader)
+                                                                    while item collect (query-sort-item-sequence item)))))))
+                                     (close-sql-iterator reader)
+                                     (close-query-sort-run-buffer buffer))))))))
+
 (rove:deftest external-sort-publishes-reader-before-enabling-interrupts
     (let* ((directory (merge-pathnames (format nil "pg-sort-handoff-~a/" (gensym))
                                        (uiop:temporary-directory)))

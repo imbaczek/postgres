@@ -332,9 +332,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   also avoided partition spill and saved 22% CPU. [Writing blocks of
   sorted records](BENCHMARKING-joins.md#writing-blocks-of-sorted-records)
   saved 2.03% CPU and reduced accounting calls from 9,000 to 290.
-  Only 1/18 spill pairs met 3× CPU with medians of 3.63–4.60×. Profile
-  encoding, decoding and merge comparisons while preserving early
-  termination, resume and cleanup.
+  [Keeping the last run in memory](BENCHMARKING-joins.md#keeping-the-final-sort-run-in-memory)
+  reduced spill bytes 10.59% and CPU 3.77%. Only 2/18 spill pairs
+  met 3× CPU. Mixed collected in all three trials and still took 4.18×
+  C CPU excluding GC. Reduce the data retained for sorting and replay
+  while preserving early termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

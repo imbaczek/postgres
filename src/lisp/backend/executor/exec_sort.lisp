@@ -80,6 +80,12 @@ and two permutation arrays, which ordinary runs do not own."
                    (setf result (nconc bucket result)))
         result))))
 
+(defun query-sort-run-bounds (path first last order)
+  "Describe the run by its file and leading integer range. NIL denotes a resident run."
+  (let ((start (and order first (query-sort-item-key first (first order) 0)))
+        (end (and order last (query-sort-item-key last (first order) 0))))
+    (values path (and (typep start 'fixnum) start) (and (typep end 'fixnum) end))))
+
 (defun write-query-sort-run (items order &optional (buffer (make-query-sort-spill-buffer)))
   "Write a stable sorted run and return its path and leading fixnum bounds."
   (let ((sorted (sb-sys:with-interrupts
@@ -106,9 +112,7 @@ and two permutation arrays, which ordinary runs do not own."
                        (setf last-item item))
                      (when (plusp used)
                        (write-compact-sort-spill-frame output pathname buffer 0 used)))
-                   (let ((start (and order sorted (query-sort-item-key (first sorted) (first order) 0)))
-                         (end (and order last-item (query-sort-item-key last-item (first order) 0))))
-                     (values pathname (and (typep start 'fixnum) start) (and (typep end 'fixnum) end)))))
+                   (query-sort-run-bounds pathname (first sorted) last-item order)))
              (setf complete t))
         (unless complete
           (when owned (delete-query-temp-file owned)))))))
@@ -124,15 +128,16 @@ across runs, while preserving the order of equal keys."
                   always (or (null next) (funcall less-p (third run) (second next))))
         ordered))))
 
-(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item reuse-consumed-items-p)
+(defun make-query-sort-merge-iterator (runs order &key delete-runs-p read-item reuse-consumed-items-p resident)
   "Pull stable sort items from runs, keeping one decoded item per input.
+RESIDENT supplies one sorted list, represented by a heap entry with no input stream.
 Ordinary items own their payloads and share one decode buffer.
 READ-ITEM supplies a custom decoder for intermediate merges; it takes precedence over reuse.
 With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item.
 The iterator closes inputs at EOF and closes any active inputs on teardown.
 DELETE-RUNS-P also releases exhausted run files and removes the remaining
 runs at teardown, including after an early stop."
-  (let ((heap (make-array (length runs)))
+  (let ((heap (make-array (+ (length runs) (if resident 1 0))))
         (streams nil)
         (buffer nil)
         (count 0)
@@ -177,16 +182,21 @@ runs at teardown, including after an early stop."
                          (progn
                            (setf (aref heap count) (cons item input))
                            (incf count))))))
+               (when resident
+                 (setf (aref heap count) (cons (pop resident) nil))
+                 (incf count))
                (loop for position downfrom (1- (floor count 2)) to 0
                      do (sift-down position))
                (setf initialized t))
              (advance ()
                (when (plusp count)
                  (let* ((entry (aref heap 0))
-                        (next (read-next (cdr entry) (when reuse-consumed-items-p (car entry)))))
+                        (next (if (cdr entry)
+                                  (read-next (cdr entry) (when reuse-consumed-items-p (car entry)))
+                                  (or (pop resident) +query-spill-eof+))))
                    (if (eq next +query-spill-eof+)
                        (progn
-                         (retire-input (cdr entry))
+                         (when (cdr entry) (retire-input (cdr entry)))
                          (decf count)
                          (setf (aref heap 0) (aref heap count)
                                (aref heap count) nil))
@@ -205,8 +215,9 @@ runs at teardown, including after an early stop."
          (when delete-runs-p
            (dolist (path runs) (delete-query-temp-file path))))))))
 
-(defun make-disjoint-query-sort-iterator (runs &optional reuse-consumed-items-p)
+(defun make-disjoint-query-sort-iterator (runs &optional reuse-consumed-items-p resident)
   "Pull strictly ordered runs, reclaiming each file before opening the next.
+A run with no pathname consumes the sorted RESIDENT list.
 With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item."
   (let ((input nil)
         (path nil)
@@ -217,6 +228,10 @@ With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item.
        (loop
          (unless input
            (unless runs (return))
+           (unless (caar runs)
+             (let ((item (pop resident)))
+               (unless resident (pop runs))
+               (return (values item t))))
            (sb-sys:without-interrupts
              (setf path (first (pop runs))
                    input (open-query-temp-input path t))))
@@ -231,7 +246,7 @@ With REUSE-CONSUMED-ITEMS-P, the next pull may overwrite the last returned item.
      (lambda ()
        (unwind-protect (finish-query-temp-stream input nil)
          (when path (delete-query-temp-file path))
-         (dolist (run runs) (delete-query-temp-file (first run))))))))
+         (dolist (run runs) (when (first run) (delete-query-temp-file (first run)))))))))
 
 (defun stream-query-sort-runs (runs order callback &optional read-item)
   (let ((iterator (make-query-sort-merge-iterator runs order :read-item read-item)))
@@ -527,12 +542,15 @@ and the 256-entry histogram in BUCKETS."
         (order leading descending-leading-p)))
     input))
 
-(defun open-query-sort-runs (runs order memory-limit max-item-bytes publish &optional reuse-consumed-items-p)
+(defun open-query-sort-runs (runs order memory-limit max-item-bytes publish &optional reuse-consumed-items-p resident)
   "Open sorted RUNS and publish their reader before admitting interrupts."
-  (let ((disjoint (disjoint-query-sort-runs runs (order-descending-p (cdar order)))))
+  (let* ((all-runs (if resident
+                       (cons (multiple-value-list (query-sort-run-bounds nil (first resident) (car (last resident)) order)) runs)
+                       runs))
+         (disjoint (disjoint-query-sort-runs all-runs (order-descending-p (cdar order)))))
     (if disjoint
         (sb-sys:without-interrupts
-          (let ((reader (make-disjoint-query-sort-iterator disjoint reuse-consumed-items-p)))
+          (let ((reader (make-disjoint-query-sort-iterator disjoint reuse-consumed-items-p resident)))
             (funcall publish reader)
             (values reader :external-runs)))
         (let* ((paths (mapcar #'first runs))
@@ -548,7 +566,7 @@ and the 256-entry histogram in BUCKETS."
                          do (setf paths (merge-query-sort-run-pass paths order fan-in #'register-run max-item-bytes)))
                    (sb-sys:without-interrupts
                      (let ((reader (make-query-sort-merge-iterator paths order :delete-runs-p t
-                                                                               :reuse-consumed-items-p reuse-consumed-items-p)))
+                                                                               :resident resident :reuse-consumed-items-p reuse-consumed-items-p)))
                        (funcall publish reader)
                        (setf complete t)
                        (values reader :external-merge))))
@@ -835,6 +853,20 @@ and the 256-entry histogram in BUCKETS."
         (query-sort-run-buffer-compact-run buffer) nil
         (query-sort-run-buffer-bytes buffer) 0))
 
+(defun take-resident-sort-run (buffer)
+  "Keep the last ordinary run only when the final merge fits in memory.
+Allow for the shared decode buffer and a decoded item per file. A merge
+that would need another pass must first write the remaining rows."
+  (let ((items (query-sort-run-buffer-items buffer))
+        (files (length (query-sort-run-buffer-runs buffer))))
+    (when (and items (< files +query-sort-merge-fan-in+)
+               (<= (+ (query-sort-run-buffer-bytes buffer)
+                      +query-sort-spill-buffer-size+
+                      (* files (query-sort-run-buffer-max-item-bytes buffer)))
+                   (query-sort-run-buffer-memory-limit buffer)))
+      (setf (query-sort-run-buffer-items buffer) nil)
+      (sort-query-items (nreverse items) (query-sort-run-buffer-order buffer)))))
+
 (defun finish-query-sort-run-buffer (buffer &optional arena top-n-p publish reuse-consumed-items-p)
   "Return the sorted iterator and method, transferring buffered items to the reader."
   (let ((order (query-sort-run-buffer-order buffer))
@@ -851,15 +883,16 @@ and the 256-entry histogram in BUCKETS."
             (query-sort-run-buffer-compact-key-slots buffer) nil))
     (cond
       ((query-sort-run-buffer-runs buffer)
-       (flush-query-sort-run buffer arena)
-       (setf (query-sort-run-buffer-spill-buffer buffer) nil)
-       (flet ((handoff (reader)
-                (when publish (funcall publish reader))
-                (setf (query-sort-run-buffer-runs buffer) nil)))
-         (open-query-sort-runs (reverse (query-sort-run-buffer-runs buffer)) order
-                               (query-sort-run-buffer-memory-limit buffer)
-                               (query-sort-run-buffer-max-item-bytes buffer)
-                               #'handoff reuse-consumed-items-p)))
+       (let ((resident (unless (or arena top-n-p) (take-resident-sort-run buffer))))
+         (unless resident (flush-query-sort-run buffer arena))
+         (setf (query-sort-run-buffer-spill-buffer buffer) nil)
+         (flet ((handoff (reader)
+                  (when publish (funcall publish reader))
+                  (setf (query-sort-run-buffer-runs buffer) nil)))
+           (open-query-sort-runs (reverse (query-sort-run-buffer-runs buffer)) order
+                                 (query-sort-run-buffer-memory-limit buffer)
+                                 (query-sort-run-buffer-max-item-bytes buffer)
+                                 #'handoff reuse-consumed-items-p resident))))
       (t
        (let ((items (query-sort-run-buffer-items buffer)))
          (unless top-n-p (setf items (copy-sort-run-into-arena items arena)))
