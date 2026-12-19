@@ -2556,6 +2556,75 @@ the final pairs in `izfinalpaired.log`, the earlier 12-case probe,
 a script syntax failure and a cold compilation startup timeout.
 Precompiling the isolated cache allowed the window checks to finish.
 
+## Reusing scalar SQL evaluators
+
+The [scalar executor](backend/executor/exec_routine_ddl.lisp) can reuse
+compiled, dependency-free expressions across VOLATILE calls. Like
+[fmgr_sql](../backend/executor/functions.c), it preserves the per-command
+snapshot boundary. It detaches index scans before volatile execution,
+advances the command ID, checks for interrupts and restores the caller's
+snapshot. A literal LIMIT or OFFSET may keep the sole row of a source-free
+SELECT. Such bodies remain ineligible for portal inlining. Dynamic counts,
+suppressed rows and statement statistics retain normal execution.
+
+Tracing five 1,000-row queries with the stored call from the preceding
+section showed 5,000 inner plans consuming 26.0 MB before the change.
+After warming, the same calls made no inner plans and still started
+5,005 statements including the five outer queries. Inclusive allocation
+in the scalar executor fell from 36.3 to 1.21 MB. Counts include the
+tracing overhead.
+
+Four ABBA blocks on CPU 9 switched between the evaluator from
+`c602dbead60` and the revised one with separate caches. Each trial
+checked 1,000 results. All 48 newly eligible pairs used less CPU and
+allocated less. Changes are medians of paired differences. The last
+column uses three fresh C/Lisp pairs on the same fixture.
+
+| Case | CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|
+| Stored call in SUM with OFFSET 0 | −76.19% | −86.85% | 2.26× |
+| Same call in projection | −79.99% | −93.54% | 1.61× |
+| Plain volatile int4 | −85.58% | −93.13% | 7.71× |
+| Strict bigint with NULLs and LIMIT 2 | −85.78% | −93.39% | 1.47× |
+| Stable smallint input with LIMIT 1 before cancellation fix | −91.71% | −96.52% | 0.82× |
+| Text concatenation with FETCH FIRST | −84.95% | −92.47% | 1.47× |
+| Plain stable control | +3.37% | −0.36% | 4.34× |
+| OFFSET 1 fallback | −2.44% | +0.02% | 11.54× |
+
+The stable control retained the direct evaluator call. An additional
+32 pairs showed 20 faster, with median CPU down 2.66% and allocation
+up 0.14%. Against C the eight cases passed 15/24 CPU pairs at 3× and
+13/24 at 2×. RSS growth passed 24/24 at 2×. Absolute peaks were 159,828
+and 18,116 KiB on Lisp and C.
+
+Review added a cancellation check for stable and immutable routines
+with row counts, matching the first pull of the original iterator.
+The stable smallint case was the only affected row in this comparison.
+Its separate eight-pair check reduced CPU by 90.86% and allocation by
+96.27%. All three fresh pairs passed 2× CPU and RSS growth with median
+CPU 0.705× C. Peaks were 159,288 and 17,968 KiB.
+
+In the full 13-case window sequence, the stored call fell from 13.28×
+to 5.72× median CPU. All three samples included GC (2.28–3.09 ms CPU).
+Median elapsed time was 8.22 ms on Lisp and 4.04 ms on C. Allocation
+fell from 7.91 to 1.01 MB. Keep this result separate from the 2.26×
+case above, where the stored function ran first. Across the sequence,
+13/39 CPU pairs passed 3× (previously 18/39), three passed 2× and all
+39 RSS pairs passed 2×. Absolute peaks were 159,860 and 18,300 KiB.
+In a same-backend ABBA comparison of these 13 cases the stored call
+improved in 8/8 pairs (−78.22% CPU and −86.75% allocation). The other
+12 do not invoke stored routines. They split 47/96 faster with median
+changes of +0.67% CPU and −0.002% allocation. Moving int4 and int2
+AVG had higher CPU medians by 12.72% and 6.43% respectively.
+
+The local archive `../pg-ha-artifacts/pg-scalar-call.nbJI7t` includes
+the comparisons in `javab.log`, `javhold.log`, `javpairs.log` and
+`jawab.log`, plus `japollab.log` and `japollhold.log` after review.
+It retains earlier trials, including an initial server whose pre-query
+high-water mark reached 325,352 KiB during a cold build. The final
+comparison precompiled the system separately from unit tests. These
+diagnostics leave Suite v1 unchanged.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

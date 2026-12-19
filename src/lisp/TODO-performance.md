@@ -228,9 +228,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   observation at 3.095×. Keep the existing spill and resident controls.
 - [x] Estimate [window scalar calls and casts](BENCHMARKING-joins.md#window-function-and-cast-estimates)
   with catalog costs, including CASE, COALESCE and FILTER inputs.
-- [ ] Profile window expression execution. The stored SQL call with
-  OFFSET 0 used 13.28× C CPU and allocated 7.91 MB for 1,000 rows.
-  Keep the partitioned MOD and FILTER case and moving aggregate controls.
+- [ ] Reduce window expression CPU. [Reusing scalar SQL evaluators](BENCHMARKING-joins.md#reusing-scalar-sql-evaluators)
+  brought the stored SQL call from 13.28× to 5.72× C with GC and 2.26×
+  when run first. The partitioned MOD and FILTER case still took 5.00×.
+  Keep the moving aggregate controls and profile shared expression work.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

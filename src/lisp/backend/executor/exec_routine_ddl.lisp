@@ -719,15 +719,27 @@ A no-op sealed callback keeps statement ownership and suppresses wire output."
                        (simple-routine-expression-p (second expression) t allow-columns-p)
                        (simple-routine-expression-p (third expression) t allow-columns-p))))))
 
-(defun prepare-simple-sql-routine-expression (routine &optional input-collation)
-  "Plan one plain SELECT under INPUT-COLLATION and retain its typed expression."
+(defun scalar-select-keeps-row-p (key count)
+  "Recognize literal row counts that preserve a source-free SELECT's single row.
+Leave dynamic counts, invalid ranges and suppressed rows to the iterator."
+  (when (member key '(:limit :offset))
+    (let ((value (if (and (consp count) (eq (first count) :const)) (second count) count)))
+      (or (eq value +null+)
+          (and (integerp value)
+               (if (eq key :offset) (zerop value) (<= 1 value +int8-max+)))))))
+
+(defun prepare-simple-sql-routine-expression (routine &optional input-collation execution-p)
+  "Retain the typed expression of one source-free SELECT.
+Execution may ignore literal counts that keep the row. Portal inlining
+still rejects LIMIT and OFFSET to preserve routine replacement behavior."
   (let* ((statements (parsed-stored-routine-body routine))
          (statement (first statements))
          (targets (getf statement :targets)))
     (when (and (null (rest statements)) (eq (getf statement :type) :select)
                (null (rest targets))
                (loop for (key value) on statement by #'cddr
-                     always (or (null value) (member key '(:type :targets))))
+                     always (or (null value) (member key '(:type :targets))
+                                (and execution-p (scalar-select-keeps-row-p key value))))
                (simple-routine-expression-p (getf (first targets) :expr)))
       (let* ((*plpgsql-execution-p* nil)
              (*sql-routine-parse-context* routine)
@@ -743,7 +755,7 @@ A no-op sealed callback keeps statement ownership and suppresses wire output."
              (expression (getf (first prepared) :expr)))
         (when (simple-routine-expression-p expression t)
           (scalar-routine-source-type prepared (pg-routine-result-type routine))
-          expression)))))
+          (values expression (or (getf statement :offset) (getf statement :limit))))))))
 
 (defun cheap-repeated-routine-argument-p (argument)
   "Recognize cheap immutable inputs for portal descriptor retention.
@@ -930,8 +942,7 @@ sharing the compiled operands."
                 (native-concat-length a b mode :text))))))))))
 
 (defun make-simple-sql-routine-evaluator
-    (routine &optional (expression (prepare-simple-sql-routine-expression routine))
-               (argument-layout :list) concat-length-p)
+    (routine expression &optional (argument-layout :list) concat-length-p)
   (when expression
     (multiple-value-bind (evaluate measure)
         (make-simple-routine-expression-evaluator expression argument-layout concat-length-p)
@@ -956,17 +967,29 @@ sharing the compiled operands."
 (defvar *select-routine-evaluator-cache* nil
   "Last scalar evaluator within one SELECT slice, or NIL outside a slice.")
 
+(defun compile-cached-scalar-select (routine)
+  "Preserve the first iterator interrupt check for newly admitted SELECTs.
+Volatile calls poll inside their fresh snapshot. Plain stable calls have
+always evaluated directly in the caller's snapshot."
+  (multiple-value-bind (expression row-count)
+      (prepare-simple-sql-routine-expression routine nil t)
+    (let ((evaluate (make-simple-sql-routine-evaluator routine expression)))
+      (if (and evaluate row-count (not (eq (pg-routine-volatility routine) :volatile)))
+          (lambda (inputs)
+            (check-for-interrupts)
+            (funcall evaluate inputs))
+          evaluate))))
+
 (defun shared-simple-sql-routine-evaluator (routine table)
   (multiple-value-bind (cached present)
       (sb-thread:with-mutex (*parsed-routine-body-lock*)
         (gethash routine table))
     (if present cached
         (let ((evaluator
-                (when (and (not (eq (pg-routine-volatility routine) :volatile))
-                           (member (pg-routine-result-type routine) '(:int2 :int4 :int8 :text :varchar))
+                (when (and (member (pg-routine-result-type routine) '(:int2 :int4 :int8 :text :varchar))
                            (every (lambda (type) (member type '(:int2 :int4 :int8 :text :varchar)))
                                   (pg-routine-argument-types routine)))
-                  (handler-case (make-simple-sql-routine-evaluator routine)
+                  (handler-case (compile-cached-scalar-select routine)
                     (pg-error () nil)))))
           (sb-thread:with-mutex (*parsed-routine-body-lock*)
             (setf (gethash routine table) evaluator))))))
@@ -1025,8 +1048,18 @@ sharing the compiled operands."
                               (simple-sql-routine-collation-p input-collation))
                      (simple-sql-routine-evaluator routine))))
     (when evaluator
-      (return-from evaluate-scalar-sql-routine
-        (funcall evaluator (if (listp arguments) arguments (coerce arguments 'list))))))
+      ;; Reuse the compiled expression, never the result or statement snapshot.
+      (let ((inputs (if (listp arguments) arguments (coerce arguments 'list))))
+        (return-from evaluate-scalar-sql-routine
+          (if (eq (pg-routine-volatility routine) :volatile)
+              (progn
+                (detach-select-index-scans)
+                (call-with-sql-routine-statement
+                 routine (lambda ()
+                           ;; Preserve the interrupt check at the first iterator pull.
+                           (check-for-interrupts)
+                           (funcall evaluator inputs))))
+              (funcall evaluator inputs))))))
   (detach-select-index-scans)
   (let* ((*plpgsql-execution-p* nil)
          (*select-index-scans* nil)

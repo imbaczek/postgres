@@ -964,6 +964,35 @@
         while type unless (= type (char-code #\S))
         collect (cons (code-char type) payload)))
 
+(rove:deftest volatile-scalar-evaluator-restores-caller-snapshot
+    (call-with-select-portal-test
+     (lambda (stream)
+       (declare (ignore stream))
+       (let* ((*statement-statistics-store* nil)
+              (routine (make-pg-routine :language :sql :argument-types '(:int4) :result-type :int4
+                                        :volatility :volatile :source "SELECT $1 + 1 OFFSET 0")))
+         (rove:ok (functionp (simple-sql-routine-evaluator routine)))
+         (with-statement-snapshot (snapshot (lambda (registration) (statement-start registration t)))
+           (let ((cid (backend-command-id *backend*))
+                 (active *active-snapshots*))
+             (rove:ok (= 6 (evaluate-scalar-sql-routine routine '(5) nil)))
+             (rove:ok (= (1+ cid) (backend-command-id *backend*)))
+             (rove:ok (eq snapshot (backend-snapshot *backend*)))
+             (setf (backend-cancel-pending *backend*) t)
+             (rove:ok (equal "57014"
+                             (handler-case (evaluate-scalar-sql-routine routine '(2147483647) nil)
+                               (pg-error (condition) (pg-error-sqlstate condition)))))
+             (let ((stable (copy-pg-routine routine)))
+               (setf (pg-routine-volatility stable) :stable)
+               (rove:ok (functionp (simple-sql-routine-evaluator stable)))
+               (setf (backend-cancel-pending *backend*) t)
+               (rove:ok (equal "57014"
+                               (handler-case (evaluate-scalar-sql-routine stable '(2147483647) nil)
+                                 (pg-error (condition) (pg-error-sqlstate condition))))))
+             (rove:ok (= (+ cid 2) (backend-command-id *backend*)))
+             (rove:ok (eq snapshot (backend-snapshot *backend*)))
+             (rove:ok (= active *active-snapshots*))))))))
+
 (rove:deftest select-portal-exact-boundary-and-per-fetch-counts
     (call-with-select-portal-test
      (lambda (stream)

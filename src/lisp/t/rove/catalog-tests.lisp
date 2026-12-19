@@ -715,6 +715,33 @@
       (let ((*statement-statistics-store* t))
         (rove:ok (null (simple-sql-routine-evaluator routine))))))
 
+(rove:deftest scalar-sql-evaluator-keeps-row-count-and-volatility-contracts
+    (let ((*statement-statistics-store* nil)
+          (*simple-sql-routine-evaluators* (make-hash-table :test #'eq :weakness :key)))
+      (flet ((routine (tail)
+               (make-pg-routine :language :sql :argument-types '(:int4) :result-type :int4
+                                :volatility :volatile :strict-p t
+                                :source (concatenate 'string "SELECT $1 + 1 " tail))))
+        (dolist (tail '("OFFSET 0" "LIMIT 2 OFFSET 0" "FETCH FIRST ROW ONLY" "LIMIT ALL"))
+          (let* ((routine (routine tail))
+                 (evaluate (simple-sql-routine-evaluator routine)))
+            (rove:ok (functionp evaluate) tail)
+            (rove:ok (null (portal-inline-sql-routine-p routine '((:col 1 :type :int4)))) tail)
+            (rove:ok (= 10 (funcall evaluate '(9))))
+            (rove:ok (= 43 (funcall evaluate '(42))))
+            (let ((*backend* (make-backend :state :aborted)))
+              ;; A strict NULL skips the statement. A real volatile call still
+              ;; enters statement-start, which rejects an aborted transaction.
+              (rove:ok (eq +null+ (evaluate-scalar-sql-routine routine (list +null+) nil)))
+              (rove:ok (equal "25P02"
+                              (handler-case (evaluate-scalar-sql-routine routine '(1) nil)
+                                (pg-error (condition) (pg-error-sqlstate condition))))))
+            (let ((*statement-statistics-store* t))
+              (rove:ok (null (simple-sql-routine-evaluator routine))))))
+        (dolist (tail '("OFFSET 1" "LIMIT 0" "LIMIT -1" "OFFSET $1" "LIMIT $1"
+                        "LIMIT 9223372036854775808" "WHERE false" "FROM other_table"))
+          (rove:ok (null (simple-sql-routine-evaluator (routine tail))) tail)))))
+
 (rove:deftest portal-unary-integer-routine-keeps-strictness-and-width
     (let* ((*statement-statistics-store* nil)
            (routine (make-pg-routine :language :sql :argument-types '(:int4)
