@@ -1480,14 +1480,37 @@ A true fourth value marks a result-descriptor error that precedes volatility che
                                             (if (consp item) item (list :column item)))
                                           targets))))))))
 
+(defun signed-raw-expression (sign argument)
+  "Fold minus before choosing the literal type as in gram.y doNegate.
+Unary plus retains its expression node for type resolution."
+  (cond
+    ((string= sign "+") (list :unary "+" argument))
+    ((and (eq (first argument) :const) (integerp (second argument)))
+     (list :const (- (second argument))))
+    ((eq (first argument) :numeric-literal)
+     (let ((text (second argument)))
+       (list :numeric-literal
+             (if (char= (char text 0) #\-) (subseq text 1)
+                 (concatenate 'string "-" text)))))
+    (t (list :unary "-" argument))))
+
 (defun parse-values-item (p)
-  "Parse a bare literal directly when the next token ends the VALUES item."
-  (if (and (member (pkind p) '(:integer :numeric :string :bit-string :parameter))
-           (let ((next (pcur p 1)))
+  "Bypass precedence parsing only when the delimiter proves the item complete.
+A cast or subscript can bind more tightly than a leading sign."
+  (flet ((ends-item-p (ahead)
+           (let ((next (pcur p ahead)))
              (and next (eq (token-kind next) :punct)
-                  (member (token-value next) '("," ")") :test #'string=))))
-      (parse-primary p)
-      (parse-expr p)))
+                  (member (token-value next) '("," ")") :test #'string=)))))
+    (cond
+      ((and (or (member (pkind p) '(:integer :numeric :string :bit-string :parameter))
+                (kw-p p "null") (kw-p p "true") (kw-p p "false") (kw-p p "default"))
+            (ends-item-p 1))
+       (parse-primary p))
+      ((and (or (op-p p "-") (op-p p "+"))
+            (ends-item-p 2)
+            (member (token-kind (pcur p 1)) '(:integer :numeric)))
+       (signed-raw-expression (token-value (pnext p)) (parse-primary p)))
+      (t (parse-expr p)))))
 
 (defun parse-values-row (p)
   (with-parens (p)
@@ -3914,19 +3937,8 @@ Arithmetic binds more tightly; comparison and boolean operators bind less tightl
      (let ((op (pval p)))
        (pnext p)
        (list :unary op (parse-additive p))))
-    ((match-op p "-")
-     (let ((argument (parse-unary p)))
-       ;; gram.y:doNegate folds raw constants before selecting their type.
-       (cond
-         ((and (eq (first argument) :const) (integerp (second argument)))
-          (list :const (- (second argument))))
-         ((eq (first argument) :numeric-literal)
-          (let ((text (second argument)))
-            (list :numeric-literal
-                  (if (char= (char text 0) #\-) (subseq text 1)
-                      (concatenate 'string "-" text)))))
-         (t (list :unary "-" argument)))))
-    ((match-op p "+") (list :unary "+" (parse-unary p)))
+    ((or (op-p p "-") (op-p p "+"))
+     (signed-raw-expression (token-value (pnext p)) (parse-unary p)))
     (t (parse-postfix-expression p))))
 
 (defun parse-call-argument (parser)

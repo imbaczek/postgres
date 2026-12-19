@@ -30,6 +30,37 @@
     (rove:ok (null (compact-partial-index-batch route (vector nil nil nil) 0 1 tids)))
     (rove:ok (equal '((4 . 2)) (compact-partial-index-batch route (vector nil #(1) nil) 0 1 tids)))))
 
+(cl-spec:defproperty signed-values-match-expression-parser
+    ((magnitude (range integer 0 4294967296)) (scale (range integer 0 999)))
+  (:about parse-values-item parse-unary)
+  (:trials (:normal 100))
+  (loop for spelling in (list (format nil "-~d" magnitude)
+                              (format nil "+~d.~d" magnitude scale)
+                              (format nil "-~d.~de-2" magnitude scale))
+        always (loop for delimiter in '("," ")")
+                     for tokens = (tokenize (concatenate 'string spelling delimiter))
+                     for item = (make-sql-parser :tokens tokens)
+                     for expr = (make-sql-parser :tokens tokens)
+                     always (and (equal (parse-values-item item) (parse-expr expr))
+                                 (eq (pcur item) (pcur expr))
+                                 (string= (pval item) delimiter)))))
+
+(rove:deftest values-item-keeps-unary-precedence
+    (unit-check-property 'signed-values-match-expression-parser)
+  (let ((sql "INSERT INTO t VALUES (-2147483648,-9223372036854775808,+42,-1::int,-1.23e4)"))
+    (rove:ok (equal (getf (first (parse-statements sql)) :rows)
+                    '(((:const -2147483648) (:const -9223372036854775808)
+                       (:unary "+" (:const 42)) (:unary "-" (:cast (:const 1) :int4 -1))
+                       (:numeric-literal "-1.23e4"))))))
+  (dolist (spelling '("-2147483648" "-9223372036854775808" "- /* comment */ 0.000"
+                      "-1::int" "-2 + 3" "+2 ^ 3" "- -1" "-$1" "-(1+2)"
+                      "TRUE" "false" "NULL" "default" "\"true\"" "null::int"))
+    (let* ((tokens (tokenize (concatenate 'string spelling ")")))
+           (item (make-sql-parser :tokens tokens))
+           (expr (make-sql-parser :tokens tokens)))
+      (rove:ok (equal (parse-values-item item) (parse-expr expr)) spelling)
+      (rove:ok (and (eq (pcur item) (pcur expr)) (punct-p item #\))) spelling))))
+
 (rove:deftest insert-select-parser
     (dolist (sql '("INSERT INTO dst SELECT 1"
                    "INSERT INTO dst(id) SELECT 1 UNION ALL SELECT 2 RETURNING id"

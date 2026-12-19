@@ -358,7 +358,7 @@ An independent bigint partial ABS probe used sequential scans with
 both a plain integer literal and an explicit bigint cast on both
 versions. Its build improved but the planner issue remains open.
 
-The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+The 38-phase P04 comparison at `a4dba7bbe70` on CPU 11
 passed 84/114 CPU pairs and 22/38 whole phases at 3×, with 29 passing
 medians. At 2× 11 CPU pairs and three phases passed. All 114 RSS
 growth pairs passed 2×. Absolute peaks reached 170,964 KiB on Lisp
@@ -370,6 +370,50 @@ All eight medians passed at 1.51–2.78×. One 90% partial build took
 3.41×. Unindexed inserts passed 4/12 and sparse indexed inserts
 at 1% and 10% missed all six. Full and partial indexed lookups passed
 11/24. The local archive is `../pg-ha-artifacts/pg-index-exprs.7HmBhW`.
+
+## P04 signed VALUES parsing
+
+The [VALUES parser](backend/parser/gram.lisp) can read signed integer
+and numeric literals directly when a comma or closing parenthesis
+follows. As in [PostgreSQL doNegate](../backend/parser/gram.y), minus
+folds before type selection. The general parser and the shortcut share
+this rule. Casts, operators and subscripts keep their usual precedence.
+Bare NULL, boolean and DEFAULT items also use the primary parser.
+
+Tracing 500 rows of three integers with 499 negative keys showed 499
+calls to the general expression parser and 998 to the unary parser
+before this change and zero to both afterwards. Both runs still
+analyzed and prepared all 500 rows. On CPU 9 four blocks alternated
+the two parent parser functions from `a4dba7bbe70`, new, new, parent.
+Each case started with 10,000 rows. Each trial appended two 500-row
+statements. Times are medians per arm and percentages are medians
+of eight paired changes per case.
+
+| Middle column | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Unindexed int4 | 3.15 → 2.89 | −7.75% | −2.56% |
+| Partial ABS at 1% | 3.45 → 3.20 | −5.93% | −1.98% |
+| Partial ABS at 10% | 3.54 → 3.23 | −11.29% | −2.49% |
+| Full ABS | 3.76 → 3.49 | −6.99% | −2.46% |
+| Int2 | 3.36 → 2.99 | −10.04% | −2.31% |
+| Int8 | 3.28 → 2.92 | −10.85% | −2.85% |
+| Numeric | 3.84 → 3.48 | −6.75% | −1.88% |
+| Boolean with NULLs | 3.32 → 2.89 | −14.93% | −2.89% |
+| Positive control | 2.75 → 2.79 | +1.12% | +0.82% |
+| Explicit cast control | 3.97 → 3.92 | −1.84% | −0.05% |
+
+The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+passed 96/114 CPU pairs and 25/38 whole phases at 3×, with 34 passing
+medians. At 2× 13 pairs and two phases passed. All 114 RSS growth
+pairs passed 2×. Absolute peaks reached 171,092 KiB on Lisp and 31,612
+KiB on C. The local archive is `../pg-ha-artifacts/pg-insert-path.AdxUyb`.
+
+Unindexed inserts moved from 4/12 to 8/12 CPU pairs at 3×. Sparse
+partial inserts moved from 0/6 to 3/6. Full and dense partial inserts
+retained all 18 passes. The four remaining median misses were unindexed
+and partial inserts at 1%, partial lookup at 1% and full lookup at 90%.
+Changes in lookup and build counts cannot be attributed to VALUES
+parsing. This diagnostic leaves the frozen Suite v1 score unchanged.
 
 ## P01 four-session diagnostics
 

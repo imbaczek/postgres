@@ -102,9 +102,11 @@ paired checks for workloads outside the scored groups.
   brought repeated keys from 6.22× to 2.83× median CPU with one
   miss at 3.95×. [Fixed-width builds](BENCHMARKING-diagnostics.md#p04-fixed-width-index-builds)
   brought expression builds to 23/24 CPU pairs with all eight medians
-  under 3×. The full P04 diagnostic now passes 84/114 CPU pairs and
-  114/114 RSS growth pairs. Prioritize unindexed and sparse inserts,
-  indexed lookups and bigint partial expression plan selection.
+  under 3×. [Signed VALUES parsing](BENCHMARKING-diagnostics.md#p04-signed-values-parsing)
+  brought unindexed and sparse inserts from 4/18 to 11/18 CPU pairs.
+  The full P04 diagnostic passes 96/114 CPU pairs and 114/114 RSS growth
+  pairs. Prioritize indexed lookups, bigint partial expression plan
+  selection and shared row preparation for inserts.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 
