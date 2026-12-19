@@ -258,9 +258,9 @@ Carry runs that do not need merging forward without rewriting their records."
 
 (defun sql-grouping-value-equal-p (left right)
   "Compare grouping or peer values with SQL NULLs-not-distinct equality."
-  (if (or (eq left +null+) (eq right +null+))
-      (eq left right)
-      (sql-compare "=" left right)))
+  (cond ((and (integerp left) (integerp right)) (= left right))
+        ((or (eq left +null+) (eq right +null+)) (eq left right))
+        (t (sql-compare "=" left right))))
 
 (defun grouping-rows-equal-p (keys left right)
   "Compare grouping keys in LEFT and RIGHT using SQL not-distinct semantics.

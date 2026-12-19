@@ -237,6 +237,40 @@ against C results for ten types in three memory and padding configurations.
 Local archive `../pg-ha-artifacts/pg-join-input.qrrHDB` contains the
 profile, paired measurements and checks. Suite v1 is unchanged.
 
+## P01 grouped aggregation
+
+The GroupAggregate profile on `4343bf81c39` attributed 20% of samples
+to heap deformation and 12% to estimating spill value sizes. The transition
+row already starts with the group keys. Sorting on its projected slots
+avoids a second key vector. Origin capture still uses the metadata-bearing
+sort. Plain grouped aggregates bind column positions up front and can
+read just a fixed prefix from a sequential scan. Group comparisons visit
+the least significant slot first, as in [ExecBuildGroupingEqual](../backend/executor/execExpr.c).
+
+On CPU 9, five ABBA blocks compared 36 executions per batch over 2,048
+rows. The projected sort alone saved 9% CPU. With the prefix scan it
+saved 33%. Binding direct slots and comparing integer keys directly
+brought the total reduction to 49%. After consolidating the iterator's
+pending-row handling, a second comparison confirmed a 47% reduction
+(59.65 → 31.77 ms). Both comparisons improved all ten pairs.
+
+| Workload | Median CPU ms before → after | Allocated MB before → after | CPU wins |
+|---|---:|---:|---:|
+| P01 grouped count and sum | 60.31 → 30.83 | 29.27 → 10.41 | 10/10 |
+| Two grouping keys including bigint | 41.17 → 25.78 | 12.31 → 5.20 | 6/6 |
+| Varchar grouping key | 26.44 → 23.22 | 11.21 → 8.84 | 6/6 |
+| Filtered count and expression sum | 38.46 → 33.84 | 11.30 → 8.93 | 6/6 |
+
+Holdouts used 12 executions per batch and compared complete results.
+Five grouped queries matched C at 4 MiB and 64 KiB work_mem. All five
+spilled at the smaller budget and stayed in memory at the larger one.
+The original P01 diagnostic uses three executions without warmup.
+Fresh CPU ratios were 2.42×, 2.66× and 2.85× C, down from a baseline
+median of 4.64×. RSS growth stayed below 0.11× C. Absolute peaks reached
+158,956 KiB on Lisp and 18,416 KiB on C. The local archive
+`../pg-ha-artifacts/pg-group-input.O5Oxzl` contains profiles, scripts,
+logs and the patches for each stage. These comparisons are outside Suite v1.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

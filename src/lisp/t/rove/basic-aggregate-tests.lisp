@@ -1484,6 +1484,21 @@
              (rove:ok (equalp #(7) *query-row-presence*)))
         (close-sql-iterator iterator))))
 
+(cl-spec:defproperty materialized-groups-match-expression-comparison
+    ((a (range integer -8 8)) (b (range integer -8 8))
+                              (x (range integer -2 2)) (y (range integer -2 2)))
+  (:about aggregate-group-prefix-equal-p)
+  (:trials (:normal 128))
+  (flet ((key (n) (if (zerop n) +null+ (ash n 61))))
+    (let ((group (vector (key a) (key x)))
+          (row (vector (key b) (key y) 17)))
+      (let ((equal-p (aggregate-group-prefix-equal-p group row)))
+        (and (eql equal-p (and (= a b) (= x y)))
+             (eql equal-p (grouping-rows-equal-p '((:col 1) (:col 2)) group row)))))))
+
+(rove:deftest grouped-transition-keys-ignore-trailing-inputs
+    (unit-check-property 'materialized-groups-match-expression-comparison))
+
 (rove:deftest instrumented-integer-aggregates-preserve-scan-pulls
     (call-with-page-publication-test
      (lambda ()
@@ -1506,6 +1521,25 @@
               (progn
                 (transaction-replace-relation 7301)
                 (buf-write 7301 0 page)
+                ;; The grouped reader must copy both leading slots before
+                ;; the scan reuses its row, including after a NULL fallback.
+                (let* ((groups '((:col 1 :type :int2)))
+                       (descriptors '((:kind :count :type :int8)
+                                      (:kind :sum :type :int8 :input (:col 2 :type :int4))))
+                       (metadata (make-plan-node-metadata))
+                       (*query-work-memory-bytes* 1)
+                       (*query-temp-file-limit-bytes* 65536))
+                  (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                  (let* ((input (make-sorted-aggregate-input scan relations groups descriptors))
+                         (iterator (make-sorted-aggregate-iterator input groups descriptors)))
+                    (unwind-protect
+                         (progn
+                           (dolist (expected (list #(1 1 12) #(4 1 9) (vector +null+ 2 -2)))
+                             (rove:ok (equalp expected (sql-iterator-next iterator))))
+                           (rove:ng (nth-value 1 (sql-iterator-next iterator)))
+                           (rove:ok (= 4 (plan-node-metadata-actual-row-count metadata)))
+                           (rove:ok (= 1 (plan-node-metadata-actual-loops metadata))))
+                      (close-sql-iterator iterator))))
                 (dolist (slot '(2 1))
                   (let* ((descriptors
                            (list '(:kind :count :type :int8)

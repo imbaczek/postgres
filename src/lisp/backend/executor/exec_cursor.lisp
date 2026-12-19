@@ -1232,10 +1232,23 @@ External and compressed values still require ordinary materialization."
       (and (eq (car demand) table)
            (member (length (pg-class-columns table)) (cdr demand)))))
 
+(defun make-scan-slot-reader (columns row slot octet-slots prefix-layout)
+  "Fill a borrowed slot or fixed prefix. The ordinary fixed-row decoder
+requires the physical column count to equal the number of decoded slots."
+  (cond (slot (make-ephemeral-column-reader columns slot row octet-slots))
+        (prefix-layout
+         (let ((width (length columns))
+               (slots (cdr prefix-layout)))
+           (lambda (page start limit infomask)
+             (when (and (canonical-inline-heap-row-p page start limit infomask width)
+                        (<= (+ start (car prefix-layout)) limit))
+               (fill-fixed-heap-row row page start slots 0 (length slots))
+               row))))))
+
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector borrow-text-p page-count reuse-row-p)
+                                               rejector borrow-text-p page-count reuse-row-p prefix-layout)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1271,8 +1284,8 @@ External and compressed values still require ordinary materialization."
          (reuse-key (top-n-reusable-key columns scratch))
          (fixed-layout (when (eq values-mode :fixed)
                          (make-scan-fixed-layout columns scratch reuse-key)))
-         (slot-reader (when (and scratch ephemeral-slot (not (eq values-mode :int4)))
-                        (make-ephemeral-column-reader columns ephemeral-slot (car scratch) octet-slots)))
+         (slot-reader (when (and scratch (not (eq values-mode :int4)))
+                        (make-scan-slot-reader columns (car scratch) ephemeral-slot octet-slots prefix-layout)))
          (canonical-reader
            (when (and (not count-only-p) (not accept-value)
                       (not capture-p) (not source) (not slice-plan) (scan-needs-final-attribute-p table demand))
@@ -3067,6 +3080,33 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
        (not (getf descriptor :aggregate-sort))
        (not (getf descriptor :aggregate-filter))))
 
+(defun grouped-aggregate-slots (groups descriptors)
+  "Bind source positions for plain grouped transitions. COUNT(*) has a
+NULL placeholder in the transition row and reads no input column."
+  (when (and groups (not *datum-origin-capture*))
+    (let ((slots (make-array (+ (length groups) (length descriptors)) :initial-element nil))
+          (i 0))
+      (flet ((include-column (expr)
+               (unless (and (eq (first expr) :col) (integerp (second expr)) (plusp (second expr)))
+                 (return-from grouped-aggregate-slots nil))
+               (setf (svref slots i) (1- (second expr)))
+               (incf i)))
+        (mapc #'include-column groups)
+        (dolist (descriptor descriptors slots)
+          (unless (plain-scalar-aggregate-p descriptor)
+            (return-from grouped-aggregate-slots nil))
+          (if (and (eq (getf descriptor :kind) :count) (null (getf descriptor :input)))
+              (incf i)
+              (include-column (getf descriptor :input))))))))
+
+(defun grouped-scan-prefix-layout (columns groups descriptors)
+  "Find a fixed prefix covering direct group keys and plain aggregate inputs.
+The aggregate copies these values into its own row before advancing the scan."
+  (let* ((slots (grouped-aggregate-slots groups descriptors))
+         (width (when slots (1+ (loop for slot across slots when slot maximize slot)))))
+    (when (and width (< width (length columns)) (notany #'pg-column-dropped-p columns))
+      (make-fixed-heap-row-layout (subseq columns 0 width)))))
+
 (defun make-sorted-aggregate-input (child relations groups descriptors)
   "Borrow rows for immediate aggregation. Keep per-row instrumentation when
 only one input column is needed by a SUM or shared integer transitions."
@@ -3102,6 +3142,17 @@ only one input column is needed by a SUM or shared integer transitions."
             (instrument-physical-plan-iterator
              child (make-physical-filter-iterator child relations nil nil #'join-input))
             (join-input child relations)))))
+  (when (and groups (eq (first child) :seq-scan) (not *datum-origin-capture*)
+             (not *select-toast-slice-plan*))
+    (let* ((relation (physical-scan-relation child relations))
+           (table (getf relation :table))
+           (layout (and table (not (getf relation :row-source))
+                        (grouped-scan-prefix-layout (pg-class-columns table) groups descriptors))))
+      (when layout
+        (return-from make-sorted-aggregate-input
+          (instrument-physical-plan-iterator
+           child (make-sequential-select-scan-iterator child relations relation
+                                                       :reuse-row-p t :prefix-layout layout))))))
   (let* ((expression (and (null groups) (not *datum-origin-capture*) (eq (first child) :seq-scan)
                           (or (getf (ungrouped-sum-descriptor groups descriptors) :input)
                               (integer-aggregate-column descriptors))))
@@ -3274,6 +3325,12 @@ Preserve descriptor order and evaluate all inputs before stepping any state."
                                       (close-aggregate-transition-states states))))))
        (lambda () (close-sql-iterator input))))))
 
+(defun aggregate-group-prefix-equal-p (group row)
+  "Compare already evaluated group slots in the order of ExecBuildGroupingEqual.
+GROUPING-ROWS-EQUAL-P evaluates expressions against source rows instead."
+  (loop for i downfrom (1- (length group)) to 0
+        always (sql-grouping-value-equal-p (aref group i) (aref row i))))
+
 (defun make-sorted-aggregate-iterator (input group-keys descriptors &optional scan-polls-p)
   "Finalize one group per pull, preserving the first row of the next group.
 The current group's transition states are closed before the row is returned,
@@ -3298,9 +3355,13 @@ including when finalization or input evaluation fails."
         (return-from make-sorted-aggregate-iterator
           (make-direct-string-aggregate-iterator input descriptors bindings)))))
   (let* ((width (length group-keys))
+         ;; Evaluated rows already begin with their grouping keys. Keep the
+         ;; metadata-bearing sort only when datum origins must survive spill.
+         (projected-p (and group-keys (not *datum-origin-capture*)))
+         (slots (grouped-aggregate-slots group-keys descriptors))
          (keys (loop for key in group-keys for position from 1
                      collect (annotate-expression-collation
-                              (list :col position :type (expr-type key) :typmod (expr-typmod key))
+                              (list (if projected-p :sort-output :col) position :type (expr-type key) :typmod (expr-typmod key))
                               (expr-collation key) nil)))
          (missing-collation-p
            (some (lambda (descriptor)
@@ -3320,6 +3381,12 @@ including when finalization or input evaluation fails."
                        (when missing-collation-p
                          (report-indeterminate-comparison-collation "<"))
                        (cond
+                         (slots
+                          (let ((values (make-array (length slots))))
+                            (dotimes (i (length slots))
+                              (let ((slot (svref slots i)))
+                                (setf (svref values i) (if slot (aref row slot) +null+))))
+                            (values values t nil)))
                          ((and read-string-input (not *datum-origin-capture*))
                           (setf (svref (cdr scratch-row) 0) (funcall read-string-input row))
                           (values scratch-row t nil))
@@ -3327,12 +3394,17 @@ including when finalization or input evaluation fails."
                           (multiple-value-bind (values origins)
                               (aggregate-input-row row group-keys descriptors
                                                    (cdr scratch-row) order-readers)
-                            (values (or scratch-row (cons nil values)) t origins)))))))
+                            (values (if projected-p values (or scratch-row (cons nil values))) t origins)))))))
          (ordered (if keys
-                      (make-select-sort-iterator evaluated (mapcar (lambda (key) (cons key nil)) keys))
+                      (make-select-sort-iterator evaluated (mapcar #'list keys) :raw-projection-p projected-p)
                       evaluated))
          (pending nil)
          (pending-origins nil)
+         (pull-pending
+           (lambda ()
+             (multiple-value-bind (row present origins) (sql-iterator-next ordered)
+               (setf pending (and present (if projected-p row (cdr row)))
+                     pending-origins origins))))
          (done nil))
     (make-sql-iterator
      (lambda ()
@@ -3340,9 +3412,7 @@ including when finalization or input evaluation fails."
          ;; An ungrouped aggregate has a transition even with no input rows.
          (when (and missing-collation-p (null keys))
            (report-indeterminate-comparison-collation "<"))
-         (unless pending
-           (multiple-value-bind (row present origins) (sql-iterator-next ordered)
-             (when present (setf pending (cdr row) pending-origins origins))))
+         (unless pending (funcall pull-pending))
          (if (and keys (null pending))
              (progn (setf done t) (values nil nil))
              (with-query-temp-files ()
@@ -3364,9 +3434,8 @@ including when finalization or input evaluation fails."
                                                            (unless (eq value :aggregate-filter-rejected)
                                                              (append-ordered-aggregate-row (svref states 0) value))))
                                                         (t (step-aggregate-transition-states states descriptors pending width)))
-                                                      (multiple-value-bind (row present origins) (sql-iterator-next ordered)
-                                                        (setf pending (and present (cdr row)) pending-origins origins))
-                                                   until (and pending keys (not (grouping-rows-equal-p keys group pending))))
+                                                      (funcall pull-pending)
+                                                   until (and pending keys (not (aggregate-group-prefix-equal-p group pending))))
                                              (setf done (null pending))
                                              (values (concatenate 'vector group (aggregate-transition-results states descriptors t group))
                                                      t (and *datum-origin-capture*

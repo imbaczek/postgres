@@ -37,8 +37,10 @@ paired checks for workloads outside the scored groups.
   reduced CPU by 12–14% with instrumented medians still at 3.01–3.15× C.
   [P02 count-only hash joins](BENCHMARKING-diagnostics.md#p02-count-only-hash-joins)
   passed all 12 CPU pairs at 2.30–2.68× C.
-  Prioritize remaining P02 scan and sort cost, then P01 grouped
-  aggregation, TOAST, mixed transactions, COPY OUT and both P03 composite plans. TOAST
+  [P01 grouped aggregation](BENCHMARKING-diagnostics.md#p01-grouped-aggregation)
+  passed all three CPU pairs at 2.42–2.85× C.
+  Prioritize remaining P02 scan and sort cost, then P01 TOAST,
+  mixed transactions, COPY OUT and both P03 composite plans. TOAST
   also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
   from the frozen score.
 
