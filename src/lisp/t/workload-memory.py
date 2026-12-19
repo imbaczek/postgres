@@ -83,7 +83,7 @@ def composite_range_query(rows):
     return query, expected
 
 
-def prepare(sql, workload, rows):
+def prepare(sql, workload, rows, *, reference=False):
     sql.query("CREATE TABLE items (id integer, grp integer, payload text)")
     if workload in {
         "point_reads", "concurrent_point_reads", "indexed_insert", "update", "delete", *MIXED_WORKLOADS,
@@ -100,7 +100,8 @@ def prepare(sql, workload, rows):
         query, _ = composite_range_query(rows)
         plan = explain_text(sql, "EXPLAIN " + query)
         if workload == "composite_range":
-            check(plan.startswith("Limit") and "Index Scan using items_range" in plan, plan)
+            scan = "Index Only Scan Backward" if reference else "Index Scan"
+            check(plan.startswith("Limit") and f"{scan} using items_range" in plan, plan)
         else:
             check("Seq Scan" in plan, plan)
     if workload == "join":
@@ -108,7 +109,7 @@ def prepare(sql, workload, rows):
         insert(sql, "groups", 0, 64, 8)
 
 
-def exercise(server, sql, workload, rows, repeat, explain_mode=None):
+def exercise(server, sql, workload, rows, repeat, explain_mode=None, *, reference=False):
     def select(query, expected_rows, connection=sql):
         if explain_mode is None:
             result = connection.query(query)
@@ -119,7 +120,8 @@ def exercise(server, sql, workload, rows, repeat, explain_mode=None):
         root = json.loads(result[0][0])[0]["Plan"]
         check(root["Actual Rows"] == expected_rows, root)
         check(("Actual Total Time" in root) == (explain_mode == "timing"), root)
-        check(("Native Relation Reads" in root) == (explain_mode != "rows"), root)
+        counter = "Shared Hit Blocks" if reference else "Native Relation Reads"
+        check((counter in root) == (explain_mode != "rows"), root)
         return None
 
     def run_query(query, expected, connection=sql):
@@ -343,7 +345,7 @@ def run_case(workload, rows, repeat, profile, statement_statistics=False,
             print(f"Retained failed fixture at {server.root}", file=sys.stderr)
 
 
-def main():
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=4096)
     parser.add_argument("--repeat", type=int, default=4,
@@ -359,6 +361,11 @@ def main():
                         help="Run SELECT through EXPLAIN ANALYZE with the selected instrumentation")
     parser.add_argument("--warmup", action="store_true",
                         help="Run one warmup iteration for SELECT and mixed read/write workloads")
+    return parser
+
+
+def main():
+    parser = argument_parser()
     args = parser.parse_args()
     workloads = args.case or WORKLOADS
     if min(args.rows, args.repeat, args.runs) < 1:

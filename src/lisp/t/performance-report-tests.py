@@ -11,6 +11,45 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_single_session_diagnostics(self):
+        reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
+        cases = list(reference["cases"]())
+        self.assertEqual(len(cases), 30)
+        rows = [dict(engine=engine, case=name, phase=case, sample=sample,
+                     workload=reference["configuration"](options),
+                     cpu_ns=100, wall_ns=200, ready_rss_kib=100, peak_before_kib=110, peak_after_kib=112,
+                     peak_growth_kib=12, allocated_bytes=sample * 8, gc_cpu_ns=0,
+                     plan=f"{engine} sample {sample}")
+                for name, case, options in cases for sample in range(1, options.runs + 1)
+                for engine in ("c", "lisp")]
+        self.assertEqual(len(rows), 180)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return reference["report"](path)
+
+            phases = report(rows)
+            self.assertEqual(phases["P01.tracking.off.mixed_serial"]["lisp"]["allocated_bytes"], 16)
+            self.assertEqual(phases["P02.timing.join"]["cpu"]["pairs3"], 3)
+            self.assertEqual(phases["P02.timing.join"]["c"]["max_batch_hwm_increase_kib"], 2)
+            for peak in (99, 113, float("nan")):
+                with self.assertRaisesRegex(ValueError, "high-water"):
+                    report(rows[:-1] + [dict(rows[-1], peak_before_kib=peak)])
+            self.assertEqual(phases["P03.composite.composite_range_seq"]["c"]["plans"][2],
+                             "c sample 2")
+            for key in ("allocated_bytes", "gc_cpu_ns"):
+                with self.assertRaisesRegex(ValueError, key):
+                    report(rows[:-1] + [dict(rows[-1], **{key: -1})])
+            with self.assertRaises(ValueError):
+                report(rows[:-1])
+            with self.assertRaises(ValueError):
+                report(rows + rows[:1])
+            rows[-1]["workload"]["repeat"] = 1
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report(rows)
+
     def test_denominators(self):
         jobs = SUITE["jobs"]
         self.assertEqual(len(jobs), 161)

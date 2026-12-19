@@ -2,6 +2,56 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Paired single-session workload diagnostics
+
+[workload-reference.py](t/workload-reference.py) reads the workload-memory
+commands from the frozen manifest. It measures each distinct single-session
+case with tracking off once per sample. This includes mixed_serial and
+excludes mixed, concurrent clients and tracking-on runs. A single C backend
+PID cannot account for worker connections. The 30 diagnostics are separate
+from the [Suite v1 score](BENCHMARKING.md#fixed-p01p11-qualification).
+
+```sh
+taskset -c 9 python3 -B src/lisp/t/workload-reference.py \
+  --postgres-bin "$PG_C_BINDIR" > samples.jsonl
+python3 -B src/lisp/t/workload-reference.py --report samples.jsonl > report.json
+```
+
+Each of three samples uses fresh servers. C runs first in samples 1 and 3.
+CPU covers the C session backend and the Lisp process. Wall time includes
+the client. Read ready RSS before preparing the tables and measure peak
+growth through the end of the batch. This includes setup and warmup.
+The report also shows the largest increase in the process high-water
+mark during a timed batch. Indexed composite queries never raised the
+setup peak on either engine. Sequential composite queries raised it by
+at most 152 KiB on Lisp and zero on C. This second measure cannot detect
+memory reused below a prior peak. CPU excludes setup and warmup.
+Allocation and GC counters surround the batch. The control socket can
+affect peak RSS. Unlike the Lisp-only memory diagnostic, this comparison
+does not force GC. EXPLAIN checks the root row count, timing and the
+engine's own buffer counters. COPY checks the row count in the completion tag.
+
+The [baseline table](workload-reference.csv) covers `4b2f2904b2b` on CPU 9.
+Local archive `../pg-ha-artifacts/pg-workload-reference.EaTx8k` contains
+the raw records and report. The initial run stopped at the C composite
+plan assertion after all 84 P01 and P02 pairs. C chose a backward
+index-only scan. After adding a separate C assertion, the remaining six
+P03 pairs ran with the original Lisp plan checks. Both engines used
+sequential scans for the unindexed range.
+
+| Limit | CPU medians | All CPU pairs in case | CPU pairs | All RSS growth pairs in case | RSS growth pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3× | 15/30 | 14/30 | 46/90 | 29/30 | 89/90 |
+| 2× | 1/30 | 1/30 | 3/90 | 29/30 | 87/90 |
+
+Absolute peaks were 170,980 KiB Lisp during TOAST and 29,820 KiB C during
+indexed composite scans. TOAST had the only growth miss at 3.040×.
+The largest CPU gaps were sequential composite scans (17.36×), COPY OUT
+(12.61×) and serial mixed transactions (7.46×). The sequential batch
+allocated 272.82 MB in 100 queries. Median GC CPU was 13.24 ms
+and median total CPU was 649.49 ms. P02 scan CPU rose from 2.59× in
+plain execution to 5.19–6.07× under EXPLAIN ANALYZE.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

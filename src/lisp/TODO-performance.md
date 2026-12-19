@@ -22,7 +22,14 @@ The [December 19 qualification](BENCHMARKING.md#december-19-2026-suite-v1-qualif
 at `0c67efd907a` passed 167/167 phases and 1,285/1,285 pairs at 3× for
 both metrics. At 2× all RSS growth pairs and 1,019 CPU pairs passed,
 covering 101 complete phases. All 29 diagnostics passed. Keep separate
-paired checks for workloads outside the scored groups, especially moving AVG.
+paired checks for workloads outside the scored groups.
+
+- [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
+  Start with P03 unindexed composite filtering, P01 COPY OUT and serial
+  mixed transactions, then P02 instrumented scans, sorts and joins,
+  P01 grouped aggregation and TOAST, and P03 indexed ranges. TOAST
+  also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
+  from the frozen score.
 
 ## Shared page cache for pg-lisp workers
 
