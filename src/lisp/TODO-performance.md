@@ -29,9 +29,10 @@ paired checks for workloads outside the scored groups.
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
   [P01 COPY OUT](BENCHMARKING-diagnostics.md#p01-text-copy-out) fell from
   12.61× to 3.21× C and still missed all three pairs.
-  Prioritize P01 serial mixed transactions, then P02
-  instrumented scans, sorts and joins, P01 grouped aggregation and TOAST,
-  COPY OUT and both P03 composite plans. TOAST
+  [Indexed DML](BENCHMARKING-writes.md#p01-unique-key-updates-and-deletes)
+  reduced serial mixed transactions from 7.46× to 3.78× C.
+  Prioritize P02 instrumented scans, sorts and joins, then P01 grouped
+  aggregation, TOAST, mixed transactions, COPY OUT and both P03 composite plans. TOAST
   also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
   from the frozen score.
 

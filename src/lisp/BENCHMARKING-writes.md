@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 unique key updates and deletes
+
+The [mixed serial diagnostic](workload-reference.csv) used 7.46× C CPU.
+Across ten consecutive batches on one table, 436 of 682 CPU samples
+included heap page scans. Each transaction selected one row by key and
+then scanned the table to update it.
+
+The [DML executor](backend/executor/exec_joined_dml.lisp) can probe a
+valid, ready, live unique index for a single column equality after write
+admission. It releases the B-tree lease before mutation, checks visibility
+and rechecks the predicate on the fetched row. Multiple visible candidates
+send the statement through the ordinary heap scan before any row changes.
+The [C executor](../backend/executor/nodeModifyTable.c) likewise separates
+finding the target from rechecking a concurrently replaced row.
+
+Four BAAB rounds on CPU 9 compared the previous and current candidate
+selection functions in one server. Each batch loaded a fresh 2,048-row
+table before timing 192 transactions. All eight CPU pairs improved in
+each workload. The Linux process CPU clock includes short-lived workers.
+The earlier trial's per-thread CPU sums missed exiting workers and are
+unsuitable for the concurrent comparison.
+
+| Median per batch | Serial before | Serial after | Four clients before | Four clients after |
+| --- | ---: | ---: | ---: | ---: |
+| CPU ms | 189.92 | 90.81 | 181.95 | 79.48 |
+| Wall ms | 344.02 | 237.74 | 222.18 | 119.47 |
+| Allocation MB | 37.43 | 16.96 | 34.86 | 14.44 |
+| GC CPU ms | 3.55 | 1.63 | 3.79 | 3.47 |
+
+Fresh serial CPU ratios were 3.70×, 4.07× and 3.78× C. The separate
+multirow UPDATE and DELETE controls had medians of 2.85× and 2.53×.
+One UPDATE reached 3.10×. All nine RSS growth ratios were below 0.32×.
+Absolute peaks were 160,072 KiB Lisp and 19,416 KiB C. These diagnostics
+leave Suite v1 unchanged.
+
+The [concurrency test](t/update-concurrency.sh) checks a waiting DELETE
+with RETURNING after a concurrent key change. The joined DML resource
+test now checks the nested loop and named inner index on separate plan
+lines. Its previous assertion required both on one line. The strict
+build, 2,412 Rove tests and 1,177 legacy checks passed, along with DML,
+TOAST, vacuum, index DDL and foreign key concurrency checks. Local archive
+`../pg-ha-artifacts/pg-mixed-tx.DMSgUI` includes the profile, paired
+measurements, C comparisons and immediate restart check for prepared
+key changes, stale entries, partial indexes, savepoints and TOAST.
+
 ## Reusing checked B-tree leaves
 
 Batch uniqueness probes can identify several consecutive keys on one

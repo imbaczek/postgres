@@ -33,6 +33,24 @@
                                                     (make-pg-column :name "v" :type :int4 :attnum 2)))))
      ,@body))
 
+(rove:deftest dml-index-probe-requires-complete-unique-coverage
+    (with-joined-dml-test-catalog
+        (let* ((table (gethash "dst" (database-tables database)))
+               (index (make-pg-index :name "dst_key" :oid 9003 :table-oid 9001
+                                     :columns '(1) :unique-p t :valid-p t)))
+          (setf (gethash "dst_key" (database-indexes database)) index
+                (pg-class-indexes table) '(9003))
+          (rove:ok (eq index (dml-unique-equality-index table 1)))
+          (rove:ok (null (dml-unique-equality-index table 2)))
+          (dolist (options '((:valid-p nil) (:ready-p nil) (:live-p nil) (:unique-p nil)
+                             (:columns (1 2)) (:predicate (:bool t))
+                             (:expression-keys ((:col 1 :type :int4)))))
+            (let ((args (list :columns '(1) :unique-p t :valid-p t)))
+              (setf (getf args (first options)) (second options)
+                    (gethash "dst_key" (database-indexes database))
+                    (apply #'make-pg-index :oid 9003 :table-oid 9001 args)))
+            (rove:ok (null (dml-unique-equality-index table 1)) (format nil "~s" options))))))
+
 (rove:deftest joined-dml-analysis-namespaces
     (with-joined-dml-test-catalog
         (let* ((prepared (prepare-dml-subqueries

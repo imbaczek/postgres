@@ -55,14 +55,14 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
                            (member (expr-type node) '(:date :time :timetz :timestamp :timestamptz :interval)))
                   (ereport "0A000" "temporal literals in ~a cannot be replayed from SQL" context)))
                ((:bool :scalar-array-const :not :is-null :is-bool :is-json :and :or
-                       :case :simple-case :case-test :array :coalesce :array-length :array-subscript :array-slice
-                       :unary :concat :join-relabel) nil)
-                (:in
-                 (dolist (comparison (getf (cddddr node) :comparisons))
-                   (unless (eq :immutable (btree-comparison-volatility
-                                           (expr-type (first comparison))
-                                           (expr-type (second comparison))))
-                     (ereport "42P17" "operator in ~a must be immutable" context))))
+                 :case :simple-case :case-test :array :coalesce :array-length :array-subscript :array-slice
+                 :unary :concat :join-relabel) nil)
+               (:in
+                (dolist (comparison (getf (cddddr node) :comparisons))
+                  (unless (eq :immutable (btree-comparison-volatility
+                                          (expr-type (first comparison))
+                                          (expr-type (second comparison))))
+                    (ereport "42P17" "operator in ~a must be immutable" context))))
                (:func
                 (let* ((oid (getf (cdddr node) :routine-oid))
                        (routine (when oid (sql-stored-routine-by-oid oid))))
@@ -91,11 +91,11 @@ Declare before index analysis, which rejects unsupported routine-backed replay."
                 (unless (immutable-index-cast-p (expr-type (second node)) (expr-type node))
                   (ereport "42P17" "cast in ~a must be immutable" context)))
                (:nullif
-                 (let ((comparison-type (getf (cdddr node) :comparison-left-type)))
-                   (unless (and (immutable-index-cast-p (expr-type node) comparison-type)
-                                (eq :immutable (btree-comparison-volatility
-                                                comparison-type (expr-type (third node)))))
-                     (ereport "42P17" "operator in ~a must be immutable" context))))
+                (let ((comparison-type (getf (cdddr node) :comparison-left-type)))
+                  (unless (and (immutable-index-cast-p (expr-type node) comparison-type)
+                               (eq :immutable (btree-comparison-volatility
+                                               comparison-type (expr-type (third node)))))
+                    (ereport "42P17" "operator in ~a must be immutable" context))))
                ((:binop :any :all)
                 (let* ((left (expr-type (third node)))
                        (right (expr-type (fourth node)))
@@ -250,6 +250,14 @@ Binary relabels and I/O coercions contribute no function name."
 
 (defun index-has-expressions-p (index)
   (or (pg-index-predicate index) (pg-index-expression-keys index)))
+
+(defun usable-plain-unique-index-p (index)
+  "True when an equality probe covers the whole column key, including during index DDL."
+  (and (pg-index-live-p index)
+       (pg-index-ready-p index)
+       (pg-index-valid-p index)
+       (pg-index-unique-p index)
+       (not (index-has-expressions-p index))))
 
 (defun prepare-expression-index-row-keys (indexes row)
   "Evaluate keys before any heap write and retain them across uniqueness waits."

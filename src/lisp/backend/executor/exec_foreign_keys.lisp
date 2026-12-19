@@ -15,11 +15,7 @@ An omitted column list uses the primary key's order."
       (ereport "42830" "foreign key referenced-columns list must not contain duplicates"))
     (let ((index
             (find-if (lambda (candidate)
-                       (and (pg-index-live-p candidate)
-                            (pg-index-ready-p candidate)
-                            (pg-index-valid-p candidate)
-                            (pg-index-unique-p candidate)
-                            (not (index-has-expressions-p candidate))
+                       (and (usable-plain-unique-index-p candidate)
                             (if attnums
                                 (let ((keys (pg-index-columns candidate)))
                                   (and (= (length keys) (length attnums))

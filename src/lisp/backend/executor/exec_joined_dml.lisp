@@ -490,6 +490,45 @@ FUNCTION receives the match kind, target tuple, source row and combined values."
         (stream-merge-hash-candidates prepared table source-width keys function)
         (stream-merge-nested-candidates prepared table source-width function))))
 
+(defun dml-unique-equality-index (table attnum)
+  "Capture a complete single-column key after target write admission."
+  (with-write-lock
+    (let ((key (list attnum)))
+      (find-if (lambda (index)
+                 (and (equal (pg-index-columns index) key)
+                      (usable-plain-unique-index-p index)))
+               (table-indexes table)))))
+
+(defun probe-dml-target (table where)
+  "Return the visible candidate and whether the probe replaces a heap scan.
+Do not mutate under the index lease. Unlike a streaming SELECT, an UPDATE
+can insert into the same index. Fall back before any effects if an older
+snapshot sees more than one candidate."
+  (multiple-value-bind (attnum op literal type parameter) (index-comparison-constant where)
+    (let ((columns (pg-class-columns table)))
+      (when (and attnum (equal op "=") (<= 1 attnum (length columns))
+                 (or (null parameter) (eq (first parameter) :parameter))
+                 (notany #'btree-read-lease-active-p *btree-read-leases*))
+        (let* ((column-type (pg-column-type (aref columns (1- attnum))))
+               (value (if parameter (query-parameter-slot (second parameter) *query-parameter-values*) literal))
+               (index (and (index-key-value-fits-p value type column-type)
+                           (dml-unique-equality-index table attnum))))
+          (when index
+            (let ((rel (pg-class-relfilenode table))
+                  (candidate nil))
+              (flet ((second-visible-p (block offnum)
+                       (check-for-interrupts)
+                       (when (heapam-tid-visible-p rel block offnum *current-snapshot*)
+                         (or candidate (progn (setf candidate (cons block offnum)) nil)))))
+                (unless (btree-some-equal-tid (pg-index-relfilenode index)
+                                              (encode-index-key (list value) (list column-type))
+                                              #'second-visible-p)
+                  (if candidate
+                      (let ((tuple (heapam-get-tuple rel (car candidate) (cdr candidate) columns)))
+                        (when (and tuple (htup-visible-p tuple *current-snapshot*))
+                          (values tuple t)))
+                      (values nil t)))))))))))
+
 (defun stream-joined-dml-candidates (prepared table function &optional toast-demand decode-through integer-qualification-p)
   ;; Target tuples carry physical identity; replayed source values are independent
   ;; of that identity and remain from the original statement snapshot. The success
@@ -536,32 +575,38 @@ FUNCTION receives the match kind, target tuple, source row and combined values."
                         (lambda (values)
                           (check-for-interrupts)
                           (eql (aref values slot) literal))))))
-    (unwind-protect
-         (do-table-tuples (tuple table :prefilter prefilter :demand slot
-                                       :values-filter values-filter :raw-filter raw-filter
-                                       :decode-through decode-through)
-           (materialize-select-tuple table tuple *current-snapshot*
-                                     :demand toast-demand :retain-external-p (not (null toast-demand)))
-           (let ((modified-p nil))
-             (flet ((offer (source)
-                      (let* ((environment (if store
-                                              (concatenate 'vector (htup-values tuple) source)
-                                              (htup-values tuple)))
-                             (*query-row-presence*
-                               (if store
-                                   (combine-query-row-presence target-presence *query-row-presence*)
-                                   target-presence))
-                             (*query-row-origins*
-                               (and *datum-origin-capture*
-                                    (dml-row-origins tuple *query-row-origins* environment))))
-                        (when (or qualification (null where)
-                                  (call-with-dml-expression-evaluation
-                                   (lambda () (true-p (eval-expr where environment)))))
-                          (when (funcall function tuple source environment modified-p)
-                            (setf modified-p t))))))
-               (if store
-                   (let ((reader (make-query-replay-reader store)))
-                     (unwind-protect (map-sql-iterator reader #'offer)
-                       (close-sql-iterator reader)))
-                   (offer #())))))
-      (when store (close-query-replay-store store)))))
+    (flet ((visit (tuple qualified-p)
+             (materialize-select-tuple table tuple *current-snapshot*
+                                       :demand toast-demand :retain-external-p (not (null toast-demand)))
+             (let ((modified-p nil))
+               (flet ((offer (source)
+                        (let* ((environment (if store
+                                                (concatenate 'vector (htup-values tuple) source)
+                                                (htup-values tuple)))
+                               (*query-row-presence*
+                                 (if store
+                                     (combine-query-row-presence target-presence *query-row-presence*)
+                                     target-presence))
+                               (*query-row-origins*
+                                 (and *datum-origin-capture*
+                                      (dml-row-origins tuple *query-row-origins* environment))))
+                          (when (or qualified-p (null where)
+                                    (call-with-dml-expression-evaluation
+                                     (lambda () (true-p (eval-expr where environment)))))
+                            (when (funcall function tuple source environment modified-p)
+                              (setf modified-p t))))))
+                 (if store
+                     (let ((reader (make-query-replay-reader store)))
+                       (unwind-protect (map-sql-iterator reader #'offer)
+                         (close-sql-iterator reader)))
+                     (offer #()))))))
+      (unwind-protect
+           (multiple-value-bind (candidate handled)
+               (unless (or plan decode-through) (probe-dml-target table where))
+             (if handled
+                 (when candidate (visit candidate nil))
+                 (do-table-tuples (tuple table :prefilter prefilter :demand slot
+                                               :values-filter values-filter :raw-filter raw-filter
+                                               :decode-through decode-through)
+                   (visit tuple qualification))))
+        (when store (close-query-replay-store store))))))

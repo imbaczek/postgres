@@ -184,6 +184,23 @@ fi
 [ "$(scalar -c 'select value from update_increment where id = 1')" = 2 ] \
     || fail "concurrent increments did not both apply"
 
+# Both statements find the old version by its unique key. The waiter
+# must release the index before waiting and recheck the new key on wakeup.
+run -c "create table moved_key (id bigint primary key, value text)" >/dev/null
+run -c "insert into moved_key values (1, 'keep')" >/dev/null
+start_writer "$TMP/move.sql" "$TMP/move-writer.out" \
+    74201 "update moved_key set id = 2 where id = 1"
+# RETURNING keeps DELETE on the scalar path that can probe a unique index.
+run -c "delete from moved_key where 1 = id returning id" > "$TMP/move-waiter.out" 2>&1 &
+WAITER=$!
+await_xid_wait
+finish_writer
+wait "$WAITER" || fail "indexed delete waiter failed"
+WAITER=
+grep -q '^DELETE 0$' "$TMP/move-waiter.out" || fail "waiter deleted a moved key"
+[ "$(scalar -c 'select id, value from moved_key')" = '2|keep' ] \
+    || fail "moved row missing after indexed delete recheck"
+
 # A conflict in the middle of a page must send the whole group through
 # scalar rechecks. The first and last increments must each happen once.
 run -c "create table update_batch (id int primary key, value int)" >/dev/null

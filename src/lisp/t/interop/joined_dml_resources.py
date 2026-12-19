@@ -55,7 +55,9 @@ def scenario(port, native, base, socket):
         admin.query("ANALYZE jdr_keys")
         if native:
             plan = admin.query("EXPLAIN SELECT u.k,s.v FROM jdr_keys u LEFT JOIN jdr_self s ON s.id=u.k")
-            assert any("Index Scan" in row[0] and "Left Join" in row[0] for row in plan), plan
+            nodes = [line.strip() for (line,) in plan]
+            assert "Nested Loop Left Join" in nodes, plan
+            assert "Index Scan using jdr_self_pkey on jdr_self" in nodes, plan
         outcomes.append(connection.observe("SELECT u.k,s.v FROM jdr_keys u LEFT JOIN jdr_self s ON s.id=u.k ORDER BY u.k"))
         outcomes.append(connection.observe("UPDATE jdr_target t SET v=s.v FROM jdr_keys u LEFT JOIN jdr_self s ON s.id=u.k WHERE t.id=CASE WHEN u.k=2000 THEN 2 ELSE u.k END RETURNING t.id,t.v,u.k,s.v"))
         outcomes.append(connection.observe("UPDATE jdr_target t SET v=s.v FROM (SELECT id,v FROM jdr_self WHERE id=0 LIMIT 1) s WHERE t.id=1 RETURNING t.id,s.v"))
