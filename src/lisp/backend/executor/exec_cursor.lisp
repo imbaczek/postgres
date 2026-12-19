@@ -588,8 +588,9 @@ A later row with an equal key loses the arrival-order tie breaker."
             (and (sql-uuid-p (top-n-key-cutoff-value cutoff))
                  (funcall predicate page start limit infomask))))))))
 
-(defun make-adaptive-top-n-page-predicate (reject-row-p)
-  "Pause cutoff comparisons when consecutive comparable rows pass the cutoff."
+(defun make-adaptive-page-rejector (reject-row-p)
+  "Pause early rejection when consecutive comparable rows survive.
+The ordinary filter or Top-N collector still evaluates skipped rows."
   (let ((misses 0)
         (skip 0))
     (declare (type fixnum misses skip))
@@ -1161,7 +1162,7 @@ the caller must close the iterator before reopening."
                             (:inline (make-top-n-text-rejector columns cutoff))
                             (:fixed (make-top-n-uuid-rejector columns fixed-layout cutoff)))))
         (when reject-row-p
-          (make-adaptive-top-n-page-predicate reject-row-p)))))
+          (make-adaptive-page-rejector reject-row-p)))))
 
 (defun make-select-filter-materializer (table snapshot filter-slot pattern-slot)
   "Materialize only the operand columns of a scan filter with external values."
@@ -4176,25 +4177,58 @@ keep clauses that the admitted path or current bound value cannot enforce."
         ((exact-index-equality-path qual child relations) nil)
         (t qual)))
 
-(defun make-prefiltered-text-scan (node relations slot comparison)
-  "Reject inline mismatches before projection or TOAST materialization.
-The ordinary filter still checks surviving rows. The inline-only reader
-cannot decode those rows because another column may be external."
-  (when (and (text-span-comparison-p comparison)
+(defun bind-leading-integer-comparison (qual)
+  "Bind the leftmost comparison for rejecting heap tuples before decoding.
+Only false short-circuits SQL AND. A NULL constant must still allow the
+right operand to run, including any errors. The page reader declines
+tuples with NULL attributes."
+  (let ((term (loop for expression = qual then (second expression)
+                    while (eq (first expression) :and)
+                    finally (return expression))))
+    (when (eq (first term) :binop)
+      (let ((left (third term)) (right (fourth term)))
+        (when (and (member (expr-type left) '(:int2 :int4 :int8))
+                   (member (expr-type right) '(:int2 :int4 :int8))
+                   (or (and (eq (first left) :const) (integerp (second left)))
+                       (and (eq (first right) :const) (integerp (second right)))))
+          (multiple-value-bind (test slot accept) (make-scalar-column-comparison-filter term)
+            (when test
+              (values slot accept
+                      (when (eq (first qual) :and)
+                        (let ((rest (reduce (lambda (a b) (list :and a b :type :bool))
+                                            (cdr (where-conjuncts qual)))))
+                          (lambda (row)
+                            (if (eq +null+ (aref row slot))
+                                (true-p (eval-expr qual row))
+                                (and (funcall test row) (true-p (eval-expr rest row)))))))))))))))
+
+(defun make-prefiltered-scan (node relations qual slot comparison)
+  "Reject mismatches before projection or TOAST materialization.
+The ordinary filter checks survivors and tuples with a noncanonical layout."
+  (when (and (eq (first node) :seq-scan) (not *query-plan-instrumentation-p*)
              (not *datum-origin-capture*) (not *select-toast-slice-plan*))
-    (let* ((relation (physical-scan-relation node relations))
-           (table (getf relation :table))
-           (columns (pg-class-columns table))
-           (predicate (and (not (getf relation :row-source))
-                           (< slot (length columns))
-                           (notany #'pg-column-dropped-p columns)
-                           (make-inline-varlena-page-predicate columns slot comparison))))
-      (when predicate
-        (make-sequential-select-scan-iterator
-         node relations relation :rejector
-         (lambda (page start limit infomask)
-           (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
-             (values nil (and handled (not match))))))))))
+    (multiple-value-bind (index accept row-test)
+        (if (text-span-comparison-p comparison)
+            (values slot nil)
+            (bind-leading-integer-comparison qual))
+      (when index
+        (let* ((relation (physical-scan-relation node relations))
+               (columns (pg-class-columns (getf relation :table)))
+               (predicate
+                 (and (not (getf relation :row-source))
+                      (notany #'pg-column-dropped-p columns)
+                      (make-column-page-predicate columns index accept comparison))))
+          (when predicate
+            (values (make-sequential-select-scan-iterator
+                     node relations relation :rejector
+                     (if accept
+                         (make-adaptive-page-rejector
+                          (lambda (page start limit infomask)
+                            (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
+                              (values (and handled (not match)) handled))))
+                         (lambda (page start limit infomask)
+                           (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
+                             (values nil (and handled (not match))))))) row-test)))))))
 
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot)
@@ -4227,16 +4261,18 @@ cannot decode those rows because another column may be external."
                   :page-count (when (and probe fast-filter (eq (first qual) :binop)
                                          (member (second qual) '("=" "<>" "<" "<=" ">" ">=") :test #'equal))
                                 (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
-          (make-mapping-sql-iterator
-           (or (make-prefiltered-text-scan child relations slot span-compare)
-               (funcall make-input child relations))
-           (lambda (row)
-             (let ((accepted-p (if fast-filter (funcall fast-filter row)
-                                   (true-p (eval-expr residual row)))))
-               (when (and metadata (not accepted-p))
-                 (incf (plan-node-metadata-filtered-row-count metadata)))
-               (values row accepted-p *query-row-origins*)))
-           :preserve-toast-context t)))))
+          (multiple-value-bind (scan row-test)
+              (make-prefiltered-scan child relations qual slot span-compare)
+            (when (and scan row-test) (setf fast-filter row-test))
+            (make-mapping-sql-iterator
+             (or scan (funcall make-input child relations))
+             (lambda (row)
+               (let ((accepted-p (if fast-filter (funcall fast-filter row)
+                                     (true-p (eval-expr residual row)))))
+                 (when (and metadata (not accepted-p))
+                   (incf (plan-node-metadata-filtered-row-count metadata)))
+                 (values row accepted-p *query-row-origins*)))
+             :preserve-toast-context t))))))
 
 (defun make-count-input-iterator (node relations)
   "Request match markers from heap scans, eligible filters, identity views and joins."
@@ -4330,9 +4366,9 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
             (return nil))
           (setf column input))))))
 
-(defun aggregate-filter-predicate (columns slot accept span)
+(defun make-column-page-predicate (columns slot accept span)
   "Return a page predicate with a handled flag for a canonical tuple."
-  (when (and accept slot (< -1 slot (length columns)))
+  (when (and slot (< -1 slot (length columns)))
     (case (pg-column-type (aref columns slot))
       ((:text :varchar)
        (when span (make-inline-varlena-page-predicate columns slot span)))
@@ -4340,10 +4376,14 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
        (let ((layout (and span (make-fixed-heap-row-layout columns))))
          (when layout (make-fixed-uuid-page-predicate layout slot span))))
       ((:int2 :int4 :int8)
-       (let ((reader (make-inline-integer-reader columns nil slot))
+       (let ((reader (and accept (make-inline-integer-reader columns nil slot)))
              (width (length columns)))
          (when reader
            (lambda (page start limit infomask)
+             (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                      (type fixnum start limit infomask)
+                      (inline page-u16 maxalign)
+                      (optimize (speed 3)))
              (when (canonical-inline-heap-row-p page start limit infomask width)
                (values (funcall accept (funcall reader page start limit)) t)))))))))
 
@@ -4354,7 +4394,7 @@ the tuple, +NULL+ denotes SQL NULL and T denotes a COUNT(*) match."
   (let* ((columns (pg-class-columns table))
          (width (length columns))
          (scratch nil))
-    (let* ((predicate (aggregate-filter-predicate columns filter-slot accept span))
+    (let* ((predicate (make-column-page-predicate columns filter-slot accept span))
            (text-slot (when (and predicate (member (pg-column-type (aref columns filter-slot))
                                                    '(:text :varchar)))
                         filter-slot))

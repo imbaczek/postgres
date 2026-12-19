@@ -1367,7 +1367,8 @@
            (old-slice (symbol-function 'toast-fetch-value-slice))
            (old-fetch (symbol-function 'toast-fetch-value))
            (slice-ids nil)
-           (full-fetches 0))
+           (full-fetches 0)
+           (full-ids nil))
       (loop for id from 1 to 2
             for pointer = (make-heap-external-varlena
                            :raw-size 5004 :external-info 5000
@@ -1396,7 +1397,8 @@
                                    :initial-contents (list (heap-external-varlena-value-id pointer) 7)))
                    (symbol-function 'toast-fetch-value)
                    (lambda (toast pointer snapshot &key index-reader)
-                     (declare (ignore toast pointer snapshot index-reader))
+                     (declare (ignore toast snapshot index-reader))
+                     (push (heap-external-varlena-value-id pointer) full-ids)
                      (incf full-fetches)
                      (make-array 4 :element-type '(unsigned-byte 8)
                                    :initial-contents '(1 2 3 4))))
@@ -1446,7 +1448,9 @@
                         (multiple-value-bind (row present) (sql-iterator-next iterator)
                           (rove:ok present)
                           (rove:ok (equalp (car row) (vector #(2 3) 2)))
-                          (rove:ok (= full-fetches (+ before 2)))
+                          ;; Reject id 1 before decoding. The sort needs all of id 2's data.
+                          (rove:ok (= full-fetches (1+ before)))
+                          (rove:ok (= (first full-ids) 102))
                           (rove:ok (equal slice-ids '(102 102))))
                      (close-sql-iterator iterator)))))
              ;; Demand for a deferred expression includes its TOAST argument

@@ -1127,7 +1127,7 @@
 (rove:deftest top-n-page-cutoff-retries-after-passing-rows
     (let* ((reject nil)
            (checks 0)
-           (predicate (make-adaptive-top-n-page-predicate
+           (predicate (make-adaptive-page-rejector
                        (lambda (page start limit infomask)
                          (declare (ignore page start limit infomask))
                          (incf checks)

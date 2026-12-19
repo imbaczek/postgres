@@ -52,6 +52,53 @@ allocated 272.82 MB in 100 queries. Median GC CPU was 13.24 ms
 and median total CPU was 649.49 ms. P02 scan CPU rose from 2.59× in
 plain execution to 5.19–6.07× under EXPLAIN ANALYZE.
 
+## P03 early integer rejection
+
+The [scan executor](backend/executor/exec_cursor.lisp) can now reject a
+visible tuple when its first integer comparison is false. Like
+[ExecScanExtended](../include/executor/execScan.h), it tests the filter
+before projection. It also avoids decoding unrelated fields on rejected
+rows. A NULL bitmap or unsupported layout sends the tuple through ordinary
+decoding. Survivors recheck the first comparison with a bound operator
+and evaluate the remaining terms in order. A NULL operand requires the
+original expression so the right side still runs.
+
+On CPU 9, six alternating pairs used the old and new filter constructors
+in the same server. Each batch executed the existing composite range query
+100 times over 16,384 rows. The sequential plan improved in all six pairs.
+
+| Median per batch | Old | New |
+| --- | ---: | ---: |
+| Sequential CPU | 673.36 ms | 114.35 ms |
+| Sequential allocation | 272.75 MB | 14.86 MB |
+| Sequential GC CPU | 26.99 ms | 1.62 ms |
+| Sequential wall | 703.65 ms | 136.68 ms |
+| Indexed CPU | 19.67 ms | 19.43 ms |
+| Indexed allocation | 4.81 MB | 4.81 MB |
+
+The indexed plan bypasses this code and won three pairs. A separate
+regression check prepended `id >= 0` to the sequential query so every
+row passed the first comparison. Interpreting that comparison again
+cost 7.46%. Reusing the Top-N pause after eight consecutive survivors
+reduced the overhead to 1.92%. Binding the row test as well reduced
+CPU from 951.92 to 713.14 ms, winning six of six pairs.
+
+Three fresh C pairs measured sequential CPU at 2.939×, 3.028× and 2.989×
+and indexed CPU at 3.017×, 3.400× and 2.916×. Both cases remain open.
+Absolute peaks were 309,128 KiB Lisp and 30,032 KiB C. The first
+sequential sample overlapped a test rebuild in the shared compile cache.
+Lisp was already at 281,296 KiB ready and reached its peak before timing.
+Its RSS growth ratio was 1.88×. All other pairs were below 0.42×.
+Local archive `../pg-ha-artifacts/pg-prefix-filter.T3APze` contains the
+paired scripts, samples and profile. These diagnostics leave Suite v1
+unchanged.
+
+Verification covered a strict build, 2,411 Rove tests, 1,177 legacy
+checks and 144 range queries against C including restart after immediate
+shutdown. The TOAST test checks that a blocking sort fully fetches only
+the surviving external value. Both Rove and a live SQL check exercised
+division by zero after false and unknown left operands.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

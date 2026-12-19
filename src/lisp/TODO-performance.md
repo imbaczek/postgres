@@ -25,9 +25,11 @@ covering 101 complete phases. All 29 diagnostics passed. Keep separate
 paired checks for workloads outside the scored groups.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
-  Start with P03 unindexed composite filtering, P01 COPY OUT and serial
-  mixed transactions, then P02 instrumented scans, sorts and joins,
-  P01 grouped aggregation and TOAST, and P03 indexed ranges. TOAST
+  [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
+  reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
+  Prioritize P01 COPY OUT and serial mixed transactions, then P02
+  instrumented scans, sorts and joins, P01 grouped aggregation and TOAST,
+  and both P03 composite plans. TOAST
   also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
   from the frozen score.
 
