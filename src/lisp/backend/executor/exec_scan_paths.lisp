@@ -127,9 +127,9 @@ BYTEA vectors match the byte-content values stored in the MCV list."
                     (or (cdr common)
                         (/ residual remaining-values))))))))
 
-(defun index-paths-for-column (table attnum qual &key value parameter-expr)
+(defun index-paths-for-column (table attnum qual &key value parameter-expr indexes)
   (when (<= 1 attnum (length (pg-class-columns table)))
-    (loop for index in (table-indexes table)
+    (loop for index in (or indexes (table-indexes table))
           when (and (pg-index-valid-p index)
                     (not (index-has-expressions-p index))
                     (= (length (pg-index-columns index)) 1)
@@ -172,7 +172,7 @@ BYTEA vectors match the byte-content values stored in the MCV list."
                              (/ 1.0d0 (max 1 (table-row-estimate table))))
                         selectivity)))))))))
 
-(defun index-paths-for-equality (table qual &optional (column-offset 0))
+(defun index-paths-for-equality (table qual &optional (column-offset 0) indexes)
   "Find index paths for a column equality with a constant or parameter.
 As in PostgreSQL's integer_ops family, integer equality spans widths.
 The scan checks the bound value against the index type when it opens."
@@ -180,7 +180,7 @@ The scan checks the bound value against the index type when it opens."
       (equality-column-constant qual)
     (when found-p
       (return-from index-paths-for-equality
-        (index-paths-for-column table (- attnum column-offset) qual :value value))))
+        (index-paths-for-column table (- attnum column-offset) qual :indexes indexes :value value))))
   (multiple-value-bind (attnum operator value type parameter) (index-comparison-constant qual)
     (declare (ignore value))
     (when (and (eq (first parameter) :parameter) (string= operator "="))
@@ -193,10 +193,7 @@ The scan checks the bound value against the index type when it opens."
                 ((:int2 :int4 :int8) (member type '(:int2 :int4 :int8)))
                 ((:date :time :timestamp :timestamptz :interval :timetz :numeric :float4 :float8
                         :bytea :jsonb :bit :varbit :uuid :bool) (eq type column-type)))
-          (index-paths-for-column table local qual :parameter-expr parameter))))))
-
-(defun index-path-for-equality (table qual &optional (column-offset 0))
-  (first (index-paths-for-equality table qual column-offset)))
+          (index-paths-for-column table local qual :indexes indexes :parameter-expr parameter))))))
 
 (defun planner-random-heap-page-estimate (pages matching-rows)
   "Approximate random heap-page visits under uniform row placement.
@@ -785,28 +782,19 @@ back the NULL mass excluded by both comparisons."
          :kind :index-scan :index index :qual (when quals (reduce (lambda (a b) (list :and a b)) quals))
          :range range :selectivity selectivity)))))
 
-(defun index-range-paths (table conjuncts offset allow-partial-p)
-  (let ((indexes (table-indexes table)))
-    ;; Literal single-column equalities already have their own path.
-    ;; An outer reference needs a range template resolved for each cursor.
-    (when (and indexes
-               (or (some (lambda (index) (rest (pg-index-columns index))) indexes)
-                   (some (lambda (qual)
-                           (and (eq (first qual) :binop)
-                                (or (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
-                                    (and (string= (second qual) "=")
-                                         (or (eq (first (third qual)) :outer-ref)
-                                             (eq (first (fourth qual)) :outer-ref)
-                                             (mixed-datetime-comparison-p
-                                              (expr-type (third qual)) (expr-type (fourth qual))))))))
-                         conjuncts)))
-      (let ((comparisons (index-range-comparisons conjuncts offset)))
-        (when comparisons
-          (loop for index in indexes
-                for path = (when (pg-index-valid-p index)
-                             (index-path-for-range table index comparisons nil
-                                                   (when allow-partial-p conjuncts)))
-                when path collect path))))))
+(defun index-range-comparisons-needed-p (indexes conjuncts)
+  ;; Literal single-column equalities already have their own path.
+  ;; An outer reference needs a range template resolved for each cursor.
+  (or (some (lambda (index) (rest (pg-index-columns index))) indexes)
+      (some (lambda (qual)
+              (and (eq (first qual) :binop)
+                   (or (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
+                       (and (string= (second qual) "=")
+                            (or (eq (first (third qual)) :outer-ref)
+                                (eq (first (fourth qual)) :outer-ref)
+                                (mixed-datetime-comparison-p
+                                 (expr-type (third qual)) (expr-type (fourth qual))))))))
+            conjuncts)))
 
 (defun index-expression-identical-p (stored query)
   "Compare stored routines by OID, arguments and types, ignoring call spelling."
@@ -945,8 +933,8 @@ A parameter may supply a probe value, but cannot prove a predicate bound."
                           (/ 1.0d0 (max 1 (table-row-estimate table)))
                           selectivity))))))
 
-(defun expression-index-equality-paths (table conjuncts)
-  (loop for index in (table-indexes table)
+(defun expression-index-equality-paths (table conjuncts indexes)
+  (loop for index in indexes
         for path = (when (and (pg-index-valid-p index) (index-has-expressions-p index))
                      (expression-index-equality-path table index conjuncts))
         when path collect path))
@@ -1054,19 +1042,21 @@ exact conjunct match remains a runtime filter."
                  (* rows (or adjustment 1.0d100)))
               rows startup))))
 
-(defun choose-select-scan-path (table where &key (column-offset 0 join-relation-p) outer-relations)
-  "Choose the lowest-cost sequential or index scan for the available predicates.
-
-COLUMN-OFFSET maps the query-wide Var numbers back to this relation's attnums.
-OUTER-RELATIONS describes the immediate parent of a dependent LATERAL scan."
-  (let* ((conjuncts (where-conjuncts where))
-         (candidates
-           (cons (make-select-scan-path :kind :seq-scan)
-                 (nconc (loop for qual in conjuncts
-                              append (index-paths-for-equality table qual column-offset))
-                        (index-range-paths table conjuncts column-offset (not join-relation-p))
-                        (unless (or join-relation-p (null conjuncts))
-                          (expression-index-equality-paths table conjuncts))))))
+(defun choose-filtered-scan-path (table indexes conjuncts comparisons
+                                  &key (column-offset 0) join-relation-p outer-relations)
+  "Return the best unordered path and its filter cost when already computed."
+  (let ((candidates
+          (cons (make-select-scan-path :kind :seq-scan)
+                (nconc (loop for qual in conjuncts
+                             append (index-paths-for-equality table qual column-offset indexes))
+                       (when comparisons
+                         (loop for index in indexes
+                               for path = (when (pg-index-valid-p index)
+                                            (index-path-for-range table index comparisons nil
+                                                                  (unless join-relation-p conjuncts)))
+                               when path collect path))
+                       (unless (or join-relation-p (null conjuncts))
+                         (expression-index-equality-paths table conjuncts indexes))))))
     (when outer-relations
       (dolist (path (rest candidates))
         (let ((range (select-scan-path-range path)))
@@ -1077,7 +1067,7 @@ OUTER-RELATIONS describes the immediate parent of a dependent LATERAL scan."
       ((null (rest candidates)) (first candidates))
       ((and (not join-relation-p) conjuncts)
        (let ((best nil) (best-cost nil))
-         (dolist (path candidates best)
+         (dolist (path candidates (values best best-cost))
            (let ((cost (select-scan-filter-cost table path conjuncts)))
              (when (or (null best-cost) (< cost best-cost))
                (setf best path best-cost cost))))))
@@ -1168,23 +1158,22 @@ switch pages for almost every row even when all pages fit in shared buffers."
        (* 0.0025d0 rows)
        (* 2 (ceiling tid-bytes 8192)))))
 
-(defun ordered-scan-cost-threshold (table fallback conjuncts limit candidate-cost)
+(defun ordered-scan-cost-threshold (table input conjuncts limit candidate-cost)
   "Return the cost to beat for the first ordered candidate. Sorting only
 adds cost, so the input cost alone suffices when the candidate beats it."
-  (let ((input (select-scan-filter-cost table fallback conjuncts)))
-    (if (<= candidate-cost input)
-        input
-        (let ((rows (* (table-row-estimate table)
-                       (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
-          (nth-value 2 (explain-sort-cost input rows (if limit (min rows limit) rows) table))))))
+  (if (<= candidate-cost input)
+      input
+      (let ((rows (* (table-row-estimate table)
+                     (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
+        (nth-value 2 (explain-sort-cost input rows (if limit (min rows limit) rows) table)))))
 
-(defun choose-index-path-for-order (table where order targets limit fallback)
+(defun choose-index-path-for-order (table fallback order &key conjuncts targets limit input-cost
+                                                           (indexes (table-indexes table))
+                                                           (comparisons (index-range-comparisons conjuncts 0)))
   "Compare an index that supplies ORDER with scanning FALLBACK and sorting."
-  (let* ((conjuncts (where-conjuncts where))
-         (comparisons (index-range-comparisons conjuncts 0))
-         (best fallback)
-         (cost nil))
-    (dolist (index (table-indexes table) best)
+  (let ((best fallback)
+        (cost nil))
+    (dolist (index indexes best)
       (let ((correlation (unless limit (planner-index-key-correlation table index))))
         (when (and (pg-index-valid-p index) (or limit correlation))
           ;; The unordered choice already owns a costed range for the
@@ -1202,7 +1191,8 @@ adds cost, so the input cost alone suffices when the candidate beats it."
                                          (ordered-select-scan-cost table path limit residual-p conjuncts)
                                          (unbounded-ordered-index-cost table path conjuncts correlation))))
                 (unless cost
-                  (setf cost (ordered-scan-cost-threshold table fallback conjuncts limit candidate-cost)))
+                  (let ((input (or input-cost (select-scan-filter-cost table fallback conjuncts))))
+                    (setf cost (ordered-scan-cost-threshold table input conjuncts limit candidate-cost))))
                 (when (<= candidate-cost cost)
                   (setf best path cost candidate-cost))))))))))
 
@@ -1238,25 +1228,40 @@ A longer order serves any aggregate whose keys form a prefix of that order."
           (when (> order-length shared-length)
             (setf shared order)))))))
 
-(defun choose-ordered-select-scan-path (table prepared fallback)
+(defun select-scan-order-request (prepared)
+  "Return usable ordering keys, target references and early-stop limit."
+  (when (getf prepared :aggregate-p)
+    (return-from select-scan-order-request
+      (unless (getf prepared :group-keys)
+        (shared-aggregate-index-order (getf prepared :aggregates)))))
   (let ((order (getf prepared :order))
         (limit (getf prepared :limit)))
-    (if (and order (not (getf prepared :with-ties-p)) (or (null limit) (typep limit '(integer 1))) (not (getf prepared :offset))
-             (not (or (getf prepared :aggregate-p) (getf prepared :distinct)
-                      (getf prepared :has-having) (getf prepared :windows)
-                      (getf prepared :set-functions))))
-        (choose-index-path-for-order table (getf prepared :where)
-                                     order (getf prepared :targets) limit fallback)
-        fallback)))
+    (when (and order (not (getf prepared :with-ties-p))
+               (or (null limit) (typep limit '(integer 1))) (not (getf prepared :offset))
+               (not (or (getf prepared :distinct) (getf prepared :has-having)
+                        (getf prepared :windows) (getf prepared :set-functions))))
+      (values order (getf prepared :targets) limit))))
 
-(defun choose-select-path-for-aggregate-order (table prepared fallback)
-  "Consider index order for an ungrouped aggregate with a provable key order."
-  (let ((aggregates (getf prepared :aggregates)))
-    (let ((order (and (null (getf prepared :group-keys))
-                      (shared-aggregate-index-order aggregates))))
-      (if order
-          (choose-index-path-for-order table (getf prepared :where) order nil nil fallback)
-          fallback))))
+(defun choose-select-scan-path (table prepared &key (column-offset 0 join-relation-p) outer-relations)
+  "Resolve visible indexes and restrictions once for both scan and ordering choices.
+COLUMN-OFFSET maps join Vars back to this relation. OUTER-RELATIONS supplies
+the immediate parent of a dependent LATERAL scan."
+  (let ((indexes (table-indexes table)))
+    (unless indexes (return-from choose-select-scan-path (make-select-scan-path :kind :seq-scan)))
+    (multiple-value-bind (order targets limit)
+        (unless join-relation-p (select-scan-order-request prepared))
+      (let* ((conjuncts (where-conjuncts (getf prepared :where)))
+             (ranges-p (index-range-comparisons-needed-p indexes conjuncts))
+             (comparisons (when (or order ranges-p) (index-range-comparisons conjuncts column-offset))))
+        (multiple-value-bind (fallback input-cost)
+            (choose-filtered-scan-path table indexes conjuncts (when ranges-p comparisons)
+                                       :column-offset column-offset :join-relation-p join-relation-p
+                                       :outer-relations outer-relations)
+          (if order
+              (choose-index-path-for-order table fallback order :targets targets :limit limit
+                                                                :conjuncts conjuncts :input-cost input-cost
+                                                                :indexes indexes :comparisons comparisons)
+              fallback))))))
 
 (defun select-path-description (table path)
   (case (select-scan-path-kind path)

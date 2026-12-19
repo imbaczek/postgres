@@ -1181,6 +1181,49 @@ empty map reset. With that protection in place, the 6,963-entry
 probe (`jxhdirect.log`) measured 3,575 vs 9 ns empty and 3,516 vs
 12 ns after reuse. Suite v1 is unchanged.
 
+## P03 scan path inputs
+
+PostgreSQL's [create_index_paths](../backend/optimizer/path/indxpath.c)
+uses the relation's index list and matches restrictions before building
+paths. The Lisp planner now resolves the transaction-visible indexes once
+per single-table scan choice. It shares the WHERE terms and range
+comparisons with ordering and retains the cost of the winning unordered
+path for the sort comparison. It still costs the ordered path separately
+because correlation and runtime loops affect heap access.
+
+The local archive `../pg-ha-artifacts/pg-range-cost.9ehCBK` compares
+`46f748ce58b` with this change. In the two short million-row probes,
+SB-PROFILE counted four calls to `table-indexes` per query before and
+one after, two range comparison passes before and one after, and four
+filter cost calls before and three after (`jycounts.log`, `jyfcounts.log`).
+All changes below are medians of paired relative differences.
+
+| LIMIT | Ordinary batch size | Server CPU | Allocation | CPU with repeated planning | Allocation with repeated planning |
+|---|---:|---:|---:|---:|---:|
+| 10 | 500 | +0.07% | −2.66% | −10.96% | −18.63% |
+| 100 | 500 | +0.25% | −2.92% | −9.43% | −18.60% |
+| 10,000 | 24 | +1.35% | +0.41% | −7.60% | −18.52% |
+
+Both experiments used five ABBA blocks after a warmup pair and checked
+every result. Ordinary CPU changes in `jyfab.log` were small and mixed
+across pairs. The separate diagnostic in `jyfrepeat.log` first compared
+the selected paths and alternatives with `equalp` on each prepared query.
+It then ran ten queries per batch with 100 path selections per query.
+CPU fell in 26/30 such pairs. These amplified timings isolate the effect
+of planning work and do not estimate normal query speedups.
+
+The smallint, bigint, dense and nullable controls used four BAAB blocks
+of 640 queries per trial on 16,384 rows. With the original catalog
+(`jyfhold.log`), CPU changed by +0.62%, −2.33%, +1.24% and −1.14%.
+With 256 additional tables each carrying a primary key and a unique
+constraint (`jyfscale.log`), changes were −0.57%, −1.29%, −0.50% and
+−0.01%. Allocation fell in all 64 control pairs and all 20 short
+million-row pairs. The broad range split its allocation wins 5/10.
+The retention decision rests on the reduced planning work and consistent
+short-query allocation savings. After measurement the fallback lookup
+for callers without an index list moved inside the local column check
+to avoid catalog reads for other join inputs. Suite v1 is unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
