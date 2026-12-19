@@ -224,6 +224,13 @@ ordinary evaluation and a private copy if retained by the transition."
                                          (window-transition-origins transition) 0)
       (step-aggregate-transition-states states aggregates inputs 0))))
 
+(defun reset-window-aggregates (transition aggregates)
+  "Restart frame state without rebuilding the argument readers."
+  (close-aggregate-transition-states (window-transition-states transition))
+  (setf (window-transition-states transition) (make-aggregate-transition-states aggregates)
+        (window-transition-origins transition)
+        (and *datum-origin-capture* (make-array (length aggregates) :initial-element nil))))
+
 (defun advance-window-transition (transition aggregates environment partition-key peer-key
                                   &optional restart-frame)
   "Advance ranking state and reset aggregate state when a new frame begins."
@@ -235,10 +242,7 @@ ordinary evaluation and a private copy if retained by the transition."
     (when (or (not same-partition)
               (eq restart-frame :rows)
               (and (eq restart-frame :range) (not same-peer)))
-      (close-aggregate-transition-states (window-transition-states transition))
-      (setf (window-transition-states transition) (make-aggregate-transition-states aggregates)
-            (window-transition-origins transition)
-            (and *datum-origin-capture* (make-array (length aggregates) :initial-element nil))))
+      (when aggregates (reset-window-aggregates transition aggregates)))
     (unless same-partition
       (setf (window-transition-position transition) 0
             (window-transition-rank transition) 1
@@ -252,6 +256,6 @@ ordinary evaluation and a private copy if retained by the transition."
           (setf (window-transition-rank transition) rank
                 (window-transition-dense transition) dense))))
     (setf (window-transition-peer-key transition) (copy-query-sort-value peer-key))
-    (step-window-aggregates transition aggregates environment)
+    (when aggregates (step-window-aggregates transition aggregates environment))
     (values (window-transition-position transition)
             (window-transition-rank transition) (window-transition-dense transition))))

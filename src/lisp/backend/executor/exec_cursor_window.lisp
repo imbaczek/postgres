@@ -200,16 +200,16 @@ The caller consumes the borrowed result vector before advancing either reader."
              (every #'invertible-window-range-aggregate-p aggregates))
     (return-from make-window-frame-aggregator
       (make-invertible-window-range-aggregator store aggregates)))
-  (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
-    (let ((head nil) (next 0) (states nil) (origins nil))
+  (multiple-value-bind (reader position)
+      (make-query-replay-reader store :bookmark-p t :row-mode :copy-slots
+                                      :copy-resident-row #'window-lookup-item)
+    (let ((head nil) (next 0)
+                     (transition (make-window-transition :read-inputs (bind-window-aggregate-inputs aggregates))))
       (values
        (lambda (head-bookmark tail)
          (unless (eql head (car head-bookmark))
-           (close-aggregate-transition-states states)
-           (setf states (make-aggregate-transition-states aggregates)
-                 origins (when *datum-origin-capture* (make-array (length aggregates) :initial-element nil))
-                 head (car head-bookmark)
-                 next head)
+           (reset-window-aggregates transition aggregates)
+           (setf head (car head-bookmark) next head)
            (funcall position head-bookmark))
          (loop while (< next tail)
                do (multiple-value-bind (item present row-origins toast presence) (sql-iterator-next reader)
@@ -217,13 +217,11 @@ The caller consumes the borrowed result vector before advancing either reader."
                     (unless present (error "Window frame exceeded its partition"))
                     (let ((*query-row-origins* row-origins)
                           (*query-row-presence* presence))
-                      (multiple-value-bind (inputs input-origins)
-                          (window-aggregate-inputs aggregates (cdr item))
-                        (step-aggregate-transition-origins states aggregates inputs input-origins origins 0)
-                        (step-aggregate-transition-states states aggregates inputs 0))))
+                      (step-window-aggregates transition aggregates (cdr item))))
                   (incf next))
-         (values (aggregate-transition-results states aggregates nil) origins))
-       (lambda () (close-aggregate-transition-states states))))))
+         (values (aggregate-transition-results (window-transition-states transition) aggregates nil)
+                 (window-transition-origins transition)))
+       (lambda () (close-aggregate-transition-states (window-transition-states transition)))))))
 
 (defun window-item-transferable-p (item)
   "Stage decoration owns both vectors, but mutable slots can belong to the source."
@@ -518,7 +516,8 @@ starts from the next output row. Nullness cache indexes stay absolute."
          (whole-tail-p (eq (second frame) :unbounded-following))
          (rank (when (some #'window-ranking-function-p frame-functions)
                  (make-window-transition)))
-         (lookback (and row-value-p (not offset-p) (window-relative-lookback functions)))
+         (lookback (and row-value-p (not offset-p) (not (and aggregates moving-head-p))
+                        (window-relative-lookback (remove-if #'window-frame-function-p functions))))
          (next-partition (make-window-partition-store-reader source key-slot
                                                              :indexed-p row-value-p :lazy-p row-value-p))
          (first-position (cons 0 nil))
@@ -597,7 +596,7 @@ starts from the next output row. Nullness cache indexes stay absolute."
                                (frame-head key bookmark))
                              (when (or tail peer-end) (frame-tail key))
                              (values nil nil)))
-                     ;; Peer seeking has already advanced past the current row.
+                     ;; Peer and prefix readers have consumed the current row.
                      (when lookback
                        (trim-indexed-replay-prefix store (- position lookback)))
                      (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)

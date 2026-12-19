@@ -333,8 +333,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   sorted records](BENCHMARKING-joins.md#writing-blocks-of-sorted-records)
   saved 2.03% CPU and reduced accounting calls from 9,000 to 290.
   [Keeping the last run in memory](BENCHMARKING-joins.md#keeping-the-final-sort-run-in-memory)
-  reduced spill bytes 10.59% and CPU 3.77%. Only 2/18 spill pairs
-  met 3× CPU. Mixed collected in all three trials and still took 4.18×
+  reduced spill bytes 10.59% and CPU 3.77%. [Buffered prefix transitions](BENCHMARKING-joins.md#buffered-window-prefix-transitions)
+  saved 8.13% CPU and 13.45% allocation on mixed at 64 kB. Only 1/18
+  spill pairs met 3× CPU. Mixed collected in all three trials and took 3.85×
   C CPU excluding GC. Reduce the data retained for sorting and replay
   while preserving early termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row

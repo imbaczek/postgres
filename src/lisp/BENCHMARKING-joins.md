@@ -3340,6 +3340,45 @@ Suite v1 is unchanged. The local archive
 `../pg-ha-artifacts/pg-spill-scalars.MHudgg` includes the discarded
 codec patch, timings, quota boundary and early-close test logs.
 
+## Buffered window prefix transitions
+
+In the 64 kB LAG, SUM and RANK query, the frame aggregate callback
+accounted for 646/4,000 allocation samples. Buffered frames now use the
+same argument readers and transition state as streaming windows. Replay
+can borrow immutable slots and still detaches mutable values. As in
+[eval_windowaggregates](../backend/executor/nodeWindowAgg.c), an unbounded
+prefix advances through the current frame once. When the remaining
+lookups have bounded history, the partition can release rows behind
+that history. Moving aggregate heads still retain their input. The
+callback fell to 192/4,000 allocation samples.
+
+The supplemental runs in `../pg-ha-artifacts/pg-window-prefix.DU6wJ3`
+alternate the previous functions from `b39b0cae440` with the candidate
+in a warmed server. Each of 12 pairs per query includes 20 executions
+per arm checked against C. Changes below are medians of paired changes.
+
+| Mixed query | CPU | Faster pairs | Allocation | Lower allocation |
+|---|---:|---:|---:|---:|
+| 64 kB | −8.13% | 12/12 | −13.45% | 12/12 |
+| 4 MB | −9.22% | 11/12 | −18.64% | 12/12 |
+
+Across all six queries total CPU fell 3.08% and 1.71% respectively.
+The 13 expression controls (eight pairs of ten executions) used 0.82%
+more CPU, with 8.28 ms of additional GC accounting for 8.57 ms of
+additional CPU. Allocation changed by −0.06%.
+
+Three fresh server pairs per case gave the following comparisons to C.
+RSS growth uses each server's own ready baseline. Peaks are absolute KiB.
+
+| Group | CPU ≤3× | CPU ≤2× | RSS ≤2× | Peak Lisp / C |
+|---|---:|---:|---:|---:|
+| Expressions | 37/39 | 12/39 | 39/39 | 159,144 / 18,172 |
+| 64 kB | 1/18 | 0/18 | 18/18 | 160,808 / 20,368 |
+
+All 13 expression CPU medians met 3×. All six 64 kB medians missed.
+Mixed collected in all three trials, with median CPU 6.59× including
+GC and 3.85× excluding it. Suite v1 is unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

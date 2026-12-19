@@ -447,6 +447,43 @@
 (rove:deftest relative-window-prefix-replay-check
     (unit-check-property 'relative-window-prefix-replay))
 
+(cl-spec:defproperty mixed-window-prefix-replay
+    ((peers (range integer 2 5)) (back (range integer 1 4)))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* 16384)
+         (*query-temp-file-limit-bytes* 0)
+         (index 0)
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (< index 160)
+                     (let ((key (floor index peers)))
+                       (values (vector (incf index) key) t))))))
+         (stage (list :partition nil :order '(((:col 2 :type :int4)))
+                      :sort-required nil :width 5 :frame '(:range :current)
+                      :functions
+                      `((:kind :lag :slot 2 :type :int4
+                         :input ((:col 1 :type :int4) (:const ,back :type :int4)))
+                        (:kind :rank :slot 3 :type :int8)
+                        (:kind :sum :slot 4 :type :int8 :input (:col 1 :type :int4)))))
+         (reader (make-window-plan-iterator input stage)))
+    (with-query-temp-files ()
+                           (unwind-protect
+                                (and (loop for i from 1 to 160
+                                           for row = (sql-iterator-next reader)
+                                           for start = (* peers (floor (1- i) peers))
+                                           for end = (min 160 (+ start peers))
+                                           always (and (eql (if (> i back) (- i back) +null+) (aref row 2))
+                                                       (= (1+ start) (aref row 3))
+                                                       (= (/ (* end (1+ end)) 2) (aref row 4))))
+                                     (not (nth-value 1 (sql-iterator-next reader))))
+                             (close-sql-iterator reader)))))
+
+(rove:deftest mixed-window-prefix-replay-check
+    (unit-check-property 'mixed-window-prefix-replay))
+
 (cl-spec:defproperty forward-null-skipping-replay
     ((gap (range integer 2 6)) (ahead (range integer 1 4)))
   (:about make-window-plan-iterator)
