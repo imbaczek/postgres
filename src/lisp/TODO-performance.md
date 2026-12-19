@@ -85,6 +85,9 @@ paired checks for workloads outside the scored groups.
   largest Unicode input. The [30-case refresh](BENCHMARKING-diagnostics.md#p01p03-single-session-refresh)
   passed 85/90 CPU pairs and all RSS growth pairs at 3×. Serial mixed
   and indexed composite range still missed on median CPU.
+  [Ordered range planning](BENCHMARKING-diagnostics.md#p03-ordered-range-planning)
+  reduced indexed composite CPU by 7.53% in paired trials. Fresh
+  indexed comparisons reached 2.976× median with one miss at 3.020×.
 
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)

@@ -1082,6 +1082,13 @@ OUTER-RELATIONS describes the immediate parent of a dependent LATERAL scan."
                    (index-comparison-usable-p term type)))
             comparisons)))
 
+(defun copy-path-for-index-order (path)
+  "Give SATISFY-INDEX-ORDER private direction flags while sharing immutable
+bounds and quals. A shallow path copy alone would alter the original scan."
+  (let ((copy (copy-select-scan-path path)))
+    (setf (select-scan-path-range copy) (copy-select-index-range (select-scan-path-range path)))
+    copy))
+
 (defun satisfy-index-order (table path order targets comparisons)
   "Mark PATH ordered only when its fixed prefix and physical suffix prove ORDER."
   (let* ((index (select-scan-path-index path))
@@ -1147,6 +1154,16 @@ switch pages for almost every row even when all pages fit in shared buffers."
        (* 0.0025d0 rows)
        (* 2 (ceiling tid-bytes 8192)))))
 
+(defun ordered-scan-cost-threshold (table fallback conjuncts limit candidate-cost)
+  "Return the cost to beat for the first ordered candidate. Sorting only
+adds cost, so the input cost alone suffices when the candidate beats it."
+  (let ((input (select-scan-filter-cost table fallback conjuncts)))
+    (if (<= candidate-cost input)
+        input
+        (let ((rows (* (table-row-estimate table)
+                       (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
+          (nth-value 2 (explain-sort-cost input rows (if limit (min rows limit) rows) table))))))
+
 (defun choose-index-path-for-order (table where order targets limit fallback)
   "Compare an index that supplies ORDER with scanning FALLBACK and sorting."
   (let* ((conjuncts (where-conjuncts where))
@@ -1156,7 +1173,13 @@ switch pages for almost every row even when all pages fit in shared buffers."
     (dolist (index (table-indexes table) best)
       (let ((correlation (unless limit (planner-index-key-correlation table index))))
         (when (and (pg-index-valid-p index) (or limit correlation))
-          (let ((path (index-path-for-range table index comparisons t conjuncts)))
+          ;; The unordered choice already owns a costed range for the
+          ;; same WHERE. Runtime ranges can carry lateral loop estimates.
+          (let* ((range (and (eq index (select-scan-path-index fallback))
+                             (select-scan-path-range fallback)))
+                 (path (if (and range (null (select-index-range-runtime-terms range)))
+                           (copy-path-for-index-order fallback)
+                           (index-path-for-range table index comparisons t conjuncts))))
             (when (and path (satisfy-index-order table path order targets comparisons))
               (let* ((bounds (where-conjuncts (select-scan-path-qual path)))
                      (residual-p (some (lambda (qual) (not (member qual bounds :test #'eq)))
@@ -1165,12 +1188,7 @@ switch pages for almost every row even when all pages fit in shared buffers."
                                          (ordered-select-scan-cost table path limit residual-p conjuncts)
                                          (unbounded-ordered-index-cost table path conjuncts correlation))))
                 (unless cost
-                  (let ((rows (* (table-row-estimate table)
-                                 (or (planner-filter-selectivity-with-routines table conjuncts) 1.0d0))))
-                    (setf cost
-                          (nth-value 2
-                                     (explain-sort-cost (select-scan-filter-cost table fallback conjuncts)
-                                                        rows (if limit (min rows limit) rows) table)))))
+                  (setf cost (ordered-scan-cost-threshold table fallback conjuncts limit candidate-cost)))
                 (when (<= candidate-cost cost)
                   (setf best path cost candidate-cost))))))))))
 

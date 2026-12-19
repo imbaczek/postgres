@@ -4482,8 +4482,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
                (range (and path (select-scan-path-range path))))
           (if (and range (select-index-range-ordered-p range)
                    (eq (eighth scan) (if (select-index-range-backward-p range) :backward :forward)))
-              (let ((proof (copy-select-scan-path path)))
-                (setf (select-scan-path-range proof) (copy-select-index-range range))
+              (let ((proof (copy-path-for-index-order path)))
                 (if (and (satisfy-index-order
                           table proof order nil
                           (index-range-comparisons

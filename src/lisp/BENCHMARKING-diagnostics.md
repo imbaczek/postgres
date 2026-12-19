@@ -686,6 +686,44 @@ The asynchronous policy cost 9.83% more process CPU and allocated 20.94%
 more bytes by median paired change. It shifts work to the writer, so this
 comparison cannot isolate the cost of the durability barrier.
 
+## P03 ordered range planning
+
+[PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
+considers restriction clauses and ordering for each index. The
+[Lisp planner](backend/executor/exec_scan_paths.lisp) can reuse an
+unordered scan's static range for the same index, with private order
+flags. Runtime ranges still rebuild because they can carry lateral loop
+estimates. An ordered candidate that already beats the input cost
+also beats that input plus a sort. Later candidates compete against
+the winner. Other cases still estimate sort CPU and spill I/O.
+
+For 100 indexed queries the trace showed 200 → 100 range constructions,
+300 → 100 scalar bounds estimates and 100 → 0 sort cost estimates.
+Scan filter costing stayed at 400 calls. In 162 comparisons against
+`3d09cebb630`, plans and rows matched across one composite index, an
+additional single-column index and a third partial index.
+
+On CPU 9 each block alternated new, parent, parent, new on 16,384 rows.
+The main cases ran 100 queries per arm and the indexed controls ran
+120. Changes are medians of paired differences. Indexed CPU fell in
+31/42 pairs and allocation in 41/42.
+
+| Case | Pairs | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Indexed composite | 10 | −7.53% | −5.00% |
+| Smallint prefix | 8 | −5.01% | −5.19% |
+| Bigint prefix | 8 | −4.17% | −4.96% |
+| Additional lower bound | 8 | −1.72% | −5.87% |
+| Nullable prefix | 8 | −1.72% | −4.44% |
+| Sequential composite | 10 | +0.85% | +0.04% |
+
+Fresh C pairs for the indexed case measured 3.020×, 2.976× and 2.397×
+CPU. The sequential median was 2.747×. Five of six CPU pairs met 3×
+and all six RSS growth pairs met 2×. Absolute peaks reached 166,148 KiB
+on Lisp and 29,808 KiB on C. The plans remained an index scan on Lisp
+and a backward index-only scan on C. This diagnostic leaves Suite v1
+unchanged. Local archive `../pg-ha-artifacts/pg-range-fetch.sFIZNC`.
+
 ## P03 fixed-prefix integer filters
 
 The sequential profile on `21ba91ef50a` showed that the adaptive filter,

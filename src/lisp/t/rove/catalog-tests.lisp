@@ -3327,6 +3327,35 @@
       (setf (pg-column-statistics-histogram-bounds distribution) nil)
       (rove:ok (= (round (* 1000 (planner-scalar-range-selectivity table 1 ">" 1000 :int4))) 50))))
 
+(rove:deftest ordered-range-keeps-the-unordered-alternative-independent
+    (call-with-queued-clog-test
+     (lambda ()
+       (let* ((*catalog* (make-catalog))
+              (db (make-database :oid 5 :name "ranges"))
+              (key '(:col 1 :type :int8))
+              (where (list :binop ">" key '(:const 10 :type :int8)))
+              (column (make-pg-column :attnum 1 :type :int8 :name "k"))
+              (table (make-pg-class :oid 11 :name "keys" :relfilenode 7310 :indexes '(12)
+                                    :columns (vector column)
+                                    :statistics (make-pg-table-statistics :row-count 2000)))
+              (index (make-pg-index :oid 12 :name "probe" :relfilenode 7311
+                                    :table-oid 11 :columns '(1) :valid-p t))
+              (fallback (index-path-for-range table index (index-range-comparisons (list where) 0)))
+              (range (select-scan-path-range fallback)))
+         (setf (backend-database *backend*) "ranges"
+               (gethash "ranges" (catalog-databases *catalog*)) db
+               (gethash "probe" (database-indexes db)) index)
+         (dolist (descending '(t nil))
+           (let* ((order (list (cons key descending)))
+                  (path (choose-index-path-for-order table where order nil 1 fallback))
+                  (candidate (select-scan-path-range path)))
+             (rove:ok (select-index-range-ordered-p candidate))
+             (rove:ok (eql descending (select-index-range-backward-p candidate)))
+             (rove:ok (and (select-index-range-lower range)
+                           (eq (select-index-range-lower candidate) (select-index-range-lower range))))
+             (rove:ok (not (select-index-range-ordered-p range)))
+             (rove:ok (not (select-index-range-backward-p range)))))))))
+
 (rove:deftest mixed-datetime-runtime-index-range
     (let* ((column (make-pg-column :name "d" :type :date :attnum 1))
            (table (make-pg-class :columns (vector column)))
