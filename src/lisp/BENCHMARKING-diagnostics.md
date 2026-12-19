@@ -134,6 +134,40 @@ The four COPY interop tests passed, including 100 generated encoding
 trials. The full logical interop suite failed the same 11 tests on
 `cbbfd6f1c53` and the candidate. The archive retains both failure lists.
 
+## P02 instrumented aggregate scans
+
+The [executor](backend/executor/exec_cursor.lisp) can project one borrowed
+integer column for several immediate, ungrouped aggregates. COUNT(*) also
+works alongside these aggregates. With a fixed-width prefix and no NULLs,
+the scan reads that field directly. Other layouts keep ordinary decoding.
+The [per-node instrumentation](../backend/executor/execProcnode.c) model
+still counts each visible row and includes the final pull in scan timing.
+
+On CPU 9 the P02 query counted all rows and summed the first column
+12 times over 2,048 rows. Ten alternating pairs on the same server
+compared the previous and new aggregate input constructors.
+
+| Mode | CPU before → after, ms | Allocation before → after, MB | Median CPU vs C | Worst CPU vs C |
+| --- | ---: | ---: | ---: | ---: |
+| Plain | 2.93 → 2.92 | 0.46 → 0.46 | 2.42× | 2.64× |
+| Rows | 8.68 → 4.59 | 4.58 → 0.65 | 2.96× | 3.28× |
+| Counters | 9.32 → 5.10 | 4.68 → 0.75 | 3.02× | 3.49× |
+| Timing | 10.37 → 6.25 | 4.77 → 0.84 | 3.56× | 3.72× |
+
+All 30 instrumented pairs improved. Plain execution bypasses the changed
+path and won five pairs. Three fresh C comparisons per mode measured
+RSS growth below 0.14× throughout. Absolute peaks were 159,376 KiB Lisp
+and 17,812 KiB C. After extending the reader to fixed layouts, the
+final A/B check won 27/30 instrumented pairs. Median CPU fell 48% for
+rows, 45% for counters and 43% for timing. Plain CPU went from 2.88
+to 2.96 ms, with three wins. All modes remain outside Suite v1 scoring.
+
+Local archive `../pg-ha-artifacts/pg-instrumented-scan.yQdMth` includes
+the results and an independent comparison of 16 SQL results and 30
+EXPLAIN plans. It checks row counts, loops, timing and buffer counter
+presence on the scan itself, including shared and different aggregate
+inputs, NULLs, filters, empty tables and large text values.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

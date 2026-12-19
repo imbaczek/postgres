@@ -455,6 +455,21 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                 (setf (aref row slot) (heap-inline-octet-count-for-size (- raw-size 4)))
                 row))))))))
 
+(defun make-ephemeral-column-reader (columns slot row octet-slots)
+  "Fill one borrowed slot, falling back to tuple deformation for NULLs
+or a layout without a fixed prefix. No field may outlive the next pull."
+  (if (member slot octet-slots)
+      (make-inline-octet-column-reader columns slot row)
+      (let ((read-key (and (< -1 slot (length columns))
+                           (notany #'pg-column-dropped-p columns)
+                           (make-inline-integer-reader columns nil slot)))
+            (width (length columns)))
+        (when read-key
+          (lambda (page start limit infomask)
+            (when (canonical-inline-heap-row-p page start limit infomask width)
+              (setf (aref row slot) (funcall read-key page start limit))
+              row))))))
+
 (defstruct (text-span-comparison (:constructor make-text-span-comparison (compare)))
   "A scalar comparison that accepts validated UTF-8. Other text predicates
 such as regex programs and Top-N cutoffs require ASCII."
@@ -631,7 +646,7 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
 (defun make-visible-heap-page-reader (page columns snapshot
                                       &optional values-mode fixed-layout filter-slot accept-value
                                         count-only-p page-predicate key-slot scratch materialize-filter-row
-                                        pattern-slot octet-slots wire-text-slots only-slot octet-reader
+                                        pattern-slot octet-slots wire-text-slots only-slot slot-reader
                                         terminal-status-cache canonical-reader reuse-key)
   "Visit visible heap tuples from PAGE.
 
@@ -713,10 +728,11 @@ Return the row, presence, compression provenance, and possible external values."
                                                    page offset fixed-layout filter-slot value)))
                                           t))))))
                        (t
-                        (when (and canonical-reader (not wire-text-slots) (not only-slot))
-                          (let ((row (funcall canonical-reader page offset (+ offset length)
-                                              infomask (car scratch))))
-                            (when row (return (values row t)))))
+                        (let ((row (cond (slot-reader (funcall slot-reader page offset (+ offset length) infomask))
+                                         ((and canonical-reader (not wire-text-slots) (not only-slot))
+                                          (funcall canonical-reader page offset (+ offset length)
+                                                   infomask (car scratch))))))
+                          (when row (return (values row t))))
                         (case values-mode
                           (:int4
                            (let ((value (single-int4-heap-tuple-value
@@ -739,9 +755,6 @@ Return the row, presence, compression provenance, and possible external values."
                                           (some #'heap-external-varlena-p row))
                                  (ereport "XX001" "external value has no owning TOAST relation"))
                                (return (values row t))))))
-                        (when octet-reader
-                          (let ((row (funcall octet-reader page offset (+ offset length) infomask)))
-                            (when row (return (values row t)))))
                         (multiple-value-bind (values physical-compressed may-have-external-values-p)
                             (deform-heap-tuple page columns :start offset :limit (+ offset length)
                               :metadata :compression :destination (car scratch)
@@ -1248,8 +1261,8 @@ layout restrictions unless the consumer requested a single ephemeral slot."
          (reuse-key (top-n-reusable-key columns scratch))
          (fixed-layout (when (eq values-mode :fixed)
                          (make-scan-fixed-layout columns scratch reuse-key)))
-         (octet-reader (when (and scratch ephemeral-slot (member ephemeral-slot octet-slots))
-                         (make-inline-octet-column-reader columns ephemeral-slot (car scratch))))
+         (slot-reader (when (and scratch ephemeral-slot (not (eq values-mode :int4)))
+                        (make-ephemeral-column-reader columns ephemeral-slot (car scratch) octet-slots)))
          (canonical-reader
            (when (and (not count-only-p) (not accept-value)
                       (not capture-p) (not source) (not demand) (not slice-plan))
@@ -1324,7 +1337,7 @@ layout restrictions unless the consumer requested a single ephemeral slot."
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
                                 count-only-p page-predicate key-projection scratch
                                 materialize-filter-row pattern-slot octet-slots (wire-text-slots-for-scan node)
-                                (and scratch ephemeral-slot) octet-reader terminal-status-cache canonical-reader reuse-key))))))
+                                (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key))))))
      nil
      (lambda ()
        (setf rows nil page-reader nil scan-page nil terminal-status-cache nil)
@@ -3036,7 +3049,8 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
        (not (getf descriptor :aggregate-filter))))
 
 (defun make-sorted-aggregate-input (child relations groups descriptors)
-  "Borrow input rows for immediate scalar evaluation and prune direct SUM scans."
+  "Borrow rows for immediate aggregation. Keep per-row instrumentation when
+only one input column is needed by a SUM or shared integer transitions."
   (when (and (null groups)
              (or (member (first child) '(:nested-loop-join :hash-join))
                  (and (eq (first child) :filter)
@@ -3069,9 +3083,9 @@ SCAN-POLLS-P means INPUT checks for interrupts during each pull."
             (instrument-physical-plan-iterator
              child (make-physical-filter-iterator child relations nil nil #'join-input))
             (join-input child relations)))))
-  (let* ((sum (and (not *datum-origin-capture*) (eq (first child) :seq-scan)
-                   (ungrouped-sum-descriptor groups descriptors)))
-         (expression (getf sum :input))
+  (let* ((expression (and (null groups) (not *datum-origin-capture*) (eq (first child) :seq-scan)
+                          (or (getf (ungrouped-sum-descriptor groups descriptors) :input)
+                              (integer-aggregate-column descriptors))))
          (column (case (first expression)
                    (:col expression)
                    (:func (nth-value 1 (native-length-input expression))))))

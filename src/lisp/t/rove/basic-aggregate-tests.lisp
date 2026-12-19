@@ -1484,6 +1484,57 @@
              (rove:ok (equalp #(7) *query-row-presence*)))
         (close-sql-iterator iterator))))
 
+(rove:deftest instrumented-integer-aggregates-preserve-scan-pulls
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((columns (vector (make-pg-column :attnum 1 :type :int2)
+                               (make-pg-column :attnum 2 :type :int4)
+                               (make-pg-column :attnum 3 :type :text)))
+              (table (make-pg-class :oid 7301 :relfilenode 7301 :columns columns :toast :unused))
+              (relations (list (list :table table)))
+              (scan '(:seq-scan 0 7301))
+              (*current-snapshot* (make-snapshot-struct :xmin 3 :xmax 10 :xip nil :curcid 1))
+              (*cte-active-plan* (%make-query-plan :physical scan))
+              (*query-plan-instrumentation-p* t)
+              (ticks 0)
+              (*statement-observation-clock* (lambda () (incf ticks)))
+              (page (page-init)))
+         (dolist (row (list #(1 12 "abc") (vector +null+ +null+ "missing")
+                            (vector +null+ -2 "nullable prefix") #(4 9 "tail")))
+           (page-add-item page (form-heap-tuple row columns +frozen-xid+ 0 0 0 0)))
+         (unwind-protect
+              (progn
+                (transaction-replace-relation 7301)
+                (buf-write 7301 0 page)
+                (dolist (slot '(2 1))
+                  (let* ((descriptors
+                           (list '(:kind :count :type :int8)
+                                 '(:kind :sum :type :int8 :input (:col 2 :type :int4))
+                                 (list :kind :count-expr :type :int8
+                                       :input (list :col slot :type (if (= slot 1) :int2 :int4)))))
+                         (metadata (make-plan-node-metadata)))
+                    (when (= slot 2)
+                      (let ((input (make-sorted-aggregate-input scan relations nil descriptors)))
+                        (unwind-protect
+                             (let ((row (sql-iterator-next input)))
+                               (rove:ok (eql 12 (aref row 1)))
+                               (rove:ok (eq row (sql-iterator-next input)))
+                               (rove:ok (eq +null+ (aref row 1))))
+                          (close-sql-iterator input))))
+                    (setf (gethash scan (query-plan-metadata *cte-active-plan*)) metadata)
+                    (let ((iterator (make-sorted-aggregate-iterator
+                                     (make-sorted-aggregate-input scan relations nil descriptors)
+                                     nil descriptors)))
+                      (unwind-protect
+                           (progn
+                             (rove:ok (equalp (if (= slot 2) #(4 19 3) #(4 19 2)) (sql-iterator-next iterator)))
+                             (rove:ok (= 4 (plan-node-metadata-actual-row-count metadata)))
+                             (rove:ok (= 1 (plan-node-metadata-actual-loops metadata)))
+                             (rove:ok (= 5 (plan-node-metadata-actual-total-time-ticks metadata))))
+                        (close-sql-iterator iterator))))))
+           (discard-transaction-replacements *backend*))))
+     :resident-limit 1))
+
 (rove:deftest scalar-aggregate-arguments-preserve-row-semantics
     (unit-check-property 'scalar-transitions-preserve-slot-order)
   (unit-check-property 'scalar-aggregate-consumes-borrowed-rows)

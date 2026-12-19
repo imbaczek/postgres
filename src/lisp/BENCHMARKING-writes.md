@@ -26,7 +26,7 @@ unsuitable for the concurrent comparison.
 
 | Median per batch | Serial before | Serial after | Four clients before | Four clients after |
 | --- | ---: | ---: | ---: | ---: |
-| CPU ms | 189.92 | 90.81 | 181.95 | 79.48 |
+| CPU ms | 189.92 | 90.81 | 181.95 | 79.47 |
 | Wall ms | 344.02 | 237.74 | 222.18 | 119.47 |
 | Allocation MB | 37.43 | 16.96 | 34.86 | 14.44 |
 | GC CPU ms | 3.55 | 1.63 | 3.79 | 3.47 |
