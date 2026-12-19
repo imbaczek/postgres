@@ -46,8 +46,11 @@ paired checks for workloads outside the scored groups.
   cut median CPU across scans, sorts and joins by 2.7–8.2%. Four scan
   and sort medians still exceeded 3× at 3.01–3.11×.
   [WAL page buffers](BENCHMARKING-writes.md#p01-wal-page-buffers)
-  reduced mixed allocation by 23–37% with no clear CPU gain. Serial
-  transactions still used 3.40× C median CPU. Prioritize mixed
+  reduced mixed allocation by 23–37% with no clear CPU gain.
+  [Synchronous admission](BENCHMARKING-writes.md#p01-synchronous-wal-admission)
+  saved another 8% of mixed allocation. Serial transactions still had
+  a median paired CPU ratio of 3.73× C. COMMIT had the largest excess over target, followed
+  by UPDATE. Prioritize mixed
   transaction CPU, then COPY OUT, remaining scan and sort costs,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate

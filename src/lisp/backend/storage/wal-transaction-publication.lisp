@@ -4,7 +4,7 @@
 
 (declaim (ftype function wal-validate-logical-binary-capability-under-lock))
 
-(defun wal-admit-transaction-under-lock (xid logical-changes &optional catalog-payload)
+(defun wal-admit-transaction-under-lock (xid logical-changes &key catalog-payload synchronous-p)
   "Prepare and queue a transaction's pages and CLOG completion under WAL lock.
 Reserve against the planned terminal end before attempting insertion. Publish
 only after the actual end matches, then hand the owner to the FIFO. An
@@ -13,6 +13,7 @@ for fail-stop handling. Return the owner and actual terminal end.
 Caller masks interrupts through handoff and fences incomplete publication.
 Pressure may settle predecessors before this batch starts. The third value
 requires synchronous completion of this owner before any asynchronous acceptance.
+SYNCHRONOUS-P commits the caller to flushing before acceptance.
 This helper does not flush the new owner or provide an acceptance receipt."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
   (wal-check-page-publication-queue-under-lock)
@@ -30,7 +31,11 @@ This helper does not flush the new owner or provide an acceptance receipt."
          (keys (wal-primary-page-keys))
          (split-p *wal-pending-btree-split*))
     (wal-primary-preflight-page-keys keys)
-    (multiple-value-bind (projection forced-p) (wal-preflight-publication-pressure keys resets)
+    (multiple-value-bind (projection forced-p)
+        ;; Only retained owners need an admission budget. An existing FIFO
+        ;; can require settlement before insertion even for a synchronous commit.
+        (when (or (not synchronous-p) *wal-pending-page-publication*)
+          (wal-preflight-publication-pressure keys resets))
       (with-wal-primary-page-spool (spool publication)
         (wal-append-running-xacts-under-lock xid)
         (wal-primary-record-page-xids keys (wal-append-batch-start))
@@ -40,8 +45,8 @@ This helper does not flush the new owner or provide an acceptance receipt."
         (wal-primary-append-pages keys spool :transaction-p t)
         (wal-primary-seal-page-spool spool)
         (wal-prepare-page-publication-under-lock publication xid resets split-p)
-        (setf forced-p
-              (wal-publication-pressure-requires-flush-p publication projection forced-p))
+        (setf forced-p (or synchronous-p
+                           (wal-publication-pressure-requires-flush-p publication projection forced-p)))
         (when logical-changes (wal-append-logical-changes xid logical-changes))
         (when catalog-payload
           (wal-append-catalog-chunks catalog-payload (wal-catalog-chunk-count catalog-payload)))
@@ -134,9 +139,8 @@ I/O or locks. With WAL it runs under the publication fence and WAL mutex."
             (wal-require-no-pending-storage))
           (begin-publication)
           (multiple-value-bind (publication end forced-p)
-              (if catalog-payload
-                  (wal-admit-transaction-under-lock xid logical-changes catalog-payload)
-                  (wal-admit-transaction-under-lock xid logical-changes))
+              (wal-admit-transaction-under-lock xid logical-changes :catalog-payload catalog-payload
+                                                                    :synchronous-p (eq local-durability :flush))
             (setf commit-lsn end)
             (if (and (eq :async local-durability)
                      (not forced-p)

@@ -2,6 +2,55 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 synchronous WAL admission
+
+On `ab480eaee4c`, six serial batches of 192 transactions on fresh
+2,048-row tables gave the following median CPU totals in ms. The client
+sampled the C backend and Lisp server process clocks around each command.
+
+| Command | C | Lisp |
+|---|---:|---:|
+| BEGIN | 2.26 | 6.03 |
+| SELECT | 8.49 | 19.22 |
+| UPDATE | 8.97 | 31.49 |
+| COMMIT | 3.95 | 30.56 |
+
+[C commit](../backend/access/transam/xact.c) decides whether it must
+flush before reporting success. The [Lisp publisher](backend/storage/wal-transaction-publication.lisp)
+now skips estimating retained resources when a synchronous transaction
+has no predecessors. With queued work, the estimate still determines
+whether older publications must drain before insertion. Every owner
+retains its actual resource counts. Only asynchronous requests need to
+compare them against the estimate after preparation.
+
+BAAB blocks in one server switched admission functions while keeping the
+same commit caller and fresh tables. Each longer batch repeated the same
+workload four times on its table. CPU includes GC and all worker threads.
+
+| Transactions | Clients | Median CPU ms | Faster pairs | Allocated MB |
+|---:|---:|---:|---:|---:|
+| 192 | 1 | 93.70 → 92.18 | 10/14 | 10.65 → 9.79 |
+| 192 | 4 | 79.46 → 78.34 | 9/14 | 10.93 → 10.07 |
+| 768 | 1 | 374.90 → 363.35 | 7/10 | 43.61 → 40.22 |
+| 768 | 4 | 337.67 → 326.96 | 7/10 | 44.15 → 40.65 |
+
+The earlier empty-queue change alone raised short four-client median CPU
+3.1%. The final version also skips the pressure check after preparation for every
+explicitly synchronous commit. Its allocation reduction was about 8%.
+Across ten pairs per bulk holdout, UPDATE rose 4.74 → 4.82 ms, DELETE
+1.272 → 1.275 ms and heap INSERT 8.45 → 8.48 ms. Indexed INSERT fell
+17.39 → 16.02 ms, with median GC CPU falling from 0.66 ms to zero.
+
+Fresh C comparisons passed 5/9 CPU pairs. UPDATE and DELETE median paired ratios
+were 2.91× and 2.35×. Serial mixed CPU still missed at 3.59×, 3.73×
+and 4.19×. Median Lisp CPU fell from 96.20 to 92.37 ms across runs while
+C fell from 28.27 to 24.25 ms. All nine RSS growth ratios stayed below
+0.32×. Absolute peaks reached 160,108 KiB Lisp and 19,360 KiB C.
+The local archive `../pg-ha-artifacts/pg-command-cpu.IdMxv0` contains
+scripts, raw observations, profiles and checks. Suite v1 is unchanged.
+An additional writer flush fault test failed on both this revision and
+`ab480eaee4c`. The shutdown callback ran before the writer stored its failure.
+
 ## P01 WAL page buffers
 
 On `7a339349ec3`, 79 of 261 mixed transaction CPU samples included WAL

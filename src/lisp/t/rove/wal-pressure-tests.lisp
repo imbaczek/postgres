@@ -87,6 +87,39 @@
                               (eq second *wal-pending-page-publication-tail*))))
            (setf (symbol-function 'wal-flush-core) flush))))))
 
+(rove:deftest synchronous-admission-retains-actual-cost-and-settles-predecessors
+    (dolist (limit '(1 2))
+      (call-with-queued-clog-test
+       (lambda ()
+         (let ((*wal-publication-pressure-limits* (wal-pressure-test-limits :owners limit))
+               (page (page-init (make-page))))
+           (setf (aref page 100) 37)
+           (wal-buffer-write 7310 0 page)
+           (sb-thread:with-mutex (*wal-lock*)
+             (multiple-value-bind (first end forced-p)
+                 (wal-admit-transaction-under-lock 44 nil :synchronous-p t)
+               (rove:ok forced-p)
+               (rove:ok (< *wal-durable-lsn* end))
+               (let ((cost (wal-publication-pressure-footprint)))
+                 (rove:ok (= 1 (getf cost :page-map-entries)))
+                 (rove:ok (= 1 (getf cost :spool-records))))
+               (setf (backend-xid *backend*) 45)
+               (multiple-value-bind (second second-end sync-p)
+                   (wal-admit-transaction-under-lock 45 nil :synchronous-p t)
+                 (rove:ok sync-p)
+                 (rove:ok (< *wal-durable-lsn* second-end))
+                 (rove:ok (eq second *wal-pending-page-publication-tail*))
+                 (if (= limit 1)
+                     (progn
+                       (rove:ok (eq :released (wal-page-publication-state first)))
+                       (rove:ok (eq second *wal-pending-page-publication*)))
+                     (progn
+                       (rove:ok (< *wal-durable-lsn* end))
+                       (rove:ok (eq first *wal-pending-page-publication*))))
+                 (wal-settle-page-publications-under-lock)
+                 (rove:ok (= 37 (aref (smgr-read 7310 0) 100)))
+                 (rove:ok (null *wal-pending-page-publication*))))))))))
+
 (rove:deftest wal-pressure-oversized-incoming-owner-requires-synchronous-completion
     (call-with-queued-clog-test
      (lambda ()
