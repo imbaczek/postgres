@@ -100,7 +100,11 @@ paired checks for workloads outside the scored groups.
   brought unique and external creation below 3× CPU in all six pairs.
   [Duplicate posting builds](BENCHMARKING-diagnostics.md#p04-duplicate-posting-builds)
   brought repeated keys from 6.22× to 2.83× median CPU with one
-  miss at 3.95×. Prioritize ordinary expression builds.
+  miss at 3.95×. [Fixed-width builds](BENCHMARKING-diagnostics.md#p04-fixed-width-index-builds)
+  brought expression builds to 23/24 CPU pairs with all eight medians
+  under 3×. The full P04 diagnostic now passes 84/114 CPU pairs and
+  114/114 RSS growth pairs. Prioritize unindexed and sparse inserts,
+  indexed lookups and bigint partial expression plan selection.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

@@ -230,7 +230,7 @@ All 42 expression pairs used less CPU and allocated less.
 A longer plain unique control timed 12,000 rows per arm across 16
 pairs. CPU changed −0.82% and allocation −0.03%, with nine wins each.
 
-The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+The 38-phase P04 comparison at `dff89be56a7` on CPU 11
 passed 54/114 CPU pairs and 14/38 whole phases at 3×, with 18 passing
 medians. At 2× six CPU pairs and two phases passed. All 114 RSS growth
 pairs passed 2×. Absolute peaks reached 170,848 KiB on Lisp and 31,452
@@ -321,6 +321,55 @@ no recorded GC CPU. Absolute peaks across the six phases were 170,844
 KiB on Lisp and 31,524 KiB on C. This targeted diagnostic leaves
 Suite v1 unchanged. The local archive is
 `../pg-ha-artifacts/pg-index-pack.CTL6ZS`.
+
+## P04 fixed-width index builds
+
+PostgreSQL's [heap build scan](../backend/access/heap/heapam_handler.c)
+checks tuple retention and the partial predicate before forming index
+values. The [Lisp builder](backend/executor/exec_table_index.lisp) can now
+read a plain field or apply a strict immutable native integer function
+directly to a fixed-width field. A partial index can use this reader for
+a single integer column comparison against a constant. The reader accepts
+committed or own inserts with no xmax and no invalid xmin bit. Other
+versions, NULL-bearing rows and unsupported layouts use the general path.
+Unique expression builds keep their visibility checks.
+
+In a 10,000-row trace, both full and 10% partial builds avoided 10,000
+tuple deformations each. General expression calls fell from 20,000 and
+32,000 respectively to zero. On CPU 9 four blocks alternated the parent
+build function from `2e6d4137f4e`, new, new, parent. The table gives
+median CPU per arm and median paired changes over eight pairs per case.
+
+| Keys and predicate | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Full int4 ABS | 7.84 → 4.48 | −41.52% | −38.83% |
+| Full int8 ABS | 8.44 → 5.08 | −39.93% | −31.75% |
+| Int2 ABS, reversed comparison at 50% | 7.41 → 2.95 | −59.92% | −51.29% |
+| Int4 ABS, 10% | 5.09 → 1.55 | −69.93% | −76.49% |
+| Int4 ABS, 1% | 4.30 → 1.28 | −70.65% | −85.04% |
+| Descending plain int4, 50% | 17.61 → 12.99 | −26.35% | −36.82% |
+| Int4 ABS, one third NULL | 26.72 → 24.43 | −10.82% | −16.86% |
+
+The compound predicate, trailing text and unique controls changed CPU
+by +0.98%, +3.33% and −0.16%. Another 24 pairs each on trailing text
+and unique builds measured −1.24% and −0.03%. The differential test
+checks int4 overflow, savepoint rollback and index probes across restart.
+An independent bigint partial ABS probe used sequential scans with
+both a plain integer literal and an explicit bigint cast on both
+versions. Its build improved but the planner issue remains open.
+
+The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+passed 84/114 CPU pairs and 22/38 whole phases at 3×, with 29 passing
+medians. At 2× 11 CPU pairs and three phases passed. All 114 RSS
+growth pairs passed 2×. Absolute peaks reached 170,964 KiB on Lisp
+and 31,588 KiB on C. The previous report predates both concurrent
+build changes. This diagnostic is separate from frozen Suite v1.
+
+Full and partial expression builds moved from 0/24 to 23/24 at 3× CPU.
+All eight medians passed at 1.51–2.78×. One 90% partial build took
+3.41×. Unindexed inserts passed 4/12 and sparse indexed inserts
+at 1% and 10% missed all six. Full and partial indexed lookups passed
+11/24. The local archive is `../pg-ha-artifacts/pg-index-exprs.7HmBhW`.
 
 ## P01 four-session diagnostics
 

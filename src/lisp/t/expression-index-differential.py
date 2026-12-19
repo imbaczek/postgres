@@ -45,6 +45,34 @@ def verify_definition_errors(peers):
     compare(peers, "SELECT id FROM expression_errors WHERE divisor > 0 AND 10/divisor = 5", [])
 
 
+def verify_fixed_build(peers):
+    compare(peers, "CREATE TABLE fixed_build (id int, k int, flag int)", [])
+    compare(peers, "INSERT INTO fixed_build VALUES " +
+            ",".join(f"({i},{-i},{i % 3})" for i in range(4000)), [])
+    minimum = "'-2147483648'::int"
+    compare(peers, f"INSERT INTO fixed_build VALUES (4000,{minimum},0),"
+            "(4001,NULL,1),(4002,-7,NULL),(4003,-7,0)", [])
+    compare(peers, "CREATE INDEX overflow_key ON fixed_build (abs(k))", "22003")
+    compare(peers, "BEGIN", [])
+    compare(peers, "SAVEPOINT before_minimum", [])
+    compare(peers, f"INSERT INTO fixed_build VALUES (4004,{minimum},1)", [])
+    compare(peers, "ROLLBACK TO before_minimum", [])
+    compare(peers, "RELEASE SAVEPOINT before_minimum", [])
+    compare(peers, "INSERT INTO fixed_build VALUES (4005,-7,1)", [])
+    compare(peers, "CREATE INDEX fixed_key ON fixed_build (abs(k)) WHERE flag=1", [])
+    compare(peers, "COMMIT", [])
+    compare(peers, "ANALYZE fixed_build", [])
+    verify_fixed_probes(peers)
+
+
+def verify_fixed_probes(peers):
+    query = "SELECT id FROM fixed_build WHERE flag=1 AND abs(k)=7"
+    plan = explain_text(peers[0], "EXPLAIN " + query)
+    assert "Index Scan using fixed_key" in plan, plan
+    for peer in peers:
+        assert sorted(int(row[0]) for row in peer.query(query)) == [7, 4005]
+
+
 def verify_build_order(peers):
     # Cross multiple batches, then collide with a flushed or still pending key.
     compare(peers, "CREATE TABLE build_order (k int)", [])
@@ -265,6 +293,7 @@ def main(reference_bin):
             with contextlib.closing(Connection(server.port)) as native:
                 peers = (native, c)
                 verify_definition_errors(peers)
+                verify_fixed_build(peers)
                 verify_build_order(peers)
                 verify_sparse_writes(peers)
                 verify_probe_width(peers)
@@ -279,6 +308,7 @@ def main(reference_bin):
             server.start()
             with contextlib.closing(Connection(server.port)) as native:
                 verify_restored_indexes((native, c))
+                verify_fixed_probes((native, c))
                 verify_build_probes((native, c))
                 verify_sparse_probes((native, c))
         print("P04 index DDL and DML matched PostgreSQL C")

@@ -245,27 +245,53 @@ unchanged rows, even when one key has many entries."
                                       (index-key-requires-uniqueness-check-p index values)))
    built-snapshot))
 
-(defun make-private-index-key-reader (idx columns my-xid)
-  "Read one plain key from a canonical tuple inserted by this transaction.
-Such a row with no xmax cannot be pruned. Reject undone inserts and leave
-other versions and layouts to the full heap and visibility checks."
+(defun fixed-index-build-reader (layout my-xid attribute type evaluate filter accept)
+  "Bind the precomputed field readers to the retained-version checks."
+  (lambda (page off len)
+    (block read-key
+      (when (< len +size-of-heap-tuple-header+) (return-from read-key nil))
+      (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+)))
+            (xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+)))))
+        (unless (and (not (logtest +heap-xmin-invalid+ mask))
+                     (zerop (page-u32 page (+ off +heap-tuple-xmax-off+)))
+                     (or (eql my-xid xmin) (xid-committed-p xmin))
+                     (canonical-fixed-heap-row-p page off (+ off len) mask layout))
+          (return-from read-key nil)))
+      (flet ((read-value (field)
+               (funcall (cdr field) page (+ off (car field)))))
+        (when (and filter (not (funcall accept (read-value filter))))
+          (return-from read-key :excluded))
+        (let ((value (read-value attribute)))
+          (encode-single-index-component
+           (if evaluate (funcall evaluate value) value) type))))))
+
+(defun make-index-build-key-reader (idx columns my-xid)
+  "Read one plain column or native integer call on canonical fixed rows.
+A valid insert by this transaction or a committed transaction with no
+xmax cannot be pruned. Other headers and layouts need the full heap path.
+Return :EXCLUDED only for an exact false predicate and NIL to defer."
   (let* ((keys (index-key-specifications idx))
-         (layout (and my-xid (null (rest keys)) (integerp (first keys))
-                      (notany #'pg-column-dropped-p columns)
-                      (make-fixed-heap-row-layout columns))))
-    (when layout
-      (let* ((slot (1- (first keys)))
-             (attribute (aref (cdr layout) slot))
-             (type (pg-column-type (aref columns slot))))
-        (lambda (page off len)
-          (when (>= len +size-of-heap-tuple-header+)
-            (let ((mask (page-u16 page (+ off +heap-tuple-infomask-off+))))
-              (when (and (not (logtest +heap-xmin-invalid+ mask))
-                         (= my-xid (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+))))
-                         (zerop (page-u32 page (+ off +heap-tuple-xmax-off+)))
-                         (canonical-fixed-heap-row-p page off (+ off len) mask layout))
-                (encode-single-index-component
-                 (funcall (cdr attribute) page (+ off (car attribute))) type)))))))))
+         (key (first keys))
+         (predicate (pg-index-predicate idx)))
+    (unless (and key (null (rest keys)) (notany #'pg-column-dropped-p columns))
+      (return-from make-index-build-key-reader nil))
+    (multiple-value-bind (evaluate slot)
+        (if (integerp key) (values nil (1- key)) (native-unary-integer-column key))
+      (unless slot (return-from make-index-build-key-reader nil))
+      ;; The leading-term binder is exact only for the entire comparison
+      ;; of a bare column with a constant on these non-NULL rows.
+      (multiple-value-bind (filter-slot accept)
+          (when (and (eq (first predicate) :binop)
+                     (or (eq (first (third predicate)) :col)
+                         (eq (first (fourth predicate)) :col)))
+            (bind-leading-integer-comparison predicate))
+        (when (and predicate (not accept)) (return-from make-index-build-key-reader nil))
+        (let ((layout (make-fixed-heap-row-layout columns)))
+          (unless layout (return-from make-index-build-key-reader nil))
+          (let ((attribute (aref (cdr layout) slot))
+                (filter (and accept (aref (cdr layout) filter-slot)))
+                (type (if evaluate (expr-type key) (pg-column-type (aref columns slot)))))
+            (fixed-index-build-reader layout my-xid attribute type evaluate filter accept)))))))
 
 (defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values."
@@ -275,7 +301,7 @@ other versions and layouts to the full heap and visibility checks."
          (columns (pg-class-columns table))
          (handle (make-buf-page-handle))
          (scratch (when (current-relation-replacement heap :main) (make-page)))
-         (reader (and keys-only (make-private-index-key-reader idx columns my-xid)))
+         (reader (and keys-only (make-index-build-key-reader idx columns my-xid)))
          (predicate-columns (index-build-predicate-columns idx)))
     (dotimes (block (buf-nblocks heap))
       (check-for-interrupts)
@@ -284,7 +310,7 @@ other versions and layouts to the full heap and visibility checks."
           (do-live-page-items (page offnum off len)
             (let ((key (and reader (funcall reader page off len))))
               (if key
-                  (funcall function block offnum key nil nil)
+                  (unless (eq key :excluded) (funcall function block offnum key nil nil))
                   (let ((tuple (heapam-deform-page-item page block offnum off len columns nil nil my-xid)))
                     (when (and tuple
                                (or (and (eql my-xid (htup-xmin tuple)) (zerop (htup-xmax tuple)))
@@ -389,7 +415,7 @@ before this removal horizon is captured."
         (call-with-index-build-inserter
          idx table snapshot unique name
          (lambda (insert)
-           (map-index-build-entries idx table snapshot removal-horizon insert))))
+           (map-index-build-entries idx table snapshot removal-horizon insert :keys-only (not unique)))))
       (setf (pg-index-valid-p idx) t))
     (values)))
 
