@@ -2505,6 +2505,47 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Numeric text output for window results
+
+On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and
+8.6% of mixed samples to SQL-NUMERIC-OUTPUT. The [DataRow encoder](backend/executor/exec_result.lisp)
+now writes finite numeric coefficients with up to 64 magnitude bits
+directly into the frame using the integer wire encoder. It places the
+decimal point and preserves display scale as in [numeric.c](../backend/utils/adt/numeric.c).
+Large coefficients and special values use the general formatter.
+
+The local archive `../pg-ha-artifacts/pg-window-profile.gtSk7i` includes
+profiles, the REPL trial and five compiled ABBA rounds on CPU 6 switching
+the encoder against `fd9e77585ac`. Times are median ms per query and
+allocation is decimal MB. Both median GC CPU times were zero. All output
+matched C. The four AVG cases used less CPU in 35/40 comparisons.
+
+| Case | CPU before / after | Wall before / after | Allocation before / after | Faster pairs | Fresh CPU median vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int2 | 1.70 / 1.46 | 5.14 / 4.87 | 1.21 / 0.88 | 9/10 | 2.897× |
+| int4 | 1.69 / 1.49 | 5.07 / 5.12 | 1.21 / 0.88 | 8/10 | 2.830× |
+| int8 | 1.62 / 1.43 | 5.07 / 4.84 | 1.21 / 0.88 | 9/10 | 2.790× |
+| Mixed | 2.04 / 1.86 | 5.73 / 5.65 | 1.29 / 0.98 | 9/10 | 2.544× |
+| SUM and COUNT | 1.38 / 1.37 | 4.94 / 5.06 | 0.85 / 0.85 | 4/10 | 2.885× |
+
+Three fresh pairs of servers on CPU 9 passed 14/15 CPU comparisons at
+3×, up from 4/15. One int4 observation reached 3.095×. RSS growth passed
+15/15 at 2× and peaked at 0.160× C. Absolute peaks were 159,388 KiB Lisp
+and 17,652 KiB C. These diagnostics are outside Suite v1.
+
+The ten [replay controls](#compact-replay-for-window-aggregates) return
+one summary row each. In three ABBA rounds peer CPU rose 15.92% (1/6
+faster) and partition CPU rose 4.51% (0/6 faster). Twelve BAAB rounds
+with the same controls put peers 0.74% faster (12/24) and partitions
+0.85% slower (13/24). The other eight medians ranged from 1.68% faster
+to 2.19% slower. All results matched C in both comparisons.
+
+The [numeric text property](t/rove/logical-extended-protocol-tests.lisp)
+compares 300 generated coefficients and scales with the general formatter
+and checks that an undersized field stays untouched. Strict compilation,
+2,410 Rove tests, 1,177 legacy checks, 331 window cases, 1,680 C comparisons
+and sort arena recovery passed.
+
 ## Moving aggregate inputs
 
 Like [C WindowAgg](../backend/executor/nodeWindowAgg.c),

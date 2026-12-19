@@ -252,6 +252,33 @@ position in a local variable."
                                  (setf position end))))
     position))
 
+(defun try-store-numeric-text (value buffer start)
+  "Use the wire integer writer for finite coefficients of up to 64 bits.
+Unlike SQL-NUMERIC-OUTPUT this writes directly into a bounded DataRow.
+Return NIL without writing for special values, larger magnitudes or short buffers."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type fixnum start))
+  (when (or (integerp value) (sql-decimal-p value))
+    (let* ((coefficient (sql-numeric-coefficient value))
+           (magnitude (abs coefficient))
+           (scale (sql-numeric-scale value)))
+      (when (typep magnitude '(unsigned-byte 64))
+        (let* ((digits (wire-integer-size magnitude))
+               (first (+ start (if (minusp coefficient) 1 0)))
+               (point (+ first (max 1 (- digits scale))))
+               (end (if (zerop scale) point (+ point 1 scale))))
+          (when (<= end (length buffer))
+            (when (minusp coefficient) (setf (aref buffer start) (char-code #\-)))
+            (store-wire-integer magnitude buffer end)
+            (when (plusp scale)
+              ;; The integer writer ends flush with the fractional digits.
+              ;; Shift the integral digits left one place or pad a fraction.
+              (if (> digits scale)
+                  (replace buffer buffer :start1 first :end1 point :start2 (1+ first) :end2 (1+ point))
+                  (fill buffer (char-code #\0) :start first :end (- end digits)))
+              (setf (aref buffer point) (char-code #\.)))
+            end))))))
+
 (defun encode-small-select-data-row (values targets buffer &optional (start 0))
   "Build a bounded text or binary DataRow at START in BUFFER and return its exclusive end.
 Return NIL when a field needs the streaming encoder or the frame cannot fit."
@@ -288,12 +315,15 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
                       (store-wire-integer value buffer end)
                       (setf position end)))
                    ((= format 0)
-                    (let ((writer (select-row-field-writer value type)))
-                      (cond ((and (stringp writer) (<= (length writer) 1024))
-                             (emit-string writer))
-                            ((typep writer '(vector (unsigned-byte 8)))
-                             (emit writer))
-                            (t (return-from encode-small-select-data-row nil)))))
+                    (let ((end (and (eq type :numeric) (try-store-numeric-text value buffer position))))
+                      (if end
+                          (setf position end)
+                          (let ((writer (select-row-field-writer value type)))
+                            (cond ((and (stringp writer) (<= (length writer) 1024))
+                                   (emit-string writer))
+                                  ((typep writer '(vector (unsigned-byte 8)))
+                                   (emit writer))
+                                  (t (return-from encode-small-select-data-row nil)))))))
                    ((member type '(:int2 :int4 :int8))
                     (let ((end (+ position (sql-integer-byte-width type))))
                       (when (> end limit) (return-from encode-small-select-data-row nil))
