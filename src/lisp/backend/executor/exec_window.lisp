@@ -185,11 +185,42 @@ Aggregate values can still be shared across peers and need their own copy."
     (values values result-origins)))
 
 (defstruct window-transition
-  states origins partition-key peer-key (position 0) (rank 1) (dense 1))
+  states origins read-inputs partition-key peer-key (position 0) (rank 1) (dense 1))
+
+(defun bind-window-aggregate-inputs (aggregates)
+  "Reuse the argument vector until the transition step consumes it.
+Bind checked integer operations once per stage. Other inputs still need
+ordinary evaluation and a private copy if retained by the transition."
+  (when aggregates
+    (labels ((bind-expression (expression)
+               (when (simple-routine-expression-p expression t :native-integer-calls)
+                 (make-simple-routine-expression-evaluator expression :row)))
+             (bind-input (descriptor)
+               (let* ((input (getf descriptor :input))
+                      (filter (getf descriptor :aggregate-filter))
+                      (read-value (cond ((null input) (constantly +null+))
+                                        ((and (member (expr-type input) '(:int2 :int4 :int8))
+                                              (bind-expression input)))
+                                        (t (lambda (row) (copy-query-sort-value (eval-expr input row)))))))
+                 (if filter
+                     (let ((test (or (bind-expression filter) (lambda (row) (aggregate-filter-passes-p filter row)))))
+                       (lambda (row)
+                         (if (eq t (funcall test row)) (funcall read-value row) :aggregate-filter-rejected)))
+                     read-value))))
+      (let ((readers (mapcar #'bind-input aggregates))
+            (inputs (make-array (length aggregates))))
+        (lambda (row)
+          (loop for reader in readers for slot from 0
+                do (setf (svref inputs slot) (funcall reader row)))
+          inputs)))))
 
 (defun step-window-aggregates (transition aggregates environment)
-  (let ((states (window-transition-states transition)))
-    (multiple-value-bind (inputs input-origins) (window-aggregate-inputs aggregates environment)
+  (let ((states (window-transition-states transition))
+        (read-inputs (window-transition-read-inputs transition)))
+    (multiple-value-bind (inputs input-origins)
+        (if (and read-inputs (not *datum-origin-capture*) (not *statement-statistics-store*))
+            (funcall read-inputs environment)
+            (window-aggregate-inputs aggregates environment))
       (step-aggregate-transition-origins states aggregates inputs input-origins
                                          (window-transition-origins transition) 0)
       (step-aggregate-transition-states states aggregates inputs 0))))

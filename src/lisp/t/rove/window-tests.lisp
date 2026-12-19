@@ -604,6 +604,30 @@
 (rove:deftest window-replays-whole-partitions-and-peers
     (unit-check-property 'window-spilled-group-totals))
 
+(cl-spec:defproperty window-native-arguments-respect-filter
+    ((size (range integer 2 15)))
+  (:about bind-window-aggregate-inputs)
+  (:trials (:normal 12))
+  (loop for type in '("smallint" "integer" "bigint")
+        for sql = (format nil "SELECT sum(mod(abs((-i)::~a), (i-1)::~a)) FILTER (WHERE abs(i)>1) OVER ()::bigint,
+                                      count(*) FILTER (WHERE i>1) OVER ()
+                               FROM generate_series(1,~d) s(i)" type type size)
+        always (equal (subquery-test-rows sql)
+                      (make-list size :initial-element (list (- size 2) (1- size))))))
+
+(rove:deftest window-native-strict-argument-order
+    (unit-check-property 'window-native-arguments-respect-filter)
+  (let* ((query (first (parse-statements "SELECT sum(mod(abs(i),2)) OVER () FROM generate_series(1,2) s(i)")))
+         (input (getf (first (getf (prepare-select query) :windows)) :input)))
+    (rove:ok (simple-routine-expression-p input t :native-integer-calls))
+    (rove:ok (= 1 (funcall (make-simple-routine-expression-evaluator input :row) #(-3)))))
+  ;; NULL in the first position must not hide an error in the second.
+  (rove:ok (handler-case
+               (progn (subquery-test-rows
+                       "SELECT sum(mod(NULL::integer, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)")
+                      nil)
+             (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
+
 (rove:deftest window-aggregate-groups-reset-at-frame-boundaries
     (let ((*backend* nil)
           (*query-temp-directory* (uiop:temporary-directory)))

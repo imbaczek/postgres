@@ -684,23 +684,30 @@ A no-op sealed callback keeps statement ownership and suppresses wire output."
                          (">" . >) (">=" . >=))
               :test #'string=)))
 
-(defun simple-routine-expression-p (expression &optional analyzed-p allow-columns-p)
-  "Admit only scalar operations with no name or session-dependent semantics."
+(defun simple-routine-expression-p (expression &optional analyzed-p column-mode)
+  "Admit only scalar operations with no name or session-dependent semantics.
+A non-NIL COLUMN-MODE admits row slots. :NATIVE-INTEGER-CALLS also
+admits exact strict immutable integer calls on analyzed arguments."
   (and (or (not analyzed-p) (member (expr-type expression) '(:int2 :int4 :int8 :text :varchar :bool)))
        (case (first expression)
          ((:const :parameter) t)
          (:column (not analyzed-p))
-         (:col allow-columns-p)
+         (:col column-mode)
+         (:func
+          (and analyzed-p (eq column-mode :native-integer-calls)
+               (native-integer-evaluator expression)
+               (every (lambda (child) (simple-routine-expression-p child t column-mode))
+                      (third expression))))
          (:unary
           (and (member (second expression) '("+" "-") :test #'string=)
                (or (not analyzed-p) (member (expr-type expression) '(:int2 :int4 :int8)))
-               (simple-routine-expression-p (third expression) analyzed-p allow-columns-p)))
+               (simple-routine-expression-p (third expression) analyzed-p column-mode)))
          (:cast
           (and (member (if analyzed-p (expr-type expression) (third expression))
                        '(:int2 :int4 :int8))
                (or (not analyzed-p)
                    (member (expr-type (second expression)) '(:int2 :int4 :int8)))
-               (simple-routine-expression-p (second expression) analyzed-p allow-columns-p)))
+               (simple-routine-expression-p (second expression) analyzed-p column-mode)))
          (:binop
           (and (if analyzed-p
                    (let ((type (expr-type expression))
@@ -713,11 +720,11 @@ A no-op sealed callback keeps statement ownership and suppresses wire output."
                               (member (expr-type (fourth expression)) '(:int2 :int4 :int8)))))
                    (or (member (second expression) '("+" "-" "*" "/" "%" "||") :test #'string=)
                        (integer-routine-comparison-predicate (second expression))))
-               (simple-routine-expression-p (third expression) analyzed-p allow-columns-p)
-               (simple-routine-expression-p (fourth expression) analyzed-p allow-columns-p)))
+               (simple-routine-expression-p (third expression) analyzed-p column-mode)
+               (simple-routine-expression-p (fourth expression) analyzed-p column-mode)))
          (:concat (and analyzed-p
-                       (simple-routine-expression-p (second expression) t allow-columns-p)
-                       (simple-routine-expression-p (third expression) t allow-columns-p))))))
+                       (simple-routine-expression-p (second expression) t column-mode)
+                       (simple-routine-expression-p (third expression) t column-mode))))))
 
 (defun scalar-select-keeps-row-p (key count)
   "Recognize literal row counts that preserve a source-free SELECT's single row.
@@ -877,6 +884,18 @@ sharing the compiled operands."
                 (unless (consp tail) (ereport "42P02" "there is no parameter $~a" parameter))
                 (car tail))))
            (:vector (lambda (arguments) (svref arguments slot))))))
+      (:func
+       (let* ((evaluate (native-integer-evaluator expression))
+              (arguments (third expression))
+              (left (compile-child (first arguments))))
+         (if (rest arguments)
+             (let ((right (compile-child (second arguments))))
+               (lambda (row)
+                 ;; Strict calls still evaluate both arguments before testing NULL.
+                 (let ((a (funcall left row)) (b (funcall right row)))
+                   (if (or (eq a +null+) (eq b +null+)) +null+ (funcall evaluate a b)))))
+             (lambda (row)
+               (sql-strict-let ((value (funcall left row))) (funcall evaluate value))))))
       (:unary
        (let ((type (expr-type expression))
              (evaluate (compile-child (third expression))))

@@ -738,6 +738,7 @@ aggregate slots. Keep the general reader for spill and origin decoding."
               (some #'window-row-value-function-p functions)
               (and aggregates (eq (first (getf stage :frame)) :range-offset)))
       (return-from make-window-plan-iterator (make-window-buffered-frame-iterator source stage aggregates)))
+    (setf (window-transition-read-inputs transition) (bind-window-aggregate-inputs aggregates))
     (when invalid-null-treatment
       (setf source (make-mapping-sql-iterator
                     source (lambda (item)
@@ -819,4 +820,5 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                (window-transition-partition-key transition) nil
                (window-transition-peer-key transition) nil
                (window-transition-origins transition) nil
+               (window-transition-read-inputs transition) nil
                pending nil))))))

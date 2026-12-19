@@ -2706,6 +2706,51 @@ The stored call reached 1.99× median CPU. FILTER at 3.98×,
 min/max at 4.14× and simple CASE at 4.23× still need work.
 These supplemental results do not change Suite v1.
 
+## Window argument binding
+
+The FILTER profile in `jdprof.log` attributed 33.8% of 201 CPU samples
+to window input evaluation, including nested work. In the same profile
+`eval-expr` accounted for 17.9% inclusive. The stage now binds exact
+strict immutable integer built-ins and their operands once and reuses
+a private argument vector. As in PostgreSQL's
+[advance_windowaggregate](../backend/executor/nodeWindowAgg.c), FILTER
+runs before arguments. A strict binary call still evaluates both arguments
+before testing for NULL. Origin and statement statistics capture use
+the general input path. Restart the Lisp image when moving across this
+change because the in-memory `window-transition` structure gained a slot.
+
+The local archive `../pg-ha-artifacts/pg-window-arguments.jnJBKx`
+uses the [group replay](#window-group-replay) cases and ABBA schedule.
+The old iterator from `fb8d3dd4dbc` leaves the new reader unset, so both
+arms share transition code. The first comparison (`jdab.log`) saved
+30.6% CPU for FILTER and 22.2% for cast. After review and explicit reader
+cleanup, `jdfab.log` showed 28.1% and 15.8% median paired CPU savings
+respectively. Both won seven of eight pairs. In `jdfprof.log`,
+`eval-expr` accounted for 1.6% of 126 FILTER samples.
+
+Across the seven buffered cases CPU improved in 38/56 pairs and allocation
+in 50/56. The ten holdouts in `jdfhold.log` improved in 46/60 CPU pairs
+and 59/60 allocation pairs. Nullable smallint moved from −3.4% CPU
+in `jdhold.log` to +4.5% in the final comparison. Its allocation fell
+in all twelve pairs. Moving frames return before binding. Moving int4
+varied from −1.1% to +11.1% in the two comparisons.
+
+The full supplemental comparison in `jdfpairs.log` passed 27/39 CPU and
+39/39 ready-relative RSS pairs at 3×, with 5/39 CPU and 39/39 RSS at
+2×. Absolute peaks were 159,760 KiB Lisp and 17,980 KiB C. Cast
+reached 2.70× median CPU and FILTER 2.77× with a 3.25× worst pair.
+All 15 moving frame pairs passed 3×. Suite v1 remains unchanged.
+
+Searched CASE took 12.30× median CPU with 2.713 ms median GC CPU.
+Min/max took 7.05× with no measured GC. Simple CASE and LEAD took
+3.11× and 3.99×. Running those four cases alone in the same order
+(`jdisolate.log`) gave 3.61×, 3.72×, 3.82× and 4.01× with no measured
+GC. CPU passed 2/12 and RSS 8/12 at 3×. The first server already had a
+325,588 KiB peak before measurement, against 177,044 KiB ready RSS.
+All four of its observations inherited that peak with unchanged
+177,504 KiB RSS before and after each query. C peaked at 17,836 KiB.
+These observations cannot establish the first server's post-ready peak.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and
