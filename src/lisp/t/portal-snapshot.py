@@ -472,6 +472,37 @@ def check_simple_scan(server, reader, writer):
         writer.query("DROP INDEX literal_key")
         writer.query("INSERT INTO literal_probe VALUES (1, 91)")
         assert sorted(reader.query(query + "'1'")) == [["90"], ["91"]]
+        # Grow past the sequential-scan crossover for expression keys.
+        for start in range(500, 4000, 500):
+            writer.query("INSERT INTO literal_probe VALUES " +
+                         ",".join(f"({i},{i + 11})" for i in range(start, start + 500)))
+        writer.query("CREATE INDEX literal_abs ON literal_probe(abs(k)) WHERE v < 100")
+        writer.query("ANALYZE literal_probe")
+        server.control("(setf *probe-plans* nil)")
+        probe = "SELECT v FROM literal_probe WHERE abs(k) = {} AND v < {}"
+        assert sorted(reader.query(probe.format(1, 100))) == [["90"], ["91"]]
+        assert reader.query(probe.format(2, 100)) == [["13"]]
+        assert reader.query(probe.format(700, 100)) == []
+        server.control("""
+            (assert (= 3 (length *probe-plans*)))
+            (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
+        assert reader.query(probe.format(1, 91)) == [["90"]]
+        server.control("(assert (not (eq (first *probe-plans*) (second *probe-plans*))))")
+        # A weaker bound cannot use the partial index.
+        assert reader.query(probe.format(100, 120)) == [["111"]]
+        server.control("(assert (= 4 (length *probe-plans*)))")
+        reverse = "SELECT v FROM literal_probe WHERE v < 100 AND {}::bigint = abs(k)"
+        assert reader.query(reverse.format(2)) == [["13"]]
+        assert reader.query(reverse.format(3)) == [["14"]]
+        server.control("""
+            (assert (= 6 (length *probe-plans*)))
+            (assert (eq (first *probe-plans*) (second *probe-plans*)))""")
+        writer.query("UPDATE literal_probe SET v = 99 WHERE k = 2")
+        assert reader.query(probe.format(2, 91)) == []
+        assert reader.query(probe.format(2, 100)) == [["99"]]
+        writer.query("DROP INDEX literal_abs")
+        writer.query("INSERT INTO literal_probe VALUES (-2, 77)")
+        assert sorted(reader.query(probe.format(2, 100))) == [["77"], ["99"]]
     finally:
         server.control("""
             (setf (symbol-function 'prepare-simple-scan-result) *probe-prepare*

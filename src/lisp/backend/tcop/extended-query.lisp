@@ -320,19 +320,65 @@ The state survives transaction boundaries until terminal backend cleanup."
 (defstruct simple-scan-plan
   generation index plan columns (planner #'plan-prepared-select))
 
+(defun simple-expression-probe (raw qual)
+  "Recognize a native unary integer key compared with a literal, optionally
+alongside a fixed integer filter. Check the syntax before trusting analysis
+so a folded routine or a subquery cannot hide a dependency."
+  (labels ((match (call literal analyzed operand syntax-filter filter)
+             (when (and (eq (first call) :func)
+                        (consp (third call)) (null (rest (third call)))
+                        (consp (first (third call)))
+                        (eq (first (first (third call))) :column)
+                        (let ((source (if (eq (first literal) :cast) (second literal) literal)))
+                          (and (eq (first source) :const) (integerp (second source))))
+                        (native-unary-integer-column analyzed)
+                        (or (not syntax-filter)
+                            (reusable-scan-qualification-p syntax-filter filter nil)))
+               (let ((value (expression-index-probe-value operand (expr-type analyzed))))
+                 (when value (values analyzed operand value filter)))))
+           (probe (syntax term &optional syntax-filter filter)
+             (when (and (eq (first syntax) :binop) (equal (second syntax) "=")
+                        (eq (first term) :binop) (equal (second term) "="))
+               (if (eq (first (third syntax)) :func)
+                   (match (third syntax) (fourth syntax) (third term) (fourth term) syntax-filter filter)
+                   (match (fourth syntax) (third syntax) (fourth term) (third term) syntax-filter filter)))))
+    (if (and (eq (first raw) :and) (eq (first qual) :and))
+        (multiple-value-bind (call operand value filter)
+            (probe (second raw) (second qual) (third raw) (third qual))
+          (if call (values call operand value filter)
+              (probe (third raw) (third qual) (second raw) (second qual))))
+        (probe raw qual))))
+
+(defun simple-expression-scan-index (table raw qual)
+  "A sole expression key has value-independent equality selectivity.
+Keep the other filter intact so proving a partial predicate still uses
+the original constants. The normal planner must select this index."
+  (multiple-value-bind (call operand value filter) (simple-expression-probe raw qual)
+    (when call
+      (with-write-lock
+        (let* ((indexes (table-indexes table))
+               (index (first indexes))
+               (keys (and index (pg-index-expression-keys index))))
+          (when (and (consp (first keys)) (null (rest indexes)) (null (rest keys))
+                     (pg-index-valid-p index) (index-expression-identical-p (first keys) call)
+                     (index-predicate-implied-p (pg-index-predicate index) (where-conjuncts filter)))
+            (values index operand value (list :parameter 1 :type (expr-type call) :typmod -1))))))))
+
 (defun simple-scan-index (ast prepared)
-  "Admit only a direct equality with a freshly coerced scalar literal.
-A single plain unique index caps lookup cardinality at one. Keep ordinary
-literal costing for competing, partial, expression and nonunique indexes."
+  "Admit unique plain keys or a sole native expression equality."
   (let ((raw (getf ast :where))
         (qual (getf prepared :where))
         (table (getf prepared :table)))
-    (when (and table (eq (first raw) :binop) (equal (second raw) "=")
+    (unless (and table (member (first raw) '(:binop :and))
+                 (plain-scan-projection-p ast (getf prepared :relations))
+                 (eq table (getf (first (getf prepared :relations)) :table)))
+      (return-from simple-scan-index nil))
+    (when (or (eq (first raw) :and) (eq (first (third raw)) :func) (eq (first (fourth raw)) :func))
+      (return-from simple-scan-index (simple-expression-scan-index table raw qual)))
+    (when (and (equal (second raw) "=")
                (eq (first (third raw)) :column) (eq (first (fourth raw)) :const)
                (eq (first qual) :binop) (equal (second qual) "=")
-               (eq (first (third qual)) :col) (eq (first (fourth qual)) :const)
-               (plain-scan-projection-p ast (getf prepared :relations))
-               (eq table (getf (first (getf prepared :relations)) :table)))
+               (eq (first (third qual)) :col) (eq (first (fourth qual)) :const))
       (let* ((column (third qual))
              (argument (fourth qual))
              (type (expr-type column)))
@@ -347,25 +393,26 @@ literal costing for competing, partial, expression and nonunique indexes."
                          (not (index-has-expressions-p index))
                          (null (rest (pg-index-columns index)))
                          (eql (first (pg-index-columns index)) (second column)))
-                index))))))))
+                (values index argument (second argument) (list* :parameter 1 (cddr argument)))))))))))
 
-(defun prepare-simple-scan-result (ast prepared cache generation index)
+(defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter)
   "Reuse the physical shape after fresh parse and analysis, before normal admission.
 Return an admitted scan only for an exact match. Each execution registers
 fresh readers and owns its snapshot and literal. Clear both cache entries
 until admission succeeds."
   (let* ((qual (getf prepared :where))
-         (argument (fourth qual))
          (cached (shiftf (car cache) nil))
          (admitted (shiftf (cdr cache) nil))
          (plan (and cached (simple-scan-plan-plan cached)))
          (previous (and plan (query-plan-prepared plan))))
     (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
-          (vector (second argument))
+          (vector value)
           (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
-          (vector (expr-type argument))
+          (vector (expr-type parameter))
           (getf prepared :where)
-          (list* :binop "=" (third qual) (list* :parameter 1 (cddr argument)) (cddddr qual)))
+          (if (eq operand (fourth qual))
+              (list* :binop "=" (third qual) parameter (cddddr qual))
+              (subst parameter operand qual :test #'eq)))
     (when (and cached (eq index (simple-scan-plan-index cached))
                (eq #'plan-prepared-select (simple-scan-plan-planner cached))
                (eql generation (simple-scan-plan-generation cached))
@@ -385,14 +432,15 @@ until admission succeeds."
   (multiple-value-bind (store toplevel) (statement-tracking-store)
     (unless (and *backend* *statement-statistics-store*)
       (return-from prepare-observed-select-result
-        (let* ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
-               (index (and cache (not *query-plan-instrumentation-p*)
-                           (not *prepared-routine-bindings*)
-                           (not (backend-catalog-transaction *backend*))
-                           (simple-scan-index ast prepared))))
-          (if index
-              (prepare-simple-scan-result ast prepared cache generation index)
-              (prepare-select-result ast prepared)))))
+        (let ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t))))
+          (multiple-value-bind (index operand value parameter)
+              (and cache (not *query-plan-instrumentation-p*)
+                   (not *prepared-routine-bindings*)
+                   (not (backend-catalog-transaction *backend*))
+                   (simple-scan-index ast prepared))
+            (if index
+                (prepare-simple-scan-result ast prepared cache generation index operand value parameter)
+                (prepare-select-result ast prepared))))))
     (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
                               (query-id (statement-select-fingerprint prepared))
                               ((plan targets columns) (prepare-select-result ast prepared))

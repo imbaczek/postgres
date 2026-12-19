@@ -402,7 +402,7 @@ of eight paired changes per case.
 | Positive control | 2.75 → 2.79 | +1.12% | +0.82% |
 | Explicit cast control | 3.97 → 3.92 | −1.84% | −0.05% |
 
-The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+The 38-phase P04 comparison at `c7f586cedca` on CPU 11
 passed 96/114 CPU pairs and 25/38 whole phases at 3×, with 34 passing
 medians. At 2× 13 pairs and two phases passed. All 114 RSS growth
 pairs passed 2×. Absolute peaks reached 171,092 KiB on Lisp and 31,612
@@ -448,6 +448,53 @@ All 18 RSS growth pairs passed 2×. Absolute peaks reached 161,232 KiB
 on Lisp and 22,608 KiB on C. The local archive is
 `../pg-ha-artifacts/pg-index-plan.CzVL3X`. These probes are separate
 from both the 38-phase P04 diagnostic and frozen Suite v1.
+
+## P04 expression plan reuse
+
+The [simple-query cache](backend/tcop/extended-query.lisp) can reuse
+a scan on a sole native unary integer expression index. The expression
+equality has value-independent selectivity. An unchanged integer filter
+must independently imply any partial predicate. Fresh analysis resolves
+the key and projection, and each portal owns its new probe parameter
+and snapshot. The usual reader registration and catalog generation
+checks still apply, following [PostgreSQL plan revalidation](../backend/utils/cache/plancache.c).
+The cache retains only a plan admitted with the selected index.
+
+Tracing 20 distinct bigint lookups showed 20 analyses and one physical
+plan instead of 20 plans. On CPU 9 four blocks alternated the parent
+preparation functions from `7c3c2508dee`, new, new, parent. Each arm
+checked 100 different keys on 4,000 rows. Times are medians per arm and
+percentages are medians of eight paired changes. Expression probes used
+less CPU in 47/48 pairs and allocated less in all 48.
+
+| ABS probe | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Bigint, partial | 16.29 → 12.56 | −19.38% | −20.18% |
+| Smallint, reversed equality | 16.08 → 14.25 | −14.66% | −20.59% |
+| Int4, partial inequality | 16.42 → 14.06 | −14.00% | −19.78% |
+| Bigint, cast | 17.17 → 14.27 | −14.84% | −21.80% |
+| Int4, partial equality | 15.79 → 13.74 | −12.73% | −21.16% |
+| Int4, full | 16.53 → 13.79 | −14.42% | −20.40% |
+
+The sequential control changed −0.98% and the plain unique control
++5.00%. Another eight pairs measured −1.88% and +0.29% respectively.
+With 500 queries per arm across 24 pairs, plain unique CPU changed
++1.12% with 11 wins and unchanged median paired allocation.
+
+The separate six-case integer diagnostic on CPU 11 passed 18/18 CPU
+pairs at 3×, up from 5/18. Median ratios ranged from 2.01× to 2.48×.
+All 18 RSS growth pairs passed 2×. Absolute peaks reached 161,720 KiB
+on Lisp and 22,856 KiB on C.
+
+The [38-phase P04 comparison](index-reference-current.csv) passed
+99/114 CPU pairs and 27/38 phases at 3×, with 34 passing medians.
+At 2× 17 CPU pairs and four phases passed. Indexed expression lookups
+passed 17/24 pairs, up from 15/24. Full lookup at 10% and partial lookup
+at 90% still missed on median, as did unindexed insertion at 90% and
+partial insertion at 1%. All 114 RSS growth pairs passed 2×.
+Absolute peaks were 170,696 KiB on Lisp and 31,548 KiB on C.
+Both diagnostics are separate from Suite v1. The local archive is
+`../pg-ha-artifacts/pg-index-probes.aDYivV`.
 
 ## P01 four-session diagnostics
 
