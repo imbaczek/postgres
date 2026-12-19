@@ -34,7 +34,13 @@ class Qualification(unittest.TestCase):
                 path.write_text("".join(json.dumps(row) + "\n" for row in records))
                 return reference["report"](path, concurrent=True)
 
-            self.assertEqual(report()["P01.memory.mixed"]["cpu"]["pairs3"], 3)
+            phases = report()
+            self.assertEqual(phases["P01.memory.mixed"]["cpu"]["pairs3"], 3)
+            for phase in phases.values():
+                self.assertNotIn("rss", phase)
+                self.assertEqual(phase["c"]["peak_kib"], 112)
+                self.assertIn("per-backend", phase["c"]["rss_scope"])
+                self.assertIn("session backends", phase["cpu"]["scope"])
             for invalid in (workers[:3], [workers[0]] * 4):
                 with self.assertRaisesRegex(ValueError, "distinct backends"):
                     report(backends=invalid)

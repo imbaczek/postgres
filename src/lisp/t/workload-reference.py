@@ -173,7 +173,11 @@ def report(path, concurrent=False):
                 samples.append(value)
     for name, metrics in counters.items():
         if concurrent:
-            phases[name]["rss"]["reference"] = "sum of individual C backend high-water marks minus summed ready RSS"
+            # C backends can share pages and reach their peaks at different times.
+            # Keep their measurements but never score the sum as a process peak.
+            del phases[name]["rss"]
+            phases[name]["c"]["rss_scope"] = "sum of per-backend readings and individual high-water marks"
+            phases[name]["cpu"]["scope"] = "C session backends only versus all Lisp server threads"
         for key, samples in metrics.items():
             phases[name]["lisp"][key] = median(samples)
     return phases

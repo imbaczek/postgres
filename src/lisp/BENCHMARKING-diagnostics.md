@@ -75,8 +75,8 @@ Each mixed sample checks the final ordered table against C.
 The report sums CPU across four distinct C session backends and measures
 the entire Lisp process. C background processes are outside that scope.
 Summing C high-water marks can count shared pages multiple times and
-combine peaks from different instants. The raw records also retain each
-backend's ready RSS and peak for a stricter comparison.
+combine peaks from different instants. Four-session reports therefore
+omit RSS scores. The raw records retain each backend's ready RSS and peak.
 
 On `1f4c4c85d47` with the diagnostic patch, all nine CPU pairs met 3×
 and the six read pairs met 2×. Median GC CPU was zero for each case.
@@ -87,8 +87,8 @@ and the six read pairs met 2×. Median GC CPU was zero for each case.
 | 192 indexed reads | 1.67× | 1.95× | 2,201,968 B |
 | 12 aggregate scans | 1.55× | 1.60× | 407,504 B |
 
-Lisp growth above ready reached 440 KiB, at most 0.061× summed C
-growth or 0.146× the largest individual backend growth in each pair.
+Lisp growth above ready reached 440 KiB. The largest growth for any
+individual C session was 4,836 KiB.
 Absolute peaks reached 159,732 KiB for Lisp, 70,616 KiB summed for C
 and 19,172 KiB for one C backend. The serial mixed control missed all
 three CPU pairs at 3.13–3.47× with a 3.45× median. Focus on the cost of
@@ -96,8 +96,21 @@ individual commits. The serial profile attributed 80 of 945 samples
 to saving the durable WAL position.
 
 Local archive `../pg-ha-artifacts/pg-commit-profile.siZpUD` contains
-`iifinal.log`, `iireport.json`, `iisingle.log` and `iiprof.log`.
+`iifinal.log`, `iisingle.log` and `iiprof.log`. Regenerate the report
+from `iifinal.log` with the command above. Disregard the summed RSS
+score in the original `iireport.json`.
 The earlier `iiconcurrent.log` predates per-backend memory reporting.
+
+The corrected report is `../pg-ha-artifacts/pg-commit-cost.5RoClI/concurrent.json`.
+The same archive contains two serial controls. In `ijprofile.log`, rotating
+the 7,680 updates through all 2,048 keys reduced the share of samples in
+CLOG reads from 6.6% to 2.0%. Saving the durable position still accounted
+for 60 of 796 samples (7.5%). These are inclusive sample counts.
+In `ijasync.log`, ten alternating pairs on fresh tables compared the default
+synchronous policy with `synchronous_commit=off` for 192 transactions each.
+The asynchronous policy cost 9.83% more process CPU and allocated 20.94%
+more bytes by median paired change. It shifts work to the writer, so this
+comparison cannot isolate the cost of the durability barrier.
 
 ## P03 fixed-prefix integer filters
 
