@@ -2505,6 +2505,42 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Resident window partition readers
+
+The [WindowAgg executor](backend/executor/exec_cursor_window.lisp) can
+read sealed, resident partitions directly when each entry pairs a decorated
+row with its source presence. Boundary and transition readers borrow
+the item. Projection borrows the key and copies the padded row and presence.
+Spilled, lazy and origin-bearing partitions use the general replay reader.
+
+The local archive `../pg-ha-artifacts/pg-row-copy.vEnRZ2` compares the
+reader against the [previous replay path](#window-replay-ownership) with
+five ABBA rounds on CPU 6. Every result matched C. Times are median ms per
+query, allocation is decimal MB and median GC CPU was zero for both paths.
+
+| Case | CPU before / after | Wall before / after | Allocation before / after | Faster pairs | Fresh CPU median vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int2 | 1.96 / 1.74 | 5.36 / 5.13 | 1.24 / 1.21 | 8/10 | 3.302× |
+| int4 | 2.00 / 1.78 | 5.45 / 5.36 | 1.24 / 1.21 | 10/10 | 3.177× |
+| int8 | 2.03 / 1.91 | 5.39 / 5.37 | 1.24 / 1.21 | 8/10 | 3.185× |
+| Mixed | 2.71 / 2.51 | 6.36 / 6.11 | 1.33 / 1.30 | 8/10 | 3.327× |
+| SUM and COUNT | 1.57 / 1.43 | 4.99 / 4.88 | 0.88 / 0.85 | 9/10 | 2.718× |
+
+Three fresh server pairs on CPU 9 passed 5/15 CPU comparisons at 3×
+and 15/15 RSS growth comparisons at 2×. Maximum growth was 0.153× C.
+Absolute peaks were 159,180 KiB Lisp and 17,716 KiB C. The ten
+[replay controls](#compact-replay-for-window-aggregates) matched C in
+three ABBA rounds. Their median CPU changes ranged from 4.05% faster
+to 1.64% slower. These controls use other frames and do not demonstrate
+a general speedup. Suite v1 is unchanged.
+
+The table reports the final reader with a closed-store check. Before
+that check the reader won 46/50 Lisp comparisons and passed 4/15 against
+C. Both trials are archived. Strict compilation, 2,408 Rove tests, 1,177
+legacy checks, 331 window cases, 1,680 C comparisons and sort arena
+recovery passed. The bookmark test verifies shared keys and isolates
+scalar rows, mutable values and presence vectors across readers.
+
 ## Window replay ownership
 
 Window decoration allocates private key and row vectors. Eager partition

@@ -23,11 +23,45 @@
              (less-p (if descending-p start-p (not start-p))))
         (funcall (third bound) key current (second bound) subtract-p less-p))))
 
+(defun make-window-partition-reader (store &key bookmark-p output-p)
+  "Borrow sealed partition keys for comparisons and give projection its own row.
+Ordinary replay must copy the entire payload for writable consumers. Here
+the CAR of each output item is read-only. The store owns these readers
+and their borrowed keys until partition close."
+  (let* ((spool (query-replay-store-spool store))
+         (sealed-p (query-row-spool-sealed-p spool))
+         (rows (query-replay-store-memory-rows store))
+         (index 0))
+    (unless (and sealed-p rows (replay-presence-pair-p store))
+      (return-from make-window-partition-reader
+        (make-query-replay-reader store :bookmark-p bookmark-p
+                                        :values-only-p (not output-p)
+                                        :borrow-memory-p (and sealed-p (not output-p)))))
+    (let ((reader
+            (make-sql-iterator
+             (lambda ()
+               (when (query-replay-store-closed-p store)
+                 (error "Cannot read a closed query replay store"))
+               (when (< index (length rows))
+                 (let* ((entry (aref rows index))
+                        (item (car entry)))
+                   (incf index)
+                   (if output-p
+                       (let ((row (cdr item)))
+                         (values (cons (car item) (if (scalar-replay-row-p row)
+                                                      (copy-seq row)
+                                                      (copy-query-sort-value row)))
+                                 t nil nil (copy-query-sort-value (cdr entry))))
+                       (values item t))))))))
+      (push reader (query-replay-store-readers store))
+      (values reader
+              (when bookmark-p
+                (lambda (&optional (bookmark nil restore-p))
+                  (if restore-p (setf index (car bookmark)) (cons index nil))))))))
+
 (defun make-window-range-bound-seeker (store bound key-slot direction start-p)
   "Advance a frame boundary in sorted order, returning a replay bookmark."
-  (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                                                         :borrow-memory-p (query-row-spool-sealed-p
-                                                                                           (query-replay-store-spool store)))
+  (multiple-value-bind (reader position) (make-window-partition-reader store :bookmark-p t)
     (let ((bookmark nil) (key nil) (present nil))
       (labels ((advance ()
                  (setf bookmark (funcall position))
@@ -94,13 +128,9 @@ values-only reader also rules out expressions that need source presence."
   "Maintain COUNT, integer SUM and integer AVG with one forward reader per boundary.
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
-      (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                      :borrow-memory-p (query-row-spool-sealed-p
-                                                        (query-replay-store-spool store)))
+      (make-window-partition-reader store :bookmark-p t)
     (multiple-value-bind (leaving leave-position)
-        (make-query-replay-reader store :bookmark-p t :values-only-p t
-                                        :borrow-memory-p (query-row-spool-sealed-p
-                                                          (query-replay-store-spool store)))
+        (make-window-partition-reader store :bookmark-p t)
       (let* ((inputs (map 'vector (lambda (item) (getf item :input)) aggregates))
              (filters (when (some (lambda (item) (getf item :aggregate-filter)) aggregates)
                         (map 'vector (lambda (item) (getf item :aggregate-filter)) aggregates)))
@@ -463,7 +493,7 @@ pull. Only their immutable scalar contents can be shared with the source."
                    (sb-sys:allow-with-interrupts (funcall next-partition))))
                (when store
                  (multiple-value-setq (output output-bookmark)
-                   (make-query-replay-reader store :bookmark-p (and moving-head-p (not offset-p))))
+                   (make-window-partition-reader store :output-p t :bookmark-p (and moving-head-p (not offset-p))))
                  (setf position 0
                        peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order)
                                   (make-window-peer-end-seeker store)))
@@ -564,9 +594,7 @@ pull. Only their immutable scalar contents can be shared with the source."
 
 (defun make-window-peer-end-seeker (store)
   "Return the exclusive peer end row index for each successive output key."
-  (let ((reader (make-query-replay-reader store :values-only-p t
-                                                :borrow-memory-p (query-row-spool-sealed-p
-                                                                  (query-replay-store-spool store))))
+  (let ((reader (make-window-partition-reader store))
         (position 0) (key nil) (initialized-p nil))
     (labels ((advance ()
                (multiple-value-bind (row present) (sql-iterator-next reader)

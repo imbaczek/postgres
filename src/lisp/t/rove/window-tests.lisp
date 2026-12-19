@@ -434,6 +434,36 @@
         (close-query-replay-store store)
         (close-sql-iterator source))))
 
+(rove:deftest window-partition-bookmarks-preserve-owned-output
+    (let* ((*query-work-memory-bytes* 65536)
+           (*datum-origin-capture* nil)
+           (rows (list (cons (vector 1) (vector 5))
+                       (cons (vector 2) (vector (copy-seq "abc")))))
+           (source (make-sql-iterator
+                    (lambda () (when rows (values (pop rows) t nil nil (vector 7))))))
+           (store (funcall (make-window-partition-store-reader source 0))))
+      (unwind-protect
+           (multiple-value-bind (scan mark) (make-window-partition-reader store :bookmark-p t)
+             (multiple-value-bind (output seek)
+                 (make-window-partition-reader store :output-p t :bookmark-p t)
+               (let ((projected (sql-iterator-next output))
+                     (stored (sql-iterator-next scan)))
+                 (rove:ok (eq (car projected) (car stored)))
+                 (setf (svref (cdr projected) 0) 99)
+                 (rove:ok (= 5 (svref (cdr stored) 0))))
+               (let ((second (funcall mark)))
+                 (funcall seek second)
+                 (multiple-value-bind (item present origins toast presence) (sql-iterator-next output)
+                   (declare (ignore origins toast))
+                   (rove:ok (and present (equalp (car item) #(2))))
+                   (setf (char (svref (cdr item) 0) 0) #\z (svref presence 0) 8))
+                 (rove:ok (string= "abc" (svref (cdr (sql-iterator-next scan)) 0)))
+                 (funcall seek second)
+                 (rove:ok (equalp #(7) (nth-value 4 (sql-iterator-next output))))
+                 (rove:ok (not (nth-value 1 (sql-iterator-next output)))))))
+        (close-query-replay-store store)
+        (close-sql-iterator source))))
+
 (rove:deftest window-projection-isolates-aggregate-results-between-peers
     (let* ((array (make-sql-array :element-type-id :int4 :elements (vector 1 2)
                                   :dimensions '(2) :lower-bounds '(1)))
