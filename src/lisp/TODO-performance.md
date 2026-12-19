@@ -89,6 +89,11 @@ paired checks for workloads outside the scored groups.
   reduced indexed composite CPU by 7.53% in paired trials. Fresh
   indexed comparisons reached 2.976× median with one miss at 3.020×.
 
+- [ ] Close the [P03 million-row range gaps](BENCHMARKING-diagnostics.md#p03-million-row-range-comparison).
+  Only 6/135 CPU pairs passed 3×. All RSS growth pairs passed. Bind
+  residual integer comparisons for both sequential and equality scans
+  while preserving NULL, error and short-circuit semantics. Then check
+  top-N spill costs and ordered composite probes across the same matrix.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

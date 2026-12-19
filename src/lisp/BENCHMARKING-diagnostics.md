@@ -686,6 +686,55 @@ The asynchronous policy cost 9.83% more process CPU and allocated 20.94%
 more bytes by median paired change. It shifts work to the writer, so this
 comparison cannot isolate the cost of the durability barrier.
 
+## P03 million-row range comparison
+
+The [paired runner](t/range-reference.py) reuses the seed, SQL,
+ordered result oracle and matrix from [P03.range](t/btree-range-memory.py).
+These 45 diagnostics are separate from the frozen Suite v1 score.
+Run on one CPU with the same environment as the workload reference.
+
+```sh
+taskset -c 9 python3 -B src/lisp/t/range-reference.py --postgres-bin "$PG_C_BINDIR" > range.jsonl
+python3 -B src/lisp/t/range-reference.py --report range.jsonl > range.json
+```
+
+Three fresh server pairs alternate engine order. Each server loads
+one million rows once and runs the same five selectivities and three
+limits without an index, with a tenant index and with a tenant/id
+index. Each query checks every descending ID during warmup and again
+in the timed execution. The C backend runs without parallel query
+workers. Both engines discourage sequential scans in the indexed cases.
+C used a bitmap heap scan for equality and a backward index-only scan
+with both ID bounds for the composite index. Lisp used an index scan
+with a top-N sort for equality and an ordered index scan for the composite
+index. The instrumented Lisp matrix checks candidate TIDs separately.
+
+The [baseline](range-reference.csv) on `fdfba082b58` passed 6/135 CPU
+pairs, 0/45 complete CPU phases and 2/45 CPU medians at 3×. All 135
+RSS growth pairs passed 3×. At 2× no CPU pairs and 45/135 RSS pairs
+passed. Absolute peaks were 382,492 KiB Lisp and 99,608 KiB C.
+Growth includes setup, index builds and earlier queries on the same
+server. The batch increase records only a new process high during the
+timed query. It can be zero when memory use stays below an earlier peak.
+
+| Path | Median of 15 CPU ratios | 0.01%, LIMIT 10 Lisp / C ms | 50%, LIMIT 10000 Lisp / C ms |
+|---|---:|---:|---:|
+| Sequential | 10.61× | 203.23 / 17.96 | 410.10 / 78.90 |
+| Tenant equality | 8.12× | 187.60 / 23.03 | 398.48 / 82.03 |
+| Composite bounds | 4.81× | 0.419 / 0.078 | 3.39 / 1.13 |
+
+The narrow sequential and equality queries allocated 18.1 and 24.2 MB
+respectively, with zero median GC CPU. Separate SB-SPROF runs attributed
+59.0% and 65.3% of samples to EVAL-EXPR including callees. Both spent
+18.6% in string comparisons. On the wide sequential range, expression
+evaluation still accounted for 40.5% and spill encoding for 14.3%.
+
+Local archive `../pg-ha-artifacts/pg-range-reference.HablCu` contains
+the raw pairs, plans, allocation, GC and wall times, profiles and
+the measured runner. The final runner buffers each sample until both
+engines finish and validates the C index conditions. It checked the
+original log and ran the full matrix on a 10,000-row smoke fixture.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

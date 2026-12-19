@@ -11,6 +11,42 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_range_diagnostics(self):
+        ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
+        plans = {"sequential": "Top-N Sort\n  Seq Scan on range_workload",
+                 "equality": "Sort\n  Index Scan using range_workload_ix on range_workload",
+                 "bounded": "Limit\n  Index Scan using range_workload_ix on range_workload"}
+        rows = [dict(engine=engine, case="P03.range." + variant, phase=phase, sample=sample,
+                     workload=config, plan=plan, cpu_ns=100, wall_ns=200, ready_rss_kib=100,
+                     peak_before_kib=110, peak_after_kib=112, peak_growth_kib=12,
+                     allocated_bytes=100, gc_cpu_ns=0)
+                for variant, plan in plans.items() for phase, config in ranges["cases"](variant)
+                for sample in range(1, 4) for engine in ("c", "lisp")]
+        self.assertEqual(len(rows), 270)
+        bounded = ("Limit\n  Index Only Scan Backward using range_workload_ix on range_workload\n"
+                   "    Index Cond: ((tenant = 0) AND (id >= 10) AND (id < 20))")
+        for row in rows:
+            if row["engine"] == "c" and row["workload"]["variant"] == "bounded":
+                row["plan"] = bounded
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return ranges["report"](path)
+
+            result = report(rows)
+            self.assertEqual(len(result), 45)
+            self.assertEqual(result["P03.range.bounded.bp5000_limit10000"]["cpu"]["pairs3"], 3)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                report(rows[:-1])
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report([*rows[:-1], dict(rows[-1], workload=dict(rows[-1]["workload"], rows=10000))])
+            with self.assertRaisesRegex(ValueError, "unexpected bounded plan"):
+                report([*rows[:-1], dict(rows[-1], plan=plans["equality"])])
+            with self.assertRaisesRegex(ValueError, "unexpected bounded plan"):
+                report([*rows[:-2], dict(rows[-2], plan=bounded.replace("Index Cond:", "Filter:")), rows[-1]])
+
     def test_index_diagnostics(self):
         index = runpy.run_path(str(Path(__file__).with_name("index-reference.py")))
         rows = [dict(engine=engine, case=name, phase=phase, sample=sample, workload=options,

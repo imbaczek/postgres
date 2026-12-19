@@ -16,6 +16,10 @@ memory = runpy.run_path(str(HERE / "workload-memory.py"))
 wire = runpy.run_path(str(HERE / "hash-join.py"))
 from parking_wire import explain_text
 
+VARIANTS = (("sequential", None), ("equality", "tenant"), ("bounded", "tenant, id"))
+SELECTIVITIES = (1, 10, 100, 1000, 5000)
+LIMITS = (10, 100, 10000)
+
 
 def seed(connection, rows):
     connection.query("CREATE TABLE range_workload (tenant int, id int)")
@@ -107,8 +111,8 @@ def collect_lookup_work(server, connection, query, variant, table_pages):
 
 
 def run_matrix(server, connection, args, variant, table_pages):
-    for points in args.selectivity or (1, 10, 100, 1000, 5000):
-        for limit in args.limit or (10, 100, 10000):
+    for points in args.selectivity or SELECTIVITIES:
+        for limit in args.limit or LIMITS:
             query, expected = workload(args.rows, points, limit)
             server.control("(setf pg::*range-benchmark-force-index* nil)")
             plan = explain_text(connection, "EXPLAIN " + query)
@@ -234,9 +238,9 @@ def writer_probe(server, connection, rows, variant):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=1000000)
-    parser.add_argument("--selectivity", action="append", type=int, choices=(1, 10, 100, 1000, 5000),
+    parser.add_argument("--selectivity", action="append", type=int, choices=SELECTIVITIES,
                         help="basis points of the whole table")
-    parser.add_argument("--limit", action="append", type=int, choices=(10, 100, 10000))
+    parser.add_argument("--limit", action="append", type=int, choices=LIMITS)
     parser.add_argument("--writer-only", action="store_true", help="measure an aligned same-table writer overlap")
     args = parser.parse_args()
     if args.rows < 10000 or args.rows % 10000:
@@ -249,7 +253,7 @@ def main():
             pages = heap_pages(server)
             install_tid_counter(server)
             install_index_choice(server)
-            for variant, columns in (("sequential", None), ("equality", "tenant"), ("bounded", "tenant, id")):
+            for variant, columns in VARIANTS:
                 if columns:
                     connection.query(f"CREATE INDEX range_workload_ix ON range_workload({columns})")
                 if args.writer_only:
