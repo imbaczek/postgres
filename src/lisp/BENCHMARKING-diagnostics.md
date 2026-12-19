@@ -168,6 +168,46 @@ EXPLAIN plans. It checks row counts, loops, timing and buffer counter
 presence on the scan itself, including shared and different aggregate
 inputs, NULLs, filters, empty tables and large text values.
 
+## P02 shared integer transitions
+
+The [aggregate iterator](backend/executor/exec_cursor.lisp) can feed one
+integer column to all plain transitions in descriptor order. It shares
+the transition loop with the heap reducer. As in PostgreSQL's
+[ExecBuildAggTrans](../backend/executor/execExpr.c), argument and
+transition choices are bound before consuming rows. Origin capture,
+TOAST context and statement statistics retain general evaluation. The
+first pull checks for interrupts before initialization. Subsequent
+physical heap pulls already check each line pointer and page boundary.
+
+Five ABBA rounds on CPU 9 switched between the old and new iterator in
+one server. Each batch ran 60 scans of 2,048 rows. Changes are medians
+of ten paired differences as percentages of the old cost. The C ratios
+use three fresh pairs per mode at the original repetition count.
+
+| Mode | CPU ms before → after | CPU change | Faster pairs | Median × C | Worst × C |
+|---|---:|---:|---:|---:|---:|
+| Rows | 19.99 → 19.07 | −3.94% | 8/10 | 2.72 | 2.87 |
+| Counters | 22.02 → 20.30 | −7.44% | 9/10 | 3.06 | 3.23 |
+| Timing | 28.34 → 25.59 | −7.19% | 8/10 | 2.62 | 2.67 |
+
+Median allocation decreased by less than 0.4% in each mode. Additional
+row-counting runs with NULLs saved 10.34% CPU on smallint and 9.73%
+on bigint, each faster in 8/8 pairs. Mixed columns and computed inputs
+won 4/8 and 5/8 pairs with changes of −1.36% and −1.50%.
+
+P01 memory scan measured 1.59× median and 1.64× worst. P02 plain
+measured 2.37× and 2.62×. Overall 12/15 pairs met 3× CPU and 3/15
+met 2×. All three counter pairs missed 3× despite the paired savings.
+All RSS growth ratios were below 0.14×. Absolute peaks were 159,340 KiB
+Lisp and 17,816 KiB C. These diagnostics leave Suite v1 unchanged.
+
+All 22 SQL comparisons and 48 EXPLAIN checks matched C, including NULLs,
+filters, empty tables and large text. The cancellation test covers both
+polling and nonpolling input. Local archive
+`pg-ha-artifacts/pg-scalar-transition.Jba0kt` includes the failed
+smallint conversion setup and the corrected holdouts created directly
+with their target types.
+
 ## P02 integer sort partitions
 
 The [list sorter](backend/executor/exec_sort.lisp) follows the leading-key

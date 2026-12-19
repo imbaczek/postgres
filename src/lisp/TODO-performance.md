@@ -59,7 +59,10 @@ paired checks for workloads outside the scored groups.
   followed by UPDATE.
   [Integer sort partitions](BENCHMARKING-diagnostics.md#p02-integer-sort-partitions)
   brought all 15 P01 and P02 sort pairs below 3× CPU and 2× RSS growth.
-  Prioritize mixed transaction CPU, remaining P02 scan costs,
+  [Shared integer transitions](BENCHMARKING-diagnostics.md#p02-shared-integer-transitions)
+  reduced instrumented scan CPU by 4–7%. Counter mode still missed
+  all three pairs at 3.06× median. The other 12 scan pairs passed.
+  Prioritize mixed transaction CPU, P02 scan counter accounting,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate
   from the frozen score.

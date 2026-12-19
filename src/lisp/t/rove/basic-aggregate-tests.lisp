@@ -1569,6 +1569,29 @@
            (discard-transaction-replacements *backend*))))
      :resident-limit 1))
 
+(rove:deftest scalar-aggregate-interrupt-ownership
+    (dolist (scan-polls-p '(nil t))
+      (let* ((*backend* (make-backend))
+             (pulls 0)
+             (source (make-sql-iterator
+                      (lambda ()
+                        (incf pulls)
+                        (when scan-polls-p (check-for-interrupts))
+                        (when (= pulls 1)
+                          (setf (backend-cancel-pending *backend*) t)
+                          (values #(1) t)))))
+             (iterator (make-sorted-aggregate-iterator
+                        source nil '((:kind :count :type :int8)
+                                     (:kind :sum :type :int8 :input (:col 1 :type :int4)))
+                        scan-polls-p)))
+        (unwind-protect
+             (progn
+               (rove:ok (handler-case (progn (sql-iterator-next iterator) nil)
+                          (pg-error (e) (string= "57014" (pg-error-sqlstate e)))))
+               (rove:ok (= pulls (if scan-polls-p 2 1)))
+               (rove:ok (not (backend-cancel-pending *backend*))))
+          (close-sql-iterator iterator)))))
+
 (rove:deftest scalar-aggregate-arguments-preserve-row-semantics
     (unit-check-property 'scalar-transitions-preserve-slot-order)
   (unit-check-property 'scalar-aggregate-consumes-borrowed-rows)

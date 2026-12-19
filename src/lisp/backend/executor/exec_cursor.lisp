@@ -3291,45 +3291,65 @@ Return a second value indicating whether evaluation needs row context."
                     when reader do (setf (svref scratch slot) (funcall reader row))))
             needs-context)))
 
-(defun make-ungrouped-scalar-iterator (input descriptors)
+(declaim (inline step-shared-column-states))
+
+(defun step-shared-column-states (states kinds value)
+  "Apply one integer column to every transition in descriptor order.
+COUNT(*) ignores VALUE and counts even when the column is NULL."
+  (declare (type simple-vector states kinds))
+  (dotimes (index (length kinds))
+    (advance-scalar-aggregate states index (svref states index)
+                              value (svref kinds index))))
+
+(defun make-ungrouped-scalar-iterator (input descriptors &optional scan-polls-p)
   "Consume the current row directly before pulling the next one.
 As in ExecBuildAggTrans, bind plain arguments and transitions together.
-Preserve descriptor order and evaluate all inputs before stepping any state."
+A shared integer column needs no argument row. Other inputs are evaluated
+in descriptor order before stepping any state. After the first pull a
+polling heap scan can own the interrupt check."
   (let* ((scratch (make-array (length descriptors) :initial-element +null+))
          (kinds (map 'simple-vector (lambda (descriptor) (getf descriptor :kind)) descriptors))
          (tracks-origins-p (some #'aggregate-transition-retains-origin-p descriptors))
+         (column (integer-aggregate-column descriptors))
+         (slot (and column (1- (second column))))
          (done nil))
     (multiple-value-bind (read-inputs needs-context)
-        (bind-ungrouped-scalar-inputs descriptors scratch)
-      (make-sql-iterator
-       (lambda ()
-         (unless done
-           (with-query-temp-files ()
-                                  (let ((states (make-aggregate-transition-states descriptors))
-                                        (retained (when *datum-origin-capture*
-                                                    (make-array (length descriptors) :initial-element nil))))
-                                    (unwind-protect
-                                         (progn
-                                           (loop
-                                             (multiple-value-bind (row present origins toast presence) (sql-iterator-next input)
-                                               (unless present (return))
-                                               (cond
-                                                 ((or *datum-origin-capture* toast *statement-statistics-store*)
-                                                  (multiple-value-bind (values input-origins)
-                                                      (with-sql-iterator-row-context (origins toast presence)
-                                                        (aggregate-input-row row nil descriptors scratch))
-                                                    (when (and retained tracks-origins-p)
-                                                      (step-aggregate-transition-origins
-                                                       states descriptors values input-origins retained 0))))
-                                                 (needs-context
-                                                  (with-sql-iterator-row-context (origins toast presence)
-                                                    (funcall read-inputs row)))
-                                                 (t (funcall read-inputs row)))
-                                               (step-scalar-aggregate-states states kinds scratch)))
-                                           (setf done t)
-                                           (values (aggregate-transition-results states descriptors) t retained))
-                                      (close-aggregate-transition-states states))))))
-       (lambda () (close-sql-iterator input))))))
+        (unless slot (bind-ungrouped-scalar-inputs descriptors scratch))
+      (flet ((consume (states retained)
+               (loop for input-polls-p = nil then scan-polls-p
+                     do (multiple-value-bind (row present origins toast presence)
+                            (if input-polls-p (sql-iterator-next-after-poll input) (sql-iterator-next input))
+                          (unless present (return))
+                          (let ((general-input-p (or *datum-origin-capture* toast *statement-statistics-store*)))
+                            (if (and slot (not general-input-p))
+                                (step-shared-column-states states kinds (aref row slot))
+                                (progn
+                                  (cond
+                                    (general-input-p
+                                     (multiple-value-bind (values input-origins)
+                                         (with-sql-iterator-row-context (origins toast presence)
+                                           (aggregate-input-row row nil descriptors scratch))
+                                       (when (and retained tracks-origins-p)
+                                         (step-aggregate-transition-origins states descriptors values input-origins retained 0))))
+                                    (needs-context
+                                     (with-sql-iterator-row-context (origins toast presence) (funcall read-inputs row)))
+                                    (t (funcall read-inputs row)))
+                                  (step-scalar-aggregate-states states kinds scratch))))))))
+        (declare (inline consume))
+        (make-sql-iterator
+         (lambda ()
+           (unless done
+             (with-query-temp-files ()
+                                    (let ((states (make-aggregate-transition-states descriptors))
+                                          (retained (when *datum-origin-capture*
+                                                      (make-array (length descriptors) :initial-element nil))))
+                                      (unwind-protect
+                                           (progn
+                                             (consume states retained)
+                                             (setf done t)
+                                             (values (aggregate-transition-results states descriptors) t retained))
+                                        (close-aggregate-transition-states states))))))
+         (lambda () (close-sql-iterator input)))))))
 
 (defun aggregate-group-prefix-equal-p (group row)
   "Compare already evaluated group slots in the order of ExecBuildGroupingEqual.
@@ -3347,7 +3367,7 @@ including when finalization or input evaluation fails."
         (make-ungrouped-sum-iterator input (getf sum :input) (getf sum :type) scan-polls-p))))
   (when (and (null group-keys) (every #'plain-scalar-aggregate-p descriptors))
     (return-from make-sorted-aggregate-iterator
-      (make-ungrouped-scalar-iterator input descriptors)))
+      (make-ungrouped-scalar-iterator input descriptors scan-polls-p)))
   (when (and (null group-keys) (not *datum-origin-capture*))
     (let ((order (shared-string-aggregate-sort-order descriptors)))
       (when order
@@ -4589,9 +4609,7 @@ inner frequencies. Return NIL while the caller still needs individual rows."
                (do-visible-scalar-values (value page snapshot my-xid cache read-value fallback)
                  (incf accepted)
                  (when states
-                   (dotimes (index (length kinds))
-                     (advance-scalar-aggregate states index (svref states index)
-                                               value (svref kinds index)))))
+                   (step-shared-column-states states kinds value)))
                accepted)))
       (declare (dynamic-extent #'reduce-page))
       (unwind-protect
