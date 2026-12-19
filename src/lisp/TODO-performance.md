@@ -191,6 +191,10 @@ paired checks for workloads outside the scored groups.
   brought this build to 1.85× median in a separate six-phase check.
   All six CPU medians and 16/18 pairs passed 3×. RSS growth passed
   18/18 at 2×.
+  The [38-phase follow-up](BENCHMARKING-diagnostics.md#p04-follow-up-after-posting-and-scan-changes)
+  passed 109/114 CPU pairs and 114/114 RSS growth pairs at 3×.
+  Only the full expression-index lookup with a 10% bucket filter
+  exceeded 3× on median. All 72 lookup plans matched the intended scans.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.

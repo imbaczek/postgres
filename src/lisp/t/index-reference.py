@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import runpy
 
 HERE = Path(__file__).resolve().parent
@@ -98,9 +99,27 @@ def collect(conn, server, sample, name, options):
     return records
 
 
+def check_lookup_plan(name, variant, engine, sample, plan):
+    """Verify the access path without pinning costs or C's choice of bitmap scan."""
+    if variant == "sequential":
+        scan = r"Seq Scan on index_workload"
+    else:
+        scan = r"Index (?:Only )?Scan using workload_index on index_workload"
+        if engine == "c" and re.match(r"Bitmap Heap Scan on index_workload\b", plan):
+            scan = r"Bitmap Index Scan on workload_index"
+    if not re.search(rf"^\s*(?:->\s*)?{scan}\b", plan, re.MULTILINE):
+        raise ValueError(f"unexpected lookup plan for {name} {engine} sample {sample}: {plan}")
+
+
 def report(path):
     expected = {name + "." + phase: options for name, phases, options in cases() for phase in phases}
-    return reference["diagnostic_report"](path, expected, RUNS, {"lookup"})
+    phases = reference["diagnostic_report"](path, expected, RUNS, {"lookup"})
+    for name, result in phases.items():
+        if name.endswith(".lookup"):
+            for engine in ("c", "lisp"):
+                for sample, plan in result[engine]["plans"].items():
+                    check_lookup_plan(name, expected[name]["variant"], engine, sample, plan)
+    return phases
 
 
 def main():

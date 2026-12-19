@@ -212,6 +212,30 @@ Sequential expression lookups took 15.54–19.07× and allocated about
 13.6 MB per 20 queries. Indexed inserts took 6.60–8.33×. Ordinary
 external creation and both concurrent drops passed every 3× pair.
 
+### P04 follow-up after posting and scan changes
+
+The same 38 phases at `bcb99636131` ran on CPU 11 with a populated
+compilation cache. The [report](t/index-reference.py) now checks the
+scan and index names for every lookup sample. Both this run and the
+archived comparison above passed with the same plan counts. The checks
+preserved the current report byte for byte.
+
+| Limit | CPU medians | All CPU pairs in phase | CPU pairs | RSS growth pairs |
+|---|---:|---:|---:|---:|
+| 3× | 37/38 | 34/38 | 109/114 | 114/114 |
+| 2× | 5/38 | 4/38 | 21/114 | 114/114 |
+
+The full expression index with a 10% bucket filter had the only CPU
+median over 3×. Its 20 lookups took 3.429×, 3.216× and 2.498× C with
+367,440 median Lisp bytes allocated and no measured GC CPU. The 1%,
+90% and 100% filters on the same full index had medians of 2.277×,
+2.775× and 2.265×. The other single misses were the 90% full lookup
+and the 1% partial lookup and insert. Concurrent creation with four
+equal key groups reached 1.952× median. All build, create and drop
+pairs met 3×. Absolute peaks reached 171,908 KiB on Lisp and 31,540
+KiB on C. The local archive `../pg-ha-artifacts/pg-index-check.3CZr9F`
+includes all 228 records and the independent ratio check.
+
 ## P04 unary integer predicates
 
 The [scan executor](backend/executor/exec_cursor.lisp) can reject a

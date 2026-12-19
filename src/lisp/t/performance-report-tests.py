@@ -49,18 +49,29 @@ class Qualification(unittest.TestCase):
 
     def test_index_diagnostics(self):
         index = runpy.run_path(str(Path(__file__).with_name("index-reference.py")))
+        sequential = "Seq Scan on index_workload"
+        indexed = "Index Scan using workload_index on index_workload"
+        bitmap = "Bitmap Heap Scan on index_workload\n  ->  Bitmap Index Scan on workload_index"
+
+        def lookup_plan(options, engine):
+            if options["variant"] == "sequential":
+                return sequential
+            return bitmap if engine == "c" and options["variant"] == "full" else indexed
+
         rows = [dict(engine=engine, case=name, phase=phase, sample=sample, workload=options,
                      cpu_ns=100 if engine == "c" else sample * 150, wall_ns=500,
                      ready_rss_kib=100, peak_before_kib=110, peak_after_kib=112,
-                     peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0, plan="Seq Scan")
+                     peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0,
+                     plan=lookup_plan(options, engine) if phase == "lookup" else None)
                 for name, phases, options in index["cases"]() for phase in phases
                 for sample in range(1, 4) for engine in ("c", "lisp")]
         self.assertEqual(len(rows), 228)
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "samples.jsonl"
 
-            def report(**changes):
-                records = [dict(rows[0], **changes), *rows[1:]]
+            def report(position=0, **changes):
+                records = rows.copy()
+                records[position] = dict(rows[position], **changes)
                 path.write_text("".join(json.dumps(row) + "\n" for row in records))
                 return index["report"](path)
 
@@ -71,6 +82,18 @@ class Qualification(unittest.TestCase):
             self.assertEqual(result["P04.concurrent.distinct_unique.drop"]["cpu"]["worst"], 4.5)
             with self.assertRaisesRegex(ValueError, "missing plan"):
                 report(plan=" ")
+            with self.assertRaisesRegex(ValueError, "sequential.1.lookup c sample 1"):
+                report(plan=indexed)
+            for variant, engine, wrong in (("partial", "lisp", sequential),
+                                           ("full", "lisp", bitmap),
+                                           ("full", "c", bitmap.replace("index_workload", "other_table")),
+                                           ("full", "c", bitmap + "_other")):
+                position = next(i for i, row in enumerate(rows)
+                                if row["case"] == f"P04.expression.{variant}.90"
+                                and row["phase"] == "lookup" and row["sample"] == 3
+                                and row["engine"] == engine)
+                with self.assertRaisesRegex(ValueError, f"{variant}.90.lookup {engine} sample 3"):
+                    report(position, plan=wrong)
             with self.assertRaisesRegex(ValueError, "configuration"):
                 report(workload=dict(rows[0]["workload"], percentage=10))
 
