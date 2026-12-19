@@ -628,6 +628,34 @@
                       nil)
              (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
 
+(cl-spec:defproperty window-conditional-readers-match-interpreter
+    ((value (range integer -8 8)))
+  (:about bind-integer-aggregate-expression)
+  (:trials (:normal 24))
+  (let* ((query (first (parse-statements
+                        "SELECT sum(CASE abs(i) WHEN 0 THEN 9 WHEN 1 THEN CASE i WHEN -1 THEN 3 ELSE 4 END
+                                         ELSE coalesce(i, 7, 1/(i-i)) END) OVER (),
+                                max(greatest(i, least(i, -i), NULL::int)) OVER (),
+                                sum(CASE WHEN i = 0 THEN 0 ELSE 12/i END) OVER ()
+                         FROM generate_series(1,2) s(i)")))
+         (windows (getf (prepare-select query) :windows)))
+    (and (= 3 (length windows))
+         (loop for descriptor in windows
+               for input = (getf descriptor :input)
+               for reader = (bind-integer-aggregate-expression input t)
+               always (and reader
+                           (loop for i in (list +null+ -1 0 1 value)
+                                 for row = (vector i)
+                                 always (eql (eval-expr input row) (funcall reader row))))))))
+
+(rove:deftest window-conditionals-preserve-null-and-branch-order
+    (unit-check-property 'window-conditional-readers-match-interpreter)
+  (rove:ok (handler-case
+               (progn (subquery-test-rows
+                       "SELECT max(greatest(i, 1/(i-1))) OVER () FROM generate_series(1,2) s(i)")
+                      nil)
+             (pg-error (condition) (string= (pg-error-sqlstate condition) "22012")))))
+
 (rove:deftest window-aggregate-groups-reset-at-frame-boundaries
     (let ((*backend* nil)
           (*query-temp-directory* (uiop:temporary-directory)))

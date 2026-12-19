@@ -2751,6 +2751,61 @@ All four of its observations inherited that peak with unchanged
 177,504 KiB RSS before and after each query. C peaked at 17,836 KiB.
 These observations cannot establish the first server's post-ready peak.
 
+## Window conditional expressions
+
+In `jeprof.log`, expression evaluation accounted for 46.3% of 147 simple
+CASE samples and 28.0% of 186 min/max samples, inclusive. Window inputs
+now share the checked integer CASE reader with aggregate sort keys.
+The window reader also binds simple CASE, COALESCE, GREATEST and LEAST.
+Like [ExecInitExprRec](../backend/executor/execExpr.c), it saves the
+simple CASE test once and skips unselected arms. For extrema, it evaluates
+all arguments into private slots before calling the existing syntax-only
+built-in. If a child cannot be bound, the interpreter evaluates the
+expression.
+
+Local archive `../pg-ha-artifacts/pg-window-conditional.CCijQm` uses the
+[group replay](#window-group-replay) cases and ABBA schedule. Swap the
+window argument binder from `fec4aaa66e8` and the candidate on the same
+server. The initial prototype compared extrema as it read each argument.
+It won all 24 affected CPU pairs in `jeab.log`. After reusing the built-in
+descriptor, the final version won 23/24 CPU and 19/24 allocation pairs
+in `jefab.log`. Changes are medians of paired percentages.
+
+| Case | CPU | Allocation | Faster pairs |
+|---|---:|---:|---:|
+| Searched CASE | −26.6% | −3.9% | 7/8 |
+| GREATEST and LEAST | −19.1% | −13.4% | 8/8 |
+| Simple CASE | −29.8% | −7.0% | 8/8 |
+
+The ten holdouts in `jefhold.log` exercise existing input shapes.
+CPU improved in 25/60 pairs and allocation in 34/60. Whole and partition
+spill controls slowed by 9.9% and 10.4%. In twelve reversed ABBA blocks
+per case (`jecheck.log`), whole slowed by 5.2% with 9/24 CPU wins and
+partition by 4.0% with 11/24. Individual whole pairs ranged from −59%
+to +132%. Both versions bind the same column reader for these queries
+and allocation moved by less than 1%. The CPU effect remains uncertain.
+Smallint and Unicode follow-ups measured −1.7% and +0.5% CPU.
+
+The 13-query C comparison (`jefpairs.log`) passed 28/39 CPU and
+39/39 ready-relative RSS pairs at 3×, with 3/39 CPU and 39/39 RSS
+at 2×. Absolute peaks were 159,980 KiB Lisp and 18,200 KiB C.
+The first prototype passed 26/39 CPU pairs at 3×. The table keeps
+the full comparison separate from the four-case diagnostic in
+`jeisolate.log`. Suite v1 is unchanged.
+
+| Median CPU vs C | All 13 queries | Four queries only |
+|---|---:|---:|
+| Searched CASE | 11.71× | 2.27× |
+| GREATEST and LEAST | 3.03× | 3.09× |
+| Simple CASE | 2.60× | 2.62× |
+| LEAD | 3.14× | 4.15× |
+
+Searched CASE incurred 2.589 ms median GC CPU in the full order.
+The isolated comparison passed 5/12 CPU and 12/12 RSS pairs at 3×,
+with peaks of 159,376 KiB Lisp and 17,856 KiB C. LEAD uses a separate
+path. Copying sort values accounted for 33.1% of its 242 profile samples
+before the change and 25.2% of 262 afterward (`jefprof.log`), inclusive.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

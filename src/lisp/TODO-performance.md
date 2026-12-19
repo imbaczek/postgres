@@ -236,7 +236,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   saved another 14.5–19.8% allocation. [Binding window arguments](BENCHMARKING-joins.md#window-argument-binding)
   brought FILTER to 2.77× C and cast to 2.70×. CASE, min/max and LEAD
   still took 3.61–4.01× even without GC in the four-case diagnostic.
-  Profile conditional evaluation and relative row access next.
+  [Conditional readers](BENCHMARKING-joins.md#window-conditional-expressions)
+  cut CPU by 19–30%. With the four queries alone, both CASE medians
+  passed 3×. Min/max took 3.09× and LEAD 4.15×. Investigate partition
+  replay copies for relative access, GC on searched CASE in full order
+  and the variable whole and partition spill controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

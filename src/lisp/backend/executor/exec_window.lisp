@@ -193,8 +193,7 @@ Bind checked integer operations once per stage. Other inputs still need
 ordinary evaluation and a private copy if retained by the transition."
   (when aggregates
     (labels ((bind-expression (expression)
-               (when (simple-routine-expression-p expression t :native-integer-calls)
-                 (make-simple-routine-expression-evaluator expression :row)))
+               (bind-integer-aggregate-expression expression t))
              (bind-input (descriptor)
                (let* ((input (getf descriptor :input))
                       (filter (getf descriptor :aggregate-filter))

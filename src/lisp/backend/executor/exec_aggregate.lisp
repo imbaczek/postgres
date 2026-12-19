@@ -1036,23 +1036,57 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
   "An absent FILTER admits the row. A predicate must return SQL TRUE."
   (or (null filter) (eq t (eval-expr filter environment))))
 
-(defun bind-integer-aggregate-order-key (expression)
-  "Reuse checked integer callbacks for sort keys, including short-circuit CASE."
+(defun bind-integer-minmax (expression bind-child)
+  "Resolve syntax-only GREATEST and LEAST through their common-type descriptor.
+As in EEOP_MINMAX, fill private argument slots before comparing."
+  (let ((builtin (unless (getf (cdddr expression) :routine-signature)
+                   (find-scalar-builtin-signature (second expression) '(:common-type)))))
+    (when (and builtin (eq :syntax-only (scalar-builtin-implicit-arguments-p builtin)))
+      (let* ((arguments (third expression))
+             (readers (mapcar bind-child arguments))
+             (values (make-list (length arguments))))
+        (when (every #'identity readers)
+          (lambda (row)
+            (loop for reader in readers for slot on values
+                  do (setf (car slot) (funcall reader row)))
+            (eval-scalar-builtin builtin values (first arguments) expression)))))))
+
+(defun bind-integer-aggregate-expression (expression &optional window-input-p)
+  "Bind short-circuit conditions and checked integer operations for a row.
+Ordered keys keep their restricted scalar operators. Window inputs can
+also use native calls, simple CASE, COALESCE and integer extrema.
+Decline the entire expression if a child needs the general evaluator."
   (when (member (expr-type expression) '(:int2 :int4 :int8 :bool))
-    (cond
-      ((simple-routine-expression-p expression t t)
-       (make-simple-routine-expression-evaluator expression :row))
-      ((eq (first expression) :case)
-       (let ((otherwise (bind-integer-aggregate-order-key (third expression)))
-             (branches
-               (loop for (condition then) in (second expression)
-                     collect (cons (bind-integer-aggregate-order-key condition)
-                                   (bind-integer-aggregate-order-key then)))))
-         (when (and otherwise (every (lambda (branch) (and (car branch) (cdr branch))) branches))
-           (lambda (row)
-             (loop for (condition . value) in branches
-                   when (eq (funcall condition row) t) return (funcall value row)
-                     finally (return (funcall otherwise row))))))))))
+    (flet ((bind-child (child) (bind-integer-aggregate-expression child window-input-p)))
+      (cond
+        ((simple-routine-expression-p expression t (if window-input-p :native-integer-calls t))
+         (make-simple-routine-expression-evaluator expression :row))
+        ((eq (first expression) :case)
+         (let ((otherwise (bind-child (third expression)))
+               (branches (loop for (condition then) in (second expression)
+                               collect (cons (bind-child condition) (bind-child then)))))
+           (when (and otherwise (every (lambda (branch) (and (car branch) (cdr branch))) branches))
+             (lambda (row)
+               (loop for (condition . value) in branches
+                     when (eq (funcall condition row) t) return (funcall value row)
+                       finally (return (funcall otherwise row)))))))
+        (window-input-p
+         (case (first expression)
+           (:simple-case
+            (let ((read-test (bind-child (second expression)))
+                  (read-case (bind-child (third expression))))
+              (when (and read-test read-case)
+                (lambda (row)
+                  (let ((*simple-case-value* (funcall read-test row)))
+                    (funcall read-case row))))))
+           (:coalesce
+            (let ((readers (mapcar #'bind-child (second expression))))
+              (when (every #'identity readers)
+                (lambda (row)
+                  (dolist (read readers +null+)
+                    (let ((value (funcall read row)))
+                      (unless (eq value +null+) (return value))))))))
+           (:func (bind-integer-minmax expression #'bind-child))))))))
 (defun bind-aggregate-order-readers (descriptors)
   "Align readers with descriptors and keys. NIL entries use ordinary evaluation."
   (let ((readers nil))
@@ -1062,7 +1096,7 @@ Window snapshots keep their transitions open and have no aggregate-local sort."
             do (loop with keys = (getf sort :order-inputs)
                      with key-readers
                      for key in keys for key-index from 0
-                     for reader = (bind-integer-aggregate-order-key key)
+                     for reader = (bind-integer-aggregate-expression key)
                      when reader
                        do (unless key-readers
                             (unless readers

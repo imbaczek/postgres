@@ -693,6 +693,7 @@ admits exact strict immutable integer calls on analyzed arguments."
          ((:const :parameter) t)
          (:column (not analyzed-p))
          (:col column-mode)
+         (:case-test (and analyzed-p (eq column-mode :native-integer-calls)))
          (:func
           (and analyzed-p (eq column-mode :native-integer-calls)
                (native-integer-evaluator expression)
@@ -884,6 +885,7 @@ sharing the compiled operands."
                 (unless (consp tail) (ereport "42P02" "there is no parameter $~a" parameter))
                 (car tail))))
            (:vector (lambda (arguments) (svref arguments slot))))))
+      (:case-test (lambda (row) (declare (ignore row)) *simple-case-value*))
       (:func
        (let* ((evaluate (native-integer-evaluator expression))
               (arguments (third expression))
