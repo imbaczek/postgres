@@ -2160,7 +2160,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
                  (return (values count t))))
              (unless reader
                (multiple-value-setq (reader rewind-reader)
-                 (make-query-replay-reader store :candidate-p candidate-p :rewind-p t :join-mode join-mode)))))
+                 (make-query-replay-reader store :candidate-p candidate-p :rewind-p t :row-mode join-mode)))))
          (when (and left-done (not outer-p)) (return (values nil nil)))
          (when (and left-done (not right-phase))
            (setf right-phase t right-index 0)

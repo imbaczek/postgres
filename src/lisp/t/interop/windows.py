@@ -30,6 +30,7 @@ CASES = [
     "SELECT nth_value(v, 0) OVER () FROM win_input",
     "SELECT id, nth_value(id, CASE WHEN id = 1 THEN NULL ELSE 1 END) OVER (ORDER BY 1::integer RANGE CURRENT ROW) FROM win_input ORDER BY id",
     "SELECT nth_value(1 / (id - id), 2) OVER (ORDER BY id ROWS CURRENT ROW) FROM win_input",
+    "SELECT id, lead(abs(id - 4), 1, 25 / (id - 1)) OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT id, lead(v, 1, 42) IGNORE NULLS OVER w, lag(v, 1, 42) IGNORE NULLS OVER w, lead(v) RESPECT NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
     "SELECT id, lead(v, -1) IGNORE NULLS OVER w, lag(v, -1) IGNORE NULLS OVER w, lead(v, 0, 42) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
     "SELECT id, first_value(v) IGNORE NULLS OVER w, last_value(v) IGNORE NULLS OVER w, nth_value(v, 2) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) ORDER BY id",

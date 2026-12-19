@@ -253,8 +253,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced LEAD CPU by 22.7% and allocation by 32.4%. LEAD reached
   2.67× in the full order and 3.36× in isolation. [Projected sort keys](BENCHMARKING-joins.md#projected-sort-keys-with-metadata)
   saved six initial runs across six spill controls. FILTER and LEAD
-  still took 3.27× and 3.11× C in the full order. Investigate remaining
-  relative access costs, searched CASE variability and spill CPU.
+  still took 3.27× and 3.11× C in the full order.
+  [Window value lookups](BENCHMARKING-joins.md#window-value-lookups)
+  reduced LEAD CPU by 6.2% and allocation by 7.7%. LEAD reached 2.81× C.
+  Profile FILTER (3.46× median CPU with no median GC) and spill I/O.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

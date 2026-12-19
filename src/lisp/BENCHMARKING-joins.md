@@ -2896,6 +2896,46 @@ median GC CPU. The four-query diagnostic (`jgisolate.log`) passed
 17,832 KiB C. Searched CASE took 3.20× and LEAD 3.05×. The
 supplemental comparisons leave Suite v1 unchanged.
 
+## Window value lookups
+
+The [window executor](backend/executor/exec_cursor_window.lisp) binds
+value, offset and default expressions once per partition. As in
+[leadlag_common](../backend/utils/adt/windowfuncs.c), it evaluates the
+offset and any needed default on the current row and the value on the
+target row. Origin capture keeps the general evaluator. Value functions
+share one indexed replay reader and reuse its seek position. Presence
+metadata stays read-only and mutable resident values still detach.
+
+`pg-window-access.9uYG5L` compares the parent projectors at
+`78cea5b94d0` with the new ones in the same server. After warmup,
+four ABBA rounds per query checked all 1,000 rows. The 13-query run
+used the initial Lisp result as its reference. The seven lookup cases
+and the separate 13-query comparison used C as their reference. Across
+LEAD in `jkfab.log` and the seven [lookup cases](#lazy-window-partition-replay)
+in `jkflookup.log`, 43/64 pairs used less CPU and 58/64 allocated less.
+The other twelve queries in the first log serve as unchanged controls.
+
+| Median paired change | CPU | Allocated bytes |
+|---|---:|---:|
+| LEAD | −6.2% | −7.7% |
+| int8 LAG | −0.9% | −7.0% |
+| Partitioned int2 LEAD | −2.6% | −5.0% |
+| IGNORE NULLS | −5.6% | −3.1% |
+| First, last and nth | −3.3% | −6.4% |
+| LAG, sum and rank | −3.5% | −3.4% |
+| varchar(127) LAG | −5.2% | −1.7% |
+| int8 LAG at 64 kB | +5.0% | −3.2% |
+
+The spill case saved allocation in all eight pairs but used less CPU
+in only three. The earlier shared-reader trial (`jkgen.log`) showed
+−0.35% spill CPU. A spill CPU improvement remains unproven.
+
+In the supplemental 13-query C comparison (`jkfpairs.log`), 32/39 CPU
+and 39/39 ready-relative RSS pairs passed 3×. At 2× the counts were
+1/39 and 39/39. Absolute peaks reached 159,744 KiB Lisp and 18,096 KiB C.
+LEAD passed all three pairs at 2.81× median CPU. FILTER was the only
+median over target at 3.46×, with zero median GC CPU. Suite v1 is unchanged.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

@@ -507,6 +507,38 @@
                                       (close-query-replay-store store))))
         (close-sql-iterator source))))
 
+(rove:deftest window-relative-lookup-revisits-mutable-values-after-spill
+    (let* ((*backend* nil)
+           (*query-temp-directory* (uiop:temporary-directory))
+           (*query-work-memory-bytes* 4096)
+           (*datum-origin-capture* nil)
+           (rows (list "first" "second" (make-string 12000 :initial-element #\x)))
+           (source (make-sql-iterator
+                    (lambda ()
+                      (when rows (values (cons #() (vector (pop rows))) t nil nil #(1))))))
+           (functions '((:kind :lead :slot 1 :type :text
+                         :input ((:col 1 :type :text) (:col 3 :type :int4))))))
+      (unwind-protect
+           (with-query-temp-files ()
+                                  (let* ((store (funcall (make-window-partition-store-reader source 0 :lazy-p t :indexed-p t)))
+                                         (spool (query-replay-store-spool store)))
+                                    (unwind-protect
+                                         (let ((project (first (make-window-row-projectors store functions nil nil nil nil nil))))
+                                           (flet ((lookup (offset)
+                                                    (let ((item (cons #() (vector "first" +null+ offset))))
+                                                      (funcall project item nil #(1) 0 nil)
+                                                      (svref (cdr item) 1))))
+                                             (let ((value (lookup 1)))
+                                               (rove:ok (string= "second" value))
+                                               (setf (char value 0) #\z))
+                                             (rove:ok (null (query-row-spool-pathname spool)))
+                                             (rove:ok (= 12000 (length (lookup 2))))
+                                             (rove:ok (query-row-spool-pathname spool))
+                                             (rove:ok (string= "second" (lookup 1)))
+                                             (rove:ok (eq +null+ (lookup +null+)))))
+                                      (close-query-replay-store store))))
+        (close-sql-iterator source))))
+
 (rove:deftest window-partition-bookmarks-preserve-owned-output
     (let* ((*query-work-memory-bytes* 65536)
            (*datum-origin-capture* nil)
