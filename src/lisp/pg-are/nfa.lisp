@@ -5,7 +5,7 @@
 (defconstant +are-nfa-states+ (integer-length most-positive-fixnum))
 
 (defun are-class-complement (ranges)
-  "Return the gaps in a sorted class, up to the largest SBCL character code."
+  "Return the gaps in a sorted class for character codes below CHAR-CODE-LIMIT."
   (let ((start 0)
         (complement nil))
     (dolist (range ranges)
@@ -181,9 +181,12 @@
                             (pattern-length-limit +are-pattern-length-limit+))
   "Parse the regular operators and return an expression tree.
 Return NIL for unsupported constructs, with a diagnostic when certain."
+  (declare (type simple-string pattern)
+           (type fixnum start pattern-length-limit)
+           (optimize (speed 3)))
   (let ((position start)
         (length (length pattern))
-        (budget-end (min (length pattern) (+ start pattern-length-limit)))
+        (budget-end (min (length pattern) (the fixnum (+ start pattern-length-limit))))
         (basic (eq syntax :basic))
         (capture-count 0)
         (closed-captures 0)
@@ -191,9 +194,11 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
         (maximum-depth 0)
         (inside-lookaround nil)
         (has-lookarounds nil))
+    (declare (type fixnum position length budget-end capture-count group-depth maximum-depth))
     (labels ((peek () (when (< position length) (char pattern position)))
              (eat (character)
-               (when (eql (peek) character) (incf position)))
+               (when (and (< position length) (char= (char pattern position) character))
+                 (incf position)))
              (unsupported (&optional message)
                (return-from are-parse-regular (values nil nil message)))
              (reference-node (number)
@@ -207,16 +212,27 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
              ;; BUDGET-END is a raw offset extended only by lexer-skipped
              ;; comments or spaces, so significant text remains bounded.
              (skip-to (next)
+               (declare (type fixnum next))
                (when (< budget-end length)
                  (when (> position budget-end) (unsupported))
-                 (incf budget-end (min (- next position) (- length budget-end))))
+                 (incf budget-end (min (the fixnum (- next position))
+                                       (the fixnum (- length budget-end)))))
                (setf position next))
              (skip-expanded ()
                (when expanded (skip-to (are-skip-expanded-space pattern position))))
              (skip-tokens ()
-               (skip-to (are-skip-regex-comments pattern position syntax expanded)))
+               (cond
+                 ((or expanded
+                      (and (eq syntax :advanced)
+                           (<= (the fixnum (+ position 3)) length)
+                           (char= (char pattern position) #\()
+                           (char= (char pattern (the fixnum (1+ position))) #\?)
+                           (char= (char pattern (the fixnum (+ position 2))) #\#)))
+                  (skip-to (are-skip-regex-comments pattern position syntax expanded)))
+                 ((and (< budget-end length) (> position budget-end))
+                  (unsupported))))
              (digit-p ()
-               (and (peek) (char<= #\0 (peek) #\9)))
+               (and (< position length) (char<= #\0 (char pattern position) #\9)))
              (escaped-p (character)
                (and (< (1+ position) length)
                     (eql (peek) #\\)
@@ -251,8 +267,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
                                                   "braces {} not balanced")))
                (loop with count = 0
                      for first = t then nil
-                     while (and (digit-p) (< count 255))
-                     for digit = (- (char-code (peek)) 48)
+                     for digit = (if (and (digit-p) (< count 255)) (- (char-code (peek)) 48) (loop-finish))
                      ;; Keep the first digit in the significant budget even
                      ;; when subsequent leading zeroes can be skipped.
                      do (if (and (< budget-end length) (not first) (zerop count) (zerop digit))
@@ -336,6 +351,13 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
                    (otherwise (char-code (if fold (are-fold-c character) character))))))
              (quantify (node first-p)
                (skip-tokens)
+               (let ((next-ch (peek)))
+                 (unless (and next-ch
+                              (if basic
+                                  (or (char= next-ch #\*) (char= next-ch #\\))
+                                  (or (char= next-ch #\*) (char= next-ch #\+)
+                                      (char= next-ch #\?) (char= next-ch #\{))))
+                   (return-from quantify node)))
                (when (and diagnose
                           (or (keywordp node)
                               (and (consp node) (eq (first node) :lookaround)))
@@ -557,6 +579,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (suffix "" :type simple-base-string :read-only t)
   (anchor 0 :type (unsigned-byte 64) :read-only t)
   (anchor-width 0 :type fixnum :read-only t)
+  (anchor-plan nil :read-only t)
   (low 0 :type (unsigned-byte 8) :read-only t)
   (high 0 :type (unsigned-byte 8) :read-only t)
   suffix-anchor capture assertion)
@@ -573,7 +596,12 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (prev-lo 0 :type (unsigned-byte 64) :read-only t)
   (prev-hi 0 :type (unsigned-byte 64) :read-only t)
   (next-lo 0 :type (unsigned-byte 64) :read-only t)
-  (next-hi 0 :type (unsigned-byte 64) :read-only t))
+  (next-hi 0 :type (unsigned-byte 64) :read-only t)
+  (pair-range-p nil :type boolean :read-only t)
+  (prev0 0 :type (unsigned-byte 8) :read-only t)
+  (prev1 0 :type (unsigned-byte 8) :read-only t)
+  (next-low 0 :type (unsigned-byte 8) :read-only t)
+  (next-high 0 :type (unsigned-byte 8) :read-only t))
 
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
@@ -591,6 +619,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (leading-other-uppercase nil :type (or null character) :read-only t)
   (leading-bytes nil :type (or null (simple-array (unsigned-byte 8) (8))) :read-only t)
   (required-literal nil :type (or null simple-string) :read-only t)
+  (required-prefix nil :type (or null simple-string) :read-only t)
   (required-byte nil :type (or null are-required-byte) :read-only t)
   (min-width 0 :type fixnum :read-only t)
   (literal-anchor nil :read-only t)
@@ -635,17 +664,17 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (shorter-p nil :read-only t))
 
 ;; The code field stores consuming atom codes or an assertion.
-(defconstant +are-nfa-bos+ #x80000010)
-(defconstant +are-nfa-bol+ #x80000011)
-(defconstant +are-nfa-eos+ #x80000012)
-(defconstant +are-nfa-eol+ #x80000013)
-(defconstant +are-nfa-class+ #x80000014)
-(defconstant +are-nfa-word-start+ #x80000015)
-(defconstant +are-nfa-word-end+ #x80000016)
-(defconstant +are-nfa-word-boundary+ #x80000017)
-(defconstant +are-nfa-non-word-boundary+ #x80000018)
-
-(defconstant +are-nfa-lookaround+ #x80000019)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +are-nfa-bos+ #x80000010)
+  (defconstant +are-nfa-bol+ #x80000011)
+  (defconstant +are-nfa-eos+ #x80000012)
+  (defconstant +are-nfa-eol+ #x80000013)
+  (defconstant +are-nfa-class+ #x80000014)
+  (defconstant +are-nfa-word-start+ #x80000015)
+  (defconstant +are-nfa-word-end+ #x80000016)
+  (defconstant +are-nfa-word-boundary+ #x80000017)
+  (defconstant +are-nfa-non-word-boundary+ #x80000018)
+  (defconstant +are-nfa-lookaround+ #x80000019))
 
 (declaim (ftype function are-build-nfa are-compile-capture-plan are-nfa-dissect-capture
                 are-prepare-lookarounds are-nfa-predecessors are-reverse-nfa-tree
@@ -669,8 +698,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   "Collapse redundant group chains and check the remaining compiler depth."
   (let* ((root (list tree))
          (pending (list (cons root 0))))
-    (loop while pending
-          for (slot . depth) = (pop pending)
+    (loop for (slot . depth) = (if pending (pop pending) (loop-finish))
           for node = (car slot)
           when (consp node)
             do (let ((body node)
@@ -742,13 +770,23 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
                          (not (<= low (first suffix) high)))
                 (let* ((suffix-anchor (> (length suffix) (length prefix)))
                        (anchor (if suffix-anchor suffix prefix))
-                       (width (min 8 (length anchor))))
+                       (width (min 8 (length anchor)))
+                       (prefix-str (map 'simple-base-string #'code-char prefix))
+                       (suffix-str (map 'simple-base-string #'code-char suffix))
+                       (anchor-str (if suffix-anchor suffix-str prefix-str))
+                       (anchor-start (- (length anchor-str) width)))
                   (make-are-literal-run
-                   :prefix (map 'simple-base-string #'code-char prefix)
-                   :suffix (map 'simple-base-string #'code-char suffix)
+                   :prefix prefix-str
+                   :suffix suffix-str
                    :anchor (loop for code in (last anchor width)
                                  for shift from 0 by 8 sum (ash code shift))
-                   :anchor-width width :low low :high high
+                   :anchor-width width
+                   :anchor-plan
+                   #+(and sbcl little-endian 64-bit)
+                   (when (<= 2 width 8)
+                     (make-are-short-literal anchor-str anchor-start (+ anchor-start width)))
+                   #-(and sbcl little-endian 64-bit) nil
+                   :low low :high high
                    :suffix-anchor suffix-anchor :capture capture :assertion assertion))))))))))
 
 (defun are-compile-nfa (pattern ignore-case &optional capture-p wide-p mandatory-capture-p)
@@ -857,6 +895,31 @@ Small state sets fit in registers. WIDE-P allows larger programs."
                   (let ((width (are-nfa-maximum-width (second node))))
                     (cond ((eql width 0) 0)
                           ((and width maximum) (* width maximum)))))))))))
+
+(defun are-tree-leading-literal-prefix (tree)
+  "Return a mandatory literal prefix of length >= 2 starting at offset 0 of TREE
+(ignoring leading zero-width assertions and capture wrappers), or NIL."
+  (let ((codes nil))
+    (labels ((collect (node)
+               (cond
+                 ((typep node '(integer 0 (#.char-code-limit)))
+                  (push node codes) t)
+                 ((keywordp node) t)
+                 ((atom node) nil)
+                 (t (case (first node)
+                      (:capture (collect (second node)))
+                      (:sequence
+                       (loop for child in (rest node)
+                             always (collect child)))
+                      (otherwise nil))))))
+      (collect tree))
+    (when (>= (length codes) 2)
+      (let* ((ordered (nreverse codes))
+             (n (length ordered))
+             (ascii-p (every (lambda (c) (< c 128)) ordered))
+             (s (make-string n :element-type (if ascii-p 'base-char 'character))))
+        (loop for c in ordered for i from 0 do (setf (char s i) (code-char c)))
+        s))))
 
 (defun are-tree-required-literal (node)
   "Return the longest mandatory literal string that every match of NODE must contain,
@@ -996,7 +1059,7 @@ Breaks length ties by preferring the rarest character (lowest frequency rank)."
   (cond
     ((typep node '(unsigned-byte 32)) 1)
     ((null node) 0)
-    ((member node '(:bos :bol :eos :eol :word-start :word-end :word-boundary :not-word-boundary)) 0)
+    ((member node '(:bos :bol :eos :eol :word-start :word-end :word-boundary :non-word-boundary)) 0)
     ((atom node) nil)
     (t
      (case (first node)
@@ -1094,8 +1157,7 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
          (visited (make-array size :element-type 'bit :initial-element 0))
          (stack (list entry))
          (first-id nil))
-    (loop while stack
-          for id = (pop stack)
+    (loop for id = (if stack (pop stack) (loop-finish))
           when (zerop (sbit visited id))
             do (setf (sbit visited id) 1)
                (let ((branch (aref other id))
@@ -1249,22 +1311,142 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
   (declare (type (simple-array (unsigned-byte 32) (*)) atoms)
            (type simple-vector classes)
            (type (integer 0 #.most-positive-fixnum) assertions)
-           (type fixnum count))
+           (type fixnum count)
+           (optimize (speed 3) (safety 0)))
   (let ((table (make-array 128 :element-type 'fixnum :initial-element 0)))
-    (loop for index of-type fixnum from 1 below count
-          unless (logbitp index assertions)
-            do (let ((atom (aref atoms index))
-                     (bit (ash 1 index)))
-                 (if (= atom +are-nfa-class+)
-                     (let ((class (svref classes index)))
-                       (dotimes (code 128)
-                         (let ((folded (if (and fold (<= 65 code 90)) (+ code 32) code)))
-                           (when (are-nfa-class-p class folded fold)
-                             (setf (aref table code) (logior (aref table code) bit))))))
-                     (dotimes (code 128)
-                       (let ((folded (if (and fold (<= 65 code 90)) (+ code 32) code)))
-                         (when (are-fixed-atom-p atom folded)
-                           (setf (aref table code) (logior (aref table code) bit))))))))
+    (flet ((or-mask (lo64 hi64 bit)
+             (declare (type (unsigned-byte 64) lo64 hi64)
+                      (type (integer 0 #.most-positive-fixnum) bit))
+             (cond
+               ((= lo64 #xffffffffffffffff)
+                (loop for c of-type fixnum from 0 below 64
+                      do (setf (aref table c) (logior (aref table c) bit))))
+               ((plusp lo64)
+                (if (> (logcount lo64) 24)
+                    (loop for c of-type fixnum from 0 below 64
+                          when (logbitp c lo64)
+                            do (setf (aref table c) (logior (aref table c) bit)))
+                    (loop while (plusp lo64)
+                          for c of-type fixnum = (are-mask-ctz64 lo64)
+                          do (setf (aref table c) (logior (aref table c) bit)
+                                   lo64 (logand lo64 (1- lo64)))))))
+             (cond
+               ((= hi64 #xffffffffffffffff)
+                (loop for c of-type fixnum from 64 below 128
+                      do (setf (aref table c) (logior (aref table c) bit))))
+               ((plusp hi64)
+                (if (> (logcount hi64) 24)
+                    (loop for i of-type fixnum from 0 below 64
+                          when (logbitp i hi64)
+                            do (let ((c (the fixnum (+ i 64))))
+                                 (setf (aref table c) (logior (aref table c) bit))))
+                    (loop while (plusp hi64)
+                          for c of-type fixnum = (the fixnum (+ 64 (are-mask-ctz64 hi64)))
+                          do (setf (aref table c) (logior (aref table c) bit)
+                                   hi64 (logand hi64 (1- hi64))))))))
+           (range-masks (lo hi)
+             (declare (type (integer 0 127) lo hi))
+             (let ((lo64 0) (hi64 0))
+               (declare (type (unsigned-byte 64) lo64 hi64))
+               (when (< lo 64)
+                 (let ((e (min hi 63)))
+                   (setf lo64 (dpb -1 (byte (the (integer 1 64) (1+ (- e lo))) lo) 0))))
+               (when (>= hi 64)
+                 (let ((s (max lo 64)))
+                   (setf hi64 (dpb -1 (byte (the (integer 1 64) (1+ (- hi s))) (- s 64)) 0))))
+               (values lo64 hi64))))
+      (declare (inline or-mask range-masks))
+      (loop for index of-type fixnum from 1 below count
+            unless (logbitp index assertions)
+              do (let ((atom (aref atoms index))
+                       (bit (ash 1 index)))
+                   (declare (type (unsigned-byte 32) atom)
+                            (type (integer 0 #.most-positive-fixnum) bit))
+                   (cond
+                     ((< atom 128)
+                      (if fold
+                          (cond ((<= 65 atom 90) nil)
+                                ((<= 97 atom 122)
+                                 (let ((upper (the fixnum (- atom 32))))
+                                   (setf (aref table atom) (logior (aref table atom) bit)
+                                         (aref table upper) (logior (aref table upper) bit))))
+                                (t
+                                 (setf (aref table atom) (logior (aref table atom) bit))))
+                          (setf (aref table atom) (logior (aref table atom) bit))))
+                     ((< atom char-code-limit)
+                      nil)
+                     ((= atom +are-nfa-class+)
+                      (let* ((class (svref classes index))
+                             (negation (car class))
+                             (ranges (the simple-vector (cadr class)))
+                             (lo64 0)
+                             (hi64 0))
+                        (declare (type (unsigned-byte 64) lo64 hi64))
+                        (loop for range across ranges
+                              for rlo of-type (unsigned-byte 32) = (car range)
+                              for rhi of-type (unsigned-byte 32) = (cdr range)
+                              when (< rlo 128)
+                                do (multiple-value-bind (lm hm)
+                                       (range-masks rlo (min rhi 127))
+                                     (setf lo64 (logior lo64 lm)
+                                           hi64 (logior hi64 hm))))
+                        (when fold
+                          (let ((letters (logior (ldb (byte 26 1) hi64)
+                                                 (ldb (byte 26 33) hi64))))
+                            (setf hi64 (logior hi64 (ash letters 1) (ash letters 33)))))
+                        (case negation
+                          (:negated
+                           (setf lo64 (logandc2 #xffffffffffffffff lo64)
+                                 hi64 (logandc2 #xffffffffffffffff hi64)))
+                          (:except-newline
+                           (setf lo64 (logandc2 #xfffffffffffffbff lo64)
+                                 hi64 (logandc2 #xffffffffffffffff hi64))))
+                        (or-mask lo64 hi64 bit)))
+                     ((= atom +are-dot+)
+                      (or-mask #xffffffffffffffff #xffffffffffffffff bit))
+                     ((= atom +are-non-newline+)
+                      (or-mask #xfffffffffffffbff #xffffffffffffffff bit))
+                     ((= atom +are-digit+)
+                      (or-mask #x03ff000000000000 0 bit))
+                     ((= atom +are-non-digit+)
+                      (or-mask #xfc00ffffffffffff #xffffffffffffffff bit))
+                     ((= atom +are-space+)
+                      (or-mask #x0000000100003e00 0 bit))
+                     ((= atom +are-non-space+)
+                      (or-mask #xfffffffeffffc1ff #xffffffffffffffff bit))
+                     ((= atom +are-word+)
+                      (or-mask #x03ff000000000000 #x07fffffe87fffffe bit))
+                     ((= atom +are-non-word+)
+                      (or-mask #xfc00ffffffffffff #xf800000178000001 bit))
+                     ((= atom +are-never+)
+                      nil)
+                     ((and (logbitp 30 atom) (not fold) (not (logbitp 17 atom)))
+                      (let ((low (ldb (byte 7 0) atom))
+                            (high (ldb (byte 7 7) atom))
+                            (lo64 0)
+                            (hi64 0))
+                        (declare (type (unsigned-byte 64) lo64 hi64))
+                        (if (logbitp 14 atom)
+                            (progn
+                              (if (< low 64)
+                                  (setf lo64 (logior lo64 (ash 1 low)))
+                                  (setf hi64 (logior hi64 (ash 1 (- low 64)))))
+                              (if (< high 64)
+                                  (setf lo64 (logior lo64 (ash 1 high)))
+                                  (setf hi64 (logior hi64 (ash 1 (- high 64))))))
+                            (multiple-value-setq (lo64 hi64) (range-masks low high)))
+                        (when (logbitp 15 atom)
+                          (setf lo64 (logandc2 (if (logbitp 16 atom)
+                                                   #xfffffffffffffbff
+                                                   #xffffffffffffffff)
+                                               lo64)
+                                hi64 (logandc2 #xffffffffffffffff hi64)))
+                        (or-mask lo64 hi64 bit)))
+                     (t
+                      (dotimes (code 128)
+                        (let ((folded (if (and fold (<= 65 code 90)) (+ code 32) code)))
+                          (when (are-fixed-atom-p atom folded)
+                            (setf (aref table code) (logior (aref table code) bit))))))))))
     table))
 
 (defun are-compute-leading-bytes (initial atoms classes fold)
@@ -1290,8 +1472,7 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                      (push upper codes)
                      (incf count))))))
         (loop for bits = initial then (logand bits (1- bits))
-              while (plusp bits)
-              for index = (1- (integer-length (logand bits (- bits))))
+              for index = (if (plusp bits) (1- (integer-length (logand bits (- bits)))) (loop-finish))
               for code = (aref atoms index)
               do (cond
                    ((= code +are-nfa-class+)
@@ -1376,11 +1557,9 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                  (suffix (when suffix-tree (are-build-nfa suffix-tree fold nil nil nil nil))))
             (when (and (or (null prefix-tree)
                            (and (are-nfa-p rev-prefix)
-                                (zerop (are-nfa-assertions rev-prefix))
                                 (not (are-nfa-lookarounds rev-prefix))))
                        (or (null suffix-tree)
                            (and (are-nfa-p suffix)
-                                (zerop (are-nfa-assertions suffix))
                                 (not (are-nfa-lookarounds suffix)))))
               (make-are-literal-anchor :literal best-lit
                                        :rev-prefix rev-prefix
@@ -1443,6 +1622,38 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                          (vector a0 a1 a2 da b0 b1 b2 db (max p1 p2))))))))
         ;; Two repeated pairs admit one common XOR rejection for SWAR.
         (or (collect-triples t) (collect-triples nil))))))
+
+(defun are-nfa-optimistic-initial (initial next assertions)
+  "Epsilon-close INITIAL assuming every zero-width assertion succeeds, then drop assertion bits."
+  (declare (type (integer 0 #.most-positive-fixnum) initial assertions)
+           (type (simple-array fixnum (*)) next))
+  (let ((expanded initial)
+        (pending (logand initial assertions))
+        (seen 0))
+    (loop while (plusp pending)
+          for bit = (logand pending (- pending))
+          for index = (1- (integer-length bit))
+          do (setf seen (logior seen bit)
+                   expanded (logior expanded (aref next index))
+                   pending (logand expanded assertions (lognot seen))))
+    (logandc2 expanded assertions)))
+
+(defun are-tree-strip-assertions (node)
+  "Drop zero-width anchor/boundary keywords for sound leading-byte prefilter extraction."
+  (cond ((keywordp node) '(:sequence))
+        ((atom node) node)
+        (t (case (first node)
+             (:class node)
+             (:capture (list :capture (are-tree-strip-assertions (second node))))
+             (:sequence
+              (cons :sequence
+                    (loop for child in (rest node)
+                          unless (keywordp child)
+                            collect (are-tree-strip-assertions child))))
+             (:alternate (cons :alternate (mapcar #'are-tree-strip-assertions (rest node))))
+             (:repeat (destructuring-bind (body min max pref) (rest node)
+                        (list :repeat (are-tree-strip-assertions body) min max pref)))
+             (otherwise node)))))
 
 (defun are-tree-teddy2 (tree fold &optional small-dfa-p)
   "Build two-byte Teddy tables from mandatory ASCII prefixes.
@@ -1521,152 +1732,356 @@ are duplicated across 128-bit lanes for AVX2 VPSHUFB."
             (vector lo0 hi0 lo1 hi1 (shared first-ones first-used)
                     (shared second-ones second-used))))))))
 
+(declaim (inline are-nfa-low-index))
+(defun are-nfa-low-index (bits)
+  (declare (type (integer 1 #.most-positive-fixnum) bits))
+  (1- (integer-length (logand bits (- bits)))))
+
 (declaim (inline are-nfa-step-ascii))
+(defun are-nfa-step-ascii (active code next ascii-accept)
+  "Collect the destinations of every active state matching ASCII CODE."
+  (declare (type (integer 0 #.most-positive-fixnum) active)
+           (type (integer 0 127) code)
+           (type (simple-array fixnum (*)) next)
+           (type (simple-array fixnum (128)) ascii-accept)
+           (optimize (speed 3)))
+  (let ((matched (logand active (aref ascii-accept code)))
+        (following 0))
+    (declare (type (integer 0 #.most-positive-fixnum) matched following))
+    (loop for index = (if (plusp matched) (are-nfa-low-index matched) (loop-finish))
+          do (setf following (logior following (aref next index))
+                   matched (logand matched (1- matched))))
+    following))
 
 (defun are-build-small-dfa (initial atoms next classes ascii-accept fold)
   "Build the transition table for a small, unanchored, assertion-free NFA.
 State offsets index rows directly. The last column also covers every code
 beyond the table, since no consuming atom can distinguish those codes."
-  (declare (notinline are-nfa-step-ascii))
+  (declare (type (integer 0 #.most-positive-fixnum) initial)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type (simple-array fixnum (*)) next)
+           (type simple-vector classes)
+           (type (simple-array fixnum (128)) ascii-accept)
+           (optimize (speed 3)))
   (let ((maximum 127)
-        (boundaries (make-array 2048 :element-type 'bit :initial-element 0))
-        (class-ranges 0))
-    (setf (sbit boundaries 0) 1
-          (sbit boundaries 128) 1)
-    (flet ((record (low high)
-             (when (>= high 2047)
-               (return-from are-build-small-dfa nil))
-             (when (>= high 128)
-               (setf maximum (max maximum high)
-                     (sbit boundaries (max low 128)) 1
-                     (sbit boundaries (1+ high)) 1))))
-      (loop for index from 1 below (length atoms)
-            for atom = (aref atoms index)
-            do (cond ((= atom +are-nfa-class+)
-                      (let ((ranges (second (svref classes index))))
-                        (when (> (incf class-ranges (length ranges)) +are-compile-work-limit+)
-                          (return-from are-build-small-dfa nil))
-                        (loop for range across ranges
-                              do (record (car range) (cdr range)))))
-                     ((< atom char-code-limit)
-                      (record atom atom)))))
-    ;; Transition results are constant between two character boundaries.
-    ;; Compute each once per state and fill the corresponding table cells.
-    (loop for code from 1 below 128
-          unless (= (aref ascii-accept code) (aref ascii-accept (1- code)))
-            do (setf (sbit boundaries code) 1))
-    ;; Bound both compilation and the 16-bit row offsets. If the reachable
-    ;; state set exceeds 32 rows, leave the NFA as the execution fallback.
-    (let* ((columns (max 256 (+ maximum 2)))
-           (edges (loop for code below columns
-                        when (= 1 (sbit boundaries code))
-                          collect code into edges
-                        finally (return (nconc edges (list columns)))))
-           (limit 32)
-           (states (make-array limit :element-type 'fixnum))
-           (rows (make-array limit))
-           (count 1))
-      ;; A non-ASCII transition can walk every active class interval.
-      ;; Bound that work per row before building the optional table.
-      (when (> (* (1- (count-if (lambda (edge) (>= edge 128)) edges))
-                  (+ (length atoms) class-ranges))
-               +are-compile-work-limit+)
-        (return-from are-build-small-dfa nil))
-      (setf (aref states 0) initial)
-      (loop for id from 0
-            while (< id count)
-            for active = (aref states id)
-            for row = (make-array columns :element-type '(unsigned-byte 16))
-            do (setf (aref rows id) row)
-               (loop for (code end) on edges
-                     while end
-                     do (let* ((following (if (< code 128)
-                                              (are-nfa-step-ascii active code next ascii-accept)
-                                              (are-nfa-step active code atoms next classes fold)))
-                               (state (logior following initial))
-                               (entry
-                                 (if (logbitp 0 following)
-                                     #xffff
-                                     (let ((index (position state states :end count)))
-                                       (unless index
-                                         (when (= count limit) (return-from are-build-small-dfa nil))
-                                         (setf index count (aref states count) state)
-                                         (incf count))
-                                       (* index columns)))))
-                          (fill row entry :start code :end end))))
-      (let ((table (make-array (* count columns) :element-type '(unsigned-byte 16))))
-        (dotimes (id count)
-          (replace table (aref rows id) :start1 (* id columns)))
-        (cons columns table)))))
+        (class-ranges 0)
+        (num-atoms (length atoms)))
+    (declare (type fixnum maximum class-ranges num-atoms))
+    (loop for index of-type fixnum from 1 below num-atoms
+          for atom of-type (unsigned-byte 32) = (aref atoms index)
+          do (cond ((= atom +are-nfa-class+)
+                    (let ((ranges (the simple-vector (cadr (svref classes index)))))
+                      (when (> (incf class-ranges (length ranges)) +are-compile-work-limit+)
+                        (return-from are-build-small-dfa nil))
+                      (loop for range across ranges
+                            for high of-type (unsigned-byte 32) = (cdr range)
+                            do (when (>= high 2047)
+                                 (return-from are-build-small-dfa nil))
+                               (when (>= high 128)
+                                 (setf maximum (max maximum high))))))
+                   ((< atom char-code-limit)
+                    (when (>= atom 2047)
+                      (return-from are-build-small-dfa nil))
+                    (when (>= atom 128)
+                      (setf maximum (max maximum atom))))
+                   ((logbitp 29 atom)
+                    (setf maximum (max maximum 159)))))
+    ;; Fast path: all codes >= 128 behave identically (columns = 129: 0..127 + non-ASCII).
+    (when (= maximum 127)
+      (locally (declare (optimize (speed 3) (safety 0)))
+        (let ((non-ascii-mask 0)
+              (seg-start (make-array 128 :element-type '(unsigned-byte 8)))
+              (seg-end (make-array 128 :element-type '(unsigned-byte 8)))
+              (seg-acc (make-array 128 :element-type 'fixnum))
+              (n-segs 0)
+              (states (make-array 32 :element-type 'fixnum))
+              (scratch (make-array 4128 :element-type '(unsigned-byte 16)))
+              (count 1))
+          (declare (dynamic-extent seg-start seg-end seg-acc states scratch)
+                   (type (integer 0 #.most-positive-fixnum) non-ascii-mask)
+                   (type (simple-array (unsigned-byte 8) (128)) seg-start seg-end)
+                   (type (simple-array fixnum (128)) seg-acc)
+                   (type (simple-array fixnum (32)) states)
+                   (type (simple-array (unsigned-byte 16) (4128)) scratch)
+                   (type fixnum n-segs count))
+          (loop for index of-type fixnum from 1 below num-atoms
+                for atom of-type (unsigned-byte 32) = (aref atoms index)
+                do (when (cond ((< atom 128) nil)
+                               ((= atom +are-nfa-class+)
+                                (not (null (car (svref classes index)))))
+                               (t (are-fixed-atom-p atom 128)))
+                     (setf non-ascii-mask (logior non-ascii-mask (ash 1 index)))))
+          ;; Compress ASCII 0..127 into contiguous non-zero acceptance intervals.
+          (let ((c 0))
+            (declare (type fixnum c))
+            (loop while (< c 128)
+                  for acc of-type fixnum = (aref ascii-accept c)
+                  do (if (zerop acc)
+                         (incf c)
+                         (let ((s c))
+                           (declare (type fixnum s))
+                           (incf c)
+                           (loop while (and (< c 128) (= (aref ascii-accept c) acc))
+                                 do (incf c))
+                           (setf (aref seg-start n-segs) s
+                                 (aref seg-end n-segs) c
+                                 (aref seg-acc n-segs) acc)
+                           (incf n-segs)))))
+          (setf (aref states 0) initial)
+          (flet ((step-bits (matched)
+                   (declare (type (integer 0 #.most-positive-fixnum) matched))
+                   (let ((following 0))
+                     (declare (type (integer 0 #.most-positive-fixnum) following))
+                     (loop while (plusp matched)
+                           for idx of-type fixnum = (are-nfa-low-index matched)
+                           do (setf following (logior following (aref next idx))
+                                    matched (logand matched (1- matched))))
+                     following))
+                 (lookup-entry (following)
+                   (declare (type (integer 0 #.most-positive-fixnum) following))
+                   (if (logbitp 0 following)
+                       #xffff
+                       (let ((state (logior following initial)))
+                         (declare (type fixnum state))
+                         (if (= state initial)
+                             0
+                             (let ((idx (loop for k of-type fixnum from 1 below count
+                                              when (= (aref states k) state)
+                                                return k)))
+                               (unless idx
+                                 (when (= count 32)
+                                   (return-from are-build-small-dfa nil))
+                                 (setf idx count
+                                       (aref states count) state)
+                                 (incf count))
+                               (the (unsigned-byte 16) (* idx 129))))))))
+            (declare (inline step-bits lookup-entry))
+            ;; Row 0: active = initial.
+            (loop for c of-type fixnum from 0 below 128
+                  do (setf (aref scratch c) 0))
+            (let ((row0-na (let ((m (logand initial non-ascii-mask)))
+                             (if (plusp m) (lookup-entry (step-bits m)) 0))))
+              (declare (type (unsigned-byte 16) row0-na))
+              (setf (aref scratch 128) row0-na)
+              (let ((prev-m -1)
+                    (prev-e 0))
+                (declare (type fixnum prev-m) (type (unsigned-byte 16) prev-e))
+                (loop for k of-type fixnum from 0 below n-segs
+                      for acc of-type fixnum = (aref seg-acc k)
+                      for m of-type fixnum = (logand initial acc)
+                      when (plusp m)
+                        do (let ((e (if (= m prev-m)
+                                        prev-e
+                                        (let ((ne (lookup-entry (step-bits m))))
+                                          (setf prev-m m prev-e ne)
+                                          ne)))
+                                 (s (aref seg-start k))
+                                 (end (aref seg-end k)))
+                             (declare (type (unsigned-byte 16) e) (type fixnum s end))
+                             (if (= end (the fixnum (1+ s)))
+                                 (setf (aref scratch s) e)
+                                 (loop for c of-type fixnum from s below end
+                                       do (setf (aref scratch c) e))))))
+              ;; Rows 1..count-1: start from row 0 template and patch only intervals accepted by EXTRA.
+              (loop for id of-type fixnum from 1
+                    while (< id count)
+                    do (let* ((active (aref states id))
+                              (extra (logandc2 active initial))
+                              (row-off (the fixnum (* id 129)))
+                              (prev-m -1)
+                              (prev-e 0))
+                         (declare (type fixnum active extra row-off prev-m)
+                                  (type (unsigned-byte 16) prev-e))
+                         (replace scratch scratch
+                                  :start1 row-off :end1 (the fixnum (+ row-off 129))
+                                  :start2 0 :end2 129)
+                         (loop for k of-type fixnum from 0 below n-segs
+                               for acc of-type fixnum = (aref seg-acc k)
+                               when (plusp (logand extra acc))
+                                 do (let* ((m (logand active acc))
+                                           (e (if (= m prev-m)
+                                                  prev-e
+                                                  (let ((ne (lookup-entry (step-bits m))))
+                                                    (setf prev-m m prev-e ne)
+                                                    ne)))
+                                           (s (the fixnum (+ row-off (aref seg-start k))))
+                                           (end (the fixnum (+ row-off (aref seg-end k)))))
+                                      (declare (type fixnum m s end) (type (unsigned-byte 16) e))
+                                      (if (= end (the fixnum (1+ s)))
+                                          (setf (aref scratch s) e)
+                                          (loop for c of-type fixnum from s below end
+                                                do (setf (aref scratch c) e)))))
+                         (when (plusp (logand extra non-ascii-mask))
+                           (setf (aref scratch (the fixnum (+ row-off 128)))
+                                 (lookup-entry (step-bits (logand active non-ascii-mask))))))))
+            (let* ((total (the fixnum (* count 129)))
+                   (table (make-array total :element-type '(unsigned-byte 16))))
+              (replace table scratch :end2 total)
+              (return-from are-build-small-dfa (cons 129 table)))))))
+    ;; General path: pattern distinguishes some codes >= 128.
+    (let ((boundaries (make-array 2048 :element-type 'bit :initial-element 0)))
+      (setf (sbit boundaries 0) 1
+            (sbit boundaries 128) 1)
+      (flet ((record (low high)
+               (when (>= high 128)
+                 (setf (sbit boundaries (max low 128)) 1
+                       (sbit boundaries (1+ high)) 1))))
+        (loop for index of-type fixnum from 1 below num-atoms
+              for atom of-type (unsigned-byte 32) = (aref atoms index)
+              do (cond ((= atom +are-nfa-class+)
+                        (loop for range across (the simple-vector (cadr (svref classes index)))
+                              do (record (car range) (cdr range))))
+                       ((< atom char-code-limit)
+                        (record atom atom))
+                       ((logbitp 29 atom)
+                        (record 128 159)))))
+      (loop for code of-type fixnum from 1 below 128
+            unless (= (aref ascii-accept code) (aref ascii-accept (1- code)))
+              do (setf (sbit boundaries code) 1))
+      (let* ((columns (max 256 (+ maximum 2)))
+             (edges (loop for code of-type fixnum below columns
+                          when (= 1 (sbit boundaries code))
+                            collect code into edges
+                          finally (return (nconc edges (list columns)))))
+             (limit 32)
+             (states (make-array limit :element-type 'fixnum))
+             (rows (make-array limit))
+             (count 1))
+        (declare (type fixnum columns limit count))
+        (when (> (* (1- (count-if (lambda (edge) (>= (the fixnum edge) 128)) edges))
+                    (+ num-atoms class-ranges))
+                 +are-compile-work-limit+)
+          (return-from are-build-small-dfa nil))
+        (setf (aref states 0) initial)
+        (loop for id of-type fixnum from 0
+              for active of-type fixnum = (if (< id count) (aref states id) (loop-finish))
+              for row = (make-array columns :element-type '(unsigned-byte 16))
+              do (setf (svref rows id) row)
+                 (loop for (code end) on edges
+                       while end
+                       do (let* ((code (the fixnum code))
+                                 (end (the fixnum end))
+                                 (following (if (< code 128)
+                                                (are-nfa-step-ascii active code next ascii-accept)
+                                                (are-nfa-step active code atoms next classes fold)))
+                                 (state (logior following initial))
+                                 (entry
+                                   (if (logbitp 0 following)
+                                       #xffff
+                                       (let ((index (loop for k of-type fixnum from 0 below count
+                                                          when (= (aref states k) state)
+                                                            return k)))
+                                         (unless index
+                                           (when (= count limit) (return-from are-build-small-dfa nil))
+                                           (setf index count (aref states count) state)
+                                           (incf count))
+                                         (the (unsigned-byte 16) (* index columns))))))
+                            (declare (type (unsigned-byte 16) entry))
+                            (loop for i of-type fixnum from code below end
+                                  do (setf (aref row i) entry)))))
+        (let ((table (make-array (* count columns) :element-type '(unsigned-byte 16))))
+          (dotimes (id count)
+            (replace table (the (simple-array (unsigned-byte 16) (*)) (svref rows id))
+                     :start1 (* id columns)))
+          (cons columns table))))))
 
 (defun are-build-start-dfa (initial atoms next classes ascii-accept fold)
   "Build a tiny anchored-start DFA (256 columns: 0..127 ASCII + 128..255 non-ASCII, max 16 states)
 with pre-shifted row offsets (state * 256) for leftmost-longest span finding on small
 assertion-free greedy NFAs."
+  (declare (type (integer 0 #.most-positive-fixnum) initial)
+           (type (simple-array (unsigned-byte 32) (*)) atoms)
+           (type (simple-array fixnum (*)) next)
+           (type simple-vector classes)
+           (type (simple-array fixnum (128)) ascii-accept)
+           (optimize (speed 3)))
   ;; Only handle patterns where all codes >= 128 behave identically.
-  (loop for i from 1 below (length atoms)
-        for atom = (aref atoms i)
-        do (cond
-             ((= atom +are-nfa-class+)
-              (loop for range across (second (svref classes i))
-                    when (>= (cdr range) 128)
-                      do (return-from are-build-start-dfa nil)))
-             ((and (< atom char-code-limit) (>= atom 128))
-              (return-from are-build-start-dfa nil))))
-  (let* ((max-states 16)
-         (states (make-array max-states :element-type 'fixnum :initial-element 0))
-         (trans (make-array (* max-states 256) :element-type '(unsigned-byte 16) :initial-element 0))
-         (accept-bits 0)
-         (count 2))
-    (setf (aref states 1) initial)
-    (loop for s from 1
-          while (< s count)
-          for mask = (aref states s)
-          for row-off = (ash s 8)
-          do (when (logbitp 0 mask) (setf accept-bits (logior accept-bits (ash 1 s))))
-             (let ((non-ascii-target 0))
-               (let ((active (logand mask (lognot 1)))
-                     (out 0))
-                 (loop while (plusp active)
-                       for bit = (logand active (- active))
-                       for idx = (1- (integer-length bit))
-                       for atom = (aref atoms idx)
-                       do (when (if (= atom +are-nfa-class+)
-                                    (are-nfa-class-p (svref classes idx) 128 fold)
-                                    (are-fixed-atom-p atom 128))
-                            (setf out (logior out (aref next idx))))
-                          (setf active (logxor active bit)))
-                 (when (plusp out)
-                   (let ((target (position out states :start 1 :end count)))
-                     (unless target
-                       (when (>= count max-states)
-                         (return-from are-build-start-dfa nil))
-                       (setf target count
-                             (aref states count) out)
-                       (incf count))
-                     (setf non-ascii-target (ash target 8)))))
-               (dotimes (col 128)
-                 (let* ((fcode (if (and fold (<= 65 col 90)) (+ col 32) col))
-                        (active (logand mask (aref ascii-accept fcode)))
-                        (out 0))
-                   (loop while (plusp active)
-                         for bit = (logand active (- active))
-                         for idx = (1- (integer-length bit))
-                         do (setf out (logior out (aref next idx))
-                                  active (logxor active bit)))
-                   (when (plusp out)
-                     (let ((target (position out states :start 1 :end count)))
-                       (unless target
-                         (when (>= count max-states)
-                           (return-from are-build-start-dfa nil))
-                         (setf target count
-                               (aref states count) out)
-                         (incf count))
-                       (setf (aref trans (+ row-off col)) (ash target 8))))))
-               (loop for col from 128 below 256
-                     do (setf (aref trans (+ row-off col)) non-ascii-target))))
-    ;; Store shifted accept-bits: bit s is set iff state s (offset s*256) accepts.
-    (cons (subseq trans 0 (ash count 8)) accept-bits)))
+  (let ((num-atoms (length atoms))
+        (non-ascii-mask 0))
+    (declare (type fixnum num-atoms)
+             (type (integer 0 #.most-positive-fixnum) non-ascii-mask))
+    (loop for i of-type fixnum from 1 below num-atoms
+          for atom of-type (unsigned-byte 32) = (aref atoms i)
+          do (cond
+               ((= atom +are-nfa-class+)
+                (let ((class (svref classes i)))
+                  (loop for range across (the simple-vector (cadr class))
+                        when (>= (the (unsigned-byte 32) (cdr range)) 128)
+                          do (return-from are-build-start-dfa nil))
+                  (when (car class)
+                    (setf non-ascii-mask (logior non-ascii-mask (ash 1 i))))))
+               ((and (< atom char-code-limit) (>= atom 128))
+                (return-from are-build-start-dfa nil))
+               ((logbitp 29 atom)
+                (return-from are-build-start-dfa nil))
+               ((>= atom 128)
+                (when (are-fixed-atom-p atom 128)
+                  (setf non-ascii-mask (logior non-ascii-mask (ash 1 i)))))))
+    (let ((states (make-array 16 :element-type 'fixnum :initial-element 0))
+          (trans (make-array 4096 :element-type '(unsigned-byte 16) :initial-element 0))
+          (accept-bits 0)
+          (count 2))
+      (declare (dynamic-extent states trans)
+               (type (simple-array fixnum (16)) states)
+               (type (simple-array (unsigned-byte 16) (4096)) trans)
+               (type fixnum accept-bits count))
+      (setf (aref states 1) initial)
+      (flet ((step-bits (matched)
+               (declare (type (integer 0 #.most-positive-fixnum) matched))
+               (let ((out 0))
+                 (declare (type (integer 0 #.most-positive-fixnum) out))
+                 (loop while (plusp matched)
+                       for idx of-type fixnum = (are-nfa-low-index matched)
+                       do (setf out (logior out (aref next idx))
+                                matched (logand matched (1- matched))))
+                 out))
+             (intern-state (out)
+               (declare (type (integer 0 #.most-positive-fixnum) out))
+               (let ((target (loop for k of-type fixnum from 1 below count
+                                   when (= (aref states k) out)
+                                     return k)))
+                 (unless target
+                   (when (>= count 16)
+                     (return-from are-build-start-dfa nil))
+                   (setf target count
+                         (aref states count) out)
+                   (incf count))
+                 (the (unsigned-byte 16) (ash target 8)))))
+        (declare (inline step-bits intern-state))
+        (loop for s of-type fixnum from 1
+              while (< s count)
+              for mask of-type fixnum = (aref states s)
+              for row-off of-type fixnum = (ash s 8)
+              do (when (logbitp 0 mask)
+                   (setf accept-bits (logior accept-bits (ash 1 s))))
+                 (let* ((na-matched (logand mask non-ascii-mask))
+                        (na-out (if (plusp na-matched) (step-bits na-matched) 0))
+                        (non-ascii-target (if (plusp na-out) (intern-state na-out) 0))
+                        (prev-m -1)
+                        (prev-t 0))
+                   (declare (type fixnum na-matched na-out prev-m)
+                            (type (unsigned-byte 16) non-ascii-target prev-t))
+                   (dotimes (col 128)
+                     (let* ((fcode (if (and fold (<= 65 col 90)) (the fixnum (+ col 32)) col))
+                            (active (logand mask (aref ascii-accept fcode))))
+                       (declare (type fixnum fcode active))
+                       (when (plusp active)
+                         (if (= active prev-m)
+                             (setf (aref trans (the fixnum (+ row-off col))) prev-t)
+                             (let* ((out (step-bits active))
+                                    (target (if (plusp out) (intern-state out) 0)))
+                               (declare (type fixnum out) (type (unsigned-byte 16) target))
+                               (setf prev-m active prev-t target
+                                     (aref trans (the fixnum (+ row-off col))) target))))))
+                   (when (plusp non-ascii-target)
+                     (loop for col of-type fixnum from (the fixnum (+ row-off 128))
+                             below (the fixnum (+ row-off 256))
+                           do (setf (aref trans col) non-ascii-target))))))
+      (let* ((total (the fixnum (ash count 8)))
+             (out (make-array total :element-type '(unsigned-byte 16))))
+        (replace out trans :end2 total)
+        ;; Store shifted accept-bits: bit s is set iff state s (offset s*256) accepts.
+        (cons out accept-bits)))))
 
 (defun are-start-dfa-find (start-dfa text subject-start subject-end)
   "Find leftmost-longest match in TEXT[SUBJECT-START, SUBJECT-END) using START-DFA."
@@ -1694,8 +2109,8 @@ assertion-free greedy NFAs."
                                         (setf best-end (the fixnum (1+ p)))))
                              (when (>= best-end 0)
                                (return-from are-start-dfa-find (values start best-end)))))))
-      (etypecase text
-        (simple-base-string (run t))
+      (%string-layout-case text
+        (simple-base-string (run #.(not (subtypep 'character 'base-char))))
         ((simple-array character (*)) (run nil)))))
   nil)
 
@@ -1726,32 +2141,42 @@ assertion-free greedy NFAs."
       (coerce (nreverse acc) '(simple-array (unsigned-byte 32) (*))))))
 
 (defun are-compile-start-probe (tree fold)
-  ;; After BOS, the initial class run cannot consume either possible next
-  ;; literal.  The first character outside that class must therefore begin
-  ;; one of those literal prefixes on any match.  Other shapes cannot use this probe.
-  (when (and (not fold) (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos))
-    (destructuring-bind (&optional run next following &rest tail) (cddr tree)
-      (when (and (consp run) (eq (first run) :repeat) (eql (third run) 0) (null (fourth run)))
-        (let ((class (second run)))
-          (when (and (consp class) (eq (first class) :class) (null (second class))
-                     (every (lambda (range) (< (cdr range) (integer-length most-positive-fixnum)))
-                            (third class)))
-            (let* ((optional (and (consp next) (eq (first next) :repeat)
-                                  (eql (third next) 0) (eql (fourth next) 1)))
-                   (first-node (if optional (second next) next))
-                   (other-node (if optional (cons :sequence (cons following tail)) first-node))
-                   (first-codes (are-leading-exact-codes first-node 4))
-                   (other-codes (if optional (are-leading-exact-codes other-node 4) first-codes))
-                   (mask (loop with bits = 0
-                               for (lo . hi) across (third class)
-                               do (setf bits (logior bits (- (ash 1 (1+ hi)) (ash 1 lo))))
-                               finally (return bits))))
-              (when (and first-codes other-codes
-                         (not (logbitp (aref first-codes 0) mask))
-                         (not (logbitp (aref other-codes 0) mask)))
-                (vector mask
-                        (aref first-codes 0) (aref other-codes 0)
-                        first-codes other-codes)))))))))
+  "Compile a prefix probe for an anchored pattern with optional leading class run."
+  ;; After BOS, either an optional class* run precedes a mandatory literal prefix
+  ;; (whose first character is outside that class), or a mandatory literal prefix
+  ;; begins directly at BOS (mask = 0). Supports optional ASCII case folding.
+  (when (and (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos))
+    (let ((items (cddr tree)))
+      (flet ((build-probe (mask head rest-nodes)
+               (let* ((optional (and (consp head) (eq (first head) :repeat)
+                                     (eql (third head) 0) (eql (fourth head) 1)))
+                      (first-node (if optional (second head) head))
+                      (other-node (if optional (cons :sequence rest-nodes) (cons :sequence (cons head rest-nodes))))
+                      (first-codes (are-leading-exact-codes (if optional first-node other-node) 4))
+                      (other-codes (if optional (are-leading-exact-codes other-node 4) first-codes)))
+                 (when (and first-codes other-codes
+                            (or (zerop mask)
+                                (and (not (and (< (aref first-codes 0) (integer-length most-positive-fixnum))
+                                               (logbitp (aref first-codes 0) mask)))
+                                     (not (and (< (aref other-codes 0) (integer-length most-positive-fixnum))
+                                               (logbitp (aref other-codes 0) mask))))))
+                   (vector mask
+                           (aref first-codes 0) (aref other-codes 0)
+                           first-codes other-codes (and fold t))))))
+        (destructuring-bind (&optional run next &rest tail) items
+          (or (when (and (consp run) (eq (first run) :repeat) (eql (third run) 0) (null (fourth run)))
+                (let ((class (second run)))
+                  (when (and (consp class) (eq (first class) :class) (null (second class))
+                             (every (lambda (range)
+                                      (< (cdr range) (if fold 65 (integer-length most-positive-fixnum))))
+                                    (third class)))
+                    (let ((mask (loop with bits = 0
+                                      for (lo . hi) across (third class)
+                                      do (setf bits (logior bits (- (ash 1 (1+ hi)) (ash 1 lo))))
+                                      finally (return bits))))
+                      (build-probe mask next tail)))))
+              (when run
+                (build-probe 0 run (if next (cons next tail) nil)))))))))
 
 (defun are-start-probe-p (probe text start end)
   ;; A true result is only a possible match; the matcher still checks it.
@@ -1761,26 +2186,62 @@ assertion-free greedy NFAs."
   (let ((mask (the fixnum (svref probe 0)))
         (first (the (unsigned-byte 32) (svref probe 1)))
         (other (the (unsigned-byte 32) (svref probe 2)))
-        (first-codes (the (simple-array (unsigned-byte 32) (*)) (svref probe 3)))
-        (other-codes (the (simple-array (unsigned-byte 32) (*)) (svref probe 4))))
-    (declare (ignorable mask first other first-codes other-codes))
-    (macrolet ((prefix-ok (codes i)
-                 `(let ((n (length ,codes)))
+        (fold (svref probe 5)))
+    (declare (ignorable mask first other fold))
+    (macrolet ((fold-code (c)
+                 `(if (and fold (<= 65 ,c 90)) (the (unsigned-byte 32) (+ ,c 32)) ,c))
+               (prefix-ok (slot i)
+                 `(let* ((codes (the (simple-array (unsigned-byte 32) (*)) (svref probe ,slot)))
+                         (n (length codes)))
                     (declare (type fixnum n))
                     (and (<= (the fixnum (+ ,i n)) end)
                          (loop for k of-type fixnum from 1 below n
-                               always (= (char-code (char text (the fixnum (+ ,i k))))
-                                         (aref ,codes k))))))
-               (probe-loop ()
-                 `(loop for i of-type fixnum from start below end
-                        for code of-type (unsigned-byte 32) = (char-code (char text i))
-                        unless (and (< code (integer-length most-positive-fixnum))
-                                    (logbitp code mask))
-                          return (or (and (= code first) (prefix-ok first-codes i))
-                                     (and (= code other) (prefix-ok other-codes i))))))
-      (etypecase text
-        (simple-base-string (probe-loop))
-        ((simple-array character (*)) (probe-loop))))))
+                               for c of-type (unsigned-byte 32) = (char-code (char text (the fixnum (+ ,i k))))
+                               always (= (fold-code c) (aref codes k))))))
+               (check-at (pos raw-code)
+                 `(let ((code (fold-code ,raw-code)))
+                    (declare (type (unsigned-byte 32) code))
+                    (or (and (= code first) (prefix-ok 3 ,pos))
+                        (and (= code other) (prefix-ok 4 ,pos)))))
+               (probe-loop (from)
+                 `(if (zerop mask)
+                      (and (< ,from end)
+                           (check-at ,from (char-code (char text ,from))))
+                      (loop for i of-type fixnum from ,from below end
+                            for raw of-type (unsigned-byte 32) = (char-code (char text i))
+                            unless (and (< raw (integer-length most-positive-fixnum))
+                                        (logbitp raw mask))
+                              return (check-at i raw)))))
+      (%string-layout-case text
+        (simple-base-string
+         (if (zerop mask)
+             (and (< start end)
+                  (check-at start (char-code (char text start))))
+             (let ((i start))
+               (declare (type fixnum i))
+               #+(and sbcl little-endian 64-bit)
+               (when (and (logbitp 32 mask) (<= (the fixnum (+ i 8)) end))
+                 (sb-sys:with-pinned-objects (text)
+                   (let ((data (sb-sys:vector-sap text))
+                         (limit (the fixnum (- end 8))))
+                     (declare (type fixnum limit))
+                     (loop while (<= i limit)
+                           for word of-type (unsigned-byte 64) = (sb-sys:sap-ref-64 data i)
+                           for diff of-type (unsigned-byte 64) = (logxor word #x2020202020202020)
+                           when (plusp diff)
+                             do (let* ((lane (ash (are-mask-ctz64 diff) -3))
+                                       (pos (the fixnum (+ i lane)))
+                                       (raw (ldb (byte 8 (ash lane 3)) word)))
+                                  (declare (type fixnum lane pos) (type (unsigned-byte 8) raw))
+                                  (if (and (< raw (integer-length most-positive-fixnum))
+                                           (logbitp raw mask))
+                                      (setf i (the fixnum (1+ pos)))
+                                      (return-from are-start-probe-p (check-at pos raw))))
+                                (return)
+                           do (incf i 8)))))
+               (probe-loop i))))
+        ((simple-array character (*))
+         (probe-loop start))))))
 
 (defun are-tree-edge-ascii-mask (node from-end-p)
   "Return (VALUES LO HI ALL-ASCII-P) for the first (or last, if FROM-END-P) character of NODE.
@@ -1869,27 +2330,118 @@ possible edge character is strictly ASCII (< 128)."
                   (multiple-value-bind (next-lo next-hi next-ok)
                       (when (plusp min-suffix)
                         (are-tree-edge-ascii-mask suffix nil))
-                    (make-are-required-byte
-                     :code code :broadcast broadcast
-                     :min-prefix min-prefix
-                     :max-prefix (and (typep max-prefix 'fixnum) max-prefix)
-                     :min-suffix min-suffix
-                     :prev-lo (if prev-ok prev-lo 0) :prev-hi (if prev-ok prev-hi 0)
-                     :next-lo (if next-ok next-lo 0) :next-hi (if next-ok next-hi 0)))))))))))
+                    (let* ((plo (if prev-ok prev-lo 0))
+                           (phi (if prev-ok prev-hi 0))
+                           (nlo (if next-ok next-lo 0))
+                           (nhi (if next-ok next-hi 0))
+                           (pcount (+ (logcount plo) (logcount phi)))
+                           (ncount (+ (logcount nlo) (logcount nhi)))
+                           (p0 0) (p1 0) (rlo 0) (rhi 0)
+                           (pair-range-p nil))
+                      (when (and (plusp min-prefix) (plusp min-suffix)
+                                 (<= 1 pcount 2) (plusp ncount))
+                        (let ((found 0))
+                          (loop for bit below 128
+                                when (if (< bit 64) (logbitp bit plo) (logbitp (- bit 64) phi))
+                                  do (if (zerop found)
+                                         (setf p0 bit p1 bit found 1)
+                                         (setf p1 bit found 2))))
+                        (let ((lo-bit nil) (hi-bit nil))
+                          (loop for bit below 128
+                                when (if (< bit 64) (logbitp bit nlo) (logbitp (- bit 64) nhi))
+                                  do (unless lo-bit (setf lo-bit bit))
+                                     (setf hi-bit bit))
+                          (when (and lo-bit (= ncount (1+ (- hi-bit lo-bit))))
+                            (setf rlo lo-bit rhi hi-bit pair-range-p t))))
+                      (make-are-required-byte
+                       :code code :broadcast broadcast
+                       :min-prefix min-prefix
+                       :max-prefix (and (typep max-prefix 'fixnum) max-prefix)
+                       :min-suffix min-suffix
+                       :prev-lo plo :prev-hi phi
+                       :next-lo nlo :next-hi nhi
+                       :pair-range-p pair-range-p
+                       :prev0 p0 :prev1 p1
+                       :next-low rlo :next-high rhi)))))))))))
+
+(defun are-nfa-build-steps (node &optional fold)
+  "Return the exact number of build steps ARE-BUILD-NFA takes on NODE,
+capping at (1+ +ARE-COMPILE-WORK-LIMIT+)."
+  (let ((limit (1+ +are-compile-work-limit+)))
+    (labels ((steps (n)
+               (cond
+                 ((or (integerp n) (keywordp n)) 1)
+                 (t
+                  (ecase (first n)
+                    ((:lookaround :class) 1)
+                    (:capture (min limit (1+ (steps (second n)))))
+                    (:sequence
+                     (let ((total 1))
+                       (dolist (child (rest n) total)
+                         (incf total (steps child))
+                         (when (>= total limit) (return limit)))))
+                    (:alternate
+                     (if (are-nfa-character-alternation (rest n) fold)
+                         1
+                         (let ((total 1))
+                           (dolist (branch (rest n) total)
+                             (incf total (steps branch))
+                             (when (>= total limit) (return limit))))))
+                    (:repeat
+                     (destructuring-bind (body minimum maximum preference) (rest n)
+                       (declare (ignore preference))
+                       (let ((reps (or maximum (1+ minimum))))
+                         (if (zerop reps)
+                             1
+                             (let ((body-steps (steps body)))
+                               (if (>= body-steps (ceiling (1- limit) reps))
+                                   limit
+                                   (min limit (1+ (* reps body-steps))))))))))))))
+      (steps node))))
 
 (defun are-build-nfa (tree fold &optional capture-p lookarounds wide-p (anchor-p t) literal-run)
-  (let ((states (make-array +are-nfa-states+))
+  (declare (optimize (speed 3)))
+  (let ((s-code (make-array +are-nfa-states+ :element-type '(unsigned-byte 32)))
+        (s-next (make-array +are-nfa-states+))
+        (s-data (make-array +are-nfa-states+))
+        (wide-states nil)
         (count 1)
         (remaining-build-steps +are-compile-work-limit+))
-    (labels ((emit (code next &optional data)
-               (when (= count (length states))
-                 (unless wide-p (return-from are-build-nfa nil))
-                 (let ((larger (make-array (* 2 count))))
-                   (replace larger states)
-                   (setf states larger)))
-               (prog1 count
-                 (setf (aref states count) (list code next data))
-                 (incf count)))
+    (declare (dynamic-extent s-code s-next s-data)
+             (type (simple-array (unsigned-byte 32) (#.+are-nfa-states+)) s-code)
+             (type (simple-array t (#.+are-nfa-states+)) s-next s-data)
+             (type fixnum count remaining-build-steps))
+    (labels ((materialize-wide (size)
+               (declare (type fixnum size))
+               (let ((vec (make-array size)))
+                 (loop for i of-type fixnum from 1 below count
+                       do (setf (svref vec i) (list (aref s-code i) (svref s-next i) (svref s-data i))))
+                 vec))
+             (emit (code next &optional data)
+               (declare (type (unsigned-byte 32) code))
+               (cond
+                 (wide-states
+                  (let ((ws (the simple-vector wide-states)))
+                    (when (= count (length ws))
+                      (let ((larger (make-array (the fixnum (* 2 count)))))
+                        (replace larger ws)
+                        (setf wide-states larger ws larger)))
+                    (prog1 count
+                      (setf (svref ws count) (list code next data))
+                      (incf count))))
+                 ((= count +are-nfa-states+)
+                  (unless wide-p (return-from are-build-nfa nil))
+                  (let ((ws (materialize-wide (the fixnum (* 2 count)))))
+                    (setf wide-states ws)
+                    (prog1 count
+                      (setf (svref ws count) (list code next data))
+                      (incf count))))
+                 (t
+                  (prog1 count
+                    (setf (aref s-code count) code
+                          (svref s-next count) next
+                          (svref s-data count) data)
+                    (incf count)))))
              (build (node next)
                (when (minusp (decf remaining-build-steps))
                  (return-from are-build-nfa nil))
@@ -1922,15 +2474,17 @@ possible edge character is strictly ASCII (< 128)."
                      (destructuring-bind (body minimum maximum preference) (rest node)
                        (declare (ignore preference))
                        (if maximum
-                           (dotimes (i (- maximum minimum))
+                           (dotimes (i (the fixnum (- (the fixnum maximum) (the fixnum minimum))))
                              (setf next (make-are-nfa-split-node next (build body next))))
                            (let ((split (make-are-nfa-split-node next)))
                              (setf (are-nfa-split-node-right split) (build body split)
                                    next split)))
-                       (dotimes (i minimum next)
+                       (dotimes (i (the fixnum minimum) next)
                          (setf next (build body next)))))))))
              (closure (entry stamp)
+               (declare (type fixnum stamp))
                (let ((result 0))
+                 (declare (type (integer 0 #.most-positive-fixnum) result))
                  (labels ((visit (target)
                             (etypecase target
                               (fixnum (setf result (logior result (ash 1 target))))
@@ -1942,14 +2496,19 @@ possible edge character is strictly ASCII (< 128)."
                    (visit entry))
                  result)))
       (let ((entry (build tree 0)))
-        (when (or (> count +are-nfa-states+) (eq wide-p :force))
-          (return-from are-build-nfa (are-build-wide-nfa states count entry fold tree capture-p lookarounds)))
+        (when (or wide-states (> count +are-nfa-states+) (eq wide-p :force))
+          (return-from are-build-nfa
+            (are-build-wide-nfa (or wide-states (materialize-wide count))
+                                count entry fold tree capture-p lookarounds)))
         (let ((atoms (make-array count :element-type '(unsigned-byte 32) :initial-element 0))
               (next (make-array count :element-type 'fixnum :initial-element 0))
               (classes (make-array count :initial-element nil))
               (assertions 0))
-          (loop for index from 1 below count
-                for (code target data) = (aref states index)
+          (declare (type (integer 0 #.most-positive-fixnum) assertions))
+          (loop for index of-type fixnum from 1 below count
+                for code of-type (unsigned-byte 32) = (aref s-code index)
+                for target = (svref s-next index)
+                for data = (svref s-data index)
                 do (setf (aref atoms index) code
                          (aref next index) (closure target index))
                    (when (or (<= +are-nfa-bos+ code +are-nfa-eol+)
@@ -1957,40 +2516,54 @@ possible edge character is strictly ASCII (< 128)."
                      (setf assertions (logior assertions (ash 1 index))))
                    (when (or (= code +are-nfa-class+) (= code +are-nfa-lookaround+))
                      (setf (svref classes index) data)))
-          (multiple-value-bind (prefix suffix)
-              (if (are-nfa-first-capture tree) (are-nfa-capture-trim tree) (values 0 0))
-            (let* ((simple-span (and (typep prefix 'fixnum) (typep suffix 'fixnum)))
-                   ;; Both absolute boundaries fix the match extent; simple
-                   ;; capture offsets then fix the extracted span as well.
-                   (anchored-start (are-tree-requires-anchor-p tree :bos))
-                   (absolute-span (and simple-span anchored-start
-                                       (are-tree-requires-anchor-p tree :eos)))
-                   (delimited (when (and anchored-start (not fold)) (are-build-delimited-runs tree)))
-                   (plan (when (and capture-p (not simple-span) (not delimited))
-                           (are-compile-capture-plan tree fold))))
-              (let* ((initial (closure entry count))
-                     (leading-range (are-nfa-initial-range initial atoms classes))
-                     (ascii-accept (are-nfa-build-ascii-accept atoms classes assertions count fold)))
+          (let* ((initial (closure entry count))
+                 (opt-init (if (or (zerop assertions) lookarounds)
+                               initial
+                               (are-nfa-optimistic-initial initial next assertions)))
+                 (leading-range (if (or (not (logbitp 0 opt-init)) (zerop assertions))
+                                    (are-nfa-initial-range opt-init atoms classes)
+                                    nil))
+                 (ascii-accept (are-nfa-build-ascii-accept atoms classes assertions count fold)))
+            (unless (or anchor-p capture-p lookarounds)
+              (return-from are-build-nfa
+                (make-are-nfa :initial initial :atoms atoms :next next
+                              :ascii-accept ascii-accept
+                              :leading-range leading-range
+                              :classes classes :assertions assertions :fold fold)))
+            (multiple-value-bind (prefix suffix)
+                (if (are-nfa-first-capture tree) (are-nfa-capture-trim tree) (values 0 0))
+              (let* ((simple-span (and (typep prefix 'fixnum) (typep suffix 'fixnum)))
+                     ;; Both absolute boundaries fix the match extent; simple
+                     ;; capture offsets then fix the extracted span as well.
+                     (anchored-start (are-tree-requires-anchor-p tree :bos))
+                     (absolute-span (and simple-span anchored-start
+                                         (are-tree-requires-anchor-p tree :eos)))
+                     (delimited (when (and anchored-start (not fold)) (are-build-delimited-runs tree)))
+                     (plan (when (and capture-p (not simple-span) (not delimited))
+                             (are-compile-capture-plan tree fold)))
+                     (can-prefilter (and (not anchored-start) (not (logbitp 0 opt-init)))))
                 (multiple-value-bind (leading second)
-                    (unless (or anchored-start leading-range)
-                      (are-nfa-leading-literal initial atoms classes fold))
-                  (let* ((leading-bytes (unless (or anchored-start leading-range leading)
-                                          (are-compute-leading-bytes initial atoms classes fold)))
-                         (literal-anchor (when (and anchor-p (zerop assertions) (not lookarounds)
-                                                    (not anchored-start) (not (logbitp 0 initial)))
+                    (when (and can-prefilter (not leading-range))
+                      (are-nfa-leading-literal opt-init atoms classes fold))
+                  (let* ((leading-bytes (when (and can-prefilter (not leading-range) (not leading))
+                                          (are-compute-leading-bytes opt-init atoms classes fold)))
+                         (literal-anchor (when (and anchor-p (not lookarounds) can-prefilter)
                                            (are-tree-literal-anchor tree fold)))
                          (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
                                                  (not anchored-start) (not (logbitp 0 initial)))
                                         (are-tree-alt-triples tree fold)))
                          (req-lit (or (are-tree-required-literal tree)
                                       (unless fold (are-tree-common-alternate-tail tree))))
+                         (req-prefix (when (and anchor-p (not lookarounds) can-prefilter)
+                                       (are-tree-leading-literal-prefix tree)))
                          (dfa (when (and anchor-p wide-p (not capture-p)
                                          (zerop assertions) (not (logbitp 0 initial)))
                                 (are-build-small-dfa initial atoms next classes ascii-accept fold)))
-                         (teddy2 (when (and anchor-p (zerop assertions) (not lookarounds)
-                                            (not anchored-start) (not (logbitp 0 initial))
-                                            (or dfa (and (not leading) (not leading-range) (not alt-triples))))
-                                   (are-tree-teddy2 tree fold dfa))))
+                         (teddy2 (when (and anchor-p (not lookarounds) can-prefilter
+                                            (or dfa (plusp assertions)
+                                                (and (not leading) (not leading-range) (not alt-triples))))
+                                   (are-tree-teddy2 (if (zerop assertions) tree (are-tree-strip-assertions tree))
+                                                    fold (or dfa (plusp assertions))))))
                     (make-are-nfa :initial initial :atoms atoms :next next
                                   :ascii-accept ascii-accept
                                   :leading-range leading-range
@@ -2000,6 +2573,7 @@ possible edge character is strictly ASCII (< 128)."
                                   :leading-other-uppercase (are-leading-uppercase second fold)
                                   :leading-bytes leading-bytes
                                   :required-literal req-lit
+                                  :required-prefix req-prefix
                                   :required-byte (when dfa
                                                    (are-tree-required-char-bounds tree req-lit fold))
                                   :min-width (if dfa (are-nfa-minimum-width tree) 0)
@@ -2010,7 +2584,7 @@ possible edge character is strictly ASCII (< 128)."
                                   :start-probe (when anchored-start
                                                  (are-compile-start-probe tree fold))
                                   :dfa dfa
-                                  :start-dfa (when (and (zerop assertions) (not lookarounds)
+                                  :start-dfa (when (and anchor-p (zerop assertions) (not lookarounds)
                                                         (not (logbitp 0 initial))
                                                         (not (eq (are-nfa-preference tree) :shorter))
                                                         (<= (length atoms) 12)
@@ -2031,11 +2605,6 @@ possible edge character is strictly ASCII (< 128)."
                                   :span-prefix (if simple-span prefix 0)
                                   :span-suffix (if simple-span suffix 0)
                                   :shorter-p (eq (are-nfa-preference tree) :shorter))))))))))))
-
-(declaim (inline are-nfa-low-index))
-(defun are-nfa-low-index (bits)
-  (declare (type (integer 1 #.most-positive-fixnum) bits))
-  (1- (integer-length (logand bits (- bits)))))
 
 (declaim (inline are-nfa-anchor-p))
 (defun are-nfa-anchor-p (atom text position &optional (begin 0) (end (length text)))
@@ -2084,8 +2653,7 @@ possible edge character is strictly ASCII (< 128)."
   (let ((pending (logand active assertions))
         (seen 0))
     (declare (type (integer 0 #.most-positive-fixnum) pending seen))
-    (loop while (plusp pending)
-          for index = (are-nfa-low-index pending)
+    (loop for index = (if (plusp pending) (are-nfa-low-index pending) (loop-finish))
           do (setf seen (logior seen (ash 1 index)))
              (when (are-nfa-assertion-p (aref atoms index) (svref classes index) text position)
                (setf active (logior active (aref next index))))
@@ -2176,8 +2744,7 @@ With FIRST-END, stop at the first acceptance and return the visited position cou
                (let ((following-tail 0))
                  (declare (type fixnum following-tail))
                  (loop for cursor of-type fixnum from 0
-                       while (< cursor tail)
-                       for id = (aref scratch (+ front cursor))
+                       for id = (if (< cursor tail) (aref scratch (+ front cursor)) (loop-finish))
                        for target = (aref next id)
                        for branch = (aref other id)
                        for atom = (aref atoms id)
@@ -2224,7 +2791,7 @@ Non-default bounds require a program without lookaround or capture dissection.
 SCAN-BEGIN and SCAN-END restrict the NFA scan window while preserving TRUE
 subject bounds [BEGIN, END) for assertions."
   (declare (type are-wide-nfa program) (type simple-string text)
-           (type (simple-array (unsigned-byte #.sb-vm:n-word-bits) (*)) span)
+           (type (simple-array span-word (*)) span)
            (type fixnum begin end scan-begin scan-end)
            (type (or null function) poll)
            (type (or null (simple-array fixnum (*))) workspace)
@@ -2408,8 +2975,7 @@ subject bounds [BEGIN, END) for assertions."
                                        (incf depth))))
                               (declare (inline push-state))
                               (push-state seed)
-                              (loop while (plusp depth)
-                                    for id = (aref scratch (+ stack (decf depth)))
+                              (loop for id = (if (plusp depth) (aref scratch (+ stack (decf depth))) (loop-finish))
                                     for target = (aref next id)
                                     for branch = (aref other id)
                                     for atom = (aref atoms id)
@@ -2463,22 +3029,6 @@ subject bounds [BEGIN, END) for assertions."
                       (aref span 1) (- best-end (are-wide-nfa-span-suffix program)))
                 t)))))))
 
-(defun are-nfa-step-ascii (active code next ascii-accept)
-  "Collect the destinations of every active state matching ASCII CODE."
-  (declare (type (integer 0 #.most-positive-fixnum) active)
-           (type (integer 0 127) code)
-           (type (simple-array fixnum (*)) next)
-           (type (simple-array fixnum (128)) ascii-accept)
-           (optimize (speed 3)))
-  (let ((matched (logand active (aref ascii-accept code)))
-        (following 0))
-    (declare (type (integer 0 #.most-positive-fixnum) matched following))
-    (loop while (plusp matched)
-          for index = (are-nfa-low-index matched)
-          do (setf following (logior following (aref next index))
-                   matched (logand matched (1- matched))))
-    following))
-
 (defun are-nfa-step (active code atoms next classes fold)
   "Collect the destinations of every active state matching CODE."
   (declare (type (integer 0 #.most-positive-fixnum) active)
@@ -2489,8 +3039,7 @@ subject bounds [BEGIN, END) for assertions."
            (optimize (speed 3)))
   (let ((following 0))
     (declare (type (integer 0 #.most-positive-fixnum) following))
-    (loop while (plusp active)
-          for index = (are-nfa-low-index active)
+    (loop for index = (if (plusp active) (are-nfa-low-index active) (loop-finish))
           for atom = (aref atoms index)
           do (when (if (= atom +are-nfa-class+)
                        (are-nfa-class-p (svref classes index) code fold)
@@ -2516,8 +3065,7 @@ subject bounds [BEGIN, END) for assertions."
                      ((and classes (null second)) (setf second code))
                      (t (return-from are-nfa-leading-literal nil)))))
         (loop for bits = initial then (logand bits (1- bits))
-              while (plusp bits)
-              for index = (are-nfa-low-index bits)
+              for index = (if (plusp bits) (are-nfa-low-index bits) (loop-finish))
               for code = (aref atoms index)
               do (cond ((and classes (= code +are-nfa-class+))
                         (destructuring-bind (negation ranges) (svref classes index)
@@ -2591,6 +3139,7 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
          (suffix (are-literal-anchor-suffix anchor))
          (length (length text))
          (pre-range (when (and (not fold) (= lit-len 1) rev-prefix
+                               (zerop (are-nfa-assertions rev-prefix))
                                (not (logbitp 0 (are-nfa-initial rev-prefix))))
                       (let ((r (are-nfa-leading-range rev-prefix)))
                         (when (and r (<= 0 (the fixnum (car r)) (the fixnum (cdr r)) 127)
@@ -2609,10 +3158,14 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
                    (next (are-nfa-next program))
                    (classes (are-nfa-classes program))
                    (ascii-accept (are-nfa-ascii-accept program))
+                   (assertions (are-nfa-assertions program))
                    (steps 0))
-               (declare (type (integer 0 #.most-positive-fixnum) active)
+               (declare (type (integer 0 #.most-positive-fixnum) active assertions)
                         (type fixnum steps))
+               (when (plusp (logand active assertions))
+                 (setf active (are-nfa-expand-assertions active assertions atoms next classes text end-pos)))
                (when (logbitp 0 active) (return-from verify-backward :match))
+               (when (zerop active) (return-from verify-backward :miss))
                (loop for i of-type fixnum from (1- end-pos) downto 0
                      do (when (or (>= steps 64) (minusp (decf total-budget)))
                           (return :budget))
@@ -2625,6 +3178,8 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
                                     (are-nfa-step active
                                                   (char-code (if fold (are-fold-c ch) ch))
                                                   atoms next classes fold))))
+                        (when (plusp (logand active assertions))
+                          (setf active (are-nfa-expand-assertions active assertions atoms next classes text i)))
                         (when (logbitp 0 active) (return :match))
                         (when (zerop active) (return :miss))
                      finally (return :miss))))
@@ -2635,10 +3190,14 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
                    (next (are-nfa-next program))
                    (classes (are-nfa-classes program))
                    (ascii-accept (are-nfa-ascii-accept program))
+                   (assertions (are-nfa-assertions program))
                    (steps 0))
-               (declare (type (integer 0 #.most-positive-fixnum) active)
+               (declare (type (integer 0 #.most-positive-fixnum) active assertions)
                         (type fixnum steps))
+               (when (plusp (logand active assertions))
+                 (setf active (are-nfa-expand-assertions active assertions atoms next classes text start-pos)))
                (when (logbitp 0 active) (return-from verify-forward :match))
+               (when (zerop active) (return-from verify-forward :miss))
                (loop for i of-type fixnum from start-pos below length
                      do (when (or (>= steps 64) (minusp (decf total-budget)))
                           (return :budget))
@@ -2651,13 +3210,15 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
                                     (are-nfa-step active
                                                   (char-code (if fold (are-fold-c ch) ch))
                                                   atoms next classes fold))))
+                        (when (plusp (logand active assertions))
+                          (setf active (are-nfa-expand-assertions active assertions atoms next classes text (the fixnum (1+ i)))))
                         (when (logbitp 0 active) (return :match))
                         (when (zerop active) (return :miss))
                      finally (return :miss)))))
       (when (and poll pre-range)
         (funcall poll))
       (loop for pos of-type fixnum = (if pre-range 1 0) then (the fixnum (1+ hit))
-            while (<= (the fixnum (+ pos lit-len)) length)
+            for nil = (unless (<= (the fixnum (+ pos lit-len)) length) (loop-finish))
             for hit = (if pre-range
                           (let ((prev (are-seek-range-lit text (the fixnum (1- pos)) length
                                                           pre-low pre-high lit0-code poll)))
@@ -2699,17 +3260,20 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
          (length (length text))
          (anchored (are-nfa-anchored-start-p program))
          (seek-p (and (not anchored) (>= length 64)))
-         (req (when seek-p (are-nfa-required-literal program)))
+         (assert-seek-p (and (not anchored) (plusp assertions)))
+         (req (when (or seek-p assert-seek-p) (are-nfa-required-literal program)))
          (range (when seek-p (are-nfa-leading-range program)))
-         (leading (when seek-p (are-nfa-leading-first program)))
-         (second (when seek-p (are-nfa-leading-second program)))
-         (uppercase (when seek-p (are-nfa-leading-uppercase program)))
-         (other-uppercase (when seek-p (are-nfa-leading-other-uppercase program)))
-         (teddy2 (when (and seek-p (or *are-vector-probe-teddy2*
-                                       (and *are-swar-probe-teddy2* (typep text 'simple-base-string))))
+         (leading (when (or seek-p assert-seek-p) (are-nfa-leading-first program)))
+         (second (when (or seek-p assert-seek-p) (are-nfa-leading-second program)))
+         (uppercase (when (or seek-p assert-seek-p) (are-nfa-leading-uppercase program)))
+         (other-uppercase (when (or seek-p assert-seek-p) (are-nfa-leading-other-uppercase program)))
+         (teddy2 (when (and (or seek-p assert-seek-p)
+                            (or *are-vector-probe-teddy2*
+                                (and *are-swar-probe-teddy2* (typep text 'simple-base-string))
+                                assert-seek-p))
                    (are-nfa-teddy2 program)))
          (leading-bytes (when (and seek-p (not teddy2)) (are-nfa-leading-bytes program)))
-         (anchor (when seek-p (are-nfa-literal-anchor program)))
+         (anchor (when (or seek-p assert-seek-p) (are-nfa-literal-anchor program)))
          (alt-triples (when seek-p (are-nfa-alt-triples program)))
          (previous-code -1)
          (previous-active 0)
@@ -2725,6 +3289,18 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
     (when anchor
       (multiple-value-bind (matched handled) (are-nfa-anchor-match-p anchor text fold poll)
         (when handled (return-from are-nfa-match-core matched))))
+    (when (and assert-seek-p teddy2 (not poll) (typep text 'simple-base-string))
+      (let ((hit (cond
+                   ((< length 2) nil)
+                   ((and (>= length 33) *are-vector-probe-teddy2*)
+                    (funcall (the function *are-vector-probe-teddy2*) text 0 (1- length)
+                             (svref teddy2 0) (svref teddy2 1)
+                             (svref teddy2 2) (svref teddy2 3)))
+                   ((and (>= length 17) *are-vector-probe-short-teddy2*)
+                    (funcall (the function *are-vector-probe-short-teddy2*) text (1- length) teddy2))
+                   (t (are-seek-teddy2 text 0 length teddy2 nil)))))
+        (unless hit (return-from are-nfa-match-core nil))
+        (setf start-position (the fixnum hit))))
     (when alt-triples
       (let ((hit (are-seek-two-triples text 0 length
                                        (svref alt-triples 0) (svref alt-triples 1)
@@ -2855,14 +3431,16 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
                                              (setf dfa-state found)))))))
                              finally (when (and poll (zerop (logand length 4095))) (funcall poll))
                                      (return-from are-nfa-match-core nil)))))
-          (etypecase text
-            (simple-base-string (dfa-scan))
-            ((simple-array character (*)) (dfa-scan))))))
-    ;; Specialize character loads for each SBCL string representation.
+          (%with-string-layout text
+            (dfa-scan)))))
+    ;; Select the string layout once before entering the scan loop.
     (macrolet ((scan ()
                  '(loop for position of-type fixnum from start-position to length
                    do (when (and poll (zerop (logand position 4095))) (funcall poll))
-                   (when (and leading (zerop active) (< position length)
+                   (when (and teddy2 (zerop active) (< position length))
+                     (setf position (or (are-seek-teddy2 text position length teddy2 poll)
+                                        (return nil))))
+                   (when (and (not teddy2) leading (zerop active) (< position length)
                               (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
                      (setf position (or (are-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
                                         (return nil))))
@@ -2905,9 +3483,8 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
                                  (1- (or (are-probe-characters text (1+ position) limit low high t nil)
                                          limit))))))
                      (setf active previous-following)))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-nfa-tag-states))
 (defun are-nfa-tag-states (bits present tag positions shorter)
@@ -2916,8 +3493,7 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
            (optimize (speed 3)))
   (let ((changed 0))
     (declare (type (integer 0 #.most-positive-fixnum) changed))
-    (loop while (plusp bits)
-          for state = (are-nfa-low-index bits)
+    (loop for state = (if (plusp bits) (are-nfa-low-index bits) (loop-finish))
           for rest = (logand bits (1- bits))
           do (when (or (not (logbitp state present))
                        (if shorter (< tag (aref positions state))
@@ -2961,14 +3537,16 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                                        (and *are-swar-probe-teddy2* (typep text 'simple-base-string))))
                    (are-nfa-teddy2 program)))
          (req (when seek-p (are-nfa-required-literal program)))
+         (req-prefix (when (not anchored) (are-nfa-required-prefix program)))
          (best-start most-positive-fixnum)
          (best-end -1)
          (active 0))
     (declare (type fixnum length span-length best-start best-end)
              (type (integer 0 #.most-positive-fixnum) active)
              (ignorable initial length active atoms next classes ascii-accept assertions fold shorter anchored
-                        seek-p range leading second uppercase other-uppercase teddy2))
+                        seek-p range leading second uppercase other-uppercase teddy2 req-prefix))
     (when (and req
+               (not (and req-prefix (string= req req-prefix)))
                (or (and (not leading) (not range)) (>= (length req) 2))
                (not (are-literal-find text req 0 (length req) fold nil nil poll subject-start subject-end)))
       (return-from are-nfa-find nil))
@@ -2979,23 +3557,27 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                     (rest (logand bits (1- bits))))
                (declare (type fixnum first-origin)
                         (type (integer 0 #.most-positive-fixnum) rest))
-               (loop while (plusp rest)
-                     for state = (are-nfa-low-index rest)
+               (loop for state = (if (plusp rest) (are-nfa-low-index rest) (loop-finish))
                      always (= first-origin (aref origins state))
                      do (setf rest (logand rest (1- rest)))))))
       (declare (inline uniform-origin-p) (ignorable #'uniform-origin-p))
       (macrolet ((scan ()
                    '(loop for position of-type fixnum from subject-start to length
                      do (when (and poll (zerop (logand position 4095))) (funcall poll))
-                     (when (and leading seek-p (zerop active) (< position length)
+                     (when (and (zerop active) (< best-start position)) (return))
+                     (when (and req-prefix (zerop active) (< position length))
+                       (setf position (or (are-literal-find text req-prefix 0 (length req-prefix)
+                                                            fold nil nil poll position length)
+                                          (return))))
+                     (when (and (not req-prefix) teddy2 (zerop active) (< position length))
+                       (setf position (or (are-seek-teddy2 text position length teddy2 poll)
+                                          (return))))
+                     (when (and (not req-prefix) (not teddy2) leading seek-p (zerop active) (< position length)
                                 (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
                        (setf position (or (are-seek-literal leading text (1+ position) length poll second uppercase other-uppercase)
                                           (return))))
                      (when (and range (zerop active) (< position length))
                        (setf position (or (are-seek-range text position length (car range) (cdr range) fold poll)
-                                          (return))))
-                     (when (and teddy2 (zerop active) (< position length))
-                       (setf position (or (are-seek-teddy2 text position length teddy2 poll)
                                           (return))))
                      (unless (and leading (zerop active) (< position length)
                                   (are-leading-literal-miss-p (char text position) leading second uppercase other-uppercase))
@@ -3004,8 +3586,7 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                        (when (plusp (logand active assertions))
                          (loop with pending of-type (integer 0 #.most-positive-fixnum)
                                  = (logand active assertions)
-                               while (plusp pending)
-                               for index = (are-nfa-low-index pending)
+                               for index = (if (plusp pending) (are-nfa-low-index pending) (loop-finish))
                                do (setf pending (logand pending (1- pending)))
                                   (when (are-nfa-assertion-p (aref atoms index) (svref classes index) text position
                                                              subject-start subject-end)
@@ -3026,8 +3607,7 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                          (if (< raw-code 128)
                              (let ((matched (logand live (aref ascii-accept raw-code))))
                                (declare (type (integer 0 #.most-positive-fixnum) matched))
-                               (loop while (plusp matched)
-                                     for index = (are-nfa-low-index matched)
+                               (loop for index = (if (plusp matched) (are-nfa-low-index matched) (loop-finish))
                                      for start = (aref origins index)
                                      do (when (or (< start best-start)
                                                   (and (= start best-start) (not shorter)))
@@ -3037,8 +3617,7 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                                                                             start next-origins t))))
                                         (setf matched (logand matched (1- matched)))))
                              (let ((code (char-code (if fold (are-fold-c character) character))))
-                               (loop while (plusp live)
-                                     for index = (are-nfa-low-index live)
+                               (loop for index = (if (plusp live) (are-nfa-low-index live) (loop-finish))
                                      for start = (aref origins index)
                                      for atom = (aref atoms index)
                                      do (when (and (or (< start best-start)
@@ -3071,9 +3650,8 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                                              limit))))))
                          (rotatef origins next-origins)
                          (setf active following))))))
-        (etypecase text
-          (simple-base-string (scan))
-          ((simple-array character (*)) (scan)))))
+        (%with-string-layout text
+          (scan))))
     (when (>= best-end 0) (values best-start best-end))))
 
 (defun are-nfa-positive-range-run-p (text begin end low high second-low second-high poll
@@ -3089,7 +3667,7 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
       (null (are-seek-range-chunks text begin end low high nil poll 0 t))))
   ;; Select the string representation and range count before entering the loop.
   (macrolet ((scan (string-type extended)
-               `(locally (declare (type ,string-type text))
+               `(let ((text text)) (declare (type ,string-type text))
                   (loop with chunk-end of-type fixnum = begin
                         for start of-type fixnum = begin then chunk-end
                         while (< start end)
@@ -3132,9 +3710,8 @@ Non-default SUBJECT-START/SUBJECT-END require a program without lookaround."
                                             always (let* ((,',character (char text ,',index))
                                                           (,',code (char-code (if fold (are-fold-c ,',character) ,',character))))
                                                      ,@',predicate))))
-                          (etypecase text
-                            (simple-base-string (inner))
-                            ((simple-array character (*)) (inner)))))))
+                          (%with-string-layout text
+                            (inner))))))
           (cond
             ((and (not fold) (typep atom '(integer 0 (#.char-code-limit))))
              (are-nfa-positive-range-run-p text begin end atom atom atom atom poll))
@@ -3466,7 +4043,7 @@ conditions without building any NFAs."
               (declare (type (unsigned-byte 32) left-start left-end right-start right-end)
                        (ignorable left-start left-end right-start right-end))
               (macrolet ((scan (string-type)
-                           `(locally (declare (type ,string-type text))
+                           `(let ((text text)) (declare (type ,string-type text))
                               (loop for index of-type fixnum from 0 below limit by 2
                                     do (when (and poll (plusp index) (zerop (logand index 4095)))
                                          (funcall poll))
@@ -3521,9 +4098,8 @@ conditions without building any NFAs."
                                (are-nfa-step live
                                              (char-code (if fold (are-fold-c character) character))
                                              atoms next classes fold)))))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (defun are-nfa-split (left right text begin end shorter poll origins next-origins
                       &optional (minimum-middle begin))
@@ -3565,8 +4141,7 @@ A right-hand state retains only the best split reaching it at the current offset
                    (when (plusp (logand right-active right-assertions))
                      (loop with pending of-type (integer 0 #.most-positive-fixnum)
                              = (logand right-active right-assertions)
-                           while (plusp pending)
-                           for state = (are-nfa-low-index pending)
+                           for state = (if (plusp pending) (are-nfa-low-index pending) (loop-finish))
                            do (setf pending (logand pending (1- pending)))
                               (when (are-nfa-assertion-p (aref right-atoms state) (svref right-classes state) text index)
                                 (let ((changed (are-nfa-tag-states (aref right-next state) right-active
@@ -3586,8 +4161,7 @@ A right-hand state retains only the best split reaching it at the current offset
                                                                  left-next left-ascii))
                            (let ((matched (logand live (aref right-ascii raw-code))))
                              (declare (type (integer 0 #.most-positive-fixnum) matched))
-                             (loop while (plusp matched)
-                                   for state = (are-nfa-low-index matched)
+                             (loop for state = (if (plusp matched) (are-nfa-low-index matched) (loop-finish))
                                    do (setf following
                                             (logior following
                                                     (are-nfa-tag-states (aref right-next state) following
@@ -3597,8 +4171,7 @@ A right-hand state retains only the best split reaching it at the current offset
                          (let ((code (char-code (if fold (are-fold-c character) character))))
                            (setf left-active (are-nfa-step (logandc2 left-active 1) code
                                                            left-atoms left-next left-classes fold))
-                           (loop while (plusp live)
-                                 for state = (are-nfa-low-index live)
+                           (loop for state = (if (plusp live) (are-nfa-low-index live) (loop-finish))
                                  for atom = (aref right-atoms state)
                                  do (when (if (= atom +are-nfa-class+)
                                               (are-nfa-class-p (svref right-classes state) code fold)
@@ -3611,9 +4184,8 @@ A right-hand state retains only the best split reaching it at the current offset
                                     (setf live (logand live (1- live))))))
                      (rotatef origins next-origins)
                      (setf right-active following)))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (defun are-wide-capture-frontier-size (plan)
   (if (atom plan)
@@ -3799,11 +4371,11 @@ A right-hand state retains only the best split reaching it at the current offset
                     (destructuring-bind (direction body) (rest node)
                       (walk body nil)
                       (let* ((ahead (member direction '(:ahead :not-ahead)))
-                             (program (or (are-build-nfa body fold)
+                             (program (or (are-build-nfa body fold nil nil nil nil)
                                           (and wide-p
                                                (are-build-nfa
                                                 (if ahead (are-reverse-nfa-tree body) body)
-                                                fold nil nil t)))))
+                                                fold nil nil t nil)))))
                         (unless program (return-from are-prepare-lookarounds nil))
                         (let* ((narrow (are-nfa-p program))
                                (direct (and narrow (are-nfa-direct-state program)))
@@ -3836,8 +4408,7 @@ A right-hand state retains only the best split reaching it at the current offset
     (loop for index from 1 below (length next)
           for bit = (ash 1 index)
           do (loop for bits = (aref next index) then (logand bits (1- bits))
-                   while (plusp bits)
-                   for dest = (are-nfa-low-index bits)
+                   for dest = (if (plusp bits) (are-nfa-low-index bits) (loop-finish))
                    do (setf (aref result dest) (logior (aref result dest) bit))))
     result))
 
@@ -3874,9 +4445,8 @@ A right-hand state retains only the best split reaching it at the current offset
                                (are-nfa-step live
                                              (char-code (if fold (are-fold-c character) character))
                                              atoms next classes fold)))))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-nfa-reverse-candidates))
 (defun are-nfa-reverse-candidates (destinations predecessors)
@@ -3884,8 +4454,7 @@ A right-hand state retains only the best split reaching it at the current offset
            (type (simple-array fixnum (*)) predecessors) (optimize (speed 3)))
   (let ((sources 0))
     (declare (type (integer 0 #.most-positive-fixnum) sources))
-    (loop while (plusp destinations)
-          for index = (are-nfa-low-index destinations)
+    (loop for index = (if (plusp destinations) (are-nfa-low-index destinations) (loop-finish))
           do (setf sources (logior sources (aref predecessors index))
                    destinations (logand destinations (1- destinations))))
     sources))
@@ -3919,8 +4488,7 @@ A right-hand state retains only the best split reaching it at the current offset
                          (if (< raw-code 128)
                              (setf viable (logior viable (logand candidates (aref ascii-accept raw-code))))
                              (let ((code (char-code (if fold (are-fold-c character) character))))
-                               (loop while (plusp candidates)
-                                     for state = (are-nfa-low-index candidates)
+                               (loop for state = (if (plusp candidates) (are-nfa-low-index candidates) (loop-finish))
                                      for atom = (aref atoms state)
                                      for remaining = (logand candidates (1- candidates))
                                      do (when (if (= atom +are-nfa-class+)
@@ -3933,8 +4501,7 @@ A right-hand state retains only the best split reaching it at the current offset
                    (loop with pending of-type (integer 0 #.most-positive-fixnum)
                            = (logand assertions (are-nfa-reverse-candidates viable predecessors))
                          with seen of-type (integer 0 #.most-positive-fixnum) = 0
-                         while (plusp pending)
-                         for state = (are-nfa-low-index pending)
+                         for state = (if (plusp pending) (are-nfa-low-index pending) (loop-finish))
                          for remaining = (logand pending (1- pending))
                          for bit = (logxor pending remaining)
                          do (setf pending remaining seen (logior seen bit))
@@ -3945,9 +4512,8 @@ A right-hand state retains only the best split reaching it at the current offset
                                                               seen)))))
                    (setf (sbit results (the fixnum (+ base pos)))
                     (if (eq (plusp (logand viable initial)) negate) 0 1)))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (defun are-fill-lookaround-results (lookarounds text poll results &optional frontier)
   (dolist (assertion lookarounds)
@@ -3976,9 +4542,13 @@ A right-hand state retains only the best split reaching it at the current offset
   (* (1+ (length text)) (length (are-program-lookarounds program))))
 
 (defun are-lookaround-list-frontier-size (lookarounds)
-  (loop for assertion in lookarounds
+  ;; MAXIMIZE has an implementation-dependent result with no candidates.
+  (loop with size = 0
+        for assertion in lookarounds
         for body = (are-lookaround-program assertion)
-        when (are-wide-nfa-p body) maximize (are-wide-nfa-workspace-size body)))
+        when (are-wide-nfa-p body)
+          do (setf size (max size (are-wide-nfa-workspace-size body)))
+        finally (return size)))
 
 (defun are-lookaround-frontier-size (program)
   "Return the fixnum scratch size for evaluating wide assertion bodies."
@@ -4017,7 +4587,7 @@ A right-hand state retains only the best split reaching it at the current offset
                           (values fixnum &optional))
                 are-short-range-run-end))
 
-#+(and little-endian 64-bit)
+#+(and sbcl little-endian 64-bit)
 (defun are-short-range-run-end (text start end low high)
   "Find the end of a short positive ASCII range run."
   (declare (type simple-base-string text)
@@ -4033,8 +4603,7 @@ A right-hand state retains only the best split reaching it at the current offset
     (sb-sys:with-pinned-objects (text)
       (let ((data (sb-sys:vector-sap text)))
         (loop for index of-type fixnum from start by 8
-              while (<= index (- end 8))
-              for word = (sb-sys:sap-ref-64 data index)
+              for word = (if (<= index (- end 8)) (sb-sys:sap-ref-64 data index) (loop-finish))
               for outside of-type (unsigned-byte 64) =
               #+sb-unicode (swar-outside-range word lower upper)
               #-sb-unicode
@@ -4091,7 +4660,7 @@ A right-hand state retains only the best split reaching it at the current offset
                   (verify candidate))))))))
   (values nil nil))
 
-#+(and little-endian 64-bit)
+#+(and sbcl little-endian 64-bit)
 (defun are-match-literal-run (plan text)
   "Match a required range run bounded by literal strings on a short subject."
   ;; Occurrences are visited in subject order.  With the suffix as anchor,
@@ -4107,8 +4676,11 @@ A right-hand state retains only the best split reaching it at the current offset
          (length (length text))
          (width (are-literal-run-anchor-width plan))
          (packed (are-literal-run-anchor plan))
+         (anchor-plan (are-literal-run-anchor-plan plan))
          (low (are-literal-run-low plan))
          (high (are-literal-run-high plan)))
+    (when (< length (the fixnum (+ before after 1)))
+      (return-from are-match-literal-run (values nil nil)))
     #+sb-unicode
     (when (and (= before width) (<= 2 width 4) (= after 1))
       (return-from are-match-literal-run
@@ -4116,11 +4688,18 @@ A right-hand state retains only the best split reaching it at the current offset
                                      (char-code (char suffix 0)))))
     (flet ((seek (start limit)
              (declare (type fixnum start limit))
-             (let* ((probe *are-vector-probe-short-pair*)
-                    (end (1+ (- limit width))))
-               (if (and probe (<= 2 width 3) (>= (- end start) 32))
-                   (funcall probe text start end packed width)
-                   (are-short-literal-find text start limit packed width))))
+             (cond
+               (anchor-plan
+                (let ((probe *are-vector-probe-short-literal*))
+                  (if probe
+                      (funcall (the function probe) anchor-plan text start limit)
+                      (are-short-literal-swar-search anchor-plan text start limit))))
+               (t
+                (let* ((probe *are-vector-probe-short-pair*)
+                       (end (1+ (- limit width))))
+                  (if (and probe (<= 2 width 3) (>= (- end start) 32))
+                      (funcall probe text start end packed width)
+                      (are-short-literal-find text start limit packed width))))))
            (found (start end)
              (declare (type fixnum start end))
              (return-from are-match-literal-run
@@ -4132,10 +4711,9 @@ A right-hand state retains only the best split reaching it at the current offset
           (loop with displacement of-type fixnum = (- after width)
                 for position of-type fixnum = (+ before displacement 1) then (1+ hit)
                 for hit of-type (or null fixnum) = (seek position length)
-                while hit
-                for end of-type fixnum = (- hit displacement)
+                for end of-type fixnum = (if hit (- hit displacement) (loop-finish))
                 when (or (zerop displacement)
-                         (string= suffix text :start2 end :end2 (+ end after)))
+                         (string= suffix text :end1 displacement :start2 end :end2 hit))
                   do (let ((start
                              (loop for index of-type fixnum downfrom (1- end) to before
                                    while (<= low (char-code (char text index)) high)
@@ -4148,10 +4726,9 @@ A right-hand state retains only the best split reaching it at the current offset
                 for position of-type fixnum = displacement then (1+ hit)
                 for hit of-type (or null fixnum) =
                                                  (seek position (max 0 (- length after 1)))
-                while hit
-                for start of-type fixnum = (+ hit width)
+                for start of-type fixnum = (if hit (+ hit width) (loop-finish))
                 when (or (zerop displacement)
-                         (string= prefix text :start2 (- start before) :end2 start))
+                         (string= prefix text :end1 displacement :start2 (- start before) :end2 hit))
                   do (let ((end (are-short-range-run-end text start length low high)))
                        (declare (type fixnum end))
                        (when (and (< start end) (<= (+ end after) length)
@@ -4181,42 +4758,63 @@ A right-hand state retains only the best split reaching it at the current offset
            (type fixnum length) (optimize (speed 3) (safety 0)))
   (let* ((from (are-required-byte-min-prefix required))
          (to (- length (are-required-byte-min-suffix required)))
-         (max-prefix (are-required-byte-max-prefix required))
-         (prev-lo (are-required-byte-prev-lo required))
-         (prev-hi (are-required-byte-prev-hi required))
-         (next-lo (are-required-byte-next-lo required))
-         (next-hi (are-required-byte-next-hi required))
-         (has-prev (plusp (logior prev-lo prev-hi)))
-         (has-next (plusp (logior next-lo next-hi))))
+         (max-prefix (are-required-byte-max-prefix required)))
     (declare (type fixnum from to))
     (when (< from to)
-      (flet ((accept-hit-p (hit)
-               (declare (type fixnum hit))
-               (and (or (not has-prev)
-                        (are-ascii-mask-member-p (char-code (char text (1- hit)))
-                                                 prev-lo prev-hi))
-                    (or (not has-next)
-                        (are-ascii-mask-member-p (char-code (char text (1+ hit)))
-                                                 next-lo next-hi)))))
-        (declare (inline accept-hit-p))
-        (let ((hit
-                (block find-hit
-                  #+(and little-endian 64-bit sb-unicode)
-                  (when (>= (- to from) 8)
-                    (let ((any-hit (and (not has-prev) (not has-next) (not max-prefix))))
-                      (do-swar-byte-masks
-                          (base mask text from to (are-required-byte-broadcast required) :ascii t)
-                        (when any-hit (return-from are-required-byte-start 0))
-                        (do-swar-mask-hits (hit base mask)
-                          (when (accept-hit-p hit)
-                            (return-from find-hit hit)))))
-                    (return-from find-hit nil))
-                  (let ((code (are-required-byte-code required)))
-                    (loop for hit of-type fixnum from from below to
-                          when (and (= (char-code (char text hit)) code) (accept-hit-p hit))
-                            return hit)))))
-          (when hit
-            (if max-prefix (max 0 (- (the fixnum hit) max-prefix)) 0)))))))
+      (when (and (are-required-byte-pair-range-p required) (>= (- to from) 16))
+        (let ((probe *are-vector-probe-req-pair-range*))
+          (when probe
+            (let ((hit (funcall (the function probe)
+                                text from to
+                                (are-required-byte-code required)
+                                (are-required-byte-prev0 required)
+                                (are-required-byte-prev1 required)
+                                (are-required-byte-next-low required)
+                                (are-required-byte-next-high required))))
+              (return-from are-required-byte-start
+                (when hit
+                  (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))))
+      (let* ((prev-lo (are-required-byte-prev-lo required))
+             (prev-hi (are-required-byte-prev-hi required))
+             (next-lo (are-required-byte-next-lo required))
+             (next-hi (are-required-byte-next-hi required))
+             (has-prev (plusp (logior prev-lo prev-hi)))
+             (has-next (plusp (logior next-lo next-hi))))
+        (when (and (not has-prev) (not has-next) (>= (- to from) 16))
+          (let ((probe *are-vector-probe-char*))
+            (when probe
+              (let ((hit (funcall (the function probe) text from to
+                                  (are-required-byte-code required))))
+                (return-from are-required-byte-start
+                  (when hit
+                    (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))))
+        (flet ((accept-hit-p (hit)
+                 (declare (type fixnum hit))
+                 (and (or (not has-prev)
+                          (are-ascii-mask-member-p (char-code (char text (1- hit)))
+                                                   prev-lo prev-hi))
+                      (or (not has-next)
+                          (are-ascii-mask-member-p (char-code (char text (1+ hit)))
+                                                   next-lo next-hi)))))
+          (declare (inline accept-hit-p))
+          (let ((hit
+                  (block find-hit
+                    #+(and little-endian 64-bit sb-unicode)
+                    (when (>= (- to from) 8)
+                      (let ((any-hit (and (not has-prev) (not has-next) (not max-prefix))))
+                        (do-swar-byte-masks
+                            (base mask text from to (are-required-byte-broadcast required) :ascii t)
+                          (when any-hit (return-from are-required-byte-start 0))
+                          (do-swar-mask-hits (hit base mask)
+                            (when (accept-hit-p hit)
+                              (return-from find-hit hit)))))
+                      (return-from find-hit nil))
+                    (let ((code (are-required-byte-code required)))
+                      (loop for hit of-type fixnum from from below to
+                            when (and (= (char-code (char text hit)) code) (accept-hit-p hit))
+                              return hit)))))
+            (when hit
+              (if max-prefix (max 0 (- (the fixnum hit) max-prefix)) 0))))))))
 
 (defun are-small-dfa-match-p (program text)
   "Search a short subject using the prepared transition table."
@@ -4230,7 +4828,23 @@ A right-hand state retains only the best split reaching it at the current offset
           (required (are-nfa-required-byte program)))
       (declare (type fixnum start))
       (when (and required (typep text 'simple-base-string))
-        (let ((restart (are-required-byte-start required text length)))
+        (let* ((from (are-required-byte-min-prefix required))
+               (to (- length (are-required-byte-min-suffix required)))
+               (probe *are-vector-probe-char*)
+               (restart
+                 (cond
+                   ((>= from to) nil)
+                   ((and probe (>= (- to from) 16)
+                         (zerop (logior (are-required-byte-prev-lo required)
+                                        (are-required-byte-prev-hi required)
+                                        (are-required-byte-next-lo required)
+                                        (are-required-byte-next-hi required))))
+                    (let ((hit (funcall (the function probe) text from to
+                                        (are-required-byte-code required))))
+                      (when hit
+                        (let ((max-prefix (are-required-byte-max-prefix required)))
+                          (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))
+                   (t (are-required-byte-start required text length)))))
           (unless restart (return-from are-small-dfa-match-p nil))
           (setf start restart)))
       (when (and teddy (typep text 'simple-base-string) (>= length 17))
@@ -4259,8 +4873,13 @@ A right-hand state retains only the best split reaching it at the current offset
                             for code of-type (unsigned-byte 32) = (char-code (char text position))
                             do (setf state (aref ,table (+ state ,code)))
                               thereis (= state #xffff))))
-          (etypecase text
-            (simple-base-string (scan transitions code))
+          (%string-layout-case text
+            (simple-base-string
+             (scan transitions
+                   #.(if (and (not (subtypep 'character 'base-char))
+                              (not (typep (code-char 128) 'base-char)))
+                         'code
+                         '(min code last-code))))
             ((simple-array character (*)) (scan transitions (min code last-code)))))))))
 
 (defun are-nfa-match-p (program text poll &optional lookaround-workspace assertion-frontier)
@@ -4268,7 +4887,7 @@ A right-hand state retains only the best split reaching it at the current offset
   ;; Boolean matching may search for a substring, so only an absolute-span
   ;; run can be tested directly against the whole text.
   (cond
-    #+(and little-endian 64-bit)
+    #+(and sbcl little-endian 64-bit)
     ((and (not poll) (< (length text) 128) (typep text 'simple-base-string)
           (are-nfa-literal-run program))
      (not (null (are-match-literal-run (are-nfa-literal-run program) text))))
@@ -4285,12 +4904,14 @@ A right-hand state retains only the best split reaching it at the current offset
           (let ((req (are-nfa-required-literal program)))
             (not (are-literal-find text req 0 (length req) (are-nfa-fold program) nil nil poll))))
      nil)
+    ((not (are-nfa-lookarounds program))
+     (are-nfa-match-core program text poll))
     (t (call-with-are-lookarounds (are-nfa-lookarounds program) text poll lookaround-workspace
                                   (lambda () (are-nfa-match-core program text poll)) assertion-frontier))))
 
 (defun are-nfa-extract (program text span poll &optional origins next-origins lookaround-workspace assertion-frontier)
   "Store the selected capture offsets, using supplied scratch arrays when present."
-  #+(and little-endian 64-bit)
+  #+(and sbcl little-endian 64-bit)
   (let ((run (are-nfa-literal-run program)))
     (when (and run (not (are-literal-run-assertion run)) (not poll)
                (< (length text) 128) (typep text 'simple-base-string))
@@ -4321,3 +4942,378 @@ A right-hand state retains only the best split reaching it at the current offset
   (call-with-are-lookarounds (are-wide-nfa-lookarounds program) text poll lookaround-workspace
                              (lambda () (are-wide-nfa-extract-core program text span poll workspace capture-bits))
                              assertion-frontier))
+
+(defconstant +are-literal-choice-source-limit+ 65536)
+(defconstant +are-literal-choice-fanout-limit+ 128)
+
+(defstruct literal-choices
+  (ascii-root #() :type (simple-array fixnum (*)) :read-only t)
+  (codes #() :type (simple-array (unsigned-byte 32) (*)) :read-only t)
+  (children #() :type (simple-array fixnum (*)) :read-only t)
+  (siblings #() :type (simple-array fixnum (*)) :read-only t)
+  (ends #* :type simple-bit-vector :read-only t)
+  (fold nil :read-only t)
+  (min-len 1 :type fixnum :read-only t)
+  (lead-boundary 0 :type (unsigned-byte 32) :read-only t)
+  (trail-boundary 0 :type (unsigned-byte 32) :read-only t)
+  (teddy2 nil :type (or null simple-vector) :read-only t)
+  (start-codes nil :type (or null (simple-array (unsigned-byte 32) (8))) :read-only t)
+  (start-count 0 :type (integer 0 8) :read-only t)
+  (start-fold-p nil :read-only t)
+  (range-low nil :type (or null (integer 0 127)) :read-only t)
+  (range-high nil :type (or null (integer 0 127)) :read-only t)
+  (range-fold-p nil :read-only t))
+
+(defun literal-choice-boundary-code (ch)
+  (case ch
+    (#\y +are-nfa-word-boundary+)
+    (#\Y +are-nfa-non-word-boundary+)
+    (#\m +are-nfa-word-start+)
+    (#\M +are-nfa-word-end+)
+    (otherwise 0)))
+
+(defun literal-choice-ranges (source start)
+  "Recognize a flat alternation of nonempty literals, optionally wrapped in (?:...)
+and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
+  (when (<= (- (length source) start) +are-literal-choice-source-limit+)
+    (let ((end-limit (length source))
+          (lead-boundary 0)
+          (trail-boundary 0)
+          (outer-group nil))
+      ;; Check optional leading \y / \Y / \m / \M (only valid with outer (?:...)).
+      (when (and (<= (+ start 2) end-limit)
+                 (char= (char source start) #\\))
+        (let ((b (literal-choice-boundary-code (char source (1+ start)))))
+          (when (plusp b)
+            (setf lead-boundary b)
+            (incf start 2))))
+      ;; Check optional trailing \y / \Y / \m / \M (ensure preceding char is not itself \).
+      (when (and (<= (+ start 2) end-limit)
+                 (char= (char source (- end-limit 2)) #\\)
+                 (not (and (>= (- end-limit 3) start)
+                           (char= (char source (- end-limit 3)) #\\))))
+        (let ((b (literal-choice-boundary-code (char source (1- end-limit)))))
+          (when (plusp b)
+            (setf trail-boundary b)
+            (decf end-limit 2))))
+      ;; Strip an outer (?:...) wrapping the whole alternation when no inner parens exist.
+      (when (and (<= (+ start 4) end-limit)
+                 (string= "(?:" source :start2 start :end2 (+ start 3))
+                 (char= (char source (1- end-limit)) #\))
+                 (not (position-if (lambda (c) (or (char= c #\() (char= c #\))))
+                                   source :start (+ start 3) :end (1- end-limit))))
+        (setf start (+ start 3)
+              end-limit (1- end-limit)
+              outer-group t))
+      ;; Outer boundaries must wrap the entire alternation via (?:...).
+      (when (and (or (plusp lead-boundary) (plusp trail-boundary)) (not outer-group))
+        (return-from literal-choice-ranges nil))
+      (let ((ranges nil))
+        (loop
+          (let* ((wrapped (and (not outer-group)
+                               (<= (+ start 3) end-limit)
+                               (string= "(?:" source :start2 start :end2 (+ start 3))))
+                 (begin (if wrapped (+ start 3) start))
+                 (end (or (position-if (lambda (char) (find char ".^$[]()|*+?{}\\"))
+                                       source :start begin :end end-limit)
+                          end-limit))
+                 (next (if wrapped (1+ end) end)))
+            (unless (and (< begin end)
+                         (or (not wrapped) (and (< end end-limit) (char= (char source end) #\))))
+                         (or (= next end-limit) (char= (char source next) #\|)))
+              (return nil))
+            (push (cons begin end) ranges)
+            (when (= next end-limit)
+              (return (when (cdr ranges)
+                        (values ranges lead-boundary trail-boundary))))
+            (setf start (1+ next))))))))
+
+(declaim (inline literal-choice-child))
+(defun literal-choice-child (node code codes children siblings)
+  (declare (type fixnum node) (type (unsigned-byte 32) code)
+           (type (simple-array (unsigned-byte 32) (*)) codes)
+           (type (simple-array fixnum (*)) children siblings)
+           (optimize (speed 3)))
+  (loop for index of-type fixnum = (aref children node) then (aref siblings index)
+        while (plusp index)
+        when (= code (aref codes index)) return index
+          finally (return 0)))
+
+(defun build-literal-choices (source start fold)
+  ;; The source limit bounds storage, and the fanout limit bounds each sibling
+  ;; search.  Zero is the absent-child sentinel; ASCII root edges have a
+  ;; separate direct index.  Failure leaves compilation to the general path.
+  (multiple-value-bind (ranges lead-boundary trail-boundary)
+      (literal-choice-ranges source start)
+    (when ranges
+      (let* ((size (1+ (loop for (begin . end) in ranges sum (- end begin))))
+             (ascii-root (make-array 128 :element-type 'fixnum :initial-element 0))
+             (codes (make-array size :element-type '(unsigned-byte 32)))
+             (children (make-array size :element-type 'fixnum :initial-element 0))
+             (siblings (make-array size :element-type 'fixnum))
+             (fanout (make-array size :element-type '(unsigned-byte 8) :initial-element 0))
+             (ends (make-array size :element-type 'bit :initial-element 0))
+             (count 1)
+             (min-len most-positive-fixnum)
+             (min-code most-positive-fixnum)
+             (max-code 0)
+             (start-list nil)
+             (start-overflow nil))
+        (loop for (begin . end) in ranges
+              do (let ((len (- end begin))
+                       (node 0))
+                   (when (< len min-len) (setf min-len len))
+                   (loop for index from begin below end
+                         for char = (char source index)
+                         for code = (char-code (if fold (are-fold-c char) char))
+                         for ascii-root-p = (and (zerop node) (< code 128))
+                         for child = (if ascii-root-p
+                                         (aref ascii-root code)
+                                         (literal-choice-child node code codes children siblings))
+                         do (when (< code min-code) (setf min-code code))
+                            (when (> code max-code) (setf max-code code))
+                            (when (zerop child)
+                              (when (and (zerop node) (not start-overflow))
+                                (push code start-list)
+                                (when (> (length start-list) 8)
+                                  (setf start-overflow t)))
+                              (setf child count
+                                    (aref codes child) code)
+                              (if ascii-root-p
+                                  (setf (aref ascii-root code) child)
+                                  (progn
+                                    (when (= (aref fanout node) +are-literal-choice-fanout-limit+)
+                                      (return-from build-literal-choices nil))
+                                    (incf (aref fanout node))
+                                    (setf (aref siblings child) (aref children node)
+                                          (aref children node) child)))
+                              (incf count))
+                            (setf node child))
+                   (setf (sbit ends node) 1)))
+        (let* ((teddy2 nil)
+               (start-codes nil)
+               (start-count 0)
+               (start-fold-p nil)
+               (range-low nil)
+               (range-high nil)
+               (range-fold-p nil))
+          (when (and (>= min-len 2) (<= 2 (length ranges) 64))
+            (let ((lo0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                  (hi0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                  (lo1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                  (hi1 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                  (lo2 (when (>= min-len 3) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+                  (hi2 (when (>= min-len 3) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))))
+              (labels ((mark-byte (lo hi byte bit)
+                         (let ((ln (logand byte #x0f))
+                               (hn (ash (logand byte #xf0) -4)))
+                           (setf (aref lo ln) (logior (aref lo ln) bit)
+                                 (aref lo (+ ln 16)) (logior (aref lo (+ ln 16)) bit)
+                                 (aref hi hn) (logior (aref hi hn) bit)
+                                 (aref hi (+ hn 16)) (logior (aref hi (+ hn 16)) bit))))
+                       (mark-char (lo hi ch bit)
+                         (let ((code (char-code ch)))
+                           (mark-byte lo hi (logand code #xff) bit)
+                           (when fold
+                             (let ((fc (char-code (are-fold-c ch))))
+                               (when (<= 97 fc 122)
+                                 (mark-byte lo hi fc bit)
+                                 (mark-byte lo hi (- fc 32) bit)))))))
+                (loop for (begin) in ranges
+                      for branch from 0
+                      for bit = (ash 1 (logand branch 7))
+                      do (mark-char lo0 hi0 (char source begin) bit)
+                         (mark-char lo1 hi1 (char source (1+ begin)) bit)
+                         (when lo2
+                           (mark-char lo2 hi2 (char source (+ begin 2)) bit))))
+              (setf teddy2 (if lo2
+                               (vector lo0 hi0 lo1 hi1 lo2 hi2)
+                               (vector lo0 hi0 lo1 hi1)))))
+          (unless start-overflow
+            (let ((all-lower-ascii (every (lambda (c) (<= 97 c 122)) start-list)))
+              (cond
+                ((or (not fold) all-lower-ascii)
+                 (setf start-fold-p (and fold all-lower-ascii)
+                       start-count (length start-list)
+                       start-codes (make-array 8 :element-type '(unsigned-byte 32)
+                                                 :initial-element (first start-list)))
+                 (loop for c in start-list for i from 0 do (setf (aref start-codes i) c)))
+                (t
+                 (let ((expanded nil))
+                   (dolist (c start-list)
+                     (pushnew c expanded)
+                     (when (<= 97 c 122) (pushnew (- c 32) expanded)))
+                   (when (<= (length expanded) 8)
+                     (setf start-count (length expanded)
+                           start-codes (make-array 8 :element-type '(unsigned-byte 32)
+                                                     :initial-element (first expanded)))
+                     (loop for c in expanded for i from 0 do (setf (aref start-codes i) c))))))))
+          (when (and (>= min-len 8) (<= 0 min-code max-code 127)
+                     (or (not fold) (<= 97 min-code max-code 122)))
+            (setf range-low min-code
+                  range-high max-code
+                  range-fold-p (and fold t)))
+          (make-literal-choices :ascii-root ascii-root :codes (subseq codes 0 count)
+                                :children (subseq children 0 count) :siblings (subseq siblings 0 count)
+                                :ends (subseq ends 0 count) :fold fold :min-len min-len
+                                :lead-boundary lead-boundary :trail-boundary trail-boundary
+                                :teddy2 teddy2
+                                :start-codes start-codes :start-count start-count
+                                :start-fold-p start-fold-p
+                                :range-low range-low :range-high range-high
+                                :range-fold-p range-fold-p))))))
+
+(defun find-literal-choice (program text start end &optional poll)
+  "Return the earliest literal match, taking the longest branch at that position."
+  (declare (type literal-choices program) (type simple-string text)
+           (type fixnum start end) (type (or null function) poll)
+           (ignorable start end poll) (optimize (speed 3)))
+  (let ((root (literal-choices-ascii-root program))
+        (codes (literal-choices-codes program))
+        (children (literal-choices-children program))
+        (siblings (literal-choices-siblings program))
+        (ends (literal-choices-ends program))
+        (fold (literal-choices-fold program))
+        (min-len (literal-choices-min-len program))
+        (lead-boundary (literal-choices-lead-boundary program))
+        (trail-boundary (literal-choices-trail-boundary program))
+        (teddy2 (literal-choices-teddy2 program))
+        (start-codes (literal-choices-start-codes program))
+        (start-count (literal-choices-start-count program))
+        (start-fold-p (literal-choices-start-fold-p program))
+        (range-low (literal-choices-range-low program))
+        (range-high (literal-choices-range-high program))
+        (range-fold-p (literal-choices-range-fold-p program)))
+    (declare (ignorable root codes children siblings ends fold min-len
+                        lead-boundary trail-boundary teddy2
+                        start-codes start-count start-fold-p range-low range-high range-fold-p))
+    (when (< (- end start) min-len)
+      (return-from find-literal-choice nil))
+    (let ((last-start (- end min-len)))
+      (declare (ignorable last-start) (type fixnum last-start))
+      (macrolet ((try-at (pos)
+                   `(let* ((char (char text ,pos))
+                           (code (char-code (if fold (are-fold-c char) char)))
+                           (node (if (< code 128)
+                                     (aref root code)
+                                     (literal-choice-child 0 code codes children siblings))))
+                      (declare (type fixnum node))
+                      (when (and (plusp node)
+                                 (or (zerop lead-boundary)
+                                     (are-nfa-anchor-p lead-boundary text ,pos start end)))
+                        (let ((best 0))
+                          (declare (type fixnum best))
+                          (loop for next of-type fixnum from (1+ ,pos) to end
+                                do (when (and (= 1 (sbit ends node))
+                                              (or (zerop trail-boundary)
+                                                  (are-nfa-anchor-p trail-boundary text next start end)))
+                                     (setf best next))
+                                   (when (or (= next end) (zerop (aref children node))) (return))
+                                   (let* ((char (char text next))
+                                          (code (char-code (if fold (are-fold-c char) char))))
+                                     (setf node (literal-choice-child node code codes children siblings)))
+                                   (when (zerop node) (return)))
+                          (when (plusp best)
+                            (return-from find-literal-choice (values ,pos best)))))))
+                 (scan (base-p)
+                   `(let ((probe-teddy ,(if base-p '*are-vector-probe-teddy2* '*are-vector-probe-wide-teddy2*))
+                          (probe-teddy3 ,(if base-p '*are-vector-probe-teddy3* '*are-vector-probe-wide-teddy3*))
+                          (probe-short-teddy3 ,(if base-p '*are-vector-probe-short-teddy3* nil))
+                          (probe-chars *are-vector-probe-chars8*)
+                          (probe-run *are-vector-probe-run*))
+                      (declare (ignorable probe-teddy probe-teddy3 probe-short-teddy3 probe-chars probe-run))
+                      (macrolet ((probe-loop (min-span call &optional short-call)
+                                   `(let ((pos start)
+                                          (search-end (1+ last-start)))
+                                      (declare (type fixnum pos search-end))
+                                      (loop while (< pos search-end)
+                                            for limit of-type fixnum = (if poll
+                                                                           (min search-end (are-poll-chunk-end pos search-end))
+                                                                           search-end)
+                                            do (when poll (funcall poll))
+                                               (loop while (< pos limit)
+                                                     do (cond
+                                                          ((>= (- limit pos) ,min-span)
+                                                           (multiple-value-bind (hit rest) ,call
+                                                             (if hit
+                                                                 (progn
+                                                                   (try-at (the fixnum hit))
+                                                                   (setf pos (1+ (the fixnum hit))))
+                                                                 (setf pos (the fixnum rest)))))
+                                                          ,@(when short-call
+                                                              `(((and probe-short-teddy3 (>= (- limit pos) 16))
+                                                                 (multiple-value-bind (hit rest) ,short-call
+                                                                   (if hit
+                                                                       (progn
+                                                                         (try-at (the fixnum hit))
+                                                                         (setf pos (1+ (the fixnum hit))))
+                                                                       (setf pos (the fixnum rest)))))))
+                                                          (t
+                                                           (loop for p of-type fixnum from pos below limit
+                                                                 do (try-at p))
+                                                           (setf pos limit))))))))
+                        (cond
+                          ((and probe-teddy3 teddy2 (= (length teddy2) 6)
+                                (>= (- (1+ last-start) start) ,(if base-p 16 8)))
+                           (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
+                                 (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
+                                 (lo2 (svref teddy2 4)) (hi2 (svref teddy2 5)))
+                             (probe-loop ,(if base-p 32 8)
+                                         (funcall (the function probe-teddy3)
+                                                  text pos limit lo0 hi0 lo1 hi1 lo2 hi2)
+                                         ,@(when base-p
+                                             `((funcall (the function probe-short-teddy3)
+                                                        text pos limit lo0 hi0 lo1 hi1 lo2 hi2))))))
+                          ((and probe-teddy teddy2 (>= (- (1+ last-start) start) ,(if base-p 32 8)))
+                           (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
+                                 (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3)))
+                             (probe-loop ,(if base-p 32 8)
+                                         (funcall (the function probe-teddy)
+                                                  text pos limit lo0 hi0 lo1 hi1))))
+                          ((and probe-chars start-codes
+                                (or (not ,base-p)
+                                    (loop for i below start-count always (< (aref start-codes i) 256))))
+                           (probe-loop ,(if base-p 32 8)
+                                       (funcall (the function probe-chars)
+                                                text pos limit start-codes start-count start-fold-p)))
+                          ((and probe-run range-low (>= (- end start) ,(if base-p 32 8)))
+                           (let ((pos start)
+                                 (lo (the (integer 0 127) range-low))
+                                 (hi (the (integer 0 127) range-high)))
+                             (declare (type fixnum pos))
+                             (loop while (<= pos last-start)
+                                   for chunk-end of-type fixnum = (if poll (min end (are-poll-chunk-end pos end)) end)
+                                   do (when poll (funcall poll))
+                                      (multiple-value-bind (hit rest run)
+                                          (funcall (the function probe-run) text pos chunk-end lo hi min-len range-fold-p)
+                                        (if hit
+                                            (let ((p (the fixnum hit)))
+                                              (declare (type fixnum p))
+                                              (let ((run-end (+ p min-len)))
+                                                (declare (type fixnum run-end))
+                                                (loop for ch = (if (< run-end end) (char text run-end) (loop-finish))
+                                                      for c of-type (unsigned-byte 32) =
+                                                                                       (char-code (if range-fold-p (are-fold-c ch) ch))
+                                                      while (<= lo c hi)
+                                                      do (incf run-end))
+                                                (let ((run-limit (- run-end min-len)))
+                                                  (declare (type fixnum run-limit))
+                                                  (loop for q of-type fixnum from p to run-limit
+                                                        do (try-at q)))
+                                                (setf pos (1+ run-end))))
+                                            (progn
+                                              (let ((tail-start (- (the fixnum rest) (the fixnum run))))
+                                                (declare (type fixnum tail-start))
+                                                (loop for q of-type fixnum from (max pos tail-start)
+                                                        to (min last-start (- chunk-end min-len))
+                                                      do (try-at q)))
+                                              (if (< chunk-end end)
+                                                  (setf pos (max (1+ pos) (- chunk-end (1- min-len))))
+                                                  (return))))))))
+                          (t
+                           (loop for position of-type fixnum from start to last-start
+                                 do (when (and poll (zerop (logand position 4095))) (funcall poll))
+                                    (try-at position))))))))
+        (%string-layout-case text
+          (simple-base-string (scan #.(not (subtypep 'character 'base-char))))
+          ((simple-array character (*)) (scan nil)))))))

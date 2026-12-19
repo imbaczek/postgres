@@ -13,7 +13,10 @@
             ((n sb-vm::unsigned-reg sb-vm::unsigned-num))
           (sb-assem:inst sb-x86-64-asm::popcnt n x))))
 
+#-pg-are-coverage
 (declaim (inline are-bmi2-validate-short-fields))
+#+pg-are-coverage
+(declaim (notinline are-bmi2-validate-short-fields))
 
 (defun are-bmi2-validate-short-fields (text start size count required single classes accept mask)
   "Check widths and classes in an already collected separator mask."

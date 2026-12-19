@@ -48,25 +48,53 @@ Safe to share across threads and concurrent matches."
   (fold nil :read-only t)
   (anchored-start nil :read-only t)
   (anchored-end nil :read-only t)
-  (packed nil :type (or null (unsigned-byte 64)) :read-only t))
+  (packed nil :type (or null (unsigned-byte 64)) :read-only t)
+  (short-plan nil :read-only t))
 
 (defun compile-literal-program (source ignore-case &optional newline-stop newline-anchor expanded)
   (multiple-value-bind (first last fold anchored-start anchored-end)
       (are-literal-pattern source ignore-case newline-stop newline-anchor expanded)
     (cond ((stringp first) (error 'invalid-pattern :pattern source :diagnostic first))
           (first
-           (make-literal-program :pattern source :first first :last last :fold fold
-                                 :anchored-start anchored-start :anchored-end anchored-end
-                                 :packed
-                                 #+(and little-endian 64-bit)
-                                 (when (and (not (or fold anchored-start anchored-end))
-                                            (<= 2 (- last first) 8)
-                                            (loop for index from first below last
-                                                  always (< (char-code (char source index)) 128)))
-                                   (loop for index from first below last
-                                         for shift from 0 by 8
-                                         sum (ash (char-code (char source index)) shift)))
-                                 #-(and little-endian 64-bit) nil)))))
+           (let ((ascii-short
+                   #+(and little-endian 64-bit)
+                   (and (not (or fold anchored-start anchored-end))
+                        (<= 2 (- last first) 8)
+                        (loop for index from first below last
+                              always (< (char-code (char source index)) 128)))
+                   #-(and little-endian 64-bit) nil))
+             (make-literal-program :pattern source :first first :last last :fold fold
+                                   :anchored-start anchored-start :anchored-end anchored-end
+                                   :packed
+                                   #+(and little-endian 64-bit)
+                                   (when ascii-short
+                                     (loop for index from first below last
+                                           for shift from 0 by 8
+                                           sum (ash (char-code (char source index)) shift)))
+                                   #-(and little-endian 64-bit) nil
+                                   :short-plan
+                                   #+(and sbcl little-endian 64-bit)
+                                   (when ascii-short
+                                     (make-are-short-literal source first last))
+                                   #-(and sbcl little-endian 64-bit) nil))))))
+
+(defun compile-literal-choices-program (source ignore-case &optional newline-stop newline-anchor expanded)
+  (multiple-value-bind (start syntax fold newline-stop newline-anchor expanded)
+      (are-prefix source ignore-case newline-stop newline-anchor expanded)
+    (declare (ignore newline-stop newline-anchor))
+    (when (and (eq syntax :advanced) (not expanded)
+               (<= (- (length source) start) +are-pattern-length-limit+))
+      (multiple-value-bind (ranges lead-boundary trail-boundary)
+          (literal-choice-ranges source start)
+        ;; Keep small unfolded assertion-free alternations on narrow are-nfa
+        ;; (which uses 2-branch alt-triples and small-DFA), and dispatch
+        ;; folded, boundary-wrapped, or wide alternations to literal-choices.
+        (when (and ranges
+                   (or fold
+                       (plusp lead-boundary)
+                       (plusp trail-boundary)
+                       (> (loop for (begin . end) in ranges sum (- end begin)) 48)))
+          (build-literal-choices source start fold))))))
 
 (defun compile-pattern (pattern &key ignore-case (capture t))
   "Compile a PostgreSQL ARE string into an immutable, thread-safe COMPILED-PATTERN.
@@ -78,13 +106,14 @@ falls outside pg-are's supported subset."
   (check-type pattern string)
   (let* ((source (coerce (copy-seq pattern) 'simple-string))
          (fixed (or (compile-literal-program source ignore-case)
+                    (compile-literal-choices-program source ignore-case)
                     (are-compile-fixed-program source ignore-case)))
          (boolean-plan (if fixed (cons fixed nil) (compile-plan source ignore-case nil)))
          (capture-plan
            (when capture
              ;; Reuse programs that already know how to extract a span.
              (if (typecase (car boolean-plan)
-                   ((or literal-program are-fixed-program are-backref) t)
+                   ((or literal-program literal-choices are-fixed-program are-backref) t)
                    (are-nfa (are-nfa-extractable-p (car boolean-plan)))
                    (are-wide-nfa (are-wide-nfa-extractable-p (car boolean-plan))))
                  boolean-plan
@@ -176,6 +205,11 @@ must use separate workspaces."
                             (literal-program-first program) (literal-program-last program)
                             (literal-program-fold program) (literal-program-anchored-start program)
                             (literal-program-anchored-end program) span poll))
+      (literal-choices
+       (multiple-value-bind (first last) (find-literal-choice program text 0 (length text) poll)
+         (when (and first span)
+           (setf (aref span 0) first (aref span 1) last))
+         (values (not (null first)) t)))
       (are-fixed-program (are-execute-fixed-program program text span poll))
       (are-nfa
        (values (if span
@@ -225,14 +259,16 @@ must use separate workspaces."
           (when (< length 128)
             (when (and (are-nfa-p program) (are-nfa-start-probe program)
                        (not (are-start-probe-p (are-nfa-start-probe program) subject 0 length)))
-              (return-from run-pattern nil))
-            #+(and little-endian 64-bit)
-            (when (and (literal-program-p program) (typep subject 'simple-base-string)
-                       (literal-program-packed program))
+              (return-from run-pattern nil)))
+          #+(and sbcl little-endian 64-bit)
+          (when (and (literal-program-p program) (typep subject 'simple-base-string)
+                     (literal-program-short-plan program))
+            (let ((short-plan (literal-program-short-plan program))
+                  (probe *are-vector-probe-short-literal*))
               (return-from run-pattern
-                (are-short-literal-find subject 0 length (literal-program-packed program)
-                                        (- (literal-program-last program)
-                                           (literal-program-first program))))))
+                (if probe
+                    (funcall (the function probe) short-plan subject 0 length)
+                    (are-short-literal-swar-search short-plan subject 0 length)))))
           (when (and (are-nfa-p program) (are-nfa-dfa program)
                      (not (are-nfa-literal-run program)))
             (return-from run-pattern (are-small-dfa-match-p program subject))))))
@@ -264,6 +300,43 @@ POLL, when non-NIL, is a zero-argument callback invoked periodically (at least
 every 4096 characters on long scans); a nonlocal exit from POLL cancels the match.
 WORKSPACE, when supplied, must be created by MAKE-WORKSPACE for PATTERN with a
 capacity >= (LENGTH TEXT) and not currently in use."
+  #+(and sbcl little-endian 64-bit)
+  (when (and (not poll) (typep pattern 'compiled-pattern)
+             (typep text 'simple-base-string))
+    (let ((program (car (compiled-pattern-boolean-plan pattern))))
+      (when (literal-choices-p program)
+        (check-workspace workspace pattern text)
+        (return-from match-p (not (null (find-literal-choice program text 0 (length text))))))
+      (when (< (length text) 256)
+        (cond
+          ((literal-program-p program)
+           (let ((short-plan (literal-program-short-plan program)))
+             (when short-plan
+               (check-workspace workspace pattern text)
+               (let ((probe *are-vector-probe-short-literal*))
+                 (return-from match-p
+                   (if probe
+                       (funcall (the function probe) short-plan text 0 (length text))
+                       (are-short-literal-swar-search short-plan text 0 (length text))))))))
+          ((are-nfa-p program)
+           (let ((length (length text)))
+             (let ((probe (are-nfa-start-probe program)))
+               (when (and probe (not (are-start-probe-p probe text 0 length)))
+                 (check-workspace workspace pattern text)
+                 (return-from match-p nil)))
+             (let ((run (are-nfa-literal-run program)))
+               (cond
+                 ((and (< length 128) run)
+                  (check-workspace workspace pattern text)
+                  (return-from match-p (not (null (are-match-literal-run run text)))))
+                 ((and (not run) (are-nfa-dfa program))
+                  (check-workspace workspace pattern text)
+                  (return-from match-p (are-small-dfa-match-p program text)))))))
+          ((are-backref-p program)
+           (let ((delim (are-backref-delimited-repeat program)))
+             (when (and delim (are-delimited-reference-single-ascii-p delim))
+               (check-workspace workspace pattern text)
+               (return-from match-p (are-backref-match-single-ascii-delimited delim text)))))))))
   (run-pattern pattern text nil poll workspace))
 
 (defun match-span (pattern text &key poll workspace)
@@ -273,16 +346,45 @@ has no captures), following PostgreSQL leftmost-longest/greedy-vs-non-greedy
 match selection. Returns (VALUES NIL NIL) if there is no match or the first
 capture did not participate. Requires PATTERN to be compiled with :CAPTURE T.
 POLL and WORKSPACE follow the same contracts as MATCH-P."
-  #+(and little-endian 64-bit)
+  #+(and sbcl little-endian 64-bit)
   (when (and (not poll) (typep pattern 'compiled-pattern)
-             (typep text 'simple-base-string) (< (length text) 128))
-    (let ((program (car (compiled-pattern-capture-plan pattern))))
-      (when (are-nfa-p program)
-        (let ((run (are-nfa-literal-run program)))
-          (when (and run (not (are-literal-run-assertion run)))
-            (check-workspace workspace pattern text)
-            (return-from match-span (are-match-literal-run run text)))))))
-  (let ((span (make-array 2 :element-type '(unsigned-byte #.sb-vm:n-word-bits))))
+             (typep text 'simple-base-string))
+    (let ((length (length text))
+          (program (car (compiled-pattern-capture-plan pattern))))
+      (cond
+        ((literal-choices-p program)
+         (check-workspace workspace pattern text)
+         (multiple-value-bind (first last) (find-literal-choice program text 0 length)
+           (return-from match-span (if first (values first last) (values nil nil)))))
+        ((and (< length 256) (are-nfa-p program))
+         (let ((probe (are-nfa-start-probe program)))
+           (when (and probe (not (are-start-probe-p probe text 0 length)))
+             (check-workspace workspace pattern text)
+             (return-from match-span (values nil nil))))
+         (let ((run (are-nfa-literal-run program)))
+           (when (and (< length 128) run (not (are-literal-run-assertion run)))
+             (check-workspace workspace pattern text)
+             (return-from match-span (are-match-literal-run run text)))))
+        ((and (< length 256) (literal-program-p program))
+         (let ((short-plan (literal-program-short-plan program)))
+           (when short-plan
+             (check-workspace workspace pattern text)
+             (let* ((probe *are-vector-probe-short-literal*)
+                    (hit (if probe
+                             (funcall (the function probe) short-plan text 0 length)
+                             (are-short-literal-swar-search short-plan text 0 length))))
+               (return-from match-span
+                 (if hit
+                     (values hit (the fixnum (+ (the fixnum hit) (are-short-literal-width short-plan))))
+                     (values nil nil)))))))
+        ((are-backref-p program)
+         (let ((delim (are-backref-delimited-repeat program)))
+           (when (and delim (are-delimited-reference-single-ascii-p delim))
+             (check-workspace workspace pattern text)
+             (let ((width (are-backref-match-single-ascii-delimited delim text)))
+               (return-from match-span
+                 (if width (values 0 width) (values nil nil))))))))))
+  (let ((span (make-array 2 :element-type 'span-word)))
     (declare (dynamic-extent span))
     (if (run-pattern pattern text span poll workspace)
         (values (aref span 0) (aref span 1))

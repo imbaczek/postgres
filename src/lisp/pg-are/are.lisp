@@ -81,9 +81,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defun are-leading-literal-miss-p (character literal alternate &optional uppercase other-uppercase)
   (declare (type character character literal) (type (or null character) alternate uppercase other-uppercase))
   (and (char/= literal character)
-       (not (and alternate (char= alternate character)))
-       (not (and uppercase (char= uppercase character)))
-       (not (and other-uppercase (char= other-uppercase character)))))
+       (not (eql alternate character))
+       (not (eql uppercase character))
+       (not (eql other-uppercase character))))
 
 (defun are-leading-uppercase (literal fold)
   (when (and literal fold)
@@ -101,6 +101,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (defvar *are-vector-probe-short-pair* nil
   "Optional SIMD probe for two packed bytes in a short base-string slice.")
+(defvar *are-vector-probe-short-literal* nil
+  "Optional SIMD rare-pair probe for a packed 2..8-byte literal in a short base-string slice.")
+(declaim (type (or null function) *are-vector-probe-short-literal*))
 (declaim (type (or null function) *are-vector-probe-short-pair*))
 
 (defvar *are-vector-probe-pair* nil
@@ -126,6 +129,10 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-range-lit* nil
   "The optional AVX2 range+literal pair scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-req-pair-range* nil
+  "Optional SIMD probe for CODE at i with TEXT[i-1] in {P0, P1} and TEXT[i+1] in [NLO, NHI].")
+(declaim (type (or null function) *are-vector-probe-req-pair-range*))
+
 (defvar *are-vector-probe-chars8* nil
   "Optional AVX2 probe for up to 8 codepoints (base and wide strings, optional ASCII fold).")
 
@@ -137,6 +144,14 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (defvar *are-vector-probe-wide-teddy3* nil
   "Optional 3-char AVX2 Teddy nibble-LUT scanner for (SIMPLE-ARRAY CHARACTER (*)).")
+
+(defvar *are-vector-probe-teddy3* nil
+  "Optional 3-byte AVX2 Teddy nibble-LUT scanner for SIMPLE-BASE-STRING.")
+
+(defvar *are-vector-probe-short-teddy3* nil
+  "Optional 16-byte AVX 3-byte Teddy scanner for 16..31 candidate starts in SIMPLE-BASE-STRING.")
+
+(declaim (type (or null function) *are-vector-probe-teddy3* *are-vector-probe-short-teddy3*))
 
 (defvar *are-vector-collect-char* nil)
 
@@ -159,12 +174,62 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (declaim (type (or null function) *are-vector-probe-literals*))
 
+(deftype span-word ()
+  #+sbcl '(unsigned-byte #.sb-vm:n-word-bits)
+  #-sbcl 'fixnum)
+
+(defmacro %string-layout-case (text base wide)
+  ;; Some implementations have only one string representation.
+  (if (subtypep 'character 'base-char)
+      `(progn ,@(cdr wide))
+      `(etypecase ,text ,base ,wide)))
+
+(defmacro %with-string-layout (text &body body)
+  `(%string-layout-case ,text
+     (simple-base-string ,@body)
+     ((simple-array character (*)) ,@body)))
+
+(defun %make-lock (&optional name)
+  (declare (ignorable name))
+  #+sbcl (sb-thread:make-mutex :name name)
+  #+ccl (ccl:make-lock name)
+  #+abcl (list nil)
+  #+(and ecl threads) (mp:make-lock :name name)
+  #-(or sbcl ccl abcl (and ecl threads)) nil)
+
+(defmacro %with-lock ((lock) &body body)
+  #+sbcl `(sb-thread:with-mutex (,lock) ,@body)
+  #+abcl `(threads:synchronized-on ,lock ,@body)
+  #+ccl `(ccl:with-lock-grabbed (,lock) ,@body)
+  #+(and ecl threads) `(mp:with-lock (,lock) ,@body)
+  #-(or sbcl ccl abcl (and ecl threads)) `(progn ,lock ,@body))
+
+(defmacro %ensure-cached (place lock &body build)
+  ;; SBCL can read a published value without taking the lock. Elsewhere
+  ;; synchronize both reads and writes, or build privately without a lock.
+  (let ((value (gensym "VALUE")))
+    `(if ,lock
+         (or #+sbcl (let ((,value ,place))
+                      (sb-thread:barrier (:read))
+                      ,value)
+             (%with-lock (,lock)
+               (or ,place
+                   (let ((,value (progn ,@build)))
+                     #+sbcl (sb-thread:barrier (:write))
+                     (setf ,place ,value)))))
+         (or ,place (progn ,@build)))))
+
+(defmacro %memory-barrier (kind)
+  #+sbcl `(sb-thread:barrier (,kind))
+  #-sbcl (declare (ignore kind))
+  #-sbcl nil)
+
 ;; Keep SAP arguments and results unboxed across the alien call.
 ;; An out-of-line wrapper can allocate for them on SBCL.
-#+linux
+#+(and sbcl linux)
 (declaim (inline are-memchr))
 
-#+linux
+#+(and sbcl linux)
 (sb-alien:define-alien-routine ("memchr" are-memchr) sb-alien:system-area-pointer
   (bytes sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))
 
@@ -177,7 +242,7 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
   (declare (type base-char byte) (type simple-base-string text)
            (type fixnum start end)
            (optimize (speed 3) (safety 0)))
-  #+linux
+  #+(and sbcl linux)
   (when (>= (- end start) 256)
     (return-from are-byte-position
       (sb-sys:with-pinned-objects (text)
@@ -212,7 +277,7 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                          (or (not (typep text 'simple-base-string))
                              (and (< c0 256) (< c1 256) (< c2 256) (< c3 256))))))
     (loop for position of-type fixnum = start then limit
-          while (< position end)
+          for nil = (unless (< position end) (loop-finish))
           for limit of-type fixnum = (if poll
                                          (are-poll-chunk-end position end)
                                          end)
@@ -253,7 +318,7 @@ or NIL."
            `((when (and ,poll (< 0 ,start ,poll-end) (zerop (logand ,start 4095)))
                (funcall ,poll))))
        (loop for ,position-var of-type fixnum = ,start then ,limit-var
-             while (< ,position-var ,end)
+             for nil = (unless (< ,position-var ,end) (loop-finish))
              for ,limit-var of-type fixnum = (if ,poll (are-poll-chunk-end ,position-var ,end) ,end)
              for ,tail-var of-type fixnum = ,position-var
              do ,@(when probe-call
@@ -261,9 +326,8 @@ or NIL."
                         (multiple-value-bind (,hit ,rest) ,probe-call
                           (when ,hit (return (the fixnum ,hit)))
                           (setf ,tail-var (the fixnum ,rest))))))
-                (let ((,hit (etypecase ,text
-                              (simple-base-string ,@scalar-tail-form)
-                              ((simple-array character (*)) ,@scalar-tail-form))))
+                (let ((,hit (%with-string-layout ,text
+                              ,@scalar-tail-form)))
                   (when ,hit (return ,hit)))
                 (when (and ,poll (< ,limit-var ,poll-end)
                            ,@(unless (eq poll-end end)
@@ -423,9 +487,11 @@ or NIL."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defmacro %are-ctz (mask type)
     "Return the trailing zero bit count of nonzero MASK, using a hardware VOP when available."
-    (let* ((ctz (find-symbol "COUNT-TRAILING-ZEROS" "SB-KERNEL"))
-           (info (and ctz (ignore-errors (sb-int:info :function :info ctz))))
-           (has-vop (and info (sb-c::fun-info-templates info)))
+    (let* (#+sbcl (ctz (find-symbol "COUNT-TRAILING-ZEROS" "SB-KERNEL"))
+           #+sbcl (info (and ctz (ignore-errors (sb-int:info :function :info ctz))))
+           #+sbcl (has-vop (and info (sb-c::fun-info-templates info)))
+           #-sbcl (ctz nil)
+           #-sbcl (has-vop nil)
            (m (gensym "MASK-")))
       (if has-vop
           `(,ctz (the ,type ,mask))
@@ -442,7 +508,7 @@ or NIL."
   (declare (type (unsigned-byte 64) mask) (optimize (speed 3) (safety 0)))
   (%are-ctz mask (integer 1 #xffffffffffffffff)))
 
-#+(and little-endian 64-bit)
+#+(and sbcl little-endian 64-bit)
 (progn
   (defconstant +swar-ones+ #x0101010101010101)
   (defconstant +swar-highs+ #x8080808080808080)
@@ -514,7 +580,7 @@ The final load stays in bounds and masks lanes already visited."
                        (sb-sys:sap-ref-64 ,data ,base) ,bytes)))
                (declare (inline ,visit ,at))
                ,@(when ascii
-                   `((loop while (<= ,cursor ,last-pair)
+                   `((loop for nil = (unless (<= ,cursor ,last-pair) (loop-finish))
                            for ,low of-type (unsigned-byte 64) = (,at ,cursor)
                            for ,high of-type (unsigned-byte 64) =
                                                                 (,at (the fixnum (+ ,cursor 8)))
@@ -553,7 +619,7 @@ The final load stays in bounds and masks lanes already visited."
     "Visit the matching offsets in MASK from low lane to high lane."
     (let ((remaining (gensym "REMAINING")))
       `(loop with ,remaining of-type (unsigned-byte 64) = ,mask
-             while (plusp ,remaining)
+             for nil = (unless (plusp ,remaining) (loop-finish))
              for ,hit of-type fixnum = (the fixnum (+ ,base (swar-first-lane ,remaining)))
              do ,@body
                 (setf ,remaining (logand ,remaining (1- ,remaining))))))
@@ -647,7 +713,7 @@ The final load stays in bounds and masks lanes already visited."
         (values start end count)
         (values start end starts ends))))
 
-#+(and little-endian 64-bit)
+#+(and sbcl little-endian 64-bit)
 (defun are-short-literal-find (text start end packed width)
   "Search a short base-string slice for a packed literal of up to eight bytes."
   (declare (type simple-base-string text)
@@ -681,7 +747,7 @@ The final load stays in bounds and masks lanes already visited."
                    (when (and (plusp candidates) (plusp delta))
                      (setf candidates (logand candidates
                                               (swar-eq (sb-sys:sap-ref-64 data (+ base delta)) second))))
-                   (loop while (plusp candidates)
+                   (loop for nil = (unless (plusp candidates) (loop-finish))
                          for lane of-type (integer 0 7) = (swar-first-lane candidates)
                          for index of-type fixnum = (+ base lane)
                          while (<= index limit)
@@ -772,6 +838,103 @@ The final load stays in bounds and masks lanes already visited."
                     (setf pos1 offset rank1 rank))))
     (values pos0 pos1)))
 
+#+(and sbcl little-endian 64-bit)
+(defstruct (are-short-literal (:constructor %make-are-short-literal))
+  "Precomputed rare-pair plan for an unanchored ASCII literal of 2..8 bytes."
+  (packed 0 :type (unsigned-byte 64) :read-only t)
+  (mask 0 :type (unsigned-byte 64) :read-only t)
+  (bcast0 0 :type (unsigned-byte 64) :read-only t)
+  (bcast1 0 :type (unsigned-byte 64) :read-only t)
+  (width 2 :type (integer 2 8) :read-only t)
+  (pos0 0 :type (integer 0 7) :read-only t)
+  (pos1 1 :type (integer 0 7) :read-only t)
+  (max-pos 1 :type (integer 0 7) :read-only t)
+  (c0 0 :type (unsigned-byte 8) :read-only t)
+  (c1 0 :type (unsigned-byte 8) :read-only t))
+
+#+(and sbcl little-endian 64-bit)
+(defun make-are-short-literal (pattern first last)
+  "Build a rare-pair short literal plan for ASCII PATTERN[FIRST..LAST) of width 2..8."
+  (declare (type simple-string pattern) (type fixnum first last))
+  (let* ((width (- last first))
+         (packed (loop for index from first below last
+                       for shift from 0 by 8
+                       sum (ash (char-code (char pattern index)) shift)))
+         (mask (ldb (byte (* width 8) 0) #xffffffffffffffff)))
+    (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last nil)
+      (let ((c0 (char-code (char pattern (+ first pos0))))
+            (c1 (char-code (char pattern (+ first pos1)))))
+        (%make-are-short-literal
+         :packed packed :mask mask
+         :bcast0 (swar-broadcast c0) :bcast1 (swar-broadcast c1)
+         :width width :pos0 pos0 :pos1 pos1 :max-pos (max pos0 pos1)
+         :c0 c0 :c1 c1)))))
+
+#+(and sbcl little-endian 64-bit)
+(defun are-short-literal-swar-search (plan text start end)
+  "Search a validated base-string slice [START, END) using a rare-pair SWAR plan."
+  (declare (type are-short-literal plan)
+           (type simple-base-string text)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (let* ((width (are-short-literal-width plan))
+         (limit (- end width)))
+    (declare (type fixnum limit))
+    (when (< limit start)
+      (return-from are-short-literal-swar-search nil))
+    (let* ((pos0 (are-short-literal-pos0 plan))
+           (pos1 (are-short-literal-pos1 plan))
+           (max-pos (are-short-literal-max-pos plan))
+           (last-word (- end 8))
+           (last-pair (- last-word max-pos)))
+      (declare (type fixnum last-word last-pair))
+      (when (< last-pair start)
+        (let ((c0 (are-short-literal-c0 plan))
+              (c1 (are-short-literal-c1 plan))
+              (packed (are-short-literal-packed plan)))
+          (return-from are-short-literal-swar-search
+            (loop for index of-type fixnum from start to limit
+                  when (and (= (char-code (char text (+ index pos0))) c0)
+                            (= (char-code (char text (+ index pos1))) c1)
+                            (loop for byte of-type fixnum below width
+                                  always (= (ldb (byte 8 (* byte 8)) packed)
+                                            (char-code (char text (+ index byte))))))
+                    return index))))
+      (let ((bcast0 (are-short-literal-bcast0 plan))
+            (bcast1 (are-short-literal-bcast1 plan))
+            (packed (are-short-literal-packed plan))
+            (mask (are-short-literal-mask plan)))
+        (sb-sys:with-pinned-objects (text)
+          (let ((data (sb-sys:vector-sap text)))
+            (flet ((check8 (base skip)
+                     (declare (type fixnum base) (type (integer 0 7) skip))
+                     (let ((candidates (logand (swar-tail-mask skip)
+                                               (swar-eq (sb-sys:sap-ref-64 data (+ base pos0)) bcast0))))
+                       (declare (type (unsigned-byte 64) candidates))
+                       (when (plusp candidates)
+                         (setf candidates (logand candidates
+                                                  (swar-eq (sb-sys:sap-ref-64 data (+ base pos1)) bcast1)))
+                         (loop while (plusp candidates)
+                               for lane of-type (integer 0 7) = (swar-first-lane candidates)
+                               for pos of-type fixnum = (+ base lane)
+                               while (<= pos limit)
+                               for word of-type (unsigned-byte 64) =
+                                 (if (<= pos last-word)
+                                     (sb-sys:sap-ref-64 data pos)
+                                     (ash (sb-sys:sap-ref-64 data last-word)
+                                          (* (the (integer -7 -1) (- last-word pos)) 8)))
+                               when (= packed (logand mask word))
+                                 do (return-from are-short-literal-swar-search pos)
+                               do (setf candidates (logand candidates (1- candidates))))))))
+              (declare (inline check8))
+              (loop with full-limit of-type fixnum = (min limit last-pair)
+                    for index of-type fixnum from start by 8
+                    while (<= index full-limit)
+                    do (check8 index 0)
+                    finally (when (<= index limit)
+                              (check8 last-pair (the (integer 0 7) (- index last-pair))))))))
+        nil))))
+
 #+(and linux sb-unicode)
 (sb-alien:define-alien-routine ("wmemchr" are-wmemchr) sb-alien:system-area-pointer
   (chars sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))
@@ -803,8 +966,9 @@ The final load stays in bounds and masks lanes already visited."
          (last-start (- subject-end width))
          (start (if (and anchored-end (not anchored-start)) last-start subject-start))
          (limit (if (or anchored-start anchored-end) start last-start))
-         (seek-p (>= (- limit start) 64)))
-    (declare (type fixnum width last-start start limit) (ignorable seek-p))
+         (seek-p (>= (- limit start) 64))
+         (until-poll 4096))
+    (declare (type fixnum width last-start start limit until-poll) (ignorable seek-p))
     (when (or (< last-start subject-start)
               (and anchored-start anchored-end (> last-start subject-start)))
       (return-from are-literal-find nil))
@@ -828,7 +992,18 @@ The final load stays in bounds and masks lanes already visited."
               (when (string= pattern text :start1 first :end1 last :start2 candidate :end2 end)
                 (return-from are-literal-find (values candidate end)))
               (setf start (1+ candidate)))))))
-    (macrolet ((scan (fold)
+    (macrolet ((matches (fold polling skip-first)
+                 `(loop for index of-type fixnum from ,(if skip-first '(1+ first) 'first) below last
+                        for target of-type fixnum from ,(if skip-first '(1+ offset) 'offset)
+                        ,@(when polling
+                            '(do (when (zerop (decf until-poll))
+                                   (funcall poll)
+                                   (setf until-poll 4096))))
+                        always ,(if fold
+                                    '(char= (are-fold-c (char pattern index))
+                                            (are-fold-c (char text target)))
+                                    '(char= (char pattern index) (char text target)))))
+               (scan (fold)
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
                          (uppercase (are-leading-uppercase leading ,fold))
@@ -862,15 +1037,7 @@ The final load stays in bounds and masks lanes already visited."
                                                               c0 c1 delta fold0 fold1 poll)))
                                                     (unless hit (return))
                                                     (setf offset (the fixnum (- (the fixnum hit) pos0))))))
-                                            ,(if fold
-                                                 `(loop for index of-type fixnum from first below last
-                                                        for target of-type fixnum from offset
-                                                        for expected = (char pattern index)
-                                                        for actual = (char text target)
-                                                        always (char= (are-fold-c expected) (are-fold-c actual)))
-                                                 `(loop for index of-type fixnum from first below last
-                                                        for target of-type fixnum from offset
-                                                        always (char= (char pattern index) (char text target)))))
+                                            (if poll (matches ,fold t nil) (matches ,fold nil nil)))
                                     return (values offset (the fixnum (+ offset width))))))
                         (loop for offset of-type fixnum from start to limit
                               do (when (and poll (zerop (logand offset 4095))) (funcall poll))
@@ -881,21 +1048,12 @@ The final load stays in bounds and masks lanes already visited."
                                                        (or (are-seek-literal leading text (1+ offset)
                                                                              (1+ limit) poll nil uppercase)
                                                            (return)))))
-                                        ,(if fold
-                                             `(loop for index of-type fixnum from (1+ first) below last
-                                                    for target of-type fixnum from (1+ offset)
-                                                    for expected = (char pattern index)
-                                                    for actual = (char text target)
-                                                    always (char= (are-fold-c expected) (are-fold-c actual)))
-                                             `(loop for index of-type fixnum from (1+ first) below last
-                                                    for target of-type fixnum from (1+ offset)
-                                                    always (char= (char pattern index) (char text target)))))
+                                        (if poll (matches ,fold t t) (matches ,fold nil t)))
                                 return (values offset (the fixnum (+ offset width)))))))
                (dispatch ()
                  '(if ignore-case (scan t) (scan nil))))
-      (etypecase text
-        (simple-base-string (dispatch))
-        ((simple-array character (*)) (dispatch))))))
+      (%with-string-layout text
+        (dispatch)))))
 
 (declaim (inline are-literal-pattern))
 (defun are-literal-pattern (pattern ignore-case &optional newline-stop newline-anchor expanded)
@@ -948,22 +1106,23 @@ The third value is a diagnostic if the prefix is invalid."
            (values nil t first))
           (t (are-execute-literal text pattern first last fold anchored-start anchored-end span poll)))))
 
-(defconstant +are-dot+ #x80000000)
-(defconstant +are-non-newline+ #x80000001)
-(defconstant +are-digit+ #x80000002)
-(defconstant +are-non-digit+ #x80000003)
-(defconstant +are-space+ #x80000004)
-(defconstant +are-non-space+ #x80000005)
-(defconstant +are-word+ #x80000006)
-(defconstant +are-non-word+ #x80000007)
-(defconstant +are-never+ #x80000008)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +are-dot+ #x80000000)
+  (defconstant +are-non-newline+ #x80000001)
+  (defconstant +are-digit+ #x80000002)
+  (defconstant +are-non-digit+ #x80000003)
+  (defconstant +are-space+ #x80000004)
+  (defconstant +are-non-space+ #x80000005)
+  (defconstant +are-word+ #x80000006)
+  (defconstant +are-non-word+ #x80000007)
+  (defconstant +are-never+ #x80000008))
 
 (declaim (inline are-escape-atom))
 (defun are-escape-atom (code)
   "Convert a decoded character escape CODE to an atom value.
-Literal codes outside SBCL's character range (>= CHAR-CODE-LIMIT) can never
-match any character and would collide with packed atom tag bits (bits 28-30),
-so map them to the consuming non-matching atom +ARE-NEVER+."
+Literal codes at or above CHAR-CODE-LIMIT cannot match a character and
+may collide with packed atom tag bits (bits 28-30). Map them to the
+consuming non-matching atom +ARE-NEVER+."
   (declare (type (unsigned-byte 32) code))
   (if (and (>= code char-code-limit) (< code +are-dot+))
       +are-never+
@@ -975,8 +1134,7 @@ so map them to the consuming non-matching atom +ARE-NEVER+."
   (let ((value 0)
         (end start)
         (limit (min (length pattern) (+ start maximum))))
-    (loop while (< end limit)
-          for code = (char-code (char pattern end))
+    (loop for code = (if (< end limit) (char-code (char pattern end)) (loop-finish))
           for digit = (cond ((<= 48 code 57) (- code 48))
                             ((<= 65 code 70) (- code 55))
                             ((<= 97 code 102) (- code 87)))
@@ -993,7 +1151,7 @@ so map them to the consuming non-matching atom +ARE-NEVER+."
       ;; Like lexdigits(), accumulate in the unsigned C character width.
       (let ((value 0)
             (end position))
-        (loop while (< end (min length (+ position 255)))
+        (loop for nil = (unless (< end (min length (+ position 255))) (loop-finish))
               for digit = (- (char-code (char pattern end)) 48)
               while (<= 0 digit 9)
               do (setf value (ldb (byte 32 0) (+ (* value 10) digit)))
@@ -1002,10 +1160,9 @@ so map them to the consuming non-matching atom +ARE-NEVER+."
           (return-from are-numeric-escape (values value end t)))))
     (let ((value 0)
           (end position))
-      (loop while (< end (min length (+ position 3)))
+      (loop for nil = (unless (< end (min length (+ position 3))) (loop-finish))
             for digit = (- (char-code (char pattern end)) 48)
-            while (<= 0 digit 7)
-            for candidate = (+ (* value 8) digit)
+            for candidate = (if (<= 0 digit 7) (+ (* value 8) digit) (loop-finish))
             while (<= candidate 255)
             do (setf value candidate)
                (incf end))
@@ -1077,8 +1234,7 @@ so map them to the consuming non-matching atom +ARE-NEVER+."
              (when expanded (setf index (are-skip-expanded-space pattern index)))
              (let ((first index)
                    (count 0))
-               (loop while (< index limit)
-                     for digit = (- (char-code (char pattern index)) 48)
+               (loop for digit = (if (< index limit) (- (char-code (char pattern index)) 48) (loop-finish))
                      while (<= 0 digit 9)
                      do (setf count (+ (* 10 count) digit))
                         (when (> count 255) (return-from are-fixed-repeat-count nil))
@@ -1378,8 +1534,7 @@ so map them to the consuming non-matching atom +ARE-NEVER+."
                     (let ((code (char-code character)))
                       (when (< code char-code-limit) (values code next)))))))))
       (loop for first = t then nil
-            while (< index end)
-            for character = (char pattern index)
+            for character = (if (< index end) (char pattern index) (loop-finish))
             do (cond
                  ((and (not first) (char= character #\]))
                   (when (plusp intervals) (setf (aref atoms (1- storage)) intervals))
@@ -1470,10 +1625,9 @@ Return its width and anchors, or NIL if another matcher must handle it."
       (setf anchored-start :string)
       (incf index 2))
     (labels ((compile-sequence (in-group)
-               (loop while (progn
-                             (setf index (are-skip-regex-comments pattern index syntax expanded))
-                             (< index last))
-                     for character = (char pattern index)
+               (loop for character = (progn
+                                       (setf index (are-skip-regex-comments pattern index syntax expanded))
+                                       (if (< index last) (char pattern index) (loop-finish)))
                      for escaped = (and basic (char= character #\\))
                      for begin = width
                      for group-start = groups
@@ -1660,9 +1814,8 @@ Return its width and anchors, or NIL if another matcher must handle it."
                  for code = (char-code (char text index))
                  unless (eq outside-p (are-range-code-p code low high fold))
                  return index)))
-    (etypecase text
-      (simple-base-string (scan))
-      ((simple-array character (*)) (scan)))))
+    (%with-string-layout text
+      (scan))))
 
 (defun are-seek-range-chunks (text start end low high fold poll displacement &optional outside-p)
   "Seek in candidate offsets, polling before crossing a candidate chunk boundary."
@@ -1683,8 +1836,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
       (declare (inline probe))
       (if poll
           (loop for index of-type fixnum = start then limit
-                while (< index end)
-                for limit of-type fixnum = (are-poll-chunk-end index end)
+                for limit of-type fixnum = (if (< index end) (are-poll-chunk-end index end) (loop-finish))
                 do (when (zerop (logand index 4095)) (funcall poll))
                    (let ((found (probe index limit)))
                      (when found (return found))))
@@ -1815,7 +1967,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
                               (let ((hit
                                       (if (and poll (plusp lit1-pos))
                                           (loop for pos of-type fixnum = (1+ offset) then chunk-end
-                                                while (< pos candidate-end)
+                                                for nil = (unless (< pos candidate-end) (loop-finish))
                                                 for chunk-end of-type fixnum = (are-poll-chunk-end pos candidate-end)
                                                 do (when (zerop (logand pos 4095)) (funcall poll))
                                                    (let ((found (are-seek-literal-pair
@@ -1873,12 +2025,9 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (defun are-fixed-find (text atoms width fold anchored-start anchored-end poll
                        &optional (subject-start 0) (subject-end (length text)))
-  ;; Specialize character loads once for each of SBCL's two string layouts.
-  (etypecase text
-    (simple-base-string
-     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end))
-    ((simple-array character (*))
-     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end))))
+  ;; Specialize character loads when base and wide strings have distinct layouts.
+  (%with-string-layout text
+    (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end)))
 
 (defstruct are-fixed-program
   (atoms (make-array 0 :element-type '(unsigned-byte 32)) :type (simple-array (unsigned-byte 32) (*)))

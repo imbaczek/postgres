@@ -7,22 +7,27 @@
 (defstruct (are-backref-workspace
             (:constructor make-are-backref-workspace
                 (&optional (frontier-size 0) (endpoint-size 0) (capture-size +are-capture-slots+)
-                   (repeat-size 512) (repeat-retain-limit 0))))
+                   (repeat-size 512) (repeat-retain-limit 0)
+                 &aux (starts (make-array capture-size :element-type 'fixnum))
+                      (ends (make-array capture-size :element-type 'fixnum))
+                      (frontier (make-array frontier-size :element-type 'fixnum))
+                      (endpoints (make-array endpoint-size :element-type 'bit))
+                      (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
   "Reusable scratch for one active compiled match."
-  (starts (make-array capture-size :element-type 'fixnum) :type (simple-array fixnum (*)))
-  (ends (make-array capture-size :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (starts (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (ends (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
   (split-starts (make-array +are-nfa-states+ :element-type 'fixnum)
    :type (simple-array fixnum (*)) :read-only t)
   (split-ends (make-array +are-nfa-states+ :element-type 'fixnum)
    :type (simple-array fixnum (*)) :read-only t)
-  (frontier (make-array frontier-size :element-type 'fixnum)
+  (frontier (make-array 0 :element-type 'fixnum)
    :type (simple-array fixnum (*)))
-  (endpoints (make-array endpoint-size :element-type 'bit) :type simple-bit-vector)
+  (endpoints #* :type simple-bit-vector)
   ;; Both sizes count fixnum slots. A zero retain limit leaves all extra
   ;; capacity under temporary ownership.
-  (repeat-stack (make-array repeat-size :element-type 'fixnum)
+  (repeat-stack (make-array 0 :element-type 'fixnum)
    :type (simple-array fixnum (*)))
-  (repeat-retain-limit repeat-retain-limit :type fixnum :read-only t)
+  (repeat-retain-limit 0 :type fixnum :read-only t)
   (budget (make-array 1 :element-type 'fixnum) :type (simple-array fixnum (1)) :read-only t))
 
 (defstruct are-backref-unit-reference
@@ -415,9 +420,15 @@ The second value is true when the rewrite removes every reference."
 
 (defstruct are-delimited-reference
   (delimiter #\Space :type character :read-only t)
+  (delimiter-code 32 :type (unsigned-byte 32) :read-only t)
   (capture-run nil :read-only t)
   (minimum 1 :type fixnum :read-only t)
-  (maximum nil :type (or null fixnum) :read-only t))
+  (maximum nil :type (or null fixnum) :read-only t)
+  (single-ascii-p nil :type boolean :read-only t)
+  (run-low 0 :type (unsigned-byte 8) :read-only t)
+  (run-high 0 :type (unsigned-byte 8) :read-only t)
+  (run-min 1 :type fixnum :read-only t)
+  (run-max nil :type (or null fixnum) :read-only t))
 
 (defun are-build-backref-delimited-repeat (tree capture)
   ;; A delimiter excluded from the capture fixes the only capture endpoint.
@@ -435,8 +446,29 @@ The second value is true when the rewrite removes every reference."
                      (values (second unit) (third (first tail)) (fourth (first tail)))))))
         (when (and (typep delimiter '(integer 0 (#.char-code-limit))) (plusp minimum)
                    (plusp (second run)) (are-run-excludes-code-p run delimiter))
-          (make-are-delimited-reference :delimiter (code-char delimiter) :capture-run run
-                                        :minimum minimum :maximum maximum))))))
+          (let* ((atom (first run))
+                 (run-min (second run))
+                 (run-max (third run)))
+            (multiple-value-bind (low high)
+                (cond ((typep atom '(integer 0 127)) (values atom atom))
+                      ((integerp atom) (are-fixed-atom-range atom))
+                      ((and (consp atom) (eq (first atom) :class)
+                            (null (second atom)) (= (length (third atom)) 1))
+                       (let ((range (svref (third atom) 0)))
+                         (values (car range) (cdr range)))))
+              (let ((single-ascii-p (and (= minimum 1) (eql maximum 1)
+                                         (< delimiter 128)
+                                         low high (<= 0 low high 127))))
+                (make-are-delimited-reference
+                 :delimiter (code-char delimiter)
+                 :delimiter-code delimiter
+                 :capture-run run
+                 :minimum minimum :maximum maximum
+                 :single-ascii-p single-ascii-p
+                 :run-low (if single-ascii-p low 0)
+                 :run-high (if single-ascii-p high 0)
+                 :run-min run-min
+                 :run-max run-max)))))))))
 
 (defun are-build-backref (tree fold lookarounds has-lookarounds)
   (unless (eq (first tree) :sequence) (return-from are-build-backref nil))
@@ -638,8 +670,7 @@ The second value is true when the rewrite removes every reference."
                      (unless (char= (char text source) (char text target))
                        (return-from are-backref-identical-p nil))
                      (loop for done of-type fixnum = 1 then (+ done chunk)
-                           while (< done width)
-                           for remaining of-type fixnum = (aref budget 0)
+                           for remaining of-type fixnum = (if (< done width) (aref budget 0) (loop-finish))
                            for chunk of-type fixnum = (min 4096 (- width done) (1+ remaining))
                            for start1 of-type fixnum = (+ source done)
                            for start2 of-type fixnum = (+ target done)
@@ -654,14 +685,12 @@ The second value is true when the rewrite removes every reference."
                                 (funcall poll))
                               (when diff (return nil))
                            finally (return t)))))
-        (etypecase text
-          (simple-base-string (scan))
-          ((simple-array character (*)) (scan))))
+        (%with-string-layout text
+          (scan)))
       (macrolet ((scan ()
                    '(let ((work (aref budget 0)))
                      (declare (type fixnum work))
-                     (loop repeat width
-                           for left of-type fixnum from source
+                     (loop for left of-type fixnum from source below (+ source width)
                            for right of-type fixnum from target
                            for a = (char text left)
                            for b = (char text right)
@@ -677,9 +706,8 @@ The second value is true when the rewrite removes every reference."
                                 (return nil)
                            finally (setf (aref budget 0) work)
                                    (return t)))))
-        (etypecase text
-          (simple-base-string (scan))
-          ((simple-array character (*)) (scan))))))
+        (%with-string-layout text
+          (scan)))))
 
 (declaim (inline are-backref-scan-narrow))
 (defun are-backref-scan-narrow (program text start budget poll visit &optional (limit (length text)) (first-end start))
@@ -714,9 +742,8 @@ The second value is true when the rewrite removes every reference."
                                (are-nfa-step live
                                              (char-code (if fold (are-fold-c character) character))
                                              atoms next classes fold)))))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-backref-region-matches-p))
 (defun are-backref-region-matches-p (region text start end budget poll)
@@ -1225,7 +1252,7 @@ The second value is true when the rewrite removes every reference."
 (defun are-backref-exec-core (program text span poll budget)
   "Return match and handled flags. Excessive candidate work requests fallback."
   (declare (type are-backref program) (type simple-string text)
-           (type (or null (simple-array (unsigned-byte #.sb-vm:n-word-bits) (*))) span)
+           (type (or null (simple-array span-word (*))) span)
            (type (or null function) poll)
            (type (simple-array fixnum (1)) budget) (optimize (speed 3)))
   (when poll (funcall poll))
@@ -1257,7 +1284,8 @@ The second value is true when the rewrite removes every reference."
       (values nil t))))
 
 (declaim (inline call-with-are-backref-scratch))
-(defun call-with-are-backref-scratch (needed wide-variable-p text workspace function)
+(defun call-with-are-backref-scratch (needed wide-variable-p text workspace function
+                                    &optional dissection-width)
   (declare (dynamic-extent function))
   (let* ((*are-backref-frontier*
            (when (plusp needed)
@@ -1267,7 +1295,9 @@ The second value is true when the rewrite removes every reference."
                    (make-array needed :element-type 'fixnum)))))
          (*are-backref-endpoints*
            (when wide-variable-p
-             (let* ((needed-bits (are-backref-endpoint-workspace-size text))
+             (let* ((needed-bits (if dissection-width
+                                     (* 2 (1+ dissection-width))
+                                     (are-backref-endpoint-workspace-size text)))
                     (cached (when workspace (are-backref-workspace-endpoints workspace))))
                (if (and cached (>= (length cached) needed-bits))
                    cached
@@ -1279,7 +1309,7 @@ The second value is true when the rewrite removes every reference."
   "Match a single captured character immediately followed by its reference."
   (declare (ignorable poll span)
            (type are-nfa program) (type fixnum state) (type simple-string text)
-           (type (or null (simple-array (unsigned-byte #.sb-vm:n-word-bits) (*))) span)
+           (type (or null (simple-array span-word (*))) span)
            (type (or null function) poll) (optimize (speed 3)))
   (when poll (funcall poll))
   (let ((atom (aref (are-nfa-atoms program) state))
@@ -1306,9 +1336,8 @@ The second value is true when the rewrite removes every reference."
                    do (when span (setf (aref span 0) index (aref span 1) (1+ index)))
                    (return (values t t))
                    finally (return (values nil t)))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-backref-delimited-copy-p))
 (defun are-backref-delimited-copy-p (text start width poll)
@@ -1322,6 +1351,34 @@ The second value is true when the rewrite removes every reference."
                                       :start2 (+ start index) :end2 (+ start end)))
       (string= text text :end1 width :start2 start :end2 (+ start width))))
 
+(declaim (inline are-backref-match-single-ascii-delimited))
+(defun are-backref-match-single-ascii-delimited (plan text)
+  "Match ^([low-high]{min,max})D\\1$ on a simple base string in one pass.
+Returns the capture width on a match, or NIL on a miss."
+  (declare (type are-delimited-reference plan)
+           (type simple-base-string text)
+           (optimize (speed 3) (safety 0)))
+  (let ((length (length text)))
+    (declare (type fixnum length))
+    (when (oddp length)
+      (let ((width (ash length -1))
+            (run-min (are-delimited-reference-run-min plan))
+            (run-max (are-delimited-reference-run-max plan)))
+        (declare (type fixnum width run-min))
+        (when (and (>= width run-min)
+                   (or (null run-max) (<= width (the fixnum run-max)))
+                   (= (char-code (char text width))
+                      (are-delimited-reference-delimiter-code plan)))
+          (let ((low (are-delimited-reference-run-low plan))
+                (high (are-delimited-reference-run-high plan))
+                (second (the fixnum (1+ width))))
+            (declare (type (unsigned-byte 8) low high) (type fixnum second))
+            (when (loop for index of-type fixnum below width
+                        for code of-type (unsigned-byte 8) = (char-code (char text index))
+                        always (and (= code (char-code (char text (the fixnum (+ second index)))))
+                                    (<= low code high)))
+              width)))))))
+
 (defun are-backref-match-delimited-repeat (plan text span poll)
   (declare (type are-delimited-reference plan) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))
@@ -1331,6 +1388,12 @@ The second value is true when the rewrite removes every reference."
     ;; width and hence the delimiter position.
     (when (and (null poll) (eql (are-delimited-reference-maximum plan) 1)
                (= (are-delimited-reference-minimum plan) 1))
+      (when (and (are-delimited-reference-single-ascii-p plan)
+                 (typep text 'simple-base-string))
+        (let ((width (are-backref-match-single-ascii-delimited plan text)))
+          (when (and span width)
+            (setf (aref span 0) 0 (aref span 1) width))
+          (return-from are-backref-match-delimited-repeat (values (not (null width)) t))))
       (let* ((width (ash length -1))
              (matched (and (oddp length) (char= (char text width) delimiter)
                            (are-backref-delimited-copy-p text (1+ width) width nil)
@@ -2867,7 +2930,7 @@ The second value is true when the rewrite removes every reference."
 
 (defun are-capture-sequence-exec-core (program text span poll starts ends split-starts split-ends budget)
   (declare (type are-capture-sequence program) (type simple-string text)
-           (type (or null (simple-array (unsigned-byte #.sb-vm:n-word-bits) (*))) span)
+           (type (or null (simple-array span-word (*))) span)
            (type (or null function) poll)
            (type (simple-array fixnum (1)) budget) (optimize (speed 3)))
   (setf (aref budget 0) +are-backref-work-limit+)

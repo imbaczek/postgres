@@ -1,8 +1,10 @@
 cl-pg-are
 
 This standalone library is distributed under the PostgreSQL License below.
-Portions adapted from PostgreSQL's regular expression engine also carry
-the Henry Spencer and Tcl notices and terms reproduced in are.lisp.
+Portions adapted from PostgreSQL's regular expression engine and its
+test_regex fixtures carry the Henry Spencer and Tcl notices and terms
+reproduced in are.lisp. The fixtures adapt Tcl's tests/reg.test via
+PostgreSQL's src/test/modules/test_regex into Common Lisp test cases.
 
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 

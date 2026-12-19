@@ -1,16 +1,22 @@
 # cl-pg-are
 
-`pg-are` is a fast, standalone SBCL library implementing PostgreSQL Advanced Regular
-Expressions (ARE) with C-collation character semantics. It depends only on SBCL
-and ASDF.
+`pg-are` is a fast, standalone Common Lisp library implementing PostgreSQL
+Advanced Regular Expressions (ARE) with C-collation character semantics.
+The library and test suite use ASDF and require no third-party Lisp libraries.
+
+The portable matcher uses scalar scans. SBCL can also use SWAR or AVX2
+acceleration on supported platforms. The test suite has passed on Linux
+x86-64 with SBCL 2.6.11.47, Clozure CL (CCL) 1.14, ECL 21.2.1, ABCL 1.9.2
+on OpenJDK 21, and GNU CLISP 2.49.93+.
 
 **AI usage disclosure.** This project was built primarily by GPT 6.2 Sol,
 with a substantial contribution from Gemini 4 Neon.
 
 ## Loading and testing
 
-Add this directory to ASDF's source registry or run the following from the
-repository root.
+Run the following from the repository root. If your Lisp ships without ASDF
+(as with Ubuntu's CLISP), replace `(require :asdf)` with
+`(load "/path/to/asdf.lisp")`.
 
 ```lisp
 (require :asdf)
@@ -18,26 +24,142 @@ repository root.
 (asdf:load-system "pg-are")
 ```
 
-In that REPL, run `(asdf:test-system "pg-are")`. From a shell in the
-repository root, run the full suite with:
+Run `(asdf:test-system "pg-are")` in the same REPL to run the full suite.
+The separate `pg-are/tests` system includes PostgreSQL regression cases and
+reduced Rebar workloads. Loading `pg-are` alone leaves the tests and fixtures
+unloaded.
+
+### Running the suite from a shell
+
+From the repository root, set these two shell variables once.
+
+```sh
+load_asd='(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))'
+run_tests='(asdf:test-system "pg-are")'
+```
+
+Then run the command for your implementation in the same shell.
 
 ```sh
 sbcl --no-userinit --no-sysinit --non-interactive \
   --eval '(require :asdf)' \
   --eval '(declaim (sb-ext:muffle-conditions sb-ext:compiler-note))' \
-  --eval '(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))' \
-  --eval '(asdf:test-system "pg-are")'
+  --eval "$load_asd" --eval "$run_tests"
+
+ccl -n -b -e '(require :asdf)' -e "$load_asd" -e "$run_tests" -e '(quit)'
+
+ecl -norc -eval '(require :asdf)' -eval "$load_asd" -eval "$run_tests" -eval '(quit)'
+
+abcl --noinit --batch --eval '(require :asdf)' --eval "$load_asd" --eval "$run_tests"
+
+clisp -q -norc -i "$HOME/.local/share/clisp/asdf.lisp" -x "$load_asd" -x "$run_tests"
 ```
 
-On a fresh build, SBCL can emit optimization notes such as “Type assertion
-too complex to check efficiently.” The `muffle-conditions` line hides those
-notes for this invocation while leaving warnings, errors, and test failures
-visible. Remove that line to see the optimization diagnostics.
+- **SBCL** hides compiler optimization notes for this invocation. Remove
+  the `muffle-conditions` line to see them.
+- **ABCL** 1.9.2 passed on OpenJDK 21 with the JVM option
+  `--add-opens=java.base/java.lang=ALL-UNNAMED`. Ubuntu 24.04's ABCL 1.9.0
+  failed to create threads on this JDK.
+- **CLISP** loads ASDF explicitly. Adjust the `-i` path to your copy of
+  `asdf.lisp`. CLISP may warn that ASDF is adding a method to the already
+  called generic function `PERFORM` when it registers the test system.
+
+The suite checks how matching time scales with subject length on all five
+implementations. The 250 ms limit for the 64,000-character case applies
+only to SBCL. The shared-scanner concurrency test runs on threaded SBCL,
+CCL, threaded ECL, and ABCL.
+
+### Refreshing PostgreSQL cases
+
+Each row in [postgres-cases.lisp](postgres-cases.lisp) records the source
+SQL line number, pattern, subject, case-folding flag and expected result.
+The [importer](tools/import-postgres-tests.py) reads PostgreSQL's checked-in
+results, so it needs no running database. To reproduce the table with Python
+3.10+ and a PostgreSQL checkout containing the [pinned source files](https://github.com/postgres/postgres/tree/45762084545ec14dbbe66ace1d69d7e89f8978ac/src/test/modules/test_regex),
+run
+
+```sh
+python3 tools/import-postgres-tests.py ../postgres/src/test/modules/test_regex \
+  > postgres-cases.lisp.new && mv postgres-cases.lisp.new postgres-cases.lisp
+```
+
+The table covers 618 of 669 calls in `test_regex.sql`. The remaining 51 use
+partial-match reporting (28), execution flags unavailable through this API
+(12), synthetic collation rules (6), or invalid harness flag combinations (5).
+
+When updating the upstream revision, review changes to both input files,
+update `SOURCE_COMMIT` and `SOURCE_HASHES` in the importer, then regenerate
+the table and run the suite. Add local regressions to `tests.lisp` so they
+survive regeneration.
+
+### Coverage-guided testing
+
+The optional [fuzz runner](tools/fuzz.sh) uses SBCL's `sb-cover` to guide
+case generation. It starts with bounded PostgreSQL examples and local
+regressions, generates patterns together with candidate subjects, and
+mutates cases that reach new code. Run it separately from benchmarks,
+since instrumentation changes the cost of matching.
+
+```sh
+tools/fuzz.sh --seed 42 --iterations 1000
+tools/fuzz.sh --seed 42 --seconds 60 --postgres ../postgres --coverage fuzz-coverage/
+tools/fuzz.sh --postgres ../postgres --replay fuzz-findings/
+```
+
+The runner checks Boolean matches, capture offsets, captured strings and
+diagnostics across the public APIs, including workspace and slice variants.
+It tests ASCII subjects as both base and wide strings. Dedicated generators
+exercise ambiguous capture splits, delimited fields and matches around
+vector and short-string boundaries.
+
+To measure the fast paths separately, give each backend its own report directory.
+
+```sh
+for backend in auto swar swar-bmi2; do
+  tools/fuzz.sh --backend "$backend" --seed 42 --iterations 1000 \
+    --postgres ../postgres --coverage "fuzz-coverage/backends/$backend" || break
+done
+```
+
+The runner prints the selected backend. The default `auto` uses normal
+dispatch. Check for `Backend: avx2` when measuring SIMD. Both SWAR modes
+disable AVX2 in the runner's private build. `swar` uses portable field
+validation and `swar-bmi2` requires BMI2 support from both SBCL and the CPU.
+An unavailable explicit backend exits with status 2. Omit `--postgres
+../postgres` to run only the Lisp comparisons.
+
+Every third iteration draws from a fixed set of probe cases until it is
+exhausted. These include long misses, false delimiters and matches at
+different offsets within a vector. In each `cover-index.html`, compare
+expression and branch coverage separately for `simd.lisp` (AVX2),
+`simd-swar.lisp` (SWAR) or `field-bits.lisp` (BMI2 field validation).
+Coverage feedback can select different mutations across backends even with
+the same seed.
+
+Patterns and subjects are limited to 384 characters each. Use a seed and an
+iteration limit to repeat a run on the same build. Coverage depends on the
+SBCL version and the code being compiled. Each run uses a temporary ASDF
+cache and an in-memory corpus.
+
+The runner exits with status 0 on agreement, 1 on a discrepancy or 2 on
+setup or usage errors. It stops at the first discrepancy and saves a reduced
+case in `fuzz-findings/` (override with `--output DIR`). Replay one `.sexp`
+file or a directory with the same reference settings. Once confirmed, add
+the reduced example to `tests.lisp`. Use `--coverage-report` to write HTML
+to `fuzz-coverage/`, or `--coverage DIR` to choose another location.
+
+For an independent reference, pass `--postgres ../postgres` with a configured
+pg-lisp PostgreSQL checkout. The [adapter](tools/fuzz/reference.c) uses
+`src/lisp/port/regex-support.c` from that checkout and builds the PostgreSQL
+regex engine locally with `CC` (default `cc`). A stock PostgreSQL checkout
+lacks that support file. For an out-of-tree build, set `PG_INCLUDE_DIR`
+to the build's `src/include` directory containing the generated headers.
+No database server is needed.
 
 ## Usage
 
 `pg-are` exposes two matching interfaces: a low-level pattern/workspace API for
-zero-allocation matching and backreferences, and a CL-PPCRE-style scanner API
+workspace reuse and backreferences, and a CL-PPCRE-style scanner API
 for multi-group extraction.
 
 ### Pattern matching (`compile-pattern`, `match-p`, `match-span`)
@@ -60,9 +182,9 @@ for multi-group extraction.
 - Compiled patterns are immutable and safe to share across threads. A
   `workspace` (sized in characters) is bound to one compiled pattern and one
   active match at a time; supply separate workspaces for concurrent or nested
-  matches. Warm matches on simple strings with a supplied workspace avoid heap
-  allocation, though some backreference patterns may grow repeat scratch and
-  non-simple strings may require a copy.
+  matches. On SBCL, warm matches on simple strings with a supplied workspace
+  avoid heap allocation, though some backreference patterns may grow repeat
+  scratch and non-simple strings may require a copy.
 
 ### CL-PPCRE-style scanning (`create-scanner`, `scan`, `scan-into`)
 
@@ -72,11 +194,15 @@ for multi-group extraction.
 ;; => 3, 8, #(3 6), #(5 8)
 ```
 
-`create-scanner` compiles a pattern string into a reusable scanner. `scan`
-returns the whole-match start and end plus vectors of capture starts and ends
-(`nil` for unmatched groups); `scan-to-strings` returns the matched substring
-and a vector of captured substrings. Both accept `:start` and `:end` to match
-within a half-open slice (treated as the full subject for anchors and
+`create-scanner` compiles a pattern string into a reusable scanner. SBCL,
+CCL, threaded ECL, and ABCL synchronize access to shared scanner caches.
+On implementations without a lock adapter, including CLISP, scans build
+lazy data privately and use the NFA instead of the shared branch DFA.
+
+`scan` returns the whole-match start and end plus vectors of capture starts
+and ends (`nil` for unmatched groups). `scan-to-strings` returns the matched
+substring and a vector of captured substrings. Both accept `:start` and `:end`
+to match within a half-open slice (treated as the full subject for anchors and
 assertions, with returned offsets relative to the original string).
 
 To avoid allocating capture vectors on every hit, use `create-scanner-into` and
@@ -94,8 +220,8 @@ On a hit, `scan-into` returns the whole-match start, end, and capture count,
 writing absolute character offsets into `starts` and `ends` (`nil` for
 unmatched groups) while leaving entries beyond the capture count untouched. A
 miss returns `nil` without modifying either vector. Supported fixed-field scans
-write directly into the supplied buffers with zero allocation; other patterns
-fall back to the regular scanner and copy captures.
+write directly into the supplied buffers with zero allocation on SBCL.
+Other patterns fall back to the regular scanner and copy captures.
 
 The scanner interface covers a regular subset of PostgreSQL ARE using
 PostgreSQL match selection, and accepts CL-PPCRE mode keywords for case
@@ -193,4 +319,4 @@ correctness checks, and measurement details.
 ## License
 
 See [LICENSE](LICENSE) for the PostgreSQL License and [are.lisp](are.lisp)
-for the Henry Spencer and Tcl notices that apply to adapted code.
+for the Henry Spencer and Tcl notices that apply to adapted code and tests.
