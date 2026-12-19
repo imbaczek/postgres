@@ -124,6 +124,53 @@ Control publication accounted for 6.4% of sampled CPU. Skipping it
 would break the recovery contract. Evaluate the full
 WAL admission and publication path together before changing that design.
 
+### WAL volume and transaction compression
+
+On `2da27c69391`, the same 192 transactions advanced the WAL insertion
+point by 44,760 bytes on C and 4,771,584 on Lisp. The tables matched.
+The ratio of log lengths (107×) overstates the difference in writes.
+Tracing the C session backend showed 192 WAL segment writes of 1,613,824 bytes
+in total as it rewrote partially filled blocks. The Lisp backend wrote
+4,771,584 WAL segment bytes in 384 calls, plus 576 full relation pages
+(4,718,592 bytes). These counts measure writes to the OS on tmpfs.
+
+[C WAL assembly](../backend/access/transam/xloginsert.c) normally compares
+the page LSN with the redo point to decide whether to include a backup
+image. [Lisp transactions](backend/storage/wal-transaction-publication.lisp)
+logged full images of modified pages at each commit in this workload.
+A separate capture showed just 19
+distinct pages among the 576 images, 16 heap and three index. By contrast
+the single bulk UPDATE touched 46 distinct pages once each.
+
+An offline size experiment kept the first image of each page, then
+encoded a reference LSN, a 128-bit bitmap and changed 64-byte chunks.
+Every reconstructed page matched byte for byte. Referencing the first
+image projected 2,011,272 bytes, the previous image 540,952 bytes and
+the previous image with at most eight consecutive deltas 908,632 bytes.
+Bulk UPDATE stayed at 378,212 bytes. These projections omit any extra
+framing, base validation and retention costs. They do not establish that
+the base survives recovery, checkpoint or WAL recycling.
+
+The existing [LZ4 page codec](backend/storage/wal-page-image.lisp)
+needs no base. A disposable Lisp process on CPU 11 enabled it only for
+the experimental transaction arm. Two blocks (ABBA then BAAB) used
+fresh 2,048-row tables, full GC before timing and a full ordered table
+comparison after every batch. Each change below is the median of four
+adjacent paired ratios. The control client ran outside CPU timing.
+
+| Workload | Median CPU ms, default → LZ4 | CPU change | Allocation change | WAL change |
+|---|---:|---:|---:|---:|
+| Serial mixed | 85.70 → 112.16 | +29.8% | +261.6% | −72.0% |
+| Bulk UPDATE | 5.20 → 6.24 | +18.8% | +17.5% | −78.8% |
+
+CPU regressed in all eight pairs. Keep transaction compression off.
+The [primary writer](backend/storage/wal-core.lisp) currently stages
+the compressed record for local validation and application too. A
+future compact WAL design should retain stamped full images for local
+publication and account separately for replay and base retention.
+The scripts, captures and results are in
+`../pg-ha-artifacts/pg-commit-io.pfOUUO`. No Suite v1 scores changed.
+
 ## P04 paired index diagnostics
 
 The [index comparison](index-reference.csv) covers the expression,

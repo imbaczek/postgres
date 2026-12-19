@@ -296,6 +296,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Whole batches reached 2.952× and 2.989× median in separate runs.
   For more headroom, investigate WAL admission and publication together.
   Preserve crash recovery guarantees and retain the bulk UPDATE control.
+  [Transaction WAL measurements](BENCHMARKING-diagnostics.md#wal-volume-and-transaction-compression)
+  found 576 images of 19 pages. The existing LZ4 path reduced WAL volume
+  but cost 30% more serial CPU and 19% more bulk UPDATE CPU. Keep local
+  publication independent of any proposed compact log representation.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
