@@ -447,6 +447,56 @@
 (rove:deftest relative-window-prefix-replay-check
     (unit-check-property 'relative-window-prefix-replay))
 
+(cl-spec:defproperty forward-null-skipping-replay
+    ((gap (range integer 2 6)) (ahead (range integer 1 4)))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* 32768)
+         (*query-temp-file-limit-bytes* 0)
+         (index 0)
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (< index 192)
+                     (incf index)
+                     (values (vector index (if (zerop (mod index gap)) index +null+)) t)))))
+         (stage (list :partition nil :order nil :width 5 :frame '(:range :current)
+                      :functions
+                      `((:kind :lag :slot 2 :type :int4 :input ((:col 1 :type :int4)))
+                        (:kind :lead :slot 3 :type :int4 :null-treatment :ignore
+                         :input ((:col 2 :type :int4) (:const ,ahead :type :int4)))
+                        (:kind :lag :slot 4 :type :int4 :null-treatment :ignore
+                         :input ((:col 2 :type :int4) (:const ,(- ahead) :type :int4))))))
+         (reader (make-window-plan-iterator input stage)))
+    (with-query-temp-files ()
+                           (unwind-protect
+                                (and (loop for i from 1 to 192
+                                           for row = (sql-iterator-next reader)
+                                           for target = (* gap (+ (floor i gap) ahead))
+                                           for expected = (if (<= target 192) target +null+)
+                                           always (and row (= i (aref row 0))
+                                                       (eql (if (= i 1) +null+ (1- i)) (aref row 2))
+                                                       (eql expected (aref row 3))
+                                                       (eql expected (aref row 4))))
+                                     (not (nth-value 1 (sql-iterator-next reader))))
+                             (close-sql-iterator reader)))))
+
+(rove:deftest forward-null-skipping-replay-check
+    (unit-check-property 'forward-null-skipping-replay))
+
+(rove:deftest backward-null-skipping-retains-partition-head
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (*query-work-memory-bytes* 8192))
+      ;; The last output still needs the first row across a long null run.
+      (rove:ok
+       (equal '((1 1))
+              (subquery-test-rows
+               "SELECT lag(CASE WHEN i=1 THEN i END) IGNORE NULLS OVER w,
+                       lead(CASE WHEN i=1 THEN i END,-1) IGNORE NULLS OVER w
+                  FROM generate_series(1,192) AS s(i)
+                WINDOW w AS (ORDER BY i) ORDER BY i DESC LIMIT 1")))))
+
 (rove:deftest relative-windows-pull-only-through-target
     (dolist (case '((:lead 2 7) (:lag 1 -1)))
       (destructuring-bind (kind expected-pulls expected-value) case

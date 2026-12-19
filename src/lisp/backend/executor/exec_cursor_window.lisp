@@ -485,19 +485,22 @@ Bind each descriptor once and evaluate its arguments only on demand."
     (when store (close-query-replay-store store))))
 
 (defun window-relative-lookback (functions)
-  "Return the oldest distance needed by fixed LAG and LEAD calls.
-A dynamic offset, null skipping or another function can revisit the
-partition head. Negative LEAD offsets look backward just like LAG."
+  "Return the maximum history needed by fixed LAG and LEAD calls.
+Skipping nulls can extend a backward search to the partition head.
+Forward searches may read arbitrarily far ahead, but the next search
+starts from the next output row. Nullness cache indexes stay absolute."
   (loop for function in functions
         for kind = (getf function :kind)
-        for offset = (second (getf function :input))
-        unless (and (member kind '(:lag :lead))
-                    (not (eq (getf function :null-treatment) :ignore))
-                    (or (null offset)
-                        (and (eq (first offset) :const) (integerp (second offset)))))
-          return nil
-        maximize (let ((distance (if offset (second offset) 1)))
-                   (max 0 (if (eq kind :lag) distance (- distance))))))
+        unless (member kind '(:lag :lead)) return nil
+          maximize
+          (let* ((offset (second (getf function :input)))
+                 (distance (cond ((null offset) 1)
+                                 ((eq (first offset) :const) (second offset)))))
+            (unless (integerp distance) (return nil))
+            (let ((back (if (eq kind :lag) distance (- distance))))
+              (when (and (plusp back) (eq (getf function :null-treatment) :ignore))
+                (return nil))
+              (max 0 back)))))
 
 (defun make-window-buffered-frame-iterator (source stage aggregates)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."

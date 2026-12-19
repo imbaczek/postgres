@@ -3212,6 +3212,40 @@ matched C.
 The local archive `../pg-ha-artifacts/pg-replay-retained.I7D7hJ` includes
 the traces, timings, early trials and correctness logs. Suite v1 is unchanged.
 
+## Forward IGNORE NULLS replay
+
+[WinGetFuncArgInPartition](../backend/executor/nodeWindowAgg.c) keeps
+its mark at the current row when skipping nulls forward. A search can
+pass the next output row before finding its target. The following search
+still starts after that next output row. Lisp now admits fixed forward
+offsets to prefix trimming, including negative LAG. Backward IGNORE NULLS
+can require the first row across a long null run. Those searches and dynamic
+offsets keep full history. The nullness cache retains absolute indexes.
+
+On CPU 6 the six lookups alternated the `9b055aeba8e` and candidate
+lookback functions for 12 balanced pairs of 20 executions per setting.
+All rows matched C. At 64 kB, LEAD IGNORE NULLS finished with 53 of
+1,000 rows resident and no partition spill. Median paired CPU fell
+21.98% and allocation fell 24.65%, both improving in all 12 pairs.
+Total CPU fell 3.57% and allocation fell 3.74% across the six queries.
+Bigint LAG, whose retention rule was unchanged, measured +6.20% CPU
+and then −0.62% in 16 pairs of 40 executions with reversed start order.
+
+At 4 MB total CPU rose 2.25% and allocation rose 0.03%. LEAD IGNORE
+NULLS measured +5.88% CPU and then +1.99% with the longer reversed
+control. Its aggregate CPU increase was 15.03 ms including 15.01 ms
+of additional GC. Long null runs and large peer groups can still
+force partition spill before the store can discard a prefix.
+
+Three fresh server pairs per query passed 0/18 CPU at 3× and 18/18
+ready-relative RSS at 2×. CPU medians ranged from 3.75× to 5.07×,
+with IGNORE NULLS highest. Peak RSS reached 160,980 KiB Lisp and
+20,384 KiB C. The independent 13 expressions passed 38/39 CPU and
+39/39 RSS growth, with all CPU medians below 3× and peaks of 159,244
+and 18,364 KiB. Suite v1 is unchanged. The local archive
+`../pg-ha-artifacts/pg-forward-null.hlGQAC` contains the traces, timings,
+332 window differential cases and 33 additional SQL comparisons.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed
