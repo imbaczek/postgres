@@ -428,7 +428,14 @@ is raised only if comparison reaches it."
   "Estimate storage retained outside the parent slot of a projected sort value.
 Complex values keep the generic estimate because their backing storage varies."
   (typecase value
-    ((or fixnum null character (eql t)) 0)
+    ((or fixnum symbol character) 0)
+    (cons
+     ;; Metadata sorts pair the projection with its source. A spill can
+     ;; decode them independently even when the input shared both vectors.
+     (if (and (simple-vector-p (car value)) (simple-vector-p (cdr value)))
+         (+ 16 (projected-sort-value-charge (car value))
+            (projected-sort-value-charge (cdr value)))
+         (query-spill-value-size value)))
     (simple-base-string (+ 32 (length value)))
     (simple-vector
      (+ 24 (* 8 (length value))
@@ -917,7 +924,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                                                              (select-top-n-item-bytes item) arena)))))
                    (let ((item (make-item (if (and scratch (eq row (car scratch))) (copy-seq row) row))))
                      (offer-query-sort-run-item
-                      buffer item (if (and projected-only-p (not arena) (null limit))
+                      buffer item (if (and (not arena) (null limit))
                                       (projected-sort-item-charge item)
                                       (query-spill-record-size item))
                       arena)))

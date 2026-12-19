@@ -6,7 +6,9 @@
           (*query-temp-directory* (uiop:temporary-directory))
           (order '(((:sort-output 2 :type :int4)) ((:sort-output 1 :type :int4) . t)
                    ((:sort-output 2 :type :int4)))))
-      (dolist (budget '(65536 1))
+      ;; Five metadata items with fixnum slots fit in 1 KiB.
+      ;; The smaller budget must still spill and preserve source identity.
+      (dolist (budget '(65536 1024 512 1))
         (with-query-temp-files ()
                                (let* ((position 0)
                                       (rows (list #(1 2) #(2 1) #(3 1) #(2 1) #(9 3)))
@@ -21,7 +23,7 @@
                                       (progn
                                         (multiple-value-setq (reader method)
                                           (prepare-select-sort input order nil nil nil nil budget))
-                                        (rove:ok (if (= budget 1) (member method '(:external-runs :external-merge))
+                                        (rove:ok (if (< budget 1024) (member method '(:external-runs :external-merge))
                                                      (eq method :in-memory)))
                                         (dolist (id '(3 2 4 1 5))
                                           (let ((item (sql-iterator-next reader)))
@@ -31,6 +33,26 @@
                                         (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
                                    (close-sql-iterator reader)
                                    (close-sql-iterator input)))))))
+
+(cl-spec:defproperty metadata-sort-retained-storage
+    ((width (range integer 1 32)) (size (range integer 1 255)))
+  (:about projected-sort-item-charge)
+  (:trials (:normal 80))
+  (let* ((text (make-string size :element-type 'base-char :initial-element #\x))
+         (row (make-array width :initial-element +null+))
+         (projection (vector 42 text))
+         (pair (cons projection row))
+         (presence (vector 1))
+         (item (make-query-sort-item-with-metadata 1 nil pair nil presence))
+         (retained (loop for object in (list (list item) item pair projection row text presence)
+                         sum (sb-ext:primitive-object-size object)))
+         (charge (projected-sort-item-charge item)))
+    ;; Four vectors can each have eight bytes of padding slack and a
+    ;; base string can have up to fifteen. No payload belongs to SQL NULL.
+    (<= retained charge (+ retained 47))))
+
+(rove:deftest metadata-sort-retained-storage-check
+    (unit-check-property 'metadata-sort-retained-storage))
 
 (rove:deftest sort-leading-integer-partitions
     (let ((key '(:sort-output 1)) (tie '(:sort-output 2)))

@@ -3106,6 +3106,54 @@ The frame control collected in all three trials. The local archive
 the preliminary runs and a discarded trial that deferred peer keys.
 Suite v1 is unchanged.
 
+## Retained memory for sorts with row metadata
+
+[PostgreSQL tuplesort](../backend/utils/sort/tuplesort.c) debits the
+tuple array and the storage used by each tuple. Lisp's ordinary sorts
+with row metadata used a generic spill estimate even for inline fixnums
+and shared SQL markers. A sample window item with one key and six source
+slots occupied 192 bytes including its list cell on 64-bit SBCL. The old
+charge was 585 bytes. The projected row estimator now charges 200 bytes,
+including alignment slack. It counts both vectors in the pair even when
+they alias, since spill decoding can recreate them separately. Arena
+and top-N accounting are unchanged.
+
+The six lookups ran against `0069762862d` on CPU 6 in eight balanced
+pairs of ten executions at each memory setting. Every result matched C.
+The table gives median paired changes and separate counts of initial sort
+runs across each query, including the final sort where required.
+
+| Lookup | 64 kB runs | CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|---:|
+| bigint LAG | 10 → 4 | +1.44% | −5.26% | 5.66× |
+| smallint LEAD | 13 → 6 | −13.23% | −5.65% | 4.65× |
+| LEAD IGNORE NULLS | 10 → 4 | −12.57% | −4.65% | 6.02× |
+| Frame | 15 → 8 | −10.80% | −4.53% | 4.40× |
+| Mixed | 15 → 8 | −0.95% | −4.25% | 3.78× |
+| varchar(127) LAG | 12 → 6 | −5.95% | −3.05% | 5.20× |
+
+Total CPU fell 6.07% at 64 kB and allocation fell 4.43%, improving
+in all 48 allocation pairs. At 4 MB CPU rose 1.06% and allocation fell
+0.04%. Bigint LAG at 64 kB and mixed at 4 MB both collected in six
+candidate batches and zero parent batches. Mixed measured +10.69% CPU.
+Reversing the start order with 16 pairs of 20 executions gave −9.63%
+for LAG and +0.23% for mixed.
+
+The three existing 2,048-row external sorts at 128 kB changed +0.34%
+in total CPU on the terminal path. Running the same sorts in derived
+tables exercised row metadata. Their combined run count fell from 45
+to 28. Total CPU fell 6.67% and allocation fell 2.82%. CPU improved
+in 22/24 pairs and allocation in 24/24.
+
+Three fresh server pairs per query passed 0/18 CPU at 3× and 18/18
+ready-relative RSS at 2× for the spill cases, with peak RSS of 160,644
+KiB Lisp and 20,408 KiB C. Frame ran without GC in all three trials.
+The 13-expression diagnostic passed 39/39 CPU at 3× and 39/39 RSS
+growth at 2×, peaking at 159,428 and 18,044 KiB respectively.
+The local archive `../pg-ha-artifacts/pg-sort-retained.V9wvsI` contains
+the allocation probe, run lengths, comparisons and regression logs.
+Suite v1 is unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

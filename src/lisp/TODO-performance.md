@@ -324,9 +324,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   saved 9–16% CPU and 18–20% allocation on three matching orders at
   64 kB. [Reserving result slots](BENCHMARKING-joins.md#reserving-window-result-slots-during-key-projection)
   reduced allocation by 3.90% at 64 kB and 6.15% at 4 MB. The 13-expression
-  run passed 39/39 CPU and RSS pairs. All 18 spill pairs still exceeded
-  3× CPU. Reduce the initial sort's retained data and track frame GC
-  across the sequence. Preserve early termination, resume and cleanup.
+  run passed 39/39 CPU and RSS pairs. [Accounting for retained sort rows](BENCHMARKING-joins.md#retained-memory-for-sorts-with-row-metadata)
+  reduced the six queries' initial sort runs from 75 to 36 and saved
+  6.07% CPU. All 18 spill pairs still exceeded 3× CPU. Reduce the data
+  carried through sort and partition replay while preserving early
+  termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent
