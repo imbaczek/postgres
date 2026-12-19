@@ -1456,6 +1456,79 @@ composite fixture already had a sort and could not exercise the bug.
 Scripts, logs and summary are in
 `../pg-ha-artifacts/pg-order-fallback.uflMkI` relative to the repository.
 
+## P03 isolated short probes
+
+At `b70340da5fd`, three fresh server pairs ran the million-row
+composite-index workload on CPU 11. Measurement order alternated.
+Both engines discouraged sequential scans. C initially chose a bitmap
+scan and sort for a narrow range, so this diagnostic also disabled
+bitmap scans on C. EXPLAIN checked both endpoints of each series.
+These results describe ordered access with a fixed plan shape.
+They do not measure natural plan selection or change Suite v1.
+
+Each of the five selectivities ran fixed, changing, changing and
+fixed blocks. Each block warmed up with 40 queries and measured 160
+with server CPU snapshots at the boundaries. Changing blocks cycled
+40 lower bounds in steps of two, keeping the upper bound and every
+returned row fixed. All rows were checked. Each pair compares the
+two block means per engine for one sample and selectivity. Times are
+median µs per query. Ratios are medians of paired ratios.
+
+| LIMIT | Bounds | C | Lisp | CPU ratio | ≤3× | ≤2× |
+|---|---|---:|---:|---:|---:|---:|
+| 10 | Fixed | 63.89 | 120.73 | 1.81× | 14/15 | 13/15 |
+| 10 | Changing | 67.54 | 148.06 | 2.28× | 14/15 | 4/15 |
+| 100 | Fixed | 83.26 | 143.75 | 1.69× | 15/15 | 15/15 |
+| 100 | Changing | 81.95 | 175.71 | 2.08× | 15/15 | 3/15 |
+
+Both 3× CPU misses were at 5,000 basis points. One Lisp block in each pair
+took 346 or 397 µs/query while its counterpart took 151 or 130.
+No GC probes ran within these blocks, so their cause is unconfirmed.
+RSS growth over each engine's ready resident size passed 60/60 at
+3× with a maximum ratio of 2.41×. Absolute high-water marks including
+setup were 320,724 KiB Lisp and 81,352 KiB C.
+
+On another fresh pair, individual CPU snapshots bracketed each query.
+For each selectivity and bounds mode, C ran two plain blocks. Lisp ran
+plain, no-op control and allocation control blocks in forward and reverse
+order. Each block contained 40 queries. The control client completed
+before the first snapshot. The table gives the median of five selectivity
+medians in µs. Each selectivity median covers 80 requests.
+
+| LIMIT | Bounds | C plain | Lisp plain | Lisp after NIL | Lisp after allocation and GC read |
+|---|---|---:|---:|---:|---:|
+| 10 | Fixed | 73.7 | 137.7 | 283.7 | 282.6 |
+| 10 | Changing | 68.3 | 167.7 | 338.4 | 337.1 |
+| 100 | Fixed | 87.5 | 158.4 | 301.3 | 297.5 |
+| 100 | Changing | 85.3 | 188.2 | 350.9 | 354.9 |
+
+All 20 plain Lisp medians passed 3× C. Both control variants missed
+all 20. The no-op request reproduced the slowdown without reading
+allocation counters.
+
+[OwnedLisp.control](t/command-complete.py) starts an SBCL client
+for every request. A third experiment on a fresh pair held the bounds
+fixed and compared that client with two controls. One launched SBCL
+with an empty script on the same core without contacting the server.
+The other sent the same allocation and GC form directly over a Unix
+socket and verified the reply. Each mode ran eight queries per
+selectivity in forward and reverse mode order after five warmups.
+Values are median server µs over 80 individual queries per cell.
+
+| LIMIT | C plain | C after empty script | Lisp plain | Lisp after empty script | Lisp direct socket | Lisp standard client |
+|---|---:|---:|---:|---:|---:|---:|
+| 10 | 84.6 | 185.4 | 139.1 | 288.7 | 145.9 | 291.4 |
+| 100 | 93.3 | 193.0 | 145.2 | 307.0 | 161.9 | 303.1 |
+
+Launching an unrelated process reproduced most of the penalty on Lisp
+and roughly doubled C CPU too. The client itself was outside the measured
+interval. This experiment does not identify which hardware or scheduler
+state changed. For future supplemental comparisons, collect allocations
+separately or use a direct socket. Retain the original single-query
+figures and frozen runner. The archive
+`../pg-ha-artifacts/pg-isolated.ZOYwQF` contains the three experiments,
+the initial bitmap plan rejection, raw records and summary scripts.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

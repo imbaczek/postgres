@@ -136,9 +136,12 @@ paired checks for workloads outside the scored groups.
   saved 16–19% CPU for repeated short probes. Changing bounds still
   replan. The supplemental refresh passed 78/135 CPU and 135/135 RSS
   growth comparisons, with only 5/30 short bounded CPU passes.
-  [Interleaved control requests](BENCHMARKING-diagnostics.md#p03-short-probe-measurement-sensitivity)
-  more than doubled backend CPU in repeated blocks. Compare isolated
-  blocks on both engines and profile changing bounds separately.
+  [Isolated short probes](BENCHMARKING-diagnostics.md#p03-isolated-short-probes)
+  passed 58/60 CPU pairs, all 20 CPU medians and 60/60 RSS growth pairs.
+  Starting an unrelated SBCL client before each query roughly doubled
+  server CPU on both engines. Separate allocation collection from CPU
+  runs in supplemental diagnostics. Changing bounds still cost about
+  30 µs more than repeated bounds on Lisp.
   Check stale partial indexes separately. If planning removes an exact
   routine predicate, verify that a sequential fallback still applies
   the full WHERE condition. Ordered literal reuse excludes partial indexes.
