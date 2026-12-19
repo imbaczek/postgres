@@ -532,7 +532,7 @@ trace, plain batch preparation and publication fell from 3,868,912 to
 1,289,904 allocated bytes across 320 batches. Parsing and DML analysis
 still consumed roughly 22.7 and 17.6 MB respectively.
 
-The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+The 38-phase P04 comparison at `ee331b3777b` on CPU 11
 passed 100/114 CPU pairs, 26/38 phases and 36/38 medians at 3×.
 At 2× the counts were 30/114, 4/38 and 10/38. Unindexed inserts passed
 9/12 pairs at 3×, sparse inserts 6/6 and the other indexed inserts
@@ -541,6 +541,43 @@ full index lookup at 1% (3.155×) and unindexed insertion at 90%
 (3.488×). All 114 RSS growth pairs passed 2×. Absolute peaks were
 171,424 KiB on Lisp and 31,420 KiB on C. Suite v1 is unchanged.
 The local archive is `../pg-ha-artifacts/pg-insert-batch.d0PiDp`.
+
+## P04 VALUES analysis
+
+The analyzer now shares each destination column's type and typmod across
+the statement and reuses the private input and target lists. It still
+analyzes the whole row before assigning types to bare parameters. For
+bigint and int destinations, C and both Lisp versions reject
+`($1,$1::int)` with 42P08 and accept `($1::int,$1)` with an int parameter.
+The first REPL probe expected the former to succeed. The archive retains
+that failure and the corrected comparison against C PREPARE.
+
+On CPU 9 the same ten cases as the literal heap batch test switched the
+analyzer between `ee331b3777b` and this version in four ABBA blocks per
+case. Allocations fell in 80/80 pairs, with a median reduction of 11.55%.
+CPU fell in 49/80 pairs, by 4.01% on median. A further eight blocks each
+on plain int4, both sparse indexes, the full index and nullable booleans
+reduced allocation in 80/80 pairs (12.10% median). CPU split 40/80
+(−0.01% median). Treat this as an allocation win. On 20,000 plain rows
+the analyzer trace fell from 17,842,272 to 11,939,312 allocated bytes.
+
+The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+passed 100/114 CPU pairs, 25/38 phases and 37/38 medians at 3×. At 2×
+the counts were 27/114, 4/38 and 6/38. All 12 insert medians and 32/36
+insert pairs met 3×. Concurrent creation with four equal key groups
+missed at 3.952× median. RSS growth passed 110/114 pairs, 34/38 phases
+and 38/38 medians at both thresholds. Absolute peaks were 319,028 KiB
+on Lisp and 31,528 KiB on C.
+
+Two servers accounted for all four RSS misses during overlapping builds.
+Sequential 10% sample 1 and four-group sample 2 already had high-water
+marks of 315,160 and 319,028 KiB before the first timed operation.
+The marks stayed fixed through both phases on each server. A separate
+three-pair check of those two cases after compilation passed 12/12 RSS
+pairs at 2× and 11/12 CPU pairs at 3×. Concurrent creation took 2.962×,
+4.334× and 2.858× C CPU. Absolute peaks were 161,152 and 20,604 KiB.
+The full comparison retains every original observation. Suite v1 is
+unchanged. The local archive is `../pg-ha-artifacts/pg-insert-analysis.HGkOld`.
 
 ## P01 four-session diagnostics
 

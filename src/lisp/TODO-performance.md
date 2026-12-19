@@ -110,8 +110,11 @@ paired checks for workloads outside the scored groups.
   brought the separate probe diagnostic from 5/18 to 18/18 CPU pairs.
   [Literal heap batches](BENCHMARKING-diagnostics.md#p04-literal-heap-batches)
   brought unindexed and sparse inserts to 15/18 CPU pairs.
-  P04 passes 100/114 CPU and 114/114 RSS growth pairs. Full index
-  lookup at 1% and unindexed insertion at 90% still miss on median.
+  [VALUES analysis](BENCHMARKING-diagnostics.md#p04-values-analysis)
+  reduced allocation in all 160 paired trials. All 12 insert medians
+  passed 3×. P04 passes 100/114 CPU and 110/114 RSS growth pairs.
+  Concurrent creation with four equal key groups missed on median.
+  Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

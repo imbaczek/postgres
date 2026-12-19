@@ -7,7 +7,7 @@
            (raw-query-sublinks-p (car form))
            (raw-query-sublinks-p (cdr form)))))
 
-(defun analyze-subquery-assignment (expression column &key subscript-p)
+(defun analyze-subquery-assignment (expression column &key subscript-p assignment-type)
   (let ((source (expr-type expression))
         (target (pg-column-type column))
         (typmod (pg-column-typmod column)))
@@ -22,25 +22,44 @@
       (ereport "42804" "column \"~a\" is of type ~a but expression is of type ~a"
                (pg-column-name column)
                (sql-type-display-name target) (sql-type-display-name source)))
-    (list :assignment expression :type target :typmod typmod)))
+    (list* :assignment expression (or assignment-type (list :type target :typmod typmod)))))
 
-(defun analyze-insert-values-row (row attnums columns scope)
-  "Analyze a VALUES row before applying destination types to its bare parameters."
+(defun analyze-insert-values-row (row destinations scope)
+  "Analyze every input before resolving bare parameters against the destination.
+Reuse only the private input list. Each assignment owns its expression and
+shares the read-only type and typmod of its column within this statement."
   (let ((inputs (mapcar (lambda (raw)
                           (if (eq (first raw) :default)
                               :default
                               (analyze-common-type-input raw scope t)))
                         row)))
     (loop for raw in row
-          for input in inputs
-          for attnum in attnums
-          for column = (aref columns (1- attnum))
-          collect (if (eq input :default)
-                      :default
-                      (analyze-subquery-assignment
-                       (or input
-                           (resolve-deferred-query-parameter raw (pg-column-type column) scope))
-                       column)))))
+          for cell on inputs
+          for (column . assignment-type) in destinations
+          unless (eq (car cell) :default)
+            do (setf (car cell)
+                     (analyze-subquery-assignment
+                      (or (car cell)
+                          (resolve-deferred-query-parameter raw (pg-column-type column) scope))
+                      column :assignment-type assignment-type)))
+    inputs))
+
+(defun analyze-insert-values-rows (raw-rows attnums columns scope)
+  "Return assignment rows and the reversed targets for DML analysis."
+  (let ((destinations (loop for attnum in attnums
+                            for column = (aref columns (1- attnum))
+                            collect (list column :type (pg-column-type column)
+                                                 :typmod (pg-column-typmod column))))
+        (width (length attnums))
+        (targets nil))
+    (values (loop for row in raw-rows
+                  do (unless (= (length row) width)
+                       (ereport "42601" "VALUES lists must all be the same length"))
+                  collect (let ((expressions (analyze-insert-values-row row destinations scope)))
+                            (dolist (expression expressions)
+                              (push (list :expr expression) targets))
+                            expressions))
+            targets)))
 
 (defun analyze-dml-set-subquery (source width scope)
   "Analyze a SET subquery once and expose its typed fields in output order."
@@ -764,17 +783,10 @@ and run before the destination coercion."
                                      collect item))))
                       ((getf ast :default-values) (setf rows (list nil) attnums nil))
                       (t
-                       (let* ((raw-rows (getf ast :rows)) (width (length (first raw-rows))))
-                         (check-arity width names)
-                         (setf rows
-                               (mapcar (lambda (row)
-                                         (unless (= (length row) width)
-                                           (ereport "42601" "VALUES lists must all be the same length"))
-                                         (let ((expressions (analyze-insert-values-row row attnums columns scope)))
-                                           (dolist (expression expressions)
-                                             (push (list :expr expression) targets))
-                                           expressions))
-                                       raw-rows)))))))
+                       (let ((raw-rows (getf ast :rows)))
+                         (check-arity (length (first raw-rows)) names)
+                         (multiple-value-setq (rows targets)
+                           (analyze-insert-values-rows raw-rows attnums columns scope)))))))
                 (setf sets (analyze-dml-update-assignments
                             (getf ast :sets) table scope (or (getf ast :alias) (pg-class-name table)) scope-table))
                 (dolist (assignment sets) (push (list :expr (cdr assignment)) targets)))
@@ -789,7 +801,7 @@ and run before the destination coercion."
                                               when child collect (list :subquery-prepared child))
                       :relations nil :where where
                       :on merge-on :arms merge-arms :returning-identities returning-identities
-                      :targets (append (nreverse targets) (getf conflict :targets) returning)
+                      :targets (nreconc targets (append (getf conflict :targets) returning))
                       :returning returning :conflict conflict
                       :rows rows :sets (sort sets #'< :key (lambda (item) (pg-column-attnum (car item)))) :attnums attnums
                       :insert-source source :insert-source-plan nil :source-assignments source-assignments

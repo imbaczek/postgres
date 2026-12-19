@@ -69,6 +69,36 @@
                    "INSERT INTO dst DEFAULT VALUES RETURNING *"))
       (rove:ok (eq :insert (getf (first (parse-statements sql)) :type)) sql)))
 
+(rove:deftest values-analysis-preserves-column-and-parameter-order
+    (let* ((columns (vector (make-pg-column :attnum 1 :type :int8 :typmod -1)
+                            (make-pg-column :attnum 2 :type :varchar :typmod 9)))
+           (*query-parameter-types* (vector nil nil))
+           (scope (make-select-scope))
+           (raw (getf (first (parse-statements "INSERT INTO dst VALUES ($1,7),(DEFAULT,$2),('abc',9)")) :rows))
+           (original (copy-tree raw)))
+      (multiple-value-bind (rows targets)
+          (analyze-insert-values-rows raw '(2 1) columns scope)
+        (rove:ok (equal original raw))
+        (rove:ok (equalp #(:varchar :int8) *query-parameter-types*))
+        (rove:ok (eq :default (first (second rows))))
+        (rove:ok (equal (mapcar (lambda (item) (getf item :expr)) (reverse targets))
+                        (apply #'append rows)))
+        (rove:ok (equal '((:varchar 9) (:int8 -1) (:default) (:int8 -1) (:varchar 9) (:int8 -1))
+                        (loop for row in rows append
+                                              (loop for expr in row
+                                                    collect (if (eq expr :default) '(:default)
+                                                                (list (expr-type expr) (getf (cddr expr) :typmod))))))))
+      (let ((columns (vector (aref columns 0) (make-pg-column :attnum 2 :type :int4 :typmod -1))))
+        (flet ((analyze (sql)
+                 (let ((*query-parameter-types* (vector nil)))
+                   (analyze-insert-values-rows (getf (first (parse-statements sql)) :rows)
+                                               '(1 2) columns scope)
+                   (aref *query-parameter-types* 0))))
+          (rove:ok (eq :int4 (analyze "INSERT INTO dst VALUES ($1::int,$1),($1,DEFAULT)")))
+          (rove:ok (equal "42P08"
+                          (handler-case (analyze "INSERT INTO dst VALUES ($1,$1::int),($1,DEFAULT)")
+                            (pg-error (condition) (pg-error-sqlstate condition)))))))))
+
 (rove:deftest insert-select-analysis
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))
