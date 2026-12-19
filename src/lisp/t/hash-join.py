@@ -856,6 +856,13 @@ def verify_reference_keys(connection, reference):
                 plan = explain_text(connection, "EXPLAIN " + query)
                 assert "Hash Full Join" in plan, (key_type, plan)
                 assert connection.query(query) == reference.query(query), (key_type, work_mem, query)
+            # COUNT(*) can discard both payloads and avoid spilling. Unmatched
+            # rows and NULL keys must still count.
+            count = "SELECT count(*) FROM diff_left l FULL JOIN diff_right r ON l.k = r.k"
+            expected = reference.query(count)
+            node, _ = hash_join_metrics(connection, count)
+            assert node["Actual Rows"] == int(expected[0][0]), (key_type, work_mem, node)
+            assert connection.query(count) == expected, (key_type, work_mem, count)
             for query in covered:
                 node, _ = hash_join_metrics(connection, query)
                 assert (node["Native Hash Spill Batches"] > 0) == padded, (key_type, node)
@@ -871,7 +878,7 @@ def verify_reference_keys(connection, reference):
         for peer in (connection, reference):
             peer.query("DROP TABLE diff_left, diff_right")
     connection.query("RESET work_mem")
-    print("128 join differential cases matched PostgreSQL C", flush=True)
+    print(f"Join differential cases matched PostgreSQL C across {len(constants)} key types", flush=True)
 
 
 def verify_compact_hash_count(server, connection, reference=None, key_type="int4"):

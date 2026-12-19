@@ -1217,7 +1217,7 @@ available only after the join seals its small inner replay."
   "A borrowing consumer needs only a fresh vector, with no mutable keys.
 Caller-supplied storage can also carry a Top-N cutoff, so keep its existing
 layout restrictions unless the consumer requested a single ephemeral slot."
-  (cond (reuse-row-p (list (make-array (length columns))))
+  (cond (reuse-row-p (list (make-array (length columns) :initial-element +null+)))
         ((and (or ephemeral-slot (member mode '(:fixed :inline)))
               (eql (length (car scratch)) (length columns)))
          scratch)))
@@ -2550,17 +2550,18 @@ that can be reused on the next pull. Copy any values retained after the callback
     (:subquery-scan (make-subquery-scan-iterator node relations nil nil scratch))
     (otherwise (make-physical-plan-iterator node relations))))
 
-(defun make-hash-join-input (node relations)
+(defun make-hash-join-input (node relations only-slot)
   "Reuse the scan vector like a TupleTableSlot. Both build tables copy
 retained rows, partition writers consume them synchronously and a probe
 finishes its bucket before the next pull. Keep individual datums owned."
   (if (eq (first node) :seq-scan)
       (instrument-physical-plan-iterator
        node (make-sequential-select-scan-iterator
-             node relations (physical-scan-relation node relations) :reuse-row-p t))
+             node relations (physical-scan-relation node relations) :reuse-row-p t
+                                                                    :ephemeral-slot only-slot))
       (make-physical-plan-iterator node relations)))
 
-(defun make-physical-hash-join-iterator (node relations &optional reuse-row-p)
+(defun make-physical-hash-join-iterator (node relations &key reuse-row-p count-only-p)
   (let* ((join (second node))
          ;; Only an explicit NIL proves that the keys cover the whole ON clause.
          (qual (getf join :hash-residual (getf join :qual)))
@@ -2579,21 +2580,29 @@ finishes its bucket before the next pull. Keep individual datums owned."
                                     copy)
                                   relation))
                             relations))
-         (probe (make-hash-join-input (if build-left-p (fourth node) (third node)) relations))
+         (probe-node (third node))
+         (build-node (fourth node))
+         (probe nil)
          (build nil)
          (iterator nil))
     (unwind-protect
-         (progn
-           (setf build (make-hash-join-input (if build-left-p (third node) (fourth node)) relations))
-           (destructuring-bind (probe-slots build-slots types) (getf join :hash-keys)
+         (destructuring-bind (probe-slots build-slots types) (getf join :hash-keys)
+           ;; A pure equality COUNT(*) needs the keys even for unmatched rows,
+           ;; but neither side contributes any other data to the result.
+           (let ((key-only-p (and count-only-p (null qual) (= 1 (length types))
+                                  (not *datum-origin-capture*) (not *select-toast-slice-plan*))))
              (when build-left-p
+               (rotatef probe-node build-node)
                (rotatef probe-slots build-slots)
                (rotatef probe-width build-width))
+             (setf probe (make-hash-join-input probe-node relations (and key-only-p (aref probe-slots 0)))
+                   build (make-hash-join-input build-node relations (and key-only-p (aref build-slots 0))))
              (setf iterator
                    (make-hash-join-iterator
                     probe build probe-slots build-slots types
                     :preserve-probe-width probe-width :preserve-build-width build-width :build-left-p build-left-p
-                    :output-row (when (and reuse-row-p (or (null qual) test) (not *datum-origin-capture*))
+                    :output-row (when (and (or reuse-row-p count-only-p) (or (null qual) test)
+                                           (not *datum-origin-capture*))
                                   (make-array (+ (getf join :left-width) (getf join :right-width))))
                     :estimated-build-bytes (getf join :estimated-build-bytes)
                     :estimated-build-rows (getf join :estimated-build-rows)
@@ -2668,7 +2677,7 @@ the values immediately and never needs the source environment for ordering."
            (output (cons values nil))
            (project (bind-slot-projection (second node) :destination values)))
       (make-mapping-sql-iterator
-       (make-physical-hash-join-iterator (third node) relations t)
+       (make-physical-hash-join-iterator (third node) relations :reuse-row-p t)
        (lambda (row)
          (funcall project row nil)
          (values output t nil))))))
@@ -3076,7 +3085,7 @@ only one input column is needed by a SUM or shared integer transitions."
     (flet ((join-input (node relations)
              (when (eq (first node) :hash-join)
                (return-from join-input
-                 (instrument-physical-plan-iterator node (make-physical-hash-join-iterator node relations t))))
+                 (instrument-physical-plan-iterator node (make-physical-hash-join-iterator node relations :reuse-row-p t))))
              ;; MIN and MAX can retain a text value across pulls. Restrict
              ;; string reuse to direct inputs with no intervening filter.
              (let ((borrow-text-p
@@ -4300,6 +4309,10 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
 
 (defun make-count-input-iterator (node relations)
   "Request match markers from heap scans, eligible filters, identity views and joins."
+  (when (eq (first node) :hash-join)
+    (return-from make-count-input-iterator
+      (instrument-physical-plan-iterator
+       node (make-physical-hash-join-iterator node relations :count-only-p t))))
   (if *query-plan-instrumentation-p*
       (make-physical-plan-iterator node relations)
       (case (first node)
@@ -4307,7 +4320,6 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
         (:filter (or (make-scalar-heap-reduction node relations)
                      (make-physical-filter-iterator node relations t)))
         (:subquery-scan (make-subquery-scan-iterator node relations t))
-        (:hash-join (make-physical-hash-join-iterator node relations t))
         (:nested-loop-join (make-physical-join-iterator node relations t))
         (otherwise (make-physical-plan-iterator node relations)))))
 

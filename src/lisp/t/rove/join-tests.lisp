@@ -997,6 +997,46 @@
 (rove:deftest slot-projection-respects-destination-lifetime
     (unit-check-property 'slot-projection-borrowed-and-owned-results))
 
+(rove:deftest hash-count-prunes-only-pure-equality-inputs
+    ;; The two equality keys occupy different slots. Swapping the build side
+    ;; must swap key demand too, even under EXPLAIN ANALYZE.
+    (let* ((relations (loop for oid in '(41 42)
+                            collect (list :table (make-pg-class :oid oid))))
+           (left '(:seq-scan 0 41))
+           (right '(:seq-scan 1 42))
+           (original (symbol-function 'make-sequential-select-scan-iterator))
+           (requests nil))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'make-sequential-select-scan-iterator)
+                   (lambda (node relations relation &key ephemeral-slot &allow-other-keys)
+                     (declare (ignore relations relation))
+                     (push (cons node ephemeral-slot) requests)
+                     (let ((rows (if (eq node left) (list #(3 1) #(7 2)) (list #(1 4) #(1 2)))))
+                       (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))))
+             (dolist (build-left-p '(nil t))
+               (dolist (residual '(nil (:binop "<" (:col 1 :type :int4) (:col 4 :type :int4))))
+                 (let* ((join (list :type :inner :left-width 2 :right-width 2 :build-left-p build-left-p
+                                    :hash-keys '(#(1) #(0) #(:int4)) :hash-residual residual))
+                        (node (list :hash-join join left right))
+                        (*query-plan-instrumentation-p* :rows)
+                        (*cte-active-plan* (%make-query-plan :physical node))
+                        (metadata (query-plan-metadata *cte-active-plan*))
+                        (expected (if residual 1 2)))
+                   (setf requests nil)
+                   (dolist (part (list node left right))
+                     (setf (gethash part metadata) (make-plan-node-metadata)))
+                   (let ((count (make-ungrouped-count-iterator (make-count-input-iterator node relations) 1)))
+                     (unwind-protect
+                          (rove:ok (equalp (sql-iterator-next count) (vector expected)))
+                       (close-sql-iterator count)))
+                   (rove:ok (equal (assoc left requests) (cons left (unless residual 1))))
+                   (rove:ok (equal (assoc right requests) (cons right (unless residual 0))))
+                   (dolist (part (list node left right))
+                     (rove:ok (= (if (eq part node) expected 2)
+                                 (plan-node-metadata-actual-row-count (gethash part metadata)))))))))
+        (setf (symbol-function 'make-sequential-select-scan-iterator) original))))
+
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)
              ;; A heap scan can overwrite its slot on every pull, including EOF.

@@ -199,6 +199,44 @@ Local archive `../pg-ha-artifacts/pg-sort.hsOkBu` contains the profile,
 experiments and final `hrfinal`, `hrfinalref` and `hrfinalwire` scripts
 and logs. These diagnostics leave Suite v1 unchanged.
 
+## P02 count-only hash joins
+
+The counters profile attributed 20% of CPU samples to the canonical
+heap reader. Both scans decoded text that neither the equality check
+nor COUNT(*) needed. C's [create_hashjoin_plan](../backend/optimizer/plan/createplan.c)
+asks for a narrow build input and a narrow probe input when batching.
+For a single equality covering the whole join condition, pg-lisp now
+requests only that slot from each sequential scan. The vectors retain
+their original width for the hash table, outer joins and spill replay.
+The instrumented join also reuses its output vector while counting.
+
+On CPU 9, alternate the constructors from `d3529caca21` and the change
+in five ABBA blocks per mode. Each batch executes the 2,048-row query
+48 times. The candidate won 39/40 CPU comparisons. Median allocation
+fell 77–82% and median GC CPU fell from 0–3.47 ms to zero in all modes.
+
+| Mode | CPU ms before → after | Allocated MB before → after | Median × C | Worst × C |
+|---|---:|---:|---:|---:|
+| Plain | 32.67 → 24.48 | 13.95 → 2.88 | 2.67 | 2.68 |
+| Rows | 37.22 → 28.36 | 21.17 → 3.80 | 2.44 | 2.46 |
+| Counters | 43.50 → 32.98 | 21.96 → 4.60 | 2.38 | 2.43 |
+| Timing | 52.05 → 40.67 | 22.51 → 5.13 | 2.37 | 2.44 |
+
+Separate fresh pairs used the original 12 repetitions. All 12 passed
+3× CPU and 2× RSS growth. None passed 2× CPU. Peak growth was 412 KiB
+on Lisp in each mode by median, at most 0.107× C across pairs.
+Absolute RSS peaks were 159,220 KiB for Lisp and 18,996 KiB for C.
+
+After grouping the build-side swaps, repeat the comparison on the padded
+FULL JOIN fixtures in [hash-join.py](t/hash-join.py) at 64 KiB work_mem.
+Across two ABBA blocks of eight queries per batch, median CPU fell 43%
+for bigint and 38% for varchar. All eight comparisons improved. The
+regression suite checks COUNT(*) and EXPLAIN ANALYZE join cardinality
+against C results for ten types in three memory and padding configurations.
+
+Local archive `../pg-ha-artifacts/pg-join-input.qrrHDB` contains the
+profile, paired measurements and checks. Suite v1 is unchanged.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large
