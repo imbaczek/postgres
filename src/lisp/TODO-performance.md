@@ -88,6 +88,9 @@ paired checks for workloads outside the scored groups.
   [Ordered range planning](BENCHMARKING-diagnostics.md#p03-ordered-range-planning)
   reduced indexed composite CPU by 7.53% in paired trials. Fresh
   indexed comparisons reached 2.976× median with one miss at 3.020×.
+  The [30-case follow-up](BENCHMARKING-diagnostics.md#p01p03-after-bounded-sort-changes)
+  passed all 30 CPU medians, 88/90 CPU pairs and 90/90 RSS growth pairs
+  at 3×. Serial mixed and the counters scan missed once each.
 
 - [ ] Close the [P03 million-row range gaps](BENCHMARKING-diagnostics.md#p03-million-row-range-comparison).
   [Binding integer comparisons](BENCHMARKING-diagnostics.md#p03-bound-integer-conjunctions)
@@ -288,8 +291,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Close the remaining serial mixed gap. [Statement cleanup](BENCHMARKING-writes.md#p01-statement-analysis-cleanup)
   reduced allocation on repeated reads and mixed transactions. Serial
   mixed CPU reached 2.76× median and 3.44× worst after a previous 3.33×
-  median. Investigate sustained statement setup costs across transaction
-  batches and retain the independent bulk UPDATE control.
+  median. The [command breakdown](BENCHMARKING-diagnostics.md#p01-serial-transaction-breakdown)
+  puts COMMIT at 5.64× C and the other commands below 3× on median.
+  Whole batches reached 2.952× and 2.989× median in separate runs.
+  For more headroom, investigate WAL admission and publication together.
+  Preserve crash recovery guarantees and retain the bulk UPDATE control.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

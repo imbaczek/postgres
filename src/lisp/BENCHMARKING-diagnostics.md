@@ -71,6 +71,59 @@ Serial mixed transactions (3.072× median) and indexed composite range
 maximum of 2.999×. The indexed range retained a backward index-only
 scan on C and an index scan on Lisp.
 
+## P01–P03 after bounded sort changes
+
+The same 30 supplemental cases at `627f555a6b3` on CPU 11 used a
+populated compilation cache. The standard report validated all 90
+pairs. The local archive `../pg-ha-artifacts/pg-serial.GobqbH` contains
+the raw samples, plans, counters, scripts and SHA-256 manifest for this
+run and the separate transaction breakdown below.
+
+| Limit | CPU medians | All CPU pairs in case | CPU pairs | RSS growth pairs |
+|---|---:|---:|---:|---:|
+| 3× | 30/30 | 28/30 | 88/90 | 90/90 |
+| 2× | 6/30 | 6/30 | 23/90 | 90/90 |
+
+Serial mixed (2.989× median, 3.437× worst) and the P02 counters scan
+(2.732× median, 3.122× worst) each missed once. Bulk UPDATE met 3× in all
+three pairs at 2.696× median. Indexed composite range reached 1.925× median
+using the same index on both engines, with a backward index-only scan
+on C. Sequential range reached 1.696× with a Lisp top-N sort. Absolute
+peaks were 166,108 KiB for Lisp and 29,896 KiB for C. The largest
+paired RSS growth ratio was 0.378×. Suite v1 was unchanged.
+
+## P01 serial transaction breakdown
+
+At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192
+transactions on 2,048 rows. Whole-batch CPU ratios were 2.891×, 3.227×
+and 2.952×. Lisp allocated 6.56–6.59 MB per batch with zero measured GC
+CPU. The first Lisp server already had a 374,428 KiB peak before timing
+against 230,240 KiB ready RSS. That 28.70× RSS growth miss counts even
+though the peak did not move during the batch. The remaining two pairs
+were below 0.09×. C peaked at 19,540 KiB.
+
+After each batch, repeat the workload on the same connection and sample
+server CPU around each command. Both engines produced identical final
+tables. These extra reads of process counters change command spacing.
+Use the 576 observations per command per engine for attribution only.
+
+| Command | C median µs | Lisp median µs | Ratio of medians |
+|---|---:|---:|---:|
+| BEGIN | 16.41 | 36.86 | 2.25× |
+| SELECT | 61.74 | 121.45 | 1.97× |
+| UPDATE | 65.30 | 179.49 | 2.75× |
+| COMMIT | 28.57 | 161.10 | 5.64× |
+
+A separate CPU profile on CPU 9 over 32 batches put 187/760 samples
+inside transaction commit, including 164 in backend WAL commit and 49 in
+control publication. [C synchronous commit](../backend/access/transam/xact.c)
+flushes the commit record before marking the transaction committed.
+[Lisp](backend/storage/wal-core.lisp) also publishes the durable end
+through [atomic control replacement](backend/storage/wal-control.lisp).
+Control publication accounted for 6.4% of sampled CPU. Skipping it
+would break the recovery contract. Evaluate the full
+WAL admission and publication path together before changing that design.
+
 ## P04 paired index diagnostics
 
 The [index comparison](index-reference.csv) covers the expression,
