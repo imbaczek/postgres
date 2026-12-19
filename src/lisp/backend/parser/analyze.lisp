@@ -217,28 +217,31 @@
       (select-outer-reference expression depth))))
 
 (defun clear-query-analysis-contexts (prepared)
-  "Drop transient ownership frames after the entire statement has been analyzed."
-  (let ((queries (make-hash-table :test #'eq))
-        (scopes (make-hash-table :test #'eq)))
-    (labels ((scope (current)
-               (when (and current (not (gethash current scopes)))
-                 (setf (gethash current scopes) t
-                       (select-scope-analysis-frame current) nil)
-                 (scope (select-scope-parent current))))
+  "Drop transient ownership frames after the entire statement has been analyzed.
+A parentless scope can be cleared repeatedly without further traversal.
+Only nested queries and parent links need a visited set. Query plists and
+scope structures have disjoint identities, so they can share one EQ table."
+  (let ((seen nil))
+    (labels ((claim (node)
+               (unless seen
+                 (setf seen (make-hash-table :test #'eq)
+                       (gethash prepared seen) t))
+               (claim-query-rewrite node seen))
+             (child (state)
+               (when (and state (claim state)) (query state)))
              (query (state)
-               (unless (gethash state queries)
-                 (setf (gethash state queries) t)
-                 (scope (getf state :scope))
-                 (dolist (definition (getf state :ctes))
-                   (query (sql-cte-prepared definition)))
-                 (dolist (descriptor (getf state :sublinks))
-                   (query (sql-subplan-prepared descriptor)))
-                 (dolist (relation (getf state :source-relations))
-                   (when (getf relation :subquery-prepared)
-                     (query (getf relation :subquery-prepared))))
-                 (when (getf state :set-operation)
-                   (query (getf state :left))
-                   (query (getf state :right))))))
+               (loop for scope = (getf state :scope) then (select-scope-parent scope)
+                     while (and scope (or (null (select-scope-parent scope)) (claim scope)))
+                     do (setf (select-scope-analysis-frame scope) nil))
+               (dolist (definition (getf state :ctes))
+                 (child (sql-cte-prepared definition)))
+               (dolist (descriptor (getf state :sublinks))
+                 (child (sql-subplan-prepared descriptor)))
+               (dolist (relation (getf state :source-relations))
+                 (child (getf relation :subquery-prepared)))
+               (when (getf state :set-operation)
+                 (child (getf state :left))
+                 (child (getf state :right)))))
       (query prepared)))
   prepared)
 

@@ -404,6 +404,21 @@
       (rove:ok (null (select-scope-analysis-frame
                       (select-scope-parent (getf child :scope)))))))
 
+(rove:deftest query-analysis-cleanup-follows-shared-scopes-and-back-edges
+    (let* ((outer (make-select-scope :analysis-frame (list :kind :from)))
+           (left (make-select-scope :parent outer :analysis-frame (list :kind :where)))
+           (right (make-select-scope :parent outer :analysis-frame (list :kind :select)))
+           (arm (list :scope left :source-relations nil))
+           (root (list :set-operation :union :left arm :right (list :scope right))))
+      ;; Exercise both kinds of back edge without relying on SQL parsing to
+      ;; construct a cycle. The second arm must still be visited.
+      (setf (getf arm :source-relations) (list (list :subquery-prepared root))
+            (select-scope-parent outer) left)
+      (clear-query-analysis-contexts root)
+      (rove:ok (null (select-scope-analysis-frame outer)))
+      (rove:ok (null (select-scope-analysis-frame left)))
+      (rove:ok (null (select-scope-analysis-frame right)))))
+
 (rove:deftest subquery-dml-analysis-frames-do-not-escape
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))

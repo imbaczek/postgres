@@ -263,9 +263,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   WAL commit took 22.5% of CPU samples, visibility fork absence checks
   under 1%. [Control field reuse](BENCHMARKING-writes.md#reusing-control-fields-between-flushes)
   saved 3–5% CPU and 6% allocation on mixed writes.
-- [ ] Close the remaining serial mixed gap. All three supplemental C pairs
-  exceeded 3× CPU (median 3.33×). Measure statement setup and repeated
-  analysis alongside WAL, including an independent bulk UPDATE control.
+- [ ] Close the remaining serial mixed gap. [Statement cleanup](BENCHMARKING-writes.md#p01-statement-analysis-cleanup)
+  reduced allocation on repeated reads and mixed transactions. Serial
+  mixed CPU reached 2.76× median and 3.44× worst after a previous 3.33×
+  median. Investigate sustained statement setup costs across transaction
+  batches and retain the independent bulk UPDATE control.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

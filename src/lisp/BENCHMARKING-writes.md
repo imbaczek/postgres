@@ -125,6 +125,44 @@ Absolute peaks were 159,092 KiB for Lisp and 19,612 KiB for C.
 Local archive `../pg-ha-artifacts/pg-packed-maintenance.QxjpvT` contains
 the profiles, raw comparisons and checks. Suite v1 is unchanged.
 
+## P01 statement analysis cleanup
+
+The serial mixed profile in `../pg-ha-artifacts/pg-mixed-wal.YCJs7v`
+attributed 432 of 8,074 allocation samples to clearing analysis frames.
+The [analyzer](backend/parser/analyze.lisp) used separate identity tables
+for queries and scopes, even on single-level statements. It now allocates
+one shared table on the first child query or parent link. A parentless
+scope only needs its frame cleared. A regression test follows cyclic
+query and scope links and checks the other arm of a set operation.
+
+Four blocks of four batches alternated which arm ran first and last.
+Mixed and bulk writes used a fresh 2,048-row table per batch. Reads reused
+one table per workload and the view queries shared a single fixture.
+The same server switched cleanup functions against
+`1958c71ea46`. Each change is the median of eight paired differences.
+Mixed transactions ran on CPU 9 and the read controls on CPU 10.
+
+| Batch | CPU change | Allocation change | Lower allocation |
+|---|---:|---:|---:|
+| 192 serial transactions | −2.83% | −1.33% | 5/8 |
+| 768 serial transactions | +0.62% | −3.01% | 8/8 |
+| 768 transactions, four clients | −1.72% | −4.23% | 6/8 |
+| 384 point reads | −5.11% | −4.39% | 8/8 |
+| 192 composite ranges | +1.43% | −2.78% | 8/8 |
+| 192 aggregate scans | −0.87% | −1.91% | 7/8 |
+
+Across the five int4 view controls, allocation fell in 31/40 pairs and
+median CPU changes ranged from −5.62% to +4.01%. The four bulk write
+controls all had lower median paired CPU and allocation within 0.3%.
+The most consistent improvement was allocation on repeated reads.
+
+Supplemental C comparisons passed 10/12 CPU at 3× and 12/12 RSS growth
+at 2×. Median CPU ratios were 2.46× indexed insert, 2.51× DELETE,
+2.84× UPDATE and 2.76× serial mixed. UPDATE reached 3.08× once and
+serial mixed reached 3.44× once. Absolute RSS peaked at 159,508 KiB
+on Lisp and 19,548 KiB on C. Suite v1 is unchanged. Local archive
+`../pg-ha-artifacts/pg-analysis-cleanup.YAPeaG` includes the comparisons.
+
 ## P01 simple query response buffering
 
 The [C destination](../backend/tcop/dest.c) flushes at ReadyForQuery.
