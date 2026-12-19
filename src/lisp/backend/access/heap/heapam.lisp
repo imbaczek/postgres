@@ -1013,6 +1013,20 @@ visibility and protect the lifetime of the owning parent separately."
       (with-live-page-item (page offnum off len)
         (heapam-deform-page-item page block offnum off len columns toast-visibility-p)))))
 
+(defun heapam-get-tuple-xids (relfilenode block offnum)
+  "Return the full insertion and deletion XIDs for a unique index probe.
+Ordinary tuple fetch deforms the row and checks abort status separately.
+Leave transaction checks to the caller, including uncommitted versions."
+  (with-buf-read-page (page relfilenode block)
+    (when page
+      (with-live-page-item (page offnum offset length)
+        (unless (and (>= length +size-of-heap-tuple-header+)
+                     (<= (+ offset length) (length page)))
+          (ereport "XX001" "invalid heap tuple bounds"))
+        (unless (logtest +heap-xmin-invalid+ (page-u16 page (+ offset +heap-tuple-infomask-off+)))
+          (values (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))
+                  (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmax-off+)))))))))
+
 (defvar *heap-savepoint-undoing-p* nil)
 
 (defun heap-savepoint-recording-p ()

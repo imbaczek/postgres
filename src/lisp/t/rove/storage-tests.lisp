@@ -233,6 +233,44 @@
              (page-set-u16 page (+ start +heap-tuple-infomask-off+) +heap-xmin-invalid+)
              (rove:ok (null (read-entry)) "a rolled-back own insert stays invisible")))))))
 
+(rove:deftest unique-probes-respect-heap-header-and-transaction-state
+    (call-with-queued-clog-test
+     (lambda ()
+       (let ((page (page-init (make-page)))
+             (*active-xids* '(43 44)))
+         (clog-set 41 +clog-committed+)
+         (clog-set 42 +clog-aborted+)
+         (loop for (xmin xmax) in '((41 0) (41 41) (42 0) (43 0) (41 43) (41 42)
+                                    (44 0) (44 44) (44 0) (41 0))
+               do (heap-page-add-tuple page (form-heap-tuple #() #() xmin xmax 0 0 0) 0 nil))
+         (page-set-u16 page (+ (page-get-lp page 9) +heap-tuple-infomask-off+) +heap-xmin-invalid+)
+         (page-mark-dead page 10)
+         (wal-buffer-write 7310 0 page)
+         (wal-commit-maintenance)
+         (flet ((probe (slot)
+                  (multiple-value-bind (xmin xmax) (heapam-get-tuple-xids 7310 0 slot)
+                    (when xmin (unique-xid-conflict-status xmin xmax 44)))))
+           (rove:ok (equal (loop for slot from 1 to 11 collect (probe slot))
+                           '(:violation :free :free (:wait . 43) (:wait . 43) :violation
+                             :violation :free nil nil nil)))
+           (clog-set 43 +clog-committed+)
+           (rove:ok (eq :violation (probe 4)))
+           (rove:ok (eq :free (probe 5))))))))
+
+(rove:deftest unique-probe-observes-delete-commit-between-status-reads
+    (let ((reader (symbol-function 'clog-get))
+          (*clog-terminal-status-cache* nil)
+          (first t))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'clog-get)
+                   (lambda (xid)
+                     (cond ((/= xid 43) (funcall reader xid))
+                           (first (setf first nil) +clog-in-progress+)
+                           (t +clog-committed+))))
+             (rove:ok (eq :free (unique-xid-conflict-status +frozen-xid+ 43 44))))
+        (setf (symbol-function 'clog-get) reader))))
+
 (rove:deftest heap-refill-advances-through-reusable-line-pointers
     (call-with-queued-clog-test
      (lambda ()

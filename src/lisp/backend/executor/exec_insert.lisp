@@ -20,25 +20,23 @@
          (sequence-nextval (pg-column-default-sequence-name column)))
         (t +null+)))
 
+(defun unique-xid-conflict-status (xmin xmax my-xid)
+  "Classify a version for uniqueness, checking the common committed case first.
+A concurrent commit after the first status read can cause a harmless retry."
+  (cond ((and my-xid (= xmin my-xid))
+         (if (= xmax my-xid) :free :violation))
+        ((not (xid-committed-p xmin))
+         (if (xid-aborted-p xmin) :free (cons :wait xmin)))
+        ((zerop xmax) :violation)
+        ((and my-xid (= xmax my-xid)) :free)
+        ((xid-committed-p xmax) :free)
+        ((xid-in-progress-p xmax) (cons :wait xmax))
+        ;; The deleting transaction may have committed between probes.
+        ((xid-committed-p xmax) :free)
+        (t :violation)))
+
 (defun unique-conflict-status (tuple my-xid)
-  "Classify a heap tuple found in a unique index."
-  (let ((xmin (htup-xmin tuple))
-        (xmax (htup-xmax tuple)))
-    (cond
-      ;; Our own tuple: a live version conflicts, a version we already
-      ;; deleted (e.g. an earlier UPDATE in this transaction) does not.
-      ((and my-xid (= xmin my-xid))
-       (if (= xmax my-xid) :free :violation))
-      ((xid-aborted-p xmin) :free)
-      ((xid-in-progress-p xmin) (cons :wait xmin))
-      ((xid-committed-p xmin)
-       (cond
-         ((zerop xmax) :violation)
-         ((and my-xid (= xmax my-xid)) :free)
-         ((xid-committed-p xmax) :free)
-         ((xid-in-progress-p xmax) (cons :wait xmax))
-         (t :violation)))
-      (t (cons :wait xmin)))))
+  (unique-xid-conflict-status (htup-xmin tuple) (htup-xmax tuple) my-xid))
 
 (defun key-has-null-p (values)
   (some (lambda (v) (eq v +null+)) values))
@@ -67,10 +65,10 @@ The caller holds the writer lock for each unique index in INDEXES."
                             (lambda (block offset)
                               (unless (and exclude-tid
                                            (= block (car exclude-tid)) (= offset (cdr exclude-tid)))
-                                (let ((tuple (heapam-get-tuple (pg-class-relfilenode table)
-                                                               block offset (pg-class-columns table))))
-                                  (when tuple
-                                    (let ((status (unique-conflict-status tuple my-xid)))
+                                (multiple-value-bind (xmin xmax)
+                                    (heapam-get-tuple-xids (pg-class-relfilenode table) block offset)
+                                  (when xmin
+                                    (let ((status (unique-xid-conflict-status xmin xmax my-xid)))
                                       (cond ((eq status :violation)
                                              (setf violation (pg-index-name idx)))
                                             ((not (eq status :free))

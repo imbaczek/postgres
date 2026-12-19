@@ -207,6 +207,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] For the 2× stretch target, investigate repeated packed B-tree leaf
   rebuilds during index maintenance, including unchanged keys with new
   tuple versions. Preserve conflict rechecks, rollback and WAL replay.
+  [Header-only unique checks](BENCHMARKING-writes.md#p01-unique-checks-on-historical-versions)
+  reduced CPU by 7–18% across repeated updates, including wide rows
+  and rollback. Serial mixed transactions stayed flat against the parent.
+  The remaining page rebuild and insertion work is separate.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

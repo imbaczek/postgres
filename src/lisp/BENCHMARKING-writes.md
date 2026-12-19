@@ -52,6 +52,41 @@ abandoned publication and later reuse. Its first fixture forced all
 pages to spill. The revised fixture admits four resident pages.
 Local archive `pg-ha-artifacts/pg-commit-io.lkxg2W`.
 
+## P01 unique checks on historical versions
+
+An UPDATE that keeps a unique key can encounter older physical versions
+of that key. Like [HeapTupleSatisfiesDirty](../backend/access/heap/heapam_visibility.c),
+the [unique check](backend/executor/exec_insert.lisp) can classify these
+from their headers. It reads both full XIDs from one page version,
+skips invalid insertions and releases the page before checking transaction
+status. It rechecks a deletion that may have committed between probes.
+The caller still waits outside the write locks and retries the lookup.
+
+Five updates to the same 512 of 2,048 rows produced 5,120 header probes.
+Full tuple decodes fell from 17,408 to 12,288 and raw transaction status
+reads from 40,226 to 24,866. On CPU 10 four blocks alternated new,
+parent (`edb8ec45285`), parent, new on fresh tables. Times are medians
+per arm. Changes are medians of eight paired differences per case.
+
+| Five indexed updates | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| 80-byte payload | 61.13 → 57.83 | −7.46% | −8.40% |
+| After widening payload to 400 bytes | 96.66 → 82.02 | −17.91% | −12.27% |
+| After rolling back an update | 72.75 → 65.43 | −10.38% | −7.69% |
+
+CPU fell in 20/24 update pairs and allocation in 23/24. The 2,048-row
+indexed insert control split 5/8 on CPU and allocated 0.64% more.
+On CPU 9 mixed transaction CPU changed by −1.04% over 192 fresh serial
+transactions, −0.97% over four passes and −0.80% over four passes with
+four clients. The fresh case has no old versions to skip.
+
+Three fresh C pairs per case on CPU 10 passed 11/12 CPU comparisons
+at 3× and all 12 RSS growth comparisons at 2×. Indexed insert, UPDATE
+and DELETE had median CPU ratios of 2.57×, 2.55× and 2.40×. Serial mixed
+measured 2.94×, 3.35× and 2.95×. Absolute peaks reached 159,252 KiB
+on Lisp and 19,484 KiB on C. Suite v1 is unchanged. Local archive
+`../pg-ha-artifacts/pg-mixed-tx.3EkalX` includes the trace and raw pairs.
+
 ## P01 simple query response buffering
 
 The [C destination](../backend/tcop/dest.c) flushes at ReadyForQuery.
