@@ -2883,6 +2883,10 @@ supplies callable signatures and result types; this table supplies C catalog ide
   "Return catalog metadata for one canonical input signature."
   (find types (gethash name *native-procedure-entries-by-name*) :test #'equal :key #'second))
 
+(defun native-procedure-cost (entry)
+  "Return pg_proc.procost in cpu_operator_cost units for a known signature."
+  (when entry (or (eighth entry) 1.0f0)))
+
 (defun find-scalar-builtin-signature (name types)
   "Find an executable native descriptor for an exact input signature."
   (find types (gethash name *scalar-builtin-descriptors*)
@@ -3088,8 +3092,8 @@ use the canonical descriptors; only overload resolution uses these projections."
   "Project native routine metadata under its visible catalog identity."
   (loop with database = (and *backend* *catalog* (current-database))
         with transaction = (and *backend* (backend-catalog-transaction *backend*))
-        for (name types oid source parallel names language cost rows defaults leakproof-p kind)
-          in +native-procedure-metadata+
+        for entry in +native-procedure-metadata+
+        for (name types oid source parallel names language nil rows defaults leakproof-p kind) = entry
         for builtin = (sql-native-procedure-by-oid oid)
         when (and builtin (not (and replaced-oids (gethash oid replaced-oids))))
           collect
@@ -3111,7 +3115,7 @@ use the canonical descriptors; only overload resolution uses these projections."
                  (all-names (append names (mapcar #'first fields))))
             (vector oid (sql-native-routine-visible-name oid name database transaction)
                     (sql-native-routine-namespace-oid oid database transaction) +bootstrap-role-oid+
-                    (sql-routine-language-oid (or language :internal)) (or cost 1.0f0) (or rows 0.0f0)
+                    (sql-routine-language-oid (or language :internal)) (native-procedure-cost entry) (or rows 0.0f0)
                     variadic-oid
                     (or (loop for (support-oid nil nil . supported-oids) in +native-planner-support+
                               when (member oid supported-oids) return support-oid)

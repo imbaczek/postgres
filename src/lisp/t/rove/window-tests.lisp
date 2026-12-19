@@ -198,7 +198,7 @@
 
 (cl-spec:defproperty window-operator-cost-scales-with-input
     ((rows (range integer 1 5000)) (depth (range integer 1 10)))
-  (:about window-function-operator-count explain-window-cost)
+  (:about window-function-cost-units explain-window-cost)
   (:trials (:normal 64))
   (let* ((column '(:col 1 :type :int4))
          (argument (loop with expr = column repeat depth
@@ -216,10 +216,27 @@
   (let ((function '(:kind :sum
                     :input (:binop "+" (:col 1) (:parameter 1 :type :int4))
                     :aggregate-filter (:binop "<" (:parameter 2 :type :int4) (:col 2)))))
-    (rove:ok (eql 3 (window-function-operator-count function nil))))
+    (rove:ok (= 3 (window-function-cost-units function nil))))
   (dolist (field '(:input :aggregate-filter))
-    (let ((function (list :kind :sum field '(:binop "+" (:col 1) (:func "unknown" nil)))))
-      (rove:ok (null (window-function-operator-count function nil))))))
+    (dolist (operand '((:func "unknown" nil)
+                       (:func "abs" ((:subplan nil)) :builtin-argument-types (:int4))
+                       (:cast (:col 1 :type :int4) :type :text :typmod -1)
+                       (:cast (:col 1 :type :int4) :type :numeric :typmod 42)))
+      (let ((function (list :kind :sum field (list :binop "+" '(:col 1) operand))))
+        (rove:ok (null (window-function-cost-units function nil)))))))
+
+(rove:deftest window-cost-accumulates-finite-routine-charges
+    (let* ((routine (make-pg-routine :oid 10001 :cost 2.0f38))
+           (call (list :func "costly" '((:col 1 :type :int4))
+                       :routine-oid 10001 :portal-inline-routine routine))
+           (sum (list :kind :sum :input (list :binop "+" call call)))
+           (stage (list :functions (list sum sum) :frame '(:rows :current))))
+      (multiple-value-bind (rows startup total) (explain-window-cost stage 100 0 15 nil)
+        (rove:ok (= rows 100))
+        (rove:ok (zerop startup))
+        (rove:ok (< 1.99d38 total 2.01d38)))
+      (setf (pg-routine-cost routine) sb-ext:single-float-positive-infinity)
+      (rove:ok (null (window-function-cost-units sum nil)))))
 
 (rove:deftest window-cost-follows-first-frame
     (unit-check-property 'window-buffering-cost-bounds)

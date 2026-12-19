@@ -119,28 +119,64 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
                  (when peers (min size (max lookup (1+ peers))))))
               (t (min size lookup)))))))
 
-(defun window-function-operator-count (function moving-offset-p)
-  "Count the call and its per-row operators as in cost_windowagg.
-Count operators retained by window-aggregate-inputs even if C would
-fold constant operands. Boolean and null tests add no CPU charge. Return
+(defun stored-scalar-call-cost (node)
+  "Return the declared cost of a resolved stored call in cpu_operator_cost units."
+  (let* ((options (cdddr node))
+         (oid (getf options :routine-oid))
+         (routine (when oid (or (getf options :portal-inline-routine)
+                                (sql-stored-routine-by-oid oid)))))
+    (when routine (pg-routine-effective-cost routine))))
+
+(defun window-scalar-call-cost (node)
+  "Use the resolved overload. C charges one operator for a MinMaxExpr."
+  (let ((options (cdddr node))
+        (name (second node)))
+    (cond ((getf options :routine-oid) (stored-scalar-call-cost node))
+          ((member name '("least" "greatest") :test #'equal) 1)
+          ((or (getf options :builtin-argument-types) (null (third node)))
+           (native-procedure-cost (native-procedure-entry name (getf options :builtin-argument-types)))))))
+
+(defun window-cast-cost-units (node)
+  "Charge the catalog conversion function, or zero for a binary relabel.
+Typmod enforcement and conversions via I/O need separate cost estimates."
+  (when (= (expr-typmod node) -1)
+    (let* ((source (expr-type (second node)))
+           (target (expr-type node))
+           (oid (or (fourth (sql-scalar-cast-function source target))
+                    (loop for (nil from to function nil method) in +sql-builtin-casts+
+                          when (and (eq from source) (eq to target))
+                            return (case method (#\b 0) (#\f function))))))
+      (cond ((eql oid 0) 0)
+            (oid (native-procedure-cost (nth-value 1 (sql-native-procedure-by-oid oid))))))))
+
+(defun window-function-cost-units (function moving-offset-p)
+  "Price the window call, retained arguments and filter as in cost_windowagg.
+Count retained operators even if C would fold constant operands. Return
 NIL for unpriced expressions or a moving frame requiring aggregate replay."
   (unless (or (not (window-aggregate-descriptor-p function))
               (if moving-offset-p
                   (invertible-window-range-aggregate-p function)
                   (member (getf function :kind) '(:count :count-expr :sum :min :max :avg))))
-    (return-from window-function-operator-count nil))
-  (let ((operators 1))
-    (flet ((unpriced-p (node walk)
-             (declare (ignore walk))
-             (case (first node)
-               ((:binop :unary) (incf operators) nil)
-               ((:col :const :bool :parameter) (values nil t))
-               ((:and :or :not :is-null :is-bool) nil)
-               (otherwise t))))
+    (return-from window-function-cost-units nil))
+  ;; Two finite pg_proc costs can exceed the single-float range.
+  (let ((units 1.0d0))
+    (labels ((charge (cost)
+               (cond ((or (null cost) (and (floatp cost) (sb-ext:float-infinity-p cost))) t)
+                     (t (incf units cost) nil)))
+             (unpriced-p (node walk)
+               (case (first node)
+                 ((:binop :unary) (charge 1))
+                 (:cast (charge (window-cast-cost-units node)))
+                 (:func
+                  (values (or (charge (window-scalar-call-cost node)) (some walk (third node))) t))
+                 (:coalesce (values (some walk (second node)) t))
+                 ((:col :const :bool :parameter :case-test) (values nil t))
+                 ((:and :or :not :is-null :is-bool :case :simple-case) nil)
+                 (otherwise t))))
       (unless (or (some (lambda (arg) (some-local-plan-expression #'unpriced-p arg))
                         (aggregate-window-call-arguments (getf function :kind) (getf function :input)))
                   (some-local-plan-expression #'unpriced-p (getf function :aggregate-filter)))
-        operators))))
+        units))))
 
 (defun explain-window-cost (stage rows startup total table)
   "Apply cost_windowagg CPU charges and prorate run cost by first-frame demand.
@@ -155,7 +191,7 @@ Keep the internal sort blocking."
       (unless table (return-from explain-window-cost rows))
       (multiple-value-setq (rows startup total) (explain-sort-cost total rows rows table)))
     (let* ((calls (loop for function in functions
-                        for count = (window-function-operator-count function moving-offset-p)
+                        for count = (window-function-cost-units function moving-offset-p)
                         unless count do (return-from explain-window-cost rows)
                           sum count))
            (operators (+ calls (length (getf stage :partition)) (length (getf stage :order))))
@@ -368,14 +404,11 @@ Only unfiltered base scans can use full-table distributions."
       (some-local-plan-expression
        (lambda (node walk)
          (declare (ignore walk))
-         (let* ((oid (when (eq (first node) :func) (getf (cdddr node) :routine-oid)))
-                (routine (when oid (or (getf (cdddr node) :portal-inline-routine)
-                                       (sql-stored-routine-by-oid oid)))))
-           (when routine
-             (let ((value (pg-routine-effective-cost routine)))
-               (when (sb-ext:float-infinity-p value)
-                 (return-from explain-stored-scalar-cost nil))
-               (incf cost value))))
+         (let ((value (when (eq (first node) :func) (stored-scalar-call-cost node))))
+           (when value
+             (when (sb-ext:float-infinity-p value)
+               (return-from explain-stored-scalar-cost nil))
+             (incf cost value)))
          nil)
        expression))
     (* 0.0025d0 cost)))

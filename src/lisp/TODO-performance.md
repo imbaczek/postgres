@@ -226,10 +226,15 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [direct numeric output](BENCHMARKING-joins.md#numeric-text-output-for-window-results)
   all five medians met 3×. Fourteen of 15 pairs passed, with one int4
   observation at 3.095×. Keep the existing spill and resident controls.
+- [x] Estimate [window scalar calls and casts](BENCHMARKING-joins.md#window-function-and-cast-estimates)
+  with catalog costs, including CASE, COALESCE and FILTER inputs.
+- [ ] Profile window expression execution. The stored SQL call with
+  OFFSET 0 used 13.28× C CPU and allocated 7.91 MB for 1,000 rows.
+  Keep the partitioned MOD and FILTER case and moving aggregate controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent
-  lookups, RANGE offset lookups, function calls, casts, subplans,
+  lookups, RANGE offset lookups, I/O and typmod casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

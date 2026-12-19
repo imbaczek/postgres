@@ -2505,6 +2505,57 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Window function and cast estimates
+
+The [cost estimator](backend/executor/exec_plan_cost.lisp) now uses the
+resolved scalar signature and charges its catalog cost on every input row
+as in [cost_windowagg](../backend/optimizer/path/costsize.c). It walks
+arguments, FILTER, CASE and COALESCE. Function casts use the conversion
+procedure. Binary relabels are free. The accumulator uses double precision
+so adding finite single-precision routine costs cannot overflow it.
+Conversions via I/O, typmod enforcement and unknown signatures still
+leave the cost absent.
+
+The [window differential](t/interop/windows.py) checks eight more
+expressions against C within 0.02 startup and total cost units on 1,000
+rows. For example, both engines report 47.45 startup and 47.50 total
+for SUM over ABS of a stored call with COST 7. The local diagnostic
+also checks unordered LEAD. Both totals are 32.50, while native lazy
+startup is 0.03 and C estimates 32.47 for the whole frame.
+
+These estimates affect EXPLAIN. The following execution measurements
+are a separate baseline outside Suite v1. Three fresh pairs on CPU 9
+alternated engine order, checked all 1,000 rows before timing each query,
+and measured a single execution. The five moving aggregate controls use
+the existing 100 PRECEDING frame. LEAD adds v to its ordering to break
+ties for row comparison. The table shows medians of paired CPU ratios,
+per-engine elapsed milliseconds and Lisp MB allocated per query.
+
+| Expression | CPU vs C | Wall ms Lisp / C | MB |
+|---|---:|---:|---:|
+| Moving AVG int2 | 3.48× | 7.35 / 7.13 | 0.88 |
+| Moving AVG int4 | 2.38× | 5.13 / 3.79 | 0.88 |
+| Moving AVG int8 | 2.58× | 5.70 / 4.83 | 0.88 |
+| Moving AVG, SUM and COUNT | 1.94× | 7.37 / 6.57 | 0.98 |
+| Moving SUM and COUNT | 2.92× | 7.04 / 5.06 | 0.82 |
+| MAX of ABS cast to bigint | 2.61× | 6.14 / 8.59 | 0.79 |
+| Partitioned SUM of MOD with FILTER | 6.79× | 7.85 / 4.62 | 1.11 |
+| SUM of ABS over stored SQL call | 13.28× | 16.01 / 5.90 | 7.91 |
+| OID, smallint and numeric casts | 2.17× | 6.94 / 6.50 | 0.88 |
+| Searched CASE | 3.46× | 6.08 / 6.54 | 0.82 |
+| Simple CASE | 3.33× | 6.71 / 5.23 | 0.79 |
+| Nested GREATEST and LEAST | 4.40× | 5.77 / 4.71 | 0.85 |
+| Ordered LEAD | 3.73× | 6.13 / 4.31 | 1.28 |
+
+CPU passed 18/39 pairs at 3× and 5/39 at 2×. RSS growth passed 39/39
+at 2× with a maximum of 0.362×. Absolute peaks were 159,832 KiB on Lisp
+and 18,232 KiB on C. Median GC CPU was zero for each case. The largest
+gap is the stored function with OFFSET 0, which prevents C inlining.
+The local archive `../pg-ha-artifacts/pg-window-cost.zn8uDl` retains
+the final pairs in `izfinalpaired.log`, the earlier 12-case probe,
+a script syntax failure and a cold compilation startup timeout.
+Precompiling the isolated cache allowed the window checks to finish.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

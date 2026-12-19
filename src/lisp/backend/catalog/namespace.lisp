@@ -2604,6 +2604,11 @@ handler result type, method description, and handler description.")
   "Bootstrap cast OID, input and result types, procedure OID, C name,
 leakproof flag, coercion context and optional volatility and description.")
 
+(defun sql-scalar-cast-function (source target)
+  "Find the canonical function behind an admitted scalar cast."
+  (find-if (lambda (entry) (and (eq (second entry) source) (eq (third entry) target)))
+           +sql-scalar-cast-functions+))
+
 (defparameter +sql-builtin-casts+
   '((10034 :int4 :bool 2557 #\e #\f)
     (10035 :bool :int4 2558 #\e #\f)

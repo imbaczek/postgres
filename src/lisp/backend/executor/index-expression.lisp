@@ -6,14 +6,9 @@
   "True while applying an ordered publisher operation inside the subscriber transaction.
 Declare before index analysis, which rejects unsupported routine-backed replay.")
 
-(defun index-scalar-cast-function (source target)
-  "Find the canonical function behind an admitted scalar cast."
-  (find-if (lambda (entry) (and (eq (second entry) source) (eq (third entry) target)))
-           +sql-scalar-cast-functions+))
-
 (defun immutable-index-cast-p (source target)
   "Classify resolved casts whose result is independent of session settings."
-  (let ((function (index-scalar-cast-function source target)))
+  (let ((function (sql-scalar-cast-function source target)))
     (when function
       (return-from immutable-index-cast-p (eq (or (eighth function) :immutable) :immutable))))
   (or (eq source target)
@@ -146,7 +141,7 @@ Column keys remain integers. Expression keys carry their resolved types and typm
   "Identify function-backed scalar casts for index names from C's pg_cast.dat.
 Binary relabels and I/O coercions contribute no function name."
   (cond ((eq source target) nil)
-        ((index-scalar-cast-function source target) (string-downcase (symbol-name target)))
+        ((sql-scalar-cast-function source target) (string-downcase (symbol-name target)))
         ((and (eq target :name) (member source '(:text :varchar))) "name")
         ((and (member target '(:text :varchar)) (member source '(:name :char :inet :bool))) "text")
         ((and (eq target :oid) (eq source :int8)) "oid")

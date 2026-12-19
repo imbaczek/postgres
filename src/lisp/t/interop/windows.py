@@ -466,6 +466,9 @@ def check_window_costs(peers):
         peer.query("CREATE TABLE win_cost(k integer, v integer)")
         peer.query("INSERT INTO win_cost SELECT i%10,i FROM generate_series(1,1000) g(i)")
         peer.query("ANALYZE win_cost")
+        # OFFSET keeps C from inlining this routine and losing its declared cost.
+        peer.query("CREATE FUNCTION win_add(integer) RETURNS integer LANGUAGE SQL "
+                   "VOLATILE COST 7 AS 'SELECT $1 + 1 OFFSET 0'")
 
     def window_node(peer, expression):
         sql = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT " + expression + " FROM win_cost"
@@ -491,6 +494,14 @@ def check_window_costs(peers):
         "count(*) FILTER (WHERE v > 100 AND k < 5) OVER ()",
         "sum(v * 2 + k) FILTER (WHERE v > 100) OVER (PARTITION BY k)",
         "sum(v + k) OVER (ORDER BY k), count(*) FILTER (WHERE k IS NOT NULL) OVER (ORDER BY k)",
+        "max(abs(k + v)::bigint) OVER ()",
+        "sum(mod(abs(v), k + 1)) FILTER (WHERE abs(k) > 1) OVER (PARTITION BY k)",
+        "sum(abs(win_add(v))) OVER ()",
+        "count(v::oid) OVER (), count(v::smallint) OVER (), avg(v::numeric) OVER ()",
+        "sum(CASE WHEN k > 0 THEN abs(v) ELSE coalesce(k, v) END) OVER ()",
+        "sum(CASE abs(k) WHEN 1 THEN v ELSE k + 1 END) OVER ()",
+        "max(greatest(k, least(v, k + 1))) OVER ()",
+        "lead(abs(k), 1, abs(v)) OVER (ORDER BY k)",
     ):
         reference, native = [costs(peer, expression) for peer in peers]
         assert all(abs(a - b) <= 0.02 for a, b in zip(reference, native)), (expression, reference, native)
@@ -522,7 +533,8 @@ def check_window_costs(peers):
     moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
     reference, native = [costs(peer, moving) for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
-    for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()"):
+    for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()",
+                       "sum(length(v::text)) OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
     print("windows: buffered startup and total costs PASS", flush=True)
