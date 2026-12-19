@@ -231,7 +231,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Reduce window expression CPU. [Reusing scalar SQL evaluators](BENCHMARKING-joins.md#reusing-scalar-sql-evaluators)
   brought the stored SQL call from 13.28× to 5.72× C with GC and 2.26×
   when run first. The partitioned MOD and FILTER case still took 5.00×.
-  Keep the moving aggregate controls and profile shared expression work.
+  [Window group replay](BENCHMARKING-joins.md#window-group-replay)
+  reduced allocation in all 56 buffered pairs. FILTER still took 4.54×
+  and simple expressions 4.16× C. Profile aggregate input evaluation
+  and transitions with the moving aggregate controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

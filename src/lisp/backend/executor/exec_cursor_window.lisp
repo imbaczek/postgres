@@ -671,10 +671,8 @@ pull. Only their immutable scalar contents can be shared with the source."
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 
-(defun make-window-plan-iterator (input stage)
-  ;; ROWS prefixes can be returned immediately. RANGE peers and whole
-  ;; partitions must be accumulated before their rows can share a result;
-  ;; PENDING holds the first row of the next group across iterator calls.
+(defun make-window-stage-source (input stage)
+  "Decorate input rows with private output slots before sorting the stage."
   (let* ((partition (getf stage :partition))
          (order (getf stage :order))
          (keys (append partition (mapcar #'car order)))
@@ -685,16 +683,48 @@ pull. Only their immutable scalar contents can be shared with the source."
                        (let ((padded (make-array (getf stage :width) :initial-element +null+)))
                          (replace padded row :end2 (min (length row) (length padded)))
                          (values (cons (map 'vector (lambda (key) (eval-expr key row)) keys) padded) t
-                                 (window-pad-origins *query-row-origins* (length padded)))))))
-         (source (if (and keys (getf stage :sort-required t))
-                     (make-select-sort-iterator
-                      decorated
-                      (loop for direction in directions for position from 1
-                            collect (cons (list :sort-output position) direction)))
-                     decorated))
+                                 (window-pad-origins *query-row-origins* (length padded))))))))
+    (if (and keys (getf stage :sort-required t))
+        (make-select-sort-iterator
+         decorated
+         (loop for direction in directions for position from 1
+               collect (cons (list :sort-output position) direction)))
+        decorated)))
+
+(defun make-window-group-reader (store)
+  "Consume a sealed peer or partition buffer exactly once.
+The ordinary replay reader copies resident rows for independent scans.
+Here the sole reader takes the private rows so projection can fill their
+aggregate slots. Keep the general reader for spill and origin decoding."
+  (let ((spool (query-replay-store-spool store)))
+    (unless (and (query-row-spool-sealed-p spool)
+                 (null (query-replay-store-readers store))
+                 (null (query-row-spool-pathname spool))
+                 (replay-presence-pair-p store))
+      (return-from make-window-group-reader (make-query-replay-reader store)))
+    (let ((rows (query-replay-store-memory-rows store))
+          (index 0))
+      (when (query-replay-store-closed-p store)
+        (error "Cannot consume a closed window group"))
+      (close-query-replay-store store)
+      (make-sql-iterator
+       (lambda ()
+         (when (< index (length rows))
+           (let ((item (shiftf (aref rows index) nil)))
+             (incf index)
+             (values (car item) t nil nil (cdr item)))))
+       (lambda () (setf rows nil))))))
+
+(defun make-window-plan-iterator (input stage)
+  ;; ROWS prefixes can be returned immediately. RANGE peers and whole
+  ;; partitions must be accumulated before their rows can share a result;
+  ;; PENDING holds the first row of the next group across iterator calls.
+  (let* ((partition (getf stage :partition))
+         (source (make-window-stage-source input stage))
          (functions (getf stage :functions))
          (invalid-null-treatment (find-if #'window-invalid-null-treatment-p functions))
          (aggregates (remove-if-not #'window-aggregate-descriptor-p functions))
+         (rankings (remove-if #'window-aggregate-descriptor-p functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
@@ -727,26 +757,22 @@ pull. Only their immutable scalar contents can be shared with the source."
          (row-peer (item) (subseq (car item) (length partition)))
          (advance (item origins presence)
            (let ((*query-row-origins* origins)
-                 (*query-row-presence* presence)
-                 (environment (cdr item)))
-             (multiple-value-bind (position rank dense)
-                 (advance-window-transition transition aggregates environment
-                                            (row-partition item) (row-peer item) restart-frame)
-               (list environment position rank dense))))
+                 (*query-row-presence* presence))
+             (advance-window-transition transition aggregates (cdr item)
+                                        (row-partition item) (row-peer item) restart-frame)))
          (buffer-row (item origins presence)
-           (let ((row (advance item origins presence)))
-             ;; ADVANCE packages a fresh padded vector and scalar ranks.
-             (append-query-replay-row buffer row origins presence (scalar-replay-row-p (first row)))))
-         (project (row values)
-           (window-project-row (first row) functions values
-                               (second row) (third row) (fourth row))))
+           (multiple-value-bind (position rank dense) (advance item origins presence)
+             ;; Retain only the padded row, with ranks already in place.
+             (let ((row (cdr item)))
+               (when rankings (window-project-row row rankings nil position rank dense))
+               (append-query-replay-row buffer row origins presence (scalar-replay-row-p row))))))
       (make-sql-iterator
        (lambda ()
          (loop
            (when reader
              (multiple-value-bind (row present origins toast presence) (sql-iterator-next reader)
                (declare (ignore toast))
-               (when present (return (values (project row results) t
+               (when present (return (values (window-project-row row aggregates results nil nil nil) t
                                              (window-output-origins origins (getf stage :width) functions results-origins)
                                              nil presence))))
              (close-buffer))
@@ -754,8 +780,10 @@ pull. Only their immutable scalar contents can be shared with the source."
              (declare (ignore toast))
              (unless present (return (values nil nil)))
              (unless (or whole-p peers-p)
-               (let ((row (advance first origins presence)))
-                 (return (values (project row (aggregate-transition-results (window-transition-states transition) aggregates nil)) t
+               (multiple-value-bind (position rank dense) (advance first origins presence)
+                 (return (values (window-project-row (cdr first) functions
+                                                     (aggregate-transition-results (window-transition-states transition) aggregates nil)
+                                                     position rank dense) t
                                  (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
                                  nil presence))))
              ;; Retain the partition or peer group until its aggregate result
@@ -778,7 +806,7 @@ pull. Only their immutable scalar contents can be shared with the source."
                    results (aggregate-transition-results (window-transition-states transition) aggregates nil)
                    results-origins (let ((origins (window-transition-origins transition)))
                                      (and origins (copy-seq origins)))
-                   reader (make-query-replay-reader buffer)))))
+                   reader (make-window-group-reader buffer)))))
        (lambda ()
          (close-buffer)
          (close-aggregate-transition-states (window-transition-states transition))

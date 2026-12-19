@@ -2625,6 +2625,49 @@ high-water mark reached 325,352 KiB during a cold build. The final
 comparison precompiled the system separately from unit tests. These
 diagnostics leave Suite v1 unchanged.
 
+## Window group replay
+
+The FILTER profile in `jbprof.log` put 12.0% of 266 samples in copying
+sort values and 11.7% in spill sizing, inclusive. Like PostgreSQL's
+[WindowAgg](../backend/executor/nodeWindowAgg.c), the iterator evaluates
+FILTER and aggregate arguments before projecting results. Buffered groups
+now store ranks in the padded row and replay that row once to fill the
+aggregate slots. A sole reader can take the resident vector and retire
+the store immediately. Spill and datum origins use the general reader.
+
+Local archive `../pg-ha-artifacts/pg-window-input.AhJzkd` holds the
+scripts and logs. In `jbfab.log` four ABBA blocks on CPU 9 switched
+between `c22353645e7` and the candidate in the same server. Each arm ran
+one 1,000-row query. The seven buffered cases used less CPU in 52/56
+pairs and allocated less in all 56. Values are median paired changes.
+The five moving cases and LEAD served as controls.
+
+| Buffered case | CPU | Allocation | Median CPU vs C in jbfpairs.log |
+|---|---:|---:|---:|
+| cast | −16.0% | −25.5% | 3.98× |
+| filter | −13.7% | −19.7% | 4.54× |
+| stored | −7.7% | −19.7% | 2.23× |
+| casts | −15.6% | −29.6% | 3.04× |
+| case | −18.6% | −25.6% | 4.26× |
+| minmax | −11.2% | −25.2% | 4.28× |
+| simple | −11.7% | −26.8% | 4.16× |
+
+On CPU 6, three ABBA blocks per holdout in `jbfhold.log` covered
+4,000 integer or 2,500 text rows. All nine buffered medians improved
+by 4.2–20.2% CPU, including nullable smallint, bigint, varchar(127),
+Unicode, partitions and peers. Resident replay at 4 MB saved 33.5%
+allocation. The other cases used 64 kB. Splitting projection also on
+streaming prefixes initially cost 11% CPU in six pairs. Restoring one
+projection pass gave +5.5% with three wins in six, then −3.5% with
+18 wins in 24 in `jbprefix.log`. Allocation fell in all 30 pairs.
+
+The separate C comparison checked results and measured three pairs
+per case across all 13 queries. At 3×, CPU passed 17/39 and RSS growth
+39/39. At 2× the counts were 2/39 and 39/39. Absolute peaks were
+159,888 KiB Lisp and 18,236 KiB C. These diagnostics leave Suite v1
+unchanged. The remaining CPU gap includes aggregate transitions,
+which accounted for 28.9% of inclusive FILTER samples before this change.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

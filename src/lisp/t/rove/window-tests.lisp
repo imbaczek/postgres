@@ -555,6 +555,52 @@
                         (loop for i from 1 to size
                               collect (list i (if (or whole-p (oddp i)) all evens)))))))
 
+(cl-spec:defproperty window-group-preserves-ranks-and-aggregates
+    ((size (range integer 3 19)) (spill-p boolean) (whole-p boolean))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 32))
+  (let* ((*backend* nil)
+         (*query-temp-directory* (uiop:temporary-directory))
+         (*query-work-memory-bytes* (if spill-p 1 65536))
+         (frame (if whole-p "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+                    "RANGE UNBOUNDED PRECEDING"))
+         (sql (format nil "SELECT row_number() OVER w, count(*) OVER w, rank() OVER w, dense_rank() OVER w
+                           FROM generate_series(1,~d) AS s(i) WINDOW w AS (ORDER BY (i-1)/2 ~a)
+                           ORDER BY 1" size frame)))
+    (equal (subquery-test-rows sql)
+           (loop for i from 1 to size for group = (floor (1- i) 2)
+                 collect (list i (if whole-p size (min size (* 2 (1+ group))))
+                               (1+ (* 2 group)) (1+ group))))))
+
+(rove:deftest window-group-transfers-private-output-once
+    (unit-check-property 'window-group-preserves-ranks-and-aggregates)
+  (let* ((*datum-origin-capture* nil)
+         (store (make-query-replay-store nil 65536 nil t))
+         (scalar (vector 42))
+         (text (copy-seq "abc"))
+         (presence (vector 7))
+         (reader nil))
+    (unwind-protect
+         (progn
+           (append-query-replay-row store scalar nil presence t)
+           (append-query-replay-row store (vector text) nil presence)
+           (query-row-spool-seal (query-replay-store-spool store))
+           (setf (query-replay-store-eof-p store) t
+                 reader (make-window-group-reader store)
+                 (char text 0) #\z
+                 (svref presence 0) 9)
+           (rove:ok (query-replay-store-closed-p store))
+           (multiple-value-bind (row present origins toast metadata) (sql-iterator-next reader)
+             (declare (ignore origins toast))
+             (rove:ok (and present (eq scalar row) (equalp metadata #(7)))))
+           (let ((row (sql-iterator-next reader)))
+             (rove:ok (string= "abc" (svref row 0)))
+             (setf (char (svref row 0) 1) #\x)
+             (rove:ok (string= "zbc" text)))
+           (rove:ok (null (nth-value 1 (sql-iterator-next reader)))))
+      (close-sql-iterator reader)
+      (close-query-replay-store store))))
+
 (rove:deftest window-replays-whole-partitions-and-peers
     (unit-check-property 'window-spilled-group-totals))
 
