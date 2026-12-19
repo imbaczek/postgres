@@ -1189,8 +1189,20 @@ Assignment evaluation already coerces to the destination typmod and checks origi
                          (heap-compressed-varlena-p value))))))
          values))
 
-(defun prepare-literal-heap-insert (expressions columns xid cid &optional values-buffer layout-scratch
-                                                                  (return-varlena-p (not values-buffer)))
+(defun make-inline-insert-writer (columns xid cid layout)
+  "Share the heap batch writer between VALUES and INSERT SELECT.
+With no layout scratch, foreign key probes need private varlena payloads
+after publication. The batch writer only returns tuple bytes."
+  (if layout
+      (make-heap-batch-writer columns xid cid layout
+                              (when (some (lambda (column)
+                                            (member (pg-column-type column) '(:text :varchar)))
+                                          columns)
+                                (make-array (length columns) :initial-element nil)))
+      (lambda (values destination)
+        (form-heap-tuple values columns xid 0 cid 0 0 t nil destination))))
+
+(defun prepare-literal-heap-insert (expressions columns write-row &optional values-buffer destination)
   "Prepare one inline row without publishing it.
 With VALUES-BUFFER, return only the owned tuple octets and reuse the buffer
 on the next call. Otherwise return the values, tuple, and varlena as a list.
@@ -1203,7 +1215,7 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
         (check-not-null values columns)
         (when (inline-insert-values-p values)
           (multiple-value-bind (tuple varlena)
-              (form-heap-tuple values columns xid 0 cid 0 0 return-varlena-p layout-scratch)
+              (funcall write-row values destination)
             (when (<= (length tuple) +toast-tuple-target+)
               (if values-buffer tuple (list values tuple varlena))))))
     (pg-error (condition)
@@ -1220,45 +1232,55 @@ Return NIL for a scalar retry if coercion, row checks, or the size limit fail."
       (heapam-insert-formed-tuples relfilenode tuples xid :return-tids-p return-tids-p
                                                           :compaction-scratch-cell compaction-scratch-cell))))
 
-(defun insert-literal-heap-batches (table relfilenode xid columns rows scalar inserted retain-values-p &optional indexes)
+(defun insert-literal-heap-batches (table relfilenode xid columns rows scalar record-reference indexes)
   "Write bounded literal batches, using SCALAR for any chunk that cannot batch.
-Reuse preparation vectors when neither indexes nor the callback need row values.
+Return only the count published here. SCALAR counts its own insertions.
+Only foreign key checks need TIDs and encoded payloads after publication.
 After an indexed chunk falls back, leave the rest of the statement to SCALAR."
   (let* ((cid (backend-command-id *backend*))
          (width (length columns))
          (*btree-posting-scratch-cell*
            (when indexes (list nil)))
-         (keep-values-p (or retain-values-p indexes))
+         (keep-values-p (or record-reference indexes))
          (values-buffer (unless keep-values-p (make-array width)))
          (branch-scratches (loop repeat (length indexes) collect (make-buf-spill-read-cache :spill-only-p t)))
-         (layout-scratch (unless retain-values-p
-                           (cons (make-array width) (make-array width)))))
+         (layout-scratch (unless record-reference
+                           (cons (make-array width) (make-array width))))
+         (write-row (make-inline-insert-writer columns xid cid layout-scratch))
+         (buffers (make-array 64 :initial-element nil))
+         (compaction (unless indexes (list nil)))
+         (published 0))
     (loop while rows
-          for chunk = (progn
-                        (check-for-interrupts)
-                        (loop repeat 64 while rows collect (pop rows)))
-          for prepared = (loop for expressions in chunk
-                               for row = (prepare-literal-heap-insert expressions columns xid cid values-buffer
-                                                                      layout-scratch retain-values-p)
-                               while row collect row)
-          for tids = (when (= (length prepared) (length chunk))
-                       (if indexes
-                           (publish-indexed-insert-batch table relfilenode xid indexes prepared
-                                                         :branch-scratches branch-scratches :inline-toast-p t)
-                           (publish-inline-heap-insert-batch
-                            table relfilenode xid
-                            (if retain-values-p (mapcar #'second prepared) prepared))))
-          do (if tids
-                 (loop for row in prepared for (block . offnum) in tids
-                       do (if retain-values-p
-                              (funcall inserted (first row) (third row) block offnum cid)
-                              (funcall inserted nil nil block offnum cid)))
+          for chunk = rows
+          for prepared = (progn
+                           (check-for-interrupts)
+                           (loop for i below (length buffers) while rows
+                                 for row = (prepare-literal-heap-insert
+                                            (pop rows) columns write-row values-buffer (svref buffers i))
+                                 unless row do (return nil)
+                                   do (setf (svref buffers i) (if keep-values-p (second row) row))
+                                 collect row))
+          for result = (when prepared
+                         (if indexes
+                             (publish-indexed-insert-batch table relfilenode xid indexes prepared
+                                                           :branch-scratches branch-scratches :inline-toast-p t)
+                             (publish-inline-heap-insert-batch
+                              table relfilenode xid
+                              (if record-reference (mapcar #'second prepared) prepared)
+                              :return-tids-p (not (null record-reference))
+                              :compaction-scratch-cell compaction)))
+          do (if result
+                 (progn
+                   (when record-reference
+                     (loop for row in prepared for (block . offnum) in result
+                           do (funcall record-reference (first row) (third row) block offnum cid)))
+                   (incf published (length prepared)))
                  (progn
                    (when layout-scratch (fill (cdr layout-scratch) nil))
-                   (dolist (expressions chunk) (funcall scalar expressions nil))
-                   (when indexes
-                     (dolist (expressions rows) (funcall scalar expressions nil))
-                     (return)))))))
+                   ;; An unsuccessful preparation consumed the failing row too.
+                   (when indexes (setf rows nil))
+                   (loop until (eq chunk rows) do (funcall scalar (pop chunk) nil)))))
+    published))
 
 (defun map-insert-values-rows (prepared insert-row)
   "Evaluate multirow indirect inputs before applying bounds or grouping by attribute."
@@ -1377,11 +1399,7 @@ value vectors for replay and tuples in a separate list."
          (cid (backend-command-id *backend*))
          (width (length columns))
          (layout (cons (make-array width) (make-array width)))
-         (text-scratch (when (some (lambda (column)
-                                     (member (pg-column-type column) '(:text :varchar)))
-                                   columns)
-                         (make-array width :initial-element nil)))
-         (write-row (make-heap-batch-writer columns xid cid layout text-scratch))
+         (write-row (make-inline-insert-writer columns xid cid layout))
          (batch-size 64)
          (compaction-scratch-cell (unless indexes (list nil)))
          (tuple-buffers (make-array batch-size :initial-element nil))
@@ -1598,16 +1616,17 @@ value vectors for replay and tuples in a separate list."
                    (multiple-value-bind (batchable-p indexes)
                        (literal-heap-insert-p prepared table xid (null child-probes))
                      (if batchable-p
-                         (insert-literal-heap-batches
-                          table rel xid columns (getf prepared :rows) #'insert-row
-                          (lambda (values varlena block offnum cid)
-                            (when child-probes
-                              (setf key-references
-                                    (nconc (lock-foreign-key-child-references
-                                            table child-probes values (list block offnum cid) nil nil varlena)
-                                           key-references)))
-                            (incf count))
-                          (not (null child-probes)) indexes)
+                         (let* ((record-reference
+                                  (when child-probes
+                                    (lambda (values varlena block offnum cid)
+                                      (setf key-references
+                                            (nconc (lock-foreign-key-child-references
+                                                    table child-probes values (list block offnum cid) nil nil varlena)
+                                                   key-references)))))
+                                (published (insert-literal-heap-batches
+                                            table rel xid columns (getf prepared :rows) #'insert-row
+                                            record-reference indexes)))
+                           (incf count published))
                          (map-insert-values-rows prepared #'insert-row)))))))
          (check-foreign-key-child-references table key-references)
          (check-foreign-key-parent-changes table (nreverse key-changes) t)

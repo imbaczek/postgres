@@ -108,8 +108,10 @@ paired checks for workloads outside the scored groups.
   now use the partial index across integer widths.
   [Expression plan reuse](BENCHMARKING-diagnostics.md#p04-expression-plan-reuse)
   brought the separate probe diagnostic from 5/18 to 18/18 CPU pairs.
-  P04 passes 99/114 CPU and 114/114 RSS growth pairs. Two indexed
-  lookups and two inserts still miss on median.
+  [Literal heap batches](BENCHMARKING-diagnostics.md#p04-literal-heap-batches)
+  brought unindexed and sparse inserts to 15/18 CPU pairs.
+  P04 passes 100/114 CPU and 114/114 RSS growth pairs. Full index
+  lookup at 1% and unindexed insertion at 90% still miss on median.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

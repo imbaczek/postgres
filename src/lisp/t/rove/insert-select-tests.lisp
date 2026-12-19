@@ -266,6 +266,36 @@
         (forget-combo-command-ids xid))
       (rove:ok (null (gethash xid *combo-command-ids*)))))
 
+(rove:deftest literal-batches-reuse-published-buffers-and-count-only-successes
+    (let* ((*backend* (make-backend :database "postgres"))
+           (columns (vector (make-pg-column :attnum 1 :name "id" :type :int4)))
+           (rows (loop for i below 150
+                       collect (list (list :assignment (list :const i :type :int4)
+                                           :type :int4 :typmod -1))))
+           (publisher (symbol-function 'publish-inline-heap-insert-batch))
+           (sizes nil) (writes nil) (first-buffer nil))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'publish-inline-heap-insert-batch)
+                   (lambda (table rel xid tuples &key (return-tids-p t) compaction-scratch-cell)
+                     (declare (ignore table rel xid compaction-scratch-cell))
+                     (rove:ok (not return-tids-p))
+                     (if first-buffer
+                         (rove:ok (eq first-buffer (first tuples)))
+                         (setf first-buffer (first tuples)))
+                     (push (length tuples) sizes)
+                     ;; Reject the second batch before it can publish.
+                     (unless (= 2 (length sizes))
+                       (dolist (tuple tuples)
+                         (push (aref (deform-heap-tuple tuple columns) 0) writes))
+                       t)))
+             (flet ((scalar (expressions environment)
+                      (push (eval-subquery-assignment (first expressions) environment) writes)))
+               (rove:ok (= 86 (insert-literal-heap-batches nil 9001 3 columns rows #'scalar nil nil))))
+             (rove:ok (equal (nreverse sizes) '(64 64 22)))
+             (rove:ok (equal (nreverse writes) (loop for i below 150 collect i))))
+        (setf (symbol-function 'publish-inline-heap-insert-batch) publisher))))
+
 (rove:deftest literal-heap-preparation-propagates-interrupts
     (let* ((*backend* (make-backend :database "postgres"))
            (columns (vector (make-pg-column :name "n" :attnum 1 :type :numeric)))
@@ -273,7 +303,7 @@
                          :type :numeric :typmod -1)))
       (flet ((prepared-sqlstate ()
                (handler-case
-                   (prepare-literal-heap-insert (list assignment) columns 3 0)
+                   (prepare-literal-heap-insert (list assignment) columns (make-inline-insert-writer columns 3 0 nil))
                  (pg-error (condition) (pg-error-sqlstate condition)))))
         (setf (backend-cancel-pending *backend*) t)
         (rove:ok (equal "57014" (prepared-sqlstate)))
@@ -290,7 +320,7 @@
                  (prepare-literal-heap-insert
                   (list (list :assignment (list :const array :type type)
                               :type type :typmod -1))
-                  columns 3 0))))
+                  columns (make-inline-insert-writer columns 3 0 nil)))))
         (let ((prepared (prepare address)))
           (rove:ok prepared)
           (rove:ok (equalp (aref (deform-heap-tuple (second prepared) columns) 0) address)))

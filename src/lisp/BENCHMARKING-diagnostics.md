@@ -486,7 +486,7 @@ pairs at 3×, up from 5/18. Median ratios ranged from 2.01× to 2.48×.
 All 18 RSS growth pairs passed 2×. Absolute peaks reached 161,720 KiB
 on Lisp and 22,856 KiB on C.
 
-The [38-phase P04 comparison](index-reference-current.csv) passed
+The 38-phase P04 comparison at `6a0e3003af7` passed
 99/114 CPU pairs and 27/38 phases at 3×, with 34 passing medians.
 At 2× 17 CPU pairs and four phases passed. Indexed expression lookups
 passed 17/24 pairs, up from 15/24. Full lookup at 10% and partial lookup
@@ -495,6 +495,52 @@ partial insertion at 1%. All 114 RSS growth pairs passed 2×.
 Absolute peaks were 170,696 KiB on Lisp and 31,548 KiB on C.
 Both diagnostics are separate from Suite v1. The local archive is
 `../pg-ha-artifacts/pg-index-probes.aDYivV`.
+
+## P04 literal heap batches
+
+Literal VALUES and INSERT SELECT now share the heap batch writer.
+The heap copies each tuple before the next batch reuses its slot.
+Foreign key checks retain private payloads and tuple IDs. Plain heap
+inserts skip unused IDs. The wire test forces scalar fallback at
+`id = 81` and checks all 160 values and the command count with and without
+an index.
+
+On CPU 9, four ABBA blocks per case switched between `6a0e3003af7`
+and the new executor in one backend. Each sample appended two 500-row
+statements after an initial 10,000 rows. The new path used less CPU
+in 56/80 pairs and allocated less in 74/80. Changes below are medians
+of paired differences relative to each old sample.
+
+| Case | CPU | Allocated bytes |
+|---|---:|---:|
+| Plain int4 | −5.88% | −5.75% |
+| Partial 1% | −2.06% | −2.25% |
+| Partial 10% | −2.48% | −1.36% |
+| Full expression index | −8.11% | −2.11% |
+| int2 | −4.49% | −6.17% |
+| int8 | −5.12% | −6.41% |
+| numeric | −2.03% | −5.64% |
+| boolean with NULLs | −4.32% | −5.07% |
+| ASCII varchar(127) | +0.32% | −14.90% |
+| Multibyte varchar with NULLs | −1.28% | −9.60% |
+
+Another 16 pairs each for the two sparse cases, numeric, ASCII and mixed
+text reduced median allocations in all five. ASCII CPU rose 4.84% there.
+In isolation it fell 0.31% with 16/32 faster and 32/32 allocating less
+(−14.59%). There is no clear ASCII CPU win. In a separate 20,000-row
+trace, plain batch preparation and publication fell from 3,868,912 to
+1,289,904 allocated bytes across 320 batches. Parsing and DML analysis
+still consumed roughly 22.7 and 17.6 MB respectively.
+
+The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+passed 100/114 CPU pairs, 26/38 phases and 36/38 medians at 3×.
+At 2× the counts were 30/114, 4/38 and 10/38. Unindexed inserts passed
+9/12 pairs at 3×, sparse inserts 6/6 and the other indexed inserts
+16/18, previously 8/12, 3/6 and 18/18. The two median misses were
+full index lookup at 1% (3.155×) and unindexed insertion at 90%
+(3.488×). All 114 RSS growth pairs passed 2×. Absolute peaks were
+171,424 KiB on Lisp and 31,420 KiB on C. Suite v1 is unchanged.
+The local archive is `../pg-ha-artifacts/pg-insert-batch.d0PiDp`.
 
 ## P01 four-session diagnostics
 

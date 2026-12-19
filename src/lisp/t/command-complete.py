@@ -113,6 +113,22 @@ def wait_for_file(path, process):
     raise TimeoutError(f"test barrier was not reached: {path}")
 
 
+def check_literal_batch_counts(connection):
+    # Row 81 forces scalar replay after the first published batch.
+    # Only the unindexed writer resumes batching for the suffix.
+    for table in ("plain_batch", "indexed_batch"):
+        connection.query(f"CREATE TABLE {table}(id int, payload text)")
+        if table == "indexed_batch":
+            connection.query(f"CREATE UNIQUE INDEX batch_id ON {table}(id)")
+        values = [(i, "z" * 3000 if i == 81 else f"row-{i}") for i in range(160)]
+        sql = f"INSERT INTO {table} VALUES " + ",".join(f"({i},'{v}')" for i, v in values)
+        connection.send(b"Q", sql.encode() + b"\0")
+        assert connection.receive() == (b"C", b"INSERT 0 160\0")
+        assert connection.receive() == (b"Z", b"I")
+        assert connection.query(f"SELECT id, payload FROM {table} ORDER BY id") == [
+            [str(i), v] for i, v in values]
+
+
 def run():
     server = OwnedLisp()
     connection = None
@@ -121,6 +137,7 @@ def run():
     try:
         server.start()
         connection = Connection(server.port)
+        check_literal_batch_counts(connection)
         connection.query("CREATE TABLE completion_rows(id int)")
         connection.query("INSERT INTO completion_rows VALUES(0)")
         connection.query("DELETE FROM completion_rows")
