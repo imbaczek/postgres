@@ -326,8 +326,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced allocation by 3.90% at 64 kB and 6.15% at 4 MB. The 13-expression
   run passed 39/39 CPU and RSS pairs. [Accounting for retained sort rows](BENCHMARKING-joins.md#retained-memory-for-sorts-with-row-metadata)
   reduced the six queries' initial sort runs from 75 to 36 and saved
-  6.07% CPU. All 18 spill pairs still exceeded 3× CPU. Reduce the data
-  carried through sort and partition replay while preserving early
+  6.07% CPU. [Trimming fixed offset partitions](BENCHMARKING-joins.md#trimming-fixed-offset-window-partitions)
+  eliminated partition spills for bigint and varchar LAG, saving 23–25%
+  CPU. All 18 spill pairs still exceeded 3× CPU. Investigate IGNORE NULLS
+  replay and the remaining external sort costs while preserving early
   termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside

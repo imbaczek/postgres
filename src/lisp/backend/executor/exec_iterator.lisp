@@ -118,6 +118,7 @@ iterator into the vacated slot and update its slot index."
   ;; Capture flags describe the spool layout.  An adopted RETURNING spool has
   ;; raw rows and must not be decoded as a metadata-bearing spool.
   producer spool eof-p readers closed-p
+  (first-index 0 :type fixnum)
   (capture-origins-p nil :read-only t)
   (capture-presence-p nil :read-only t)
   (memory-rows (make-array 0 :adjustable t :fill-pointer 0)))
@@ -269,6 +270,9 @@ Hash spill has its own scalar codec for triples. Adopted raw rows carry no metad
        (not (query-replay-store-capture-origins-p store))
        (not (query-row-spool-hash-spill-p (query-replay-store-spool store)))))
 
+(defconstant +replay-index-entry-bytes+ 16
+  "Allowance per row for the growable in-memory replay index.")
+
 (defun append-query-replay-row (store row &optional (origins *query-row-origins*)
                                             (presence *query-row-presence*) owned-row-p)
   "Copy borrowed values only when the replay spool can retain them in memory.
@@ -291,7 +295,7 @@ presence remain borrowed and follow the ordinary copying rules."
                                 (when capture-presence-p (retained presence))))
                          (t payload))))
         (unless (query-row-spool-pathname spool)
-          (incf (query-row-spool-memory-bytes spool) 16))
+          (incf (query-row-spool-memory-bytes spool) +replay-index-entry-bytes+))
         (flet ((spill (target) (spill-query-replay-rows target item)))
           (declare (dynamic-extent #'spill))
           (let ((charge (nth-value 1 (query-row-spool-append spool item #'spill))))
@@ -304,8 +308,40 @@ presence remain borrowed and follow the ordinary copying rules."
             (setf (query-replay-store-memory-rows store) nil)
             (vector-push-extend item (query-replay-store-memory-rows store)))))))
 
+(defun trim-indexed-replay-prefix (store before)
+  "Discard resident rows below the absolute ordinal BEFORE.
+The caller guarantees no reader can revisit them. Compact in batches so
+the retained suffix costs at most one rescan per discarded row. Once a
+file opens its offsets stay fixed for the rest of the partition."
+  (let* ((spool (query-replay-store-spool store))
+         (count (query-row-spool-count spool))
+         (drop (- before (query-replay-store-first-index store)))
+         (keep (- count drop)))
+    (when (and (>= drop keep)
+               (not (query-row-spool-pathname spool))
+               (not (query-row-spool-sealed-p spool))
+               (>= (* 2 (query-row-spool-memory-bytes spool)) (query-row-spool-memory-limit spool)))
+      (assert (and (query-row-spool-indexed-p spool) (query-row-spool-compact-p spool)
+                   (not (query-row-spool-wire-text-slots spool)) (<= 0 keep)))
+      (let ((rows (query-row-spool-rows spool))
+            (index (make-array keep :adjustable t :fill-pointer keep))
+            (bytes 0))
+        ;; The spool list is newest first. Rebuild the forward index and
+        ;; include the same index allowance as append.
+        (loop for cell on rows
+              for slot downfrom (1- keep) to 0
+              do (setf (aref index slot) (car cell))
+                 (incf bytes (+ +replay-index-entry-bytes+ (compact-query-row-charge (car cell) nil)))
+                 (when (zerop slot) (setf (cdr cell) nil)))
+        (when (zerop keep) (setf rows nil))
+        (setf (query-row-spool-rows spool) rows
+              (query-row-spool-memory-bytes spool) bytes
+              (query-row-spool-count spool) keep
+              (query-replay-store-memory-rows store) index
+              (query-replay-store-first-index store) before)))))
+
 (defun ensure-query-replay-row (store index)
-  "Pull through INDEX, or drain this partition when INDEX is NIL.
+  "Pull through spool-local INDEX, or drain this partition when INDEX is NIL.
 A private replay producer may return :OWNED-REPLAY-ROW as a sixth
 value to transfer the complete payload. Metadata remains borrowed."
   (let ((spool (query-replay-store-spool store)))
@@ -393,13 +429,15 @@ Unsealed stores require an index so bookmarks remain valid after spill."
            (lambda ()
              (when (query-replay-store-closed-p store)
                (error "Cannot read a closed query replay store"))
-             (let ((spool (query-replay-store-spool store)))
-               (when (and (>= index (query-row-spool-count spool))
+             ;; Bookmarks retain absolute partition ordinals across prefix trims.
+             (let* ((spool (query-replay-store-spool store))
+                    (local-index (- index (query-replay-store-first-index store))))
+               (when (and (>= local-index (query-row-spool-count spool))
                           (not (query-replay-store-eof-p store)))
-                 (ensure-query-replay-row store index))
-               (when (< index (query-row-spool-count spool))
+                 (ensure-query-replay-row store local-index))
+               (when (< local-index (query-row-spool-count spool))
                  (let* ((recent (and indexed-p (not wire-text-slots)
-                                     (recent-spool-frame-start spool index)))
+                                     (recent-spool-frame-start spool local-index)))
                         (value
                           (cond
                             (recent (decode-recent-spool-frame spool recent))
@@ -425,12 +463,12 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                  (unless indexed-p
                                    (if (and bookmark-p offset)
                                        (file-position input offset)
-                                       (dotimes (skip index) (read-row)))
+                                       (dotimes (skip local-index) (read-row)))
                                    (setf offset (file-position input))))
                                ;; A private stream stays at the next row across appends.
                                ;; Invalidate before decoding so a failed read must seek again.
-                               (when (and indexed-p (not (eql (shiftf stream-index nil) index)))
-                                 (file-position input (query-row-spool-offset spool index)))
+                               (when (and indexed-p (not (eql (shiftf stream-index nil) local-index)))
+                                 (file-position input (query-row-spool-offset spool local-index)))
                                (if (or indexed-p (query-row-spool-sealed-p spool))
                                    (prog1 (read-row)
                                      (when (and bookmark-p (not indexed-p))
@@ -439,11 +477,11 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                      (file-position input offset)
                                      (prog1 (read-row)
                                        (setf offset (file-position input)))))))
-                            (t (aref (query-replay-store-memory-rows store) index)))))
+                            (t (aref (query-replay-store-memory-rows store) local-index)))))
                    (when (eq value +query-spill-eof+)
                      (ereport "XX001" "unexpected end of spilled query rows"))
                    (incf index)
-                   (when (and indexed-p input (not recent)) (setf stream-index index))
+                   (when (and indexed-p input (not recent)) (setf stream-index (1+ local-index)))
                    (if direct-p
                        (values (car value) t nil nil (cdr value))
                        (restore-query-replay-row store value candidate-p borrow-memory-p

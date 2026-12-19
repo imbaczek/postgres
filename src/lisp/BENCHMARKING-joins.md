@@ -3154,6 +3154,64 @@ The local archive `../pg-ha-artifacts/pg-sort-retained.V9wvsI` contains
 the allocation probe, run lengths, comparisons and regression logs.
 Suite v1 is unchanged.
 
+## Trimming fixed offset window partitions
+
+PostgreSQL's [leadlag_common](../backend/utils/adt/windowfuncs.c)
+allows a mark for stable offsets. [WindowAgg](../backend/executor/nodeWindowAgg.c)
+trims its tuplestore after advancing the frame cursors. Lisp now releases
+resident rows after all fixed LAG and LEAD calls and peer comparisons
+have passed them. Readers retain absolute position across compaction
+and subsequent spills. Dynamic offsets, IGNORE NULLS, mixed functions
+and offset RANGE frames retain the full history. An unsealed peer
+reader can compare private keys without copying the projected payload.
+
+At 64 kB both 1,000-row LAG partitions previously spilled. The bigint
+case now finished with 20 resident rows and varchar(127) with 50.
+IGNORE NULLS still spilled. This removes partition I/O while the sorts
+can still write runs. The new property checks a zero-quota stream and
+a late peer group that starts spilling after several resident trims.
+
+The six lookups ran on CPU 6 in 12 balanced pairs of 20 executions,
+alternating the three changed reader and frame functions with their
+`a13eb02e778` definitions on one server. Both arms used the enlarged
+store structure. All rows matched C. The table shows median paired
+changes at 64 kB and separate fresh-server CPU ratios.
+
+| Lookup | CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|
+| bigint LAG | −25.41% | −25.83% | 4.50× |
+| smallint LEAD | +5.61% | +0.08% | 4.69× |
+| LEAD IGNORE NULLS | +0.56% | −0.10% | 6.57× |
+| Frame | +0.46% | −0.08% | 4.82× |
+| Mixed | +0.22% | 0.00% | 3.96× |
+| varchar(127) LAG | −23.40% | −8.35% | 3.50× |
+
+Both LAG queries improved CPU and allocation in all 12 pairs each.
+Smallint LEAD measured +0.51% CPU with 8/16 pairs faster when starting
+in the opposite order and doubling batch length. Total CPU fell 7.64%
+and allocation fell 5.18% at 64 kB. At 4 MB CPU fell 1.25% and allocation
+fell 4.00%. Before the peer reader change, varchar allocation rose
+3.28% at 64 kB because resident reads detached the mutable payload.
+
+Three fresh server pairs per query passed 0/18 CPU at 3× and 18/18
+ready-relative RSS at 2×, peaking at 160,832 KiB Lisp and 20,368 KiB C.
+The 13-expression diagnostic passed 35/39 CPU and 39/39 RSS growth,
+peaking at 159,088 and 18,236 KiB respectively. LEAD had the only CPU
+median over target at 3.05×. No GC occurred in either fresh comparison.
+The same 13 expressions in eight balanced pairs of ten executions on
+CPU 9 used 1.32% more total CPU, including 8.05 ms more GC out of a
+13.12 ms increase. Allocation fell 0.06%. LEAD measured +4.61% CPU
+and then +1.02% in 16 pairs of 40 executions with reversed start order.
+
+The store layout change requires a fresh image. The prefix rule assumes
+all readers open before the first trim. A large peer group can still force
+spill, after which the remaining file offsets stay fixed. An extra check
+hit the existing parser restriction on CURRENT ROW to UNBOUNDED FOLLOWING.
+The supported CURRENT ROW to CURRENT ROW case and 23 other SQL checks
+matched C.
+The local archive `../pg-ha-artifacts/pg-replay-retained.I7D7hJ` includes
+the traces, timings, early trials and correctness logs. Suite v1 is unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

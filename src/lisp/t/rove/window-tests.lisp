@@ -406,6 +406,47 @@
                                      (eq private-p (eq item-origins metadata)))))
                   (close-sql-iterator iterator)))))))))
 
+(cl-spec:defproperty relative-window-prefix-replay
+    ((back (range integer 0 4)) (ahead (range integer 1 4)))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 12))
+  (loop for spill-p in '(nil t)
+        always
+        (let* ((*backend* nil)
+               (*query-temp-directory* (uiop:temporary-directory))
+               (*query-work-memory-bytes* 8192)
+               (*query-temp-file-limit-bytes* (unless spill-p 0))
+               (*statement-resource-usage* (make-statement-resource-usage))
+               (index 0)
+               (input (make-sql-iterator
+                       (lambda ()
+                         (when (< index 160)
+                           (incf index)
+                           ;; A late peer group forces spill after several trims.
+                           (values (vector index (if spill-p (min 80 index) index)) t)))))
+               (stage (list :partition nil :order '(((:col 2 :type :int4)))
+                            :sort-required nil :width 4 :frame '(:range :current)
+                            :functions
+                            `((:kind :lead :slot 2 :type :int4
+                               :input ((:col 1 :type :int4) (:const ,(- back) :type :int4)))
+                              (:kind :lead :slot 3 :type :int4
+                               :input ((:col 1 :type :int4) (:const ,ahead :type :int4))))))
+               (reader (make-window-plan-iterator input stage)))
+          (with-query-temp-files ()
+                                 (unwind-protect
+                                      (and (loop for i from 1 to 160
+                                                 for row = (sql-iterator-next reader)
+                                                 always (and (or (/= i 70) (zerop (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
+                                                             row (= i (aref row 0))
+                                                             (eql (if (> i back) (- i back) +null+) (aref row 2))
+                                                             (eql (if (<= (+ i ahead) 160) (+ i ahead) +null+) (aref row 3))))
+                                           (not (nth-value 1 (sql-iterator-next reader)))
+                                           (eq spill-p (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*))))
+                                   (close-sql-iterator reader))))))
+
+(rove:deftest relative-window-prefix-replay-check
+    (unit-check-property 'relative-window-prefix-replay))
+
 (rove:deftest relative-windows-pull-only-through-target
     (dolist (case '((:lead 2 7) (:lag 1 -1)))
       (destructuring-bind (kind expected-pulls expected-value) case

@@ -283,10 +283,15 @@ pull. Only their immutable scalar contents can be shared with the source."
 (defun window-row-value-function-p (descriptor)
   (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value)))
 
-(defun window-aggregate-descriptor-p (function)
+(defun window-ranking-function-p (function)
+  (member (getf function :kind) '(:row-number :rank :dense-rank)))
+
+(defun window-frame-function-p (function)
   (not (or (window-distribution-function-p function)
-           (window-row-value-function-p function)
-           (member (getf function :kind) '(:row-number :rank :dense-rank)))))
+           (window-row-value-function-p function))))
+
+(defun window-aggregate-descriptor-p (function)
+  (and (window-frame-function-p function) (not (window-ranking-function-p function))))
 
 (defun scan-window-nonnull-values (cache start direction remaining fetch eligible-p evaluate)
   "Cache each row's first nullness result, and re-evaluate a cached nonnull target."
@@ -479,14 +484,26 @@ Bind each descriptor once and evaluate its arguments only on demand."
          (when close-values (funcall close-values)))
     (when store (close-query-replay-store store))))
 
+(defun window-relative-lookback (functions)
+  "Return the oldest distance needed by fixed LAG and LEAD calls.
+A dynamic offset, null skipping or another function can revisit the
+partition head. Negative LEAD offsets look backward just like LAG."
+  (loop for function in functions
+        for kind = (getf function :kind)
+        for offset = (second (getf function :input))
+        unless (and (member kind '(:lag :lead))
+                    (not (eq (getf function :null-treatment) :ignore))
+                    (or (null offset)
+                        (and (eq (first offset) :const) (integerp (second offset)))))
+          return nil
+        maximize (let ((distance (if offset (second offset) 1)))
+                   (max 0 (if (eq kind :lag) distance (- distance))))))
+
 (defun make-window-buffered-frame-iterator (source stage aggregates)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
          (row-value-p (some #'window-row-value-function-p functions))
-         (frame-functions (remove-if (lambda (function)
-                                       (or (window-distribution-function-p function)
-                                           (window-row-value-function-p function)))
-                                     functions))
+         (frame-functions (remove-if-not #'window-frame-function-p functions))
          (width (getf stage :width))
          (key-slot (length (getf stage :partition)))
          (order (getf stage :order))
@@ -496,13 +513,11 @@ Bind each descriptor once and evaluate its arguments only on demand."
          (moving-head-p (if offset-p (not (eq (third frame) :unbounded-preceding))
                             (eq (third frame) :current)))
          (whole-tail-p (eq (second frame) :unbounded-following))
-         (rank (when (some (lambda (function)
-                             (member (getf function :kind) '(:row-number :rank :dense-rank)))
-                           frame-functions)
+         (rank (when (some #'window-ranking-function-p frame-functions)
                  (make-window-transition)))
-         (lazy-p row-value-p)
+         (lookback (and row-value-p (not offset-p) (window-relative-lookback functions)))
          (next-partition (make-window-partition-store-reader source key-slot
-                                                             :indexed-p row-value-p :lazy-p lazy-p))
+                                                             :indexed-p row-value-p :lazy-p row-value-p))
          (first-position (cons 0 nil))
          (initialized-p nil) (start nil) (end nil)
          (store nil) (output nil) (output-bookmark nil) (partition-key nil)
@@ -549,9 +564,10 @@ Bind each descriptor once and evaluate its arguments only on demand."
                         (setf peer-key key peer-head bookmark))
                       peer-head)))
              (partition-size ()
-               (when (and lazy-p (not (query-replay-store-eof-p store)))
+               (when (and row-value-p (not (query-replay-store-eof-p store)))
                  (ensure-query-replay-row store nil))
-               (query-row-spool-count (query-replay-store-spool store)))
+               (+ (query-replay-store-first-index store)
+                  (query-row-spool-count (query-replay-store-spool store))))
              (frame-tail (key)
                (cond (tail (car (funcall tail (aref key key-slot))))
                      (whole-tail-p (partition-size))
@@ -578,6 +594,9 @@ Bind each descriptor once and evaluate its arguments only on demand."
                                (frame-head key bookmark))
                              (when (or tail peer-end) (frame-tail key))
                              (values nil nil)))
+                     ;; Peer seeking has already advanced past the current row.
+                     (when lookback
+                       (trim-indexed-replay-prefix store (- position lookback)))
                      (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
                              t (window-output-origins origins width frame-functions aggregate-origins)
                              nil presence))))))
@@ -624,7 +643,11 @@ Bind each descriptor once and evaluate its arguments only on demand."
 
 (defun make-window-peer-end-seeker (store)
   "Return the exclusive peer end row index for each successive output key."
-  (let ((reader (make-window-partition-reader store))
+  ;; An unsealed partition can retain mutable row values as it grows.
+  ;; Compare only its private keys, without detaching the payload.
+  (let ((reader (if (query-row-spool-sealed-p (query-replay-store-spool store))
+                    (make-window-partition-reader store)
+                    (make-query-replay-reader store :row-mode :read-only :values-only-p t)))
         (position 0) (key nil) (initialized-p nil))
     (labels ((advance ()
                (multiple-value-bind (row present) (sql-iterator-next reader)
