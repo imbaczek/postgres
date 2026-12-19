@@ -837,7 +837,8 @@ and the 256-entry histogram in BUCKETS."
          (setf items (sort-query-items (nreverse items) order))
          (when arena (setf items (copy-query-sort-value items)))
          (values (make-sql-iterator (lambda () (when items (values (pop items) t))))
-                 (if top-n-p :top-n-heap :in-memory)))))))
+                 (if top-n-p :top-n-heap :in-memory)
+                 (unless top-n-p items)))))))
 
 (defun missing-scalar-sort-collation-p (type collation)
   (and (eql collation 0)
@@ -853,6 +854,7 @@ and the 256-entry histogram in BUCKETS."
 (defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
+A third value supplies the resident list for a second forward cursor when available.
 LIMIT bounds the initial top-N collector. If it exceeds the memory budget,
 its retained items become sorted runs and the reader enforces the final limit.
 PROJECTED-ONLY-P stores projected values without row metadata. The caller owns

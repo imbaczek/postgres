@@ -692,7 +692,7 @@ Bind each descriptor once and evaluate its arguments only on demand."
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 
-(defun make-window-stage-source (input stage)
+(defun make-window-stage-source (input stage &optional resident-items-consumer)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((partition (getf stage :partition))
          (order (getf stage :order))
@@ -709,7 +709,8 @@ Bind each descriptor once and evaluate its arguments only on demand."
         (make-select-sort-iterator
          decorated
          (loop for direction in directions for position from 1
-               collect (cons (list :sort-output position) direction)))
+               collect (cons (list :sort-output position) direction))
+         :resident-items-consumer resident-items-consumer)
         decorated)))
 
 (defun make-window-group-reader (store)
@@ -736,29 +737,30 @@ aggregate slots. Keep the general reader for spill and origin decoding."
              (values (car item) t nil nil (cdr item)))))
        (lambda () (setf rows nil))))))
 
-(defun make-window-plan-iterator (input stage)
+(defun take-window-sort-row (item)
+  "Consume a decorated row once the group transition has passed it.
+The padded vector is private, but mutable slots and presence can still
+belong to the stage input and must be detached for the consumer."
+  (let ((row (cdr (query-sort-item-row item))))
+    (values (if (scalar-replay-row-p row) row (copy-query-sort-value row))
+            t nil nil (copy-query-sort-value (query-sort-item-with-metadata-presence item)))))
+
+(defun make-window-group-iterator (input stage functions aggregates invalid-null-treatment)
   ;; ROWS prefixes can be returned immediately. RANGE peers and whole
   ;; partitions must be accumulated before their rows can share a result;
   ;; PENDING holds the first row of the next group across iterator calls.
   (let* ((partition (getf stage :partition))
-         (source (make-window-stage-source input stage))
-         (functions (getf stage :functions))
-         (invalid-null-treatment (find-if #'window-invalid-null-treatment-p functions))
-         (aggregates (remove-if-not #'window-aggregate-descriptor-p functions))
+         (resident nil) (remaining 0)
          (rankings (remove-if #'window-aggregate-descriptor-p functions))
          (whole-p (and aggregates (eq (second (getf stage :frame)) :unbounded-following)))
          (peers-p (and aggregates (not whole-p) (eq (first (getf stage :frame)) :range)))
          (restart-frame (when (and aggregates (eq (third (getf stage :frame)) :current))
                           (first (getf stage :frame))))
          (transition (make-window-transition)) (results-origins nil) (pending nil)
-         (buffer nil) (reader nil) (results nil))
-    (when (and (not invalid-null-treatment) (every #'window-distribution-function-p functions))
-      (return-from make-window-plan-iterator (make-window-distribution-iterator source stage)))
-    ;; Ranking-only stages can skip the offset expression, as in C.
-    (when (or (some #'window-distribution-function-p functions)
-              (some #'window-row-value-function-p functions)
-              (and aggregates (eq (first (getf stage :frame)) :range-offset)))
-      (return-from make-window-plan-iterator (make-window-buffered-frame-iterator source stage aggregates)))
+         (buffer nil) (reader nil) (results nil)
+         (source (make-window-stage-source input stage
+                                           (when (and (or whole-p peers-p) (not *datum-origin-capture*))
+                                             (lambda (items) (setf resident items))))))
     (setf (window-transition-read-inputs transition) (bind-window-aggregate-inputs aggregates))
     (when invalid-null-treatment
       (setf source (make-mapping-sql-iterator
@@ -786,17 +788,24 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                  (step-window-aggregates transition aggregates (cdr item))
                  (advance-window-transition transition aggregates (cdr item)
                                             (row-partition item) (row-peer item) restart-frame))))
-         (buffer-row (item origins presence same-group-p)
+         (advance-group-row (item origins presence same-group-p)
            (multiple-value-bind (position rank dense) (advance item origins presence same-group-p)
              ;; Retain only the padded row, with ranks already in place.
              (let ((row (cdr item)))
                (when rankings (window-project-row row rankings nil position rank dense))
-               (append-query-replay-row buffer row origins presence (scalar-replay-row-p row))))))
+               (if resident
+                   (incf remaining)
+                   (append-query-replay-row buffer row origins presence (scalar-replay-row-p row))))))
+         (next-output ()
+           ;; The sort cursor can be one item ahead in PENDING. Consume exactly
+           ;; the rows advanced for this group, leaving that item for the next.
+           (cond (reader (sql-iterator-next reader))
+                 ((plusp remaining) (decf remaining) (take-window-sort-row (pop resident))))))
       (make-sql-iterator
        (lambda ()
          (loop
-           (when reader
-             (multiple-value-bind (row present origins toast presence) (sql-iterator-next reader)
+           (when results
+             (multiple-value-bind (row present origins toast presence) (next-output)
                (declare (ignore toast))
                (when present (return (values (window-project-row row aggregates results nil nil nil) t
                                              (window-output-origins origins (getf stage :width) functions results-origins)
@@ -812,13 +821,12 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                                                      position rank dense) t
                                  (window-output-origins origins (getf stage :width) functions (window-transition-origins transition))
                                  nil presence))))
-             ;; Retain the partition or peer group until its aggregate result
-             ;; is known, then replay each row with that result. The buffer
-             ;; survives iterator calls and closes after replay or on iterator close.
-             (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t))
+             ;; Reuse the sorted list when available. Otherwise retain just
+             ;; this group in the ordinary spillable replay store.
+             (unless resident (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t)))
              (let* ((group-key (car first))
                     (key-count (if whole-p (length partition) (length group-key))))
-               (buffer-row first origins presence nil)
+               (advance-group-row first origins presence nil)
                (loop
                  (multiple-value-bind (item present item-origins toast item-presence) (sql-iterator-next source)
                    (declare (ignore toast))
@@ -826,13 +834,14 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                    (unless (window-key-prefix-equal-p group-key (car item) key-count)
                      (setf pending (list item item-origins item-presence))
                      (return))
-                   (buffer-row item item-origins item-presence t))))
-             (query-row-spool-seal (query-replay-store-spool buffer))
-             (setf (query-replay-store-eof-p buffer) t
-                   results (aggregate-transition-results (window-transition-states transition) aggregates nil)
+                   (advance-group-row item item-origins item-presence t))))
+             (when buffer
+               (query-row-spool-seal (query-replay-store-spool buffer))
+               (setf (query-replay-store-eof-p buffer) t
+                     reader (make-window-group-reader buffer)))
+             (setf results (aggregate-transition-results (window-transition-states transition) aggregates nil)
                    results-origins (let ((origins (window-transition-origins transition)))
-                                     (and origins (copy-seq origins)))
-                   reader (make-window-group-reader buffer)))))
+                                     (and origins (copy-seq origins)))))))
        (lambda ()
          (close-buffer)
          (close-aggregate-transition-states (window-transition-states transition))
@@ -842,4 +851,17 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                (window-transition-peer-key transition) nil
                (window-transition-origins transition) nil
                (window-transition-read-inputs transition) nil
-               pending nil))))))
+               resident nil pending nil))))))
+
+(defun make-window-plan-iterator (input stage)
+  (let* ((functions (getf stage :functions))
+         (invalid (find-if #'window-invalid-null-treatment-p functions))
+         (aggregates (remove-if-not #'window-aggregate-descriptor-p functions)))
+    (cond ((and (not invalid) (every #'window-distribution-function-p functions))
+           (make-window-distribution-iterator (make-window-stage-source input stage) stage))
+          ;; Ranking-only stages can skip the offset expression, as in C.
+          ((or (some #'window-distribution-function-p functions)
+               (some #'window-row-value-function-p functions)
+               (and aggregates (eq (first (getf stage :frame)) :range-offset)))
+           (make-window-buffered-frame-iterator (make-window-stage-source input stage) stage aggregates))
+          (t (make-window-group-iterator input stage functions aggregates invalid)))))

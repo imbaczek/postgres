@@ -256,7 +256,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   still took 3.27× and 3.11× C in the full order.
   [Window value lookups](BENCHMARKING-joins.md#window-value-lookups)
   reduced LEAD CPU by 6.2% and allocation by 7.7%. LEAD reached 2.81× C.
-  Profile FILTER (3.46× median CPU with no median GC) and spill I/O.
+  [Resident window group replay](BENCHMARKING-joins.md#resident-window-group-replay)
+  reduced FILTER CPU by 14% in paired trials. A separate comparison
+  measured 2.56× C. Investigate shared costs for
+  unsorted whole partitions (min/max 3.29× and simple CASE 3.11×)
+  and spill I/O.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

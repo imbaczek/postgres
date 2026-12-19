@@ -2853,9 +2853,12 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
      (lambda () (close-sql-iterator winners)))))
 
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch raw-projection-p
-                                                memory-limit sorted-item-consumer distinct-node sort-node)
+                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node)
   "Prepare the sort on the first pull and return one sorted row per call.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
+RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
+when a full sort fits in memory. Keep the keys and list structure intact
+and advance the second cursor only after the primary reader passes each row.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
 The reader retains its runs until close. If there is no enclosing temporary
 owner, the iterator creates one and closes it after the reader and input."
@@ -2894,13 +2897,15 @@ owner, the iterator creates one and closes it after the reader and input."
                               (values (make-query-sort-item-with-metadata
                                        0 #() row (datum-origins-for-spill origins) presence)
                                       t))))))
-                 (multiple-value-bind (sorted method)
+                 (multiple-value-bind (sorted method items)
                      (call-with-query-sort-arena
                       (lambda (arena)
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator)))))
                    (setf reader sorted)
+                   (when (and items resident-items-consumer (eq method :in-memory))
+                     (funcall resident-items-consumer items))
                    (when metadata
                      (pushnew method (plan-node-metadata-sort-methods metadata)))
                    (close-sql-iterator (or hash-input input))))))

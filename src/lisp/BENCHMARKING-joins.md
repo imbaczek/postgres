@@ -2936,6 +2936,47 @@ and 39/39 ready-relative RSS pairs passed 3×. At 2× the counts were
 LEAD passed all three pairs at 2.81× median CPU. FILTER was the only
 median over target at 3.46×, with zero median GC CPU. Suite v1 is unchanged.
 
+## Resident window group replay
+
+The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed
+27/147 samples in recursive row sizing. Both the sort and the window
+buffer charged rows. PostgreSQL's [WindowAgg](../backend/executor/nodeWindowAgg.c)
+uses separate read positions in its tuplestore. For whole partitions
+and RANGE peers, pg-lisp can keep two forward positions in the sorted
+list when it fits in memory. The aggregate cursor reads ahead by up to
+one row. The output cursor consumes exactly the rows in the completed
+group, detaching mutable fields and presence metadata. Unsorted input,
+origin capture and external sorts retain the spillable group buffer.
+
+`pg-window-groups.OQrJs9` alternates the window executor from
+`20c079ab714` and the new executor in one server with a shared sorter.
+`jlfab.log` checks all 1,000 rows against the initial Lisp result across
+four ABBA blocks. The other twelve queries do not use the new cursor.
+`jlfresident.log` uses the 4,000-row [group cases](#window-group-replay)
+at 4 MB on CPU 6 with three ABBA blocks, checking totals against C and
+the fixture. Median paired changes follow.
+
+| Case | CPU | Allocated bytes | Faster pairs |
+|---|---:|---:|---:|
+| Partitioned FILTER | −14.0% | −8.3% | 8/8 |
+| Partition | −8.8% | −11.5% | 5/6 |
+| Whole frame | −13.8% | −11.0% | 5/6 |
+| RANGE peers | −12.9% | −9.5% | 5/6 |
+
+Allocation fell in all 26 affected pairs. The prefix control skips
+group replay. All ten controls in `jlfhold.log` matched C. At 64 kB
+the partition, whole and peer cases changed allocation by less than
+0.4% each. Their CPU changes ranged from −28.4% to +1.2% on the
+unchanged spill path.
+
+In the supplemental 13-query C comparison (`jlfpairs.log`), FILTER
+passed all three pairs at 2.56× median CPU. Its Lisp median was 1.01 ms
+and C took 0.40 ms. Overall 31/39 CPU and 39/39 ready-relative RSS
+pairs passed 3×. At 2× the counts were 1/39 and 39/39. Absolute peaks
+were 159,792 KiB Lisp and 18,356 KiB C. Min/max and simple CASE took
+3.29× and 3.11× median CPU. Both use unsorted whole partitions and
+showed no paired CPU regression in `jlfab.log`. Suite v1 is unchanged.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

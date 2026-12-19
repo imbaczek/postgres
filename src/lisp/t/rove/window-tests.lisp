@@ -672,6 +672,33 @@
       (close-sql-iterator reader)
       (close-query-replay-store store))))
 
+(rove:deftest sorted-window-groups-detach-output-across-partition-boundaries
+    (let* ((*backend* nil)
+           (*datum-origin-capture* nil)
+           (*query-work-memory-bytes* 65536)
+           (text (copy-seq "abc"))
+           (presence (vector 7))
+           (keys (list 2 1 1))
+           (input (make-sql-iterator
+                   (lambda ()
+                     (when keys (values (vector (pop keys) text) t nil nil presence)))))
+           (stage '(:partition ((:col 1 :type :int4)) :frame (:rows :unbounded-following)
+                    :width 3 :functions ((:kind :count :slot 2 :type :int8))))
+           (iterator (make-window-plan-iterator input stage)))
+      (unwind-protect
+           (progn
+             (multiple-value-bind (row present origins toast metadata) (sql-iterator-next iterator)
+               (declare (ignore origins toast))
+               (rove:ok (and present (equalp row #(1 "abc" 2)) (equalp metadata #(7))))
+               (setf (char (svref row 1) 0) #\z (svref metadata 0) 9))
+             (rove:ok (and (string= text "abc") (equalp presence #(7))))
+             (multiple-value-bind (row present origins toast metadata) (sql-iterator-next iterator)
+               (declare (ignore origins toast))
+               (rove:ok (and present (equalp row #(1 "abc" 2)) (equalp metadata #(7)))))
+             (rove:ok (equalp (sql-iterator-next iterator) #(2 "abc" 1)))
+             (rove:ok (null (nth-value 1 (sql-iterator-next iterator)))))
+        (close-sql-iterator iterator))))
+
 (rove:deftest window-replays-whole-partitions-and-peers
     (unit-check-property 'window-spilled-group-totals))
 
