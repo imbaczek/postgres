@@ -52,6 +52,35 @@ allocated 272.82 MB in 100 queries. Median GC CPU was 13.24 ms
 and median total CPU was 649.49 ms. P02 scan CPU rose from 2.59× in
 plain execution to 5.19–6.07× under EXPLAIN ANALYZE.
 
+## P03 fixed-prefix integer filters
+
+The sequential profile on `21ba91ef50a` showed that the adaptive filter,
+column predicate and scan wrapper together took about 15% of CPU samples.
+The filter now binds the heap reader and offset once and checks the tuple
+boundary inside the comparison. It can only reject rows. Survivors and
+rows with NULL bitmaps still go through ordinary qualification.
+
+On CPU 9, ten alternating pairs of 100 queries over 16,384 rows reduced
+sequential median CPU from 111.43 to 97.85 ms. The median paired change
+was −12.53% with ten wins. Allocation stayed near 14.88 MB per batch.
+The indexed control split 5/10 at +0.55%. Across eight pairs each,
+smallint and bigint reduced CPU by 14.02% and 13.65%, respectively.
+Setting every fifth key to NULL saved 4.64% against the previous reader
+on the same data. An always-true first comparison split 4/8 at +0.29%.
+P02 scan controls across four modes changed by −0.77% to −2.47%.
+
+Three fresh C pairs per plan measured sequential CPU at 2.56–2.63×
+and indexed CPU at 2.68–3.16× (median 2.95×). Five of six CPU pairs
+met 3×. All six RSS growth pairs met 2×. Maximum growth above ready
+was 6,036 KiB for Lisp and 15,552 KiB for C. Absolute peaks were
+164,444 and 29,996 KiB, respectively.
+
+Local archive `../pg-ha-artifacts/pg-range-plan.OS87cU` contains
+`ihabpol` (final comparison), `ihabhold`, `ihabscan` and `ihref`.
+The strict build, legacy tests, 2,426 Rove test groups, index regression
+and streaming joins passed. Checks against C covered 22 SQL results
+and 48 EXPLAIN pairs.
+
 ## P03 early integer rejection
 
 The [scan executor](backend/executor/exec_cursor.lisp) can now reject a

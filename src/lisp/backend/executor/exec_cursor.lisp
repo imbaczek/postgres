@@ -260,45 +260,51 @@ Short varlena headers may start at the unaligned offset."
         (+ start aligned)
         cursor)))
 
+(declaim (inline read-inline-heap-integer))
+(defun read-inline-heap-integer (page offset limit reader width)
+  "Check the tuple boundary before calling a fixed-width column reader.
+Inline this check in the page predicate to avoid a second scan callback."
+  (unless (<= (+ offset width) limit)
+    (ereport "XX001" "truncated heap attribute"))
+  (funcall reader page offset))
+
+(defun fixed-integer-column-offset (columns slot)
+  "Locate a signed integer key in a canonical fixed prefix."
+  (let* ((column (aref columns slot))
+         (prefix (and (member (pg-column-type column) '(:int2 :int4 :int8))
+                      (heap-fixed-prefix-end columns slot))))
+    (when prefix (align-up prefix (column-align column)))))
+
 (defun make-inline-integer-reader (columns text-slot key-slot)
   "Read an integer in a canonical fixed prefix or after one tested inline text field."
   (when key-slot
     (let* ((column (aref columns key-slot))
-           (reader (case (pg-column-type column)
-                     (:int2 #'heap-read-int2)
-                     (:int4 #'heap-read-int4)
-                     (:int8 #'heap-read-int8)))
-           (text-prefix (heap-fixed-prefix-end columns (or text-slot key-slot))))
-      (when (and reader text-prefix)
-        (let ((alignment (column-align column))
-              (width (column-fixed-size column))
-              (aligned (and text-slot (align-up text-prefix (column-align (aref columns text-slot)))))
-              (max-alignment (maxalign 1)))
-          (flet ((key-offset (first cursor)
-                   (let ((prefix (heap-fixed-prefix-end columns key-slot first cursor)))
-                     (when prefix (align-up prefix alignment)))))
-            (let* ((fixed-offset (when (or (null text-slot) (< key-slot text-slot))
-                                   (key-offset 0 (maxalign +size-of-heap-tuple-header+))))
-                   (offsets (when (and text-slot (> key-slot text-slot))
-                              (coerce
-                               (loop for remainder below max-alignment
-                                     for offset = (key-offset (1+ text-slot) remainder)
-                                     unless offset return nil
-                                       collect (- offset remainder))
-                               'simple-vector))))
-              (when (or fixed-offset (plusp (length offsets)))
-                (lambda (page start limit)
-                  ;; Skip layout discovery for every field except the text header.
-                  (let ((offset
-                          (if fixed-offset
-                              (+ start fixed-offset)
-                              (let* ((cursor (inline-varlena-field-cursor
-                                              page start limit text-prefix aligned))
-                                     (end (nth-value 1 (heap-inline-varlena-range page cursor limit))))
-                                (+ end (svref offsets (mod (- end start) max-alignment)))))))
-                    (unless (<= (+ offset width) limit)
-                      (ereport "XX001" "truncated heap attribute"))
-                    (funcall reader page offset)))))))))))
+           (reader (fixed-heap-column-reader column))
+           (width (column-fixed-size column))
+           (text-prefix (when text-slot (heap-fixed-prefix-end columns text-slot))))
+      (when (and (member (pg-column-type column) '(:int2 :int4 :int8)) (or (null text-slot) text-prefix))
+        (cond
+          ((or (null text-slot) (< key-slot text-slot))
+           (let ((offset (fixed-integer-column-offset columns key-slot)))
+             (when offset
+               (lambda (page start limit)
+                 (read-inline-heap-integer page (+ start offset) limit reader width)))))
+          ((> key-slot text-slot)
+           (let* ((aligned (align-up text-prefix (column-align (aref columns text-slot))))
+                  (max-alignment (maxalign 1))
+                  (offsets
+                    (coerce
+                     (loop for remainder below max-alignment
+                           for prefix = (heap-fixed-prefix-end columns key-slot (1+ text-slot) remainder)
+                           unless prefix return nil
+                             collect (- (align-up prefix (column-align column)) remainder))
+                     'simple-vector)))
+             (when (plusp (length offsets))
+               (lambda (page start limit)
+                 (let* ((cursor (inline-varlena-field-cursor page start limit text-prefix aligned))
+                        (end (nth-value 1 (heap-inline-varlena-range page cursor limit)))
+                        (offset (+ end (svref offsets (mod (- end start) max-alignment)))))
+                   (read-inline-heap-integer page offset limit reader width)))))))))))
 
 (defun make-inline-text-key-reader (columns text-slot key-slot)
   "Project a sparse join row for an accepted inline text predicate."
@@ -602,6 +608,8 @@ A later row with an equal key loses the arrival-order tie breaker."
           (lambda (page start limit infomask)
             (and (sql-uuid-p (top-n-key-cutoff-value cutoff))
                  (funcall predicate page start limit infomask))))))))
+
+(declaim (inline make-adaptive-page-rejector))
 
 (defun make-adaptive-page-rejector (reject-row-p)
   "Pause early rejection when consecutive comparable rows survive.
@@ -4313,6 +4321,28 @@ tuples with NULL attributes."
                                 (true-p (eval-expr qual row))
                                 (and (funcall test row) (true-p (eval-expr rest row)))))))))))))))
 
+(defun make-integer-column-page-predicate (columns slot accept &optional adaptive-rejector-p)
+  "Bind the canonical layout check to the caller's page protocol.
+Direct consumers get a match flag. A prefilter can only reject mismatches,
+and pauses when most rows would still need full decoding."
+  (let ((offset (and accept (< -1 slot (length columns)) (fixed-integer-column-offset columns slot)))
+        (width (length columns)))
+    (when offset
+      (let* ((column (aref columns slot))
+             (reader (fixed-heap-column-reader column))
+             (size (column-fixed-size column)))
+        (declare (type fixnum offset size))
+        (flet ((test (page start limit infomask)
+                 (declare (type (simple-array (unsigned-byte 8) (*)) page)
+                          (type fixnum start limit infomask)
+                          (inline page-u16 maxalign)
+                          (optimize (speed 3)))
+                 (when (canonical-inline-heap-row-p page start limit infomask width)
+                   (let ((match (funcall accept (read-inline-heap-integer page (the fixnum (+ start offset)) limit reader size))))
+                     (values (if adaptive-rejector-p (not match) match) t)))))
+          (declare (inline test))
+          (if adaptive-rejector-p (make-adaptive-page-rejector #'test) #'test))))))
+
 (defun make-prefiltered-scan (node relations qual slot comparison)
   "Reject mismatches before projection or TOAST materialization.
 The ordinary filter checks survivors and tuples with a noncanonical layout."
@@ -4325,21 +4355,19 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
       (when index
         (let* ((relation (physical-scan-relation node relations))
                (columns (pg-class-columns (getf relation :table)))
-               (predicate
-                 (and (not (getf relation :row-source))
-                      (notany #'pg-column-dropped-p columns)
-                      (make-column-page-predicate columns index accept comparison))))
-          (when predicate
-            (values (make-sequential-select-scan-iterator
-                     node relations relation :rejector
-                     (if accept
-                         (make-adaptive-page-rejector
-                          (lambda (page start limit infomask)
-                            (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
-                              (values (and handled (not match)) handled))))
-                         (lambda (page start limit infomask)
-                           (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
-                             (values nil (and handled (not match))))))) row-test)))))))
+               (rejector
+                 (when (and (not (getf relation :row-source))
+                            (notany #'pg-column-dropped-p columns))
+                   (if accept
+                       (make-integer-column-page-predicate columns index accept t)
+                       (let ((predicate (make-column-page-predicate columns index nil comparison)))
+                         (when predicate
+                           (lambda (page start limit infomask)
+                             (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
+                               (values nil (and handled (not match)))))))))))
+          (when rejector
+            (values (make-sequential-select-scan-iterator node relations relation :rejector rejector)
+                    row-test)))))))
 
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
                                                        (make-input #'make-physical-plan-iterator) only-slot)
@@ -4490,16 +4518,7 @@ The sorter takes ownership of retained vectors before the scanner can overwrite 
        (let ((layout (and span (make-fixed-heap-row-layout columns))))
          (when layout (make-fixed-uuid-page-predicate layout slot span))))
       ((:int2 :int4 :int8)
-       (let ((reader (and accept (make-inline-integer-reader columns nil slot)))
-             (width (length columns)))
-         (when reader
-           (lambda (page start limit infomask)
-             (declare (type (simple-array (unsigned-byte 8) (*)) page)
-                      (type fixnum start limit infomask)
-                      (inline page-u16 maxalign)
-                      (optimize (speed 3)))
-             (when (canonical-inline-heap-row-p page start limit infomask width)
-               (values (funcall accept (funcall reader page start limit)) t)))))))))
+       (make-integer-column-page-predicate columns slot accept)))))
 
 (defun make-scalar-page-reader (table slot snapshot &optional test filter-slot accept span)
   "Return a canonical reader and a fallback for rows requiring deformation.

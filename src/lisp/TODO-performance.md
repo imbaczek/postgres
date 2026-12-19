@@ -69,8 +69,10 @@ paired checks for workloads outside the scored groups.
   reduced scan, join and sort counter CPU by 7–10%. All 18 counted
   and timed C pairs passed 3×. Two of nine rows-only pairs missed
   on scans, which skipped resource accounting in this run.
-  Prioritize mixed transaction CPU, P02 scan execution,
-  TOAST and both P03 composite plans.
+  [Fixed-prefix integer filters](BENCHMARKING-diagnostics.md#p03-fixed-prefix-integer-filters)
+  reduced sequential composite CPU by 12.53% to 2.56–2.63× C.
+  The indexed control was flat at 2.95× median with one miss.
+  Prioritize mixed transaction CPU, P02 scan execution and TOAST.
   Keep the 30 cases separate
   from the frozen score.
 
