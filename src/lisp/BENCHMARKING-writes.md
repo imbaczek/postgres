@@ -2,6 +2,42 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 TOAST compression
+
+On `fa647049524`, PGLZ accounted for 27.5% of CPU samples. In the
+40-batch profile, median CPU was 28.02 ms including 2.60 ms for the
+length query after 32 inserts. Each compression attempt allocated a
+65,536-entry history table. [C PGLZ](../common/pg_lzcompress.c) reuses
+process-local history. The [Lisp encoder](backend/utils/adt/pglz.lisp)
+keeps at most one idle table across SQL workers, about 512 KiB on a
+64-bit build. A concurrent caller can allocate a private table. The
+encoder resets history before use and grows a separate octet buffer
+only as needed. The match choices and rejection thresholds are unchanged.
+
+Five ABBA blocks on CPU 9 switched compressors in one server and used
+fresh tables. Each P01 batch inserted 32 deterministic hexadecimal text
+values and ran the length query three times. Holdouts used three ABBA
+blocks each and compared all 32 returned payloads with the inputs.
+
+| Workload | Median CPU ms before → after | Allocated MB before → after | CPU wins |
+|---|---:|---:|---:|
+| P01 TOAST | 29.33 → 21.19 | 23.80 → 6.72 | 10/10 |
+| Repeated Unicode text | 18.78 → 12.93 | 25.95 → 9.40 | 6/6 |
+| Random bytea | 25.32 → 21.86 | 26.02 → 9.35 | 6/6 |
+| Partially compressible text | 43.65 → 22.27 | 46.68 → 13.10 | 6/6 |
+
+With fresh servers the median CPU ratio fell from 4.28× to 2.88× C.
+The three new pairs were 2.72×, 2.88× and 3.13×. Median RSS growth fell
+from 12,280 KiB to 404 KiB, with new ratios of 0.105×, 0.109× and
+0.239× C. Absolute peaks were 171,064 → 159,792 KiB on Lisp and
+18,308 → 18,292 KiB on C. Suite v1 is unchanged.
+
+The old and new encoders agreed on 528 streams and 656 rejections.
+The check used both ordinary vectors and displaced inputs with fill
+pointers. Eight synchronized threads also matched 800 reference streams.
+Local archive `../pg-ha-artifacts/pg-toast.c0N2LP` contains the profiles,
+measurements, codec comparisons and test logs.
+
 ## P01 unique key updates and deletes
 
 The [mixed serial diagnostic](workload-reference.csv) used 7.46× C CPU.

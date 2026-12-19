@@ -39,9 +39,11 @@ paired checks for workloads outside the scored groups.
   passed all 12 CPU pairs at 2.30–2.68× C.
   [P01 grouped aggregation](BENCHMARKING-diagnostics.md#p01-grouped-aggregation)
   passed all three CPU pairs at 2.42–2.85× C.
-  Prioritize remaining P02 scan and sort cost, then P01 TOAST,
-  mixed transactions, COPY OUT and both P03 composite plans. TOAST
-  also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
+  [P01 TOAST compression](BENCHMARKING-writes.md#p01-toast-compression)
+  brought RSS growth below 0.24× C and median CPU to 2.88× with one
+  3.13× pair. Prioritize remaining P02 scan and sort cost, then P01
+  mixed transactions, COPY OUT, TOAST and both P03 composite plans.
+  Keep the 30 cases separate
   from the frozen score.
 
 ## Shared page cache for pg-lisp workers
