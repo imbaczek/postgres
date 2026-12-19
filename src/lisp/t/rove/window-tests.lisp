@@ -816,6 +816,51 @@
 (rove:deftest window-generated-prefix-totals-check
     (unit-check-property 'window-generated-prefix-totals))
 
+(rove:deftest window-ordered-limit-rows-check
+    (unit-check-property 'window-ordered-limit-rows))
+
+(rove:deftest final-window-order-must-cover-the-requested-prefix
+    (let ((*backend* nil))
+      (flet ((root (targets order)
+               (let ((sql (format nil "SELECT ~a FROM generate_series(1,8) s(i) ORDER BY ~a"
+                                  targets order)))
+                 (query-plan-physical (plan-select-query (first (parse-statements sql)))))))
+        (let ((partitioned "i, rank() OVER(PARTITION BY i%2 ORDER BY i DESC)")
+              (ranked "i AS k, rank() OVER(ORDER BY i DESC NULLS LAST)"))
+          (rove:ok (eq :project (first (root partitioned "i%2"))))
+          (rove:ok (eq :project (first (root partitioned "i%2, i DESC"))))
+          (rove:ok (eq :sort (first (root partitioned "i DESC"))))
+          (rove:ok (eq :sort (first (root partitioned "i%2, i"))))
+          (rove:ok (eq :project (first (root ranked "k DESC NULLS LAST"))))
+          (rove:ok (eq :sort (first (root ranked "k DESC NULLS FIRST"))))
+          (rove:ok (eq :sort (first (root ranked "k DESC NULLS LAST, 2"))))
+          (rove:ok (eq :sort (first (root "rank() OVER(ORDER BY i), rank() OVER(ORDER BY i DESC)" "i"))))
+          (let ((limited (root ranked "1 DESC NULLS LAST LIMIT 3 OFFSET 2")))
+            (rove:ok (eq :limit (first limited)))
+            (rove:ok (eq :project (first (third limited)))))))))
+
+(rove:deftest window-order-keeps-null-keys-and-peers
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory)))
+      (dolist (*query-work-memory-bytes* '(1 65536))
+        (rove:ok (equal (subquery-test-rows
+                         "SELECT i%3, rank() OVER(ORDER BY nullif(i%3,1) DESC NULLS LAST)
+                          FROM generate_series(1,6) s(i)
+                          ORDER BY nullif(i%3,1) DESC NULLS LAST")
+                        '((2 1) (2 1) (0 3) (0 3) (1 5) (1 5)))))))
+
+(cl-spec:defproperty window-ordered-limit-rows
+    ((size (range integer 1 16)) (skip (range integer 0 16)) (descending boolean))
+  (:about window-satisfies-order-p)
+  (:trials (:normal 80))
+  (let* ((direction (if descending "DESC" "ASC"))
+         (sql (format nil "SELECT i, row_number() OVER (ORDER BY i ~a)
+                           FROM generate_series(1,~d) s(i)
+                           ORDER BY 1 ~a LIMIT 3 OFFSET ~d" direction size direction skip))
+         (expected (loop for index from skip below (min size (+ skip 3))
+                         collect (list (if descending (- size index) (1+ index)) (1+ index)))))
+    (equal expected (subquery-test-rows sql))))
+
 (rove:deftest window-key-sharing-and-probe-cleanup
     (let* ((prepared (prepare-select (first (parse-statements
                                              "SELECT sum(nextval('unused'::text)::int4),rank() OVER(ORDER BY sum(nextval('unused'::text)::int4))")))))

@@ -3023,6 +3023,46 @@ diagnostic passed 34/39 CPU at 3× and 39/39 RSS growth at 2×, peaking at
 `../pg-ha-artifacts/pg-compact-spill.G6Flw9` includes the controls,
 traces, tests and a discarded scalar dispatch experiment.
 
+## Reusing window order for the final projection
+
+PostgreSQL's [WindowAgg path](../backend/optimizer/util/pathnode.c)
+preserves the input ordering. The Lisp planner and executor now share the
+last stage's ordering definition. A direct projection can omit a final
+sort if its ORDER BY matches a prefix of those slots, including partition
+keys, direction and NULL placement. The planner resolves aliases and
+ordinals before checking. Arrays, WITH TIES, DISTINCT, and intervening
+ProjectSet nodes keep their existing paths.
+
+The six lookups above ran in balanced order against `4f3a71c1d0a` on
+CPU 6, eight pairs of ten executions at each memory setting. Every result
+matched C. Median paired changes for the three matching orders follow.
+
+| Lookup | 64 kB CPU | Allocation | 4 MB CPU | Allocation |
+|---|---:|---:|---:|---:|
+| bigint LAG | −14.18% | −19.65% | −17.18% | −21.17% |
+| LEAD IGNORE NULLS | −8.68% | −17.96% | −8.95% | −18.81% |
+| varchar(127) LAG | −16.47% | −19.13% | −5.49% | −9.22% |
+
+Allocation fell in 48/48 affected pairs. All six queries together saved
+6.73% CPU and 10.29% allocation at 64 kB, then 4.15% CPU and 7.40%
+allocation at 4 MB. The partitioned controls still sort on the final
+key. Smallint LEAD, frame and mixed CPU changed +0.42%, +1.51%, −1.45%
+at 64 kB and −0.61%, +4.01%, −0.01% at 4 MB. The resident frame
+control saw GC in three candidate and zero parent batches. An earlier
+16-pair check before sharing the stage helper measured +3.96% with
+13 versus seven batches collecting. Track this control across sequences.
+
+The three fresh-server comparisons per 64 kB query passed 0/18 at 3×
+CPU and 18/18 at 2× RSS growth. Matching orders measured 6.29×, 6.58×
+and 5.31× median CPU respectively. The frame control incurred 2.24–2.72 ms
+of GC each time and reached 9.27×. Peak RSS was 160,788 KiB Lisp and
+20,284 KiB C. The 13-expression diagnostic passed 33/39 CPU at 3× and
+39/39 RSS growth at 2× with peaks of 159,536 and 18,300 KiB. FILTER and
+LEAD remained above target at 3.29× and 3.34× median CPU. These checks
+are separate from Suite v1. The local archive
+`../pg-ha-artifacts/pg-window-order.zpaxwj` contains measurements for both revisions,
+including the final `kgfab`, `kgfresident`, `kgfspairs` and `kgfpairs` logs.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

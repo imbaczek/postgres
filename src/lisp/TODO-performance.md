@@ -320,9 +320,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Reduce window spill costs at 64 kB. [Sequential reads](BENCHMARKING-joins.md#sequential-reads-in-indexed-window-spills)
   cut CPU by 28–34% on spilling LAG and LEAD partitions. Reusing
   [recent frames](BENCHMARKING-joins.md#recent-indexed-spill-frames)
-  saved another 16–24% CPU. The six lookup cases still exceeded 3× CPU
-  in all 18 pairs. Investigate external sort costs shared with the three
-  partitioned controls while preserving early termination and cleanup.
+  saved another 16–24% CPU. [Reusing window order](BENCHMARKING-joins.md#reusing-window-order-for-the-final-projection)
+  saved 9–16% CPU and 18–20% allocation on three matching orders at
+  64 kB. All 18 pairs still exceeded 3× CPU. Investigate the initial
+  window sort and the partitioned controls, including frame GC across
+  the sequence. Preserve early termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

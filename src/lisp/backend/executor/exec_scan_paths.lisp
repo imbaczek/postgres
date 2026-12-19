@@ -1073,11 +1073,15 @@ exact conjunct match remains a runtime filter."
                (setf best path best-cost cost))))))
       (t (choose-cheapest-select-path table candidates)))))
 
-(defun index-order-column (entry targets)
+(defun planner-order-expression (entry targets)
+  "Resolve an ORDER BY alias or ordinal to its analyzed target expression."
   (let ((expression (car entry)))
-    (when (eq (first expression) :sort-output)
-      (setf expression (getf (nth (1- (second expression)) targets) :expr)))
-    (second (planner-column-reference expression))))
+    (if (eq (first expression) :sort-output)
+        (getf (nth (1- (second expression)) targets) :expr)
+        expression)))
+
+(defun index-order-column (entry targets)
+  (second (planner-column-reference (planner-order-expression entry targets))))
 
 (defun index-order-column-nonnull-p (table attnum type comparisons)
   (or (pg-column-notnull (elt (pg-class-columns table) (1- attnum)))

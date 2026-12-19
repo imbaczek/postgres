@@ -742,6 +742,26 @@ input cost. Nodes with unmodeled work do not publish a total cost."
     (when *explain-estimates-p* (propagate-explain-plan-estimates plan))
     plan))
 
+(defun window-stage-order (stage)
+  "Partition columns precede the peer keys and use default ascending order."
+  (nconc (mapcar #'list (getf stage :partition)) (getf stage :order)))
+
+(defun window-satisfies-order-p (projection order)
+  "Match the final ORDER BY against a prefix of the last WindowAgg's sort.
+Window analysis assigns shared key slots even for computed expressions."
+  (when (and (eq (first projection) :project) (eq (first (third projection)) :window))
+    (let ((stage (second (third projection))))
+      (and (getf stage :sort-required)
+           (loop with available = (window-stage-order stage)
+                 for entry in order
+                 for expected = (pop available)
+                 for key = (planner-order-expression entry (second projection))
+                 always (and expected (eq (cdr entry) (cdr expected))
+                             (eq (first key) :col)
+                             ;; Final sorts can make additional array ordering checks.
+                             (not (sql-array-element-type (expr-type key)))
+                             (analyzed-expression-identical-p key (car expected))))))))
+
 (defun finish-select-plan-tree (input prepared physical-p &optional ordered-input-p)
   "Add final ordering and limit nodes to INPUT.
 For sorted DISTINCT, omit ORDER BY keys pruned as constant from the final sort
@@ -755,6 +775,9 @@ as well. A physical ordered limit can use the bounded top-N node."
         (setf order (remove-if-not
                      (lambda (entry) (find (second (car entry)) keys :key #'second))
                      order))))
+    (when (and order physical-p (not distinct-on) (not with-ties-p)
+               (window-satisfies-order-p input order))
+      (setf ordered-input-p t order nil))
     (when order
       (setf input (list :sort order input))
       (when distinct-on

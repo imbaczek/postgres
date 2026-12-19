@@ -694,10 +694,8 @@ Bind each descriptor once and evaluate its arguments only on demand."
 
 (defun make-window-stage-source (input stage &optional resident-items-consumer)
   "Decorate input rows with private output slots before sorting the stage."
-  (let* ((partition (getf stage :partition))
-         (order (getf stage :order))
-         (keys (append partition (mapcar #'car order)))
-         (directions (append (make-list (length partition)) (mapcar #'cdr order)))
+  (let* ((order (window-stage-order stage))
+         (keys (mapcar #'car order))
          (decorated (make-mapping-sql-iterator
                      input
                      (lambda (row)
@@ -708,8 +706,8 @@ Bind each descriptor once and evaluate its arguments only on demand."
     (if (and keys (getf stage :sort-required t))
         (make-select-sort-iterator
          decorated
-         (loop for direction in directions for position from 1
-               collect (cons (list :sort-output position) direction))
+         (loop for entry in order for position from 1
+               collect (cons (list :sort-output position) (cdr entry)))
          :resident-items-consumer resident-items-consumer)
         decorated)))
 
