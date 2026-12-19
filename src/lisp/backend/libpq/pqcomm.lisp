@@ -272,7 +272,7 @@ Replication requests the full character representation for command parsing."
   "Drain pending output for the destination stream before writing a protocol frame.")
 
 (defvar *buffered-select-stream* nil
-  "Destination of an extended SELECT whose small replies can wait for Flush or Sync.")
+  "Destination whose result frames can wait for Flush, Sync or ReadyForQuery.")
 
 (defun write-message (stream type payload &key (flush t))
   "Write a frame to the frontend unless this backend has suppressed output.
@@ -295,9 +295,9 @@ flush must follow the buffered frames with a flushing message."
         (progn
           (write-sequence frame stream :end 5)
           (write-sequence payload stream))))
-  ;; Keep BindComplete and CommandComplete in the socket buffer. Errors,
+  ;; Keep BindComplete, RowDescription and CommandComplete in the socket buffer. Errors,
   ;; notices, suspension and ReadyForQuery still flush all preceding frames.
-  (when (and flush (not (and (eq stream *buffered-select-stream*) (member type '(#\2 #\C)))))
+  (when (and flush (not (and (eq stream *buffered-select-stream*) (member type '(#\2 #\T #\C)))))
     (force-output stream)))
 
 (defun make-payload ()

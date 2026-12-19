@@ -49,9 +49,15 @@ paired checks for workloads outside the scored groups.
   reduced mixed allocation by 23–37% with no clear CPU gain.
   [Synchronous admission](BENCHMARKING-writes.md#p01-synchronous-wal-admission)
   saved another 8% of mixed allocation. Serial transactions still had
-  a median paired CPU ratio of 3.73× C. COMMIT had the largest excess over target, followed
-  by UPDATE. Prioritize mixed
-  transaction CPU, then COPY OUT, remaining scan and sort costs,
+  a median paired CPU ratio of 3.73× C.
+  [Control image encoding](BENCHMARKING-writes.md#p01-wal-control-image)
+  saved 6–7% of allocation over longer batches.
+  [Simple query buffering](BENCHMARKING-writes.md#p01-simple-query-response-buffering)
+  reduced socket writes from ten to four per transaction. Serial mixed
+  CPU still missed two of three pairs at 3.15× median. COPY OUT passed
+  all three fresh pairs. COMMIT had the largest excess over target,
+  followed by UPDATE. Prioritize mixed
+  transaction CPU, then remaining scan and sort costs,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate
   from the frozen score.

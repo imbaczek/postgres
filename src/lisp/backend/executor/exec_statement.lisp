@@ -398,7 +398,10 @@ Advance the command ID after each successful non-transaction statement."
                                (prepare-only-p stmts)
                                ((null stmts) (send-empty-query-response stream))
                                (t
-                                (execute-simple-query-statements stream stmts)))
+                                ;; Preserve delivery of earlier commands in a batch.
+                                (let ((*buffered-select-stream*
+                                        (unless (rest stmts) *buffered-select-stream*)))
+                                  (execute-simple-query-statements stream stmts))))
                            (setf completed-p t))))
                    (pg-error (e)
                      (clear-statement-timeout)

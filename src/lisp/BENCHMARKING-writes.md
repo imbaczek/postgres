@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 simple query response buffering
+
+The [C destination](../backend/tcop/dest.c) flushes at ReadyForQuery.
+The [normal query handler](backend/tcop/postgres.lisp) can now leave
+RowDescription, small SELECT rows and CommandComplete in the socket
+buffer until that boundary. A blocking SELECT can therefore delay the
+first visible frame. Errors, notices and COPY handshakes still flush.
+Multi-statement queries and reload drain prefixes keep their earlier
+delivery behavior. A trace of ten serial transactions showed 100 → 40
+socket writes, one per command after the change.
+
+On CPU 9 each pair switched between the parent (`8738517e106`) and new
+functions on one server with fresh 2,048-row tables. Four rounds ran
+new, parent, parent, new. Changes are median paired differences relative
+to the parent. Each mixed batch executed four passes of 192 transactions.
+Each read batch executed 1,536 queries.
+
+| Workload | Clients | CPU | Lower CPU | Allocated bytes |
+|---|---:|---:|---:|---:|
+| Mixed | 1 | −1.41% | 6/8 | +0.04% |
+| Mixed | 4 | −3.00% | 7/8 | +0.07% |
+| Indexed reads | 1 | −6.98% | 8/8 | −0.02% |
+| Indexed reads | 4 | −2.79% | 5/8 | −0.92% |
+
+An earlier trial enabled buffering in the executor. Over 192 transactions
+CPU fell 3.11% serially and 5.43% with four clients. Short holdouts had
+mixed results. Serial point reads improved 8.34%, four-client reads cost
+4.53% more, scan improved 2.47% and COPY OUT improved 6.41%. The final
+binding lives in the wire handler so standalone executor callers keep
+their flush behavior.
+
+Fresh C comparisons passed 16/18 CPU and 18/18 RSS growth checks at 3×.
+Scan, point reads, COPY OUT, UPDATE and DELETE passed all three pairs
+each. Serial mixed CPU measured 3.15×, 3.54× and 2.89×. Absolute peaks
+were 189,944 KiB Lisp and 19,488 KiB C. The largest paired growth ratio
+was 0.19×. C CPU varied from 24.41 to 29.65 ms on mixed transactions,
+so use the paired parent comparison to estimate the change. These
+supplemental checks leave Suite v1 unchanged.
+
+The first wire script expected no second RowDescription for
+`select 1; select 1/0`. Both versions sent it before the error.
+All eight parent and candidate traces matched, including a partial
+result followed by division by zero, transaction status and subsequent
+queries. See `pg-ha-artifacts/pg-mixed-profile.ajG2Kj`.
+
 ## P01 WAL control image
 
 On top of `01dfda2218f`, the control encoder uses the existing decimal

@@ -1,6 +1,25 @@
 ;;;; protocol-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest buffered-result-flush-boundaries
+    ;; Observe the underlying file rather than querying the stream position,
+    ;; which can itself flush output.
+    (uiop:with-temporary-file (:stream out :pathname path :direction :output
+                               :element-type '(unsigned-byte 8))
+      (let ((*buffered-select-stream* out))
+        (flet ((sent () (sb-posix:stat-size (sb-posix:stat path))))
+          (send-row-description out nil)
+          (send-command-complete out "SELECT" 0)
+          (rove:ok (zerop (sent)))
+          (write-message out #\Z #(73))
+          (rove:ok (= (sent) (+ 7 14 6)))
+          (dolist (kind '(#\E #\N #\G #\s))
+            (let ((before (sent)))
+              (send-row-description out nil)
+              (rove:ok (= before (sent)))
+              (write-message out kind #())
+              (rove:ok (= (+ before 7 5) (sent)))))))))
+
 (rove:deftest test-swank-arguments
     (multiple-value-bind (host port pgdata control-port control-socket
                           swank-port swank-bind-address)
