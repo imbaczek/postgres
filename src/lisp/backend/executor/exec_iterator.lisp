@@ -373,7 +373,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
   ;; releases that stream; closing the store also closes every live reader.
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
-         (block-reader nil)
+         (block-reader nil) (stream-index nil)
          (direct-p (and (eq row-mode :read-only) (not candidate-p) (not values-only-p)
                         (replay-presence-pair-p store)))
          (metadata-p (or (query-replay-store-capture-origins-p store)
@@ -420,11 +420,11 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                        (file-position input offset)
                                        (dotimes (skip index) (read-row)))
                                    (setf offset (file-position input))))
-                               (when (and indexed-p (null offset))
-                                 (setf offset (query-row-spool-offset spool index))
-                                 (when (query-row-spool-sealed-p spool)
-                                   (file-position input offset)))
-                               (if (query-row-spool-sealed-p spool)
+                               ;; A private stream stays at the next row across appends.
+                               ;; Invalidate before decoding so a failed read must seek again.
+                               (when (and indexed-p (not (eql (shiftf stream-index nil) index)))
+                                 (file-position input (query-row-spool-offset spool index)))
+                               (if (or indexed-p (query-row-spool-sealed-p spool))
                                    (prog1 (read-row)
                                      (when (and bookmark-p (not indexed-p))
                                        (setf offset (file-position input))))
@@ -436,6 +436,7 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                    (when (eq value +query-spill-eof+)
                      (ereport "XX001" "unexpected end of spilled query rows"))
                    (incf index)
+                   (when (and indexed-p input) (setf stream-index index))
                    (if direct-p
                        (values (car value) t nil nil (cdr value))
                        (restore-query-replay-row store value candidate-p borrow-memory-p
@@ -465,6 +466,6 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                          (when (and compact-buffer (not indexed-p))
                            (setf block-reader
                                  (make-compact-spill-block-reader input compact-buffer wire-text-slots))))
-                       (setf index 0 offset nil)
+                       (setf index 0 offset nil stream-index (when input 0))
                        t))))
           (t reader))))

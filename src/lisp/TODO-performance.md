@@ -315,8 +315,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   measured 2.56× C. [Shared whole-frame results](BENCHMARKING-joins.md#shared-results-for-unpartitioned-windows)
   brought min/max to 2.42× and simple CASE to 1.95×. All 18 affected
   pairs passed 3×. The 13-query run passed 35/39 CPU and 39/39 RSS
-  pairs. LEAD incurred GC on all three fresh servers. Track allocation
-  across full sequences and investigate spill I/O for retained rows.
+  pairs. LEAD incurred GC on all three fresh servers. A later run passed
+  36/39 with all CPU medians under 3× and no GC during LEAD.
+- [ ] Reduce window spill costs at 64 kB. [Sequential reads](BENCHMARKING-joins.md#sequential-reads-in-indexed-window-spills)
+  cut CPU by 28–34% on spilling LAG and LEAD partitions. The six lookup
+  cases still exceeded 3× CPU in all 18 pairs. Separate sort and partition
+  spill costs while preserving early termination, resume and cleanup.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

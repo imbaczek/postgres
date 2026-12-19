@@ -2936,6 +2936,52 @@ and 39/39 ready-relative RSS pairs passed 3×. At 2× the counts were
 LEAD passed all three pairs at 2.81× median CPU. FILTER was the only
 median over target at 3.46×, with zero median GC CPU. Suite v1 is unchanged.
 
+## Sequential reads in indexed window spills
+
+The [C executor](../backend/executor/nodeWindowAgg.c) drains a spilled
+partition to avoid alternating reads and writes. The [Lisp replay reader](backend/executor/exec_iterator.lisp)
+keeps demand-driven execution. A private input stream already points to
+the next record after a successful read. Restoring that ordinal preserves
+its position. The first disk access and jumps to other rows still consult
+the offset index. A new append is flushed before reading. The regression
+test checks the producer count and compares bytes read when advancing
+and seeking back to the same record.
+
+The [lookup cases](#lazy-window-partition-replay) use 1,000 rows. At
+64 kB, three queries spilled indexed partitions. The table counts
+temporary-file seeks in separate syscall traces, then gives median paired
+changes over eight pairs of ten executions each on CPU 6. Four blocks
+alternated which reader ran first and last. The final execution in
+every batch matched C row for row.
+
+| Lookup | Seeks before → after | CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|---:|
+| bigint LAG | 9,580 → 887 | −34.40% | −1.77% | 9.65× |
+| LEAD IGNORE NULLS | 9,147 → 1,236 | −30.92% | −1.50% | 9.60× |
+| varchar(127) LAG | 9,877 → 914 | −27.82% | −0.95% | 7.63× |
+
+CPU and allocation fell in all 24 affected pairs against `ca922812e57`.
+The other three queries had no temporary seeks in either trace. CPU
+changed +2.40% for partitioned smallint LEAD, −0.59% for frame lookups
+and +1.86% for mixed functions. These measurements repeat the paired
+tests and traces after invalidating the cursor before decode so retries
+seek again. The initial version saved 28.61–33.74% CPU across the same
+three spilling partitions and 33.05% in the single-query spill control.
+The C ratios and RSS figures below and in the table use that first version.
+
+Three fresh C comparisons for each of the six distinct 64 kB cases
+passed 0/18 CPU at 3× and 18/18 RSS growth at 2×. The three partitioned
+controls measured 4.04–4.88× median CPU. Peak RSS reached 160,764 KiB
+Lisp and 20,168 KiB C. The separate 13-expression run passed 36/39 CPU
+at 3× and 39/39 RSS growth at 2×, peaking at 159,332 and 17,976 KiB
+respectively. All CPU medians passed 3× there, including LEAD at 2.71×
+without GC. Neither diagnostic changes Suite v1. The local archive
+`../pg-ha-artifacts/pg-window-spill.6WtYeX` includes the traces, row
+checks and raw measurements. In the final profiles (`keprof.log`), value
+encoding and decoding together accounted for 66/507 direct samples for
+bigint LAG and 43/397 for partitioned LEAD. The latter used external
+merge sort even though it needed no partition seeks.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed
