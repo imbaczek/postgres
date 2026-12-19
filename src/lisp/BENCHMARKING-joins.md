@@ -3063,6 +3063,49 @@ are separate from Suite v1. The local archive
 `../pg-ha-artifacts/pg-window-order.zpaxwj` contains measurements for both revisions,
 including the final `kgfab`, `kgfresident`, `kgfspairs` and `kgfpairs` logs.
 
+## Reserving window result slots during key projection
+
+The [C planner](../backend/optimizer/plan/createplan.c) requests a small
+input tuple for WindowAgg. In Lisp the key projection created a private
+row that the first window copied just to add output slots. The projection
+now reserves those slots, including origin metadata when active. Only the
+immediate window can take ownership. Subsequent stages still detach their
+inputs. The sort and partition spill formats are unchanged.
+
+The same six lookups ran against `8fbd9dfbf37` in eight balanced pairs
+of ten executions per memory setting. The final comparison switched all
+three functions, including the parent's original projection body. The
+parent ignored the new width argument in the measurement harness.
+Every row matched C. Allocation fell in all 96 pairs.
+
+| Lookup | 64 kB CPU | Allocation | 4 MB CPU | Allocation |
+|---|---:|---:|---:|---:|
+| bigint LAG | −6.97% | −4.96% | −2.37% | −11.00% |
+| smallint LEAD | −7.25% | −4.77% | +0.28% | −7.65% |
+| LEAD IGNORE NULLS | +3.29% | −4.62% | −0.50% | −9.04% |
+| Frame | +3.72% | −3.88% | −5.76% | −6.15% |
+| Mixed | +4.48% | −3.59% | +0.99% | −5.19% |
+| varchar(127) LAG | +3.36% | −2.62% | −1.46% | −3.05% |
+
+The table gives median paired changes. Summed CPU changed +0.25% at
+64 kB and −1.84% at 4 MB. Allocation fell 3.90% and 6.15% respectively.
+The 64 kB varchar case collected in all eight candidate batches and two
+parent batches. Running all six queries in order five times per batch
+with the opposite starting arm saved 3.95% allocation and 1.00% CPU in
+median, with four CPU wins in eight pairs. The clearest gain is memory
+allocation. The independent 13-expression sequence saved 8.22% allocation
+and 4.01% CPU in median, winning eight and seven pairs respectively.
+
+Three fresh server pairs per query passed 39/39 CPU at 3× and 39/39
+ready-relative RSS at 2× for the expression run. Peak RSS reached
+159,448 KiB Lisp and 18,176 KiB C. The six 64 kB cases still passed
+0/18 CPU at 3× and 18/18 RSS at 2×, peaking at 160,816 and 20,384 KiB.
+The frame control collected in all three trials. The local archive
+`../pg-ha-artifacts/pg-window-input.JFxBZf` contains the final
+`khfab`, `khfresident`, `khsequence` and `khspillseq` measurements,
+the preliminary runs and a discarded trial that deferred peer keys.
+Suite v1 is unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

@@ -696,13 +696,16 @@ Bind each descriptor once and evaluate its arguments only on demand."
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
          (keys (mapcar #'car order))
+         (private-p (getf stage :private-input-p))
          (decorated (make-mapping-sql-iterator
                      input
                      (lambda (row)
-                       (let ((padded (make-array (getf stage :width) :initial-element +null+)))
-                         (replace padded row :end2 (min (length row) (length padded)))
+                       (let ((padded (if private-p row
+                                         (make-array (getf stage :width) :initial-element +null+))))
+                         (unless private-p (replace padded row))
                          (values (cons (map 'vector (lambda (key) (eval-expr key row)) keys) padded) t
-                                 (window-pad-origins *query-row-origins* (length padded))))))))
+                                 (if private-p *query-row-origins*
+                                     (window-pad-origins *query-row-origins* (length padded)))))))))
     (if (and keys (getf stage :sort-required t))
         (make-select-sort-iterator
          decorated

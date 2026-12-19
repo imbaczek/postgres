@@ -4799,7 +4799,7 @@ caller accepts a single COUNT(*) marker, including through identity views."
       (make-physical-plan-iterator (third node) relations)
       (lambda (row)
         (multiple-value-bind (values origins)
-            (window-input-with-origins row (second node) *query-row-origins*)
+            (window-input-with-origins row (second node) *query-row-origins* (fourth node))
           (values values t origins)))))
     (:window
      (make-window-plan-iterator (make-physical-plan-iterator (third node) relations) (second node)))

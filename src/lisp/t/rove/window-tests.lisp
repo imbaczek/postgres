@@ -372,6 +372,40 @@
             (close-sql-iterator iterator)))
         (rove:ok (= visited 1) "a prefix/ranking consumer stops its source"))))
 
+(rove:deftest first-window-stage-owns-the-key-projection
+    (let* ((*backend* nil)
+           (*datum-origin-capture* t)
+           (sql "SELECT rank() OVER(ORDER BY i), rank() OVER(ORDER BY i DESC)
+                 FROM generate_series(1,3) s(i)")
+           (plan (query-plan-physical (plan-select-query (first (parse-statements sql)))))
+           (outer (third plan))
+           (inner (third outer))
+           (keys (third inner)))
+      (rove:ok (eq :window-input (first keys)))
+      (rove:ok (getf (second inner) :private-input-p))
+      (rove:ok (not (getf (second outer) :private-input-p)))
+      (let ((source (vector 42))
+            (origins (vector :source)))
+        (multiple-value-bind (row metadata)
+            (window-input-with-origins source (second keys) origins (fourth keys))
+          (setf (svref source 0) 99 (svref origins 0) nil)
+          (rove:ok (equalp row (vector 42 42 +null+ +null+)))
+          (rove:ok (equalp metadata #(:source :source nil nil)))
+          ;; Observe decoration before any sort can detach the payload.
+          (dolist (node (list inner outer))
+            (let* ((stage (copy-list (second node)))
+                   (input (make-sql-iterator (lambda () (values row t metadata))))
+                   (private-p (eq node inner)))
+              (setf (getf stage :sort-required) nil)
+              (let ((iterator (make-window-stage-source input stage)))
+                (unwind-protect
+                     (multiple-value-bind (item present item-origins) (sql-iterator-next iterator)
+                       (rove:ok (and present (equalp (car item) #(42))))
+                       (rove:ok (and (equalp (cdr item) row) (eq private-p (eq (cdr item) row))))
+                       (rove:ok (and (equalp item-origins metadata)
+                                     (eq private-p (eq item-origins metadata)))))
+                  (close-sql-iterator iterator)))))))))
+
 (rove:deftest relative-windows-pull-only-through-target
     (dolist (case '((:lead 2 7) (:lag 1 -1)))
       (destructuring-bind (kind expected-pulls expected-value) case

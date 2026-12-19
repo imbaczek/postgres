@@ -170,9 +170,9 @@ Aggregate values can still be shared across peers and need their own copy."
                     (incf aggregate-index))))))
     result))
 
-(defun window-input-with-origins (environment expressions origins)
+(defun window-input-with-origins (environment expressions origins output-width)
   (let* ((width (length environment))
-         (values (make-array (+ width (length expressions))))
+         (values (make-array (or output-width (+ width (length expressions))) :initial-element +null+))
          (result-origins (window-pad-origins origins (length values))))
     (replace values environment)
     (loop for expression in expressions for i from width

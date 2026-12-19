@@ -648,6 +648,11 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                                   key))))
         (setf input (list :window-input keys input))))
     (dolist (stage (window-plan-stages prepared))
+      ;; The key projection allocates a private vector per row. Reserve the
+      ;; output slots there so its immediate consumer can fill them in place.
+      (when (eq (first input) :window-input)
+        (nconc input (list (getf stage :width)))
+        (setf (getf stage :private-input-p) t))
       (setf input (list :window stage input)))
     ;; Record the pre-ProjectSet width, including window slots. The resumable
     ;; sort path uses it to distinguish source columns from generated values.
