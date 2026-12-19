@@ -3561,12 +3561,27 @@
            (characters (list :func "length" (list argument)
                              :type :int4 :builtin-argument-types '(:text)))
            (slices (list nil (cons native 1))))
-      (rove:ok (equal '(0) (select-toast-inline-octet-slots slices)))
-      (rove:ok (null (select-toast-inline-octet-slots (list nil (cons legacy 1)))))
-      (rove:ok (null (select-toast-inline-octet-slots (append slices (list (cons characters 1))))))
+      (rove:ok (equal '(0) (select-toast-inline-count-slots :octets slices)))
+      (rove:ok (null (select-toast-inline-count-slots :octets (list nil (cons legacy 1)))))
+      (rove:ok (null (select-toast-inline-count-slots :octets (append slices (list (cons characters 1))))))
       (rove:ok (= 253 (eval-expr native (vector (heap-inline-octet-count-for-size 253)))))
       (rove:ok (= 4 (eval-expr native #("éø"))))
       (rove:ok (= 2 (eval-expr characters #("éø"))))))
+
+(rove:deftest inline-character-count-requires-exclusive-native-use
+    (let* ((column '(:col 1 :type :varchar))
+           (argument (list :cast column :type :text))
+           (row (vector (make-heap-inline-character-count 23))))
+      (dolist (name '("length" "char_length" "character_length"))
+        (let* ((call (list :func name (list argument) :type :int4 :builtin-argument-types '(:text)))
+               (slices (list nil (cons call 1))))
+          (rove:ok (equal '(0) (select-toast-inline-count-slots :characters slices)))
+          (rove:ok (= 23 (eval-expr call row)))
+          (dolist (other (list (list :func "octet_length" (list column) :type :int4)
+                               (list :func "substr" (list column '(:const 2 :type :int4)) :type :text)
+                               (list :func name (list argument) :type :int4)))
+            (rove:ok (null (select-toast-inline-count-slots
+                            :characters (append slices (list (cons other 1)))))))))))
 
 (rove:deftest aggregate-toast-length-source-demand
     (let* ((table (make-pg-class :oid 9001 :columns
@@ -3582,11 +3597,11 @@
         (rove:ok (eq table (car slices)))
         (rove:ok (eq length-call (caar (cdr slices))))
         (rove:ok (eql 1 (cdar (cdr slices))))
-        (rove:ok (equal (select-toast-inline-octet-slots slices) '(0)))
+        (rove:ok (equal (select-toast-inline-count-slots :octets slices) '(0)))
         (let ((substring (list :func "substr" (list column '(:const 1 :type :int4))
                                :type :bytea)))
-          (rove:ok (null (select-toast-inline-octet-slots
-                          (append slices (list (cons substring 1))))))))
+          (rove:ok (null (select-toast-inline-count-slots :octets
+                                                          (append slices (list (cons substring 1))))))))
       (setf (third (third plan)) (list sum (list :kind :count-expr :input column)))
       (multiple-value-bind (demand slices) (select-plan-toast-access plan relations)
         (rove:ok (equal demand (list table 1)))

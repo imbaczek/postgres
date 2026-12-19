@@ -2093,6 +2093,33 @@
           (rove:ok (eql size (heap-inline-octet-count-size (aref decoded 0))))
           (rove:ok (eql 42 (aref decoded 1)))))))
 
+(cl-spec:defproperty inline-text-count-matches-deformation
+    ((size (range integer 0 300)) (type (member :text :varchar))
+                                  (code (member 65 233 29483 128578)) (compressed (member nil t)))
+  (:about deform-heap-tuple heap-text-character-count)
+  (:trials (:normal 100))
+  (let* ((columns (vector (make-pg-column :type type) (make-pg-column :type :int4)))
+         (text (make-string (if compressed (+ 4096 size) size) :initial-element (code-char code)))
+         (physical (if compressed
+                       (make-heap-compressed-varlena :payload (toast-compressed-payload (string->bytes text)))
+                       text))
+         (tuple (form-heap-tuple (vector physical 42) columns 3 0 0 0 0))
+         (ordinary (deform-heap-tuple tuple columns))
+         (counts (deform-heap-tuple tuple columns :metadata :none :character-slots '(0))))
+    (and (string= text (aref ordinary 0))
+         (heap-inline-character-count-p (aref counts 0))
+         (= (length text) (native-length-inline-value (aref counts 0) :characters))
+         (= 42 (aref counts 1)))))
+
+(rove:deftest inline-text-count-checks-utf8-and-nulls
+    (unit-check-property 'inline-text-count-matches-deformation)
+  (let* ((columns (vector (make-pg-column :type :text)))
+         (tuple (form-heap-tuple (vector +null+) columns 3 0 0 0 0)))
+    (rove:ok (eq +null+ (aref (deform-heap-tuple tuple columns :character-slots '(0)) 0))))
+  (let ((bytes (string->bytes "λ🙂")))
+    (rove:ok (rove:signals (heap-text-character-count bytes 0 (1- (length bytes)))
+                           'sb-int:character-decoding-error))))
+
 (rove:deftest heap-column-layout-preserves-physical-type-widths
     (dolist (fixture '((:int2 2 2) (:int4 4 4) (:int8 8 8) (:oid 4 4)
                        (:float4 4 4) (:float8 8 8) (:date 4 4) (:time 8 8)

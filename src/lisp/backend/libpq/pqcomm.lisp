@@ -89,24 +89,28 @@ REUSE may supply private storage of the exact size. Return NIL on malformed inpu
   (refresh-terminal-utf8-avx2)
   (pushnew 'refresh-terminal-utf8-avx2 sb-ext:*init-hooks*))
 
-(defun %utf8-span-valid-p (bytes start end)
-  "Validate a checked octet span without constructing its characters."
+(defun %multibyte-utf8-span-valid-p (bytes start end)
+  "Validate a checked span after the ASCII test has already failed."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
            (type fixnum start end))
+  (%walk-short-utf8-octets
+   bytes
+   #+x86-64
+   (let ((position (if (>= (- end start) 32)
+                       (%utf8-packed-prefix-end bytes start end)
+                       start)))
+     #+pg-utf8-avx2
+     (if (and *terminal-utf8-avx2-p* (>= (- end position) 32))
+         (%utf8-avx2-prefix-end bytes position end)
+         position)
+     #-pg-utf8-avx2 position)
+   #-x86-64 start
+   end nil))
+
+(defun %utf8-span-valid-p (bytes start end)
+  "Validate a checked octet span without constructing its characters."
   (or (%octet-span-ascii-p bytes start end)
-      (%walk-short-utf8-octets
-       bytes
-       #+x86-64
-       (let ((position (if (>= (- end start) 32)
-                           (%utf8-packed-prefix-end bytes start end)
-                           start)))
-         #+pg-utf8-avx2
-         (if (and *terminal-utf8-avx2-p* (>= (- end position) 32))
-             (%utf8-avx2-prefix-end bytes position end)
-             position)
-         #-pg-utf8-avx2 position)
-       #-x86-64 start
-       end nil)))
+      (%multibyte-utf8-span-valid-p bytes start end)))
 
 (defun copy-validated-utf8-span (bytes start end &optional receiver)
   "Return an owned copy of valid UTF-8 or a non-NIL result from RECEIVER.
@@ -142,7 +146,7 @@ REUSE may supply private storage of the chosen element type and exact length."
                  ;; Validate larger spans before allocating an output string.
                  ;; Small spans can afford to discard a failed decode.
                  (or (typep (- limit start) '(unsigned-byte 16))
-                     (%utf8-span-valid-p bytes start limit)))
+                     (%multibyte-utf8-span-valid-p bytes start limit)))
         (let ((decoded (%decode-utf8-span
                         bytes start limit
                         (and (typep reuse '(simple-array character (*))) reuse))))

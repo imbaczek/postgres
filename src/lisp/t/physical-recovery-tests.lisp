@@ -1073,7 +1073,23 @@
                                 (ok (intake-fails-p
                                      (lambda () (pg::toast-fetch-text-slice toast pointer snapshot 0 1))))))))
                         (pg::with-btree-relation-locks ((list (pg::pg-toast-index-relfilenode toast)))
-                          (ok t)))
+                          (ok t))
+                        ;; Count across external, inline compressed, plain and NULL
+                        ;; inputs under the same plan without fetching the external text.
+                        (pg::with-write-lock
+                          (dolist (value (list (pg::make-heap-compressed-varlena
+                                                :payload (pg::toast-compressed-payload raw))
+                                               "λ🙂" pg::+null+))
+                            (pg::heapam-insert (pg::pg-class-relfilenode table)
+                                               (pg::pg-class-columns table)
+                                               (vector value pg::+null+) 42 0)))
+                        (let* ((pg::*current-snapshot* snapshot)
+                               (ast (first (pg::parse-statements
+                                            "SELECT sum(length(v)), count(char_length(v)) FROM text_slice")))
+                               (rows (text-slice-test-rows (pg::plan-select-query ast))))
+                          (ok (and (= 1 (length rows))
+                                   (= (+ 2 (* 2 (length text))) (aref (first rows) 0))
+                                   (= 3 (aref (first rows) 1))))))
                    (setf (symbol-function 'pg::toast-fetch-value) old))))
           (pg::release-snapshot-registration registration)
           (when pg::*clog-stream* (close pg::*clog-stream*))

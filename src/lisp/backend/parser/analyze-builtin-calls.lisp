@@ -778,7 +778,7 @@ Copy both source ranges directly into the result to avoid substring temporaries.
 
 (defun varchar-text-column-argument (argument &optional (signature nil signature-p))
   "Unwrap a varchar column's byte-preserving cast to text.
-If supplied, SIGNATURE must be the exact native text binding for inline octet counts."
+If supplied, SIGNATURE must be the exact native text binding for inline length counts."
   (if (and (consp argument) (eq (first argument) :cast)
            (eq (expr-type argument) :text)
            (consp (second argument)) (eq (first (second argument)) :col)

@@ -673,6 +673,21 @@ scan predicates can request ordinary deformation and TOAST handling."
       (svref +short-heap-inline-octet-counts+ size)
       (make-heap-inline-octet-count size)))
 
+(defstruct (heap-inline-character-count (:constructor make-heap-inline-character-count (size)))
+  "A scan-private count for text whose only consumers need its character length."
+  (size 0 :type fixnum :read-only t))
+
+(defun heap-text-character-count (bytes start end)
+  "Count a bounded inline UTF-8 span. Keep the ordinary decoder's error reporting."
+  (when (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
+             (<= 0 start end (length bytes)))
+    (cond ((%octet-span-ascii-p bytes start end)
+           (return-from heap-text-character-count (make-heap-inline-character-count (- end start))))
+          ((%multibyte-utf8-span-valid-p bytes start end)
+           (return-from heap-text-character-count
+             (make-heap-inline-character-count (%utf8-span-scalar-count bytes start end))))))
+  (bytes->string bytes :start start :end end))
+
 #+sbcl
 (declaim (sb-ext:maybe-inline heap-varlena-physical-end-and-raw-size))
 
@@ -866,7 +881,7 @@ scan predicates can request ordinary deformation and TOAST handling."
                (bytes->string bytes :start start :end end :compact-ascii-p t :reuse reuse)))))
 
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
-                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots wire-text-slots decode-through inline-octet-slots)
+                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots)
   "Return values, XIDs, command ID, infomask, and successor TID.
 Decoded values never retain the page. Inline compressed attributes are decompressed,
 and external attributes remain physical descriptors for deferred TOAST fetching.
@@ -876,7 +891,7 @@ provenance and a flag indicating that external values may need materialization.
 DESTINATION, when supplied, is a caller-owned row vector with one slot per column.
 REUSE-SLOT permits overwriting a private string or UUID in DESTINATION.
 The caller must ensure its previous value is no longer retained.
-OCTET-SLOTS requests private size results for proven zero-based slots.
+OCTET-SLOTS and CHARACTER-SLOTS request private byte or character counts for proven zero-based slots.
 INLINE-OCTET-SLOTS leaves compressed and external datum decoding in place.
 WIRE-TEXT-SLOTS requests owned UTF-8 bytes at zero-based terminal output slots.
 DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
@@ -900,7 +915,9 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
           for col = (aref columns i)
           unless (and has-nulls-p
                       (logbitp (logand i 7) (aref bytes (+ bitmap-start (ash i -3)))))
-            do (let ((type (pg-column-type col)))
+            do (let* ((type (pg-column-type col))
+                      (character-count-p (and character-slots (member i character-slots)
+                                              (member type '(:text :varchar)))))
                  (heap-decode-case type bytes cursor start limit (aref values i)
                      (when (eql i reuse-slot) reuse)
                    (otherwise
@@ -914,9 +931,11 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                                (/= 2 (logand 3 (aref bytes cursor))))
                           (multiple-value-bind (start end) (heap-inline-varlena-range bytes cursor limit)
                             (setf (aref values i)
-                                  (decode-plain-heap-value bytes start end type i octet-slots
-                                                           inline-octet-slots wire-text-slots
-                                                           (when (eql i reuse-slot) reuse))
+                                  (if character-count-p
+                                      (heap-text-character-count bytes start end)
+                                      (decode-plain-heap-value bytes start end type i octet-slots
+                                                               inline-octet-slots wire-text-slots
+                                                               (when (eql i reuse-slot) reuse)))
                                   cursor end))
                           (multiple-value-bind (physical-end raw-size)
                               (heap-varlena-physical-end-and-raw-size bytes cursor limit)
@@ -938,7 +957,9 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                                                (setf physical-compressed (make-array natts :initial-element nil)))
                                              (setf (aref physical-compressed i)
                                                    (make-heap-compressed-varlena :payload (subseq bytes (+ cursor 4) end))))
-                                           (setf (aref values i) (heap-decode-varlena-payload payload type)
+                                           (setf (aref values i) (if character-count-p
+                                                                     (heap-text-character-count payload 0 (length payload))
+                                                                     (heap-decode-varlena-payload payload type))
                                                  cursor end))))))))))))
     (loop for i from physical-natts below required-natts
           do (setf (aref values i) (pg-column-missing-value (aref columns i))))

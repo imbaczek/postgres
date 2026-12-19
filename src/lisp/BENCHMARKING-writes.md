@@ -244,6 +244,40 @@ reached 160,300 KiB on Lisp and 19,356 KiB on C. The local archive
 before the pressure and fixture fixes, and recovery logs. These P01
 diagnostics leave Suite v1 unchanged.
 
+## P01 inline character counts
+
+Following PostgreSQL's [text_length](../backend/utils/adt/varlena.c),
+the [heap reader](backend/access/heap/heapam.lisp) can count UTF-8
+characters directly in plain or decompressed bytes. The
+[planner](backend/executor/exec_plan_access.lisp) requires exclusive
+use of the column by native character counts. A filter that reads the
+text, a substring or a simultaneous byte count keeps full decoding.
+External values continue to stream through TOAST.
+
+Four alternating blocks on CPU 9 disabled and enabled character-count
+admission in one server. Each batch ran six sums of payload length over
+32 rows. Changes are medians of eight paired percentages per input.
+Allocation fell in all 32 pairs.
+
+| Input | CPU ms before → after | CPU change | Faster pairs | Allocation change | Fresh CPU / C |
+|---|---:|---:|---:|---:|---:|
+| Mixed Unicode | 16.11 → 7.50 | −57.49% | 8/8 | −56.16% | 1.19–1.23× |
+| Accented Latin | 12.46 → 5.56 | −57.26% | 8/8 | −74.52% | 1.02–1.16× |
+| ASCII | 4.03 → 3.31 | −17.65% | 6/8 | −48.71% | 0.47–0.54× |
+| 81,000-byte Unicode | 26.29 → 9.70 | −61.09% | 8/8 | −56.40% | 0.76–0.81× |
+
+All 12 fresh C pairs met 2× CPU and RSS growth. The largest Unicode
+input grew 3,692–4,028 KiB above ready on Lisp against 3,324–3,580
+KiB on C. Across the four inputs absolute peaks reached 163,304 KiB
+on Lisp and 18,104 KiB on C. All 36 text and varchar SQL comparisons
+matched C. These diagnostics are separate from Suite v1.
+
+Controls passed 11/12 CPU and 12/12 RSS growth comparisons at 3×.
+Median CPU ratios were 2.00× for P01 TOAST, 2.85× for P02 rows-only
+scan and 2.76× indexed or 2.65× sequential for P03 composite range.
+The indexed pair at 3.14× had the lowest CPU time on both engines.
+Control peaks reached 164,568 KiB on Lisp and 29,808 KiB on C.
+
 ## P01 compact payload decoding
 
 The [heap reader](backend/access/heap/heapam.lisp) uses the existing

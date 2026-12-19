@@ -268,21 +268,24 @@ Inline this check in the page predicate to avoid a second scan callback."
     (ereport "XX001" "truncated heap attribute"))
   (funcall reader page offset))
 
+(defun scan-integer-column-p (columns slot)
+  (and slot (< -1 slot (length columns))
+       (member (pg-column-type (aref columns slot)) '(:int2 :int4 :int8))))
+
 (defun fixed-integer-column-offset (columns slot)
   "Locate a signed integer key in a canonical fixed prefix."
-  (let* ((column (aref columns slot))
-         (prefix (and (member (pg-column-type column) '(:int2 :int4 :int8))
-                      (heap-fixed-prefix-end columns slot))))
-    (when prefix (align-up prefix (column-align column)))))
+  (let ((prefix (and (scan-integer-column-p columns slot)
+                     (heap-fixed-prefix-end columns slot))))
+    (when prefix (align-up prefix (column-align (aref columns slot))))))
 
 (defun make-inline-integer-reader (columns text-slot key-slot)
   "Read an integer in a canonical fixed prefix or after one tested inline text field."
-  (when key-slot
+  (when (scan-integer-column-p columns key-slot)
     (let* ((column (aref columns key-slot))
            (reader (fixed-heap-column-reader column))
            (width (column-fixed-size column))
            (text-prefix (when text-slot (heap-fixed-prefix-end columns text-slot))))
-      (when (and (member (pg-column-type column) '(:int2 :int4 :int8)) (or (null text-slot) text-prefix))
+      (when (or (null text-slot) text-prefix)
         (cond
           ((or (null text-slot) (< key-slot text-slot))
            (let ((offset (fixed-integer-column-offset columns key-slot)))
@@ -655,7 +658,7 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
                                       &optional values-mode fixed-layout filter-slot accept-value
                                         count-only-p page-predicate key-slot scratch materialize-filter-row
                                         pattern-slot octet-slots wire-text-slots only-slot slot-reader
-                                        terminal-status-cache canonical-reader reuse-key)
+                                        terminal-status-cache canonical-reader reuse-key character-slots)
   "Visit visible heap tuples from PAGE.
 
 Check visibility before deforming a tuple. In row mode, leave later tuples
@@ -766,7 +769,7 @@ Return the row, presence, compression provenance, and possible external values."
                         (multiple-value-bind (values physical-compressed may-have-external-values-p)
                             (deform-heap-tuple page columns :start offset :limit (+ offset length)
                               :metadata :compression :destination (car scratch)
-                              :octet-slots octet-slots :wire-text-slots wire-text-slots
+                              :octet-slots octet-slots :character-slots character-slots :wire-text-slots wire-text-slots
                               :demand only-slot :decode-through only-slot)
                           (return (values values t physical-compressed may-have-external-values-p))))))))
             finally (return (if (plusp matches) (values matches t) (values nil nil)))))))
@@ -1271,13 +1274,11 @@ requires the physical column count to equal the number of decoded slots."
          (capture-p *datum-origin-capture*)
          (demand *select-toast-demand*)
          (slice-plan *select-toast-slice-plan*)
-         (octet-slots (when (eq table (car slice-plan))
-                        (select-toast-inline-octet-slots slice-plan)))
+         (count-plan (and (eq table (car slice-plan)) slice-plan))
+         (octet-slots (and count-plan (select-toast-inline-count-slots :octets count-plan)))
+         (character-slots (and count-plan (not capture-p) (select-toast-inline-count-slots :characters count-plan)))
          (columns (and table (pg-class-columns table)))
-         (key-slot (when (and key-slot (< key-slot (length columns))
-                              (member (pg-column-type (aref columns key-slot))
-                                      '(:int2 :int4 :int8)))
-                     key-slot))
+         (key-slot (and (scan-integer-column-p columns key-slot) key-slot))
          (values-mode (unless (or capture-p slice-plan)
                         (select-scan-values-mode table columns demand filter-slot count-only-p
                                                  (and accept-value (or span-compare toast-count-p pattern-slot))
@@ -1368,7 +1369,7 @@ requires the physical column count to equal the number of decoded slots."
                                 page columns snapshot values-mode fixed-layout filter-slot accept-value
                                 count-only-p page-predicate key-projection scratch
                                 materialize-filter-row pattern-slot octet-slots (wire-text-slots-for-scan node)
-                                (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key))))))
+                                (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))
      nil
      (lambda ()
        (setf rows nil page-reader nil scan-page nil terminal-status-cache nil)

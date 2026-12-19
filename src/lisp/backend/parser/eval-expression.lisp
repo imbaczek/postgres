@@ -667,20 +667,21 @@ truncate and interpret the result at TYPE's signed width."
 (defun native-length-input (expression)
   "Return the inline length mode and operand of an exact native binding."
   (let* ((name (second expression))
-         (octets-p (string= name "octet_length")))
-    (when (or octets-p (string= name "length"))
+         (octets-p (string= name "octet_length"))
+         (length-p (string= name "length")))
+    (when (or octets-p length-p (string= name "char_length") (string= name "character_length"))
       (let ((signature (getf (cdddr expression) :builtin-argument-types))
             (input (first (third expression))))
         (when (and (consp signature) (null (rest signature)))
           (case (first signature)
-            (:bytea (values :octets input))
-            (:text (if octets-p
-                       (values :octets (varchar-text-column-argument input signature))
-                       (values :characters input)))))))))
+            (:bytea (when (or octets-p length-p) (values :octets input)))
+            (:text (values (if octets-p :octets :characters)
+                           (varchar-text-column-argument input signature)))))))))
 
 (defun native-length-inline-value (value mode)
   (cond ((eq value +null+) +null+)
         ((eq mode :octets) (sql-varlena-octet-length value))
+        ((heap-inline-character-count-p value) (heap-inline-character-count-size value))
         (t (length value))))
 (defun native-concat-length (left right mode type)
   "Measure two non-NULL concatenation operands using the native result limits."

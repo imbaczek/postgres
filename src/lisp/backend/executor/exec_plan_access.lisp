@@ -230,23 +230,22 @@ projection or filter forms fall back to ordinary full materialization."
                   demand)
               slice-plan))))
 
-(defun select-toast-inline-octet-slots (slice-plan)
-  "Return zero-based slots whose only uses are native octet counts of the raw column.
-The slice proof excluded ordinary uses. A substring or character count
-for the same slot still requires a decoded inline value."
-  (let ((octets nil)
-        (decode nil))
+(defun select-toast-inline-count-slots (mode slice-plan)
+  "Return zero-based slots used only by direct counts of the requested kind.
+The slice proof already excluded full-value uses. Character counts need an
+exact native binding because only that evaluator accepts their private value."
+  (let ((counts nil) (decode nil))
     (dolist (slice (cdr slice-plan))
-      (let ((expression (car slice))
-            (input (first (third (car slice))))
-            (slot (1- (cdr slice))))
-        (if (and (eq (toast-length-mode expression) :octets)
-                 (eq (first (varchar-text-column-argument
-                             input (getf (cdddr expression) :builtin-argument-types)))
-                     :col))
-            (pushnew slot octets)
+      (let* ((expression (car slice))
+             (slot (1- (cdr slice)))
+             (argument (ecase mode
+                         (:octets (varchar-text-column-argument
+                                   (first (third expression)) (getf (cdddr expression) :builtin-argument-types)))
+                         (:characters (nth-value 1 (native-length-input expression))))))
+        (if (and (eq (toast-length-mode expression) mode) (eq (first argument) :col))
+            (pushnew slot counts)
             (pushnew slot decode))))
-    (set-difference octets decode)))
+    (set-difference counts decode)))
 
 (defun physical-plan-node-children (node)
   (let ((children nil))
