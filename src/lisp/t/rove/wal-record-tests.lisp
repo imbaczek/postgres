@@ -1151,6 +1151,22 @@
                    (rove:ok (= (read-sequence actual stream) length))
                    (rove:ok (equalp actual expected)))))))
 
+(rove:deftest wal-control-byte-boundaries
+    (let* ((maximum #xffffffffffffffff)
+           (metadata (list :system-id maximum :db-state 6 :state-time (- (ash 1 63))
+                           :checkpoint-clog-bytes 0 :page-checksum-version 1))
+           (prefix "PGWAL6 0 18446744073709551615 4294967295 1 timeline - 18446744073709551615 6 -9223372036854775808 X0 C1")
+           (expected (format nil "~a ~8,'0X~%" prefix (wal-crc32 (string->bytes prefix)))))
+      (rove:ok (equal expected (bytes->string
+                                (wal-encode-control-image 0 maximum nil :metadata metadata
+                                                                        :timeline #xffffffff))))
+      (dolist (extra '((:state-time 0) (:unknown 1) (:resource-parameters nil)
+                       (:resource-lsn 1) (:resource-timeline 1) (:logical-slot-evidence-digest 0)))
+        (rove:ok (not (wal-control-metadata-valid-p (append metadata extra))))))
+  (let ((resources '(:resource-parameters (100 8 10 0 64) :resource-lsn 1 :resource-timeline 1)))
+    (rove:ok (wal-control-resource-fields-valid-p resources))
+    (rove:ok (not (wal-control-resource-fields-valid-p (append resources '(:resource-lsn 1)))))))
+
 (rove:deftest test-qualified-page-checksum-control-format
     (let* ((legacy (make-wal-control-metadata 811 +db-shutdowned+ 22))
            (qualified (append legacy (list :page-checksum-version 1)))

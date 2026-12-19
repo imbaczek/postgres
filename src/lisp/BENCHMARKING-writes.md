@@ -2,6 +2,42 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 WAL control image
+
+On top of `01dfda2218f`, the control encoder uses the existing decimal
+byte writer and computes CRC32C over the output prefix in place. Metadata
+checks walk the property list directly. Atomic replacement, sync and
+publication order are unchanged. All 480 comparisons against the parent
+encoder matched byte for byte and decoded successfully. They cover
+checkpoint copies, combinations of optional fields and integer boundaries.
+
+The same server alternated new, parent, parent, new on 2,048-row tables.
+Changes below are medians of paired differences relative to the parent.
+The short trial preceded the explicit count check for duplicate resource
+fields. The longer trial used the final validator. Every long pair saved
+allocation, and seven of ten pairs per mode used less CPU.
+
+| Clients | Transactions | Pairs | CPU | Allocated bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 192 | 12 | −0.27% | −7.42% |
+| 4 | 192 | 12 | +0.26% | −7.44% |
+| 1 | 768 | 10 | −2.02% | −6.35% |
+| 4 | 768 | 10 | −1.66% | −7.35% |
+
+Fresh C comparisons passed 6/9 CPU and 9/9 RSS growth checks at 3×.
+UPDATE and DELETE passed all three each, with median CPU ratios of
+2.83× and 2.30×. Serial mixed CPU still missed at 3.61×, 4.00× and
+3.93×. Peak RSS was 160,348 KiB for Lisp and 19,536 KiB for C. The
+largest paired growth ratio above ready was 0.38×. These supplemental
+measurements leave Suite v1 unchanged. See `pg-ha-artifacts/pg-control-image.T1CQfo`.
+
+A separate statement-local transaction status cache trial recorded one
+read per terminal XID on the indexed UPDATE trace, down from five or
+seven in `pg-ha-artifacts/pg-command-cpu.IdMxv0/hxcount.log`. Over
+768 transactions, serial CPU fell 0.91% and four-client CPU rose 1.03%.
+Allocation was flat. The trial remains outside the tree in
+`pg-ha-artifacts/pg-dml-visibility.7TuQCM`.
+
 ## P01 synchronous WAL admission
 
 On `ab480eaee4c`, six serial batches of 192 transactions on fresh

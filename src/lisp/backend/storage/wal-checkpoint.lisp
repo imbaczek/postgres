@@ -327,19 +327,17 @@ Nonzero END requires its matching snapshot because checkpoint records vary in si
 (defun wal-control-resource-parameters (metadata)
   "Reconstruct a checked read-only tuple from the canonical five-integer list.
 An absent key means unknown; a present NIL is malformed."
-  (let ((keys (loop for (key value) on metadata by #'cddr collect key)))
-    (when (member :resource-parameters keys)
-      (resource-parameters-from-values (getf metadata :resource-parameters)))))
+  (multiple-value-bind (key values) (get-properties metadata '(:resource-parameters))
+    (when key (resource-parameters-from-values values))))
 
 (defun wal-control-resource-fields-valid-p (metadata)
   "Require either no resource fields or a valid tuple and both coordinates."
-  (let* ((keys (loop for (key value) on metadata by #'cddr collect key))
-         (present (intersection keys '(:resource-parameters :resource-lsn :resource-timeline))))
-    (or (null present)
-        (and (= 3 (length present))
-             (handler-case-noninterrupt (wal-control-resource-parameters metadata) (condition nil))
-             (typep (getf metadata :resource-lsn) '(integer 1 18446744073709551615))
-             (typep (getf metadata :resource-timeline) '(integer 1 4294967295))))))
+  (case (loop for (key) on metadata by #'cddr
+              count (member key '(:resource-parameters :resource-lsn :resource-timeline)))
+    (0 t)
+    (3 (and (handler-case-noninterrupt (wal-control-resource-parameters metadata) (condition nil))
+            (typep (getf metadata :resource-lsn) '(integer 1 18446744073709551615))
+            (typep (getf metadata :resource-timeline) '(integer 1 4294967295))))))
 
 (defun wal-control-resource-position-valid-p (metadata durable timeline)
   "Check numeric bounds against durable LSN and insertion timeline only.
@@ -386,23 +384,19 @@ five integers as a list so EQUAL compares metadata without case-folding strings.
       metadata)))
 
 (defun wal-control-metadata-valid-p (metadata)
+  "Check required fields and reject duplicate or unknown keys without copying the plist."
   (and (listp metadata) (member (length metadata) '(6 8 10 12 14 16 18 20))
-       (let ((keys (loop for (key value) on metadata by #'cddr collect key)))
-         (and (= (/ (length metadata) 2) (length (remove-duplicates keys)))
-              (null (set-difference '(:system-id :db-state :state-time) keys))
-              (null (set-difference keys '(:system-id :db-state :state-time :retained-reference
-                                           :resource-parameters :resource-lsn :resource-timeline
-                                           :page-checksum-version :logical-slot-evidence-digest
-                                           :checkpoint-clog-bytes)))
-              (or (not (member :checkpoint-clog-bytes keys))
-                  (typep (getf metadata :checkpoint-clog-bytes) '(integer 0 1073741824)))
-              (or (not (member :page-checksum-version keys))
-                  (eql 1 (getf metadata :page-checksum-version)))
-              (or (not (member :logical-slot-evidence-digest keys))
-                  (and (member :retained-reference keys)
-                       (typep (getf metadata :logical-slot-evidence-digest) '(unsigned-byte 64))))
-              (or (not (member :retained-reference keys))
-                  (wal-retained-reference-valid-p (getf metadata :retained-reference)))))
+       (loop for (key value . rest) on metadata by #'cddr
+             always (and (not (loop for (other) on rest by #'cddr thereis (eq key other)))
+                         (case key
+                           ((:system-id :db-state :state-time
+                                        :resource-parameters :resource-lsn :resource-timeline) t)
+                           (:checkpoint-clog-bytes (typep value '(integer 0 1073741824)))
+                           (:page-checksum-version (eql value 1))
+                           (:logical-slot-evidence-digest
+                            (and (getf metadata :retained-reference)
+                                 (typep value '(unsigned-byte 64))))
+                           (:retained-reference (wal-retained-reference-valid-p value)))))
        (typep (getf metadata :system-id) '(unsigned-byte 64))
        (typep (getf metadata :db-state) '(integer 0 6))
        (typep (getf metadata :state-time) '(signed-byte 64))
@@ -446,6 +440,30 @@ Return the copied metadata and whether any field was removed."
       (and snapshot (= checkpoint (getf snapshot :end))
            (= timeline (getf snapshot :timeline)))))
 
+(defun wal-control-field-bytes (fields)
+  "Pack PGWAL6 and its nonempty ASCII fields and checksum into one buffer.
+FORMAT builds intermediate strings and requires encoding the prefix twice."
+  (let* ((size (1- (loop for field in fields
+                         sum (1+ (if (integerp field) (wire-integer-size field) (length field))))))
+         (bytes (make-array (+ size 10) :element-type '(unsigned-byte 8)))
+         (offset 0))
+    (dolist (field fields)
+      (unless (zerop offset)
+        (setf (aref bytes offset) (char-code #\Space))
+        (incf offset))
+      (if (integerp field)
+          (store-wire-integer field bytes (incf offset (wire-integer-size field)))
+          (loop for char across field
+                do (setf (aref bytes offset) (char-code char))
+                   (incf offset))))
+    (let ((crc (wal-crc32 bytes 0 size)))
+      (setf (aref bytes size) (char-code #\Space))
+      (loop for shift from 28 downto 0 by 4
+            do (setf (aref bytes (incf offset))
+                     (char-code (digit-char (ldb (byte 4 shift) crc) 16))))
+      (setf (aref bytes (1+ offset)) (char-code #\Newline)))
+    bytes))
+
 (defun wal-encode-control-image (checkpoint durable snapshot
                                  &key (timeline 1) (namespace :timeline) metadata
                                    (checkpoint-timeline (if snapshot (getf snapshot :timeline) 1)))
@@ -469,35 +487,23 @@ all fields before the CRC itself."
                (or (null snapshot) (wal-checkpoint-snapshot-valid-p snapshot))
                (wal-control-checkpoint-copy-matches-p checkpoint checkpoint-timeline snapshot))
     (error "invalid WAL control checkpoint copy"))
-  (let* ((prefix (format nil "PGWAL6 ~d ~d ~d ~d timeline ~a" checkpoint durable timeline
-                         checkpoint-timeline
-                         (if snapshot (wal-checkpoint-snapshot-hex snapshot) "-")))
-         (prefix (if metadata
-                     (format nil "~a ~d ~d ~d" prefix (getf metadata :system-id)
-                             (getf metadata :db-state) (getf metadata :state-time))
-                     prefix))
-         (reference (getf metadata :retained-reference))
-         (prefix (if reference
-                     (format nil "~a~{ ~d~}" prefix
-                             (mapcar (lambda (key) (getf reference key))
-                                     *wal-retained-reference-keys*))
-                     prefix))
-         (parameters (wal-control-resource-parameters metadata))
-         (prefix (if parameters
-                     (format nil "~a R ~a ~d ~d" prefix (wal-resource-parameters-hex parameters)
-                             (getf metadata :resource-lsn) (getf metadata :resource-timeline))
-                     prefix))
-         (prefix (if (getf metadata :logical-slot-evidence-digest)
-                     (format nil "~a L ~d" prefix (getf metadata :logical-slot-evidence-digest))
-                     prefix))
-         (prefix (if (getf metadata :checkpoint-clog-bytes)
-                     (format nil "~a X~d" prefix (getf metadata :checkpoint-clog-bytes))
-                     prefix))
-         (prefix (if (getf metadata :page-checksum-version)
-                     (format nil "~a C1" prefix)
-                     prefix))
-         (crc (wal-crc32 (string->bytes prefix))))
-    (string->bytes (format nil "~a ~8,'0X~%" prefix crc))))
+  (let ((reference (getf metadata :retained-reference))
+        (parameters (wal-control-resource-parameters metadata))
+        (digest (getf metadata :logical-slot-evidence-digest))
+        (extent (getf metadata :checkpoint-clog-bytes)))
+    (wal-control-field-bytes
+     (nconc (list "PGWAL6" checkpoint durable timeline checkpoint-timeline "timeline"
+                  (if snapshot (wal-checkpoint-snapshot-hex snapshot) "-"))
+            (when metadata
+              (list (getf metadata :system-id) (getf metadata :db-state) (getf metadata :state-time)))
+            (when reference
+              (mapcar (lambda (key) (getf reference key)) *wal-retained-reference-keys*))
+            (when parameters
+              (list "R" (wal-resource-parameters-hex parameters)
+                    (getf metadata :resource-lsn) (getf metadata :resource-timeline)))
+            (when digest (list "L" digest))
+            (when extent (list (format nil "X~d" extent)))
+            (when (getf metadata :page-checksum-version) (list "C1"))))))
 
 (defun wal-decode-control-line (line)
   "Decode a CRC-bound control image, including the optional native C1 mode.
