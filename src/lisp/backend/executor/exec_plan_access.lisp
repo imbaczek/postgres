@@ -254,7 +254,17 @@ exact native binding because only that evaluator accepts their private value."
 
 (defun reconcile-query-plan-access-paths (plan registered-relations)
   "Keep the physical tree in sync with admitted access paths and ordering guarantees."
-  (labels ((downgrade-scan (node)
+  (labels ((wrap-node (node kind expression)
+             ;; Parents hold NODE by identity. Move the original operator and
+             ;; its counters together so EXPLAIN can instrument both nodes.
+             (let* ((child (copy-list node))
+                    (map (query-plan-metadata plan))
+                    (metadata (gethash node map)))
+               (when metadata
+                 (setf (gethash child map) metadata
+                       (gethash node map) (make-plan-node-metadata)))
+               (setf (first node) kind (rest node) (list expression child))))
+           (downgrade-scan (node parent)
              (let ((relation (physical-scan-relation node registered-relations)))
                (unless (matching-physical-index-path node relation)
                  (setf (first node) :seq-scan
@@ -262,21 +272,27 @@ exact native binding because only that evaluator accepts their private value."
                  (let ((metadata (gethash node (query-plan-metadata plan))))
                    (when metadata
                      (setf (plan-node-metadata-selection-rule metadata) :sequential-fallback)))
+                 (let ((where (getf relation :fallback-where)))
+                   (when where
+                     ;; BUILD-SELECT-PLAN-TREE puts residual WHERE directly
+                     ;; above the single scan. Replace it to avoid a second check.
+                     (if (eq (first parent) :filter)
+                         (setf (second parent) where)
+                         (wrap-node node :filter where))))
                  (or (getf relation :fallback-order) t))))
-           (visit (node)
+           (visit (node &optional parent)
              (when (consp node)
                (if (eq (first node) :index-scan)
-                   (downgrade-scan node)
+                   (downgrade-scan node parent)
                    (let ((fallback nil))
                      (dolist (child (physical-plan-node-children node))
-                       (let ((result (visit child)))
+                       (let ((result (visit child node)))
                          (when result (setf fallback result))))
                      ;; Sort keys can reference projected slots. Restore the sort
                      ;; at this scan's projection, including in rebased subplans.
                      (when (and (consp fallback) (eq (first node) :project))
-                       (let ((projection (copy-list node)))
-                         (setf (first node) :sort (rest node) (list fallback projection))
-                         (return-from visit nil)))
+                       (wrap-node node :sort fallback)
+                       (return-from visit nil))
                      (when (and fallback (eq (first node) :limit) (fourth node))
                        ;; This LIMIT was built without a Sort because its input
                        ;; was ordered by the index. Restore top-N after DDL.

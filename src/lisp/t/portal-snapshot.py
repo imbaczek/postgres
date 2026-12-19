@@ -514,6 +514,46 @@ def check_simple_scan(server, reader, writer):
         writer.query("DROP TABLE literal_probe")
 
 
+def check_partial_scan_fallback(server, reader, writer):
+    """Reject the chosen partial index at admission, after predicate pruning."""
+    writer.query("CREATE TABLE partial_probe(id int, flag int)")
+    writer.query("CREATE FUNCTION keep_probe(v int) RETURNS bool LANGUAGE SQL IMMUTABLE RETURN v = 0")
+    writer.query("INSERT INTO partial_probe VALUES " +
+                 ",".join(f"({i},{i % 10})" for i in range(1000)))
+    writer.query("CREATE INDEX partial_probe_ix ON partial_probe(id) WHERE keep_probe(flag)")
+    # This index proves the entire WHERE clause of the count query.
+    writer.query("CREATE FUNCTION probe_key(v int) RETURNS int LANGUAGE SQL IMMUTABLE RETURN v + 1")
+    writer.query("CREATE INDEX partial_key_ix ON partial_probe(probe_key(flag)) WHERE probe_key(flag) = 1")
+    writer.query("ANALYZE partial_probe")
+    base = "SELECT id FROM partial_probe WHERE keep_probe(flag)"
+    ordered = base + " AND id >= 950 ORDER BY id DESC"
+    expected = [[str(i)] for i in range(990, 949, -10)]
+    cases = [(ordered, expected), (ordered + " LIMIT 3", expected[:3]),
+             ("SELECT * FROM (" + ordered + ") p", expected),
+             ("SELECT count(*) FROM partial_probe WHERE probe_key(flag) = 1", [["100"]])]
+    for sql, rows in cases:
+        assert reader.query(sql) == rows
+    server.control("""
+        (defparameter *probe-check* #'revalidate-select-relation)
+        (defparameter *probe-rejections* 0)
+        (setf (symbol-function 'revalidate-select-relation)
+              (lambda (spec toast nodes)
+                (and (funcall *probe-check* spec toast nodes)
+                     (if (select-reader-index spec) (progn (incf *probe-rejections*) nil) t))))""")
+    try:
+        for count, (sql, rows) in enumerate(cases, 1):
+            assert reader.query(sql) == rows, sql
+            server.control(f"(assert (= *probe-rejections* {count}))")
+    finally:
+        server.control("""
+            (setf (symbol-function 'revalidate-select-relation) *probe-check*)
+            (makunbound '*probe-check*)
+            (makunbound '*probe-rejections*)""")
+        writer.query("DROP TABLE partial_probe")
+        writer.query("DROP FUNCTION keep_probe(int)")
+        writer.query("DROP FUNCTION probe_key(int)")
+
+
 def check_parameter_plan(server, reader, writer):
     """Live portals share a plan but retain independent snapshots, parameters and formats."""
     writer.query("CREATE TABLE probe_rows(k bigint, v integer)")
@@ -755,6 +795,7 @@ def run():
         [[runtime]] = writer.query("SELECT pg_catalog.pg_lisp_runtime()")
         assert runtime.startswith("SBCL "), runtime
         check_simple_scan(server, reader, writer)
+        check_partial_scan_fallback(server, reader, writer)
         check_parameter_plan(server, reader, writer)
         check_toast_parameter_plan(server, reader, writer)
         check_filtered_parameter_plan(server, reader, writer)

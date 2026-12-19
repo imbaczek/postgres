@@ -142,9 +142,9 @@ paired checks for workloads outside the scored groups.
   server CPU on both engines. Separate allocation collection from CPU
   runs in supplemental diagnostics. Changing bounds still cost about
   30 µs more than repeated bounds on Lisp.
-  Check stale partial indexes separately. If planning removes an exact
-  routine predicate, verify that a sequential fallback still applies
-  the full WHERE condition. Ordered literal reuse excludes partial indexes.
+  [Partial index fallback](t/portal-snapshot.py) restores the original
+  WHERE when admission rejects an index that proved a routine predicate.
+  Ordered literal reuse still excludes partial indexes.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

@@ -387,6 +387,12 @@ use the full union planner to combine the arms."
                           (setf (getf copy :path) path
                                 (getf copy :environment-width)
                                 (select-scope-width (getf prepared :scope)))
+                          ;; A partial index can prove part or all of WHERE. A
+                          ;; sequential replacement must check the original terms.
+                          (when (and (null (rest selected-paths))
+                                     (select-scan-path-index path)
+                                     (pg-index-predicate (select-scan-path-index path)))
+                            (setf (getf copy :fallback-where) (getf prepared :where)))
                           ;; A bounded scan carries its fallback order on the LIMIT.
                           ;; Keep the unbounded order with the relation so it survives
                           ;; rebasing a child plan into its parent's registration.
