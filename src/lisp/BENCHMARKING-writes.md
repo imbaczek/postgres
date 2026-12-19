@@ -2,6 +2,56 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 session DML scratch
+
+The mixed serial allocation profile at `bfdff102cf6` included
+`heapam-set-ctid-unlocked` in 3,285 of 15,700 samples. A traced
+UPDATE moved the row between heap pages, ruling out PostgreSQL's
+same-page [heap-only update](../backend/access/heap/heapam.c).
+An in-memory trial routing singleton updates through the bulk publisher
+increased allocation by 8.5% serially and 18.7% concurrently. It also
+cost 1.4% and 3.8% CPU, so the scalar update path stays in place.
+
+The [frontend loop](backend/tcop/postgres.lisp) now owns a small
+[DML workspace](backend/access/transam/xact-relation-locks.lisp).
+It can keep two unborrowed, retired 8 KiB pages and two empty WAL batch
+maps of at most 64 slots each. Read-only sessions allocate the holder
+and empty containers. Pages enter on retirement, including during abort.
+Maps return only after successful cleanup.
+INSERT, UPDATE, MERGE and COPY FROM bind the workspace to WAL
+recycling. Nested overrides win. Plain DELETE serves as a control.
+The maintenance journal remains local to each statement.
+
+On CPU 9 five rounds switched functions in one server in new, parent,
+parent, new order. Each batch loaded a fresh 2,048-row table and timed
+768 transactions. CPU includes GC and all workers. Percent changes are
+medians of individual paired changes. All 20 pairs allocated less.
+
+| Clients | CPU ms before → after | CPU change | Faster pairs | Allocated MB before → after | Allocation change |
+|---|---:|---:|---:|---:|---:|
+| 1 | 368.09 → 372.92 | +0.47% | 4/10 | 37.15 → 30.00 | −19.22% |
+| 4 | 298.05 → 290.69 | −2.50% | 6/10 | 37.26 → 30.70 | −17.89% |
+
+Short holdouts showed a 10.78% CPU increase on indexed INSERT. GC ran
+in six new batches and zero parent batches. Longer comparisons summed
+eight fresh tables per batch, excluding setup. All eight indexed INSERT
+pairs saw GC on both sides. Indexed INSERT changed +0.38% CPU with 4/8
+wins, heap INSERT +2.89% with 3/8, UPDATE −1.56% with 6/8 and DELETE
++1.57% with 2/8. The shorter heap INSERT comparison measured −0.36%.
+The repeatable gain is lower allocation on mixed writes.
+
+Fresh C comparisons passed 6/9 CPU pairs at 3× and 9/9 RSS growth pairs at 2×.
+UPDATE measured 2.47× median and 3.21× worst, DELETE 2.35× and 2.55×.
+Serial mixed measured 2.99×, 3.93× and 4.21×. Before the final slot
+rename and read-only declarations it measured 3.12×, 3.16× and 3.48×.
+Maximum paired growth stayed below 0.18× with absolute peaks of
+159,272 KiB Lisp and 19,676 KiB C. Suite v1 is unchanged.
+
+The regression test models separate sessions, a borrowed predecessor,
+abandoned publication and later reuse. Its first fixture forced all
+pages to spill. The revised fixture admits four resident pages.
+Local archive `pg-ha-artifacts/pg-commit-io.lkxg2W`.
+
 ## P01 simple query response buffering
 
 The [C destination](../backend/tcop/dest.c) flushes at ReadyForQuery.

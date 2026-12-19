@@ -62,6 +62,9 @@ paired checks for workloads outside the scored groups.
   [Shared integer transitions](BENCHMARKING-diagnostics.md#p02-shared-integer-transitions)
   reduced instrumented scan CPU by 4–7%. Counter mode still missed
   all three pairs at 3.06× median. The other 12 scan pairs passed.
+  [Session DML scratch](BENCHMARKING-writes.md#p01-session-dml-scratch)
+  reduced mixed allocation by 18–19% across 20 pairs. Serial CPU
+  was flat against the parent and still missed two of three C pairs.
   Prioritize mixed transaction CPU, P02 scan counter accounting,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate

@@ -316,7 +316,7 @@ logical catalog horizons covered by replay."
 (defvar *wal-page-batch* nil)
 (defvar *wal-page-batch-xids* nil)
 (defvar *wal-page-batch-scratch* nil
-  "Optional statement-owned (pages . contributors) cons for reusing empty batch maps.")
+  "Optional (pages . contributors) cons bound for a statement to reuse empty batch maps.")
 (defvar *wal-row-page-write-p* nil
   "True only while executing certified SQL row writes.")
 

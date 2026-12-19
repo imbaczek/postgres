@@ -195,6 +195,50 @@
          (rove:ok (null (wal-take-recycled-dirty-page)))
          (rove:ok (eq third (wal-dirty-reference-page (gethash key *wal-page-cache*))))))))
 
+(rove:deftest session-dml-scratch-reuses-only-retired-pages-and-empty-maps
+    (call-with-page-publication-test
+     (lambda ()
+       (let* ((*session-dml-scratch* (make-dml-scratch))
+              (*wal-dirty-page-recycle-pool* nil)
+              (*wal-page-batch-scratch* nil)
+              (*buf-borrowed-pages* (make-hash-table :test #'eq))
+              (old (page-init (make-page)))
+              (held (page-init (make-page)))
+              (latest (page-init (make-page)))
+              (maps (dml-scratch-batch-maps *session-dml-scratch*)))
+         (setf (aref held 100) 11 (aref latest 100) 22)
+         (wal-buffer-write 7310 0 old :main :recycle)
+         (call-with-maintenance-statement
+          (lambda ()
+            (with-wal-page-batch (wal-buffer-write 7310 0 held :main :recycle))))
+         (rove:ok (zerop (hash-table-count (car maps))))
+         (rove:ok (zerop (hash-table-count (cdr maps))))
+         (with-buf-read-page (borrowed 7310 0)
+           (rove:ok (eq held borrowed))
+           (let ((*session-dml-scratch* (make-dml-scratch)))
+             (call-with-maintenance-statement
+              (lambda ()
+                (rove:ok (null (wal-take-recycled-dirty-page)))
+                (rove:ok (null (car *wal-page-batch-scratch*))))))
+           (call-with-maintenance-statement
+            (lambda ()
+              (rove:ok (eq old (wal-take-recycled-dirty-page)))
+              (with-wal-page-batch (wal-buffer-write 7310 0 latest :main :recycle))))
+           (rove:ok (eq :abandoned
+                        (catch 'stop
+                          (call-with-maintenance-statement
+                           (lambda ()
+                             (rove:ok (null (wal-take-recycled-dirty-page)))
+                             (with-wal-page-batch
+                               (wal-buffer-write 7310 0 (page-init (make-page)) :main :recycle)
+                               (throw 'stop :abandoned)))))))
+           (rove:ok (and (null (car maps)) (null (cdr maps))))
+           (call-with-maintenance-statement
+            (lambda ()
+              (rove:ok (= 22 (aref (wal-buffer-read 7310 0) 100)))
+              (rove:ok (= 11 (aref borrowed 100))))))))
+     :resident-limit 4))
+
 (rove:deftest heap-header-edits-recycle-retired-pages
     (call-with-page-publication-test
      (lambda ()

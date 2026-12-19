@@ -491,15 +491,22 @@ prefer WITH-RELATION-MAINTENANCE-LOCKS."
           (incf (third entry) count)
           (push (list node replacement count) (rest *maintenance-statement-writes*))))))
 
+(defstruct dml-scratch
+  "Private to one frontend loop. Only retired, unborrowed pages and cleared
+batch maps survive statement cleanup. The write journal is statement-local."
+  (pages (make-array 2 :fill-pointer 0 :initial-element nil) :read-only t)
+  (batch-maps (cons nil nil) :read-only t))
+
+(defvar *session-dml-scratch* nil)
+
 (defun call-with-maintenance-statement (function)
   "Journal partial heap writes on unwind before the transaction or savepoint aborts."
-  ;; Successive heap and index writes can reuse empty batch maps and
-  ;; retired pages. WAL excludes pages still borrowed by a reader.
-  (let ((*wal-dirty-page-recycle-pool*
-          (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
-        (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
-        (*maintenance-statement-writes* (list t))
-        (completed-p nil))
+  (let* ((scratch (or *session-dml-scratch* (make-dml-scratch)))
+         (*wal-dirty-page-recycle-pool*
+           (or *wal-dirty-page-recycle-pool* (dml-scratch-pages scratch)))
+         (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (dml-scratch-batch-maps scratch)))
+         (*maintenance-statement-writes* (list t))
+         (completed-p nil))
     (unwind-protect
          (multiple-value-prog1 (funcall function) (setf completed-p t))
       (when (and (not completed-p) *backend* (backend-xid *backend*))
