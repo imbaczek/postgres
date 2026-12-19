@@ -9,16 +9,18 @@
     (ereport "42P02" "there is no parameter $~a" index))
   (aref vector (1- index)))
 
+(defun sql-integer-literal-type (value)
+  "Classify an unquoted integer for analysis and subsequent literal binding."
+  (cond ((<= +int4-min+ value +int4-max+) :int4)
+        ((<= +int8-min+ value +int8-max+) :int8)
+        (t :numeric)))
+
 (defun analyze-constant-expression (expr)
   (let ((v (second expr)))
     (cond
       ((eq v +null+) (list :const v :type :text :typmod -1))
       ((integerp v)
-       (list :const v
-             :type (cond ((<= +int4-min+ v +int4-max+) :int4)
-                         ((<= +int8-min+ v +int8-max+) :int8)
-                         (t :numeric))
-             :typmod -1))
+       (list :const v :type (sql-integer-literal-type v) :typmod -1))
       ((stringp v) (list :const v :type :text :typmod -1))
       (t (list :const v :type :text :typmod -1)))))
 

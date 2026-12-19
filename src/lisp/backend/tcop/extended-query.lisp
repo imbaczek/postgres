@@ -319,7 +319,7 @@ The state survives transaction boundaries until terminal backend cleanup."
   "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
-  generation index plan columns (planner #'plan-prepared-select) expression-template)
+  generation index plan columns (planner #'plan-prepared-select) literal-template)
 
 (defun simple-expression-probe (raw qual)
   "Recognize a native unary integer key compared with a literal, optionally
@@ -419,41 +419,47 @@ analyzed predicate, ordering and limit, including every literal value."
                          (not (index-has-expressions-p index))
                          (null (rest (pg-index-columns index)))
                          (eql (first (pg-index-columns index)) (second column)))
-                (values index argument (second argument) (list* :parameter 1 (cddr argument)))))))))))
+                (values index argument (second argument) (list* :parameter 1 (cddr argument)) (fourth raw))))))))))
 
-(defun bind-expression-scan-template (ast literal parameter table)
-  "Match the complete parsed query except for the one proven integer input.
-Only int4 literals can vary. Preserve the cast syntax, filter constants,
-projection and function name, and check both widths before skipping analysis.
-The table is reopened under the catalog lock before admitting the plan."
+(defun bind-literal-scan-template (ast literal parameter table)
+  "Match the complete parsed query except for the one proven key literal.
+Use the normal comparison input conversion for a quoted key, without
+applying the column length limit. A numeric input must retain its parsed
+width and fit any explicit cast and the key. Reopen the source before
+converting so name resolution errors retain precedence."
   (let* ((cast-p (eq (first literal) :cast))
          (source (if cast-p (second literal) literal))
+         (input (second source))
          (type (expr-type parameter))
          (cast-type (if cast-p (third literal) type))
+         (quoted (stringp input))
+         (input-type (and (integerp input) (sql-integer-literal-type input)))
          (path (effective-sql-search-path))
          (columns (pg-class-columns table)))
-    (when (and (typep (second source) '(signed-byte 32))
-               (member cast-type '(:int2 :int4 :int8)))
+    (when (if quoted (not cast-p)
+              (and (member input-type '(:int4 :int8)) (member cast-type '(:int2 :int4 :int8))))
       (lambda (current)
         (let ((value nil))
           (labels ((match (old new)
                      (cond ((eq old source)
                             ;; Reject a shared literal node on its second occurrence.
                             (when (and (null value) (consp new) (eq (first new) :const)
-                                       (equal (cddr old) (cddr new))
-                                       (typep (second new) '(signed-byte 32)))
+                                       (equal (cddr old) (cddr new)))
                               (setf value (second new))))
                            ((consp old)
                             (and (consp new) (match (car old) (car new)) (match (cdr old) (cdr new))))
                            (t (equal old new)))))
             (when (and (match ast current) value
-                       (index-key-value-fits-p value :int4 cast-type)
-                       (index-key-value-fits-p value cast-type type)
+                       (if quoted (stringp value)
+                           (and (integerp value)
+                                (eq input-type (sql-integer-literal-type value))
+                                (index-key-value-fits-p value input-type cast-type)
+                                (index-key-value-fits-p value cast-type type)))
                        (equal path (effective-sql-search-path))
                        (with-write-lock
                          (and (eq table (select-table-or-error (getf current :from)))
                               (eq columns (pg-class-columns table)))))
-              (values value parameter))))))))
+              (values (if quoted (cast-sql-text-literal value type -1) value) parameter))))))))
 
 (defun simple-scan-plan-current-p (cached generation)
   "Check the planner and catalog again after opening the relation."
@@ -504,10 +510,10 @@ until admission succeeds."
               (when index
                 (make-simple-scan-plan :generation generation :index index
                                        :plan plan :columns columns
-                                       :expression-template
+                                       :literal-template
                                        (when literal
-                                         (bind-expression-scan-template ast literal parameter
-                                                                        (getf prepared :table)))))))))
+                                         (bind-literal-scan-template ast literal parameter
+                                                                     (getf prepared :table)))))))))
 
 (defun prepare-observed-select-result (ast execution cache generation)
   "Fingerprint the analyzed query before planning can rewrite it."
@@ -517,7 +523,7 @@ until admission succeeds."
                             (not *prepared-routine-bindings*)
                             (not (backend-catalog-transaction *backend*))))
              (cached (and eligible (car cache)))
-             (template (and cached (simple-scan-plan-expression-template cached))))
+             (template (and cached (simple-scan-plan-literal-template cached))))
         (when (and template (cdr cache) (simple-scan-plan-current-p cached generation))
           (multiple-value-bind (value parameter) (funcall template ast)
             (when (and value (eql generation *catalog-durable-generation*))

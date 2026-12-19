@@ -303,6 +303,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   median. The [command breakdown](BENCHMARKING-diagnostics.md#p01-serial-transaction-breakdown)
   puts COMMIT at 5.64× C and the other commands below 3× on median.
   Whole batches reached 2.952× and 2.989× median in separate runs.
+  [Literal key analysis](BENCHMARKING-diagnostics.md#p01-and-p08-literal-key-analysis)
+  reduced point-read allocation by 40% and brought all three P01
+  point-read pairs below 2× CPU. All 30 P08 simple pairs met 3×.
+  Serial mixed remained at the boundary with a 3.001× CPU median.
   For more headroom, investigate WAL admission and publication together.
   Preserve crash recovery guarantees and retain the bulk UPDATE control.
   [Transaction WAL measurements](BENCHMARKING-diagnostics.md#wal-volume-and-transaction-compression)

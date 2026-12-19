@@ -431,6 +431,44 @@ def assert_scan_cached(server, name, cached):
         f"                (extended-portal-statement portal)))) {'t' if cached else 'nil'}))))")
 
 
+def check_literal_inputs(server, reader, writer):
+    """Reconvert quoted keys and preserve SQL errors on a warm index scan."""
+    for sql_type, first, second, invalid, code in (
+        ("smallint", "1", "-32768", "32768", "22003"),
+        ("bigint", "2147483648", "9223372036854775807", "9223372036854775808", "22003"),
+        ("uuid", "12345678-1234-1234-1234-123456789abc", "87654321-4321-4321-4321-123456789abc", "bad", "22P02"),
+        ("varchar(3)", "one", "é€😀", "one-more", None),
+        ("text", "one", "two", "", None),
+    ):
+        writer.query(f"CREATE TABLE input_probe(k {sql_type} PRIMARY KEY, v int)")
+        try:
+            # Give the planner enough rows to choose the index over a heap scan.
+            keys = (f"00000000-0000-0000-0000-{i:012d}" if sql_type == "uuid" else str(i)
+                    for i in range(100, 600))
+            writer.query("INSERT INTO input_probe VALUES " + ",".join(f"('{key}',0)" for key in keys))
+            writer.query(f"INSERT INTO input_probe VALUES ('{first}',1),('{second}',2)")
+            writer.query("ANALYZE input_probe")
+            query = "SELECT v FROM input_probe WHERE k = "
+            server.control("(setf *probe-template-hits* 0)")
+            assert reader.query(query + f"'{first}'") == [["1"]]
+            assert reader.query(query + f"'{second}'") == [["2"]]
+            server.control("(assert (= 1 *probe-template-hits*))")
+            if code:
+                assert reader.observe(query + f"'{invalid}'") == ("error", code)
+            else:
+                assert reader.query(query + f"'{invalid}'") == []
+            assert reader.query(query + "NULL") == []
+            if sql_type == "bigint":
+                query = "SELECT k FROM input_probe WHERE k = "
+                server.control("(setf *probe-template-hits* 0)")
+                assert reader.query(query + first) == [[first]]
+                assert reader.query(query + second) == [[second]]
+                server.control("(assert (= 1 *probe-template-hits*))")
+                assert reader.query(query + invalid) == []
+        finally:
+            writer.query("DROP TABLE input_probe")
+
+
 def check_simple_scan(server, reader, writer):
     """Reuse a plan across literals while resolving every value and admission anew."""
     writer.query("CREATE TABLE literal_probe(k int, v int)")
@@ -456,11 +494,14 @@ def check_simple_scan(server, reader, writer):
                 (push value *probe-keys*)
                 (funcall *probe-row* table index layout slot value)))""")
     try:
+        check_literal_inputs(server, reader, writer)
+        server.control("(setf *probe-plans* nil *probe-keys* nil *probe-template-hits* 0)")
         assert reader.query(query + "'1'") == [["12"]]
         assert reader.query(query + "'2'") == [["13"]]
         assert reader.query(query + "'700'") == []
         server.control("""
             (assert (= 3 (length *probe-plans*)))
+            (assert (= 2 *probe-template-hits*))
             (assert (equal *probe-keys* '(700 2)))
             (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
         assert reader.observe(query + "'2147483648'") == ("error", "22003")
@@ -480,7 +521,7 @@ def check_simple_scan(server, reader, writer):
                          ",".join(f"({i},{i + 11})" for i in range(start, start + 500)))
         writer.query("CREATE INDEX literal_abs ON literal_probe(abs(k)) WHERE v < 100")
         writer.query("ANALYZE literal_probe")
-        server.control("(setf *probe-plans* nil)")
+        server.control("(setf *probe-plans* nil *probe-template-hits* 0)")
         probe = "SELECT v FROM literal_probe WHERE abs(k) = {} AND v < {}"
         assert sorted(reader.query(probe.format(1, 100))) == [["90"], ["91"]]
         assert reader.query(probe.format(2, 100)) == [["13"]]

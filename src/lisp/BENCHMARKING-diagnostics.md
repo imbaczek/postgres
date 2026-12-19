@@ -92,6 +92,53 @@ on C. Sequential range reached 1.696× with a Lisp top-N sort. Absolute
 peaks were 166,108 KiB for Lisp and 29,896 KiB for C. The largest
 paired RSS growth ratio was 0.378×. Suite v1 was unchanged.
 
+## P01 and P08 literal key analysis
+
+The [simple scan cache](backend/tcop/extended-query.lisp) can also
+reuse analysis for a direct equality on a sole plain unique index.
+The [analyzer](backend/parser/analyze-query-expressions.lisp) and cache
+share the integer width rule. Quoted keys go through SQL input again
+with the comparison type and no column length limit. A longer varchar
+probe must miss rather than truncate to an existing key. [Wire tests](t/portal-snapshot.py)
+check reuse, overflow, invalid UUIDs, multibyte text, NULL and width
+changes. Restart the Lisp image for the renamed cache slot.
+
+On CPU 9 two ABBA blocks switched between the scan selector from
+`e182f2f9758` and the new selector on one server. Each arm changed
+the projection to evict the previous plan and warmed the measured
+query before 1,000 checked lookups in a 50,000-row table. Median
+paired changes over four pairs per cell follow. CPU fell in 47/48
+pairs and allocation fell in all 48.
+
+| Key | Hit CPU | Miss CPU | Hit allocation | Miss allocation |
+|---|---:|---:|---:|---:|
+| int4 | −19.63% | −20.55% | −44.03% | −44.44% |
+| int8 | −21.69% | −23.96% | −43.39% | −43.80% |
+| UUID | −18.86% | −21.40% | −43.01% | −43.25% |
+| text | −18.18% | −20.44% | −40.61% | −41.37% |
+| varchar(127) | −20.71% | −21.93% | −42.34% | −42.83% |
+| Multibyte varchar(127) | −16.27% | −18.66% | −37.33% | −37.60% |
+
+Separate P01 batches on fresh tables reduced point-read CPU by 12.81%
+and allocation by 40.32%. Mixed serial changed −3.16% and −7.63%,
+with three CPU wins in four pairs. The scan control changed −0.69%
+and −0.03%. Treat the mixed CPU difference as inconclusive.
+
+The five P08 simple jobs used the v1 commands with 3,000 reads and
+three samples per outcome. All ten literal plans used the primary
+index. All 30 pairs met 3× CPU, 28 met 2× and all 30 met 2× RSS
+growth. Absolute peaks reached 48,880 KiB on C and 328,472 KiB on
+Lisp, the latter with 316,680 KiB ready RSS. The comparisons spanned
+the extraction of the shared integer width helper. This targeted run
+does not update the frozen score.
+
+On the final code the three P01 point-read and three scan pairs all
+met 2× CPU with medians of 1.606× and 1.707×. Serial mixed passed
+one of three pairs at 3× (3.001× median, 3.282× worst). All nine RSS
+growth pairs passed 2×. Absolute peaks reached 19,540 KiB on C and
+160,748 KiB on Lisp. The local archive is
+`../pg-ha-artifacts/pg-key-analysis.glZdah`.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192
