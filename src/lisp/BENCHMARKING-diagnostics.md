@@ -1004,6 +1004,27 @@ Lisp heap pages were marked all-visible from seeding through all three
 plans. An extra VACUUM marked all 4,425. Neither the C comparison nor
 Suite v1 adds that maintenance step.
 
+### Visibility of the pages actually read
+
+Archive `../pg-ha-artifacts/pg-range-map.Bsispa` records a separate
+million-row replay at `a55b3c58f30`. In `jumap.log` the probe counts
+consumed TIDs by heap block and reads the visibility map after each
+query. The table had 1,991 of 4,425 pages marked all-visible, yet
+**none of the 31,650 candidates** across the 15 bounded queries hit
+those pages. With that coverage, C's [visibility check](../backend/access/heap/heapam_indexscan.c)
+would require a heap fetch for every candidate. Coverage depends on
+maintenance timing. No VACUUM was added to the replay.
+
+The original P03 diagnostic intercepted only the scalar cursor. After
+leaf batching it reported zero candidates for a backward scan returning
+5,000 rows (`jucounter.log`). Both the scalar cursor and the batched
+puller now pass through the same diagnostic hook. The writer barrier
+fires before the first pull. The counter sees only consumed TIDs, even
+when LIMIT stops within a batch. All 45 range and three writer records
+passed the frozen manifest checks. Each bounded case matched the
+independent trace on both candidates and distinct heap blocks. These
+diagnostic records do not change the paired Suite v1 scoreboard.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

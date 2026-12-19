@@ -33,19 +33,28 @@ def seed(connection, rows):
 
 
 def install_tid_counter(server):
-    server.control(
-        "(progn (defparameter pg::*range-benchmark-candidates* nil) "
-        "       (defparameter pg::*range-benchmark-heap-pages* (make-hash-table)) "
-        "       (let ((next (symbol-function 'pg::select-index-cursor-next-tid))) "
-        "         (setf (symbol-function 'pg::select-index-cursor-next-tid) "
-        "               (lambda (&rest args) "
-        "                 (declare (dynamic-extent args)) "
-        "                 (let ((tid (apply next args))) "
-        "                   (when (and tid pg::*range-benchmark-candidates*) "
-        "                     (incf pg::*range-benchmark-candidates*) "
-        "                     (setf (gethash (car tid) pg::*range-benchmark-heap-pages*) t)) "
-        "                   tid)))))"
-    )
+    # Instrument consumption, including scalar fallback inside a batched pull.
+    # Counting refills would include candidates that LIMIT never requests.
+    server.control("""
+        (progn
+          (defparameter pg::*range-benchmark-candidates* nil)
+          (defparameter pg::*range-benchmark-heap-pages* (make-hash-table))
+          (defun pg::range-probe-pull (pull cursor leaf scratch)
+            (let ((tid (funcall pull cursor leaf scratch)))
+              (when (and tid pg::*range-benchmark-candidates*)
+                (incf pg::*range-benchmark-candidates*)
+                (setf (gethash (car tid) pg::*range-benchmark-heap-pages*) t))
+              tid))
+          (flet ((observe (pull)
+                   (lambda (cursor &optional leaf scratch)
+                     (pg::range-probe-pull pull cursor leaf scratch))))
+            (setf (symbol-function 'pg::select-index-cursor-next-tid)
+                  (observe (symbol-function 'pg::select-index-cursor-next-tid)))
+            #+x86-64
+            (let ((make-pull (symbol-function 'pg::make-btree-plain-leaf-tid-puller)))
+              (setf (symbol-function 'pg::make-btree-plain-leaf-tid-puller)
+                    (lambda () (observe (funcall make-pull)))))))
+    """)
 
 
 def install_index_choice(server):
@@ -136,7 +145,7 @@ def run_matrix(server, connection, args, variant, table_pages):
 
 def install_writer_probe(server, variant, reader_ready, writer_ready, release):
     reader = ("pg::make-visible-heap-page-reader" if variant == "sequential"
-              else "pg::select-index-cursor-next-tid")
+              else "pg::range-probe-pull")
     server.control(
         "(let* ((pg::*backend* (pg::make-backend :database \"postgres\")) "
         f"       (reader (symbol-function '{reader})) "

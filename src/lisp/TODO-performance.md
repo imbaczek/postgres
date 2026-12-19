@@ -109,9 +109,11 @@ paired checks for workloads outside the scored groups.
   refresh passed 77/135 CPU and 135/135 RSS growth pairs. Ordered
   scans still miss 35/45 CPU pairs. Account for sampler sensitivity
   when investigating per-query overhead. C avoided all heap fetches
-  for 12/15 probes in a separate replay. Lisp marked 2,004/4,425
-  pages all-visible. Assess safe index-only projection with heap
-  fallback on unmarked pages under concurrent writes and snapshots.
+  for 12/15 probes in a separate replay. A [Lisp visibility trace](BENCHMARKING-diagnostics.md#visibility-of-the-pages-actually-read)
+  found zero all-visible hits across 31,650 bounded candidates.
+  Profile startup costs for short probes and heap work for long
+  scans. Revisit index-only projection when the pages actually
+  visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×
