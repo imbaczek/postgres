@@ -244,6 +244,44 @@ test observed 1,200 literal rows, 100 generated rows and 600 updates
 in successful batches. All three error cases declined publication.
 Probes using both partial indexes matched C before and after restart.
 
+## P04 concurrent index scans
+
+The [concurrent builder](backend/executor/exec_table_index.lisp) stops
+decoding after the last column used by the index key or its predicate.
+Like PostgreSQL's [validation scan](../backend/access/heap/heapam_handler.c),
+it checks for possible missing entries before evaluating expressions.
+Lisp already uses visibility at the build snapshot to exclude versions
+covered by the first scan. That test now reads the tuple header before
+decoding attributes. The scan caches terminal transaction states and
+still checks snapshot membership and command IDs for each version.
+
+On CPU 9 four blocks alternated parent functions from `dff89be56a7`,
+new, new, parent. Each arm created an index concurrently on 4,000 rows.
+Percentages are medians of eight paired changes per case. All 48 pairs
+allocated less and 43 used less CPU. The last-column case still has to
+decode all attributes during the first scan.
+
+| Input | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Unique bigint, 96-byte text | 6.29 → 3.71 | −39.06% | −38.84% |
+| Four key groups, 96-byte text | 12.97 → 10.43 | −20.18% | −29.41% |
+| Bigint with trailing integers | 5.46 → 3.49 | −36.21% | −18.38% |
+| Bigint with 500-byte text | 7.24 → 4.02 | −44.94% | −65.52% |
+| Partial expression at 10% | 8.94 → 6.12 | −34.33% | −41.16% |
+| Last column, 100 key groups | 17.26 → 14.37 | −12.29% | −19.18% |
+
+Fresh P04 concurrent and external checks on CPU 11 passed 15/18 CPU
+pairs at 3× and 18/18 RSS growth pairs at 2×. Concurrent unique creation
+took 2.50× C CPU on median and concurrent external creation took 2.39×.
+The four-group build missed all three pairs at 6.02–6.32×. Absolute
+peaks were 171,008 KiB on Lisp and 31,612 KiB on C. These six phases
+are a targeted check within the 38-phase diagnostic.
+
+Tracing the two integer-key fixtures showed 4,000 prefix decodes each,
+down from 8,000 full decodes. The four-group build still called the
+individual B-tree inserter 2,469 times against 36 for unique keys.
+The local archive is `../pg-ha-artifacts/pg-index-postings.uVOcIW`.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

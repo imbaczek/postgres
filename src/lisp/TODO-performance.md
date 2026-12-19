@@ -96,8 +96,11 @@ paired checks for workloads outside the scored groups.
   on median. [Batched indexed writes](BENCHMARKING-diagnostics.md#p04-indexed-writes)
   brought 20/24 indexed insert pairs under 3×. The 1% and 10% cases
   still missed twice each, and unindexed inserts missed 11/12.
-  Check partial predicates, indexed inserts, repeated
-  keys and external values together. Keep these diagnostics and the
+  [Concurrent index scans](BENCHMARKING-diagnostics.md#p04-concurrent-index-scans)
+  brought unique and external creation below 3× CPU in all six pairs.
+  Repeated keys still missed all three at 6.02–6.32×. Prioritize
+  duplicate-heavy B-tree writes and ordinary expression builds.
+  Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 
 ## Shared page cache for pg-lisp workers

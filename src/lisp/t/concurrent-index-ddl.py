@@ -253,6 +253,25 @@ def validation_accepts_replaced_versions(server, builder, witness):
     assert witness.query("SELECT value FROM replaced_rows WHERE id=3") == [["34"]]
 
 
+def validation_reads_late_predicate_columns(server, builder, witness):
+    built = "after-concurrent-index-build"
+    witness.query("CREATE TABLE late_flags (k int, payload text, keep int, unused text)")
+    witness.query("INSERT INTO late_flags VALUES (-1,'before',1,'a'),(-2,'excluded',0,'b')")
+    arm_phase(server, built)
+    try:
+        builder.send(b"Q", b"CREATE INDEX CONCURRENTLY late_idx ON late_flags (abs(k)) WHERE keep=1\0")
+        wait_for_file(phase_file(server, built, "paused"), server.process)
+        assert_index_key_entries(server, "late_idx", 1, 1)
+        assert_index_key_entries(server, "late_idx", 2, 0)
+        witness.query("UPDATE late_flags SET keep=1 WHERE k=-2")
+        witness.query("INSERT INTO late_flags VALUES (-3,'late',1,NULL),(-4,'skip',NULL,'c')")
+    finally:
+        release_phase(server, built)
+    finish_utility(builder, b"CREATE INDEX")
+    for key, count in ((1, 1), (2, 1), (3, 1), (4, 0)):
+        assert_index_key_entries(server, "late_idx", key, count)
+
+
 def queued_vacuum_does_not_block_validation(server, builder, vacuum, witness):
     ready = "after-concurrent-index-ready"
     witness.query("CREATE TABLE vacuum_rows(id int)")
@@ -1087,6 +1106,7 @@ def run():
         create_phases(server, *connections[:3])
         unique_validation_failure(server, connections[0], connections[2])
         validation_accepts_replaced_versions(server, connections[0], connections[2])
+        validation_reads_late_predicate_columns(server, connections[0], connections[2])
         expression_build_fetches_only_demanded_toast(server, connections[0], connections[2])
         partial_build_preserves_plain_key_compression(server, connections[2])
         queued_vacuum_does_not_block_validation(server, *connections[:3])

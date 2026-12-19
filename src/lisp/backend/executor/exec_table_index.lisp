@@ -65,6 +65,12 @@ read lease to protect the index lookup."
                             :index-reader #'index-build-toast-reader
                             :demand (cons table columns) :retain-external-p t))
 
+(declaim (inline index-build-input-columns))
+
+(defun index-build-input-columns (index)
+  "One-based heap inputs for both key expressions and the partial predicate."
+  (or (pg-index-referenced-columns index) (pg-index-columns index)))
+
 (defun index-build-key (index table tuple snapshot &optional (predicate-columns (index-build-predicate-columns index)))
   "Evaluate the predicate before fetching external attributes needed only by the key."
   (let* ((values (htup-values tuple))
@@ -74,7 +80,7 @@ read lease to protect the index lookup."
     (when predicate-external
       (materialize-index-build-attributes table tuple snapshot predicate-columns))
     (when (index-tuple-qualifies-p index values)
-      (let* ((columns (or (pg-index-referenced-columns index) (pg-index-columns index)))
+      (let* ((columns (index-build-input-columns index))
              (external (index-build-external-attributes-p values columns)))
         (when (and (not predicate-external) (or external (htup-physical-compressed tuple)))
           (setf physical (index-build-physical-values index tuple)))
@@ -142,22 +148,39 @@ Neither expression evaluation nor heap access runs under the batch lock."
       (funcall scan #'add-key)
       (flush-run))))
 
+(defun map-concurrent-index-keys (index table snapshot function &optional built-snapshot)
+  "Read through the last key or predicate input. During validation, test
+the build horizon on the page before decoding any attributes, as only
+newly visible versions can need a missing entry."
+  (let* ((*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (predicate-columns (index-build-predicate-columns index))
+         (inputs (index-build-input-columns index))
+         (last-slot (1- (reduce #'max inputs :initial-value 0))))
+    (heapam-scan
+     (pg-class-relfilenode table) (pg-class-columns table) snapshot
+     (lambda (tuple)
+       (unless built-snapshot (check-for-interrupts))
+       (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
+         (when key (funcall function tuple key values))))
+     :decode-through last-slot
+     :raw-filter (when built-snapshot
+                   (lambda (page start limit infomask)
+                     (declare (ignore infomask))
+                     (check-for-interrupts)
+                     (when (< (- limit start) +size-of-heap-tuple-header+)
+                       (ereport "XX001" "invalid heap tuple bounds"))
+                     (not (heap-page-item-visible-p page start built-snapshot)))))))
+
 (defun build-concurrent-index (index table snapshot)
   "Build from one MVCC horizon while table writers still ignore this index."
   (with-wal-write-scratch
-    (let ((heap (pg-class-relfilenode table))
-          (columns (pg-class-columns table))
-          (predicate-columns (index-build-predicate-columns index)))
-      (call-with-index-build-inserter
-       index table snapshot (pg-index-unique-p index) (pg-index-name index)
-       (lambda (insert)
-         (heapam-scan
-          heap columns snapshot
-          (lambda (tuple)
-            (check-for-interrupts)
-            (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
-              (when key
-                (funcall insert (htup-block tuple) (htup-offnum tuple) key tuple values))))))))))
+    (call-with-index-build-inserter
+     index table snapshot (pg-index-unique-p index) (pg-index-name index)
+     (lambda (insert)
+       (map-concurrent-index-keys
+        index table snapshot
+        (lambda (tuple key values)
+          (funcall insert (htup-block tuple) (htup-offnum tuple) key tuple values)))))))
 
 (defun concurrent-index-validation-conflict (table tuple cursor)
   "Return the live conflict or XID wait that can still affect TUPLE's key."
@@ -216,16 +239,12 @@ Every version visible to BUILT-SNAPSHOT was indexed by the completed build.
 The heap maintenance gate keeps these versions and their index entries stable
 between scans. Checking the original horizon avoids probing the index for
 unchanged rows, even when one key has many entries."
-  (let ((predicate-columns (index-build-predicate-columns index)))
-    (heapam-scan
-     (pg-class-relfilenode table) (pg-class-columns table) snapshot
-     (lambda (tuple)
-       (check-for-interrupts)
-       (unless (htup-visible-p tuple built-snapshot)
-         (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
-           (when key
-             (validate-concurrent-index-tuple index table tuple key
-                                              (index-key-requires-uniqueness-check-p index values)))))))))
+  (map-concurrent-index-keys
+   index table snapshot
+   (lambda (tuple key values)
+     (validate-concurrent-index-tuple index table tuple key
+                                      (index-key-requires-uniqueness-check-p index values)))
+   built-snapshot))
 
 (defun make-private-index-key-reader (idx columns my-xid)
   "Read one plain key from a canonical tuple inserted by this transaction.
