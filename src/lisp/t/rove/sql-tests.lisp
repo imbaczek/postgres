@@ -2216,8 +2216,8 @@
            (child (first (physical-plan-node-children parent)))
            (leaf (make-sql-iterator
                   (lambda ()
-                    (incf (statement-resource-usage-relation-reads *statement-resource-usage*))
-                    (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) 3)
+                    (charge-statement-resource statement-resource-usage-relation-reads)
+                    (charge-statement-resource statement-resource-usage-spill-read-bytes 3)
                     (incf ticks 4)
                     (values #(1) t))))
            (iterator (instrument-physical-plan-iterator
@@ -2235,6 +2235,30 @@
                  (rove:ok (= 6 (statement-resource-usage-spill-read-bytes resources))))))
         (close-sql-iterator iterator))))
 
+(rove:deftest explain-pulls-isolate-nested-statement-resources
+    (let ((outer (make-statement-resource-usage))
+          (inner (make-statement-resource-usage))
+          (parent (make-plan-node-metadata))
+          (child (make-plan-node-metadata))
+          (nested (make-plan-node-metadata))
+          (evaluations 0))
+      (with-plan-resource-target (parent outer)
+        (with-plan-resource-target (child outer)
+          (with-plan-resource-target (nested inner)
+            (charge-statement-resource statement-resource-usage-relation-reads 13 inner)
+            ;; A spill callback can retain its original accumulator.
+            (charge-statement-resource statement-resource-usage-relation-reads (progn (incf evaluations) 5) outer)))
+        (charge-statement-resource statement-resource-usage-relation-reads 2 outer))
+      (charge-statement-resource statement-resource-usage-relation-reads 3 outer)
+      (rove:ok (= 1 evaluations))
+      (rove:ok (= 10 (statement-resource-usage-relation-reads outer)))
+      (rove:ok (= 13 (statement-resource-usage-relation-reads inner)))
+      (flet ((reads (node)
+               (statement-resource-usage-relation-reads (plan-node-metadata-resources node))))
+        (rove:ok (= 7 (reads parent)))
+        (rove:ok (= 5 (reads child)))
+        (rove:ok (= 13 (reads nested))))))
+
 (rove:deftest test-explain-pull-modes-and-unwind
     (let* ((*cte-active-plan* (plan-select-query (first (parse-statements "select 1"))))
            (node (query-plan-physical *cte-active-plan*))
@@ -2248,11 +2272,11 @@
                      (incf ticks 3)
                      (let ((usage *statement-resource-usage*))
                        (when usage
-                         (incf (statement-resource-usage-clean-cache-hits usage) 2)
-                         (incf (statement-resource-usage-relation-writes usage) 3)
-                         (incf (statement-resource-usage-spill-written-bytes usage) 5)
-                         (incf (statement-resource-usage-wal-records usage) 7)
-                         (incf (statement-resource-usage-wal-bytes usage) 11)
+                         (charge-statement-resource statement-resource-usage-clean-cache-hits 2 usage)
+                         (charge-statement-resource statement-resource-usage-relation-writes 3 usage)
+                         (charge-statement-resource statement-resource-usage-spill-written-bytes 5 usage)
+                         (charge-statement-resource statement-resource-usage-wal-records 7 usage)
+                         (charge-statement-resource statement-resource-usage-wal-bytes 11 usage)
                          (throw 'abort-pull :aborted)))
                      (values :row t :origins :toast :presence))))
            (iterator (instrument-physical-plan-iterator node input)))

@@ -84,8 +84,7 @@ The generic page store accepts vectors with arbitrary element types."
                        while (< start wanted)
                        for read fixnum = (hash-spill-system-io #'sb-posix:read fd buffer start (- wanted start))
                        when (zerop read) do (error "Truncated fixed-width hash partition"))
-                 (when *statement-resource-usage*
-                   (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) wanted))
+                 (charge-statement-resource statement-resource-usage-spill-read-bytes wanted)
                  (funcall consume buffer wanted)
                  (decf remaining keys))))))
 

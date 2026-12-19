@@ -1584,9 +1584,8 @@ short check alone cannot do so."
            (when split-p
              (write-sequence payload stream :start payload-start :end payload-end))))
         (setf *wal-end-lsn* (+ start length))
-        (when *statement-resource-usage*
-          (incf (statement-resource-usage-wal-records *statement-resource-usage*))
-          (incf (statement-resource-usage-wal-bytes *statement-resource-usage*) length))
+        (charge-statement-resource statement-resource-usage-wal-records)
+        (charge-statement-resource statement-resource-usage-wal-bytes length)
         (values *wal-end-lsn* (wal-u32 record 28)))
     (error (condition)
       (signal-wal-publication-failure condition))))

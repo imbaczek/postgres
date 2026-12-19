@@ -65,7 +65,11 @@ paired checks for workloads outside the scored groups.
   [Session DML scratch](BENCHMARKING-writes.md#p01-session-dml-scratch)
   reduced mixed allocation by 18–19% across 20 pairs. Serial CPU
   was flat against the parent and still missed two of three C pairs.
-  Prioritize mixed transaction CPU, P02 scan counter accounting,
+  [Resource events](BENCHMARKING-diagnostics.md#p02-resource-events)
+  reduced scan, join and sort counter CPU by 7–10%. All 18 counted
+  and timed C pairs passed 3×. Two of nine rows-only pairs missed
+  on scans, which skipped resource accounting in this run.
+  Prioritize mixed transaction CPU, P02 scan execution,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate
   from the frozen score.

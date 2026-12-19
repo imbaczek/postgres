@@ -31,6 +31,8 @@
           (statement-phase-statistics-extrema-empty-p statistics) nil)))
 
 (defstruct statement-resource-usage
+  "Record live events with CHARGE-STATEMENT-RESOURCE. Only merges of
+historical statistics update accumulated totals directly."
   (relation-reads 0 :type integer)
   (clean-cache-hits 0 :type integer)
   (relation-writes 0 :type integer)
@@ -38,6 +40,23 @@
   (spill-written-bytes 0 :type integer)
   (wal-records 0 :type integer)
   (wal-bytes 0 :type integer))
+
+(defvar *plan-resource-targets* nil
+  "Alternating statement and node usage objects for active EXPLAIN pulls.")
+
+(defmacro charge-statement-resource (accessor &optional (amount 1) (usage '*statement-resource-usage*))
+  "Charge an event once to the statement and each active pull observing it.
+Most pulls have no events. Recording at the source avoids snapshotting
+every counter on each row. Keep the two levels consistent on cancellation."
+  (let ((source (gensym "SOURCE")) (delta (gensym "DELTA")) (tail (gensym "TARGETS")))
+    `(let ((,source ,usage))
+       (when ,source
+         (let ((,delta ,amount))
+           (sb-sys:without-interrupts
+             (incf (,accessor ,source) ,delta)
+             (loop for ,tail on *plan-resource-targets* by #'cddr
+                   when (eq (car ,tail) ,source)
+                     do (incf (,accessor (cadr ,tail)) ,delta))))))))
 
 (defun add-statement-resource-usage (total usage)
   (incf (statement-resource-usage-relation-reads total)

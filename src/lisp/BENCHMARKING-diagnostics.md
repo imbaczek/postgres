@@ -354,6 +354,58 @@ median of 4.64×. RSS growth stayed below 0.11× C. Absolute peaks reached
 `../pg-ha-artifacts/pg-group-input.O5Oxzl` contains profiles, scripts,
 logs and the patches for each stage. These comparisons are outside Suite v1.
 
+## P02 resource events
+
+PostgreSQL's [instrumentation](../backend/executor/instrument.c) takes
+buffer and WAL snapshots on entry and adds the deltas on exit. The
+[Lisp iterator](backend/executor/exec_cursor.lisp) used to compare seven
+fields per pull. It now binds the active statement and node accumulators
+for the duration of a pull. [Resource events](backend/utils/query-observation.lisp)
+credit the statement and every enclosing node observing that same
+accumulator. This makes each event proportional to active plan depth
+and avoids counter snapshots on rows with no I/O. Timers still run on
+each timed pull. Tests cover nested statement isolation, nonlocal exits
+and counters crossing the fixnum boundary.
+
+On CPU 9 five ABBA rounds switched the iterator and storage read functions
+between `d0c870d6b94` and the candidate. Each pair used 2,048 rows and
+60 queries for scans or 48 for joins and sorts. Changes are medians of
+the ten individual paired percentage changes. Median allocation changes
+were within 0.23%. The last two columns use three fresh C pairs per mode
+at the original P02 repetitions.
+
+| Workload | Mode | CPU ms before → after | CPU change | Faster pairs | Median × C | Worst × C |
+|---|---|---:|---:|---:|---:|---:|
+| Scan | Rows | 19.04 → 18.54 | −4.16% | 8/10 | 3.07 | 3.49 |
+| Scan | Counters | 21.52 → 19.65 | −8.94% | 10/10 | 2.68 | 2.87 |
+| Scan | Timing | 27.39 → 25.72 | −3.95% | 8/10 | 2.54 | 2.55 |
+| Join | Counters | 30.10 → 27.21 | −9.72% | 9/10 | 2.05 | 2.05 |
+| Join | Timing | 37.69 → 36.51 | −3.93% | 8/10 | 2.21 | 2.23 |
+| Sort | Counters | 54.00 → 50.69 | −7.06% | 9/10 | 2.41 | 2.44 |
+| Sort | Timing | 66.20 → 67.03 | −0.10% | 5/10 | 2.46 | 2.65 |
+
+Rows-only sort and join measured 2.40× and 2.33× median. Overall 25/27
+CPU pairs met 3× and one met 2×. Both misses were rows-only scans,
+which skip resource collection with statement tracking disabled.
+All 27 RSS growth ratios were below
+0.14×. Absolute peaks were 159,248 KiB Lisp and 18,996 KiB C.
+These diagnostics leave Suite v1 unchanged.
+
+Separate parent and candidate servers on CPU 6 used 64 KiB work memory.
+Across four pairs, counter mode changed −7.32% for scans, −2.41% for
+external sorts and +2.93% for spilling grouped aggregates. Plain scans
+cost 4.69% more. Longer batches of 360 scans and 100 aggregates over
+eight pairs measured −7.31% and +0.65% with counters, −0.44% and −0.71%
+without EXPLAIN. With statement tracking enabled on CPU 11, four pairs
+per case saved 3.4–4.1% across plain and counted scans, sorts and
+aggregates. Tracked indexed INSERT cost 1.39% more with one win.
+
+All 14 comparisons of plan shape, rows, loops and seven resource fields
+matched the previous accounting at 4 MiB and 64 KiB. They include
+external sort, grouped aggregation, DISTINCT, windows and joins. The
+C checks matched 22 SQL results and 48 EXPLAIN checks. The local archive
+is `pg-ha-artifacts/pg-plan-charges.1gvk84`.
+
 ## P02 plan instrumentation
 
 Profiles of the scan and sort attributed 5–6% of samples to adding

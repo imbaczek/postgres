@@ -2214,34 +2214,17 @@ retain a replayed datum since refilling the row overwrites only its slots."
            (delete-query-temp-file (query-match-map-pathname matches))))
        (setf current-left nil left-origins nil)))))
 
-(defmacro with-plan-resource-deltas ((metadata usage) &body body)
-  "Snapshot each statement counter once and credit changed fields on unwind.
-Most pulls touch no pages. Keep the snapshots in lexical variables rather
-than allocating a usage record per tuple."
-  (let* ((accessors '(statement-resource-usage-relation-reads
-                      statement-resource-usage-clean-cache-hits
-                      statement-resource-usage-relation-writes
-                      statement-resource-usage-spill-read-bytes
-                      statement-resource-usage-spill-written-bytes
-                      statement-resource-usage-wal-records
-                      statement-resource-usage-wal-bytes))
-         (before (loop repeat (length accessors) collect (gensym "BEFORE")))
-         (source (gensym "SOURCE"))
-         (target (gensym "TARGET"))
-         (node (gensym "NODE")))
+(defmacro with-plan-resource-target ((metadata usage) &body body)
+  "Keep inclusive counters for this pull, including on nonlocal exit.
+The dynamic binding follows nested pulls without allocating per row."
+  (let ((node (gensym)) (target (gensym)) (targets (gensym)))
     `(let* ((,node ,metadata)
-            (,source ,usage)
-            ,@(loop for read in accessors for old in before
-                    collect `(,old (,read ,source))))
-       (unwind-protect
-            (progn ,@body)
-         (let ((,target (or (plan-node-metadata-resources ,node)
-                            (setf (plan-node-metadata-resources ,node)
-                                  (make-statement-resource-usage)))))
-           ,@(loop for read in accessors for old in before
-                   collect `(let ((current (,read ,source)))
-                              (unless (eql current ,old)
-                                (incf (,read ,target) (- current ,old))))))))))
+            (,target (or (plan-node-metadata-resources ,node)
+                         (setf (plan-node-metadata-resources ,node)
+                               (make-statement-resource-usage))))
+            (,targets (list* ,usage ,target *plan-resource-targets*)))
+       (declare (dynamic-extent ,targets))
+       (let ((*plan-resource-targets* ,targets)) ,@body))))
 
 (defun instrument-physical-plan-iterator (node input)
   "Count and time pulls from INPUT when execution instrumentation is enabled."
@@ -2268,7 +2251,7 @@ than allocating a usage record per tuple."
              (incf (plan-node-metadata-actual-loops metadata))
              (setf started-p t))
            (flet ((measure ()
-                    (if usage (with-plan-resource-deltas (metadata usage) (pull)) (pull))))
+                    (if usage (with-plan-resource-target (metadata usage) (pull)) (pull))))
              (declare (inline measure))
              (if started
                  (unwind-protect (measure)

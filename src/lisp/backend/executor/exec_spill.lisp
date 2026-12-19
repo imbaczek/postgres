@@ -1454,8 +1454,8 @@ Adopt a simple compact address and normalize an adjustable general address."
   (values))
 
 (defun query-temp-account-space (pathname bytes &optional stream)
-  (when (and pathname stream *statement-resource-usage*)
-    (incf (statement-resource-usage-spill-written-bytes *statement-resource-usage*) bytes))
+  (when (and pathname stream)
+    (charge-statement-resource statement-resource-usage-spill-written-bytes bytes))
   (when (and pathname *query-temp-space-sample*)
     (let* ((sample *query-temp-space-sample*)
            (files (or (query-temp-space-sample-file-bytes sample)
@@ -1653,7 +1653,7 @@ Adopt a simple compact address and normalize an adjustable general address."
       (when start
         (let ((end (file-position stream)))
           (when end
-            (incf (statement-resource-usage-spill-read-bytes usage) (+ (- end start) prefix-bytes))))))))
+            (charge-statement-resource statement-resource-usage-spill-read-bytes (+ (- end start) prefix-bytes) usage)))))))
 
 (defun query-spill-read-text-record (stream)
   (let ((*read-eval* nil)
@@ -2012,7 +2012,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
 (defun account-compact-spill-read (stream size)
   (when (and *statement-resource-usage*
              (typep stream '(or file-stream hash-spill-input)))
-    (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*) size)))
+    (charge-statement-resource statement-resource-usage-spill-read-bytes size)))
 
 (defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame reusable-vector)
   "Read and account for one sort record, or return the spill EOF marker.
@@ -2467,8 +2467,7 @@ Return the row index and, for an in-memory row, its charge in bytes."
       (progn
         (file-position (query-match-map-io-stream match-map) index)
         (write-byte value (query-match-map-io-stream match-map))
-        (when *statement-resource-usage*
-          (incf (statement-resource-usage-spill-written-bytes *statement-resource-usage*))))
+        (charge-statement-resource statement-resource-usage-spill-written-bytes))
       (setf (aref (query-match-map-bytes match-map) index) value))
   (values))
 
@@ -2486,8 +2485,7 @@ Return the row index and, for an in-memory row, its charge in bytes."
       (let ((stream (query-match-map-io-stream match-map)))
         (file-position stream index)
         (prog1 (read-byte stream)
-          (when *statement-resource-usage*
-            (incf (statement-resource-usage-spill-read-bytes *statement-resource-usage*)))))
+          (charge-statement-resource statement-resource-usage-spill-read-bytes)))
       (aref (query-match-map-bytes match-map) index)))
 
 (defun query-match-map-matched-p (match-map index)

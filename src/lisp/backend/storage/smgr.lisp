@@ -234,8 +234,8 @@ Sequential-only windows wait for adjacent clean reads before allocating read-ahe
   (declare (ftype function wal-check-read-page))
   (let ((page (when stream (smgr-read-page stream block scratch))))
     (multiple-value-prog1 (wal-check-read-page page relfilenode block)
-      (when (and page *statement-resource-usage*)
-        (incf (statement-resource-usage-relation-reads *statement-resource-usage*))))))
+      (when page
+        (charge-statement-resource statement-resource-usage-relation-reads)))))
 
 (defun smgr-read (relfilenode block &optional (fork :main))
   "Read the physical home page. WAL readers resolve deferred images separately."
@@ -381,8 +381,7 @@ because demand reads can fill slots after this check."
   (declare (ftype function wal-check-read-page))
   (let ((page (wal-check-read-page (cdr (aref *smgr-clean-slots* slot))
                                    relfilenode block)))
-    (when *statement-resource-usage*
-      (incf (statement-resource-usage-clean-cache-hits *statement-resource-usage*)))
+    (charge-statement-resource statement-resource-usage-clean-cache-hits)
     page))
 
 (defun smgr-cached-index-meta-locked (key incarnation decode)
@@ -581,8 +580,7 @@ Charge the entire backing vector until the scan ends, even after individual reti
     (multiple-value-prog1
         (call-with-backend-io-wait :data-file-write (lambda () (write-page stream block page)))
       (smgr-retire-deferred-page owner block)
-      (when *statement-resource-usage*
-        (incf (statement-resource-usage-relation-writes *statement-resource-usage*))))))
+      (charge-statement-resource statement-resource-usage-relation-writes))))
 
 (defun smgr-write (relfilenode block page &optional (fork :main))
   (sb-thread:with-mutex (*smgr-lock*)
@@ -630,8 +628,7 @@ OFFSETS selects page images from a shared source vector for positional writes."
           (when owner
             (dotimes (index count)
               (smgr-retire-deferred-page owner (+ first-block index)))))
-        (when *statement-resource-usage*
-          (incf (statement-resource-usage-relation-writes *statement-resource-usage*) count)))))
+        (charge-statement-resource statement-resource-usage-relation-writes count))))
   (values))
 
 (defun smgr-extend (relfilenode page &optional (fork :main))
