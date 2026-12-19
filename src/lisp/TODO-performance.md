@@ -195,6 +195,11 @@ paired checks for workloads outside the scored groups.
   passed 109/114 CPU pairs and 114/114 RSS growth pairs at 3×.
   Only the full expression-index lookup with a 10% bucket filter
   exceeded 3× on median. All 72 lookup plans matched the intended scans.
+  [Reusing expression analysis](BENCHMARKING-diagnostics.md#p04-expression-lookup-analysis)
+  saved 22–24% CPU across six probe shapes. All 24 indexed lookup
+  pairs met 3× and 17 met 2×. The full comparison passed 112/114 CPU
+  pairs and all RSS growth pairs. Only unindexed insertion at 90%
+  missed, at 3.154× median.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.

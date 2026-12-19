@@ -442,10 +442,12 @@ def check_simple_scan(server, reader, writer):
     server.control("""
         (defparameter *probe-plans* nil)
         (defparameter *probe-keys* nil)
+        (defparameter *probe-template-hits* 0)
         (defparameter *probe-prepare* (symbol-function 'prepare-simple-scan-result))
         (defparameter *probe-row* (symbol-function 'probe-terminal-index-row))
         (setf (symbol-function 'prepare-simple-scan-result)
               (lambda (&rest args)
+                (unless (second args) (incf *probe-template-hits*))
                 (multiple-value-bind (plan targets columns simple admitted) (apply *probe-prepare* args)
                   (push plan *probe-plans*)
                   (values plan targets columns simple admitted)))
@@ -484,6 +486,7 @@ def check_simple_scan(server, reader, writer):
         assert reader.query(probe.format(2, 100)) == [["13"]]
         assert reader.query(probe.format(700, 100)) == []
         server.control("""
+            (assert (= 2 *probe-template-hits*))
             (assert (= 3 (length *probe-plans*)))
             (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
         assert reader.query(probe.format(1, 91)) == [["90"]]
@@ -495,8 +498,33 @@ def check_simple_scan(server, reader, writer):
         assert reader.query(reverse.format(2)) == [["13"]]
         assert reader.query(reverse.format(3)) == [["14"]]
         server.control("""
+            (assert (= 3 *probe-template-hits*))
             (assert (= 6 (length *probe-plans*)))
             (assert (eq (first *probe-plans*) (second *probe-plans*)))""")
+        # A new cast width, an out-of-range value and a different projection
+        # must all go through analysis, even with an unchanged physical key.
+        narrow = reverse.replace("bigint", "smallint")
+        assert reader.query(narrow.format(2)) == [["13"]]
+        assert reader.observe(narrow.format(32768)) == ("error", "22003")
+        assert reader.query(narrow.replace("SELECT v", "SELECT k").format(3)) == [["3"]]
+        server.control("(assert (= 3 *probe-template-hits*))")
+        assert reader.query(probe.format(2, 100)) == [["13"]]
+        reader.query("SET search_path = pg_catalog")
+        assert reader.observe(probe.format(2, 100)) == ("error", "42P01")
+        reader.query("SET search_path TO public, pg_catalog")
+        assert reader.query(probe.format(2, 100)) == [["13"]]
+        assert reader.query(probe.format(3, 100)) == [["14"]]
+        writer.query("CREATE FUNCTION public.abs(int) RETURNS int LANGUAGE sql AS $$SELECT 90$$")
+        try:
+            assert reader.query(probe.format(3, 100)) == []
+            reader.query("SET search_path TO pg_catalog, public")
+            assert reader.query(probe.format(3, 100)) == [["14"]]
+            assert reader.query(probe.format(2, 100)) == [["13"]]
+            reader.query("SET search_path TO public, pg_catalog")
+            assert reader.query(probe.format(2, 100)) == []
+        finally:
+            writer.query("DROP FUNCTION public.abs(int)")
+            reader.query("RESET search_path")
         writer.query("UPDATE literal_probe SET v = 99 WHERE k = 2")
         assert reader.query(probe.format(2, 91)) == []
         assert reader.query(probe.format(2, 100)) == [["99"]]
@@ -508,6 +536,7 @@ def check_simple_scan(server, reader, writer):
             (setf (symbol-function 'prepare-simple-scan-result) *probe-prepare*
                   (symbol-function 'probe-terminal-index-row) *probe-row*)
             (makunbound '*probe-plans*)
+            (makunbound '*probe-template-hits*)
             (makunbound '*probe-keys*)
             (makunbound '*probe-prepare*)
             (makunbound '*probe-row*)""")

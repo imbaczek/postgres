@@ -620,6 +620,59 @@ Absolute peaks were 170,696 KiB on Lisp and 31,548 KiB on C.
 Both diagnostics are separate from Suite v1. The local archive is
 `../pg-ha-artifacts/pg-index-probes.aDYivV`.
 
+## P04 expression lookup analysis
+
+The [simple scan cache](backend/tcop/extended-query.lisp) can reuse
+analysis for a previously admitted native integer expression index.
+The complete parsed tree must match except for one int4 literal.
+Check the explicit cast and key widths, effective search path, catalog
+generation, planner, table and column identity. As with PostgreSQL's
+[cached queries](../backend/utils/cache/plancache.c), reopen the source
+and revalidate during reader registration. Each execution owns its
+parameter and snapshot. [Wire tests](t/portal-snapshot.py) cover changed
+filters and targets, overflow, index removal and a competing SQL
+function that shadows the native call. Restart the Lisp image for the
+new scan cache slot.
+
+On CPU 9 one server alternated the preparation function from
+`6618f715d9e` with the new function in four ABBA blocks. An initial run
+showed that a cache entry created by the old arm could survive the
+switch and prevent the new arm from exercising the template. The
+comparison below changed the projection and warmed the measured query
+before every arm. Each arm checked 100 different keys on 4,000 rows.
+All 48 expression pairs used less CPU and allocated less. The table
+shows median paired changes over eight pairs per query.
+
+| Lookup | CPU | Allocation |
+|---|---:|---:|
+| Partial bigint | −24.09% | −36.10% |
+| Reversed smallint | −24.21% | −35.08% |
+| Partial int4 inequality | −21.71% | −36.92% |
+| Explicit bigint cast | −23.84% | −35.20% |
+| Partial int4 equality | −22.99% | −35.99% |
+| Full int4 | −22.25% | −35.56% |
+| Plain unique control | +0.53% | −0.07% |
+| Sequential control | +0.16% | −0.11% |
+
+Compared with [the run at `bcb99636131`](#p04-follow-up-after-posting-and-scan-changes),
+the [38-phase comparison](t/index-reference.py) on CPU 11 improved
+indexed expression lookups from 20/24 to 24/24 CPU pairs at 3× and
+from 4/24 to 17/24 at 2×. The full index with a 10% bucket filter
+fell from 3.216× to 1.748× median. All 72 plans passed validation.
+
+| Limit | CPU medians | All CPU pairs in phase | CPU pairs | RSS growth pairs |
+|---|---:|---:|---:|---:|
+| 3× | 37/38 | 37/38 | 112/114 | 114/114 |
+| 2× | 11/38 | 8/38 | 34/114 | 114/114 |
+
+Both misses were unindexed inserts at 90% (3.154× median, 3.565×
+worst). INSERT does not use this SELECT cache. Absolute peaks reached
+31,576 KiB on C and 263,164 KiB on Lisp. The latter was the first
+server after compilation with 262,636 KiB ready RSS. Test builds used
+separate caches and CPUs. Measurements precede the defensive rejection
+of shared literal nodes. Scripts and results are in
+`../pg-ha-artifacts/pg-expr-analyze.bQmETu`.
+
 ## P04 literal heap batches
 
 Literal VALUES and INSERT SELECT now share the heap batch writer.

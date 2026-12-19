@@ -319,7 +319,7 @@ The state survives transaction boundaries until terminal backend cleanup."
   "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
-  generation index plan columns (planner #'plan-prepared-select))
+  generation index plan columns (planner #'plan-prepared-select) expression-template)
 
 (defun simple-expression-probe (raw qual)
   "Recognize a native unary integer key compared with a literal, optionally
@@ -336,7 +336,7 @@ so a folded routine or a subquery cannot hide a dependency."
                         (or (not syntax-filter)
                             (reusable-scan-qualification-p syntax-filter filter nil)))
                (let ((value (expression-index-probe-value operand (expr-type analyzed))))
-                 (when value (values analyzed operand value filter)))))
+                 (when value (values analyzed operand value filter literal)))))
            (probe (syntax term &optional syntax-filter filter)
              (when (and (eq (first syntax) :binop) (equal (second syntax) "=")
                         (eq (first term) :binop) (equal (second term) "="))
@@ -344,9 +344,9 @@ so a folded routine or a subquery cannot hide a dependency."
                    (match (third syntax) (fourth syntax) (third term) (fourth term) syntax-filter filter)
                    (match (fourth syntax) (third syntax) (fourth term) (third term) syntax-filter filter)))))
     (if (and (eq (first raw) :and) (eq (first qual) :and))
-        (multiple-value-bind (call operand value filter)
+        (multiple-value-bind (call operand value filter literal)
             (probe (second raw) (second qual) (third raw) (third qual))
-          (if call (values call operand value filter)
+          (if call (values call operand value filter literal)
               (probe (third raw) (third qual) (second raw) (second qual))))
         (probe raw qual))))
 
@@ -354,7 +354,7 @@ so a folded routine or a subquery cannot hide a dependency."
   "A sole expression key has value-independent equality selectivity.
 Keep the other filter intact so proving a partial predicate still uses
 the original constants. The normal planner must select this index."
-  (multiple-value-bind (call operand value filter) (simple-expression-probe raw qual)
+  (multiple-value-bind (call operand value filter literal) (simple-expression-probe raw qual)
     (when call
       (with-write-lock
         (let* ((indexes (table-indexes table))
@@ -363,7 +363,7 @@ the original constants. The normal planner must select this index."
           (when (and (consp (first keys)) (null (rest indexes)) (null (rest keys))
                      (pg-index-valid-p index) (index-expression-identical-p (first keys) call)
                      (index-predicate-implied-p (pg-index-predicate index) (where-conjuncts filter)))
-            (values index operand value (list :parameter 1 :type (expr-type call) :typmod -1))))))))
+            (values index operand value (list :parameter 1 :type (expr-type call) :typmod -1) literal)))))))
 
 (defvar *ordered-scan-history* nil
   "Connection-local activity text hash and whether the previous ordered query repeated.")
@@ -421,8 +421,49 @@ analyzed predicate, ordering and limit, including every literal value."
                          (eql (first (pg-index-columns index)) (second column)))
                 (values index argument (second argument) (list* :parameter 1 (cddr argument)))))))))))
 
-(defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter)
-  "Reuse the physical shape after fresh parse and analysis, before normal admission.
+(defun bind-expression-scan-template (ast literal parameter table)
+  "Match the complete parsed query except for the one proven integer input.
+Only int4 literals can vary. Preserve the cast syntax, filter constants,
+projection and function name, and check both widths before skipping analysis.
+The table is reopened under the catalog lock before admitting the plan."
+  (let* ((cast-p (eq (first literal) :cast))
+         (source (if cast-p (second literal) literal))
+         (type (expr-type parameter))
+         (cast-type (if cast-p (third literal) type))
+         (path (effective-sql-search-path))
+         (columns (pg-class-columns table)))
+    (when (and (typep (second source) '(signed-byte 32))
+               (member cast-type '(:int2 :int4 :int8)))
+      (lambda (current)
+        (let ((value nil))
+          (labels ((match (old new)
+                     (cond ((eq old source)
+                            ;; Reject a shared literal node on its second occurrence.
+                            (when (and (null value) (consp new) (eq (first new) :const)
+                                       (equal (cddr old) (cddr new))
+                                       (typep (second new) '(signed-byte 32)))
+                              (setf value (second new))))
+                           ((consp old)
+                            (and (consp new) (match (car old) (car new)) (match (cdr old) (cdr new))))
+                           (t (equal old new)))))
+            (when (and (match ast current) value
+                       (index-key-value-fits-p value :int4 cast-type)
+                       (index-key-value-fits-p value cast-type type)
+                       (equal path (effective-sql-search-path))
+                       (with-write-lock
+                         (and (eq table (select-table-or-error (getf current :from)))
+                              (eq columns (pg-class-columns table)))))
+              (values value parameter))))))))
+
+(defun simple-scan-plan-current-p (cached generation)
+  "Check the planner and catalog again after opening the relation."
+  (and (eq #'plan-prepared-select (simple-scan-plan-planner cached))
+       (eql generation (simple-scan-plan-generation cached))
+       (eql generation *catalog-durable-generation*)))
+
+(defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter &optional literal)
+  "Reuse the physical shape after fresh analysis or a validated template match.
+A NIL PREPARED means only the already checked probe value needs binding.
 Return an admitted scan only for an exact match. Each execution registers
 fresh readers and owns its snapshot and literal. Clear both cache entries
 until admission succeeds."
@@ -435,15 +476,16 @@ until admission succeeds."
       (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
             (vector value)
             (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
-            (vector (expr-type parameter))
-            (getf prepared :where)
+            (vector (expr-type parameter)))
+      (unless prepared
+        (return-from prepare-simple-scan-result
+          (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
+      (setf (getf prepared :where)
             (if (eq operand (fourth qual))
                 (list* :binop "=" (third qual) parameter (cddddr qual))
                 (subst parameter operand qual :test #'eq))))
     (when (and cached (or (eq index :ordered) (eq index (simple-scan-plan-index cached)))
-               (eq #'plan-prepared-select (simple-scan-plan-planner cached))
-               (eql generation (simple-scan-plan-generation cached))
-               (eql generation *catalog-durable-generation*)
+               (simple-scan-plan-current-p cached generation)
                (eq (getf previous :table) (getf prepared :table))
                (equal (getf previous :where) (getf prepared :where))
                (equal (getf previous :order) (getf prepared :order))
@@ -461,22 +503,34 @@ until admission succeeds."
       (values plan targets columns
               (when index
                 (make-simple-scan-plan :generation generation :index index
-                                       :plan plan :columns columns))))))
+                                       :plan plan :columns columns
+                                       :expression-template
+                                       (when literal
+                                         (bind-expression-scan-template ast literal parameter
+                                                                        (getf prepared :table)))))))))
 
 (defun prepare-observed-select-result (ast execution cache generation)
   "Fingerprint the analyzed query before planning can rewrite it."
   (multiple-value-bind (store toplevel) (statement-tracking-store)
     (unless (and *backend* *statement-statistics-store*)
-      (return-from prepare-observed-select-result
-        (let ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t))))
-          (multiple-value-bind (index operand value parameter)
-              (and cache (not *query-plan-instrumentation-p*)
-                   (not *prepared-routine-bindings*)
-                   (not (backend-catalog-transaction *backend*))
-                   (simple-scan-index ast prepared))
-            (if index
-                (prepare-simple-scan-result ast prepared cache generation index operand value parameter)
-                (prepare-select-result ast prepared))))))
+      (let* ((eligible (and cache (not *query-plan-instrumentation-p*)
+                            (not *prepared-routine-bindings*)
+                            (not (backend-catalog-transaction *backend*))))
+             (cached (and eligible (car cache)))
+             (template (and cached (simple-scan-plan-expression-template cached))))
+        (when (and template (cdr cache) (simple-scan-plan-current-p cached generation))
+          (multiple-value-bind (value parameter) (funcall template ast)
+            (when (and value (eql generation *catalog-durable-generation*))
+              (return-from prepare-observed-select-result
+                (prepare-simple-scan-result ast nil cache generation
+                                            (simple-scan-plan-index cached) nil value parameter)))))
+        (return-from prepare-observed-select-result
+          (let ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t))))
+            (multiple-value-bind (index operand value parameter literal)
+                (and eligible (simple-scan-index ast prepared))
+              (if index
+                  (prepare-simple-scan-result ast prepared cache generation index operand value parameter literal)
+                  (prepare-select-result ast prepared)))))))
     (with-statement-planning ((prepared (multiple-value-call #'bind-select-portal-inline-routines (prepare-select ast t)))
                               (query-id (statement-select-fingerprint prepared))
                               ((plan targets columns) (prepare-select-result ast prepared))
@@ -578,8 +632,8 @@ description as read-only because another portal may still be executing it."
                    (accept-relation-catalog-changes))
                  (and (eql generation *catalog-durable-generation*)
                       (parameter-scan-storage-current-p spec nodes)
-                      ;; Fresh analysis has just resolved the simple statement's
-                      ;; names and compared table, index, predicate and projection.
+                      ;; Simple scans just reopened the source and matched the
+                      ;; analyzed query or its complete parsed template.
                       (if simple-plan
                           (and (null *prepared-routine-bindings*)
                                (eq plan (simple-scan-plan-plan simple-plan)))
@@ -627,7 +681,7 @@ portal columns and formats. Keep the first successful binding read-only."
       (let ((generation *catalog-durable-generation*))
         (multiple-value-bind (plan targets columns simple-plan admitted)
             (prepare-observed-select-result ast execution simple-cache generation)
-          ;; A freshly analyzed literal can reuse the same admission checks
+          ;; A validated literal can reuse the same admission checks
           ;; as Bind. The connection cache is empty until registration succeeds.
           (when admitted
             (multiple-value-bind (result reused-p)
