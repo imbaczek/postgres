@@ -72,7 +72,10 @@ paired checks for workloads outside the scored groups.
   [Fixed-prefix integer filters](BENCHMARKING-diagnostics.md#p03-fixed-prefix-integer-filters)
   reduced sequential composite CPU by 12.53% to 2.56–2.63× C.
   The indexed control was flat at 2.95× median with one miss.
-  Prioritize mixed transaction CPU, P02 scan execution and TOAST.
+  [Four-session diagnostics](BENCHMARKING-diagnostics.md#p01-four-session-diagnostics)
+  passed all nine CPU pairs at 3×. Serial mixed transactions still
+  missed all three pairs at 3.45× median.
+  Prioritize serial commit costs, P02 scan execution and TOAST.
   Keep the 30 cases separate
   from the frozen score.
 

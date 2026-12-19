@@ -1,4 +1,4 @@
-"""Pair the single-session workload-memory diagnostics with C outside Suite v1."""
+"""Pair workload-memory diagnostics with C outside Suite v1."""
 
 import argparse
 import contextlib
@@ -16,9 +16,11 @@ HERE = Path(__file__).resolve().parent
 memory = runpy.run_path(str(HERE / "workload-memory.py"))
 view = runpy.run_path(str(HERE / "view-performance.py"))
 support = view["support"]
+CONCURRENT = memory["CONCURRENT_WORKLOADS"]
+CLIENT_COUNT = memory["CLIENT_COUNT"]
 
 
-def cases():
+def cases(concurrent=False):
     """Read counts and modes from the frozen manifest. Measure duplicate cases once."""
     suite = runpy.run_path(str(HERE / "performance-suite.py"))["manifest"]()
     parser = memory["argument_parser"]()
@@ -31,8 +33,7 @@ def cases():
         if options.statement_statistics:
             continue
         for case in options.case or memory["WORKLOADS"]:
-            # The C PID only accounts for work done by our one connection.
-            if case in memory["CONCURRENT_READ_WORKLOADS"] or case == "mixed":
+            if concurrent != (case in CONCURRENT):
                 continue
             key = (case, options.rows, options.repeat, options.runs, options.warmup, options.explain_mode)
             if key not in seen:
@@ -45,29 +46,54 @@ def configuration(options):
                 warmup=options.warmup, explain_mode=options.explain_mode)
 
 
-def measure(connection, pid, server, sample, name, case, options):
+def measure(connections, server, sample, name, case, options):
     # Keep the same pre-setup ready baseline as Suite v1. The raw before/after
     # high-water marks also show whether this batch raised the setup peak.
-    _, ready = support["rss_status"](pid)
+    connection = connections[0]
+    clients = connections if len(connections) > 1 else None
+    pids = ([server.process.pid] if server else
+            [int(conn.query("SELECT pg_backend_pid()")[0][0]) for conn in connections])
+    if len(set(pids)) != len(pids):
+        raise ValueError("duplicate backend PID")
+    ready = [support["rss_status"](pid)[1] for pid in pids]
     memory["prepare"](connection, case, options.rows, reference=server is None)
+
+    snapshots = []
+
+    def sample_resources(pid):
+        if len(pids) == 1:
+            return support["resources"](pid)
+        # All backends stay alive, so their Linux thread IDs are disjoint.
+        cpu, peaks, rss = zip(*(support["resources"](worker) for worker in pids))
+        if not all(cpu):
+            raise RuntimeError("missing backend CPU counters")
+        snapshots.append((cpu, peaks))
+        return {tid: value for group in cpu for tid, value in group.items()}, sum(peaks), sum(rss)
 
     def exercise(conn, repeat=options.repeat):
         memory["exercise"](server, conn, case, options.rows, repeat, options.explain_mode,
-                           reference=server is None)
+                           reference=server is None, clients=clients)
 
     if options.warmup:
         exercise(connection, 1)
     # Hold the measurement until the two engines' postconditions agree.
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        support["measure"](connection, pid, server, sample, name, case, exercise, True,
-                           capture_gc=True, ready_rss_kib=ready,
-                           workload=configuration(options))
+        support["measure"](connection, pids[0], server, sample, name, case, exercise, True,
+                           capture_gc=True, ready_rss_kib=sum(ready),
+                           workload=configuration(options), sample_resources=sample_resources)
     record = json.loads(output.getvalue())
+    if clients:
+        record["clients"] = len(clients)
+        if server is None:
+            (before, _), (after, peaks) = snapshots
+            record["backends"] = [dict(pid=pid, cpu_ns=support["server_cpu_delta_ns"](a, b),
+                                       ready_rss_kib=rss, peak_after_kib=peak)
+                                  for pid, a, b, rss, peak in zip(pids, before, after, ready, peaks, strict=True)]
     if case in memory["BTREE_RANGE_WORKLOADS"]:
         query, _ = memory["composite_range_query"](options.rows)
         record["plan"] = memory["explain_text"](connection, "EXPLAIN " + query)
-    if case in {"heap_insert", "indexed_insert", "delete", "update", "mixed_serial", "toast"}:
+    if case in {"heap_insert", "indexed_insert", "delete", "update", "mixed_serial", "mixed", "toast"}:
         return record, connection.query("SELECT id,grp,payload FROM items ORDER BY id")
     if case == "sort":
         return record, connection.query("SELECT payload,id FROM items ORDER BY grp DESC,id")
@@ -81,10 +107,12 @@ def pair(binaries, sample, name, case, options):
         server = memory["OwnedLisp"]()
         try:
             server.start()
-            with contextlib.closing(memory["MeasuredConnection"](port, None)) as c, \
-                    contextlib.closing(memory["connect"](server)) as lisp:
-                engines = [(c, int(c.query("SELECT pg_backend_pid()")[0][0]), None),
-                           (lisp, server.process.pid, server)]
+            with contextlib.ExitStack() as stack:
+                count = CLIENT_COUNT if case in CONCURRENT else 1
+                c = [stack.enter_context(contextlib.closing(memory["MeasuredConnection"](port, None)))
+                     for _ in range(count)]
+                lisp = [stack.enter_context(contextlib.closing(memory["connect"](server))) for _ in range(count)]
+                engines = [(c, None), (lisp, server)]
                 if sample % 2 == 0:
                     engines.reverse()
                 first, second = [measure(*engine, sample, name, case, options) for engine in engines]
@@ -97,9 +125,27 @@ def pair(binaries, sample, name, case, options):
             shutil.rmtree(server.root)
 
 
-def report(path):
+def check_clients(record, name):
+    if record.get("clients") != CLIENT_COUNT:
+        raise ValueError(f"{name} expected four clients")
+    if record["engine"] != "c":
+        return
+    workers = record.get("backends")
+    if (not isinstance(workers, list) or len(workers) != CLIENT_COUNT
+            or any(not isinstance(w, dict) or type(w.get("pid")) is not int or w["pid"] <= 0 for w in workers)
+            or len({w["pid"] for w in workers}) != CLIENT_COUNT):
+        raise ValueError(f"{name} expected four distinct backends")
+    for key in ("cpu_ns", "ready_rss_kib", "peak_after_kib"):
+        values = [w.get(key) for w in workers]
+        if any(type(n) is not int or n <= 0 for n in values) or sum(values) != record[key]:
+            raise ValueError(f"{name} invalid backend {key}")
+    if any(w["peak_after_kib"] < w["ready_rss_kib"] for w in workers):
+        raise ValueError(f"{name} invalid backend growth")
+
+
+def report(path, concurrent=False):
     """Reject missing pairs and configuration changes before comparing diagnostics."""
-    expected = {name + "." + case: options for name, case, options in cases()}
+    expected = {name + "." + case: options for name, case, options in cases(concurrent)}
     runs, = {options.runs for options in expected.values()}
     pairs = read_batches(path, dict(command=["workload-memory"], labels=list(expected), batches=runs))
     phases = {name: summarize(samples, runs) for name, samples in pairs.items()}
@@ -107,6 +153,8 @@ def report(path):
     for line in path.read_text().splitlines():
         record = json.loads(line)
         name = record["case"] + "." + record["phase"]
+        if concurrent:
+            check_clients(record, name)
         if record["workload"] != configuration(expected[name]):
             raise ValueError(f"{name} configuration differs from the workload")
         engine = phases[name][record["engine"]]
@@ -124,6 +172,8 @@ def report(path):
                     raise ValueError(f"{name} invalid {key}")
                 samples.append(value)
     for name, metrics in counters.items():
+        if concurrent:
+            phases[name]["rss"]["reference"] = "sum of individual C backend high-water marks minus summed ready RSS"
         for key, samples in metrics.items():
             phases[name]["lisp"][key] = median(samples)
     return phases
@@ -131,16 +181,17 @@ def report(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--concurrent", action="store_true", help="measure only four-session workloads")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--postgres-bin", type=Path)
     action.add_argument("--report", type=Path, metavar="JSONL")
     args = parser.parse_args()
     if args.report:
-        print(json.dumps(report(args.report), indent=2))
+        print(json.dumps(report(args.report, args.concurrent), indent=2))
         return
     if len(os.sched_getaffinity(0)) != 1 or not __debug__:
         parser.error("pin to one CPU and enable Python assertions")
-    for name, case, options in cases():
+    for name, case, options in cases(args.concurrent):
         for sample in range(1, options.runs + 1):
             pair(args.postgres_bin, sample, name, case, options)
 

@@ -189,7 +189,7 @@ def allocation_and_gc_cpu(server):
 
 def measure(connection, pid, server, sample, name, phase, sql, capture_allocations,
             *, capture_wal=False, capture_gc=False, capture_io=False, cluster_pid=None,
-            ready_rss_kib=None, workload=None):
+            ready_rss_kib=None, workload=None, sample_resources=resources):
     def insert_position():
         [[lsn]] = connection.query("SELECT pg_current_wal_insert_lsn()")
         high, low = lsn.split("/")
@@ -200,7 +200,7 @@ def measure(connection, pid, server, sample, name, phase, sql, capture_allocatio
     snapshot = allocation_and_gc_cpu if capture_gc else lambda server: (bytes_consed(server), None)
     before_bytes, before_gc = snapshot(server) if capture else (None, None)
     before_cluster = server_process_snapshot(cluster_pid, capture_io) if cluster_pid else None
-    before_cpu, before_peak, before_resident = resources(pid)
+    before_cpu, before_peak, before_resident = sample_resources(pid)
     before_io = process_io(pid) if capture_io else None
     started = time.monotonic_ns()
     if callable(sql):
@@ -209,7 +209,7 @@ def measure(connection, pid, server, sample, name, phase, sql, capture_allocatio
         connection.query(sql)
     wall_ns = time.monotonic_ns() - started
     after_io = process_io(pid) if capture_io else None
-    after_cpu, after_peak, after_resident = resources(pid)
+    after_cpu, after_peak, after_resident = sample_resources(pid)
     cluster = (server_process_delta(before_cluster, server_process_snapshot(cluster_pid, capture_io), capture_io)
                if cluster_pid else {})
     after_bytes, after_gc = snapshot(server) if capture else (None, None)

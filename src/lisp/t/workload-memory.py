@@ -30,6 +30,8 @@ WORKLOADS = (
     "heap_insert", "indexed_insert", "update", "delete", "mixed", "toast",
 )
 CONCURRENT_READ_WORKLOADS = ("concurrent_point_reads", "concurrent_scan")
+CONCURRENT_WORKLOADS = {"mixed", *CONCURRENT_READ_WORKLOADS}
+CLIENT_COUNT = 4
 MIXED_WORKLOADS = {"mixed", "mixed_serial"}
 BTREE_RANGE_WORKLOADS = ("composite_range", "composite_range_seq")
 EXPLAIN_WORKLOADS = {
@@ -109,7 +111,7 @@ def prepare(sql, workload, rows, *, reference=False):
         insert(sql, "groups", 0, 64, 8)
 
 
-def exercise(server, sql, workload, rows, repeat, explain_mode=None, *, reference=False):
+def exercise(server, sql, workload, rows, repeat, explain_mode=None, *, reference=False, clients=None):
     def select(query, expected_rows, connection=sql):
         if explain_mode is None:
             result = connection.query(query)
@@ -142,15 +144,23 @@ def exercise(server, sql, workload, rows, repeat, explain_mode=None, *, referenc
                 check(result == [[str(key)]], key)
 
     def run_clients(operation):
+        # Paired diagnostics keep the same backend PIDs alive across both CPU samples.
+        if clients is not None:
+            check(len(clients) == CLIENT_COUNT, len(clients))
+            start = threading.Barrier(CLIENT_COUNT, timeout=30)
+
         def client(worker):
+            if clients is not None:
+                start.wait()
+                return operation(clients[worker], worker)
             connection = connect(server, sql.latencies)
             try:
                 operation(connection, worker)
             finally:
                 connection.close()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(client, range(4)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=CLIENT_COUNT) as pool:
+            list(pool.map(client, range(CLIENT_COUNT)))
 
     if workload in BTREE_RANGE_WORKLOADS:
         run_query(*composite_range_query(rows))
@@ -201,7 +211,7 @@ def exercise(server, sql, workload, rows, repeat, explain_mode=None, *, referenc
         if workload == "mixed":
             run_clients(mixed)
         else:
-            for worker in range(4):
+            for worker in range(CLIENT_COUNT):
                 mixed(sql, worker)
     else:
         # Force external storage with incompressible, repeatable ASCII payloads.

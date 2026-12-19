@@ -11,6 +11,39 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_concurrent_diagnostics(self):
+        reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
+        cases = list(reference["cases"](concurrent=True))
+        self.assertCountEqual([case for _, case, _ in cases],
+                              ["mixed", "concurrent_point_reads", "concurrent_scan"])
+        workers = [dict(pid=i, cpu_ns=i * 10, ready_rss_kib=25, peak_after_kib=28)
+                   for i in range(1, 5)]
+        rows = [dict(engine=engine, case=name, phase=case, sample=sample, clients=4,
+                     workload=reference["configuration"](options),
+                     cpu_ns=100, wall_ns=200, ready_rss_kib=100, peak_before_kib=110,
+                     peak_after_kib=112, peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0,
+                     **({"backends": workers} if engine == "c" else {}))
+                for name, case, options in cases for sample in range(1, options.runs + 1)
+                for engine in ("c", "lisp")]
+        self.assertEqual(len(rows), 18)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(**changes):
+                records = [dict(rows[0], **changes), *rows[1:]]
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return reference["report"](path, concurrent=True)
+
+            self.assertEqual(report()["P01.memory.mixed"]["cpu"]["pairs3"], 3)
+            for invalid in (workers[:3], [workers[0]] * 4):
+                with self.assertRaisesRegex(ValueError, "distinct backends"):
+                    report(backends=invalid)
+            for field in ("cpu_ns", "ready_rss_kib", "peak_after_kib"):
+                with self.assertRaisesRegex(ValueError, "invalid backend " + field):
+                    report(backends=[dict(workers[0], **{field: 1}), *workers[1:]])
+            with self.assertRaisesRegex(ValueError, "four clients"):
+                report(clients=3)
+
     def test_single_session_diagnostics(self):
         reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
         cases = list(reference["cases"]())

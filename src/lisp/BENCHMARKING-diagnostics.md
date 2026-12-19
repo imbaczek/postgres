@@ -5,7 +5,7 @@
 ## Paired single-session workload diagnostics
 
 [workload-reference.py](t/workload-reference.py) reads the workload-memory
-commands from the frozen manifest. It measures each distinct single-session
+commands from the frozen manifest. By default it measures each distinct single-session
 case with tracking off once per sample. This includes mixed_serial and
 excludes mixed, concurrent clients and tracking-on runs. A single C backend
 PID cannot account for worker connections. The 30 diagnostics are separate
@@ -51,6 +51,53 @@ The largest CPU gaps were sequential composite scans (17.36×), COPY OUT
 allocated 272.82 MB in 100 queries. Median GC CPU was 13.24 ms
 and median total CPU was 649.49 ms. P02 scan CPU rose from 2.59× in
 plain execution to 5.19–6.07× under EXPLAIN ANALYZE.
+
+## P01 four-session diagnostics
+
+Use the separate four-session mode for the three distinct concurrent
+workloads with statement tracking off. The 30 single-session diagnostics
+and Suite v1 keep their original denominators.
+
+```sh
+taskset -c 9 python3 -B src/lisp/t/workload-reference.py --concurrent \
+  --postgres-bin "$PG_C_BINDIR" > concurrent.jsonl
+python3 -B src/lisp/t/workload-reference.py --concurrent --report concurrent.jsonl
+```
+
+Each sample opens four sessions before recording ready RSS. The first
+session prepares the data. A barrier starts the four clients together
+and all sessions stay open through the final CPU snapshot. This excludes
+connection setup and teardown. The original Lisp-only diagnostic still
+opens and closes workers inside the measured interval. Both engines and
+the clients share one CPU, so this measures interleaving on one core.
+Each mixed sample checks the final ordered table against C.
+
+The report sums CPU across four distinct C session backends and measures
+the entire Lisp process. C background processes are outside that scope.
+Summing C high-water marks can count shared pages multiple times and
+combine peaks from different instants. The raw records also retain each
+backend's ready RSS and peak for a stricter comparison.
+
+On `1f4c4c85d47` with the diagnostic patch, all nine CPU pairs met 3×
+and the six read pairs met 2×. Median GC CPU was zero for each case.
+
+| Workload | Median CPU / C | Worst CPU / C | Median Lisp allocation |
+|---|---:|---:|---:|
+| 192 mixed transactions | 2.64× | 2.91× | 7,248,720 B |
+| 192 indexed reads | 1.67× | 1.95× | 2,201,968 B |
+| 12 aggregate scans | 1.55× | 1.60× | 407,504 B |
+
+Lisp growth above ready reached 440 KiB, at most 0.061× summed C
+growth or 0.146× the largest individual backend growth in each pair.
+Absolute peaks reached 159,732 KiB for Lisp, 70,616 KiB summed for C
+and 19,172 KiB for one C backend. The serial mixed control missed all
+three CPU pairs at 3.13–3.47× with a 3.45× median. Focus on the cost of
+individual commits. The serial profile attributed 80 of 945 samples
+to saving the durable WAL position.
+
+Local archive `../pg-ha-artifacts/pg-commit-profile.siZpUD` contains
+`iifinal.log`, `iireport.json`, `iisingle.log` and `iiprof.log`.
+The earlier `iiconcurrent.log` predates per-backend memory reporting.
 
 ## P03 fixed-prefix integer filters
 
