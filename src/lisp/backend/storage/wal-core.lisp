@@ -1544,7 +1544,8 @@ short check alone cannot do so."
       (when newp (pushnew segment *wal-new-segments* :test #'eql))))
   *wal-output-stream*)
 
-(defun wal-append-record (type xid payload &optional (payload-start 0) (payload-end (length payload)))
+(defun wal-append-record (type xid payload &optional (payload-start 0) (payload-end (length payload)) owned-prefix-p)
+  "OWNED-PREFIX-P grants the encoder the header-sized prefix of PAYLOAD until append returns."
   (declare (ftype function call-with-backend-io-wait))
   (pg.wal-publication:wal-check-publication-append)
   (wal-require-ordinary-record-type type)
@@ -1554,18 +1555,20 @@ short check alone cannot do so."
              (start (wal-next-record-start length))
              (segment (floor start +wal-segment-size+))
              (offset (mod start +wal-segment-size+))
-             ;; Large page-image records can reuse the already assembled bytes.
-             (split-p (and (= type +wal-record-pages+) (>= length (* 8 +blcksz+))))
-             (record (if split-p
-                         (wal-encode-record-header type xid start length payload payload-start payload-end)
-                         (wal-encode-record type xid start payload payload-start payload-end)))
+             (split-p (and (not owned-prefix-p) (= type +wal-record-pages+) (>= length (* 8 +blcksz+))))
+             (record (cond (owned-prefix-p
+                            (assert (= payload-start +wal-header-size+))
+                            (wal-seal-record payload type xid start length))
+                           (split-p
+                            (wal-encode-record-header type xid start length payload payload-start payload-end))
+                           (t (wal-encode-record type xid start payload payload-start payload-end))))
              (stream (wal-open-output segment)))
         (unless (= (or (file-position stream) offset) offset)
           (error "WAL segment ~a is not positioned at offset ~a" segment offset))
         (call-with-backend-io-wait
          :wal-write
          (lambda ()
-           (write-sequence record stream)
+           (write-sequence record stream :end (if split-p +wal-header-size+ length))
            (when split-p
              (write-sequence payload stream :start payload-start :end payload-end))))
         (setf *wal-end-lsn* (+ start length))
@@ -1839,8 +1842,8 @@ the transaction (see SnapBuildCommitTxn and CreateInitDecodingContext)."
         (declare (ignorable ,owner))
         ,@body))))
 
-(defconstant +wal-primary-page-spool-prefix-size+ 12
-  "The staged page record's version and end LSN fields.")
+(defconstant +wal-primary-page-spool-prefix-size+ +wal-header-size+
+  "Reserve the WAL header first, then reuse its bytes for spool version and end LSN.")
 
 (defun wal-read-primary-page-receipt (stream start end crc &optional buffer)
   "Read one local page record bound by its verified address and checksum.
@@ -2151,9 +2154,8 @@ Exclude buffers still held by a maintenance preflight."
                             (when gap-p (or gap-scratch (setf gap-scratch (make-page)))))
                            start lsn)))
            (multiple-value-bind (end crc)
-               (if (and compress-p receipt-source)
-                   (wal-append-record +wal-record-pages+ 0 event prefix event-end)
-                   (wal-append-record +wal-record-pages+ 0 event prefix))
+               (wal-append-record +wal-record-pages+ 0 event prefix
+                                  (or event-end (length event)) t)
              (unless (= lsn end)
                (error "WAL page-image LSN changed while appending"))
              (when receipt-observer
@@ -2426,7 +2428,10 @@ Single pages retain the caller's choice of buffered or positional writes.
 Default maintenance runs amortize slab filling over at least four pages.
 The explicit batching flag retains its existing short-run and deferral policy."
   (when cache-pages (assert (sb-thread:holding-mutex-p *wal-lock*)))
-  (let* ((page nil)
+  (let* ((buffers (and transaction-p (sb-thread:holding-mutex-p *wal-lock*)
+                       (wal-transaction-buffers-under-lock)))
+         (pool (when buffers (wal-transaction-buffers-pages buffers)))
+         (page nil)
          (maintenance-scratch (when (eq spool *wal-maintenance-batched-page-spool*)
                                 *wal-maintenance-page-write-scratch*))
          (slab (car maintenance-scratch))
@@ -2439,7 +2444,10 @@ The explicit batching flag retains its existing short-run and deferral policy."
          (batch-p (or transaction-p *wal-batch-page-writes-p* maintenance-scratch))
          ;; Keep scalar writes through the selected split page, even across records.
          (awaiting-split-p (and split-p fault-on-first-write)))
-    (labels ((scratch-page () (or page (setf page (make-page))))
+    (labels ((scratch-page ()
+               ;; Restoration overwrites every byte. Keep this vector private
+               ;; until all scalar writes and any split fault hooks return.
+               (or page (setf page (or (wal-take-recycled-dirty-page pool) (make-page)))))
              (apply-record (spans event)
                (loop with pending = spans
                      while pending
@@ -2492,7 +2500,10 @@ The explicit batching flag retains its existing short-run and deferral policy."
       (if receipt-source
           (wal-primary-map-page-receipts spool receipt-source #'apply-record)
           (wal-primary-map-page-spool spool #'apply-record
-                                      (and *smgr-deferred-write-owner* (null cache-pages))))))
+                                      (and *smgr-deferred-write-owner* (null cache-pages)))))
+    (when (and page pool)
+      (let ((*wal-dirty-page-recycle-pool* pool))
+        (wal-recycle-retired-dirty-page page t))))
   (values))
 
 (defun wal-clear-page-cache (&optional excluded-relfilenodes)

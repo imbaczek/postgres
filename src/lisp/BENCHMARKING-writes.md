@@ -2,6 +2,53 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 WAL page buffers
+
+On `7a339349ec3`, 79 of 261 mixed transaction CPU samples included WAL
+commit. Allocation profiles identified both the contiguous record copy
+and an 8 KiB apply workspace. Like [C WAL insertion](../backend/access/transam/xlog.c),
+the [primary writer](backend/storage/wal-core.lisp) can assemble one
+contiguous record. It reserves 32 bytes before the payload, fills the
+header and checksum in place, then reuses that space for spool metadata.
+The publication pressure estimate includes that reservation. Scalar apply
+borrows a private page from the bounded retirement pool through the last
+write. **Restart the Lisp image for this change.** A live image may still
+own queued spools with the previous layout. WAL bytes on disk are unchanged.
+
+An initial split write reduced allocation but raised median CPU by 3–4%.
+The single-write implementation kept the allocation savings. One-process
+comparisons and separate builds disagreed on serial timing. In particular,
+serial wall time rose 9–13% in two comparisons and fell 12% in another.
+The slowdown also affected BEGIN and SELECT. To account for variation
+across launches, both revisions were compiled the same way, with servers
+on CPU 9 and the client on CPU 11. Six fresh server pairs alternated
+launch and execution order. Each ran one ABBA or BAAB block per workload
+on fresh 2,048-row tables, checking count and sum after every batch.
+
+| Median over 12 pairs | Server CPU ms | Wall ms | Allocated MB |
+|---|---:|---:|---:|
+| 192 serial transactions | 90.42 → 91.08 | 224.91 → 218.36 | 16.86 → 10.54 |
+| 192 transactions, four clients | 75.57 → 76.06 | 98.57 → 95.70 | 14.13 → 10.94 |
+| UPDATE | 4.78 → 4.78 | 5.28 → 5.24 | 2.52 → 2.55 |
+| DELETE | 1.19 → 1.22 | 1.62 → 1.60 | 0.46 → 0.43 |
+| Indexed INSERT | 16.91 → 18.70 | 21.62 → 23.98 | 9.28 → 8.68 |
+| Heap INSERT | 8.62 → 8.43 | 12.81 → 12.63 | 6.57 → 6.22 |
+
+The short indexed INSERT regression occurred after other workloads, with
+GC in five of six first candidate batches. Running indexed INSERT alone
+for eight blocks per server pair gave 58/96 faster pairs, median CPU
+16.21 → 15.87 ms and total CPU 1,718 → 1,684 ms including GC. The
+repeatable gain is mixed allocation, down 37% serially and 23% concurrently.
+There is no clear mixed CPU win.
+
+Fresh C comparisons gave serial ratios of 3.57×, 3.40× and 2.84×.
+UPDATE and DELETE medians were 3.04× and 2.45×. Five of nine CPU pairs
+met 3×. All nine RSS growth ratios were below 0.34×. Absolute peaks
+reached 160,300 KiB on Lisp and 19,356 KiB on C. The local archive
+`../pg-ha-artifacts/pg-mixed-tx.963NDe` includes the trials, failures
+before the pressure and fixture fixes, and recovery logs. These P01
+diagnostics leave Suite v1 unchanged.
+
 ## P01 TOAST compression
 
 On `fa647049524`, PGLZ accounted for 27.5% of CPU samples. In the

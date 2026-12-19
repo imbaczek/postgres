@@ -25,7 +25,7 @@
              (= pages (wal-pressure-ticket-contributor-entries ticket))
              (= (* pages (+ 2 contributors)) (wal-pressure-ticket-contributor-cells ticket))
              (= records (wal-pressure-ticket-spool-records ticket))
-             (= (+ (* pages size) (* 16 records)) (wal-pressure-ticket-spool-bytes ticket))
+             (= (+ (* pages size) (* (+ 32 4) records)) (wal-pressure-ticket-spool-bytes ticket))
              (= (ceiling pages 2) (wal-pressure-ticket-disk-references ticket)))))))
 
 (cl-spec:defproperty projected-page-spool-has-independent-format-cost

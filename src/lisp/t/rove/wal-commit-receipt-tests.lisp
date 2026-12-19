@@ -267,9 +267,9 @@
          (progn
            (setf (symbol-function 'wal-append-batch-start) (lambda () 100)
                  (symbol-function 'wal-append-record)
-                 (lambda (type xid payload &optional (payload-start 0))
-                   (declare (ignore xid))
-                   (incf *wal-end-lsn* (+ +wal-header-size+ (- (length payload) payload-start)))
+                 (lambda (type xid payload &optional (payload-start 0) (payload-end (length payload)) owned-prefix-p)
+                   (declare (ignore xid owned-prefix-p))
+                   (incf *wal-end-lsn* (+ +wal-header-size+ (- payload-end payload-start)))
                    (when (member type (list +wal-record-catalog+ +wal-record-catalog-commit+))
                      (setf terminal *wal-end-lsn*))
                    *wal-end-lsn*)

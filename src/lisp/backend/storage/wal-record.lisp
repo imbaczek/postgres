@@ -185,13 +185,17 @@ other inputs and modified tables use the scalar recurrence. BYTES is read only."
   (wal-set-u64 bytes 20 xid)
   (wal-set-u32 bytes 28 0))
 
+(defun wal-seal-record (record type xid start length)
+  "Fill the reserved header and checksum only the used prefix of RECORD."
+  (wal-put-record-header record type xid start length)
+  (wal-set-u32 record 28 (wal-crc32 record 0 length))
+  record)
+
 (defun wal-encode-record (type xid start payload &optional (payload-start 0) (payload-end (length payload)))
   (let* ((length (+ +wal-header-size+ (- payload-end payload-start)))
          (record (make-array length :element-type '(unsigned-byte 8))))
-    (wal-put-record-header record type xid start length)
     (replace record payload :start1 +wal-header-size+ :start2 payload-start :end2 payload-end)
-    (wal-set-u32 record 28 (wal-crc32 record))
-    record))
+    (wal-seal-record record type xid start length)))
 
 (defun wal-encode-record-header (type xid start length payload payload-start &optional (payload-end (length payload)))
   "Encode a complete WAL header for a payload that will be written separately."

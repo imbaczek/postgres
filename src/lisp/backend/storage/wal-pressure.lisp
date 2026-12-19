@@ -79,7 +79,7 @@ They do not bound the transient allocation of an individual transaction.")
      keys
      (lambda (chunk image-bytes)
        (declare (ignore chunk))
-       (incf bytes (+ 16 image-bytes))
+       (incf bytes (+ +wal-primary-page-spool-prefix-size+ 4 image-bytes))
        (incf records))
      t)
     (wal-pressure-ticket-from-maps *wal-page-cache* *wal-page-cache-xids* resets bytes records)))
