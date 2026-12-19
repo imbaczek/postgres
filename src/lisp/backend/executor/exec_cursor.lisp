@@ -4297,6 +4297,35 @@ keep clauses that the admitted path or current bound value cannot enforce."
         ((exact-index-equality-path qual child relations) nil)
         (t qual)))
 
+(defun bind-unary-integer-prefilter (term)
+  "TERM compares a :FUNC with a non-NULL integer constant, in either order.
+Reject only definite mismatches of the native call and the constant.
+The page reader calls the resolved evaluator on visible rows. Survivors
+still run the original expression, so the call must be immutable. Even a
+strict function could return NULL and require the right side of AND."
+  (let* ((reversed-p (eq (first (third term)) :const))
+         (call (if reversed-p (fourth term) (third term)))
+         (constant (second (if reversed-p (third term) (fourth term))))
+         (arguments (third call))
+         (column (first arguments))
+         (signature (getf (cdddr call) :builtin-argument-types))
+         (operator (signed-integer-filter-operator (second term) reversed-p)))
+    (when (and operator (eq (first column) :col) (null (rest arguments))
+               (not (getf (cdddr call) :routine-signature))
+               (consp signature) (null (rest signature))
+               (eq (first signature) (expr-type column))
+               (member (first signature) '(:int2 :int4 :int8)))
+      (let* ((builtin (find-scalar-builtin-signature (second call) signature))
+             (evaluate (and builtin (scalar-builtin-evaluator builtin))))
+        (when (and evaluate (not (consp evaluate))
+                   (scalar-builtin-strict-p builtin)
+                   (eq (scalar-builtin-volatility builtin) :immutable)
+                   (eq (scalar-builtin-result-type builtin) (expr-type call)))
+          (values (1- (second column))
+                  (lambda (value)
+                    (let ((result (funcall evaluate value)))
+                      (or (eq result +null+) (funcall operator result constant))))))))))
+
 (defun bind-leading-integer-comparison (qual)
   "Bind the leftmost comparison for rejecting heap tuples before decoding.
 Only false short-circuits SQL AND. A NULL constant must still allow the
@@ -4311,6 +4340,8 @@ tuples with NULL attributes."
                    (member (expr-type right) '(:int2 :int4 :int8))
                    (or (and (eq (first left) :const) (integerp (second left)))
                        (and (eq (first right) :const) (integerp (second right)))))
+          (when (or (eq (first left) :func) (eq (first right) :func))
+            (return-from bind-leading-integer-comparison (bind-unary-integer-prefilter term)))
           (multiple-value-bind (test slot accept) (make-scalar-column-comparison-filter term)
             (when test
               (values slot accept

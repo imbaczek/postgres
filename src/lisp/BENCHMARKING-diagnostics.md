@@ -112,6 +112,43 @@ Sequential expression lookups took 15.54–19.07× and allocated about
 13.6 MB per 20 queries. Indexed inserts took 6.60–8.33×. Ordinary
 external creation and both concurrent drops passed every 3× pair.
 
+## P04 unary integer predicates
+
+The [scan executor](backend/executor/exec_cursor.lisp) can reject a
+visible tuple before decoding the full row when the leftmost predicate
+compares a unary integer call with a constant. It resolves a strict,
+immutable native descriptor once and calls its evaluator on the column
+value. This preserves range errors such as PostgreSQL's
+[int4abs overflow](../backend/utils/adt/int.c). Surviving rows, NULLs
+and unsupported layouts still run the original expression. Stored
+routines and instrumented scans keep their existing paths.
+
+On CPU 9, three blocks alternated disabled, enabled, enabled, disabled
+in the same server. Each batch issued 20 lookups over 10,000 rows.
+Percentages are medians of six individual paired changes. All 18 unary
+pairs used less CPU and allocated less. Direct integer equality served
+as a control.
+
+| Leading expression | CPU ms disabled → enabled | CPU change | Allocation change |
+|---|---:|---:|---:|
+| int4 abs | 78.04 → 11.31 | −85.56% | −93.75% |
+| int2abs | 72.27 → 12.43 | −82.93% | −93.80% |
+| int8not | 69.98 → 9.83 | −85.89% | −93.55% |
+| int4 column | 9.41 → 9.39 | −0.36% | −1.13% |
+
+Fresh P04 sequential lookup pairs on CPU 11 passed 12/12 at 3× CPU.
+Median ratios for 1%, 10%, 90% and 100% were 2.78×, 2.66×, 2.33×
+and 2.32×. The following inserts still passed only 2/12 with medians
+of 3.05–3.34×. RSS growth passed 24/24 at 2×. Absolute peaks reached
+160,876 KiB on Lisp and 19,820 KiB on C.
+
+The P02 rows-only scan and both P03 composite controls passed 7/9 CPU
+pairs at 3× and all nine RSS growth pairs at 2×. The rows-only scan
+and indexed composite each missed once, with medians of 2.79× each.
+Control peaks reached 164,572 KiB on Lisp and 29,752 KiB on C.
+All 117 SQL comparisons matched C across three widths, including
+reversed operands, NULLs, overflow, short-circuiting and deleted rows.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

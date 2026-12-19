@@ -1888,6 +1888,63 @@ DROP VIEW IF EXISTS v, w CASCADE")
                          (progn (funcall predicate tuple 0 (1- end) 0) nil)
                        (pg-error (e) (string= "XX001" (pg-error-sqlstate e))))))))))
 
+(cl-spec:defproperty unary-integer-prefilter-matches-sql
+    ((value (range integer -32767 32767)) (limit (range integer -32768 32767)))
+  (:about bind-unary-integer-prefilter bind-leading-integer-comparison)
+  (:trials (:normal 100))
+  (loop for type in '(:int2 :int4 :int8)
+        for name in '("abs" "int4abs" "int8not")
+        for column = (list :col 2 :type type)
+        for call = (list :func name (list column) :type type :builtin-argument-types (list type))
+        for constant = (list :const limit :type :int4)
+        always
+        (loop for op in '("=" "<>" "<" ">" "<=" ">=")
+              always
+              (loop for arguments in (list (list call constant) (list constant call))
+                    for term = (list :binop op (first arguments) (second arguments) :type :bool)
+                    always
+                    (multiple-value-bind (slot accept) (bind-leading-integer-comparison term)
+                      (and (eql slot 1)
+                           (eql (funcall accept value) (true-p (eval-expr term (vector 0 value))))))))))
+
+(rove:deftest unary-integer-prefilter-needs-native-binding
+    (unit-check-property 'unary-integer-prefilter-matches-sql)
+  (let ((call '(:func "abs" ((:col 1 :type :int4)) :type :int4))
+        (signature '(:builtin-argument-types (:int4))))
+    (flet ((bind (expr)
+             (bind-leading-integer-comparison
+              (list :binop "=" expr '(:const 3 :type :int4) :type :bool))))
+      (rove:ok (null (bind call)))
+      (rove:ok (null (bind (append call '(:builtin-argument-types (:int8))))))
+      (rove:ok (null (bind (append call signature '(:routine-signature ("abs" :int4))))))
+      (multiple-value-bind (slot accept) (bind (append call signature))
+        (rove:ok (eql slot 0))
+        (rove:ok (funcall accept -3))
+        (rove:ok (not (funcall accept -4)))
+        (rove:ok (handler-case (progn (funcall accept -2147483648) nil)
+                   (pg-error (e) (string= "22003" (pg-error-sqlstate e)))))))))
+
+(rove:deftest unary-integer-page-filter-preserves-unknown
+    (let* ((columns (vector (make-pg-column :type :int4)))
+           (call '(:func "abs" ((:col 1 :type :int4)) :type :int4 :builtin-argument-types (:int4)))
+           (term (list :binop "=" call '(:const 3 :type :int4) :type :bool))
+           (zero '(:const 0 :type :int4))
+           (division (list :binop "/" '(:const 1 :type :int4) zero :type :int4))
+           (qual (list :and term (list :binop ">" division zero :type :bool) :type :bool)))
+      (multiple-value-bind (slot accept row-test) (bind-leading-integer-comparison qual)
+        (let ((rejector (make-integer-column-page-predicate columns slot accept t)))
+          (rove:ok (null row-test))
+          (dolist (value (list -4 -3 +null+))
+            (let* ((row (vector value))
+                   (tuple (form-heap-tuple row columns +frozen-xid+ 0 0 0 1))
+                   (mask (page-u16 tuple +heap-tuple-infomask-off+))
+                   (reject (nth-value 1 (funcall rejector tuple 0 (length tuple) mask))))
+              (rove:ok (eql reject (eql value -4)))
+              (if reject
+                  (rove:ok (not (true-p (eval-expr qual row))))
+                  (rove:ok (handler-case (progn (eval-expr qual row) nil)
+                             (pg-error (e) (string= "22012" (pg-error-sqlstate e))))))))))))
+
 (rove:deftest leading-integer-filter-respects-and-order
     (unit-check-property 'leading-integer-page-test-matches-sql)
   (let ((bound '(:binop "<" (:const 7 :type :int4) (:col 2 :type :int8) :type :bool))
