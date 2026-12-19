@@ -92,9 +92,20 @@ and two permutation arrays, which ordinary runs do not own."
            (multiple-value-prog1
                (sb-sys:with-interrupts
                  (with-query-temp-output (pathname output t #'register-run)
-                   (dolist (item sorted)
-                     (write-query-sort-spill-item output pathname buffer item)
-                     (setf last-item item))
+                   ;; A run is private until close. Account for complete frames
+                   ;; together, flushing before a large or textual record.
+                   (let ((used 0))
+                     (dolist (item sorted)
+                       (let ((size (encode-query-sort-spill-item item buffer used)))
+                         (cond (size (incf used size))
+                               ((zerop used) (write-text-sort-spill-item output pathname item))
+                               (t
+                                (write-compact-sort-spill-frame output pathname buffer 0 used)
+                                (setf used 0)
+                                (write-query-sort-spill-item output pathname buffer item))))
+                       (setf last-item item))
+                     (when (plusp used)
+                       (write-compact-sort-spill-frame output pathname buffer 0 used)))
                    (let ((start (and order sorted (query-sort-item-key (first sorted) (first order) 0)))
                          (end (and order last-item (query-sort-item-key last-item (first order) 0))))
                      (values pathname (and (typep start 'fixnum) start) (and (typep end 'fixnum) end)))))

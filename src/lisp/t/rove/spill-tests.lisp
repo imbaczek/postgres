@@ -226,6 +226,39 @@
             (rove:ok (eq bytes (field consumed 1)))
             (rove:ok (equalp bytes #(41 41))))))))
 
+(rove:deftest sort-run-blocks-preserve-records-and-quota
+    (let* ((*query-temp-file-limit-bytes* nil)
+           (*query-temp-directory* (uiop:temporary-directory))
+           (*statement-resource-usage* (make-statement-resource-usage))
+           (buffer (make-query-sort-spill-buffer 128))
+           (items (loop for index below 20
+                        for value = (case index
+                                      (5 (make-string 90 :initial-element #\x))
+                                      (9 1.5d0)
+                                      (13 (make-string 200 :initial-element #\y))
+                                      (otherwise "é"))
+                        collect (make-query-sort-item index nil (vector index value)))))
+      (with-query-temp-files
+        (flet ((write-run () (write-query-sort-run (reverse items) nil buffer)))
+          ;; Compare with the ordinary record writer across short tails,
+          ;; a text fallback, an oversized row and the final partial block.
+          (let* ((file (with-query-temp-output (path stream t nil)
+                         (dolist (item items)
+                           (write-query-sort-spill-item stream path buffer item))
+                         path))
+                 (reference (read-bounded-regular-file file 4096))
+                 (bytes (length reference)))
+            (setf (query-temp-quota-limit *query-temp-quota*) (* 2 bytes))
+            (let ((run (write-run)))
+              (rove:ok (equalp reference (read-bounded-regular-file run 4096)))
+              (rove:ok (= (* 2 bytes) (query-temp-quota-used-bytes *query-temp-quota*)
+                          (statement-resource-usage-spill-written-bytes *statement-resource-usage*)))
+              (delete-query-temp-file run))
+            (decf (query-temp-quota-limit *query-temp-quota*))
+            (rove:ok (equal "53400" (handler-case (write-run)
+                                      (pg-error (condition) (pg-error-sqlstate condition)))))
+            (rove:ok (= bytes (query-temp-quota-used-bytes *query-temp-quota*))))))))
+
 (rove:deftest sort-spill-compact-frame-at-offset
     (let* ((item (make-query-sort-item 12 nil #("é" ":" -2147483648 2147483647)))
            (reference (make-query-sort-spill-buffer))

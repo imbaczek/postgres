@@ -3246,6 +3246,50 @@ and 18,364 KiB. Suite v1 is unchanged. The local archive
 `../pg-ha-artifacts/pg-forward-null.hlGQAC` contains the traces, timings,
 332 window differential cases and 33 additional SQL comparisons.
 
+## Writing blocks of sorted records
+
+The six 64 kB queries used 36 initial runs. Three queries streamed
+disjoint runs and the other three merged two to five inputs at a time.
+Trying the sequential spill block reader saved 0.64% CPU overall while
+raising allocation 0.93%. The independent derived and terminal sorts
+used 1.06% and 4.79% more CPU. That read experiment was discarded.
+
+PostgreSQL's [LogicalTapeWrite](../backend/utils/sort/logtape.c) fills
+a block before sending it to the tape set. Ordinary Lisp sorts now pack
+complete frames in the existing 4 KiB scratch buffer before writing
+and charging them together. A record that does not fit is retried
+after flushing the completed prefix. An empty-buffer miss goes directly
+to the general writer. A separate trace counted 290 temporary-file
+accounting calls across the six queries, down from 9,000. Both arms
+charged 595,340 bytes with identical totals per query.
+
+On CPU 6 the final writer alternated with the `3061e9ce1c7` run writer
+in 12 balanced pairs of 20 executions each. All rows matched C. Total
+CPU fell 2.03% and allocation rose 0.01%. Median paired CPU fell for
+all six queries. The earlier trial with the opposite start order and
+an extra encoding attempt on empty-buffer misses saved 3.19% total CPU.
+
+| Lookup | Paired CPU | Accounting calls | Median CPU vs C |
+|---|---:|---:|---:|
+| bigint LAG | −2.11% | 1,000 → 26 | 3.95× |
+| smallint LEAD | −3.37% | 2,000 → 48 | 4.34× |
+| LEAD IGNORE NULLS | −3.42% | 1,000 → 26 | 4.60× |
+| Frame | −1.07% | 2,000 → 52 | 4.57× |
+| Mixed | −1.24% | 2,000 → 52 | 3.90× |
+| varchar(127) LAG | −2.36% | 1,000 → 86 | 3.63× |
+
+The three existing 2,048-row external sorts at 128 kB used eight pairs
+of ten executions. Total CPU fell 3.34% inside derived tables and 2.96%
+on the terminal path. Allocation fell 0.07% and 0.09% respectively.
+
+Three fresh server pairs per query passed 1/18 CPU at 3× and 18/18
+ready-relative RSS at 2×, peaking at 160,372 KiB Lisp and 20,352 KiB C.
+All six CPU medians remain above target. The 13-expression control
+passed 39/39 CPU and RSS growth with peaks of 159,292 and 18,104 KiB.
+The local archive `../pg-ha-artifacts/pg-sort-read.x4DIIl` contains
+the traces, comparisons, discarded read patch and regression logs.
+Suite v1 is unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

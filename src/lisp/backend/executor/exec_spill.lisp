@@ -1956,31 +1956,34 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
 (declaim (inline write-compact-sort-spill-frame))
 
 (defun write-compact-sort-spill-frame (stream pathname buffer start end)
-  "Write a bounded encoded frame and apply ordinary temporary-file accounting."
+  "Write one or more complete encoded frames and apply ordinary temporary-file accounting."
   (let ((size (- end start)))
     (query-temp-check-space pathname size)
     (write-sequence buffer stream :start start :end end)
     (query-temp-account-space pathname size stream)))
+
+(defun write-text-sort-spill-item (stream pathname item &optional wire-text-slots)
+  "Write the general representation after a compact encoding failed in an empty buffer."
+  (query-temp-check-space pathname 1)
+  (write-byte #xff stream)
+  (query-temp-account-space pathname 1 stream)
+  (query-spill-write-record
+   stream
+   (if wire-text-slots
+       ;; The general format must retain the SQL text representation.
+       (map 'vector (lambda (value slot)
+                      (if (and (= slot 1) (typep value '(vector (unsigned-byte 8))))
+                          (bytes->string value :compact-ascii-p t)
+                          value))
+            item wire-text-slots)
+       item)))
 
 (defun write-query-sort-spill-item (stream pathname buffer item &optional wire-text-slots)
   "Write ITEM to the owned sort run and account for its temporary-file bytes."
   (let ((size (encode-query-sort-spill-item item buffer 0 (length buffer) wire-text-slots)))
     (if size
         (write-compact-sort-spill-frame stream pathname buffer 0 size)
-        (progn
-          (query-temp-check-space pathname 1)
-          (write-byte #xff stream)
-          (query-temp-account-space pathname 1 stream)
-          (query-spill-write-record
-           stream
-           (if wire-text-slots
-               ;; The general format must retain the SQL text representation.
-               (map 'vector (lambda (value slot)
-                              (if (and (= slot 1) (typep value '(vector (unsigned-byte 8))))
-                                  (bytes->string value :compact-ascii-p t)
-                                  value))
-                    item wire-text-slots)
-               item))))))
+        (write-text-sort-spill-item stream pathname item wire-text-slots))))
 
 (defstruct (sort-merge-frame (:constructor %make-sort-merge-frame (bytes slots)))
   bytes slots item)
