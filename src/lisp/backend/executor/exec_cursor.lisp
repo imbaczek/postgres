@@ -2940,7 +2940,8 @@ owner, the iterator creates one and closes it after the reader and input."
                       (lambda (arena)
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
-                                             (lambda (iterator) (setf reader iterator)))))
+                                             (lambda (iterator) (setf reader iterator))
+                                             (not (or distinct-node sorted-item-consumer)))))
                    (setf reader sorted)
                    (when (and items resident-items-consumer (eq method :in-memory))
                      (funcall resident-items-consumer items))

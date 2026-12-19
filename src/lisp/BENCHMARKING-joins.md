@@ -3379,6 +3379,44 @@ All 13 expression CPU medians met 3×. All six 64 kB medians missed.
 Mixed collected in all three trials, with median CPU 6.59× including
 GC and 3.85× excluding it. Suite v1 is unchanged.
 
+## Reusing external sort envelopes
+
+The compact decoder accounted for 963/4,000 allocation samples on the
+mixed window query. PostgreSQL's [final merge](../backend/utils/sort/tuplesort.c)
+recycles memory when the caller requests the next tuple. For ordinary
+SELECT sorts the merge reader owns the outer record vector, while its
+row, keys and metadata can outlive that pull. Decode with reuse depth
+zero to replace the outer slots without modifying their previous contents.
+DISTINCT and callbacks that see sort items keep independent records.
+The decoder fell to 586/4,000 samples.
+
+The supplemental archive `../pg-ha-artifacts/pg-sort-envelope.5G7hkP`
+contains the paired scripts and logs. The `kol` runs alternate the
+previous SELECT iterator from `8f576c7f396` and the new one on the same
+server. Every result matched C. The six 64 kB queries used 12 pairs of
+20 executions each. The two independent groups of three 2,048-row sorts
+used eight pairs of ten executions each at 128 kB.
+
+| Group | Total CPU | Allocation | Lower allocation | Faster pairs |
+|---|---:|---:|---:|---:|
+| Windows | −1.61% | −6.49% | 72/72 | 43/72 |
+| Terminal sorts | −1.27% | −6.23% | 24/24 | 13/24 |
+| Derived sorts | −3.34% | −6.15% | 24/24 | 17/24 |
+
+Allocation is the repeatable gain. Clearing each vector first cost 1.16%
+window CPU. The first depth-based version measured +0.15% window CPU
+and −6.49% allocation. Its 13 expression controls measured +3.20% CPU
+and +0.01% allocation. With the starting order reversed the final version
+measured −0.90% CPU and +0.04% allocation on those controls.
+
+Three fresh server pairs per case passed 38/39 expression CPU comparisons
+at 3× (7/39 at 2×) and 39/39 ready-relative RSS comparisons at 2×.
+Absolute peaks were 159,308 KiB Lisp and 18,236 KiB C. All six 64 kB
+CPU medians still missed, with 0/18 raw CPU passes and 18/18 RSS passes
+at 2×. Peaks were 160,904 and 20,192 KiB respectively. The mixed query
+collected in all three trials, with median CPU 6.86× including GC and
+3.92× excluding GC. These diagnostics leave Suite v1 unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

@@ -1841,11 +1841,12 @@ fields are validated UTF-8 supplied by the terminal producer."
           (t (subseq buffer start end)))))
 
 (defun decode-query-sort-spill-item (buffer end &optional wire-text-slots (start 0)
-                                                  projected-key-slots projected-keys reusable-vector)
+                                                  projected-key-slots projected-keys reusable-vector (reuse-depth 2))
   "Decode a compact frame in BUFFER spanning [START, END).
 WIRE-TEXT-SLOTS marks terminal result fields that may borrow bytes until the next decode.
 A mixed terminal spool can supply masks for multiple record widths.
-REUSABLE-VECTOR and its payloads belong to a consumed sort row.
+REUSE-DEPTH zero recycles only REUSABLE-VECTOR. The default also recycles
+its child vectors and their payloads when the consumer has released them.
 For an intermediate merge, fill PROJECTED-KEYS and return the sequence without
 materializing the other fields. Return NIL for an envelope that needs ordinary replay."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
@@ -1949,7 +1950,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
                 (unless (= position end) (error "Invalid sort spill item length"))
                 (when (zerop remaining) sequence))))
           ;; The sort envelope and its row and key vectors own their decoded fields.
-          (let ((value (take-value wire-text-slots nil nil reusable-vector (if reusable-vector 2 0))))
+          (let ((value (take-value wire-text-slots nil nil reusable-vector reuse-depth)))
             (unless (= position end) (error "Invalid sort spill item length"))
             value)))))
 
@@ -2017,7 +2018,7 @@ materializing the other fields. Return NIL for an envelope that needs ordinary r
              (typep stream '(or file-stream hash-spill-input)))
     (charge-statement-resource statement-resource-usage-spill-read-bytes size)))
 
-(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame reusable-vector)
+(defun read-query-sort-spill-item (stream buffer &optional wire-text-slots merge-frame reusable-vector reuse-mode)
   "Read and account for one sort record, or return the spill EOF marker.
 MERGE-FRAME is private to one intermediate input and reused only after its item is written."
   (let ((header (read-byte stream nil nil)))
@@ -2046,7 +2047,7 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
            (error "Invalid sort spill frame length"))
          ;; The validated frame length already includes the header bytes.
          (prog1 (or (when frame (decode-sort-merge-frame frame size header))
-                    (decode-query-sort-spill-item buffer size wire-text-slots 0 nil nil reusable-vector))
+                    (decode-query-sort-spill-item buffer size wire-text-slots 0 nil nil reusable-vector (if (eq reuse-mode :envelope) 0 2)))
            (account-compact-spill-read stream size)))))))
 
 (defun make-compact-spill-block-reader (stream buffer wire-text-slots)

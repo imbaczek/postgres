@@ -626,7 +626,7 @@
                                    (finish-query-temp-stream first t)
                                    (finish-query-temp-stream second t)))
                                (let ((reader (make-query-sort-merge-iterator
-                                              runs order :reuse-consumed-items-p t))
+                                              runs order :reuse-mode t))
                                      (first-item nil) (second-item nil))
                                  (unwind-protect
                                       (loop for row across rows for index from 0

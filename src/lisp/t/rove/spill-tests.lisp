@@ -34,6 +34,46 @@
                                    (close-sql-iterator reader)
                                    (close-sql-iterator input)))))))
 
+(cl-spec:defproperty retained-spill-sort-rows
+    ((width (range integer 1 32)))
+  (:about make-select-sort-iterator)
+  (:trials (:normal 5))
+  (let ((*backend* nil)
+        (*query-temp-directory* (uiop:temporary-directory)))
+    ;; Consecutive keys give disjoint runs. The permutation forces a merge.
+    (loop for stride in '(1 37)
+          always
+          (loop for projected-p in '(t nil)
+                always
+                (with-query-temp-files ()
+                                       (let* ((*statement-resource-usage* (make-statement-resource-usage))
+                                              (position 0)
+                                              (input (make-sql-iterator
+                                                      (lambda ()
+                                                        (when (< position 96)
+                                                          (let* ((id (mod (* stride position) 96))
+                                                                 (text (make-string width :initial-element (code-char (+ 65 (mod id 26)))))
+                                                                 (row (vector id text)))
+                                                            (incf position)
+                                                            (values (cons row (vector id)) t nil nil (vector id)))))))
+                                              (reader (make-select-sort-iterator input '(((:sort-output 1 :type :int4)))
+                                                                                 :memory-limit 1024 :projected-only-p projected-p))
+                                              (saved (unwind-protect
+                                                          (loop for (row present origins context presence) = (multiple-value-list (sql-iterator-next reader))
+                                                                while present collect (cons row presence))
+                                                       (close-sql-iterator reader))))
+                                         (and (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*))
+                                              (= (length saved) 96)
+                                              (loop for ((row . source) . presence) in saved for id from 0
+                                                    always (and (= id (svref row 0))
+                                                                (string= (svref row 1) (make-string width :initial-element (code-char (+ 65 (mod id 26)))))
+                                                                (if projected-p
+                                                                    (and (null source) (null presence))
+                                                                    (and (equalp source (vector id)) (equalp presence (vector id)))))))))))))
+
+(rove:deftest retained-spill-sort-rows-check
+    (unit-check-property 'retained-spill-sort-rows))
+
 (cl-spec:defproperty metadata-sort-retained-storage
     ((width (range integer 1 32)) (size (range integer 1 255)))
   (:about projected-sort-item-charge)
@@ -191,6 +231,17 @@
           (rove:ok (= (length expected) end))
           (rove:ok (equalp expected (subseq buffer 0 end)))
           (rove:ok (string= value (decode-query-sort-spill-item buffer end)))))))
+
+(rove:deftest compact-sort-reuses-only-the-envelope
+    (let* ((buffer (make-query-sort-spill-buffer))
+           (row (vector (copy-seq "one")))
+           (item (make-query-sort-item 1 nil row))
+           (end (encode-query-sort-spill-item (make-query-sort-item 2 nil #("two")) buffer 0))
+           (decoded (decode-query-sort-spill-item buffer end nil 0 nil nil item 0)))
+      (rove:ok (eq decoded item))
+      (rove:ok (not (eq row (query-sort-item-row decoded))))
+      (rove:ok (equalp (query-sort-item-row decoded) #("two")))
+      (rove:ok (equalp row #("one")))))
 
 (rove:deftest compact-sort-reuses-only-consumed-payloads
     (let ((buffer (make-array 512 :element-type '(unsigned-byte 8))))
