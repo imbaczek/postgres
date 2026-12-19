@@ -979,6 +979,29 @@
                                                           (t :external-runs))
                                                     (plan-node-metadata-sort-methods metadata)))))))))
 
+(rove:deftest projected-top-n-exchanges-borrowed-slots
+    (let* ((*query-temp-directory* (uiop:temporary-directory))
+           (table (make-pg-class :oid 91011 :name "top_slots"
+                                 :columns (vector (make-pg-column :type :int4)
+                                                  (make-pg-column :type :int4))))
+           (relations (list (list :table table :width 2 :path (make-select-scan-path)
+                                  :row-source (lambda () (list #(1 5) #(2 2) #(3 9) #(4 9) #(5 8) #(6 0))))))
+           (project '(:project ((:expr (:col 2 :type :int4)) (:expr (:col 1 :type :int4))
+                                (:expr (:col 2 :type :int4))) (:seq-scan 0 91011)))
+           (order '(((:sort-output 1 :type :int4) . t))))
+      (rove:ok (null (projected-top-n-scratch project relations '(((:col 1 :type :int4))))))
+      (dolist (memory '(1 100000))
+        (with-query-temp-files ()
+                               (multiple-value-bind (input scratch) (make-top-n-input-iterator project relations order t)
+                                 (rove:ok scratch)
+                                 (let ((sorted (make-select-sort-iterator input order :limit 3 :memory-limit memory
+                                                                                      :scratch scratch :projected-only-p t))
+                                       (rows nil))
+                                   (unwind-protect
+                                        (map-sql-iterator sorted (lambda (row) (push (coerce (car row) 'list) rows)))
+                                     (close-sql-iterator sorted))
+                                   (rove:ok (equal '((9 3 9) (9 4 9) (8 5 8)) (nreverse rows)))))))))
+
 (rove:deftest top-n-spill-charge-matches-serialized-item-estimate
     (dolist (sequence '(0 256 65536))
       (dolist (row (list #()

@@ -424,7 +424,8 @@ is raised only if comparison reaches it."
        (query-spill-value-size (select-top-n-item-presence item)))))
 
 (defun top-n-item-size-bound (columns slot)
-  "Bound the spill charge for a single-key identity scan with bounded columns."
+  "Bound the spill charge for a single-key scan using its retained columns.
+Charging both source and output is conservative for projection-only sorts."
   (let* ((null-size (load-time-value (query-spill-value-size +null+) t))
          (integer-size (load-time-value (query-spill-value-size #xffffffffffffffff) t))
          (uuid-size (load-time-value
@@ -917,6 +918,10 @@ that would need another pass must first write the remaining rows."
       (when (missing-scalar-sort-collation-p (expr-type key) (expr-collation key))
         (report-indeterminate-comparison-collation "<")))))
 
+(defun projected-sort-keys-p (order)
+  "True when every key can be read from the projected vector alone."
+  (every (lambda (entry) (eq (caar entry) :sort-output)) order))
+
 (defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
@@ -931,7 +936,7 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
          (single-order-key (and (null (cdr order)) (caar order)))
          ;; Both row layouts retain the projection through merge and spill.
          ;; Keep a separate vector only when the order includes computed keys.
-         (projected-keys-p (every (lambda (entry) (eq (caar entry) :sort-output)) order))
+         (projected-keys-p (projected-sort-keys-p order))
          (memory-limit (max 1 (or memory-limit (effective-query-work-memory-bytes))))
          (buffer (make-query-sort-run-buffer :order order :memory-limit memory-limit))
          (item-size-bound (and (cdr scratch) (top-n-key-cutoff-item-size-bound (cdr scratch))))

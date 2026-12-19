@@ -860,6 +860,50 @@ All 135 RSS growth pairs passed 3×. At 2×, three CPU pairs and 75 RSS
 growth pairs passed. Peak RSS reached 384,172 KiB Lisp and 99,248 KiB
 C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
 
+## P03 reusable top-N projection slots
+
+[PostgreSQL's bounded heap](../backend/utils/sort/tuplesort.c) discards
+losing candidates. The [Lisp iterator](backend/executor/exec_cursor.lisp)
+now projects selected columns into a reusable vector. An accepted row
+keeps that vector and returns the evicted one for the next projection.
+Index scans and prefiltered heap scans can also lend the source vector
+until the next pull. This requires a terminal projection of plain columns
+with all keys available in the output. Hidden keys, deferred evaluation,
+origin capture and instrumentation keep their existing paths. After
+switching to external runs the sorter copies each borrowed projection.
+
+On CPU 11, one server alternated the new path off and on for three
+ABBA blocks per case after warmup. The million-row fixture checked every
+returned ID. Values are median paired changes over six pairs per row.
+The equality index supplies tenant matches and still requires a sort.
+
+| Scan | Basis points | LIMIT | CPU | Allocation |
+|---|---:|---:|---:|---:|
+| Sequential | 5000 | 10 | −7.80% | −95.06% |
+| Sequential | 5000 | 100 | −13.85% | −95.02% |
+| Sequential | 5000 | 10000 | −3.32% | −90.14% |
+| Sequential | 1 | 10 | +0.73% | −0.01% |
+| Equality | 5000 | 10 | −14.11% | −83.03% |
+| Equality | 5000 | 100 | −16.59% | −83.00% |
+| Equality | 5000 | 10000 | −5.42% | −79.15% |
+| Equality | 1 | 10 | −5.59% | −66.18% |
+
+CPU improved in 39/48 pairs, by 7.48% on median. Four BAAB blocks
+on each existing smallint, bigint, dense and nullable control gave
+32 pairs of 30-query batches. Median CPU changed +0.34% and allocation
+−3.96%. Control CPU medians ranged from −1.70% to +1.44%.
+
+Three fresh C and Lisp server pairs ran all 30 sorted cases from
+[range-reference.py](t/range-reference.py). The ordered composite
+index bypasses sorting and was excluded from this supplemental check.
+At 3× CPU, sequential passed 43/45 pairs and 14/15 medians, equality
+33/45 and 10/15. At 2× CPU the combined count was 9/90 pairs.
+All 90 RSS growth comparisons met 2×. Absolute peaks were 289,276 KiB
+Lisp and 82,244 KiB C. At 5,000 basis points and LIMIT 10 the CPU
+medians still missed at 3.49× sequential and 3.04× equality.
+The local archive is `../pg-ha-artifacts/pg-topslots.L6oaLu`.
+Suite v1 is unchanged.
+
 ## P03 terminal top-N projections
 
 [PostgreSQL's bounded heap](../backend/utils/sort/tuplesort.c) discards

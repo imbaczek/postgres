@@ -2325,6 +2325,21 @@ WITH TIES needs the source environment to compare the boundary keys."
 (defvar *terminal-fetch-row* nil
   "Single-column output borrowed by a synchronous wire or FETCH receiver.")
 
+(defun make-borrowing-scan-input (input relations &optional only-slot)
+  "Borrow scan vectors through filters for consumers that finish each row
+before the next pull. Only a terminal wire receiver can borrow a datum too."
+  (case (first input)
+    (:index-scan
+     (let* ((relation (physical-scan-relation input relations))
+            (columns (pg-class-columns (getf relation :table)))
+            (scratch (list (make-array (length columns)))))
+       (instrument-physical-plan-iterator
+        input (make-select-scan-iterator input relations nil nil nil nil nil scratch nil nil only-slot))))
+    (:filter
+     (instrument-physical-plan-iterator
+      input (make-physical-filter-iterator input relations nil nil #'make-borrowing-scan-input only-slot t)))
+    (otherwise (make-physical-plan-iterator input relations))))
+
 (defun make-terminal-wire-column-iterator (node relations slot)
   "Project a terminal column, borrowing the row vector only for a synchronous receiver.
 Filters consume each borrowed scan row before the next pull. Other operators
@@ -2338,21 +2353,9 @@ use the ordinary iterator because they may retain input rows."
   (instrument-physical-plan-iterator
    node
    (make-mapping-sql-iterator
-    (labels ((build-input (input relations &optional only-slot)
-               (case (first input)
-                 (:index-scan
-                  (let* ((relation (physical-scan-relation input relations))
-                         (columns (pg-class-columns (getf relation :table)))
-                         (scratch (list (make-array (length columns)))))
-                    (instrument-physical-plan-iterator
-                     input (make-select-scan-iterator input relations nil nil nil nil nil scratch nil nil only-slot))))
-                 (:filter
-                  (instrument-physical-plan-iterator
-                   input (make-physical-filter-iterator input relations nil nil #'build-input only-slot)))
-                 (otherwise (make-physical-plan-iterator input relations)))))
-      (if *datum-origin-capture*
-          (make-physical-plan-iterator (third node) relations)
-          (build-input (third node) relations slot)))
+    (if *datum-origin-capture*
+        (make-physical-plan-iterator (third node) relations)
+        (make-borrowing-scan-input (third node) relations slot))
     (lambda (row)
       (if (and row (not *datum-origin-capture*))
           (let ((value (aref row slot))
@@ -2702,14 +2705,15 @@ Require the same plain column, type and outer value throughout the plan."
                (eq (expr-type outer) (expr-type key)))
       (make-select-scan-path :kind :index-scan :index index :qual qual :parameter-expr key))))
 
-(defun bind-slot-projection (targets &key retain-input-p destination)
+(defun bind-slot-projection (targets &key retain-input-p destination scratch)
   "Project bare columns into DESTINATION or a fresh result vector. RETAIN-INPUT-P
 requests the (values . environment) pair consumed by a general Project caller.
-When supplied, DESTINATION is borrowed until the next call, even in a pair."
+DESTINATION is borrowed until the next call. A bounded sort instead supplies
+SCRATCH because its current destination changes when the heap admits a row."
   (let ((slots (map 'vector (lambda (target) (1- (second (getf target :expr)))) targets)))
     (lambda (row origins)
       (declare (ignore origins))
-      (let ((result (or destination (make-array (length slots)))))
+      (let ((result (or destination (car scratch) (make-array (length slots)))))
         (dotimes (i (length slots))
           (setf (svref result i) (aref row (svref slots i))))
         (values (if retain-input-p (cons result row) result) nil)))))
@@ -4437,7 +4441,7 @@ variable-width field."
                           thereis (loop for test in tests thereis (not (funcall test value))))
                   t)))))))
 
-(defun make-prefiltered-scan (node relations qual slot comparison &optional bindings)
+(defun make-prefiltered-scan (node relations qual slot comparison &optional bindings reuse-row-p)
   "Reject mismatches before projection or TOAST materialization.
 The ordinary filter checks survivors and tuples with a noncanonical layout."
   (when (and (eq (first node) :seq-scan) (not *query-plan-instrumentation-p*)
@@ -4460,7 +4464,7 @@ The ordinary filter checks survivors and tuples with a noncanonical layout."
                                   (multiple-value-bind (match handled) (funcall predicate page start limit infomask)
                                     (values nil (and handled (not match))))))))))))
           (when rejector
-            (values (make-sequential-select-scan-iterator node relations relation :rejector rejector)
+            (values (make-sequential-select-scan-iterator node relations relation :rejector rejector :reuse-row-p reuse-row-p)
                     row-test)))))))
 
 (defun bind-integer-scan-conjunction (qual &optional page-tests-p)
@@ -4486,7 +4490,7 @@ Return column/literal tests separately for early rejection on heap pages."
               (nreverse bindings)))))
 
 (defun make-physical-filter-iterator (node relations &optional count-only-p probe
-                                                       (make-input #'make-physical-plan-iterator) only-slot)
+                                                       (make-input #'make-physical-plan-iterator) only-slot reuse-row-p)
   (let* ((qual (second node))
          (child (third node))
          (residual (index-scan-residual-filter qual child relations))
@@ -4520,7 +4524,7 @@ Return column/literal tests separately for early rejection on heap pages."
                                          (member (second qual) '("=" "<>" "<" "<=" ">" ">=") :test #'equal))
                                 (make-join-page-counter relation probe fast-filter slot accept-value span-compare)))))
           (multiple-value-bind (scan row-test)
-              (make-prefiltered-scan child relations qual slot span-compare bindings)
+              (make-prefiltered-scan child relations qual slot span-compare bindings reuse-row-p)
             (when (and scan row-test (not fast-filter)) (setf fast-filter row-test))
             (make-mapping-sql-iterator
              (or scan (funcall make-input child relations))
@@ -4548,13 +4552,44 @@ Return column/literal tests separately for early rejection on heap pages."
         (:nested-loop-join (make-physical-join-iterator node relations t))
         (otherwise (make-physical-plan-iterator node relations)))))
 
-(defun make-top-n-input-iterator (project relations order)
-  "Return the input iterator and, for identity scans, its mutable scan state.
+(defun projected-top-n-scratch (project relations order)
+  "Provide exchangeable slots for a terminal scan projection.
+Identity scans can lend the source vector itself. A subset or reordered
+projection needs its own vector, and every sort key must use that vector."
+  (when (and (eq (first project) :project) (not (fourth project))
+             (projected-sort-keys-p order)
+             (every (lambda (target) (eq (first (getf target :expr)) :col)) (second project)))
+    (let* ((scan (loop for node = (third project) then (third node)
+                       while (eq (first node) :filter) finally (return node)))
+           (relation (and (member (first scan) '(:seq-scan :index-scan))
+                          (physical-scan-relation scan relations))))
+      (when (and relation (not (getf relation :join-order-base)) (not (getf relation :virtual-p)))
+        (let* ((targets (second project))
+               (columns (pg-class-columns (getf relation :table)))
+               (bound (and order (null (cdr order))
+                           (top-n-item-size-bound
+                            (map 'vector (lambda (target)
+                                           (aref columns (1- (second (getf target :expr)))))
+                                 targets)
+                            (1- (second (caar order)))))))
+          (cons (make-array (length targets))
+                (when bound (make-top-n-key-cutoff :item-size-bound bound))))))))
+
+(defun make-top-n-input-iterator (project relations order projected-only-p)
+  "Return the input iterator and any mutable state shared with the collector.
 The state's CAR holds a reusable row and its CDR holds an optional key cutoff.
 The sorter takes ownership of retained vectors before the scanner can overwrite them."
-  (let ((input (and (not *datum-origin-capture*) (not *query-plan-instrumentation-p*)
-                    (not *query-sort-project*)
-                    (identity-projection-input project relations))))
+  (let* ((reuse-p (not (or *datum-origin-capture* *query-plan-instrumentation-p* *query-sort-project*)))
+         (input (and reuse-p (identity-projection-input project relations)))
+         (scratch (and reuse-p projected-only-p (not input)
+                       (projected-top-n-scratch project relations order))))
+    (when scratch
+      (let ((project-row (bind-slot-projection (second project) :scratch scratch)))
+        (return-from make-top-n-input-iterator
+          (values (make-mapping-sql-iterator
+                   (make-borrowing-scan-input (third project) relations)
+                   (lambda (row) (values (funcall project-row row nil) t nil)))
+                  scratch))))
     (if input
         (let* ((key (and (null (cdr order)) (caar order)))
                (cutoff (when (and (member (first key) '(:col :sort-output))
@@ -4864,20 +4899,21 @@ caller accepts a single COUNT(*) marker, including through identity views."
        (let* ((deferred (unless (and distinct-node (eql (fourth distinct-node) 0))
                           (sort-projection-deferred-slots node child)))
               (*query-sort-project* (and deferred (cons child deferred)))
-              (bounded-p (eq (first node) :top-n)))
+              (bounded-p (eq (first node) :top-n))
+              (projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
+                                     (eq (or distinct-node node) *select-terminal-sort-node*)
+                                     (null deferred)
+                                     (not *datum-origin-capture*))))
          (multiple-value-bind (input scratch)
              (if bounded-p
-                 (make-top-n-input-iterator child relations (second node))
+                 (make-top-n-input-iterator child relations (second node) projected-only-p)
                  (make-physical-plan-iterator child relations))
            (let ((buffer (make-select-sort-iterator
                           input (second node) :scratch scratch
                           :limit (and bounded-p (third node))
                           :metadata metadata :sorted-item-consumer sorted-item-consumer
                           :distinct-node distinct-node :sort-node node
-                          :projected-only-p (and (not (eq (first distinct-node) :hash-distinct-on))
-                                                 (eq (or distinct-node node) *select-terminal-sort-node*)
-                                                 (null deferred)
-                                                 (not *datum-origin-capture*)))))
+                          :projected-only-p projected-only-p)))
              (if deferred
                  (make-mapping-sql-iterator
                   buffer

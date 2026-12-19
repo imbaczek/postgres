@@ -142,6 +142,10 @@ paired checks for workloads outside the scored groups.
   server CPU on both engines. Separate allocation collection from CPU
   runs in supplemental diagnostics. Changing bounds still cost about
   30 µs more than repeated bounds on Lisp.
+  [Reusable top-N projection slots](BENCHMARKING-diagnostics.md#p03-reusable-top-n-projection-slots)
+  cut allocation 79–95% on broad sorted scans. The 30 sorted cases
+  passed 76/90 CPU pairs and 90/90 RSS pairs at 3×. Six CPU medians
+  still missed, including the broad sequential LIMIT 10 at 3.49×.
   [Partial index fallback](t/portal-snapshot.py) restores the original
   WHERE when admission rejects an index that proved a routine predicate.
   Ordered literal reuse still excludes partial indexes.
