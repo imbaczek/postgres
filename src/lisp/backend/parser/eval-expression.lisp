@@ -664,6 +664,26 @@ truncate and interpret the result at TYPE's signed width."
     (otherwise (- value))))
 
 (declaim (inline eval-function-expression))
+(defun native-unary-integer-column (call)
+  "Return the strict immutable evaluator and zero-based input slot for a
+native integer call. Stored routines and context-dependent evaluators
+must keep their normal execution environment."
+  (when (and (eq (first call) :func) (member (expr-type call) '(:int2 :int4 :int8)))
+    (let* ((arguments (third call))
+           (column (first arguments))
+           (signature (getf (cdddr call) :builtin-argument-types)))
+      (when (and (eq (first column) :col) (null (rest arguments))
+                 (not (getf (cdddr call) :routine-signature))
+                 (consp signature) (null (rest signature))
+                 (eq (first signature) (expr-type column))
+                 (member (first signature) '(:int2 :int4 :int8)))
+        (let* ((builtin (find-scalar-builtin-signature (second call) signature))
+               (evaluate (and builtin (scalar-builtin-evaluator builtin))))
+          (when (and evaluate (not (consp evaluate))
+                     (scalar-builtin-strict-p builtin)
+                     (eq (scalar-builtin-volatility builtin) :immutable)
+                     (eq (scalar-builtin-result-type builtin) (expr-type call)))
+            (values evaluate (1- (second column)))))))))
 (defun native-length-input (expression)
   "Return the inline length mode and operand of an exact native binding."
   (let* ((name (second expression))

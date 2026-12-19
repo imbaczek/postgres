@@ -85,6 +85,41 @@ def verify_build_probes(peers):
             assert ids == list(range(key, 1600, 4)), ids
 
 
+def verify_sparse_writes(peers):
+    compare(peers, "CREATE TABLE sparse_keys (id int PRIMARY KEY, k int, flag int)", [])
+    compare(peers, "CREATE UNIQUE INDEX sparse_abs ON sparse_keys (abs(k)) WHERE flag=1", [])
+    compare(peers, "CREATE INDEX sparse_other ON sparse_keys (k) WHERE flag=2", [])
+    # Descending keys exercise individual uniqueness probes across several batches.
+    values = ",".join(f"({i},{i-2000},{i % 3})" for i in range(1200))
+    compare(peers, "INSERT INTO sparse_keys VALUES " + values, [])
+    compare(peers, "INSERT INTO sparse_keys SELECT i, i, "
+            "CASE WHEN i%3=0 THEN 0 WHEN i%3=1 THEN 1 ELSE 2 END "
+            "FROM generate_series(3000,3099) AS g(i)", [])
+    # The excluded minimum integer would overflow if key evaluation came first.
+    compare(peers, "INSERT INTO sparse_keys VALUES (1300,-2147483648,0),"
+            "(1301,-2147483648,NULL),(1302,NULL,1),(1303,NULL,1)", [])
+    compare(peers, "INSERT INTO sparse_keys VALUES (1304,1999,0),(1305,1999,1),"
+            "(1306,-2147483648,1)", "23505")
+    compare(peers, "INSERT INTO sparse_keys VALUES (1304,42,1),(1305,-42,1)", "23505")
+    compare(peers, "INSERT INTO sparse_keys VALUES (1304,42,1),(1305,-2147483648,1)", "22003")
+    compare(peers, "UPDATE sparse_keys SET flag=flag+1 WHERE id<600", [])
+    compare(peers, "ANALYZE sparse_keys", [])
+    verify_sparse_probes(peers)
+
+
+def verify_sparse_probes(peers):
+    compare(peers, "SELECT count(*) FROM sparse_keys", [["1304"]])
+    for i in (0, 1, 63, 64, 255, 256, 598, 599, 600, 601, 1198, 3001, 3002, 3097):
+        key = i - 2000 if i < 1200 else i
+        flag = i % 3 + int(i < 600)
+        for name, condition, target in (("sparse_abs", f"abs(k)={abs(key)}", 1),
+                                        ("sparse_other", f"k={key}", 2)):
+            query = f"SELECT id FROM sparse_keys WHERE {condition} AND flag={target}"
+            plan = explain_text(peers[0], "EXPLAIN " + query)
+            assert f"Index Scan using {name}" in plan, plan
+            compare(peers, query, [[str(i)]] if flag == target else [])
+
+
 def verify_probe_width(peers):
     compare(peers, "CREATE TABLE probe_width (k int PRIMARY KEY)", [])
     compare(peers, "INSERT INTO probe_width VALUES (32768)," +
@@ -231,6 +266,7 @@ def main(reference_bin):
                 peers = (native, c)
                 verify_definition_errors(peers)
                 verify_build_order(peers)
+                verify_sparse_writes(peers)
                 verify_probe_width(peers)
                 verify_maintenance(peers)
                 verify_copy_and_null_uniqueness(peers)
@@ -244,6 +280,7 @@ def main(reference_bin):
             with contextlib.closing(Connection(server.port)) as native:
                 verify_restored_indexes((native, c))
                 verify_build_probes((native, c))
+                verify_sparse_probes((native, c))
         print("P04 index DDL and DML matched PostgreSQL C")
     finally:
         server.stop()

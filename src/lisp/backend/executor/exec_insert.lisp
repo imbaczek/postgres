@@ -161,8 +161,8 @@ can claim an ON CONFLICT tuple or ask the released-lock loop to wait."
 
 (defun literal-insert-batch-index-p (index)
   "Recognize index keys that can be prepared before earlier rows publish.
-Allow plain columns and built-in integer remainder with a small positive divisor.
-A stored predicate could call SQL or observe the order of row publication."
+Use the DML integer qualification proof for partial indexes. Exact native
+unary calls have no side effects and can be replayed on an arithmetic error."
   (labels ((positive-literal-p (form)
              (let ((value (if (and (eq (first form) :cast)
                                    (member (expr-type form) '(:int2 :int4 :int8)))
@@ -175,8 +175,8 @@ A stored predicate could call SQL or observe the order of row publication."
                   (eq (first (third form)) :col)
                   (member (expr-type (third form)) '(:int2 :int4 :int8))
                   (positive-literal-p (fourth form)))))
-    (and (null (pg-index-predicate index))
-         (every (lambda (key) (or (integerp key) (mod-key-p key)))
+    (and (batch-integer-qualification-p (pg-index-predicate index))
+         (every (lambda (key) (or (integerp key) (mod-key-p key) (native-unary-integer-column key)))
                 (index-key-specifications index)))))
 
 
@@ -189,24 +189,27 @@ A stored predicate could call SQL or observe the order of row publication."
 
 (defun prepare-insert-batch-index-keys (table indexes prepared)
   "Prepare keys and uniqueness flags in row-major order before any heap write.
-Return NIL to replay a rejected chunk."
+A NIL key marks a row outside a partial index. Predicate evaluation precedes
+key evaluation, so excluded rows cannot signal key errors. Return NIL for
+the entire matrix to replay a rejected chunk."
   (handler-case
       (when prepared
         (let* ((size (* (length prepared) (length indexes)))
-               (keys (make-array size))
-               (uniqueness-checks (make-array size :element-type 'bit))
+               (keys (make-array size :initial-element nil))
+               (uniqueness-checks (make-array size :element-type 'bit :initial-element 0))
                (key-offset 0))
           (loop for (row) in prepared
-                do (loop for index in indexes
-                         for values = (evaluate-index-key index row)
-                         for key = (index-storage-key index table values)
-                         do (when (or (btree-storage-key-p key)
-                                      (not (btree-singleton-entry-fits-p key)))
-                              (return-from prepare-insert-batch-index-keys nil))
-                            (setf (svref keys key-offset) key
-                                  (sbit uniqueness-checks key-offset)
-                                  (if (index-key-requires-uniqueness-check-p index values) 1 0))
-                            (incf key-offset)))
+                do (dolist (index indexes)
+                     (when (index-tuple-qualifies-p index row)
+                       (let* ((values (evaluate-index-key index row))
+                              (key (index-storage-key index table values)))
+                         (when (or (btree-storage-key-p key)
+                                   (not (btree-singleton-entry-fits-p key)))
+                           (return-from prepare-insert-batch-index-keys nil))
+                         (setf (svref keys key-offset) key)
+                         (when (index-key-requires-uniqueness-check-p index values)
+                           (setf (sbit uniqueness-checks key-offset) 1))))
+                     (incf key-offset)))
           (values keys uniqueness-checks)))
     (pg-error (condition)
       (unless (literal-insert-replayable-error-p condition)
@@ -269,6 +272,25 @@ hint vector. Hints expire on full descent or release of the index writer lock."
                  finally (return (values t leaves))))))))
 
 
+(defun compact-partial-index-batch (route keys position stride tids)
+  "Return the qualifying heap TIDs, packing their keys and probe hints in order.
+Only this index's column may move. Other indexes still need the original
+heap row positions and UPDATE probes need them until all checks finish."
+  (let ((leaves (btree-insert-route-checked-leaves route)))
+    (loop with target = position
+          with kept = 0
+          for tid in tids
+          for row from 0
+          for source from position by stride
+          for key = (svref keys source)
+          when key
+            collect tid
+            and do (setf (svref keys target) key)
+                   (when leaves (setf (svref leaves kept) (svref leaves row)))
+                   (incf target stride)
+                   (incf kept))))
+
+
 (defun publish-indexed-insert-batch (table relfilenode xid indexes prepared &key branch-scratch branch-scratches inline-toast-p update-candidates)
   "Publish the heap batch, then each index in row order under the writer locks.
 INLINE-TOAST-P permits an owned TOAST relation after the caller has checked
@@ -304,9 +326,12 @@ the locks held here have been released."
                                                                 (backend-command-id *backend*))
                                  (heapam-insert-formed-tuples relfilenode tuples xid))))
                   (unless tids (return-from publish-indexed-insert-batch nil))
-                  (loop for node in nodes for route in routes for position from 0
+                  (loop for node in nodes for route in routes for index in indexes for position from 0
                         for scratches = branch-scratches then (cdr scratches)
-                        do (btree-insert-batch-unlocked node route keys position index-count tids
+                        for entries = (if (pg-index-predicate index)
+                                          (compact-partial-index-batch route keys position index-count tids)
+                                          tids)
+                        do (btree-insert-batch-unlocked node route keys position index-count entries
                                                         (or (car scratches) branch-scratch)))
                   tids)))))))))
 

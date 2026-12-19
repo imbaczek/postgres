@@ -185,7 +185,7 @@ in six pairs. A longer control measured +0.38% with eight wins in 16
 pairs. Shuffled nonunique keys saved 29.97% CPU and 12.44% allocation
 in the longer run, winning all 16 pairs on both metrics.
 
-The [complete P04 rerun](index-reference-current.csv) on CPU 11 passed
+The complete P04 rerun at `5f7c2f9c6b0` on CPU 11 passed
 35/114 CPU pairs and 7/38 whole phases at 3×, with 10/38 passing medians.
 At 2× CPU, six pairs and two phases passed. All 114 RSS growth pairs
 passed 2×. Absolute peaks reached 170,812 KiB on Lisp and 31,528 KiB
@@ -196,6 +196,53 @@ partial builds took 4.91–5.21×. Concurrent unique creation fell to
 4.28× and four-group creation to 7.68×. Indexed inserts missed all
 24 pairs at 6.37–8.20× on median. Sequential lookups passed 11/12
 with one 3.057× observation and all four medians below 2.70×.
+
+## P04 indexed writes
+
+The [batch writer](backend/executor/exec_insert.lisp) now accepts
+integer predicates that already qualify for DML batching and the
+same strict, immutable native integer calls as the scan prefilter.
+Following [ExecInsertIndexTuples](../backend/executor/execIndexing.c),
+the predicate runs before the key expression. Excluded rows occupy
+empty positions through uniqueness checking so UPDATE still compares
+each key with the correct old TID. Each partial index then packs its
+keys, leaf hints and new TIDs together in input order. An arithmetic
+error during preparation returns the chunk to scalar execution so an
+earlier uniqueness conflict can still take precedence.
+
+On CPU 9 one server alternated parent, new, new, parent for three
+blocks using `5f7c2f9c6b0` for the parent admission and writer functions.
+Each arm seeded 500 rows in a fresh table before timing six inserts
+of 500 rows each. Changes are medians of individual paired percentages.
+All 42 expression pairs used less CPU and allocated less.
+
+| Index | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| Full int4 abs | 35.19 → 10.89 | −68.47% | −30.34% |
+| Partial 1% | 24.45 → 10.42 | −59.75% | −30.67% |
+| Partial 10% | 26.14 → 9.94 | −61.51% | −30.68% |
+| Partial 90% | 32.69 → 11.87 | −63.35% | −29.84% |
+| Partial 100% | 35.27 → 11.99 | −65.86% | −29.56% |
+| Unique int2abs at 50% | 30.84 → 12.03 | −61.09% | −32.84% |
+| Unique int8not | 33.74 → 11.82 | −65.32% | −34.01% |
+| Plain unique control | 11.65 → 11.61 | +1.60% | +0.26% |
+
+A longer plain unique control timed 12,000 rows per arm across 16
+pairs. CPU changed −0.82% and allocation −0.03%, with nine wins each.
+
+The [38-phase P04 comparison](index-reference-current.csv) on CPU 11
+passed 54/114 CPU pairs and 14/38 whole phases at 3×, with 18 passing
+medians. At 2× six CPU pairs and two phases passed. All 114 RSS growth
+pairs passed 2×. Absolute peaks reached 170,848 KiB on Lisp and 31,452
+KiB on C. The local archive is `../pg-ha-artifacts/pg-index-inserts.F6BnWb`.
+
+Indexed inserts moved from 0/24 to 20/24 at 3× CPU. Partial indexes
+at 1% and 10% each missed twice with medians of 3.545× and 3.074×.
+Unindexed inserts passed only 1/12 at 3.09–3.31× on median. All 12
+sequential lookup pairs passed. A separate trace of the differential
+test observed 1,200 literal rows, 100 generated rows and 600 updates
+in successful batches. All three error cases declined publication.
+Probes using both partial indexes matched C before and after restart.
 
 ## P01 four-session diagnostics
 

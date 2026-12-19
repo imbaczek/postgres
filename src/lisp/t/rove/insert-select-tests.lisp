@@ -1,5 +1,35 @@
 (in-package #:pg)
 
+(cl-spec:defproperty partial-index-batch-preserves-row-order
+    ((size (range integer 1 64)) (mask (range integer 0 65535)))
+  (:about compact-partial-index-batch)
+  (:trials (:normal 100))
+  (let* ((keys (make-array (* 3 size) :initial-element :other-index))
+         (leaves (make-array size))
+         (route (make-btree-insert-route :checked-leaves leaves))
+         (tids (loop for i below size collect (cons 42 (1+ i))))
+         (expected
+           (loop for i below size
+                 for keep = (logbitp (mod i 16) mask)
+                 do (setf (svref keys (1+ (* 3 i))) (and keep i)
+                          (svref leaves i) (+ 100 i))
+                 when keep collect i))
+         (selected (compact-partial-index-batch route keys 1 3 tids)))
+    (and (equal expected (mapcar (lambda (tid) (1- (cdr tid))) selected))
+         (loop for i in expected for offset from 0
+               always (and (= i (svref keys (1+ (* 3 offset))))
+                           (= (+ i 100) (svref leaves offset))))
+         (loop for i below size
+               always (and (eq :other-index (svref keys (* 3 i)))
+                           (eq :other-index (svref keys (+ 2 (* 3 i)))))))))
+
+(rove:deftest partial-index-batch-keeps-probe-hints-aligned
+    (unit-check-property 'partial-index-batch-preserves-row-order)
+  (let ((route (make-btree-insert-route))
+        (tids '((4 . 1) (4 . 2) (4 . 3))))
+    (rove:ok (null (compact-partial-index-batch route (vector nil nil nil) 0 1 tids)))
+    (rove:ok (equal '((4 . 2)) (compact-partial-index-batch route (vector nil #(1) nil) 0 1 tids)))))
+
 (rove:deftest insert-select-parser
     (dolist (sql '("INSERT INTO dst SELECT 1"
                    "INSERT INTO dst(id) SELECT 1 UNION ALL SELECT 2 RETURNING id"

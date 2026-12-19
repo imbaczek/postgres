@@ -93,7 +93,10 @@ paired checks for workloads outside the scored groups.
   [Batched construction](BENCHMARKING-diagnostics.md#p04-batched-index-construction)
   brought full expression builds to 4.53–4.87× and concurrent builds
   to 4.28–7.68×. Indexed inserts missed all 24 CPU pairs at 6.37–8.20×
-  on median. Check partial predicates, indexed inserts, repeated
+  on median. [Batched indexed writes](BENCHMARKING-diagnostics.md#p04-indexed-writes)
+  brought 20/24 indexed insert pairs under 3×. The 1% and 10% cases
+  still missed twice each, and unindexed inserts missed 11/12.
+  Check partial predicates, indexed inserts, repeated
   keys and external values together. Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 
