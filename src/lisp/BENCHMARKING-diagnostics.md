@@ -1025,6 +1025,52 @@ passed the frozen manifest checks. Each bounded case matched the
 independent trace on both candidates and distinct heap blocks. These
 diagnostic records do not change the paired Suite v1 scoreboard.
 
+## P03 fixed column demand
+
+The broad ordered scan in `pg-range-map.Bsispa/juprof.log` spent 69
+of 484 CPU samples in fixed-row decoding, including its callees.
+When the executor requests just one field, the scan now binds that
+field's reader and tuple-relative offset once. Compare C's
+[slot_deform_heap_tuple](../backend/executor/execTuples.c), which
+limits deformation to the requested attributes. A fixed prefix lets
+Lisp skip preceding fields and any unused variable-width tail. Heap
+visibility checks still precede decoding. A residual filter still
+receives all fields. NULL bitmaps and older tuple layouts fall back to
+normal deformation.
+
+Archive `../pg-ha-artifacts/pg-range-slot.OIysSp` contains five ABBA
+blocks on CPU 6 in `jvab.log`. The control restores the parent index
+iterator on the same server. Every query checks its ordered rows.
+Percentages are medians of paired changes relative to the control.
+
+| Selectivity | LIMIT | Queries per batch | CPU | Faster batches | Allocation |
+|---|---:|---:|---:|---:|---:|
+| 0.01% | 10 | 150 | +2.62% | 4/10 | −0.32% |
+| 0.1% | 100 | 150 | −1.85% | 6/10 | −0.32% |
+| 50% | 10,000 | 24 | −8.61% | 10/10 | −0.19% |
+
+The existing 16,384-row controls use a 127-byte payload. Four blocks
+of 180 queries per batch (`jvhold.log`) showed a 6.34% CPU increase
+for the dense predicate. Six blocks in reverse order with 600 queries
+per batch (`jvlong.log`) showed +2.31% there, +3.57% for smallint,
+−2.86% for bigint and +0.68% for nullable input. Short-query CPU
+remains mixed. Allocation fell 3.06–3.49% across both runs, in 79 of
+80 paired batches. The broad scan provides the clear CPU win.
+
+The mixed-type differential checks matched C for 36 ordered queries
+and 44 after adding columns with a missing default and NULL. They
+cover both scan directions with and without a residual predicate
+on the text tail (`jvmix.log`, `jvevolve.log`).
+
+The [supplemental comparison](range-reference-slot.csv) passed
+78/135 CPU pairs at 3×, up from 77. Complete CPU phases fell from
+20 to 17 of 45 and passing medians from 27 to 26. Sequential and
+equality controls passed 33 and 29 of 45 CPU pairs. Bounded scans
+rose from 10 to 16 of 45, with the 50% LIMIT 10,000 median at 2.05×.
+The median across bounded phase ratios remained high at 3.92×.
+RSS growth passed 135/135 pairs at 3×. Eight CPU and 60 RSS growth
+pairs passed 2×. Absolute peaks were 384,516 KiB Lisp and 111,512 KiB C.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

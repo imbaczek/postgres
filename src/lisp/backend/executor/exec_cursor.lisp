@@ -464,20 +464,24 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                 (setf (aref row slot) (heap-inline-octet-count-for-size (- raw-size 4)))
                 row))))))))
 
-(defun make-ephemeral-column-reader (columns slot row octet-slots)
-  "Fill one borrowed slot, falling back to tuple deformation for NULLs
-or a layout without a fixed prefix. No field may outlive the next pull."
-  (if (member slot octet-slots)
-      (make-inline-octet-column-reader columns slot row)
-      (let ((read-key (and (< -1 slot (length columns))
-                           (notany #'pg-column-dropped-p columns)
-                           (make-inline-integer-reader columns nil slot)))
-            (width (length columns)))
-        (when read-key
-          (lambda (page start limit infomask)
+(defun make-fixed-slot-reader (columns slot &optional row)
+  "Read one demanded fixed field without decoding its neighbors or an unused
+varlena tail. Sequential scans bind ROW here. Index scans supply their
+destination on each pull. Defer NULLs and older layouts to tuple deformation."
+  (when (and slot (< -1 slot (length columns)) (notany #'pg-column-dropped-p columns))
+    (let* ((column (aref columns slot))
+           (reader (fixed-heap-column-reader column))
+           (prefix (and reader (heap-fixed-prefix-end columns slot))))
+      (when prefix
+        (let* ((width (length columns))
+               (offset (align-up prefix (column-align column)))
+               (end (+ offset (column-fixed-size column))))
+          (lambda (page start limit infomask &optional (destination row))
             (when (canonical-inline-heap-row-p page start limit infomask width)
-              (setf (aref row slot) (funcall read-key page start limit))
-              row))))))
+              (unless (<= (+ start end) limit)
+                (ereport "XX001" "truncated heap attribute"))
+              (setf (aref destination slot) (funcall reader page (+ start offset)))
+              destination)))))))
 
 (defstruct (text-span-comparison (:constructor make-text-span-comparison (compare)))
   "A scalar comparison that accepts validated UTF-8. Other text predicates
@@ -1031,8 +1035,8 @@ later foreign writes. Own writes and private replacements must read afresh."
                                         &optional row-destination only-slot rescan reusable-p)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
 ROW-DESTINATION can be reused by a consumer that copies out its values before the next pull.
-ONLY-SLOT limits generic decoding when no remaining predicate needs other columns.
-The canonical reader may still decode the full row.
+ONLY-SLOT permits reading one fixed field or limiting generic decoding
+when no remaining predicate needs other columns.
 The scan owns its TID iterator and extends its protected release with page
 cleanup. For streaming joins return the reopener and an optional function
 to finish one private probe without closing the iterator. If it returns NIL,
@@ -1072,7 +1076,9 @@ the caller must close the iterator before reopening."
                     (setf handle (make-buf-page-handle))
                     (when (eq canonical-reader :unbound)
                       (setf canonical-reader
-                            (unless capture-p (make-canonical-heap-row-reader columns wire-text-slots)))))
+                            (unless capture-p
+                              (or (and row-destination (make-fixed-slot-reader columns only-slot))
+                                  (make-canonical-heap-row-reader columns wire-text-slots))))))
                   (let ((block (aref tid 0))
                         (offnum (aref tid 1))
                         (*datum-origin-capture* capture-p))
@@ -1244,7 +1250,8 @@ External and compressed values still require ordinary materialization."
 (defun make-scan-slot-reader (columns row slot octet-slots prefix-layout)
   "Fill a borrowed slot or fixed prefix. The ordinary fixed-row decoder
 requires the physical column count to equal the number of decoded slots."
-  (cond (slot (make-ephemeral-column-reader columns slot row octet-slots))
+  (cond ((and slot (member slot octet-slots)) (make-inline-octet-column-reader columns slot row))
+        (slot (make-fixed-slot-reader columns slot row))
         (prefix-layout
          (let ((width (length columns))
                (slots (cdr prefix-layout)))

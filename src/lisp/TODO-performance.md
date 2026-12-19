@@ -111,8 +111,11 @@ paired checks for workloads outside the scored groups.
   when investigating per-query overhead. C avoided all heap fetches
   for 12/15 probes in a separate replay. A [Lisp visibility trace](BENCHMARKING-diagnostics.md#visibility-of-the-pages-actually-read)
   found zero all-visible hits across 31,650 bounded candidates.
-  Profile startup costs for short probes and heap work for long
-  scans. Revisit index-only projection when the pages actually
+  [Fixed column demand](BENCHMARKING-diagnostics.md#p03-fixed-column-demand)
+  reduced broad ordered CPU 8.61% in paired trials. The supplemental
+  comparison passed 78/135 CPU and 135/135 RSS growth pairs, including
+  16/45 bounded CPU pairs. Investigate planning and startup costs for
+  the short probes. Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
