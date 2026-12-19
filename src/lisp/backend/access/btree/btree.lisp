@@ -673,6 +673,7 @@ After the leaf, visit the pending BLOCK at LEVEL before the children in STACK."
 
 (defstruct btree-scan-frame
   level entries page next end
+  bounds-checked-p
   (posting-position 0 :type fixnum)
   (posting-remaining 0 :type fixnum))
 
@@ -704,9 +705,9 @@ duplicates on either side of an equal separator."
   (with-buf-read-page (page (btree-scan-cursor-relfilenode cursor) block)
     (unless page (ereport "XX001" "index page ~a is missing" block))
     (let ((entries (when (plusp level) (coerce (btree-page-entries page t) 'simple-vector))))
-      (multiple-value-bind (first last)
+      (multiple-value-bind (first last checked)
           (if (zerop level)
-              (values 1 (page-lp-count page))
+              (btree-scan-leaf-range page (btree-scan-cursor-lower cursor) (btree-scan-cursor-upper cursor))
               (btree-scan-child-range entries (btree-scan-cursor-lower cursor)
                                       (btree-scan-cursor-upper cursor)))
         (when (<= first last)
@@ -720,7 +721,7 @@ duplicates on either side of an equal separator."
                                      page)
                             (copy-seq page)))))
             (push (make-btree-scan-frame :level level :entries entries
-                                         :next first :end last :page leaf)
+                                         :next first :end last :page leaf :bounds-checked-p checked)
                   (btree-scan-cursor-stack cursor))))))))
 
 (defun btree-scan-bound-allows-p (key bound direction)
@@ -902,7 +903,7 @@ line pointers and TIDs without pinning each field separately."
 
 #+x86-64
 (defun make-btree-plain-leaf-tid-puller ()
-  "Cache decoded TIDs for one unbounded cursor, advancing only when consumed.
+  "Cache decoded TIDs for one cursor over checked leaf intervals, advancing only when consumed.
 A detached clone reads from the ordinary frame position and never shares the
 refill buffer. The buffer only contains packed TIDs and does not retain pages."
   (let ((buffer nil)
@@ -911,7 +912,7 @@ refill buffer. The buffer only contains packed TIDs and does not retain pages."
     (lambda (cursor leaf-scratch tid-scratch)
       (block next-tid
         (let ((frame (car (btree-scan-cursor-stack cursor))))
-          (when (and frame (zerop (btree-scan-frame-level frame))
+          (when (and frame (btree-scan-frame-bounds-checked-p frame)
                      (zerop (btree-scan-frame-posting-remaining frame)))
             (let ((position (btree-scan-frame-next frame))
                   (step (btree-scan-cursor-step cursor)))
@@ -1106,9 +1107,19 @@ Reuse WORKSPACE only for one uninterrupted lease that excludes index changes."
       (walk level root)))
   (values))
 
+(defun btree-probe-leaf-bound (page slot bound slot-count)
+  "Compare a scan prefix without decoding a speculative tuple.
+Decline malformed and segmented entries so only the scalar scan can
+signal a decoding error, when the caller reaches that slot."
+  (with-live-page-item (page slot start size slot-count)
+    (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size t)
+      (when (and field (not (logbitp 15 field)))
+        (values (btree-bound-slice-order page (+ start 2) field bound) key-end count)))))
+
 (defun btree-page-key-lower-bound (page slot-count logical low high value-size &optional after-equal-p)
   "Search slots in [LOW, HIGH) for the first key not less than LOGICAL.
 SLOT-COUNT is the line pointer count from the same immutable PAGE snapshot.
+A leaf scan bound compares only its prefix and declines speculative decoding.
 With AFTER-EQUAL-P, search for the first key greater than LOGICAL instead.
 Return the bound, the matching value offset or NIL, the value offset of
 BOUND - 1 within the range, and the matching value count or NIL. An upper
@@ -1124,7 +1135,9 @@ the caller can use a linear scan."
         while (< low high)
         for mid = (ash (+ low high) -1)
         do (multiple-value-bind (order position count)
-               (btree-compare-page-key page mid logical value-size slot-count)
+               (if (btree-scan-bound-p logical)
+                   (btree-probe-leaf-bound page mid logical slot-count)
+                   (btree-compare-page-key page mid logical value-size slot-count))
              (declare (type (or null (integer -1 1)) order))
              (cond ((null order) (return nil))
                    ((or (plusp order) (and after-equal-p (zerop order)))
@@ -1132,6 +1145,38 @@ the caller can use a linear scan."
                    (t (setf high mid matched (and (zerop order) position)
                             matched-count (and matched count)))))
         finally (return (values low matched predecessor matched-count))))
+
+(defun btree-scan-leaf-range (page lower upper)
+  "Restrict a sorted leaf to the slots satisfying both prefix bounds.
+Probe the outside slots first so interior leaves cost two comparisons.
+Leave the full interval for scalar checks if a probe cannot safely
+compare a key, including holes, segmented keys and invalid extents."
+  (let* ((lower-offset (page-lower page))
+         (count (line-pointer-count-for-lower lower-offset)))
+    (when (or (zerop count) (not (or lower upper)))
+      (return-from btree-scan-leaf-range (values 1 count t)))
+    (unless (and (= (length page) +blcksz+)
+                 (btree-leaf-bounds-p lower-offset (page-upper page)
+                                      (page-u16 page +pd-special-off+)))
+      (return-from btree-scan-leaf-range (values 1 count nil)))
+    (flet ((edge (bound lower-p low)
+             (let* ((slot (if lower-p 1 count))
+                    (order (btree-probe-leaf-bound page slot bound count)))
+               (unless order
+                 (return-from btree-scan-leaf-range (values 1 count nil)))
+               (if (or (if lower-p (minusp order) (plusp order))
+                       (and (zerop order) (btree-scan-bound-inclusive-p bound)))
+                   (if lower-p 1 (1+ count))
+                   ;; Exclusive lower and inclusive upper both skip the equal run.
+                   (btree-page-key-lower-bound
+                    page count bound low (1+ count) 6
+                    (if lower-p (not (btree-scan-bound-inclusive-p bound))
+                        (btree-scan-bound-inclusive-p bound)))))))
+      (let* ((first (if lower (edge lower t 1) 1))
+             (past (when first
+                     (if (and upper (<= first count)) (edge upper nil first) (1+ count)))))
+        (if past (values first (1- past) t)
+            (values 1 count nil))))))
 
 (defstruct btree-rescan
   "Private images of the root and a repeatedly visited leaf for repeated equality probes.

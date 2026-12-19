@@ -103,11 +103,15 @@ paired checks for workloads outside the scored groups.
   sorted scans below 2× median CPU. The refresh passed 78/135 CPU
   and 135/135 RSS growth pairs. [Single-column LIMIT output](BENCHMARKING-diagnostics.md#p03-single-column-limit-output)
   reduced allocation 91% for 10,000-row ordered probes. The refresh
-  passed 81/135 CPU and 135/135 RSS growth pairs. Ordered composite
-  scans still miss 36/45 CPU pairs. Account for sampler sensitivity
+  passed 81/135 CPU and 135/135 RSS growth pairs.
+  [Bounded leaf intervals](BENCHMARKING-diagnostics.md#p03-bounded-leaf-intervals)
+  reduced broad ordered CPU 21.53% in paired trials. The supplemental
+  refresh passed 77/135 CPU and 135/135 RSS growth pairs. Ordered
+  scans still miss 35/45 CPU pairs. Account for sampler sensitivity
   when investigating per-query overhead. C avoided all heap fetches
-  for 12/15 probes in a separate replay. Check visibility coverage
-  and safe index-only projection for ordered scans.
+  for 12/15 probes in a separate replay. Lisp marked 2,004/4,425
+  pages all-visible. Assess safe index-only projection with heap
+  fallback on unmarked pages under concurrent writes and snapshots.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

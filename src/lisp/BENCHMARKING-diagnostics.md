@@ -957,6 +957,53 @@ At 50% the three limits reported 10, 88 and 88 heap fetches for
 10, 100 and 10,000 output rows. Visibility coverage can change with
 maintenance timing. These counters describe that replay only.
 
+## P03 bounded leaf intervals
+
+The B-tree cursor finds the first and last qualifying slots on each
+sorted leaf. It checks the edges first and searches only the boundaries
+that cut through the page. Compare C's [_bt_binsrch](../backend/access/nbtree/nbtsearch.c)
+and [_bt_readpage](../backend/access/nbtree/nbtreadpage.c). On x86-64
+the cursor can then batch ordinary TIDs within the checked interval.
+The frame advances only as the reader consumes TIDs. A probe that
+encounters a dead slot, segmented key or invalid extent leaves the
+page to scalar traversal. Heap visibility checks are unchanged.
+
+Archive `../pg-ha-artifacts/pg-range-visibility.bfLUBJ` contains
+five ABBA blocks on CPU 6 in `jtkab.log`. The control restores the
+prior search, frame construction and iterator selection in the same
+server. Every query checks its ordered rows. Changes below are medians
+of paired differences relative to the control.
+
+| Selectivity | LIMIT | Queries per batch | CPU | Faster batches | Allocation |
+|---|---:|---:|---:|---:|---:|
+| 0.01% | 10 | 150 | +0.21% | 5/10 | +0.98% |
+| 0.1% | 100 | 150 | +4.57% | 3/10 | +0.56% |
+| 50% | 10,000 | 24 | −21.53% | 10/10 | +1.89% |
+
+The broad scan also won all ten pairs before the final header guard
+(`jthab.log`, −25.44%). LIMIT 100 changed direction from −5.34% in
+that trial. The two short probes show no consistent gain. In four
+blocks of 180-query batches per control on 16,384 rows (`jtkhold.log`),
+paired CPU changed by −9.70% for smallint, −8.94% for bigint, −6.22%
+for the dense predicate and +0.83% for nullable input. Allocation
+increased 0.94–1.31% on those controls.
+
+The [supplemental C comparison](range-reference-leaves.csv) passed
+77/135 CPU pairs at 3×, down from 81. Sequential and equality controls
+fell from 37 and 35 to 36 and 31 of 45 respectively. Bounded scans
+rose from 9 to 10 of 45. Their median phase ratio fell from 4.43×
+to 3.89× and the broad LIMIT 10,000 case fell from 2.84× to 2.29×.
+Across the matrix 20/45 complete CPU phases and 27/45 CPU medians
+passed. RSS growth passed 135/135 pairs. Five CPU and 75 RSS growth
+pairs passed 2×. Absolute peaks were 390,504 KiB Lisp and 111,520 KiB C.
+The retention decision rests on the paired broad-scan result. The
+aggregate comparison shows no overall CPU gain.
+
+In a separate replay before this change (`jtvm.log`), 2,004 of 4,425
+Lisp heap pages were marked all-visible from seeding through all three
+plans. An extra VACUUM marked all 4,425. Neither the C comparison nor
+Suite v1 adds that maintenance step.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

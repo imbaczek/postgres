@@ -608,7 +608,7 @@
                  (let ((slots (page-lp-count page)))
                    (make-btree-scan-cursor
                     :step step
-                    :stack (list (make-btree-scan-frame :level 0 :page page
+                    :stack (list (make-btree-scan-frame :level 0 :page page :bounds-checked-p t
                                                         :next (if (plusp step) 1 slots)
                                                         :end (if (plusp step) slots 1))))))
                (read-scalar (cursor)
@@ -700,35 +700,92 @@
       (rove:ok (eql (when (<= -32768 n 32767) n)
                     (expression-index-probe-value cast :int8))))))
 
-(rove:deftest test-btree-scan-boundaries
-    (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
-           (upper (make-btree-scan-bound :prefix #(4)))
-           (entries #((#(9) . 11) (#(2 0) . 12) (#(2 1) . 13)
-                      (#(3) . 14) (#(4 0) . 15) (#(5) . 16)))
-           (leaf (btree-page-build
-                  '((#(2 0) 0 1) (#(3 0) 0 2) (#(4 0) 0 3)
-                    (#(4 1) 0 4) (#(4 2) 0 5) (#(5 0) 0 6)) nil)))
-      (rove:ok (equal '(2 4) (multiple-value-list (btree-scan-child-range entries lower upper)))
-               "an exclusive lower bound skips duplicate-only children")
-      (rove:ok (equal '(0 4) (multiple-value-list
-                              (btree-scan-child-range entries (make-btree-scan-bound :prefix #(2)) upper)))
-               "an inclusive lower bound keeps the preceding child despite its stale separator")
-      (rove:ok (btree-scan-empty-p lower (make-btree-scan-bound :prefix #(2 1)))
-               "an exclusive lower prefix rejects every suffix up to an upper bound inside it")
-      (rove:ok (not (btree-scan-empty-p (make-btree-scan-bound :prefix #(4 1)) upper))
-               "an inclusive upper prefix can contain a longer lower bound")
-      (page-mark-dead leaf 5)
+(cl-spec:defproperty leaf-prefix-interval-agrees-with-scalar-scan
+    ((low (range integer 0 17)) (high (range integer 0 17)) (hole (range integer 0 64)))
+  (:about btree-scan-leaf-range btree-scan-next-tid)
+  (:trials (:normal 64))
+  (let* ((entries (loop for i below 64 collect (list (vector (floor i 4) (mod i 4)) 5 (1+ i))))
+         (page (btree-page-build entries nil)))
+    (when (plusp hole) (page-mark-dead page hole))
+    (loop for lower in (list nil (make-btree-scan-bound :prefix (vector low))
+                             (make-btree-scan-bound :prefix (vector low) :inclusive-p nil))
+          always
+          (loop for upper in (list nil (make-btree-scan-bound :prefix (vector high))
+                                   (make-btree-scan-bound :prefix (vector high) :inclusive-p nil))
+                always
+                (multiple-value-bind (first last checked) (btree-scan-leaf-range page lower upper)
+                  (loop for step in '(1 -1)
+                        for frame = (make-btree-scan-frame :level 0 :page page :bounds-checked-p checked
+                                                           :next (if (plusp step) first last)
+                                                           :end (if (plusp step) last first))
+                        for cursor = (make-btree-scan-cursor :step step :stack (list frame)
+                                                             :lower lower :upper upper)
+                        for pull = #+x86-64 (make-btree-plain-leaf-tid-puller)
+                        #-x86-64 #'btree-scan-next-tid
+                        for scratch = (cons nil nil)
+                        always
+                        (equal (loop for slot from 1 to 64
+                                     for pos = (if (plusp step) slot (- 65 slot))
+                                     for tid = (btree-scan-leaf-tid page pos lower upper)
+                                     when tid collect (cdr tid))
+                               (loop for tid = (funcall pull cursor nil scratch)
+                                     while tid collect (cdr tid)))))))))
+
+(rove:deftest range-probes-handle-postings-and-defer-corruption
+    (let* ((key #(2 0))
+           (posting (make-btree-leaf-posting :key key :count 2
+                                             :entries (list (list key 5 2) (list key 5 3))))
+           (page (btree-page-build (list (list #(1) 5 1) posting
+                                         (list #(2 1) 5 4) (list #(3) 5 5)) nil))
+           (bound (make-btree-scan-bound :prefix #(2))))
+      (rove:ok (equal '(2 3 t) (multiple-value-list (btree-scan-leaf-range page bound bound))))
       (dolist (step '(1 -1))
-        (let* ((last (page-lp-count leaf))
-               (frame (make-btree-scan-frame :level 0 :page leaf
-                                             :next (if (plusp step) 1 last)
-                                             :end (if (plusp step) last 1)))
-               (cursor (make-btree-scan-cursor :lower lower :upper upper
-                                               :step step :stack (list frame))))
+        (let* ((frame (make-btree-scan-frame :level 0 :page page :bounds-checked-p t
+                                             :next (if (plusp step) 2 3) :end (if (plusp step) 3 2)))
+               (cursor (make-btree-scan-cursor :step step :stack (list frame)
+                                               :lower bound :upper bound)))
           (rove:ok (equal (if (plusp step) '(2 3 4) '(4 3 2))
-                          (loop for tid = (btree-scan-next-tid cursor)
-                                while tid collect (cdr tid)))
-                   "apply prefix inclusivity in both directions and skip dead slots")))))
+                          (loop for tid = (btree-scan-next-tid cursor) while tid collect (cdr tid))))))
+      (let ((bad (copy-seq page)))
+        (setf (page-lower bad) (+ +blcksz+ +size-of-item-id+))
+        (rove:ok (equal (list 1 (page-lp-count bad) nil)
+                        (multiple-value-list (btree-scan-leaf-range bad nil bound)))))
+      (page-set-lp page 4 (1- (length page)) +lp-normal+ 12)
+      (rove:ok (equal '(1 4 nil) (multiple-value-list (btree-scan-leaf-range page nil bound))))
+      (rove:ok (equal '(5 . 1) (btree-scan-leaf-tid page 1 nil bound)))
+      (rove:ok (handler-case (progn (btree-scan-leaf-tid page 4 nil bound) nil)
+                 (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))))
+
+(rove:deftest test-btree-scan-boundaries
+    (unit-check-property 'leaf-prefix-interval-agrees-with-scalar-scan)
+  (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
+         (upper (make-btree-scan-bound :prefix #(4)))
+         (entries #((#(9) . 11) (#(2 0) . 12) (#(2 1) . 13)
+                    (#(3) . 14) (#(4 0) . 15) (#(5) . 16)))
+         (leaf (btree-page-build
+                '((#(2 0) 0 1) (#(3 0) 0 2) (#(4 0) 0 3)
+                  (#(4 1) 0 4) (#(4 2) 0 5) (#(5 0) 0 6)) nil)))
+    (rove:ok (equal '(2 4) (multiple-value-list (btree-scan-child-range entries lower upper)))
+             "an exclusive lower bound skips duplicate-only children")
+    (rove:ok (equal '(0 4) (multiple-value-list
+                            (btree-scan-child-range entries (make-btree-scan-bound :prefix #(2)) upper)))
+             "an inclusive lower bound keeps the preceding child despite its stale separator")
+    (rove:ok (btree-scan-empty-p lower (make-btree-scan-bound :prefix #(2 1)))
+             "an exclusive lower prefix rejects every suffix up to an upper bound inside it")
+    (rove:ok (not (btree-scan-empty-p (make-btree-scan-bound :prefix #(4 1)) upper))
+             "an inclusive upper prefix can contain a longer lower bound")
+    (page-mark-dead leaf 5)
+    (dolist (step '(1 -1))
+      (let* ((last (page-lp-count leaf))
+             (frame (make-btree-scan-frame :level 0 :page leaf
+                                           :next (if (plusp step) 1 last)
+                                           :end (if (plusp step) last 1)))
+             (cursor (make-btree-scan-cursor :lower lower :upper upper
+                                             :step step :stack (list frame))))
+        (rove:ok (equal (if (plusp step) '(2 3 4) '(4 3 2))
+                        (loop for tid = (btree-scan-next-tid cursor)
+                              while tid collect (cdr tid)))
+                 "apply prefix inclusivity in both directions and skip dead slots")))))
 
 (rove:deftest page-u16-preserves-unaligned-and-boundary-loads
     (let ((bytes (make-array 4 :element-type '(unsigned-byte 8)

@@ -839,9 +839,7 @@ borrowed group lease can donate storage. Detached scans retain their spool."
                         (select-index-scan-lease reuse) lease))
                 (setf scan (or reuse (make-select-index-scan :cursor cursor :lease lease :borrowed-lease-p t)))
                 #+x86-64
-                (when (and (btree-scan-cursor-p cursor)
-                           (null (btree-scan-cursor-lower cursor))
-                           (null (btree-scan-cursor-upper cursor)))
+                (when (btree-scan-cursor-p cursor)
                   (setf pull-tid (make-btree-plain-leaf-tid-puller)))
                 (push scan *select-index-scans*))
               ;; A prior park may have released the surrounding group.
