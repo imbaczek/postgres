@@ -90,8 +90,10 @@ paired checks for workloads outside the scored groups.
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×
   with all 12 CPU pairs below 3×. Inserts still missed 10/12 pairs.
-  Prioritize full expression builds (18.96–21.06×) and concurrent builds
-  (17.46–25.45×). Check partial predicates, indexed inserts, repeated
+  [Batched construction](BENCHMARKING-diagnostics.md#p04-batched-index-construction)
+  brought full expression builds to 4.53–4.87× and concurrent builds
+  to 4.28–7.68×. Indexed inserts missed all 24 CPU pairs at 6.37–8.20×
+  on median. Check partial predicates, indexed inserts, repeated
   keys and external values together. Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

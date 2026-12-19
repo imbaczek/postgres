@@ -149,6 +149,54 @@ Control peaks reached 164,572 KiB on Lisp and 29,752 KiB on C.
 All 117 SQL comparisons matched C across three widths, including
 reversed operands, NULLs, overflow, short-circuiting and deleted rows.
 
+## P04 batched index construction
+
+The [build scan](backend/executor/exec_table_index.lisp) now uses the
+[B-tree batch writer](backend/access/btree/btree.lisp) for up to 256
+physical keys at a time. Estimated entry bytes are limited to eight
+pages or work_mem, whichever is smaller. Like PostgreSQL's
+[bulk loader](../backend/access/nbtree/nbtsort.c), it can append
+increasing keys to a leaf together. This path preserves heap order
+and evaluates each expression once. Existing private builds keep
+their sorted loader.
+
+The table gate excludes competing writers during ordinary creation.
+Concurrent creation finishes the initial scan before publishing
+readiness. During that scan a strictly increasing prefix above the
+old right edge proves uniqueness. At the first unsupported or
+out-of-order key the writer flushes pending entries and resumes
+visibility checks for the rest of the unique build. The separate
+validation scan is unchanged.
+
+On CPU 9 the same server alternated parent functions from `aa16da89bdb`,
+new, new, parent for three blocks. Changes are medians of individual
+paired percentages. The expression cases used 10,000 rows and concurrent
+cases used 4,000. Each row below won all six CPU and allocation pairs.
+
+| Build | CPU ms before → after | CPU change | Allocated MB before → after | Allocation change |
+|---|---:|---:|---:|---:|
+| Full expression | 36.04 → 8.28 | −76.91% | 7.06 → 5.29 | −24.99% |
+| 10% partial expression | 8.21 → 5.41 | −34.13% | 2.46 → 2.28 | −7.57% |
+| Concurrent unique | 29.23 → 5.87 | −80.19% | 42.36 → 3.69 | −91.29% |
+| Concurrent four groups | 22.10 → 12.28 | −44.18% | 41.28 → 5.15 | −87.51% |
+
+Descending unique keys initially cost 3.42% more CPU with three wins
+in six pairs. A longer control measured +0.38% with eight wins in 16
+pairs. Shuffled nonunique keys saved 29.97% CPU and 12.44% allocation
+in the longer run, winning all 16 pairs on both metrics.
+
+The [complete P04 rerun](index-reference-current.csv) on CPU 11 passed
+35/114 CPU pairs and 7/38 whole phases at 3×, with 10/38 passing medians.
+At 2× CPU, six pairs and two phases passed. All 114 RSS growth pairs
+passed 2×. Absolute peaks reached 170,812 KiB on Lisp and 31,528 KiB
+on C. The local archive is `../pg-ha-artifacts/pg-index-build.w0U5V6`.
+
+Full expression builds still took 4.53–4.87× C CPU on median and
+partial builds took 4.91–5.21×. Concurrent unique creation fell to
+4.28× and four-group creation to 7.68×. Indexed inserts missed all
+24 pairs at 6.37–8.20× on median. Sequential lookups passed 11/12
+with one 3.057× observation and all four medians below 2.70×.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

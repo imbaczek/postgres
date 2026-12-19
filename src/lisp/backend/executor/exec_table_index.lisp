@@ -94,21 +94,70 @@ read lease to protect the index lookup."
          (when (and candidate (htup-visible-p candidate snapshot))
            (ereport "23505" "could not create unique index \"~a\"" name)))))))
 
+(defun call-with-index-build-inserter (index table snapshot unique name scan)
+  "Batch physical keys while this build is the only index writer.
+Ordinary builds hold the table gate. Concurrent builds finish this scan
+before publishing readiness. For a unique index, only an increasing
+prefix above the old right edge can omit visibility probes. Flush before
+checking the first out-of-order key, then keep checking in scan order.
+Neither expression evaluation nor heap access runs under the batch lock."
+  (let* ((node (pg-index-relfilenode index))
+         (keys (make-array 256))
+         (count 0) (tids nil)
+         (limit (min (* 8 +blcksz+) (effective-query-work-memory-bytes)))
+         (remaining limit)
+         (last nil)
+         (batching-p t))
+    (labels ((flush-run ()
+               (when tids
+                 (with-btree-relation-lock (node)
+                   (btree-insert-batch-unlocked node (make-btree-insert-route)
+                                                keys 0 1 (nreverse tids) nil))
+                 (fill keys nil :end count)
+                 (setf tids nil count 0 remaining limit)))
+             (add-key (block offset key tuple values)
+               (when (and batching-p (btree-private-build-key-p key))
+                 ;; TID list cell, TID pair, vector header and aligned key data.
+                 (let ((size (+ 48 (align-up (length key) 16))))
+                   (when (and (<= size limit)
+                              (or (not unique)
+                                  (if last (key< last key)
+                                      (with-btree-relation-lock (node)
+                                        (btree-right-edge-below-bound-p
+                                         node (make-btree-scan-bound :prefix key))))))
+                     (when (or (= count (length keys)) (> size remaining)) (flush-run))
+                     (setf (svref keys count) key)
+                     (incf count)
+                     (decf remaining size)
+                     (push (cons block offset) tids)
+                     (when unique (setf last key))
+                     (return-from add-key nil))))
+               (when batching-p
+                 (flush-run)
+                 (when unique (setf batching-p nil)))
+               (when (and (index-key-requires-uniqueness-check-p index values unique)
+                          (htup-visible-p tuple snapshot))
+                 (check-index-build-uniqueness index table snapshot key name))
+               (btree-insert node key block offset)))
+      (funcall scan #'add-key)
+      (flush-run))))
+
 (defun build-concurrent-index (index table snapshot)
   "Build from one MVCC horizon while table writers still ignore this index."
-  (let ((heap (pg-class-relfilenode table))
-        (node (pg-index-relfilenode index))
-        (columns (pg-class-columns table))
-        (predicate-columns (index-build-predicate-columns index)))
-    (heapam-scan
-     heap columns snapshot
-     (lambda (tuple)
-       (check-for-interrupts)
-       (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
-         (when key
-           (when (index-key-requires-uniqueness-check-p index values)
-             (check-index-build-uniqueness index table snapshot key (pg-index-name index)))
-           (btree-insert node key (htup-block tuple) (htup-offnum tuple))))))))
+  (with-wal-write-scratch
+    (let ((heap (pg-class-relfilenode table))
+          (columns (pg-class-columns table))
+          (predicate-columns (index-build-predicate-columns index)))
+      (call-with-index-build-inserter
+       index table snapshot (pg-index-unique-p index) (pg-index-name index)
+       (lambda (insert)
+         (heapam-scan
+          heap columns snapshot
+          (lambda (tuple)
+            (check-for-interrupts)
+            (multiple-value-bind (key values) (index-build-key index table tuple snapshot predicate-columns)
+              (when key
+                (funcall insert (htup-block tuple) (htup-offnum tuple) key tuple values))))))))))
 
 (defun concurrent-index-validation-conflict (table tuple cursor)
   "Return the live conflict or XID wait that can still affect TUPLE's key."
@@ -316,21 +365,15 @@ The default horizon includes local activity and physical slots.
 UNIQUE checks only tuples visible to the fresh statement snapshot. The caller
 holds the table DDL gate, which has drained other writers and maintenance
 before this removal horizon is captured."
-  (let* ((*wal-dirty-page-recycle-pool*
-           (or *wal-dirty-page-recycle-pool* (make-array 2 :fill-pointer 0 :initial-element nil)))
-         (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (cons nil nil)))
-         (node (pg-index-relfilenode idx))
-         (snapshot *current-snapshot*))
-    (unless (try-private-index-build idx table snapshot removal-horizon)
-      (map-index-build-entries
-       idx table snapshot removal-horizon
-       (lambda (block offnum key tuple vals)
-         (when (and (index-key-requires-uniqueness-check-p idx vals unique)
-                    (htup-visible-p tuple snapshot))
-           (check-index-build-uniqueness idx table snapshot key name))
-         (btree-insert node key block offnum))))
-    (setf (pg-index-valid-p idx) t))
-  (values))
+  (with-wal-write-scratch
+    (let ((snapshot *current-snapshot*))
+      (unless (try-private-index-build idx table snapshot removal-horizon)
+        (call-with-index-build-inserter
+         idx table snapshot unique name
+         (lambda (insert)
+           (map-index-build-entries idx table snapshot removal-horizon insert))))
+      (setf (pg-index-valid-p idx) t))
+    (values)))
 
 (defun build-unique-index (idx table name)
   (build-index-entries idx table :unique t :name name))

@@ -499,21 +499,29 @@ batch maps survive statement cleanup. The write journal is statement-local."
 
 (defvar *session-dml-scratch* nil)
 
+(defmacro with-wal-write-scratch (&body body)
+  "Reuse retired pages and cleared WAL batch maps across a sequence of writes.
+Keep nested overrides and give callers outside a frontend their own scratch."
+  (let ((scratch (gensym "SCRATCH")))
+    `(let* ((,scratch (or *session-dml-scratch* (make-dml-scratch)))
+            (*wal-dirty-page-recycle-pool*
+              (or *wal-dirty-page-recycle-pool* (dml-scratch-pages ,scratch)))
+            (*wal-page-batch-scratch*
+              (or *wal-page-batch-scratch* (dml-scratch-batch-maps ,scratch))))
+       ,@body)))
+
 (defun call-with-maintenance-statement (function)
   "Journal partial heap writes on unwind before the transaction or savepoint aborts."
-  (let* ((scratch (or *session-dml-scratch* (make-dml-scratch)))
-         (*wal-dirty-page-recycle-pool*
-           (or *wal-dirty-page-recycle-pool* (dml-scratch-pages scratch)))
-         (*wal-page-batch-scratch* (or *wal-page-batch-scratch* (dml-scratch-batch-maps scratch)))
-         (*maintenance-statement-writes* (list t))
-         (completed-p nil))
-    (unwind-protect
-         (multiple-value-prog1 (funcall function) (setf completed-p t))
-      (when (and (not completed-p) *backend* (backend-xid *backend*))
-        (loop for (node replacement count) in (rest *maintenance-statement-writes*)
-              when (plusp count)
-                do (push (list node count 0 0 replacement)
-                         (backend-maintenance-changes *backend*)))))))
+  (with-wal-write-scratch
+    (let ((*maintenance-statement-writes* (list t))
+          (completed-p nil))
+      (unwind-protect
+           (multiple-value-prog1 (funcall function) (setf completed-p t))
+        (when (and (not completed-p) *backend* (backend-xid *backend*))
+          (loop for (node replacement count) in (rest *maintenance-statement-writes*)
+                when (plusp count)
+                  do (push (list node count 0 0 replacement)
+                           (backend-maintenance-changes *backend*))))))))
 
 (defun note-maintenance-changes (relfilenode inserted updated deleted)
   "Record completed foreground data changes in the current transaction."

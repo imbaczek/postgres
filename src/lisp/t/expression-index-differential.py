@@ -45,6 +45,46 @@ def verify_definition_errors(peers):
     compare(peers, "SELECT id FROM expression_errors WHERE divisor > 0 AND 10/divisor = 5", [])
 
 
+def verify_build_order(peers):
+    # Cross multiple batches, then collide with a flushed or still pending key.
+    compare(peers, "CREATE TABLE build_order (k int)", [])
+    compare(peers, "INSERT INTO build_order VALUES " +
+            ",".join(f"({i})" for i in range(600)), [])
+    for duplicate in (10, 590):
+        compare(peers, f"INSERT INTO build_order VALUES ({-duplicate})", [])
+        compare(peers, "CREATE UNIQUE INDEX build_abs ON build_order (abs(k))", "23505")
+        compare(peers, "DELETE FROM build_order WHERE k < 0", [])
+    compare(peers, "INSERT INTO build_order VALUES (900),(700),(NULL),(NULL)", [])
+    compare(peers, "ANALYZE build_order", [])
+    compare(peers, "CREATE UNIQUE INDEX build_abs ON build_order (abs(k))", [])
+    compare(peers, "CREATE TABLE build_groups (k int, id int)", [])
+    compare(peers, "INSERT INTO build_groups VALUES " +
+            ",".join(f"({i % 4},{i})" for i in range(1600)), [])
+    # Include a distinct tail so the planner selects an ordered index scan.
+    compare(peers, "INSERT INTO build_groups VALUES " +
+            ",".join(f"({i},{i})" for i in range(1600, 5600)), [])
+    compare(peers, "CREATE INDEX CONCURRENTLY build_groups_k ON build_groups(k)", [])
+    compare(peers, "ANALYZE build_groups", [])
+    verify_build_probes(peers)
+
+
+def verify_build_probes(peers):
+    for key in (0, 255, 256, 511, 512, 599, 700, 900):
+        query = f"SELECT k FROM build_order WHERE abs(k)={key}"
+        plan = explain_text(peers[0], "EXPLAIN " + query)
+        assert "Index Scan using build_abs" in plan, plan
+        compare(peers, query, [[str(key)]])
+    compare(peers, "INSERT INTO build_order VALUES (-700)", "23505")
+    for key in range(4):
+        # Ask for index order and one extra row to catch duplicate TIDs.
+        query = f"SELECT id FROM build_groups WHERE k={key} ORDER BY k LIMIT 401"
+        plan = explain_text(peers[0], "EXPLAIN " + query)
+        assert "Index Scan using build_groups_k" in plan, plan
+        for peer in peers:
+            ids = sorted(int(row[0]) for row in peer.query(query))
+            assert ids == list(range(key, 1600, 4)), ids
+
+
 def verify_probe_width(peers):
     compare(peers, "CREATE TABLE probe_width (k int PRIMARY KEY)", [])
     compare(peers, "INSERT INTO probe_width VALUES (32768)," +
@@ -190,6 +230,7 @@ def main(reference_bin):
             with contextlib.closing(Connection(server.port)) as native:
                 peers = (native, c)
                 verify_definition_errors(peers)
+                verify_build_order(peers)
                 verify_probe_width(peers)
                 verify_maintenance(peers)
                 verify_copy_and_null_uniqueness(peers)
@@ -202,6 +243,7 @@ def main(reference_bin):
             server.start()
             with contextlib.closing(Connection(server.port)) as native:
                 verify_restored_indexes((native, c))
+                verify_build_probes((native, c))
         print("P04 index DDL and DML matched PostgreSQL C")
     finally:
         server.stop()
