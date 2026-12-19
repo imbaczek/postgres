@@ -46,6 +46,15 @@ def configuration(options):
                 warmup=options.warmup, explain_mode=options.explain_mode)
 
 
+def measure_record(connection, pid, server, sample, name, case, operation, ready, workload, **kwargs):
+    """Capture the shared runner's JSON until both engines pass their result checks."""
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        support["measure"](connection, pid, server, sample, name, case, operation, True,
+                           capture_gc=True, ready_rss_kib=ready, workload=workload, **kwargs)
+    return json.loads(output.getvalue())
+
+
 def measure(connections, server, sample, name, case, options):
     # Keep the same pre-setup ready baseline as Suite v1. The raw before/after
     # high-water marks also show whether this batch raised the setup peak.
@@ -76,13 +85,8 @@ def measure(connections, server, sample, name, case, options):
 
     if options.warmup:
         exercise(connection, 1)
-    # Hold the measurement until the two engines' postconditions agree.
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        support["measure"](connection, pids[0], server, sample, name, case, exercise, True,
-                           capture_gc=True, ready_rss_kib=sum(ready),
-                           workload=configuration(options), sample_resources=sample_resources)
-    record = json.loads(output.getvalue())
+    record = measure_record(connection, pids[0], server, sample, name, case, exercise,
+                            sum(ready), configuration(options), sample_resources=sample_resources)
     if clients:
         record["clients"] = len(clients)
         if server is None:
@@ -102,27 +106,34 @@ def measure(connections, server, sample, name, case, options):
     return record, None
 
 
-def pair(binaries, sample, name, case, options):
+@contextlib.contextmanager
+def paired_servers(binaries, sample, count=1):
+    """Provide fresh C and Lisp sessions in alternating measurement order."""
     with view["c_server"](binaries) as port:
         server = memory["OwnedLisp"]()
         try:
             server.start()
             with contextlib.ExitStack() as stack:
-                count = CLIENT_COUNT if case in CONCURRENT else 1
                 c = [stack.enter_context(contextlib.closing(memory["MeasuredConnection"](port, None)))
                      for _ in range(count)]
                 lisp = [stack.enter_context(contextlib.closing(memory["connect"](server))) for _ in range(count)]
                 engines = [(c, None), (lisp, server)]
                 if sample % 2 == 0:
                     engines.reverse()
-                first, second = [measure(*engine, sample, name, case, options) for engine in engines]
-                if first[1] != second[1]:
-                    raise ValueError(f"{name}/{case} sample {sample} result mismatch")
-                for record, _ in (first, second):
-                    print(json.dumps(record), flush=True)
+                yield engines
         finally:
             server.stop()
             shutil.rmtree(server.root)
+
+
+def pair(binaries, sample, name, case, options):
+    count = CLIENT_COUNT if case in CONCURRENT else 1
+    with paired_servers(binaries, sample, count) as engines:
+        first, second = [measure(*engine, sample, name, case, options) for engine in engines]
+        if first[1] != second[1]:
+            raise ValueError(f"{name}/{case} sample {sample} result mismatch")
+        for record, _ in (first, second):
+            print(json.dumps(record), flush=True)
 
 
 def check_clients(record, name):
@@ -145,8 +156,14 @@ def check_clients(record, name):
 
 def report(path, concurrent=False):
     """Reject missing pairs and configuration changes before comparing diagnostics."""
-    expected = {name + "." + case: options for name, case, options in cases(concurrent)}
-    runs, = {options.runs for options in expected.values()}
+    entries = list(cases(concurrent))
+    expected = {name + "." + case: configuration(options) for name, case, options in entries}
+    runs, = {options.runs for _, _, options in entries}
+    return diagnostic_report(path, expected, runs, memory["BTREE_RANGE_WORKLOADS"], concurrent)
+
+
+def diagnostic_report(path, expected, runs, plan_phases, concurrent=False):
+    """Check configuration, plan evidence and Lisp counters for each fresh server pair."""
     pairs = read_batches(path, dict(command=["workload-memory"], labels=list(expected), batches=runs))
     phases = {name: summarize(samples, runs) for name, samples in pairs.items()}
     counters = {name: {"allocated_bytes": [], "gc_cpu_ns": []} for name in expected}
@@ -155,7 +172,7 @@ def report(path, concurrent=False):
         name = record["case"] + "." + record["phase"]
         if concurrent:
             check_clients(record, name)
-        if record["workload"] != configuration(expected[name]):
+        if record["workload"] != expected[name]:
             raise ValueError(f"{name} configuration differs from the workload")
         engine = phases[name][record["engine"]]
         before = record["peak_before_kib"]
@@ -163,7 +180,9 @@ def report(path, concurrent=False):
             raise ValueError(f"{name} invalid RSS high-water mark")
         increase = record["peak_after_kib"] - before
         engine["max_batch_hwm_increase_kib"] = max(engine.get("max_batch_hwm_increase_kib", 0), increase)
-        if record["phase"] in memory["BTREE_RANGE_WORKLOADS"]:
+        if record["phase"] in plan_phases:
+            if not isinstance(record.get("plan"), str) or not record["plan"].strip():
+                raise ValueError(f"{name} missing plan")
             engine.setdefault("plans", {})[record["sample"]] = record["plan"]
         if record["engine"] == "lisp":
             for key, samples in counters[name].items():

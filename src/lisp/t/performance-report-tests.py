@@ -11,6 +11,33 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_index_diagnostics(self):
+        index = runpy.run_path(str(Path(__file__).with_name("index-reference.py")))
+        rows = [dict(engine=engine, case=name, phase=phase, sample=sample, workload=options,
+                     cpu_ns=100 if engine == "c" else sample * 150, wall_ns=500,
+                     ready_rss_kib=100, peak_before_kib=110, peak_after_kib=112,
+                     peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0, plan="Seq Scan")
+                for name, phases, options in index["cases"]() for phase in phases
+                for sample in range(1, 4) for engine in ("c", "lisp")]
+        self.assertEqual(len(rows), 228)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(**changes):
+                records = [dict(rows[0], **changes), *rows[1:]]
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return index["report"](path)
+
+            result = report()
+            self.assertEqual(len(result), 38)
+            self.assertEqual(result["P04.expression.partial.90.lookup"]["cpu"]["pairs3"], 2)
+            self.assertEqual(result["P04.external.concurrent.build"]["rss"]["pairs2"], 3)
+            self.assertEqual(result["P04.concurrent.distinct_unique.drop"]["cpu"]["worst"], 4.5)
+            with self.assertRaisesRegex(ValueError, "missing plan"):
+                report(plan=" ")
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report(workload=dict(rows[0]["workload"], percentage=10))
+
     def test_concurrent_diagnostics(self):
         reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
         cases = list(reference["cases"](concurrent=True))

@@ -52,6 +52,66 @@ allocated 272.82 MB in 100 queries. Median GC CPU was 13.24 ms
 and median total CPU was 649.49 ms. P02 scan CPU rose from 2.59× in
 plain execution to 5.19–6.07× under EXPLAIN ANALYZE.
 
+## P01–P03 single-session refresh
+
+The [same 30 cases](workload-reference-current.csv) at `4e784cd3712`
+on CPU 9 passed 85/90 CPU pairs at 3×, up from 46/90. All 90 RSS
+growth pairs passed 2×. Absolute peaks reached 189,892 KiB on Lisp
+and 29,768 KiB on C. The largest Lisp peak came from the first scan
+with a ready RSS of 189,492 KiB. No pair exceeded 0.46× C RSS growth.
+
+| Limit | CPU medians | All CPU pairs in case | CPU pairs |
+|---|---:|---:|---:|
+| 3× | 28/30 | 27/30 | 85/90 |
+| 2× | 4/30 | 4/30 | 15/90 |
+
+Serial mixed transactions (3.072× median) and indexed composite range
+(3.008×) each missed two pairs. The rows-only join missed one at
+3.485× with a 2.457× median. All 12 P02 scan pairs passed, with a
+maximum of 2.999×. The indexed range retained a backward index-only
+scan on C and an index scan on Lisp.
+
+## P04 paired index diagnostics
+
+The [index comparison](index-reference.csv) covers the expression,
+external and concurrent index workloads at `4e784cd3712` on CPU 11.
+These 38 phases and the 30 cases above remain outside Suite v1.
+The local archive `../pg-ha-artifacts/pg-reference-refresh.ermstj`
+holds both raw runs, plans, counters and independent ratio checks.
+
+```sh
+taskset -c 11 python3 -B src/lisp/t/index-reference.py \
+  --postgres-bin "$PG_C_BINDIR" > index.jsonl
+python3 -B src/lisp/t/index-reference.py --report index.jsonl > index.json
+```
+
+Each variant starts a fresh server pair per sample. C goes first in
+samples 1 and 3. CPU covers the C session backend and all Lisp threads.
+RSS growth includes setup and all preceding phases on that server.
+The report also gives the increase over each phase's starting peak.
+Lisp allocation and GC CPU cover only the timed operation. This runner
+leaves automatic GC enabled and omits the Lisp TOAST fetch probe.
+
+Expression cases use 10,000 rows, 20 warmup lookups, 20 measured
+lookups and 1,000 inserts. Both engines used sequential scans without
+an index. With an index, Lisp used 24 index scans. C used three index
+scans at 1% partial coverage and 21 bitmap heap scans elsewhere.
+External builds use 1,000 rows. Concurrent creation and drop use
+4,000 rows with unique keys or four equal-key groups.
+
+| Limit | CPU medians | All CPU pairs in phase | CPU pairs | RSS growth pairs |
+|---|---:|---:|---:|---:|
+| 3× | 7/38 | 3/38 | 21/114 | 114/114 |
+| 2× | 2/38 | 2/38 | 7/114 | 114/114 |
+
+Absolute peaks reached 170,992 KiB on Lisp and 31,524 KiB on C.
+Concurrent creation took 25.45× C CPU for unique keys and 17.46×
+for repeated keys, allocating 42.10 and 41.10 MB respectively.
+Full expression builds took 18.96–21.06× across coverage levels.
+Sequential expression lookups took 15.54–19.07× and allocated about
+13.6 MB per 20 queries. Indexed inserts took 6.60–8.33×. Ordinary
+external creation and both concurrent drops passed every 3× pair.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent

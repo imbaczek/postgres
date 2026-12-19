@@ -82,9 +82,16 @@ paired checks for workloads outside the scored groups.
   3×. The largest Unicode case missed all three RSS growth comparisons.
   [Inline character counts](BENCHMARKING-writes.md#p01-inline-character-counts)
   brought all 12 pairs below 2× CPU and RSS growth, including the
-  largest Unicode input. Prioritize serial commit costs and P02 scans.
-  Keep the 30 cases separate
-  from the frozen score.
+  largest Unicode input. The [30-case refresh](BENCHMARKING-diagnostics.md#p01p03-single-session-refresh)
+  passed 85/90 CPU pairs and all RSS growth pairs at 3×. Serial mixed
+  and indexed composite range still missed on median CPU.
+
+- [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
+  Start with sequential expression evaluation (15.54–19.07× CPU),
+  full expression builds (18.96–21.06×) and concurrent builds
+  (17.46–25.45×). Check partial predicates, indexed inserts, repeated
+  keys and external values together. Keep these diagnostics and the
+  30 P01–P03 cases separate from the frozen score.
 
 ## Shared page cache for pg-lisp workers
 
