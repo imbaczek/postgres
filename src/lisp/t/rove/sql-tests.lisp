@@ -1903,6 +1903,24 @@
       (rove:ok (equal '(8 5) (nreverse rows))
                "stale index admission still sorts the fallback before applying LIMIT")))
 
+(rove:deftest unbounded-index-replacement-restores-projected-order
+    (let* ((table (make-pg-class :oid 91011 :name "stale_unbounded_table"))
+           (column '(:col 2 :type :int4 :typmod -1))
+           (target (list :expr column :name "k" :type :int4 :typmod -1))
+           (order '(((:sort-output 1 :type :int4) . t)))
+           (scan (list :index-scan 0 91011 91013 nil nil nil :backward))
+           (input (list :project (list target) (list :filter '(:bool t) scan)))
+           (plan (%make-query-plan :physical input))
+           (relations (list (list :table table :path (make-select-scan-path)
+                                  :fallback-order order
+                                  :row-source (lambda () (list #(1 3) #(2 9) #(3 6))))))
+           (rows nil))
+      (reconcile-query-plan-access-paths plan relations)
+      (rove:ok (eq :seq-scan (first scan)))
+      (rove:ok (eq :sort (first (query-plan-physical plan))))
+      (map-query-plan-rows plan relations (lambda (row) (push (aref (car row) 0) rows)))
+      (rove:ok (equal '(9 6 3) (nreverse rows)))))
+
 (rove:deftest index-probe-negation-checks-operand-width
     (dolist (entry '((:int2 -32768) (:int4 -2147483648) (:int8 -9223372036854775808)))
       (destructuring-bind (type minimum) entry

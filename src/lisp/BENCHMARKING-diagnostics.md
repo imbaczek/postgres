@@ -1424,6 +1424,38 @@ did not close the single-query gap. RSS growth passed 135/135 at 3×
 and 90/135 at 2×. Absolute peaks were 393,296 KiB Lisp and 111,820 KiB C.
 These diagnostics leave the frozen Suite v1 score unchanged.
 
+## P03 short probe measurement sensitivity
+
+On the million-row forced composite index, changing what happened
+between identical queries changed the CPU charged to the Lisp backend.
+Each cell is median backend µs/query across ten 40-query blocks
+(five selectivities, forward and reverse mode order). Every result
+was checked. Client and server shared CPU 11.
+
+| Between queries | LIMIT 10 | LIMIT 100 |
+|---|---:|---:|
+| Nothing | 115 | 138 |
+| Read process counters | 131 | 147 |
+| Sleep 1 ms | 131 | 155 |
+| Request allocation and GC counters via the control REPL | 305 | 319 |
+
+A separate interleaved single-query run measured 277/294 µs with
+capture and 283/295 µs without it. Idle median CPU was zero. The
+uncaptured requests in that run were adjacent to captured requests.
+These controls show sensitivity to intervening activity. They do
+not isolate a parser cost or justify subtracting a fixed amount
+from individual timings. Compare isolated blocks on both engines
+before attributing the remaining gap. Suite v1 is unchanged.
+
+In the same checkout, forcing revalidation to reject an ordered index
+returned 4900 first instead of 5099 for an unbounded descending scan.
+Restoring the sort above projection produced all 200 expected rows
+both directly and in a subquery. LIMIT 7 also matched. This simulates
+the fallback decision without racing concurrent DDL. The initial
+composite fixture already had a sort and could not exercise the bug.
+Scripts, logs and summary are in
+`../pg-ha-artifacts/pg-order-fallback.uflMkI` relative to the repository.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

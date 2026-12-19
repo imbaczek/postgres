@@ -387,6 +387,15 @@ use the full union planner to combine the arms."
                           (setf (getf copy :path) path
                                 (getf copy :environment-width)
                                 (select-scope-width (getf prepared :scope)))
+                          ;; A bounded scan carries its fallback order on the LIMIT.
+                          ;; Keep the unbounded order with the relation so it survives
+                          ;; rebasing a child plan into its parent's registration.
+                          (when (and (null (rest selected-paths))
+                                     (select-scan-path-range path)
+                                     (select-index-range-ordered-p (select-scan-path-range path))
+                                     (not (getf prepared :aggregate-p))
+                                     (not (getf prepared :limit)) (getf prepared :order))
+                            (setf (getf copy :fallback-order) (getf prepared :order)))
                           (when (and (getf prepared :join-order)
                                      (= relation-index (first (getf prepared :join-order))))
                             (setf (getf copy :join-order-base) t))

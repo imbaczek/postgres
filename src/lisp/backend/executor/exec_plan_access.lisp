@@ -262,20 +262,27 @@ exact native binding because only that evaluator accepts their private value."
                  (let ((metadata (gethash node (query-plan-metadata plan))))
                    (when metadata
                      (setf (plan-node-metadata-selection-rule metadata) :sequential-fallback)))
-                 t)))
+                 (or (getf relation :fallback-order) t))))
            (visit (node)
              (when (consp node)
                (if (eq (first node) :index-scan)
                    (downgrade-scan node)
-                   (let ((downgraded-p nil))
+                   (let ((fallback nil))
                      (dolist (child (physical-plan-node-children node))
-                       (when (visit child) (setf downgraded-p t)))
-                     (when (and downgraded-p (eq (first node) :limit) (fourth node))
+                       (let ((result (visit child)))
+                         (when result (setf fallback result))))
+                     ;; Sort keys can reference projected slots. Restore the sort
+                     ;; at this scan's projection, including in rebased subplans.
+                     (when (and (consp fallback) (eq (first node) :project))
+                       (let ((projection (copy-list node)))
+                         (setf (first node) :sort (rest node) (list fallback projection))
+                         (return-from visit nil)))
+                     (when (and fallback (eq (first node) :limit) (fourth node))
                        ;; This LIMIT was built without a Sort because its input
                        ;; was ordered by the index. Restore top-N after DDL.
                        (setf (first node) :top-n
                              (rest node) (list (fourth node) (second node) (third node))))
-                     downgraded-p)))))
+                     fallback)))))
     (visit (query-plan-physical plan)))
   plan)
 
