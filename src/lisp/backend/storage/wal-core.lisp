@@ -1415,6 +1415,18 @@ Re-signal CONDITION after requesting shutdown."
     (ignore-errors (funcall (symbol-function 'request-fast-shutdown))))
   (error condition))
 
+(defvar *wal-writer-defers-fail-stop-p* nil
+  "True while the primary WAL writer runs a cycle under reload exclusion.")
+
+(defun signal-wal-publication-failure (condition)
+  "Poison WAL immediately and preserve the original error.
+The writer must leave the reload lock and record its failure before
+FINISH-PRIMARY-WAL-WRITER can request shutdown through WAL-FAIL-STOP."
+  (when *wal-writer-defers-fail-stop-p*
+    (setf *wal-poisoned* t)
+    (error condition))
+  (wal-fail-stop condition))
+
 (defvar *physical-slot-cold-cleanup-owner* nil
   "First backend requiring cold slot reconciliation. Set under the WAL mutex
 and observed by admission without taking the WAL mutex.")
@@ -1452,7 +1464,7 @@ flush I/O can themselves call fail-stop while the mutex is held."
                          (setf ,failure ,condition *wal-poisoned* t)
                          (error ,condition))))
                 (when ,held (sb-thread:release-mutex ,mutex)))
-           (when ,failure (wal-fail-stop ,failure)))))))
+           (when ,failure (signal-wal-publication-failure ,failure)))))))
 
 (defmacro with-wal-publication-fence ((begin-publication) &body body)
   "Fence publication begun by BEGIN-PUBLICATION through completion of BODY.
@@ -1486,7 +1498,7 @@ during cleanup, and keep backend termination from replacing a latched WAL failur
                               (setf *wal-poisoned* t)))))
                     (setf ,complete t)))
              (when (and ,started (not ,complete))
-               (wal-fail-stop
+               (signal-wal-publication-failure
                 (or ,failure
                     (make-condition 'simple-error
                                     :format-control "WAL publication exited before completion"
@@ -1577,7 +1589,7 @@ short check alone cannot do so."
           (incf (statement-resource-usage-wal-bytes *statement-resource-usage*) length))
         (values *wal-end-lsn* (wal-u32 record 28)))
     (error (condition)
-      (wal-fail-stop condition))))
+      (signal-wal-publication-failure condition))))
 
 (defun wal-sync-output-bytes (stream sync-names)
   "Make WAL bytes/names durable without advancing any control-file claim."
@@ -1668,7 +1680,7 @@ The sync covers the whole current inserted stream, possibly beyond the request."
 (defun wal-flush ()
   (wal-check-healthy)
   (handler-case (wal-flush-core)
-    (error (condition) (wal-fail-stop condition))))
+    (error (condition) (signal-wal-publication-failure condition))))
 
 (defun wal-append-page-images (images)
   (labels ((append-chunk (chunk)

@@ -48,8 +48,23 @@ C fell from 28.27 to 24.25 ms. All nine RSS growth ratios stayed below
 0.32×. Absolute peaks reached 160,108 KiB Lisp and 19,360 KiB C.
 The local archive `../pg-ha-artifacts/pg-command-cpu.IdMxv0` contains
 scripts, raw observations, profiles and checks. Suite v1 is unchanged.
-An additional writer flush fault test failed on both this revision and
+An additional writer flush fault test failed on both `eef411fde17` and
 `ab480eaee4c`. The shutdown callback ran before the writer stored its failure.
+
+### Background writer failure ordering
+
+The [writer](backend/postmaster/walwriter.lisp) runs each background
+cycle under reload exclusion. An append, flush or publication failure
+poisons WAL immediately. The writer propagates the original condition
+out of the cycle, releases the WAL and reload locks, records its failed
+state and then requests shutdown. Foreground publishers keep their
+existing failure handling.
+
+The [lifecycle test](t/rove/wal-writer-lifecycle-tests.lisp) injects a
+policy flush error and checks that shutdown sees the same condition
+exactly once with neither lock held. [Live writer checks](t/wal-writer.py)
+inject errors before and after the flush and verify which rows survive
+restart. Evidence is in `../pg-ha-artifacts/pg-writer-fence.Q4LcCx`.
 
 ## P01 WAL page buffers
 

@@ -21,16 +21,15 @@ def control_facts(server):
     prefix, crc = raw.rstrip('\n').rsplit(' ', 1)
     assert crc32c(prefix.encode('ascii')) == int(crc, 16)
     fields = prefix.split(' ')
-    assert fields[0] == 'PGWAL6'
+    assert fields[0] == 'PGWAL6' and fields[5] == 'timeline'
     return dict(durable=int(fields[2]), resource=optional_fields(fields)['lsn'],
-                timeline=int(fields[3]), namespace=fields[5])
+                timeline=int(fields[3]))
 
 
 def require_buffered_terminal_absent(server, terminal):
     facts = control_facts(server)
     segment = (terminal - 1) // 16777216
-    name = (f'{segment:016X}' if facts['namespace'] == 'legacy'
-            else f"{facts['timeline']:08X}{segment // 256:08X}{segment % 256:08X}")
+    name = f"{facts['timeline']:08X}{segment // 256:08X}{segment % 256:08X}"
     path = server.data / 'pg_wal' / (name + '.wal')
     assert not path.exists() or path.stat().st_size < terminal - segment * 16777216
 

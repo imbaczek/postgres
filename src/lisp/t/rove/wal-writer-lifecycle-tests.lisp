@@ -149,6 +149,41 @@
                (declare (ignore writer))
                (when (eq point :before-cycle) (error failure))))))
 
+(rove:deftest primary-writer-fences-policy-flush-failure-once-after-unlock
+    (call-with-wal-writer-service-test
+     (lambda ()
+       (let ((publish (symbol-function 'wal-process-pending-logical-disable-under-lock))
+             (flush (symbol-function 'wal-flush-core))
+             (stop (symbol-function 'wal-fail-stop))
+             (failure (make-condition 'simple-error :format-control "writer policy flush failed"))
+             (failed (sb-thread:make-semaphore))
+             (reports nil))
+         (unwind-protect
+              (progn
+                (setf (symbol-function 'wal-process-pending-logical-disable-under-lock)
+                      (lambda (begin)
+                        (funcall begin)
+                        (wal-flush))
+                      (symbol-function 'wal-flush-core) (lambda () (error failure))
+                      (symbol-function 'wal-fail-stop)
+                      (lambda (condition)
+                        (let ((writer *primary-wal-writer*))
+                          (push (list condition (primary-wal-writer-failure writer)
+                                      (primary-wal-writer-state writer) *wal-poisoned*
+                                      (sb-thread:holding-mutex-p *wal-lock*)
+                                      (sb-thread:holding-mutex-p *reload-definition-lock*))
+                                reports))
+                        (sb-thread:signal-semaphore failed)
+                        (error condition)))
+                (start-primary-wal-writer)
+                (rove:ok (sb-thread:wait-on-semaphore failed :timeout 2))
+                (stop-primary-wal-writer)
+                (rove:ok (equal reports (list (list failure failure :failed t nil nil)))))
+           (when *primary-wal-writer* (stop-primary-wal-writer))
+           (setf (symbol-function 'wal-process-pending-logical-disable-under-lock) publish
+                 (symbol-function 'wal-flush-core) flush
+                 (symbol-function 'wal-fail-stop) stop))))))
+
 (rove:deftest primary-writer-shutdown-closes-startup-even-with-no-registered-thread
     (call-with-wal-writer-service-test
      (lambda ()

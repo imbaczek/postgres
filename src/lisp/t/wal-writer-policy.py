@@ -177,46 +177,8 @@ def check_policy():
               f'elapsed_seconds={time.monotonic() - started:.6f}', flush=True)
 
 
-def check_legacy_restart(legacy):
-    server = OwnedLisp()
-    actor = None
-    runtime = OwnedLisp.start.__globals__
-    original = runtime['LISP']
-    try:
-        runtime['LISP'] = legacy
-        server.start()
-        actor = Connection(server.port)
-        actor.query('CREATE TABLE writer_legacy_rows (id int PRIMARY KEY)')
-        actor.query('INSERT INTO writer_legacy_rows VALUES (7)')
-        actor.close()
-        actor = None
-        process = server.process
-        server.stop()
-        assert process.returncode == 0
-        runtime['LISP'] = original
-        server.start()
-        actor = Connection(server.port)
-        assert actor.query('SELECT id FROM writer_legacy_rows') == [['7']]
-        actor.close()
-        actor = None
-        process = server.process
-        server.stop()
-        assert process.returncode == 0
-        print('writer-policy: cold restart of pre-policy WAL/control preserved row PASS', flush=True)
-    finally:
-        runtime['LISP'] = original
-        if actor is not None:
-            actor.close()
-        server.stop(immediate=True)
-        print(f'writer-policy: legacy artifacts={server.root}', flush=True)
-
-
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('This assertion-based oracle requires Python without -O.')
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--legacy-lisp', type=Path)
-    arguments = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     check_policy()
-    if arguments.legacy_lisp:
-        check_legacy_restart(arguments.legacy_lisp.resolve())

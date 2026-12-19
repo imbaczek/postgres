@@ -465,19 +465,21 @@ Sync WAL before draining page and CLOG publications through the durable frontier
 (defun primary-wal-writer-background-step (writer policy)
   "Capture desired FPW policy before WAL locking, then validate the writer epoch.
 Publish policy only for the validated epoch, process a deferred logical OFF,
-and run the background cycle."
+and run the background cycle. Bind the failure policy here so the next cycle
+of an already running writer picks it up after code reload."
   (when (primary-wal-writer-stopping-p writer)
     (return-from primary-wal-writer-background-step :stop))
   (multiple-value-bind (enabled known) (startup-full-page-writes-policy)
-    (with-wal-publication-fence (begin-publication)
-      (let ((epoch (primary-wal-writer-epoch writer)))
-        (unless (validate-primary-wal-writer-under-lock writer epoch)
-          (return-from primary-wal-writer-background-step :stop))
-        (when known
-          (wal-report-full-page-writes-under-lock
-           enabled (wal-writer-epoch-incarnation epoch) #'begin-publication))
-        (wal-process-pending-logical-disable-under-lock #'begin-publication)
-        (primary-wal-writer-background-under-lock writer epoch policy)))))
+    (let ((*wal-writer-defers-fail-stop-p* t))
+      (with-wal-publication-fence (begin-publication)
+        (let ((epoch (primary-wal-writer-epoch writer)))
+          (unless (validate-primary-wal-writer-under-lock writer epoch)
+            (return-from primary-wal-writer-background-step :stop))
+          (when known
+            (wal-report-full-page-writes-under-lock
+             enabled (wal-writer-epoch-incarnation epoch) #'begin-publication))
+          (wal-process-pending-logical-disable-under-lock #'begin-publication)
+          (primary-wal-writer-background-under-lock writer epoch policy))))))
 
 (defun request-primary-wal-writer-stop-under-state-lock (writer)
   (assert (sb-thread:holding-mutex-p *primary-wal-writer-lock*))
