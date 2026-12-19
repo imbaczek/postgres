@@ -472,6 +472,37 @@
            (btree-forget 8817)
            (btree-forget node))))))
 
+(rove:deftest dense-build-posting-fills-the-leaf-with-an-ordered-prefix
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let ((*relation-streams* (make-hash-table :test #'equal))
+             (*wal-ready* nil)
+             (*backend* (make-backend :xid 44))
+             (node 8818)
+             (key (encode-index-key '(42) '(:int4))))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (with-btree-relation-lock (node)
+                  (let ((before (btree-split-generation node)))
+                    ;; Ten groups leave room for part of the eleventh.
+                    (loop for base from 0 to 1280 by 128
+                          for entries = (loop for i from base repeat 128 collect (list key i 1))
+                          for posting = (make-btree-leaf-posting :key key :entries entries :count 128)
+                          for added = (btree-try-build-posting node posting)
+                          do (if (< base 1280)
+                                 (rove:ok (eql added 128))
+                                 (rove:ok (and added (< 1 added 128)))))
+                    (let* ((page (buf-read node 1))
+                           (entries (btree-page-entries page nil)))
+                      (rove:ok (< (btree-posting-span-limit (length key) (page-free-space page)) 2))
+                      (rove:ok (= (length entries) (- (btree-split-generation node) before)))
+                      (rove:ok (loop for (nil block off) in entries for i from 0
+                                     always (and (= block i) (= off 1))))))))
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest rightmost-insert-route-preserves-btree-pages
     (call-with-wal-scan-test-files
      nil 0

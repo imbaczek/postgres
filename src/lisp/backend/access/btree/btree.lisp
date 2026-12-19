@@ -399,23 +399,23 @@ The nested scopes retain cleanup ownership even if a lease is released early."
 (defun btree-leaf-entry-key (entry)
   (if (btree-leaf-posting-p entry) (btree-leaf-posting-key entry) (first entry)))
 
-(defun encode-leaf-posting (posting)
-  "Encode one shared key followed by every ordered six-byte TID."
+(defun encode-leaf-posting (posting &optional (count (btree-leaf-posting-count posting)))
+  "Encode one shared key followed by the first COUNT ordered six-byte TIDs."
   (multiple-value-bind (payload field) (btree-pack-key (btree-leaf-posting-key posting))
     (let* ((key-end (+ 2 (length payload)))
-           (item (make-array (+ key-end (* 6 (btree-leaf-posting-count posting)))
+           (item (make-array (+ key-end (* 6 count))
                              :element-type '(unsigned-byte 8))))
       (page-set-u16 item 0 (logior +btree-posting-flag+ field))
       (replace item payload :start1 2)
-      (loop for (nil block off) in (btree-leaf-posting-entries posting)
+      (loop repeat count for (nil block off) in (btree-leaf-posting-entries posting)
             for position from key-end by 6
             do (page-set-u32 item position block)
                (page-set-u16 item (+ position 4) off))
       item)))
 
-(defun btree-posting-span-limit (key-length)
+(defun btree-posting-span-limit (key-length &optional (space (floor +blcksz+ 6)))
   "Bound a physical posting, including alignment and its line pointer."
-  (let ((available (* +maxalign+ (floor (- (floor +blcksz+ 6) +size-of-item-id+) +maxalign+))))
+  (let ((available (* +maxalign+ (floor (- space +size-of-item-id+) +maxalign+))))
     (min +btree-max-posting-tids+ (floor (- available 2 key-length) 6))))
 
 (defun btree-posting-tid-limit (key)
@@ -2137,29 +2137,46 @@ The writer lock protects ROUTE through every page batch and split."
   (values))
 
 (defun btree-try-build-posting (node posting)
-  "Insert a whole sorted posting into one gap during a single-writer build.
-Use the normal insertion descent for equal separators. If either endpoint
-overlaps a posting or the page needs a split, leave it to scalar insertion."
+  "Try the longest prefix that fits in the leaf's free space during a single-writer build.
+Return the TID count, zero for a full plain leaf or NIL for scalar insertion."
   (let* ((key (btree-leaf-posting-key posting))
          (entries (btree-leaf-posting-entries posting))
-         (first (car entries))
-         (last (car (last entries))))
+         (first (car entries)))
     (with-wal-page-batch
       (multiple-value-bind (level block) (btree-read-meta node)
         (loop repeat level do (setf block (btree-insert-branch-child node block key)))
         (let* ((page (buf-read node block))
-               (slot (and page (btree-leaf-page-layout-p page)
-                          (>= (page-free-space page)
-                              (+ +size-of-item-id+
-                                 (maxalign (+ 2 (length key) (* 6 (btree-leaf-posting-count posting))))))
-                          (btree-plain-leaf-insert-slot page key (second first) (third first)))))
-          (when (and slot
-                     (eql slot (btree-validated-leaf-insert-slot page key (second last) (third last)))
-                     (page-add-item page (encode-leaf-posting posting) :offset-number slot))
-            (buf-write node block page :main :take-ownership)
-            (mark-dirty node)
-            (btree-record-mutation node (btree-leaf-posting-count posting))
-            t))))))
+               (count (and page (btree-leaf-page-layout-p page)
+                           (min (btree-leaf-posting-count posting)
+                                (btree-posting-span-limit (length key) (page-free-space page)))))
+               (slot (and count (btree-plain-leaf-insert-slot page key (second first) (third first))))
+               (last (when (and slot (>= count 2)) (nth (1- count) entries))))
+          (cond ((null slot) nil)
+                ((null last) 0)
+                ((and (eql slot (btree-validated-leaf-insert-slot page key (second last) (third last)))
+                      (page-add-item page (encode-leaf-posting posting count) :offset-number slot))
+                 (buf-write node block page :main :take-ownership)
+                 (mark-dirty node)
+                 (btree-record-mutation node count)
+                 count)))))))
+
+(defun btree-insert-build-posting (node posting)
+  "Consume a private posting. Retry after a scalar insert can split or compact
+a full leaf. On overlap or segmented keys, finish the entire run individually."
+  (loop for left = (btree-leaf-posting-count posting)
+        for entries = (btree-leaf-posting-entries posting)
+        for added = (and (> left 1) (btree-try-build-posting node posting))
+        do (cond ((null added)
+                  (loop for (key block offset) in entries
+                        do (btree-insert-unlocked node key block offset))
+                  (return))
+                 ((= added left) (return))
+                 ((zerop added)
+                  (destructuring-bind (key block offset) (car entries)
+                    (btree-insert-unlocked node key block offset))
+                  (setf added 1)))
+           (setf (btree-leaf-posting-count posting) (- left added)
+                 (btree-leaf-posting-entries posting) (nthcdr added entries))))
 
 (defun btree-insert-build-batch (node keys count tids unique remaining)
   "Pack dense duplicates in a bounded nonunique build batch under the writer lock.
@@ -2180,9 +2197,7 @@ Unique checks and ordinary DML require their original insertion order."
       (if (and packed (<= (* 2 (length packed)) count))
           (dolist (entry packed)
             (if (btree-leaf-posting-p entry)
-                (unless (btree-try-build-posting node entry)
-                  (loop for (key block offset) in (btree-leaf-posting-entries entry)
-                        do (btree-insert-unlocked node key block offset)))
+                (btree-insert-build-posting node entry)
                 (btree-insert-unlocked node (first entry) (second entry) (third entry))))
           (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil)))))
 

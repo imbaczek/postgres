@@ -114,6 +114,10 @@ paired checks for workloads outside the scored groups.
   reduced allocation in all 160 paired trials. All 12 insert medians
   passed 3×. P04 passes 100/114 CPU and 110/114 RSS growth pairs.
   Concurrent creation with four equal key groups missed on median.
+  [Posting prefixes](BENCHMARKING-diagnostics.md#p04-posting-prefixes-at-leaf-boundaries)
+  brought this build to 1.85× median in a separate six-phase check.
+  All six CPU medians and 16/18 pairs passed 3×. RSS growth passed
+  18/18 at 2×.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.

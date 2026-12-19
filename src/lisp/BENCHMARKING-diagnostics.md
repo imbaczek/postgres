@@ -579,6 +579,53 @@ pairs at 2× and 11/12 CPU pairs at 3×. Concurrent creation took 2.962×,
 The full comparison retains every original observation. Suite v1 is
 unchanged. The local archive is `../pg-ha-artifacts/pg-insert-analysis.HGkOld`.
 
+## P04 posting prefixes at leaf boundaries
+
+The [B-tree builder](backend/access/btree/btree.lisp) groups equal keys
+during nonunique builds, as in [C nbtree](../backend/access/nbtree/nbtsort.c).
+In a profile of 360 concurrent create/drop cycles on four interleaved
+keys, batch insertion accounted for 220 of 465 CPU samples. A posting
+that exceeded the leaf's free space used to send every remaining TID
+through scalar insertion. The builder now writes the longest prefix
+that fits by bytes if both endpoints occupy the same gap. When fewer
+than two TIDs fit, one scalar insert can split or compact the leaf.
+The next attempt descends from the root again.
+
+On CPU 9 four blocks alternated parent functions from `56142754c5e`,
+new, new, parent on 4,000 bigint keys. Times are medians per arm.
+Percentages are medians of eight paired changes. CPU fell in 33/40
+dense pairs and allocation fell in 40/40.
+
+| Concurrent build unless marked ordinary | CPU ms before → after | CPU change | Allocation change |
+|---|---:|---:|---:|
+| One group | 4.95 → 3.32 | −36.91% | −26.94% |
+| Four interleaved groups | 4.67 → 3.60 | −22.75% | −16.55% |
+| Eight interleaved groups | 4.57 → 3.61 | −14.77% | −10.14% |
+| Forty clusters of 100 | 4.20 → 4.14 | −10.04% | −15.09% |
+| Four interleaved groups, ordinary | 4.53 → 3.35 | −25.04% | −16.98% |
+
+Retrying after every failure raised CPU by 8.15% and allocation by
+10.28% on 1,996 short text keys mixed with four compressible 1,200-byte
+keys. A segmented key prevents plain leaf validation. The final version
+finishes the run individually on validation failure or overlap. The
+next eight pairs on the same fixture measured +1.60% CPU and −0.02% allocation.
+
+Shuffled, descending and unique controls bypass the posting path. Their
+first eight pairs measured +11.71%, +6.12% and +7.39% CPU. Another 16
+each measured +0.77%, −0.04% and +1.81% with allocation changes within
+0.02%. The second control run shared CPU 9 with the last four seconds
+of the first run, after the dense cases.
+
+On the integer fixture scalar insertions fell from 464 to five. Unique
+creation stayed at 36. On CPU 11 all six concurrent and external phase
+medians passed 3× CPU, with 16/18 pairs at 3× and 7/18 at 2×. Four-group
+creation measured 1.850×, 1.972× and 1.758×, with median server CPU
+of 3.32 ms on Lisp and 1.80 ms on C. Concurrent external creation and
+unique drop each missed one pair. All 18 RSS growth pairs passed 2×.
+Absolute peaks were 171,080 KiB on Lisp and 31,460 KiB on C. This
+diagnostic leaves Suite v1 and the full P04 comparison unchanged.
+The local archive is `../pg-ha-artifacts/pg-concurrent-build.Evud8X`.
+
 ## P01 four-session diagnostics
 
 Use the separate four-session mode for the three distinct concurrent
