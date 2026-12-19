@@ -56,8 +56,10 @@ paired checks for workloads outside the scored groups.
   reduced socket writes from ten to four per transaction. Serial mixed
   CPU still missed two of three pairs at 3.15× median. COPY OUT passed
   all three fresh pairs. COMMIT had the largest excess over target,
-  followed by UPDATE. Prioritize mixed
-  transaction CPU, then remaining scan and sort costs,
+  followed by UPDATE.
+  [Integer sort partitions](BENCHMARKING-diagnostics.md#p02-integer-sort-partitions)
+  brought all 15 P01 and P02 sort pairs below 3× CPU and 2× RSS growth.
+  Prioritize mixed transaction CPU, remaining P02 scan costs,
   TOAST and both P03 composite plans.
   Keep the 30 cases separate
   from the frozen score.

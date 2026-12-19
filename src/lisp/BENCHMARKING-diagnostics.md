@@ -168,6 +168,49 @@ EXPLAIN plans. It checks row counts, loops, timing and buffer counter
 presence on the scan itself, including shared and different aggregate
 inputs, NULLs, filters, empty tables and large text values.
 
+## P02 integer sort partitions
+
+The [list sorter](backend/executor/exec_sort.lisp) follows the leading-key
+partition strategy from [tuplesort.c](../backend/utils/sort/tuplesort.c).
+Runs of at least 256 rows qualify when the first key contains only fixnums
+and its maximum and minimum differ by at most 255. A fixed 256-slot
+directory groups the existing list cells. Each bucket retains the full
+SQL comparator and sequence tie breaker. The original stable sort handles
+unordered buckets and runs that fail the range check.
+
+On CPU 9 five ABBA rounds switched between the original stable sort and
+the new sorter in one server. Each batch ran 36 sorts on 2,048 rows.
+Percentages are medians of the ten paired changes per mode. Median
+allocation changes stayed within 0.13% in all four modes. The last two
+columns use fresh C comparisons at the original P02 repetitions.
+
+| Mode | CPU ms before → after | CPU change | Faster pairs | Median × C | Worst × C |
+|---|---:|---:|---:|---:|---:|
+| Plain | 52.30 → 44.55 | −14.60% | 10/10 | 1.96 | 2.10 |
+| Rows | 42.65 → 37.45 | −12.75% | 9/10 | 2.44 | 2.97 |
+| Counters | 46.63 → 38.70 | −17.15% | 10/10 | 2.52 | 2.68 |
+| Timing | 53.86 → 48.12 | −11.38% | 10/10 | 2.72 | 2.85 |
+
+P01 memory sort had a median of 1.82× and worst of 2.22×. Together
+the 15 fresh pairs all met 3× CPU and 2× RSS growth. Four CPU pairs
+met 2×. Maximum growth was below 0.13× C, with absolute peaks of
+159,360 KiB Lisp and 18,352 KiB C. These supplemental checks leave
+Suite v1 unchanged.
+
+Eight additional pairs per query used varchar(127) payloads and 36
+repetitions with row instrumentation. A smallint key with reversed ties
+improved 9.39% and computed bigint ordering improved 1.51%. Wide keys
+and NULLs fell back to the original sort and cost 2.32% and 1.82% more.
+The 64 KiB external merge improved 0.61%. Changes on fallback and spill
+were inconsistent across runs. Before adding interrupt polls, the short
+NULL test cost 4.49% more and a 48-repetition check cost 0.19% more.
+
+All 52 result comparisons and 48 EXPLAIN checks matched C. Three more
+queries at 128 KiB matched C while tracing confirmed five qualifying
+spill runs each. Cancelling during the range check left all 131,072 list
+cells intact for a successful retry. The local archive is
+`pg-ha-artifacts/pg-sort-partition.toQ2Gz`.
+
 ## P02 sort input decoding
 
 The counters profile attributed 21% of CPU samples to heap deformation.

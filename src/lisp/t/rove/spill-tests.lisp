@@ -1,6 +1,36 @@
 ;;;; spill-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest sort-leading-integer-partitions
+    (let ((key '(:sort-output 1)) (tie '(:sort-output 2)))
+      (flet ((check (items order eligible)
+               (rove:ok (eq eligible (not (null (query-sort-partition-bounds items (first order))))))
+               (let* ((expected (stable-sort (copy-list items)
+                                             (lambda (a b) (select-sort-item-less-p a b order))))
+                      (actual (sort-query-items items order)))
+                 (rove:ok (equal actual expected)))))
+        (dolist (direction '(nil t :asc-nulls-first :desc-nulls-last))
+          (let ((order (list (cons key direction) (cons tie t))))
+            (dolist (size '(255 256))
+              (check (loop for i below size collect (make-query-sort-item i nil (vector 0 i)))
+                     order (= size 256)))
+            ;; Reverse sequence order and repeat key pairs, so a stable sort
+            ;; on only the visible SQL keys would give the wrong tie order.
+            (dolist (origin (list most-negative-fixnum -120 (- most-positive-fixnum 255)))
+              (check (loop for i downfrom 1023 to 0
+                           collect (make-query-sort-item
+                                    i nil (vector (+ origin (mod i 256)) (mod i 3))))
+                     order t))
+            (dolist (exception (list +null+ most-positive-fixnum (1+ most-positive-fixnum) 256))
+              (check (loop for i below 512
+                           collect (make-query-sort-item i (vector (if (= i 511) exception (mod i 7)) i) nil))
+                     order nil))
+            (check (loop for i below 1024
+                         collect (make-query-sort-item i (vector -3 (mod (* i 13) 37)) nil))
+                   order t)
+            (check (loop for i below 512 collect (make-query-sort-item i t (mod i 11)))
+                   (list (cons key direction)) t))))))
+
 (rove:deftest hash-spill-utf8-buffer-boundary
     (let ((*query-temp-directory* (uiop:temporary-directory)))
       (with-query-temp-files

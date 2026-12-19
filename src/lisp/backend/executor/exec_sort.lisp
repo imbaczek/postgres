@@ -21,11 +21,69 @@
         unless (zerop comparison) return (minusp comparison)
           finally (return (< (query-sort-item-sequence left) (query-sort-item-sequence right)))))
 
+(defconstant +radix-sort-chunk-positions+ 65536
+  "Bound the number of row positions processed without an interrupt poll.")
+
+(defconstant +query-sort-buckets+ 256
+  "One byte of key range. Require at least one row per directory slot on average.")
+
+(defun query-sort-partition-bounds (items entry)
+  "Check the leading key range before detaching any list cells."
+  (when (and entry (nthcdr (1- +query-sort-buckets+) items))
+    (loop with low = most-positive-fixnum
+          with high = most-negative-fixnum
+          for item in items
+          for count fixnum from 1
+          for key = (query-sort-item-key item entry 0)
+          unless (typep key 'fixnum) return nil
+            when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
+              do (setf low (min low key)
+                       high (max high key))
+          when (>= (- high low) +query-sort-buckets+) return nil
+            finally (return (values low high)))))
+
+(defun sort-query-items (items order)
+  "Destructively sort a run, retaining the sequence number as the final key.
+Like tuplesort.c's radix sort, partition on the leading integer key before
+comparing ties. For a narrow range one byte suffices. Reuse the list cells
+and a fixed directory. The compact radix sorter requires two integer key arrays
+and two permutation arrays, which ordinary runs do not own."
+  (flet ((less (left right) (select-sort-item-less-p left right order)))
+    (multiple-value-bind (low high) (query-sort-partition-bounds items (first order))
+      (unless low
+        (return-from sort-query-items (stable-sort items #'less)))
+      (let* ((buckets (make-array +query-sort-buckets+ :initial-element nil))
+             (entry (first order))
+             (descending (order-descending-p (cdr entry)))
+             (width (- high low))
+             (result nil))
+        (declare (dynamic-extent buckets))
+        ;; Each bucket builds backwards. Concatenate from the last key
+        ;; towards the first, restoring input order within equal keys.
+        (loop for count fixnum from 1 while items
+              when (zerop (mod count +radix-sort-chunk-positions+)) do (check-for-interrupts)
+                do (let* ((cell items)
+                          (index (- (query-sort-item-key (car cell) entry 0) low)))
+                     (setf items (cdr cell)
+                           (cdr cell) (svref buckets index)
+                           (svref buckets index) cell)))
+        (loop for i from 0 to width
+              for index = (if descending i (- width i))
+              for bucket = (nreverse (svref buckets index))
+              when bucket
+                do (when (loop for (first second) on bucket
+                               for count fixnum from 1
+                               when (zerop (mod count +radix-sort-chunk-positions+))
+                                 do (check-for-interrupts)
+                                 thereis (and second (less second first)))
+                     (setf bucket (stable-sort bucket #'less)))
+                   (setf result (nconc bucket result)))
+        result))))
+
 (defun write-query-sort-run (items order &optional (buffer (make-query-sort-spill-buffer)))
   "Write a stable sorted run and return its path and leading fixnum bounds."
   (let ((sorted (sb-sys:with-interrupts
-                  (stable-sort items
-                               (lambda (left right) (select-sort-item-less-p left right order)))))
+                  (sort-query-items items order)))
         (last-item nil)
         (owned nil)
         (complete nil))
@@ -367,9 +425,6 @@ Complex values keep the generic estimate because their backing storage varies."
 (defun projected-sort-item-charge (item)
   "Charge the run's list cell and the projected item it retains."
   (+ 16 (projected-sort-value-charge item)))
-
-(defconstant +radix-sort-chunk-positions+ 65536
-  "Bound the number of row positions processed without an interrupt poll.")
 
 (defmacro do-radix-sort-positions ((position size &optional (poll-first-p t)) &body body)
   "Poll between chunks while visiting positions in order.
@@ -779,8 +834,7 @@ and the 256-entry histogram in BUCKETS."
          (unless top-n-p (setf items (copy-sort-run-into-arena items arena)))
          (setf (query-sort-run-buffer-items buffer) nil
                (query-sort-run-buffer-spill-buffer buffer) nil)
-         (setf items (stable-sort (nreverse items)
-                                  (lambda (left right) (select-sort-item-less-p left right order))))
+         (setf items (sort-query-items (nreverse items) order))
          (when arena (setf items (copy-query-sort-value items)))
          (values (make-sql-iterator (lambda () (when items (values (pop items) t))))
                  (if top-n-p :top-n-heap :in-memory)))))))
