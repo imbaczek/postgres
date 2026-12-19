@@ -117,7 +117,10 @@ paired checks for workloads outside the scored groups.
   16/45 bounded CPU pairs. [Branch downlinks](BENCHMARKING-diagnostics.md#p03-branch-downlinks)
   reduced allocation 39–42% on the three ordered probes. The supplemental
   refresh passed 74/135 CPU and 135/135 RSS growth pairs, including
-  11/45 bounded CPU pairs. Investigate repeated path costing and
+  11/45 bounded CPU pairs. [Resetting drained WAL page maps](BENCHMARKING-diagnostics.md#p03-wal-page-map-cleanup)
+  saved 25.69% and 16.51% CPU on short ordered probes after bulk builds.
+  The supplemental comparison passed 105/135 CPU and 135/135 RSS growth
+  pairs. Eight of 15 bounded CPU medians still exceed 3×. Investigate repeated path costing and
   parsing on short probes. Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

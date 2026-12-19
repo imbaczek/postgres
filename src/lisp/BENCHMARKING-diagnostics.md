@@ -1126,6 +1126,61 @@ frozen P03 diagnostics passed all 45 range and three writer cases.
 In a separate short-probe CPU profile (`jwfprof.log`), scan path
 selection accounted for 80/500 samples and parsing for 50/500.
 
+## P03 WAL page map cleanup
+
+After building the million-row index on `(tenant,id)`, the shared dirty
+page map had zero entries and capacity 6,963. SBCL still scanned the
+vacant slots on each relation size lookup. PostgreSQL's
+[`smgrnblocks`](../backend/storage/smgr/smgr.c) avoids relying on
+cached sizes during normal operation because other processes can change
+the file. Lisp still checks the file and dirty extensions under the WAL
+lock. Cleanup now retires references during traversal and resets the
+scan bound with `clrhash` when the last entry is gone. Capacity is
+retained. Skipping empty maps on reads alone left the same cost after
+adding one page.
+
+The local archive `../pg-ha-artifacts/pg-wal-extent.QxrEyW` includes
+the scripts and raw logs. In `jxgdirect.log`, two ABBA blocks per size
+timed the extent lookup with a supplied disk size under the lock.
+After draining 6,963 entries, median lookup time fell from 3,475 to
+8 ns empty and from 3,504 to 10 ns with one page restored. Draining
+took 341 vs 246 µs. The median allocation counter delta fell from
+98,256 bytes to below counter resolution.
+
+`jxbuild.log` alternated the clear routine from `25d31ea1156` and the
+candidate in one server over three ABBA blocks. Each trial rebuilt
+the index on the same million rows, checked for an ordered index scan
+without a sort, warmed each query, checked every result and dropped
+the index. Changes are medians of six paired differences relative to
+the control. Build CPU changed by −1.25%, with four wins.
+
+| Selectivity | LIMIT | Queries per batch | CPU change | Faster pairs | Allocation change |
+|---|---:|---:|---:|---:|---:|
+| 0.01% | 10 | 150 | −25.69% | 6/6 | −0.05% |
+| 0.1% | 100 | 150 | −16.51% | 6/6 | −0.39% |
+| 50% | 10,000 | 24 | −5.33% | 4/6 | +0.44% |
+
+The 16,384-row controls in `jxghold.log` used four BAAB blocks with
+180 queries per trial. CPU changed by −10.46% for smallint, +6.38% for
+bigint, −7.74% for dense predicates and +4.26% for nullable input.
+Allocation changed by at most 0.54% in either direction. These small
+tables show no consistent benefit.
+
+The [supplemental comparison](range-reference-drain.csv) passed
+105/135 CPU pairs, 28/45 complete CPU phases and 35/45 CPU medians
+at 3×. Sequential, equality and bounded scans passed 42, 39 and 24
+of 45 pairs with median phase ratios of 2.20×, 2.74× and 3.52×.
+Only 7/15 bounded medians passed. Across bounded phases, median Lisp
+CPU fell from 0.430 to 0.392 ms while median C CPU rose from 0.092
+to 0.140 ms. Even sequential scans gained seven passes. The paired
+rebuilds give a better estimate of the cleanup effect. RSS growth
+passed all 135 pairs at 3×. At 2×, 45 CPU and 61 RSS growth pairs
+passed. Absolute peaks were 389,384 KiB Lisp and 100,216 KiB C.
+These measurements preceded the final interrupt mask around the
+empty map reset. With that protection in place, the 6,963-entry
+probe (`jxhdirect.log`) measured 3,575 vs 9 ns empty and 3,516 vs
+12 ns after reuse. Suite v1 is unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

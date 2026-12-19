@@ -31,6 +31,37 @@
             (gethash (xid32-of xid) *clog-pending-commits*) completion)))
   (wal-publish-page-publication-under-lock owner end))
 
+(rove:deftest dirty-map-discard-keeps-unrelated-pages-and-contributors
+    (call-with-page-publication-test
+     (lambda ()
+       (let ((page (page-init (make-page))))
+         (dolist (node '(7310 7311))
+           (dotimes (block 12)
+             (wal-buffer-write node block page)))
+         (with-wal-page-batch
+           (dolist (node '(7310 7311))
+             (wal-buffer-write node 0 page :visibility))
+           (wal-discard-relation-pages-under-lock nil)
+           (rove:ok (= 24 (hash-table-count *wal-page-cache*)))
+           (rove:ok (= 2 (hash-table-count *wal-page-batch*)))
+           (wal-discard-relation-pages-under-lock '(7310))
+           (rove:ok (= 12 (hash-table-count *wal-page-cache*)))
+           (rove:ok (= 1 (hash-table-count *wal-page-batch*)))
+           (rove:ok (= 13 (page-publication-test-refcount))))
+         (rove:ok (= 13 (hash-table-count *wal-page-cache-xids*)))
+         (rove:ok (loop for key being the hash-keys of *wal-page-cache*
+                        always (and (= 7311 (first key))
+                                    (member 44 (gethash key *wal-page-cache-xids*)))))
+         (rove:ok (= 1 (wal-buffer-nblocks 7311 :visibility)))
+         (rove:ok (zerop (wal-buffer-nblocks 7310)))
+         (wal-forget-relation 7311)
+         (rove:ok (zerop (hash-table-count *wal-page-cache*)))
+         (rove:ok (zerop (hash-table-count *wal-page-cache-xids*)))
+         (rove:ok (null *wal-dirty-store*))
+         (rove:ok (= 0 (wal-buffer-extend 7310 page)))
+         (rove:ok (= 1 (wal-buffer-nblocks 7310)))))
+     :resident-limit 3))
+
 (defun page-publication-model-result (marker resident-limit fork)
   (call-with-page-publication-test
    (lambda ()
@@ -68,9 +99,16 @@
          (catch 'private-rollback
            (with-wal-page-batch
              (wal-buffer-write 7310 2 changed fork)
+             ;; The shared map is empty. Include the pending extent,
+             ;; then its private extension, without crossing forks.
+             (unless (and (= 3 (wal-buffer-extend 7310 changed fork))
+                          (= 4 (wal-buffer-nblocks 7310 fork))
+                          (zerop (wal-buffer-nblocks 7310 other)))
+               (return-from page-publication-model-result nil))
              (setf private-seen (aref (wal-buffer-read 7310 2 fork) 100))
              (throw 'private-rollback :rolled-back)))
          (unless (and (= private-seen (aref changed 100))
+                      (= 3 (wal-buffer-nblocks 7310 fork))
                       (= marker (aref (wal-buffer-read 7310 2 fork) 100))
                       (= 2 (page-publication-test-refcount)))
            (return-from page-publication-model-result nil))

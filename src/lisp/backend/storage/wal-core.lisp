@@ -996,16 +996,26 @@ REUSE-RETIRED-PAGE-P lets an owned read take a buffer from the pool."
       (error (condition) (error 'wal-dirty-store-error :cause condition))))
   (values))
 
-(defun wal-dirty-remove-page (key pages contributors)
-  "Retire a map entry and its owned reference as one uninterruptible operation."
-  (sb-sys:without-interrupts
-    (handler-case
-        (multiple-value-bind (reference present) (gethash key pages)
-          (when present
-            (remhash key pages)
-            (when (hash-table-p contributors) (remhash key contributors))
-            (wal-dirty-release-reference reference)))
-      (error (condition) (error 'wal-dirty-store-error :cause condition))))
+(defun wal-remove-dirty-pages (pages contributors relfilenodes)
+  "Retire the selected relations, or the whole map for NIL.
+MAPHASH permits removal of its current entry. Retire each reference before
+resetting the empty map so later scans of a reused SBCL hash table do not
+walk the vacant slots left by a bulk build."
+  (when (plusp (hash-table-count pages))
+    (maphash (lambda (key reference)
+               (when (or (null relfilenodes) (member (first key) relfilenodes :test #'eql))
+                 (sb-sys:without-interrupts
+                   (handler-case
+                       (progn
+                         (remhash key pages)
+                         (when (hash-table-p contributors) (remhash key contributors))
+                         (wal-dirty-release-reference reference))
+                     (error (condition) (error 'wal-dirty-store-error :cause condition))))))
+             pages)
+    (when (zerop (hash-table-count pages))
+      (sb-sys:without-interrupts
+        (handler-case (clrhash pages)
+          (error (condition) (error 'wal-dirty-store-error :cause condition))))))
   (values))
 
 (defun wal-dirty-close-empty-store ()
@@ -1294,14 +1304,7 @@ must be non-signalling. Nested callers must stage a complete replacement."
   (when *wal-ready*
     (with-wal-page-state-lock
       (wal-require-no-pending-page-publication)
-      (let ((keys nil))
-        (maphash (lambda (key reference)
-                   (declare (ignore reference))
-                   (when (eql (first key) relfilenode) (push key keys)))
-                 *wal-page-cache*)
-        (dolist (key keys)
-          (wal-dirty-remove-page key *wal-page-cache* *wal-page-cache-xids*))
-        (wal-dirty-close-empty-store))))
+      (wal-clear-page-cache (list relfilenode))))
   (values))
 
 (defun wal-page-images (&optional excluded-relfilenodes)
@@ -1739,15 +1742,10 @@ The sync covers the whole current inserted stream, possibly beyond the request."
   (values))
 
 (defun wal-discard-relation-pages-under-lock (relfilenodes)
-  (dolist (pair (list (cons *wal-page-cache* *wal-page-cache-xids*)
-                      (cons *wal-page-batch* *wal-page-batch-xids*)))
-    (let ((pages (car pair)) (contributors (cdr pair)) (keys nil))
-      (when (hash-table-p pages)
-        (maphash (lambda (key reference)
-                   (declare (ignore reference))
-                   (when (member (first key) relfilenodes :test #'eql) (push key keys)))
-                 pages)
-        (dolist (key keys) (wal-dirty-remove-page key pages contributors)))))
+  (when relfilenodes
+    (wal-remove-dirty-pages *wal-page-cache* *wal-page-cache-xids* relfilenodes)
+    (when *wal-page-batch*
+      (wal-remove-dirty-pages *wal-page-batch* *wal-page-batch-xids* relfilenodes)))
   (values))
 
 (defun wal-forget-xid-under-xid-lock (xid)
@@ -2518,15 +2516,7 @@ The explicit batching flag retains its existing short-run and deferral policy."
   (values))
 
 (defun wal-clear-page-cache (&optional excluded-relfilenodes)
-  (let ((keys '()))
-    (maphash (lambda (key page)
-               (declare (ignore page))
-               (when (or (null excluded-relfilenodes)
-                         (member (first key) excluded-relfilenodes :test #'eql))
-                 (push key keys)))
-             *wal-page-cache*)
-    (dolist (key keys)
-      (wal-dirty-remove-page key *wal-page-cache* *wal-page-cache-xids*)))
+  (wal-remove-dirty-pages *wal-page-cache* *wal-page-cache-xids* excluded-relfilenodes)
   (wal-dirty-close-empty-store)
   (values))
 
