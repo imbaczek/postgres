@@ -1,6 +1,37 @@
 ;;;; spill-tests.lisp -- migrated unit regressions; run with pg-unit-tests.
 (in-package #:pg)
 
+(rove:deftest metadata-sort-reuses-projected-keys-across-runs
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (order '(((:sort-output 2 :type :int4)) ((:sort-output 1 :type :int4) . t)
+                   ((:sort-output 2 :type :int4)))))
+      (dolist (budget '(65536 1))
+        (with-query-temp-files ()
+                               (let* ((position 0)
+                                      (rows (list #(1 2) #(2 1) #(3 1) #(2 1) #(9 3)))
+                                      (input (make-sql-iterator
+                                              (lambda ()
+                                                (when rows
+                                                  (let ((id (incf position)))
+                                                    (values (cons (pop rows) (vector id)) t nil nil (vector id)))))))
+                                      (reader nil)
+                                      (method nil))
+                                 (unwind-protect
+                                      (progn
+                                        (multiple-value-setq (reader method)
+                                          (prepare-select-sort input order nil nil nil nil budget))
+                                        (rove:ok (if (= budget 1) (member method '(:external-runs :external-merge))
+                                                     (eq method :in-memory)))
+                                        (dolist (id '(3 2 4 1 5))
+                                          (let ((item (sql-iterator-next reader)))
+                                            (rove:ok (null (query-sort-item-keys item)))
+                                            (rove:ok (= id (svref (cdr (query-sort-item-row item)) 0)))
+                                            (rove:ok (equalp (vector id) (query-sort-item-with-metadata-presence item)))))
+                                        (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+                                   (close-sql-iterator reader)
+                                   (close-sql-iterator input)))))))
+
 (rove:deftest sort-leading-integer-partitions
     (let ((key '(:sort-output 1)) (tie '(:sort-output 2)))
       (flet ((check (items order eligible)

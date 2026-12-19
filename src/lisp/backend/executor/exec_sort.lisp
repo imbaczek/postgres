@@ -9,7 +9,7 @@
   (let ((keys (query-sort-item-keys item)))
     (cond ((eq keys t) (query-sort-item-row item))
           (keys (aref keys position))
-          (t (aref (query-sort-item-row item) (1- (second (car entry))))))))
+          (t (sort-output-value (car entry) (query-sort-item-row item))))))
 
 (defun select-sort-item-less-p (left right order)
   (loop for entry in order
@@ -861,8 +861,9 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
   (check-query-sort-collations order)
   (let* ((sequence 0)
          (single-order-key (and (null (cdr order)) (caar order)))
-         (projected-keys-p (and projected-only-p
-                                (every (lambda (entry) (eq (caar entry) :sort-output)) order)))
+         ;; Both row layouts retain the projection through merge and spill.
+         ;; Keep a separate vector only when the order includes computed keys.
+         (projected-keys-p (every (lambda (entry) (eq (caar entry) :sort-output)) order))
          (memory-limit (max 1 (or memory-limit (effective-query-work-memory-bytes))))
          (buffer (make-query-sort-run-buffer :order order :memory-limit memory-limit))
          (item-size-bound (and (cdr scratch) (top-n-key-cutoff-item-size-bound (cdr scratch))))

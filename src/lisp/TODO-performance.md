@@ -240,9 +240,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   cut CPU by 19–30%. With the four queries alone, both CASE medians
   passed 3×. Min/max took 3.09× and LEAD 4.15×. [Lazy partition replay](BENCHMARKING-joins.md#lazy-window-partition-replay)
   reduced LEAD CPU by 22.7% and allocation by 32.4%. LEAD reached
-  2.67× in the full order and 3.36× in isolation. Investigate remaining
-  relative access costs, GC on searched CASE in full order, FILTER
-  and the variable whole and partition spill controls.
+  2.67× in the full order and 3.36× in isolation. [Projected sort keys](BENCHMARKING-joins.md#projected-sort-keys-with-metadata)
+  saved six initial runs across six spill controls. FILTER and LEAD
+  still took 3.27× and 3.11× C in the full order. Investigate remaining
+  relative access costs, searched CASE variability and spill CPU.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

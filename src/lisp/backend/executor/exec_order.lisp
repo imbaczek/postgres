@@ -44,10 +44,16 @@
                        comparison))))))
     (if (order-descending-p direction) (- result) result)))
 
+(declaim (inline sort-output-value))
+
+(defun sort-output-value (expression row)
+  "Read a projected slot from a bare vector or a projection paired with its source."
+  (aref (if (consp row) (car row) row) (1- (second expression))))
+
 (defun select-order-value (expression row)
   ;; Reuse selected projection slots across ordinary, top-N and external sorts.
   (if (eq (first expression) :sort-output)
-      (aref (if (consp row) (car row) row) (1- (second expression)))
+      (sort-output-value expression row)
       (eval-expr expression (if (consp row) (cdr row) row))))
 
 (defun row-less-p (a b order)

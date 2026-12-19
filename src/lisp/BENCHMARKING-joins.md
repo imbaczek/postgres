@@ -2856,6 +2856,46 @@ passed 7/12 and RSS 12/12 with peaks of 159,016 KiB Lisp and
 (`jffprof.log`), copying sort values accounted for 5.6% of 214 samples
 and sizing spill values accounted for 20.1%, inclusive.
 
+## Projected sort keys with metadata
+
+The [tuplesort implementation](../backend/utils/sort/tuplesortvariants.c)
+can read secondary keys from retained tuples. Lisp sorts already reused
+projected slots for bare vectors. Rows carrying source metadata now use
+the same lookup on the projection half of the pair. Orders with any
+computed expression still cache their evaluated keys. Top-N keeps its
+existing collector. Run accounting now measures the smaller item using
+the existing spill estimator.
+
+Local archive `../pg-ha-artifacts/pg-spill-sizing.1UEQUw` includes the
+discarded sizing experiment in `candidate.patch`. It matched all 5,076
+byte-count comparisons in `jgverify.log`, but had inconsistent CPU gains.
+The retained sort change is in `milestone.patch`. The A/B scripts swap
+`prepare-select-sort` from `18d935a90e6` and the candidate on the same
+server, sharing the slot accessor. They use the existing [window
+cases](#window-group-replay) and [relative lookups](#lazy-window-partition-replay).
+
+At 64 kB work memory, `jgbytes.log` measured initial sort runs before
+intermediate merges. Each of the six lookup queries saved one run.
+Together they fell from 90 to 84 runs and from 850,699 to 793,699
+bytes. Both arms matched all 1,000 C result rows per query.
+
+In `jgfhold.log` all 24 sorted partition, whole, peer and prefix pairs
+allocated less, with median paired savings of 7.1–10.5%. CPU improved
+in 13/24. Peers took 8.7% more CPU, while partition took 7.3% less.
+In `jgfab.log` and `jgflookup.log`, the five moving frames, FILTER,
+LEAD and seven lookup cases allocated less in 87/112 pairs and used
+less CPU in 64/112. The 64 kB LAG control used 7.4% more CPU with
+three wins in eight. These timings do not establish a uniform CPU gain.
+
+The 13-query C comparison (`jgfpairs.log`) passed 33/39 CPU and
+39/39 ready-relative RSS pairs at 3×. At 2× the counts were 4/39 and
+39/39. Peaks were 159,900 KiB Lisp and 18,364 KiB C. FILTER and LEAD
+took 3.27× and 3.11× median CPU. Searched CASE took 2.57× with no
+median GC CPU. The four-query diagnostic (`jgisolate.log`) passed
+5/12 CPU and 12/12 RSS pairs at 3×. Peaks were 159,256 KiB Lisp and
+17,832 KiB C. Searched CASE took 3.20× and LEAD 3.05×. The
+supplemental comparisons leave Suite v1 unchanged.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and
