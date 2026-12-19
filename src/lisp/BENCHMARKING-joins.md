@@ -2668,6 +2668,44 @@ per case across all 13 queries. At 3×, CPU passed 17/39 and RSS growth
 unchanged. The remaining CPU gap includes aggregate transitions,
 which accounted for 28.9% of inclusive FILTER samples before this change.
 
+## Window group transitions
+
+A whole partition shares one aggregate result. A RANGE peer group shares
+one result until the order keys change. Compare the required prefix of
+the decorated key vector directly and let the first row establish the
+frame. Following rows in aggregate-only groups can skip ranking and key
+copies. They still run FILTER, argument evaluation, origin tracking and
+the aggregate transition in order, as in PostgreSQL's
+[advance_windowaggregate](../backend/executor/nodeWindowAgg.c).
+Stages with rankings still advance position and rank on every row.
+
+The local archive `../pg-ha-artifacts/pg-window-transition.dgRdAg`
+uses the same cases and ABBA schedule as [group replay](#window-group-replay).
+Both arms share the extracted aggregate step and key comparison helper.
+Only the iterator changes between the version from `de34148c048` and the
+candidate. The initial `jcab` driver failed to rename a Lisp return target.
+The corrected comparison in `jcpaired.log` and holdouts in `jchold.log`
+preceded the review change that retains only the key during group input.
+
+In the final `jcfhold.log`, 44/54 buffered pairs improved CPU and all
+54 reduced allocation. Resident replay saved 16.1% CPU and 26.3%
+allocation. Unicode text was split three wins and three losses at
++1.6% median paired CPU and −6.6% allocation. The streaming prefix
+control bypasses buffered replay.
+
+For the seven buffered expressions in `jcfab.log`, 44/56 CPU pairs
+improved and all 56 allocated less. Median paired savings ranged from
+3.2–9.3% CPU and 14.5–19.8% allocation. FILTER saved 9.3% CPU and
+18.5% allocation. The five moving frames and LEAD stayed on separate
+execution paths.
+
+The 13-query C comparison in `jcfpairs.log` passed 19/39 CPU and
+39/39 ready-relative RSS pairs at 3×, with 6/39 CPU and 39/39 RSS
+at 2×. Absolute peaks were 159,960 KiB Lisp and 18,236 KiB C.
+The stored call reached 1.99× median CPU. FILTER at 3.98×,
+min/max at 4.14× and simple CASE at 4.23× still need work.
+These supplemental results do not change Suite v1.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

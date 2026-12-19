@@ -755,13 +755,17 @@ aggregate slots. Keep the general reader for spill and origin decoding."
                (sql-iterator-next source)))
          (row-partition (item) (subseq (car item) 0 (length partition)))
          (row-peer (item) (subseq (car item) (length partition)))
-         (advance (item origins presence)
+         (advance (item origins presence &optional same-group-p)
            (let ((*query-row-origins* origins)
                  (*query-row-presence* presence))
-             (advance-window-transition transition aggregates (cdr item)
-                                        (row-partition item) (row-peer item) restart-frame)))
-         (buffer-row (item origins presence)
-           (multiple-value-bind (position rank dense) (advance item origins presence)
+             ;; Only the first row can reset a buffered group. Without
+             ;; ranking functions later rows need just the aggregate step.
+             (if (and same-group-p (null rankings))
+                 (step-window-aggregates transition aggregates (cdr item))
+                 (advance-window-transition transition aggregates (cdr item)
+                                            (row-partition item) (row-peer item) restart-frame))))
+         (buffer-row (item origins presence same-group-p)
+           (multiple-value-bind (position rank dense) (advance item origins presence same-group-p)
              ;; Retain only the padded row, with ranks already in place.
              (let ((row (cdr item)))
                (when rankings (window-project-row row rankings nil position rank dense))
@@ -790,17 +794,17 @@ aggregate slots. Keep the general reader for spill and origin decoding."
              ;; is known, then replay each row with that result. The buffer
              ;; survives iterator calls and closes after replay or on iterator close.
              (setf buffer (make-query-replay-store nil (effective-query-work-memory-bytes) nil t))
-             (let ((group-partition (row-partition first)) (group-peer (row-peer first)))
-               (buffer-row first origins presence)
+             (let* ((group-key (car first))
+                    (key-count (if whole-p (length partition) (length group-key))))
+               (buffer-row first origins presence nil)
                (loop
                  (multiple-value-bind (item present item-origins toast item-presence) (sql-iterator-next source)
                    (declare (ignore toast))
                    (unless present (return))
-                   (unless (and (window-key-equal-p group-partition (row-partition item))
-                                (or whole-p (window-key-equal-p group-peer (row-peer item))))
+                   (unless (window-key-prefix-equal-p group-key (car item) key-count)
                      (setf pending (list item item-origins item-presence))
                      (return))
-                   (buffer-row item item-origins item-presence))))
+                   (buffer-row item item-origins item-presence t))))
              (query-row-spool-seal (query-replay-store-spool buffer))
              (setf (query-replay-store-eof-p buffer) t
                    results (aggregate-transition-results (window-transition-states transition) aggregates nil)

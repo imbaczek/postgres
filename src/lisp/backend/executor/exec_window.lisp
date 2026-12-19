@@ -115,9 +115,13 @@ Merge with an existing stage only when its keys and retained offset expressions 
             (getf stage :key) (window-specification-key stage)))
     (normalize-window-plan-stages stages)))
 
+(defun window-key-prefix-equal-p (left right count)
+  "Compare the partition prefix or all partition and peer keys of a stage."
+  (loop for i below count always (zerop (order-compare (aref left i) (aref right i)))))
+
 (defun window-key-equal-p (left right)
   (and (= (length left) (length right))
-       (loop for a across left for b across right always (zerop (order-compare a b)))))
+       (window-key-prefix-equal-p left right (length left))))
 
 (defun window-aggregate-inputs (aggregates environment)
   ;; Copy evaluated inputs before transition state can retain them across rows.
@@ -183,6 +187,13 @@ Aggregate values can still be shared across peers and need their own copy."
 (defstruct window-transition
   states origins partition-key peer-key (position 0) (rank 1) (dense 1))
 
+(defun step-window-aggregates (transition aggregates environment)
+  (let ((states (window-transition-states transition)))
+    (multiple-value-bind (inputs input-origins) (window-aggregate-inputs aggregates environment)
+      (step-aggregate-transition-origins states aggregates inputs input-origins
+                                         (window-transition-origins transition) 0)
+      (step-aggregate-transition-states states aggregates inputs 0))))
+
 (defun advance-window-transition (transition aggregates environment partition-key peer-key
                                   &optional restart-frame)
   "Advance ranking state and reset aggregate state when a new frame begins."
@@ -211,10 +222,6 @@ Aggregate values can still be shared across peers and need their own copy."
           (setf (window-transition-rank transition) rank
                 (window-transition-dense transition) dense))))
     (setf (window-transition-peer-key transition) (copy-query-sort-value peer-key))
-    (let ((states (window-transition-states transition)))
-      (multiple-value-bind (inputs input-origins) (window-aggregate-inputs aggregates environment)
-        (step-aggregate-transition-origins states aggregates inputs input-origins
-                                           (window-transition-origins transition) 0)
-        (step-aggregate-transition-states states aggregates inputs 0)))
+    (step-window-aggregates transition aggregates environment)
     (values (window-transition-position transition)
             (window-transition-rank transition) (window-transition-dense transition))))

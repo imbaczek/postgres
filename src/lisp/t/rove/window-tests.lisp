@@ -604,6 +604,21 @@
 (rove:deftest window-replays-whole-partitions-and-peers
     (unit-check-property 'window-spilled-group-totals))
 
+(rove:deftest window-aggregate-groups-reset-at-frame-boundaries
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory)))
+      (dolist (*query-work-memory-bytes* '(1 65536))
+        (rove:ok
+         (equal (subquery-test-rows
+                 "SELECT i,
+                         sum(i) OVER (PARTITION BY (i-1)/4 ORDER BY (i-1)/2 RANGE CURRENT ROW),
+                         sum(i) OVER (PARTITION BY (i-1)/4 ORDER BY (i-1)/2 RANGE UNBOUNDED PRECEDING),
+                         sum(i) OVER (PARTITION BY (i-1)/4 ORDER BY (i-1)/2
+                                      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                  FROM generate_series(1,8) s(i) ORDER BY i")
+                '((1 3 3 10) (2 3 3 10) (3 7 10 10) (4 7 10 10)
+                  (5 11 11 26) (6 11 11 26) (7 15 26 26) (8 15 26 26)))))))
+
 (cl-spec:defproperty window-generated-prefix-totals
     ((size (range integer 1 12)) (delta (range integer -10 10)) (range-p boolean))
   (:about make-window-plan-iterator)
