@@ -1071,6 +1071,61 @@ The median across bounded phase ratios remained high at 3.92×.
 RSS growth passed 135/135 pairs at 3×. Eight CPU and 60 RSS growth
 pairs passed 2×. Absolute peaks were 384,516 KiB Lisp and 111,512 KiB C.
 
+## P03 branch downlinks
+
+The short ordered probe in `pg-range-map.Bsispa/jualloc1.log` attributed
+2,493 of 5,554 allocation samples to decoding B-tree page entries,
+including callees. The scan used to detach a vector of every internal
+key and child before finding the qualifying range. It now checks the
+line pointers and entry shapes, then searches plain separators using
+the predecessor rule from C's [_bt_binsrch](../backend/access/nbtree/nbtsearch.c).
+The search relies on sorted separators from slot two onward. It keeps
+the preceding child for an inclusive lower bound because duplicates
+can straddle a separator. Holes and segmented keys use the decoded
+path. Each internal frame owns just the selected 32-bit block numbers.
+The frame slot rename requires a fresh Lisp image.
+
+Archive `../pg-ha-artifacts/pg-range-branch.wPW6yP` contains five
+ABBA blocks on CPU 6 in `jwfab.log`. The control restores decoded
+branch traversal, adapting the frame slot name to the running image.
+Every query checks its ordered rows. Changes are medians of paired
+differences relative to the control.
+
+| Selectivity | LIMIT | Queries per batch | CPU | Faster batches | Allocation |
+|---|---:|---:|---:|---:|---:|
+| 0.01% | 10 | 150 | −5.31% | 8/10 | −41.89% |
+| 0.1% | 100 | 150 | −5.28% | 7/10 | −41.97% |
+| 50% | 10,000 | 24 | −1.07% | 6/10 | −39.01% |
+
+Allocation fell in all 30 pairs and in all 32 control pairs on 16,384
+rows (`jwrhold.log`, four blocks of 180-query batches). Control savings
+ranged from 14.67% to 18.41%. Paired CPU changed by −1.48% for
+smallint, −2.59% for bigint, −7.17% for the dense predicate and +3.19%
+for nullable input. The earlier implementation before the frame rename
+and shared downlink reader measured −10.32% for nullable input. The
+allocation reduction is more consistent than the CPU change.
+
+The [supplemental comparison](range-reference-branch.csv) passed
+74/135 CPU pairs at 3×, down from 78. Complete CPU phases fell from
+17 to 14 of 45 while passing medians rose from 26 to 27. Sequential,
+equality and bounded scans passed 35, 28 and 11 of 45 pairs. The
+median of bounded phase ratios rose from 3.92× to 4.29×. Across those
+15 phases median Lisp CPU moved from 0.428 to 0.430 ms and median C
+CPU from 0.110 to 0.092 ms. The two engine medians are independent
+of the paired ratios. RSS growth passed 135/135 pairs at 3×. Six CPU
+and 45 RSS growth pairs passed 2×. Absolute peaks were 382,448 KiB
+Lisp and 99,664 KiB C. The retention decision rests on the paired
+allocation reduction across all 62 batches.
+
+Two attempts stopped when a test server exited during startup.
+The fixtures removed the server logs before the cause could be
+determined. The archive retains `jwfhold.log` and the incomplete
+`jwfref.log` with its first 90 records. The complete retries
+(`jwrhold.log` and `jwrref.log`) supply the results above. The
+frozen P03 diagnostics passed all 45 range and three writer cases.
+In a separate short-probe CPU profile (`jwfprof.log`), scan path
+selection accounted for 80/500 samples and parsing for 50/500.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

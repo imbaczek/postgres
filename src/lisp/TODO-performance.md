@@ -114,8 +114,11 @@ paired checks for workloads outside the scored groups.
   [Fixed column demand](BENCHMARKING-diagnostics.md#p03-fixed-column-demand)
   reduced broad ordered CPU 8.61% in paired trials. The supplemental
   comparison passed 78/135 CPU and 135/135 RSS growth pairs, including
-  16/45 bounded CPU pairs. Investigate planning and startup costs for
-  the short probes. Revisit index-only projection when the pages actually
+  16/45 bounded CPU pairs. [Branch downlinks](BENCHMARKING-diagnostics.md#p03-branch-downlinks)
+  reduced allocation 39–42% on the three ordered probes. The supplemental
+  refresh passed 74/135 CPU and 135/135 RSS growth pairs, including
+  11/45 bounded CPU pairs. Investigate repeated path costing and
+  parsing on short probes. Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)

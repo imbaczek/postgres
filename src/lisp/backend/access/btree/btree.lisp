@@ -672,7 +672,8 @@ After the leaf, visit the pending BLOCK at LEVEL before the children in STACK."
   level entries (next 0))
 
 (defstruct btree-scan-frame
-  level entries page next end
+  "An internal frame owns immutable child blocks. A leaf retains a page image."
+  level children page next end
   bounds-checked-p
   (posting-position 0 :type fixnum)
   (posting-remaining 0 :type fixnum))
@@ -704,23 +705,25 @@ duplicates on either side of an equal separator."
   (check-for-interrupts)
   (with-buf-read-page (page (btree-scan-cursor-relfilenode cursor) block)
     (unless page (ereport "XX001" "index page ~a is missing" block))
-    (let ((entries (when (plusp level) (coerce (btree-page-entries page t) 'simple-vector))))
+    (let* ((leaf-p (zerop level))
+           (lower (btree-scan-cursor-lower cursor))
+           (upper (btree-scan-cursor-upper cursor))
+           (children (unless leaf-p (btree-scan-page-children page lower upper))))
       (multiple-value-bind (first last checked)
-          (if (zerop level)
-              (btree-scan-leaf-range page (btree-scan-cursor-lower cursor) (btree-scan-cursor-upper cursor))
-              (btree-scan-child-range entries (btree-scan-cursor-lower cursor)
-                                      (btree-scan-cursor-upper cursor)))
+          (if leaf-p
+              (btree-scan-leaf-range page lower upper)
+              (values 0 (1- (length children))))
         (when (<= first last)
           (when (minusp (btree-scan-cursor-step cursor))
             (rotatef first last))
           ;; The previous leaf has been popped before reusing the private image.
-          (let ((leaf (when (zerop level)
+          (let ((leaf (when leaf-p
                         (if leaf-scratch
                             (replace (or (car leaf-scratch)
                                          (setf (car leaf-scratch) (make-page)))
                                      page)
                             (copy-seq page)))))
-            (push (make-btree-scan-frame :level level :entries entries
+            (push (make-btree-scan-frame :level level :children children
                                          :next first :end last :page leaf :bounds-checked-p checked)
                   (btree-scan-cursor-stack cursor))))))))
 
@@ -849,7 +852,7 @@ before reusing the cell."
                     (incf (btree-scan-frame-next frame) step)
                     (if (plusp level)
                         (btree-scan-push-node cursor (1- level)
-                                              (cdr (aref (btree-scan-frame-entries frame) position))
+                                              (aref (btree-scan-frame-children frame) position)
                                               leaf-scratch)
                         (multiple-value-bind (tid next remaining)
                             (btree-scan-leaf-tid (btree-scan-frame-page frame) position
@@ -1107,19 +1110,22 @@ Reuse WORKSPACE only for one uninterrupted lease that excludes index changes."
       (walk level root)))
   (values))
 
-(defun btree-probe-leaf-bound (page slot bound slot-count)
+(defun btree-probe-scan-bound (page slot bound slot-count value-size)
   "Compare a scan prefix without decoding a speculative tuple.
-Decline malformed and segmented entries so only the scalar scan can
-signal a decoding error, when the caller reaches that slot."
+Decline malformed and segmented entries for the ordinary decoder."
   (with-live-page-item (page slot start size slot-count)
-    (multiple-value-bind (field count key-end) (btree-leaf-item-shape page start size t)
+    (multiple-value-bind (field count key-end)
+        (if (= value-size 6)
+            (btree-leaf-item-shape page start size t)
+            (multiple-value-bind (field end) (btree-internal-item-shape page start size 4 t)
+              (values field 1 end)))
       (when (and field (not (logbitp 15 field)))
         (values (btree-bound-slice-order page (+ start 2) field bound) key-end count)))))
 
 (defun btree-page-key-lower-bound (page slot-count logical low high value-size &optional after-equal-p)
   "Search slots in [LOW, HIGH) for the first key not less than LOGICAL.
 SLOT-COUNT is the line pointer count from the same immutable PAGE snapshot.
-A leaf scan bound compares only its prefix and declines speculative decoding.
+A scan bound compares only its prefix and declines speculative decoding.
 With AFTER-EQUAL-P, search for the first key greater than LOGICAL instead.
 Return the bound, the matching value offset or NIL, the value offset of
 BOUND - 1 within the range, and the matching value count or NIL. An upper
@@ -1136,7 +1142,7 @@ the caller can use a linear scan."
         for mid = (ash (+ low high) -1)
         do (multiple-value-bind (order position count)
                (if (btree-scan-bound-p logical)
-                   (btree-probe-leaf-bound page mid logical slot-count)
+                   (btree-probe-scan-bound page mid logical slot-count value-size)
                    (btree-compare-page-key page mid logical value-size slot-count))
              (declare (type (or null (integer -1 1)) order))
              (cond ((null order) (return nil))
@@ -1161,7 +1167,7 @@ compare a key, including holes, segmented keys and invalid extents."
       (return-from btree-scan-leaf-range (values 1 count nil)))
     (flet ((edge (bound lower-p low)
              (let* ((slot (if lower-p 1 count))
-                    (order (btree-probe-leaf-bound page slot bound count)))
+                    (order (btree-probe-scan-bound page slot bound count 6)))
                (unless order
                  (return-from btree-scan-leaf-range (values 1 count nil)))
                (if (or (if lower-p (minusp order) (plusp order))
@@ -1313,6 +1319,35 @@ Decline holes, packed keys and malformed entries without probing their data."
                           (and field (not (logbitp 15 field))))))
          count)))
 
+(declaim (inline btree-plain-downlink))
+
+(defun btree-plain-downlink (page slot)
+  "Read a block number after BTREE-PLAIN-BRANCH-COUNT has checked the page."
+  (multiple-value-bind (start flags size) (page-get-lp page slot)
+    (declare (ignore flags))
+    (page-u32 page (- (+ start size) 4))))
+
+(defun btree-scan-page-children (page lower upper)
+  "Detach only the downlinks intersecting the scan, in ascending order.
+The first separator may be stale. Search from slot two and retain the
+predecessor of each cut, including the child before an inclusive lower
+bound where duplicates can begin. Holes and segmented keys need the
+decoded live separators used by BTREE-SCAN-CHILD-RANGE."
+  (let* ((count (btree-plain-branch-count page))
+         (entries (unless count (coerce (btree-page-entries page t) 'simple-vector))))
+    (flet ((predecessor (bound after-equal-p)
+             (1- (btree-page-key-lower-bound page count bound 2 (1+ count) 4 after-equal-p))))
+      (multiple-value-bind (first last)
+          (if entries
+              (btree-scan-child-range entries lower upper)
+              (values (if lower (predecessor lower (not (btree-scan-bound-inclusive-p lower))) 1)
+                      (if upper (predecessor upper (btree-scan-bound-inclusive-p upper)) count)))
+        (let ((children (make-array (max 0 (1+ (- last first))) :element-type '(unsigned-byte 32))))
+          (loop for slot from first to last
+                do (setf (aref children (- slot first))
+                         (if entries (cdr (aref entries slot)) (btree-plain-downlink page slot))))
+          children)))))
+
 (defun btree-plain-branch-block (page key count)
   "Find a single downlink in a branch certified by BTREE-PLAIN-BRANCH-COUNT.
 Unlike BTREE-BRANCH-BOUND this never needs a match position. Equality
@@ -1333,9 +1368,7 @@ Slot one contributes only its downlink because its key may be stale."
                (0 (return nil))
                (-1 (setf high mid))
                (1 (setf low (1+ mid)))))
-        finally (multiple-value-bind (start flags len) (page-get-lp page (1- low))
-                  (declare (ignore flags))
-                  (return (page-u32 page (- (+ start len) 4))))))
+        finally (return (btree-plain-downlink page (1- low)))))
 
 (defun btree-equal-cursor-visit (cursor level page &optional plain-branch-count)
   (let ((key (btree-equal-cursor-key cursor)))

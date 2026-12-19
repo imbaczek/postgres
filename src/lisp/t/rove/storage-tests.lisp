@@ -756,6 +756,42 @@
       (rove:ok (handler-case (progn (btree-scan-leaf-tid page 4 nil bound) nil)
                  (pg-error (e) (string= "XX001" (pg-error-sqlstate e)))))))
 
+(cl-spec:defproperty branch-prefix-cuts-match-decoded-children
+    ((lo (range integer 0 17)) (hi (range integer 0 17)) (n (range integer 1 64)))
+  (:about btree-scan-page-children btree-scan-child-range)
+  (:trials (:normal 64))
+  (let* ((items (loop for i below n
+                      collect (cons (if (zerop i) #(99) (vector (floor i 4) (mod i 4)))
+                                    (+ #xffff0000 i))))
+         (entries (coerce items 'simple-vector))
+         (page (btree-page-build items t)))
+    (flet ((bounds (value)
+             (list nil (make-btree-scan-bound :prefix (vector value))
+                   (make-btree-scan-bound :prefix (vector value) :inclusive-p nil))))
+      (loop for lower in (bounds lo)
+            always (loop for upper in (bounds hi)
+                         always (multiple-value-bind (first last)
+                                    (btree-scan-child-range entries lower upper)
+                                  (equalp (btree-scan-page-children page lower upper)
+                                          (coerce (loop for i from first to last
+                                                        collect (cdr (aref entries i)))
+                                                  'vector))))))))
+
+(rove:deftest branch-range-fallback-retains-live-predecessor
+    (unit-check-property 'branch-prefix-cuts-match-decoded-children)
+  (let* ((packed (make-btree-storage-key :logical #(2)
+                                         :payload #(0 1 0 0 0 1 0 0 0 2)))
+         (items (list (cons #(9) 11) (cons #(1) 12) (cons packed 13)
+                      (cons #(2 1) 14) (cons #(3) 15)))
+         (page (btree-page-build items t))
+         (bound (make-btree-scan-bound :prefix #(2))))
+    (rove:ok (equalp #(12 13 14) (btree-scan-page-children page bound bound)))
+    (page-mark-dead page 2)
+    (rove:ok (equalp #(11 13 14) (btree-scan-page-children page bound bound)))
+    (page-mark-dead page 3)
+    (rove:ok (equalp #(11 14) (btree-scan-page-children page bound bound)))
+    (rove:ok (equalp #() (btree-scan-page-children (btree-new-page t) nil nil)))))
+
 (rove:deftest test-btree-scan-boundaries
     (unit-check-property 'leaf-prefix-interval-agrees-with-scalar-scan)
   (let* ((lower (make-btree-scan-bound :prefix #(2) :inclusive-p nil))
