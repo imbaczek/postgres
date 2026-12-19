@@ -818,6 +818,48 @@ controls. All 135 RSS growth pairs passed 3×. At 2×, 45 RSS pairs and
 zero CPU pairs passed. Absolute peak RSS was 386,460 KiB for Lisp and
 100,244 KiB for C. These diagnostics leave Suite v1 unchanged.
 
+## P03 planner relation sizes
+
+The short bounded probe spent 39 of 323 SB-SPROF samples in visible
+block counting. Walking dirty maps accounted for 32 of those samples.
+Like [get_relation_info](../backend/optimizer/util/plancat.c), SELECT
+costing now reads heap and index page counts once per plan. Each nested
+plan starts fresh. This small association list has linear lookup cost
+in the number of distinct files. Execution and storage validation still
+read live extents.
+
+Archive `../pg-ha-artifacts/pg-range-probes.Tbo8Y6` contains the profile
+and paired runs on CPU 6. The control installs BUF-NBLOCKS directly in
+place of the estimate helper. The bounded plan made four heap and three
+index size requests in the control and one each with reuse. Both paths
+returned the expected ordered IDs. Five ABBA blocks compared CPU per
+batch. The update case repeated the same SQL inside a transaction after
+`UPDATE range_workload SET tenant=tenant WHERE id%200=0`, which left
+7,872 dirty pages at the start of the trial. It then rolled back.
+
+| Setup | Basis points | LIMIT | Queries per batch | Control ms | Reuse ms | Paired CPU change | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| After index build | 1 | 10 | 150 | 29.82 | 27.76 | −6.54% | 7/10 |
+| After index build | 10 | 100 | 150 | 31.28 | 31.70 | +0.68% | 5/10 |
+| After index build | 5,000 | 10,000 | 24 | 82.96 | 82.63 | −0.74% | 6/10 |
+| After update | 1 | 10 | 60 | 13.64 | 11.68 | −11.81% | 8/10 |
+| After update | 10 | 100 | 60 | 16.12 | 14.64 | −7.90% | 10/10 |
+
+The existing 16,384-row controls with a composite index used four
+ABBA blocks of 180 queries. Paired CPU changes ranged from −4.78%
+for smallint to +1.38% for bigint. The dense and nullable controls
+moved +1.33% and −1.14%. Across both tables, median paired allocation
+changes stayed within 0.7%. The clearest benefit was after writes.
+
+The [fresh C comparison](range-reference-sizes.csv) passed 69/135 CPU
+pairs, 13/45 complete phases and 23/45 medians at 3×. Sequential,
+equality and bounded scans passed 31, 26 and 12 of 45 CPU pairs
+respectively. Their median phase ratios were 2.67×, 2.97× and 3.72×.
+These single-query results include run variation in both engines.
+All 135 RSS growth pairs passed 3×. At 2×, three CPU pairs and 75 RSS
+growth pairs passed. Peak RSS reached 384,172 KiB Lisp and 99,248 KiB
+C. This supplemental matrix leaves the frozen Suite v1 score unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

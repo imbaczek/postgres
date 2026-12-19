@@ -78,14 +78,28 @@
     (when (and columns (<= 1 attnum (length columns)))
       (aref columns (1- attnum)))))
 
+(defvar *planner-relation-sizes* :inactive
+  "Main-fork page counts for costing alternatives within one SELECT plan.")
+
+(defun planner-relation-pages (relfilenode)
+  "Read each relation's extent once per plan, as in get_relation_info.
+BUF-NBLOCKS includes unpublished dirty pages and can walk the WAL maps.
+Only planner estimates may reuse this count. Execution needs a fresh extent."
+  (if (eq *planner-relation-sizes* :inactive)
+      (buf-nblocks relfilenode)
+      (or (cdr (assoc relfilenode *planner-relation-sizes*))
+          (let ((pages (buf-nblocks relfilenode)))
+            (push (cons relfilenode pages) *planner-relation-sizes*)
+            pages))))
+
 (defun table-row-estimate (table)
   (let ((statistics (pg-class-statistics table)))
     (if statistics
         (pg-table-statistics-row-count statistics)
-        (* 100 (buf-nblocks (pg-class-relfilenode table))))))
+        (* 100 (planner-relation-pages (pg-class-relfilenode table))))))
 
 (defun table-page-estimate (table)
-  (max 1 (buf-nblocks (pg-class-relfilenode table))))
+  (max 1 (planner-relation-pages (pg-class-relfilenode table))))
 
 (defun planner-equality-selectivity (table attnum value)
   "Use ANALYZE's type-consistent MCV frequencies and residual estimate.
@@ -236,7 +250,7 @@ than a configurable cost GUC surface."
     (if (eq (select-scan-path-kind path) :seq-scan)
         (values (+ pages (* rows 0.01d0)) rows 0.0d0)
         (let* ((index (select-scan-path-index path))
-               (index-pages (max 1 (buf-nblocks (pg-index-relfilenode index))))
+               (index-pages (max 1 (planner-relation-pages (pg-index-relfilenode index))))
                (levels (max 1 (ceiling (log index-pages 100))))
                (selectivity (or (select-scan-path-selectivity path) 0.1d0))
                (index-rows (* rows selectivity))
@@ -1145,7 +1159,7 @@ switch pages for almost every row even when all pages fit in shared buffers."
                           rows))
          (extra-switches (* (- 1.0d0 (* correlation correlation))
                             (max 0 (- switch-rows distinct-pages))))
-         (index-pages (buf-nblocks (pg-index-relfilenode (select-scan-path-index path))))
+         (index-pages (planner-relation-pages (pg-index-relfilenode (select-scan-path-index path))))
          (tid-bytes (+ (* rows +select-index-tid-bytes+)
                        (* 5 (ceiling rows +select-index-tid-chunk-size+)))))
     (+ (select-scan-filter-cost table path conjuncts)

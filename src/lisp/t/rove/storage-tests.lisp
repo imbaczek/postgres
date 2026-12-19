@@ -2828,6 +2828,35 @@
              (*toast-slice-current* (list (cons text (list nil nil nil saved)))))
         (rove:ok (= 2 (eval-expr text other))))))
 
+(rove:deftest relation-size-estimates-belong-to-one-plan
+    (let* ((*catalog* (make-catalog))
+           (*backend* (make-backend :database "postgres"))
+           (database (make-database :name "postgres" :oid 1))
+           (columns (vector (make-pg-column :name "id" :type :int4 :attnum 1)))
+           (table (make-pg-class :oid 41 :name "tbl" :relfilenode 42 :columns columns :indexes '(51)))
+           (index (make-pg-index :oid 51 :name "idx" :table-oid 41 :relfilenode 52
+                                 :columns '(1) :valid-p t))
+           (original (symbol-function 'buf-nblocks))
+           (pages 0) (reads nil))
+      (setf (gethash "postgres" (catalog-databases *catalog*)) database
+            (gethash "tbl" (database-tables database)) table
+            (gethash "idx" (database-indexes database)) index)
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'buf-nblocks)
+                   (lambda (node &optional (fork :main))
+                     (push (list node fork) reads)
+                     (ecase node (42 pages) (52 2))))
+             (dolist (size '(0 400))
+               (setf pages size reads nil)
+               (plan-prepared-select
+                (prepare-select (first (parse-statements
+                                        "SELECT id FROM tbl WHERE id >= 3 ORDER BY id LIMIT 10"))))
+               (rove:ok (equal (sort reads #'< :key #'first) '((42 :main) (52 :main))))
+               (incf pages)
+               (rove:ok (= (table-row-estimate table) (* 100 pages)))))
+        (setf (symbol-function 'buf-nblocks) original))))
+
 (rove:deftest invalid-index-is-rejected-at-scan-admission
     (let* ((*catalog* (make-catalog))
            (*backend* (make-backend :database "postgres"))

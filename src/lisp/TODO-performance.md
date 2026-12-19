@@ -94,9 +94,12 @@ paired checks for workloads outside the scored groups.
   raised CPU passes from 6/135 to 29/135 at 3×. All RSS growth pairs
   passed. [Heap rejection](BENCHMARKING-diagnostics.md#p03-heap-rejection)
   brought sequential scans from 0/45 to 28/45 CPU pairs and the full
-  matrix to 65/135 with 135/135 RSS growth pairs passing. Address
-  ordered composite probes (4.60× median across the 15 phases) and
-  top-N spill costs on the same matrix.
+  matrix to 65/135 with 135/135 RSS growth pairs passing.
+  [Reuse of planner relation sizes](BENCHMARKING-diagnostics.md#p03-planner-relation-sizes)
+  reduced extent requests from seven to two per bounded probe. The
+  refresh passed 69/135 CPU and 135/135 RSS growth pairs. Address
+  top-N spill costs and remaining ordered composite probes (3.72×
+  median across the 15 phases) on the same matrix.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
   [Unary integer predicates](BENCHMARKING-diagnostics.md#p04-unary-integer-predicates)
   brought sequential lookup medians from 15.54–19.07× to 2.32–2.78×

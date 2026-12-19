@@ -319,7 +319,7 @@ Keep the analyzed FROM call for descriptors, view output, and routine identity."
                          '(:ctes :set-operation :sublinks :set-functions :windows)))
         body))))
 
-(defun plan-prepared-select (prepared &optional outer-relations)
+(defun plan-prepared-select (prepared &optional outer-relations &aux (*planner-relation-sizes* nil))
   "Build child plans without the catalog lock, then flatten their registration.
 OUTER-RELATIONS supplies base row counts while costing a dependent LATERAL child.
 The resulting scan range retains only the estimated probe count."
