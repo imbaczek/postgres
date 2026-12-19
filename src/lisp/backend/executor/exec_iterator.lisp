@@ -349,6 +349,18 @@ value to transfer the complete payload. Metadata remains borrowed."
                  (let ((presence (if (replay-presence-pair-p store) (cdr value) (third value))))
                    (if (or disk-p row-mode) presence (copy-query-sort-value presence)))))))))
 
+(defun check-query-replay-reader-options (store bookmark-p borrow-memory-p values-only-p)
+  (let* ((spool (query-replay-store-spool store))
+         (sealed-p (query-row-spool-sealed-p spool)))
+    (when (and bookmark-p (not (query-row-spool-indexed-p spool)) (not sealed-p))
+      (error "Replay bookmarks require a sealed or indexed spool"))
+    (when (and borrow-memory-p
+               (or (not sealed-p)
+                   (and (not values-only-p)
+                        (or (query-replay-store-capture-origins-p store)
+                            (query-replay-store-capture-presence-p store)))))
+      (error "Borrowing replay rows requires a sealed spool without metadata"))))
+
 (defun make-query-replay-reader (store &key candidate-p rewind-p borrow-memory-p bookmark-p values-only-p
                                          wire-text-slots row-mode copy-resident-row)
   "By default return owned rows. BORROW-MEMORY-P requires a sealed spool.
@@ -369,22 +381,13 @@ With REWIND-P, return a second function that rewinds a sealed replay.
 A spilled reader reuses its stream and buffer but discards buffered offsets.
 With BOOKMARK-P, the second value captures or restores positions shared by its readers.
 Unsealed stores require an index so bookmarks remain valid after spill."
-  ;; Each reader keeps its own position and input stream. Closing a reader
-  ;; releases that stream; closing the store also closes every live reader.
+  ;; Each reader owns its stream. Closing the store closes every live reader.
   (let* ((indexed-p (query-row-spool-indexed-p (query-replay-store-spool store)))
          (index 0) (input nil) (offset nil) (first-offset nil) (reader nil) (compact-buffer nil)
          (block-reader nil) (stream-index nil)
          (direct-p (and (eq row-mode :read-only) (not candidate-p) (not values-only-p)
-                        (replay-presence-pair-p store)))
-         (metadata-p (or (query-replay-store-capture-origins-p store)
-                         (query-replay-store-capture-presence-p store))))
-    (when (and bookmark-p (not indexed-p)
-               (not (query-row-spool-sealed-p (query-replay-store-spool store))))
-      (error "Replay bookmarks require a sealed or indexed spool"))
-    (when (and borrow-memory-p
-               (or (and metadata-p (not values-only-p))
-                   (not (query-row-spool-sealed-p (query-replay-store-spool store)))))
-      (error "Borrowing replay rows requires a sealed spool without metadata"))
+                        (replay-presence-pair-p store))))
+    (check-query-replay-reader-options store bookmark-p borrow-memory-p values-only-p)
     (setf reader
           (make-sql-iterator
            (lambda ()
@@ -395,8 +398,12 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                           (not (query-replay-store-eof-p store)))
                  (ensure-query-replay-row store index))
                (when (< index (query-row-spool-count spool))
-                 (let ((value
-                         (if (query-row-spool-pathname spool)
+                 (let* ((recent (and indexed-p (not wire-text-slots)
+                                     (recent-spool-frame-start spool index)))
+                        (value
+                          (cond
+                            (recent (decode-recent-spool-frame spool recent))
+                            ((query-row-spool-pathname spool)
                              (flet ((read-row ()
                                       (cond (block-reader (funcall block-reader))
                                             (compact-buffer
@@ -431,12 +438,12 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                                    (progn
                                      (file-position input offset)
                                      (prog1 (read-row)
-                                       (setf offset (file-position input))))))
-                             (aref (query-replay-store-memory-rows store) index))))
+                                       (setf offset (file-position input)))))))
+                            (t (aref (query-replay-store-memory-rows store) index)))))
                    (when (eq value +query-spill-eof+)
                      (ereport "XX001" "unexpected end of spilled query rows"))
                    (incf index)
-                   (when (and indexed-p input) (setf stream-index index))
+                   (when (and indexed-p input (not recent)) (setf stream-index index))
                    (if direct-p
                        (values (car value) t nil nil (cdr value))
                        (restore-query-replay-row store value candidate-p borrow-memory-p

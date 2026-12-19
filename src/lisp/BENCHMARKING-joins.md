@@ -2982,6 +2982,47 @@ encoding and decoding together accounted for 66/507 direct samples for
 bigint LAG and 43/397 for partitioned LEAD. The latter used external
 merge sort even though it needed no partition seeks.
 
+## Recent indexed spill frames
+
+The [spool writer](backend/executor/exec_spill.lisp) now uses its 4 KiB
+scratch buffer to retain the latest compact frames. Two-byte offsets grow
+from the opposite end. The writer still writes and charges every record
+and publishes the cached position only after the index write succeeds.
+Readers decode owned rows without flushing the stream. Wire readers use
+private storage because they may borrow bytes. When space runs out the
+writer retries with its whole buffer. Sealing releases the buffer.
+After the measurements, review added cleanup for an incomplete first
+spill. A partially written prefix must never be treated as the latest
+rows. A quota regression stops after one of three retained rows.
+
+The same six 64 kB queries and eight paired batches of ten executions
+on CPU 6 compared the new reader and writer against `7f8f6e08719`.
+All results matched C. Each affected query used less CPU in all eight
+pairs. The table gives median paired changes and separate syscall counts
+across all temporary files. The C column uses three fresh server pairs.
+
+| Lookup | Reads | Writes | CPU | Allocation | Median CPU vs C |
+|---|---:|---:|---:|---:|---:|
+| bigint LAG | 1,985 → 90 | 884 → 69 | −23.75% | +0.16% | 6.81× |
+| LEAD IGNORE NULLS | 1,857 → 98 | 971 → 49 | −22.75% | −0.02% | 5.40× |
+| varchar(127) LAG | 2,284 → 254 | 920 → 128 | −15.52% | +0.01% | 6.24× |
+
+Partitioned smallint LEAD took 6.33% more CPU, with GC in five candidate
+batches and one parent batch. The earlier prototype also measured +8.47%.
+Reversing the starting order and using 16 pairs of 20 executions gave
+−0.10% paired CPU with GC in 12 batches per arm and eight wins each.
+Frame and mixed controls moved −2.00% and +0.08% in the main comparison,
+then +0.98% and −1.83% in the longer check. All three kept the same
+temporary-file syscall counts.
+
+The 64 kB cases still passed 0/18 at 3× CPU and 18/18 at 2× RSS growth.
+Peak RSS reached 160,776 KiB Lisp and 20,224 KiB C. The 13-expression
+diagnostic passed 34/39 CPU at 3× and 39/39 RSS growth at 2×, peaking at
+159,136 and 18,188 KiB respectively. FILTER and LEAD measured 3.101× and
+3.006× median CPU. Suite v1 is unchanged. The local archive
+`../pg-ha-artifacts/pg-compact-spill.G6Flw9` includes the controls,
+traces, tests and a discarded scalar dispatch experiment.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

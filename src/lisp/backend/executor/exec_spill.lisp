@@ -2106,6 +2106,8 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
   wire-text-slots
   (compact-buffer-size +query-sort-spill-buffer-size+)
   compact-output-buffer
+  (recent-count 0)
+  (recent-end 0)
   indexed-p
   index-pathname
   index-stream
@@ -2154,21 +2156,63 @@ MERGE-FRAME is private to one intermediate input and reused only after its item 
                      (page-u64 buffer 0))))
       (when append-position (file-position stream append-position)))))
 
+(defun recent-spool-offset-position (buffer ordinal)
+  "The first cached frame's offset occupies the final two bytes."
+  (- (length buffer) (* 2 ordinal)))
+
+(defun write-compact-spool-row (spool stream row)
+  "Keep recent indexed frames in the existing writer buffer until it fills.
+Frames grow from the front and their starting offsets from the back.
+Return a cached frame's end for publication after the index write.
+Every frame still goes to disk and through the normal quota checks."
+  (let ((buffer (or (query-row-spool-compact-output-buffer spool)
+                    (setf (query-row-spool-compact-output-buffer spool)
+                          (make-query-row-spill-buffer spool))))
+        (path (query-row-spool-pathname spool))
+        (slots (query-row-spool-wire-text-slots spool)))
+    (when (and (query-row-spool-indexed-p spool) (<= (length buffer) #x10000))
+      (let* ((count (1+ (query-row-spool-recent-count spool)))
+             (start (query-row-spool-recent-end spool))
+             (limit (recent-spool-offset-position buffer count))
+             (size (encode-query-sort-spill-item row buffer start limit slots)))
+        (when size
+          (let ((end (+ start size)))
+            (write-compact-sort-spill-frame stream path buffer start end)
+            (page-set-u16 buffer limit start)
+            (return-from write-compact-spool-row end)))
+        ;; Retry with the entire buffer, including space for the offset table.
+        (setf (query-row-spool-recent-count spool) 0
+              (query-row-spool-recent-end spool) 0)))
+    (write-query-sort-spill-item stream path buffer row slots)
+    nil))
+
+(defun recent-spool-frame-start (spool index)
+  "Locate an unsealed spill frame without moving any reader's file cursor."
+  (let* ((count (query-row-spool-recent-count spool))
+         (first (- (query-row-spool-count spool) count))
+         (buffer (query-row-spool-compact-output-buffer spool)))
+    (when (and buffer (<= first index) (< index (query-row-spool-count spool)))
+      (page-u16 buffer (recent-spool-offset-position buffer (1+ (- index first)))))))
+
+(defun decode-recent-spool-frame (spool start)
+  "Decode an owned result so a later append can reuse the writer buffer."
+  (let* ((buffer (query-row-spool-compact-output-buffer spool))
+         (size (logior (ash (aref buffer start) 8) (aref buffer (1+ start)))))
+    (decode-query-sort-spill-item buffer (+ start size) nil start)))
+
 (defun query-row-spool-write-row (spool row)
   "Write a normal spill record, with a backward link for a scroll spool."
   (let* ((stream (query-row-spool-output-stream spool))
          (start (when (or (query-row-spool-scroll-p spool) (query-row-spool-index-stream spool))
                   (file-position stream))))
-    (if (query-row-spool-compact-p spool)
-        (write-query-sort-spill-item
-         stream (query-row-spool-pathname spool)
-         (or (query-row-spool-compact-output-buffer spool)
-             (setf (query-row-spool-compact-output-buffer spool)
-                   (make-query-row-spill-buffer spool)))
-         row (query-row-spool-wire-text-slots spool))
-        (query-spill-write-record stream row))
-    (when (query-row-spool-index-stream spool)
-      (append-query-row-spool-offset spool start))
+    (let ((end (if (query-row-spool-compact-p spool)
+                   (write-compact-spool-row spool stream row)
+                   (progn (query-spill-write-record stream row) nil))))
+      (when (query-row-spool-index-stream spool)
+        (append-query-row-spool-offset spool start)
+        (when end
+          (incf (query-row-spool-recent-count spool))
+          (setf (query-row-spool-recent-end spool) end))))
     (when (query-row-spool-scroll-p spool)
       ;; The ASCII footer has a fixed byte width even for multibyte row values.
       (let ((output (make-instance 'query-temp-limited-character-stream
@@ -2194,11 +2238,19 @@ both before writing can be interrupted."
           (setf (query-row-spool-index-pathname spool) pathname
                 (query-row-spool-index-stream spool) stream
                 (query-row-spool-index-buffer spool) (make-array 8 :element-type '(unsigned-byte 8))))))
-    (let ((rows (nreverse (query-row-spool-rows spool))))
-      (if write-retained
-          (funcall write-retained rows)
-          (dolist (row rows)
-            (query-row-spool-write-row spool row))))
+    (let ((rows (nreverse (query-row-spool-rows spool)))
+          (complete nil))
+      (unwind-protect
+           (progn
+             (if write-retained
+                 (funcall write-retained rows)
+                 (dolist (row rows)
+                   (query-row-spool-write-row spool row)))
+             (setf complete t))
+        ;; A partially written prefix is not a suffix of the resident rows.
+        (unless complete
+          (setf (query-row-spool-recent-count spool) 0
+                (query-row-spool-recent-end spool) 0))))
     (setf (query-row-spool-rows spool) nil
           (query-row-spool-memory-bytes spool) 0))
   spool)

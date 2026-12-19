@@ -1091,7 +1091,9 @@
                          (when (<= pulls 8) (values (vector pulls) t))))
                       1 nil t t)))
           (unwind-protect
-               (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+               ;; Wire readers require private storage even for recent appends.
+               (multiple-value-bind (reader position)
+                   (make-query-replay-reader store :bookmark-p t :wire-text-slots #*0)
                  (funcall position (cons 4 nil))
                  (rove:ok (equalp (sql-iterator-next reader) #(5)))
                  (rove:ok (= pulls 5))
@@ -1114,6 +1116,35 @@
                  (funcall position (cons 7 nil))
                  (rove:ok (equalp (sql-iterator-next reader) #(8)))
                  (rove:ok (= pulls 9)))
+            (close-query-replay-store store))))))
+
+(rove:deftest indexed-replay-recent-frames-survive-reader-mutation
+    (let ((*query-temp-directory* (uiop:temporary-directory)))
+      (with-query-temp-files
+        (let* ((store (make-query-replay-store nil 1 nil t t))
+               (spool (query-replay-store-spool store)))
+          (unwind-protect
+               (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+                 (flet ((fetch (index expected disk-p)
+                          (let ((*statement-resource-usage* (make-statement-resource-usage)))
+                            (funcall position (cons index nil))
+                            (let ((row (sql-iterator-next reader)))
+                              (rove:ok (equalp row (vector expected)))
+                              (rove:ok (eql disk-p (plusp (statement-resource-usage-spill-read-bytes
+                                                           *statement-resource-usage*))))
+                              row))))
+                   (append-query-replay-row store #("one"))
+                   (append-query-replay-row store #("two"))
+                   (setf (char (svref (fetch 0 "one" nil) 0) 0) #\X)
+                   (fetch 0 "one" nil)
+                   (let ((wide (make-string 5000 :initial-element #\x)))
+                     (append-query-replay-row store (vector wide))
+                     (fetch 1 "two" t)
+                     (append-query-replay-row store #("four"))
+                     (fetch 3 "four" nil)
+                     (fetch 2 wide t)
+                     (query-row-spool-seal spool)
+                     (fetch 3 "four" t))))
             (close-query-replay-store store))))))
 
 (rove:deftest indexed-replay-offset-quota-failure-releases-both-files
@@ -1148,6 +1179,47 @@
           (rove:ok (not (probe-file data-path)))
           (rove:ok (not (probe-file index-path)))
           (rove:ok (zerop (query-temp-quota-used-bytes *query-temp-quota*)))))))
+
+(rove:deftest indexed-replay-offset-failure-preserves-earlier-rows
+    (let ((*query-temp-file-limit-bytes* nil)
+          (*query-temp-directory* (uiop:temporary-directory)))
+      (with-query-temp-files
+        (let* ((store (make-query-replay-store nil 1 nil t t))
+               (spool (query-replay-store-spool store)))
+          (unwind-protect
+               (progn
+                 (append-query-replay-row store #(42) nil nil)
+                 ;; The next frame fits, but its offset is one byte over quota.
+                 (setf (query-temp-quota-limit *query-temp-quota*)
+                       (1- (* 2 (query-temp-quota-used-bytes *query-temp-quota*))))
+                 (rove:ok (equal "53400"
+                                 (handler-case (append-query-replay-row store #(43) nil nil)
+                                   (pg-error (condition) (pg-error-sqlstate condition)))))
+                 (rove:ok (= 1 (query-row-spool-count spool)))
+                 (rove:ok (equalp #(42) (sql-iterator-next (make-query-replay-reader store)))))
+            (close-query-replay-store store))))))
+
+(rove:deftest indexed-replay-partial-spill-does-not-alias-bookmarks
+    (let ((*query-temp-file-limit-bytes* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (*datum-origin-capture* nil))
+      (with-query-temp-files
+        (let ((store (make-query-replay-store nil 1024 nil t t)))
+          (unwind-protect
+               (multiple-value-bind (reader position) (make-query-replay-reader store :bookmark-p t)
+                 (dotimes (index 3)
+                   (append-query-replay-row store (vector index) nil nil))
+                 ;; Admit just the first retained frame and its index entry.
+                 (setf (query-temp-quota-limit *query-temp-quota*)
+                       (+ 8 (encode-query-sort-spill-item (cons #(0) nil) (make-query-sort-spill-buffer))))
+                 (rove:ok (equal "53400"
+                                 (handler-case
+                                     (append-query-replay-row store (vector (make-string 2100 :initial-element #\x)))
+                                   (pg-error (condition) (pg-error-sqlstate condition)))))
+                 (rove:ok (equalp #(0) (sql-iterator-next reader)))
+                 (funcall position (cons 2 nil))
+                 (rove:ok (rove:signals (sql-iterator-next reader) 'error)))
+            (close-query-replay-store store))))))
 
 (rove:deftest replay-append-owns-buffered-and-spilled-inputs
     (let ((*query-temp-directory* (uiop:temporary-directory)))
