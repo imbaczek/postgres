@@ -50,11 +50,11 @@ Compare the advertised column shape, independently of result format codes."
           (finish-statement-observation observation :success))
         (values (plusp rows) rows)))))
 
-(defun copy-write-frame (stream type payload)
+(defun copy-write-frame (stream type payload &key (flush t))
   "A partially transmitted COPY frame must close rather than interleave an error."
   (let ((complete nil))
     (unwind-protect
-         (prog1 (write-message stream type payload) (setf complete t))
+         (prog1 (write-message stream type payload :flush flush) (setf complete t))
       (unless complete (ignore-errors (close stream :abort t))))))
 
 (defun copy-text-field (text output)
@@ -69,14 +69,41 @@ Escape control bytes and backslashes, preserving all other bytes unchanged."
                (when escaped (payload-push-byte output 92))
                (payload-push-byte output (or escaped code)))))
 
-(defun copy-text-row (values targets)
-  "Build a COPY row as bytes so raw text does not pass through character encoding."
-  (let ((output (make-payload)))
-    (loop for value across values for target in targets for index from 0
-          do (when (plusp index) (payload-push-byte output 9))
-             (copy-text-field (value->text value (getf target :type)) output))
-    (payload-push-byte output 10)
-    output))
+(defun try-store-copy-field (value type output)
+  "Use the DataRow encoders when the current COPY buffer has space.
+DataRow text needs no quoting. COPY must check the encoded span before
+publishing it, falling back to COPY-TEXT-FIELD for escapes and NUL."
+  (let* ((buffer (sb-ext:array-storage-vector output))
+         (start (fill-pointer output))
+         (limit (length buffer)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+             (type fixnum start limit)
+             (optimize (speed 3)))
+    (cond
+      ((and (member type '(:int2 :int4 :int8)) (typep value '(signed-byte 64)))
+       (let ((end (+ start (wire-integer-size value))))
+         (when (<= end limit)
+           (store-wire-integer value buffer end)
+           (setf (fill-pointer output) end))))
+      ((and (member type '(:text :varchar)) (stringp value))
+       (let ((end (try-copy-utf8-string-to-octets value buffer start limit)))
+         (when (and end
+                    ;; The escape cases in COPY-TEXT-FIELD plus the forbidden zero byte.
+                    (loop for index fixnum from start below end
+                          for code = (aref buffer index)
+                          never (or (zerop code) (<= 8 code 13) (= code 92))))
+           (setf (fill-pointer output) end)))))))
+
+(defun copy-text-row (values targets output)
+  "Reuse the statement's octet buffer for one complete text COPY row."
+  (setf (fill-pointer output) 0)
+  (loop for value across values for target in targets for index from 0
+        do (when (plusp index) (payload-push-byte output 9))
+           (let ((type (getf target :type)))
+             (unless (try-store-copy-field value type output)
+               (copy-text-field (value->text value type) output))))
+  (payload-push-byte output 10)
+  output)
 
 (defun send-copy-out-response (stream column-count)
   (let ((payload (make-payload)))

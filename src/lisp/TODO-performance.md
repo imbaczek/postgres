@@ -27,9 +27,11 @@ paired checks for workloads outside the scored groups.
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
-  Prioritize P01 COPY OUT and serial mixed transactions, then P02
+  [P01 COPY OUT](BENCHMARKING-diagnostics.md#p01-text-copy-out) fell from
+  12.61× to 3.21× C and still missed all three pairs.
+  Prioritize P01 serial mixed transactions, then P02
   instrumented scans, sorts and joins, P01 grouped aggregation and TOAST,
-  and both P03 composite plans. TOAST
+  COPY OUT and both P03 composite plans. TOAST
   also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
   from the frozen score.
 

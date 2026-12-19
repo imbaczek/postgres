@@ -99,6 +99,41 @@ shutdown. The TOAST test checks that a blocking sort fully fetches only
 the surviving external value. Both Rove and a live SQL check exercised
 division by zero after false and unknown left operands.
 
+## P01 text COPY OUT
+
+Like [CopySendEndOfRow](../backend/commands/copyto.c),
+[exec-copy-to](backend/executor/exec_copy.lisp) reuses the row buffer
+and sends one CopyData frame per row. SQL COPY OUT lets the socket buffer
+fill between rows. CopyDone or ErrorResponse flushes the remaining bytes.
+Replication keeps its existing flush behavior. The synchronous callback
+borrows projected values until the next pull. Signed integers and unescaped
+UTF-8 can use the DataRow encoders directly. The ordinary COPY writer
+handles quoting, raw octets, NULL and buffer growth. The buffer retains
+capacity for the largest row until the statement finishes.
+
+On CPU 9 each batch copied 2,048 rows three times. Ten alternating pairs
+on the same server switched between the old and new COPY functions with
+the common protocol writer. The new sender won nine CPU pairs. Median
+CPU fell from 15.29 to 4.12 ms, allocation from 6.12 to 1.19 MB and
+wall time from 31.62 to 20.39 ms. Median GC CPU was zero for both.
+
+Three fresh pairs measured COPY CPU at 3.213×, 3.078× and 3.223× C.
+The [baseline](workload-reference.csv) was 12.61×. The independent
+plain scan measured 1.49–1.64×. All six RSS growth ratios were below
+0.15×. Absolute peaks across both cases were 158,856 KiB Lisp and
+17,744 KiB C. These diagnostics leave Suite v1 unchanged.
+
+A separate wire comparison matched C for every frame in the 2,048-row
+batch, mixed integer widths, large and escaped text, sorted output,
+computed expressions, an empty result and a set-returning function.
+Both servers delivered a valid row before SQLSTATE 22012 and accepted
+the next query. [copy-octets.py](t/copy-octets.py) checks completion,
+error ordering and raw bytes. Local archive
+`../pg-ha-artifacts/pg-copy-output.W8tG5Y` contains the comparisons.
+The four COPY interop tests passed, including 100 generated encoding
+trials. The full logical interop suite failed the same 11 tests on
+`cbbfd6f1c53` and the candidate. The archive retains both failure lists.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

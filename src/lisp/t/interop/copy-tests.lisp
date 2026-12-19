@@ -59,6 +59,34 @@
                   (encode (octets '(255 9 128 92 10)))))
       (ok (equalp (octets '(255 128 9 92 78 10))
                   (pg::copy-text-row (vector (octets '(255 128)) pg::+null+)
-                                     (list (list :type :text) (list :type :text)))))
+                                     (list (list :type :text) (list :type :text)) (pg::make-payload))))
       (ok (equal "22021" (sqlstate-of (encode (string (code-char 0))))))
       (ok (equal "22021" (sqlstate-of (encode (octets '(255 0 128))))))))
+
+(cl-spec:defproperty copy-row-reuse-preserves-text
+    ((number (range integer -9223372036854775808 9223372036854775807))
+     (size (range integer 0 128)))
+  (:about pg::copy-text-row)
+  (:trials (:normal 100))
+  (let* ((output (pg::make-payload))
+         (targets '((:type :int8) (:type :varchar)))
+         (text (coerce (loop for index below size collect (char "aλ🙂é" (mod index 4))) 'string)))
+    (loop for field in (list text (coerce (mapcar #'code-char '(8 9 10 11 12 13 92)) 'string)
+                             (format nil "~a~c\\" text #\Tab) text "")
+          for row = (vector number field)
+          for reference = (pg::make-payload)
+          always (progn
+                   (pg::copy-text-field (pg::value->text number :int8) reference)
+                   (pg::payload-push-byte reference 9)
+                   (pg::copy-text-field field reference)
+                   (pg::payload-push-byte reference 10)
+                   (equalp reference (pg::copy-text-row row targets output))))))
+
+(deftest copy-text-row-reuse
+    (let ((data (cl-spec:result-data
+                 (cl-spec:run-property 'copy-row-reuse-preserves-text :seed 42))))
+      (ok (eq :passed (getf data :status)) (format nil "~s" data)))
+  (let ((output (pg::make-payload)) (targets '((:type :text))))
+    (pg::copy-text-row (vector "first row") targets output)
+    (ok (equal "22021" (sqlstate-of (pg::copy-text-row (vector (string (code-char 0))) targets output))))
+    (ok (equalp #(92 78 10) (pg::copy-text-row (vector pg::+null+) targets output)))))

@@ -173,10 +173,12 @@
   (let* ((plan (plan-select-query (getf ast :query)))
          (prepared (query-plan-prepared plan))
          (targets (getf prepared :targets))
+         (output (make-payload))
          (count 0))
     (labels ((send-row (row)
                (check-for-interrupts)
-               (copy-write-frame stream #\d (copy-text-row (car row) targets))
+               ;; CopyDone or ErrorResponse flushes the last buffered frames.
+               (copy-write-frame stream #\d (copy-text-row row targets output) :flush nil)
                (incf count))
              (copy-plan (registered)
                (send-copy-out-response stream (length targets))
@@ -184,7 +186,7 @@
                  (logical-test-failpoint
                   :after-copy-out-response
                   (when (sql-relation-name-p source) (sql-relation-name-name source))))
-               (map-query-plan-rows plan registered #'send-row)))
+               (map-query-plan-rows plan registered #'send-row :borrow-row-values-p t)))
       (call-with-admitted-select-plan plan #'copy-plan)
       (copy-write-frame stream #\c #())
       count)))
