@@ -853,6 +853,73 @@ belong to the stage input and must be detached for the consumer."
                (window-transition-read-inputs transition) nil
                resident nil pending nil))))))
 
+(defun terminal-window-aggregate-indices (node)
+  "Map bare targets to aggregate results shared by every row of one frame.
+Without ORDER BY all rows are peers in RANGE mode. ROWS prefixes still
+depend on the current position. Only a terminal receiver can discard
+the original rows and their presence metadata."
+  (when (and (eq (first node) :project) (eq (first (third node)) :window)
+             (not (fourth node)) (not *query-sort-project*)
+             (not *query-plan-instrumentation-p*) (not *datum-origin-capture*))
+    (let* ((stage (second (third node)))
+           (functions (getf stage :functions))
+           (frame (getf stage :frame)))
+      (when (and (null (getf stage :partition)) (null (getf stage :order))
+                 (null (third frame))
+                 (or (eq (second frame) :unbounded-following)
+                     (and (eq (first frame) :range) (eq (second frame) :current)))
+                 (every #'window-aggregate-descriptor-p functions)
+                 (notany #'window-invalid-null-treatment-p functions))
+        (loop for target in (second node)
+              for expr = (getf target :expr)
+              for index = (and (eq (first expr) :col)
+                               (position (1- (second expr)) functions
+                                         :key (lambda (descriptor) (getf descriptor :slot))))
+              unless index return nil
+                collect index)))))
+
+(defun reduce-terminal-window (input aggregates indices)
+  "Return the common target values and the number of rows sharing them.
+Without partition or order keys, transition arguments consume the input
+directly. The ordinary group iterator also needs padded rows for replay."
+  (let ((transition (make-window-transition :read-inputs (bind-window-aggregate-inputs aggregates)))
+        (count 0))
+    (unwind-protect
+         (progn
+           (map-sql-iterator
+            input (lambda (row)
+                    (when (zerop count)
+                      (setf (window-transition-states transition)
+                            (make-aggregate-transition-states aggregates)))
+                    (step-window-aggregates transition aggregates row)
+                    (incf count)))
+           (values (when (plusp count)
+                     (let ((results (aggregate-transition-results (window-transition-states transition) aggregates nil)))
+                       (map 'vector (lambda (index) (aref results index)) indices)))
+                   count))
+      (close-aggregate-transition-states (window-transition-states transition)))))
+
+(defun make-terminal-window-iterator (node relations values-only-p)
+  "Repeat a whole-frame projection for the synchronous wire encoder.
+The receiver borrows the result and never needs the source environment."
+  (let ((indices (terminal-window-aggregate-indices node)))
+    (when indices
+      (let* ((window (third node))
+             (aggregates (getf (second window) :functions))
+             (input (make-physical-plan-iterator (third window) relations))
+             (remaining nil)
+             (output nil))
+        (make-sql-iterator
+         (lambda ()
+           (unless remaining
+             (multiple-value-bind (row count) (reduce-terminal-window input aggregates indices)
+               (close-sql-iterator input)
+               (setf remaining count output (if values-only-p row (cons row nil)))))
+           (when (plusp remaining)
+             (decf remaining)
+             (values output t)))
+         (lambda () (close-sql-iterator input)))))))
+
 (defun make-window-plan-iterator (input stage)
   (let* ((functions (getf stage :functions))
          (invalid (find-if #'window-invalid-null-treatment-p functions))

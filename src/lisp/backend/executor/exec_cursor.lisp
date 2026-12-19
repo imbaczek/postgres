@@ -2371,6 +2371,7 @@ use the ordinary iterator because they may retain input rows."
                          (make-reusable-identity-scan-iterator
                           identity-input relations (cons (make-array (length (second node))) nil)))
                         ((and terminal-rescan (funcall terminal-rescan relations terminal-column-slot)))
+                        ((and terminal-wire-p (make-terminal-window-iterator node relations terminal-column-slot)))
                         (terminal-column-slot
                          (make-terminal-wire-column-iterator node relations terminal-column-slot))
                         (set-projection

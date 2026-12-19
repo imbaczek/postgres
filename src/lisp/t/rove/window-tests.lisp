@@ -713,6 +713,37 @@
         always (equal (subquery-test-rows sql)
                       (make-list size :initial-element (list (- size 2) (1- size))))))
 
+(cl-spec:defproperty terminal-window-repeats-selected-slots
+    ((size (range integer 0 25)))
+  (:about reduce-terminal-window)
+  (:trials (:normal 16))
+  (let* ((position 0)
+         (input (make-sql-iterator
+                 (lambda () (when (< position size) (values (vector (incf position)) t)))))
+         (aggregates '((:kind :sum :type :int8 :slot 1 :input (:col 1 :type :int4))
+                       (:kind :count :type :int8 :slot 2))))
+    (unwind-protect
+         (multiple-value-bind (row count) (reduce-terminal-window input aggregates '(1 0 1))
+           (and (= count size)
+                (equalp row (when (plusp size)
+                              (vector size (/ (* size (1+ size)) 2) size)))))
+      (close-sql-iterator input))))
+
+(rove:deftest terminal-window-admission-requires-a-shared-frame
+    (unit-check-property 'terminal-window-repeats-selected-slots)
+  (let* ((*datum-origin-capture* nil)
+         (*query-plan-instrumentation-p* nil)
+         (stage (list :functions '((:kind :count :slot 2)) :frame '(:range :current)))
+         (node (list :project '((:expr (:col 3 :type :int8))) (list :window stage))))
+    (rove:ok (equal '(0) (terminal-window-aggregate-indices node)))
+    (let ((*datum-origin-capture* t))
+      (rove:ok (null (terminal-window-aggregate-indices node))))
+    (setf (getf stage :frame) '(:rows :current))
+    (rove:ok (null (terminal-window-aggregate-indices node)))
+    (setf (getf stage :frame) '(:rows :unbounded-following)
+          (second node) '((:expr (:col 1 :type :int4))))
+    (rove:ok (null (terminal-window-aggregate-indices node)))))
+
 (rove:deftest window-native-strict-argument-order
     (unit-check-property 'window-native-arguments-respect-filter)
   (let* ((query (first (parse-statements "SELECT sum(mod(abs(i),2)) OVER () FROM generate_series(1,2) s(i)")))

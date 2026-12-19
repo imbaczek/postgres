@@ -552,6 +552,17 @@ def check(reference_port, native_port, base, socket):
             assert results[0] == results[1], (index, sql, results)
             print(f"windows: {index}: PASS", flush=True)
         print(f"windows: {len(CASES)} C differential cases PASS", flush=True)
+        # A fresh unbounded Execute can repeat a shared result. Compare
+        # the binary payload and row count, including an empty partition.
+        for sql, count in (
+            ("SELECT count(*) OVER () FROM win_input WHERE false", 0),
+            ("SELECT array_agg(v) OVER () FROM win_input", 6),
+            ("SELECT max(label) OVER w, sum(v) FILTER (WHERE id>2) OVER w, max(label) OVER w "
+             "FROM win_input WINDOW w AS (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", 6),
+            ("SELECT sum(v) OVER (ROWS UNBOUNDED PRECEDING) FROM win_input", 6),
+        ):
+            result = compare(peers, [parse(sql, ()), bind((1,)), execute()], sql)
+            expect_kinds(result, [b"1", b"2"] + [b"D"] * count + [b"C", b"Z"])
         sql = "SELECT rank() OVER (ORDER BY id RANGE (1 / 0) PRECEDING) FROM win_input"
         expect_kinds(compare(peers, [parse(sql, ())], sql), [b"1", b"Z"])
         expect_kinds(compare(peers, [bind(())], sql), [b"E", b"Z"])

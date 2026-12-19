@@ -2977,6 +2977,53 @@ were 159,792 KiB Lisp and 18,356 KiB C. Min/max and simple CASE took
 3.29× and 3.11× median CPU. Both use unsorted whole partitions and
 showed no paired CPU regression in `jlfab.log`. Suite v1 is unchanged.
 
+## Shared results for unpartitioned windows
+
+When a fresh, unbounded wire Execute projects only aggregate slots
+from one unordered, unpartitioned whole frame, every row has the same
+output. As in [eval_windowaggregates](../backend/executor/nodeWindowAgg.c),
+the executor runs each transition once per input row and reuses the
+result across peers. It counts rows while consuming input and releases
+the transition state before sending the repeated result. Aggregate
+state can still spill. Empty input emits nothing. Source columns, row
+receivers, suspended execution, origin capture, instrumentation and
+running ROWS frames retain the ordinary executor.
+
+Local archive `pg-window-repeat.RBpXuh` compares the admission check
+enabled and disabled in one server on top of `cffd88754c3`. Each
+query has four ABBA rounds after warmup. `jmfab.log` checks all 1,000
+rows against the initial Lisp result. The six affected queries used
+less CPU in 44/48 pairs and allocated less in 48/48. The table shows
+median paired changes and separate median C ratios from `jmfpairs.log`.
+
+| Expression | CPU | Allocated bytes | CPU vs C |
+|---|---:|---:|---:|
+| Integer cast | −29.1% | −53.2% | 2.08× |
+| Stored function | −14.1% | −32.7% | 1.76× |
+| Multiple casts | −30.3% | −53.1% | 2.02× |
+| Searched CASE | −29.5% | −49.8% | 1.82× |
+| Min/max | −29.2% | −49.8% | 2.42× |
+| Simple CASE | −27.4% | −48.1% | 1.95× |
+
+The [window tests](t/interop/windows.py) supply the count, filtered
+count, text length and lookup controls in `jmfhold.log`. All rows
+matched C. Count, filtered count and text length saved 31.0%, 25.1%
+and 22.0% CPU at 4 MB. Count saved 54.9% CPU at 64 kB. Together these
+four cases saved CPU in 31/32 pairs and allocation in 32/32.
+
+The supplemental C comparison passed 35/39 CPU and 39/39 ready-relative
+RSS pairs at 3×, including all 18 affected pairs. At 2× the counts were
+12/39 and 39/39. Absolute peaks reached 159,876 KiB Lisp and 18,236 KiB C.
+One FILTER pair and all three LEAD pairs exceeded 3×. LEAD took 9.30×
+median CPU. All three fresh servers recorded GC during LEAD, the last
+query, with 2.44 ms median GC CPU out of 4.04 ms total CPU.
+
+For a separate check, `jmfull.log` alternates complete 13-query sequences
+on one warm server. LEAD recorded no GC in either arm and used 5.6% more
+paired CPU (0.9% more in the per-query comparison). The full sequence
+used 10.7% less paired CPU including GC and allocated 15.3% less.
+These diagnostics leave Suite v1 unchanged.
+
 ## Numeric text output for window results
 
 On `fd9e77585ac`, SB-SPROF attributed 11.1% of int4 AVG samples and

@@ -258,9 +258,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced LEAD CPU by 6.2% and allocation by 7.7%. LEAD reached 2.81× C.
   [Resident window group replay](BENCHMARKING-joins.md#resident-window-group-replay)
   reduced FILTER CPU by 14% in paired trials. A separate comparison
-  measured 2.56× C. Investigate shared costs for
-  unsorted whole partitions (min/max 3.29× and simple CASE 3.11×)
-  and spill I/O.
+  measured 2.56× C. [Shared whole-frame results](BENCHMARKING-joins.md#shared-results-for-unpartitioned-windows)
+  brought min/max to 2.42× and simple CASE to 1.95×. All 18 affected
+  pairs passed 3×. The 13-query run passed 35/39 CPU and 39/39 RSS
+  pairs. LEAD incurred GC on all three fresh servers. Track allocation
+  across full sequences and investigate spill I/O for retained rows.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent
