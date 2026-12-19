@@ -2508,6 +2508,12 @@
                                                 :value-id 42 :relation-id 7 :id-width 4))
            (tuple (make-htup :values (vector 3 pointer))))
       (rove:ok (equal (cdr demand) '(1)))
+      (rove:ng (scan-needs-final-attribute-p table demand))
+      ;; A hidden ORDER BY key still requires the final attribute.
+      (let* ((order '(((:col 2 :type :text))))
+             (sorted (simple-select-toast-demand (list :sort order node) relations)))
+        (rove:ok sorted)
+        (rove:ok (scan-needs-final-attribute-p table sorted)))
       (let ((*select-toast-demand* demand))
         ;; No TOAST relation exists: this succeeds only if the unused pointer is skipped.
         (materialize-select-tuple table tuple nil :demand *select-toast-demand*)

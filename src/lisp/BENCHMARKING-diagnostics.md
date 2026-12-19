@@ -168,6 +168,37 @@ EXPLAIN plans. It checks row counts, loops, timing and buffer counter
 presence on the scan itself, including shared and different aggregate
 inputs, NULLs, filters, empty tables and large text values.
 
+## P02 sort input decoding
+
+The counters profile attributed 21% of CPU samples to heap deformation.
+Like [slot_deform_heap_tuple](../backend/executor/execTuples.c), the scan
+can use the known fixed prefix to find the final field. When the query
+needs that field, including for a hidden sort key, allow the existing
+inline reader. NULLs, compression and external storage still fall back.
+
+On CPU 9, alternate the scan constructor from `21ea3fc3fe5` and the
+candidate in five ABBA blocks per mode. Each batch executes the same
+2,048-row query 48 times to amortize GC. All 40 paired batches used less
+server CPU. Median GC CPU was 3.0–3.3 ms and allocation changed by less
+than 0.1% in each mode. The separate key-vector experiment gave mixed
+results and is excluded from these numbers.
+
+| Mode | Old → new CPU ms | Reduction | Median × C | Worst × C | CPU pairs ≤3× |
+|---|---:|---:|---:|---:|---:|
+| Plain | 85.92 → 75.31 | 12.4% | 2.42 | 2.53 | 3/3 |
+| Rows | 72.11 → 61.90 | 14.2% | 3.11 | 3.26 | 0/3 |
+| Counters | 76.79 → 66.73 | 13.1% | 3.01 | 3.19 | 1/3 |
+| Timing | 87.77 → 77.12 | 12.1% | 3.15 | 3.34 | 0/3 |
+
+C ratios use separate fresh pairs with the original 12 repetitions.
+All 12 RSS growth ratios were below 0.12×. Absolute peaks reached
+159,372 KiB for Lisp and 18,352 KiB for C. Holdouts matched 16 SQL
+results and checked 48 EXPLAIN pairs across bigint, text, varchar and
+bytea with NULLs, mixed directions, hidden keys and LIMIT.
+Local archive `../pg-ha-artifacts/pg-sort.hsOkBu` contains the profile,
+experiments and final `hrfinal`, `hrfinalref` and `hrfinalwire` scripts
+and logs. These diagnostics leave Suite v1 unchanged.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

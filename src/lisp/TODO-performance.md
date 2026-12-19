@@ -33,7 +33,9 @@ paired checks for workloads outside the scored groups.
   reduced serial mixed transactions from 7.46× to 3.78× C.
   [P02 scan projection](BENCHMARKING-diagnostics.md#p02-instrumented-aggregate-scans)
   brought instrumented scan medians to 2.96–3.56× C.
-  Prioritize P02 sorts, joins and remaining scan cost, then P01 grouped
+  [P02 sort input decoding](BENCHMARKING-diagnostics.md#p02-sort-input-decoding)
+  reduced CPU by 12–14% with instrumented medians still at 3.01–3.15× C.
+  Prioritize P02 joins and remaining scan and sort cost, then P01 grouped
   aggregation, TOAST, mixed transactions, COPY OUT and both P03 composite plans. TOAST
   also exceeded 3× RSS growth in one pair. Keep the 30 cases separate
   from the frozen score.

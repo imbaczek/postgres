@@ -1222,6 +1222,16 @@ layout restrictions unless the consumer requested a single ephemeral slot."
               (eql (length (car scratch)) (length columns)))
          scratch)))
 
+(defun scan-needs-final-attribute-p (table demand)
+  "A canonical variable-width row has only one possible TOAST field.
+Its inline reader can decode it when the projection needs that field.
+External and compressed values still require ordinary materialization."
+  ;; NIL requests the full row. Leave hints for an outer table
+  ;; to ordinary materialization.
+  (or (null demand)
+      (and (eq (car demand) table)
+           (member (length (pg-class-columns table)) (cdr demand)))))
+
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
@@ -1265,7 +1275,7 @@ layout restrictions unless the consumer requested a single ephemeral slot."
                         (make-ephemeral-column-reader columns ephemeral-slot (car scratch) octet-slots)))
          (canonical-reader
            (when (and (not count-only-p) (not accept-value)
-                      (not capture-p) (not source) (not demand) (not slice-plan))
+                      (not capture-p) (not source) (not slice-plan) (scan-needs-final-attribute-p table demand))
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
                                                          :borrow-text-p borrow-text-p)))
          (page-predicate
