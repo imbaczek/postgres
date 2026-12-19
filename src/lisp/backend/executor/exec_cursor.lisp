@@ -382,7 +382,7 @@ the ordinary decoder against the complete value."
           (let ((value
                   (or (when (and (null sample) (<= 0 begin end (length page))
                                  (<= 64 size 1024) (not (%octet-span-ascii-p page begin (+ begin 64))))
-                        (let ((text (%decode-short-utf8-octets page begin end)))
+                        (let ((text (%decode-utf8-span page begin end)))
                           (when text
                             (setf decoded (copy-seq text) sample (subseq page begin end))
                             text)))

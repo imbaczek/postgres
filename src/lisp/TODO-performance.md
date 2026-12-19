@@ -77,8 +77,11 @@ paired checks for workloads outside the scored groups.
   missed all three pairs at 3.45× median.
   [TOAST character counts](BENCHMARKING-writes.md#p01-toast-character-counts)
   brought all three TOAST pairs below 2× CPU and RSS growth.
-  Prioritize serial commit costs, P02 scan execution and the allocation
-  cost of counting characters in compressed text.
+  [Compact payload decoding](BENCHMARKING-writes.md#p01-compact-payload-decoding)
+  reduced compressed text allocation by 58–67%. All 12 CPU pairs met
+  3×. The largest Unicode case missed all three RSS growth comparisons.
+  Prioritize serial commit costs, P02 scan execution and counting
+  characters without materializing inline compressed strings.
   Keep the 30 cases separate
   from the frozen score.
 

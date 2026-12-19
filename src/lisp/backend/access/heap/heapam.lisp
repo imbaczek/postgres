@@ -223,7 +223,7 @@ a max tree over approximate categories instead of these exact-space buckets."
     (:jsonb (sql-jsonb-from-octets payload))
     (:numeric (sql-numeric-from-varlena-payload payload))
     ((:bit :varbit) (heap-decode-bit-payload payload))
-    ((:varchar :text :json) (bytes->string payload))
+    ((:varchar :text :json) (bytes->string payload :compact-ascii-p t))
     (otherwise
      (let ((element (heap-varlena-array-element-type type)))
        (unless element (ereport "XX001" "stored value has unsupported type"))

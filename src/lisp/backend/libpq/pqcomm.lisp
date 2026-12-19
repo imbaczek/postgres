@@ -58,7 +58,7 @@ The caller must provide enough space in BUFFER."
                       sum span))))
       (length (string->bytes text))))
 
-(defun %decode-short-utf8-octets (bytes start end &optional reuse)
+(defun %decode-utf8-span (bytes start end &optional reuse)
   "Decode a bounded UTF-8 span into an owned string.
 REUSE may supply private storage of the exact size. Return NIL on malformed input."
   (declare (type (simple-array (unsigned-byte 8) (*)) bytes)
@@ -139,8 +139,11 @@ REUSE may supply private storage of the chosen element type and exact length."
                (make-string (- limit start) :element-type
                             (if compact-ascii-p 'base-char 'character))))))
       (when (and compact-ascii-p (<= 0 start limit (length bytes))
-                 (typep (- limit start) '(unsigned-byte 16)))
-        (let ((decoded (%decode-short-utf8-octets
+                 ;; Validate larger spans before allocating an output string.
+                 ;; Small spans can afford to discard a failed decode.
+                 (or (typep (- limit start) '(unsigned-byte 16))
+                     (%utf8-span-valid-p bytes start limit)))
+        (let ((decoded (%decode-utf8-span
                         bytes start limit
                         (and (typep reuse '(simple-array character (*))) reuse))))
           (when decoded (return-from bytes->string decoded))))))

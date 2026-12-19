@@ -244,6 +244,46 @@ reached 160,300 KiB on Lisp and 19,356 KiB on C. The local archive
 before the pressure and fixture fixes, and recovery logs. These P01
 diagnostics leave Suite v1 unchanged.
 
+## P01 compact payload decoding
+
+The [heap reader](backend/access/heap/heapam.lisp) uses the existing
+[compact decoder](backend/libpq/pqcomm.lisp) for decompressed and
+detoasted text, varchar and JSON. ASCII values occupy base strings.
+Larger multibyte spans now use the same exact-size allocation as short
+ones. Above 65,535 bytes the decoder validates the span before allocating
+or touching a reusable string. SBCL still reports decoding errors.
+
+On CPU 9 with `7e03e276748` as parent, four alternating blocks measured
+six character-count queries over 32 rows per batch. These supplemental
+checks use repeated strings that compress to inline values. Each row
+below won all eight CPU and allocation pairs. Changes are medians of
+individual paired percentages.
+
+| Input | CPU change | Allocation change | Median MB before → after | CPU / C |
+|---|---:|---:|---:|---:|
+| Mixed Unicode | −70.69% | −66.65% | 75.34 → 25.13 | 2.15–2.45× |
+| Accented Latin | −76.19% | −63.23% | 79.72 → 29.32 | 1.42–1.52× |
+| ASCII | −53.36% | −58.96% | 28.99 → 11.89 | 1.05–1.41× |
+| 81,000-byte Unicode | −65.38% | −57.92% | 86.99 → 36.62 | 2.40–2.55× |
+
+Fresh C comparisons used three samples per input and checked the full
+values after timing. All 12 CPU pairs met 3×. Nine RSS growth pairs met
+3×. The 81,000-byte case grew 11,116–11,364 KiB above ready on Lisp,
+3.16–3.42× C. The timed scans added 7,076–7,132 KiB to the setup peak.
+Absolute peaks reached 170,112 KiB on Lisp and 17,896 KiB on C.
+
+Insert and full-value projection reduced median paired CPU by 25% on
+repeated Unicode and 4.34% on partially compressible text. The random
+bytea control fell 4.97%. The original P01 TOAST diagnostic cost 3.92%
+more CPU (two wins in ten pairs) and passed all three fresh C comparisons at
+1.69–1.93×. A separate trace found zero heap text payload decodes and
+zero multibyte span decodes in that diagnostic. The same probes recorded
+188 and 177 calls during the SQL controls, respectively. All 36 values
+matched C and Python for both lengths, two substrings and full output.
+Four large JSON and varchar pairs also matched. Local archive
+`../pg-ha-artifacts/pg-inline-count.zJUaem` contains `ilabfinal`,
+`ilabhold`, `ilabtoast`, `ilcomp`, `ilref` and `ilprobe`.
+
 ## P01 TOAST character counts
 
 The [C text length function](../backend/utils/adt/varlena.c) counts
