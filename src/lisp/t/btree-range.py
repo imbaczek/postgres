@@ -189,6 +189,28 @@ def reference_server(binary):
                            check=True, stdout=subprocess.DEVNULL, timeout=60)
 
 
+def verify_ordered_rechecks(connection, reference):
+    """Keep the same session through cache hits, new snapshots and index replacement."""
+    def compare(predicate, order="seq DESC", limit=3):
+        sql = (f"SELECT seq FROM bounds WHERE tenant=12 AND {predicate} "
+               f"ORDER BY {order} LIMIT {limit}")
+        expected = reference.query(sql)
+        for _ in range(2):
+            assert connection.query(sql) == expected, sql
+
+    compare("seq >= 10 AND seq < 35")
+    compare("seq >= 10 AND seq < 35", limit=1)
+    compare("seq >= 10 AND seq < 35", "seq ASC", 1)
+    compare("seq >= 25 AND seq < 35", "seq ASC", 1)
+    for sql in ("INSERT INTO bounds VALUES (12, 100, 'new')",
+                "ANALYZE bounds", "DROP INDEX bounds_ix",
+                "CREATE INDEX bounds_ix ON bounds (tenant, seq)"):
+        compare("seq >= 95")
+        for peer in (connection, reference):
+            peer.query(sql)
+        compare("seq >= 95")
+
+
 def verify_reference(connection, reference):
     populate(reference)
     for peer in (connection, reference):
@@ -207,6 +229,7 @@ def verify_reference(connection, reference):
                  f" ORDER BY seq {direction}{nulls} LIMIT {limit}")
         assert connection.query(query) == reference.query(query), query
     print("144 composite range queries matched C PostgreSQL")
+    verify_ordered_rechecks(connection, reference)
 
 
 def main(reference_bin=None):

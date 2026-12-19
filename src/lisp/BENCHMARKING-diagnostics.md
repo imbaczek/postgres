@@ -1377,6 +1377,53 @@ relation and index analysis across probes while costing each set of
 bounds and its LIMIT separately. Verify plan changes across selectivities,
 ANALYZE and index replacement before extending reuse.
 
+## P03 ordered literal plan reuse
+
+The [simple-query scan cache](backend/tcop/extended-query.lisp) can keep
+an ordered index plan across repeated integer predicates. Each execution
+still parses, analyzes, takes a snapshot and registers readers. The
+analyzed bounds, projection, order and LIMIT must match. Only a winning
+ordinary index survives admission. Relation and index storage and catalog
+generation are rechecked. A per-connection activity hash and repeat flag
+skip cache maintenance for changing queries. Neither authorizes reuse.
+This follows the dependency checks in [PostgreSQL's plan cache](../backend/utils/cache/plancache.c)
+while extending reuse to simple queries.
+
+The local archive `../pg-ha-artifacts/pg-range-admission.YTfB8n` includes
+the initial attempts, raw timings and checks. The `kqltrace` run counted
+one plan for ten identical probes. In `kqddl`, six groups of four probes
+planned once per group across changes to LIMIT, order, bounds, ANALYZE
+with changed SQL and replacement of the index. The wire regression
+compares repeated results with C across writes and DDL.
+
+In `kqlmatrix` the same server alternated the previous eligibility function
+from `678a400d3e7` with the candidate. The original 15 bounded cases each
+used a warmup pair and three ABBA blocks. Every row matched. Changes
+are medians of paired differences across five selectivities.
+
+| LIMIT | Queries per batch | CPU | Faster pairs | Allocation | Lower allocation |
+|---|---:|---:|---:|---:|---:|
+| 10 | 160 | −19.39% | 30/30 | −26.15% | 30/30 |
+| 100 | 160 | −16.47% | 29/30 | −26.33% | 30/30 |
+| 10,000 | 12 | −4.52% | 22/30 | −13.43% | 27/30 |
+
+On the 16,384-row smallint, bigint, dense and nullable controls, all
+32 repeated pairs improved CPU by 16–22% on case medians. Cycling 33
+upper bounds instead exposed 3–7% overhead in the first implementation.
+After removing a redundant index lookup and bypassing cache maintenance
+for changing queries, the four medians ranged from −1.92% to +0.52%.
+Both controls used four BAAB blocks of 640 queries per batch.
+
+The separate [single-query run](t/range-reference.py) on three fresh
+server pairs (`kqlref`) passed 78/135 CPU comparisons at 3× and 12/135
+at 2×. Sequential, equality and bounded CPU counts at 3× were 37/45,
+24/45 and 17/45. Bounded scans passed 5/15 CPU medians, up from 4/15
+in the portal-root run, while the overall raw count fell from 88/135.
+Only 5/30 short bounded observations passed. The paired batch gains
+did not close the single-query gap. RSS growth passed 135/135 at 3×
+and 90/135 at 2×. Absolute peaks were 393,296 KiB Lisp and 111,820 KiB C.
+These diagnostics leave the frozen Suite v1 score unchanged.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

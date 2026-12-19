@@ -132,8 +132,11 @@ paired checks for workloads outside the scored groups.
   diagnostic passed 15/15 bounded CPU medians and 40/45 pairs at 3×.
   Keep the single-query gap open. [Short probe profiles](BENCHMARKING-diagnostics.md#p03-short-probe-startup)
   put about 40% of CPU samples in parsing, analysis and planning.
-  Investigate reuse of relation and index analysis across simple queries
-  while preserving value-sensitive planning for bounds and LIMIT.
+  [Ordered literal plan reuse](BENCHMARKING-diagnostics.md#p03-ordered-literal-plan-reuse)
+  saved 16–19% CPU for repeated short probes. Changing bounds still
+  replan. The supplemental refresh passed 78/135 CPU and 135/135 RSS
+  growth comparisons, with only 5/30 short bounded CPU passes. Separate
+  per-request measurement overhead from remaining cold startup costs.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

@@ -299,7 +299,7 @@ The state survives transaction boundaries until terminal backend cleanup."
        prepared)))
   prepared)
 
-(defun plain-scan-projection-p (ast relations)
+(defun plain-scan-projection-p (ast relations &optional ordered-p)
   "Exclude extra relations, computed targets and clauses with their own dependencies."
   (let ((spec (first relations)))
     (and spec (null (rest relations))
@@ -309,6 +309,7 @@ The state survives transaction boundaries until terminal backend cleanup."
          (not (pg-class-view-definition (getf spec :table)))
          (loop for (key value) on ast by #'cddr
                always (or (null value)
+                          (and ordered-p (member key '(:order-by :limit)))
                           (member key '(:type :targets :from :from-alias :where :normalized-statement-text))))
          (every (lambda (target) (let ((expr (getf target :expr)))
                                    (and (consp expr) (eq (first expr) :column))))
@@ -364,15 +365,40 @@ the original constants. The normal planner must select this index."
                      (index-predicate-implied-p (pg-index-predicate index) (where-conjuncts filter)))
             (values index operand value (list :parameter 1 :type (expr-type call) :typmod -1))))))))
 
+(defvar *ordered-scan-history* nil
+  "Connection-local activity text hash and whether the previous ordered query repeated.")
+
+(defun consider-ordered-scan-p ()
+  "Bypass cache maintenance during a stream of changing probes.
+The bounded activity text is only a hint. Truncation or a hash collision
+can trigger an extra attempt, never authorize use of a saved plan."
+  (let ((history *ordered-scan-history*))
+    (or (null history)
+        (let* ((key (sxhash (backend-activity-query *backend*)))
+               (repeated (eql key (shiftf (car history) key))))
+          (or (shiftf (cdr history) repeated) repeated)))))
+
+(defun ordered-literal-scan-p (ast prepared)
+  "Keep integer bounds visible to the planner. Reuse requires the same
+analyzed predicate, ordering and limit, including every literal value."
+  (and (or (null (getf ast :limit)) (integerp (getf prepared :limit)))
+       (every (lambda (item) (eq (first (getf item :expr)) :column)) (getf ast :order-by))
+       (every (lambda (entry) (member (caar entry) '(:col :sort-output))) (getf prepared :order))
+       (reusable-scan-qualification-p (getf ast :where) (getf prepared :where) nil)))
+
 (defun simple-scan-index (ast prepared)
-  "Admit unique plain keys or a sole native expression equality."
+  "Admit parameterized equalities or a fully matched literal ordered scan."
   (let ((raw (getf ast :where))
         (qual (getf prepared :where))
-        (table (getf prepared :table)))
+        (table (getf prepared :table))
+        (order (getf ast :order-by)))
     (unless (and table (member (first raw) '(:binop :and))
-                 (plain-scan-projection-p ast (getf prepared :relations))
+                 (or (not order) (consider-ordered-scan-p))
+                 (plain-scan-projection-p ast (getf prepared :relations) order)
                  (eq table (getf (first (getf prepared :relations)) :table)))
       (return-from simple-scan-index nil))
+    (when order
+      (return-from simple-scan-index (and (ordered-literal-scan-p ast prepared) :ordered)))
     (when (or (eq (first raw) :and) (eq (first (third raw)) :func) (eq (first (fourth raw)) :func))
       (return-from simple-scan-index (simple-expression-scan-index table raw qual)))
     (when (and (equal (second raw) "=")
@@ -405,27 +431,37 @@ until admission succeeds."
          (admitted (shiftf (cdr cache) nil))
          (plan (and cached (simple-scan-plan-plan cached)))
          (previous (and plan (query-plan-prepared plan))))
-    (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
-          (vector value)
-          (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
-          (vector (expr-type parameter))
-          (getf prepared :where)
-          (if (eq operand (fourth qual))
-              (list* :binop "=" (third qual) parameter (cddddr qual))
-              (subst parameter operand qual :test #'eq)))
-    (when (and cached (eq index (simple-scan-plan-index cached))
+    (when parameter
+      (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*)
+            (vector value)
+            (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*)
+            (vector (expr-type parameter))
+            (getf prepared :where)
+            (if (eq operand (fourth qual))
+                (list* :binop "=" (third qual) parameter (cddddr qual))
+                (subst parameter operand qual :test #'eq))))
+    (when (and cached (or (eq index :ordered) (eq index (simple-scan-plan-index cached)))
                (eq #'plan-prepared-select (simple-scan-plan-planner cached))
                (eql generation (simple-scan-plan-generation cached))
                (eql generation *catalog-durable-generation*)
                (eq (getf previous :table) (getf prepared :table))
                (equal (getf previous :where) (getf prepared :where))
+               (equal (getf previous :order) (getf prepared :order))
+               (eql (getf previous :limit) (getf prepared :limit))
                (equal (getf previous :targets) (getf prepared :targets)))
       (return-from prepare-simple-scan-result
         (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
     (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
+      ;; For literal bounds, inspect the winning path instead of looking
+      ;; up candidate indexes a second time before planning.
+      (when (eq index :ordered)
+        (let ((chosen (select-reader-index (first (getf (query-plan-prepared plan) :relations)))))
+          (setf index (and chosen (not (pg-index-predicate chosen))
+                           (not (index-has-expressions-p chosen)) chosen))))
       (values plan targets columns
-              (make-simple-scan-plan :generation generation :index index
-                                     :plan plan :columns columns)))))
+              (when index
+                (make-simple-scan-plan :generation generation :index index
+                                       :plan plan :columns columns))))))
 
 (defun prepare-observed-select-result (ast execution cache generation)
   "Fingerprint the analyzed query before planning can rewrite it."
