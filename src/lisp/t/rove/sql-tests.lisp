@@ -2235,6 +2235,48 @@
                  (rove:ok (= 6 (statement-resource-usage-spill-read-bytes resources))))))
         (close-sql-iterator iterator))))
 
+(rove:deftest test-explain-pull-modes-and-unwind
+    (let* ((*cte-active-plan* (plan-select-query (first (parse-statements "select 1"))))
+           (node (query-plan-physical *cte-active-plan*))
+           (metadata (gethash node (query-plan-metadata *cte-active-plan*)))
+           (*query-plan-instrumentation-p* :rows)
+           (*statement-resource-usage* nil)
+           (ticks 0)
+           (*statement-observation-clock* (lambda () ticks))
+           (input (make-sql-iterator
+                   (lambda ()
+                     (incf ticks 3)
+                     (let ((usage *statement-resource-usage*))
+                       (when usage
+                         (incf (statement-resource-usage-clean-cache-hits usage) 2)
+                         (incf (statement-resource-usage-relation-writes usage) 3)
+                         (incf (statement-resource-usage-spill-written-bytes usage) 5)
+                         (incf (statement-resource-usage-wal-records usage) 7)
+                         (incf (statement-resource-usage-wal-bytes usage) 11)
+                         (throw 'abort-pull :aborted)))
+                     (values :row t :origins :toast :presence))))
+           (iterator (instrument-physical-plan-iterator node input)))
+      (unwind-protect
+           (progn
+             (rove:ok (equal '(:row t :origins :toast :presence)
+                             (multiple-value-list (sql-iterator-next iterator))))
+             (rove:ok (null (plan-node-metadata-resources metadata)))
+             (let ((*query-plan-instrumentation-p* t)
+                   (*statement-resource-usage* (make-statement-resource-usage)))
+               (setf (statement-resource-usage-wal-bytes *statement-resource-usage*) most-positive-fixnum)
+               (rove:ok (eq :aborted (catch 'abort-pull (sql-iterator-next iterator)))))
+             (let ((totals (plan-node-metadata-resources metadata)))
+               (rove:ok (= 2 (statement-resource-usage-clean-cache-hits totals)))
+               (rove:ok (= 3 (statement-resource-usage-relation-writes totals)))
+               (rove:ok (= 5 (statement-resource-usage-spill-written-bytes totals)))
+               (rove:ok (= 7 (statement-resource-usage-wal-records totals)))
+               (rove:ok (= 11 (statement-resource-usage-wal-bytes totals))))
+             (rove:ok (= 1 (plan-node-metadata-actual-loops metadata)))
+             (rove:ok (= 1 (plan-node-metadata-actual-row-count metadata)))
+             (rove:ok (zerop (plan-node-metadata-actual-startup-time-ticks metadata)))
+             (rove:ok (= 3 (plan-node-metadata-actual-total-time-ticks metadata))))
+        (close-sql-iterator iterator))))
+
 (rove:deftest test-explain-json
     (let* ((ast (first (parse-statements "explain (format 'JSON', analyze +1, timing -0) select 1")))
            (plan (plan-select-query (getf ast :statement)))

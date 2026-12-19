@@ -2214,64 +2214,70 @@ retain a replayed datum since refilling the row overwrites only its slots."
            (delete-query-temp-file (query-match-map-pathname matches))))
        (setf current-left nil left-origins nil)))))
 
-(defun accumulate-plan-resource-deltas (metadata usage reads hits writes spill-reads spill-writes wal-records wal-bytes)
-  "Add one inclusive pull's delta without changing the query-wide counters."
-  (let ((totals (or (plan-node-metadata-resources metadata)
-                    (setf (plan-node-metadata-resources metadata)
-                          (make-statement-resource-usage)))))
-    (incf (statement-resource-usage-relation-reads totals)
-          (- (statement-resource-usage-relation-reads usage) reads))
-    (incf (statement-resource-usage-clean-cache-hits totals)
-          (- (statement-resource-usage-clean-cache-hits usage) hits))
-    (incf (statement-resource-usage-relation-writes totals)
-          (- (statement-resource-usage-relation-writes usage) writes))
-    (incf (statement-resource-usage-spill-read-bytes totals)
-          (- (statement-resource-usage-spill-read-bytes usage) spill-reads))
-    (incf (statement-resource-usage-spill-written-bytes totals)
-          (- (statement-resource-usage-spill-written-bytes usage) spill-writes))
-    (incf (statement-resource-usage-wal-records totals)
-          (- (statement-resource-usage-wal-records usage) wal-records))
-    (incf (statement-resource-usage-wal-bytes totals)
-          (- (statement-resource-usage-wal-bytes usage) wal-bytes))))
+(defmacro with-plan-resource-deltas ((metadata usage) &body body)
+  "Snapshot each statement counter once and credit changed fields on unwind.
+Most pulls touch no pages. Keep the snapshots in lexical variables rather
+than allocating a usage record per tuple."
+  (let* ((accessors '(statement-resource-usage-relation-reads
+                      statement-resource-usage-clean-cache-hits
+                      statement-resource-usage-relation-writes
+                      statement-resource-usage-spill-read-bytes
+                      statement-resource-usage-spill-written-bytes
+                      statement-resource-usage-wal-records
+                      statement-resource-usage-wal-bytes))
+         (before (loop repeat (length accessors) collect (gensym "BEFORE")))
+         (source (gensym "SOURCE"))
+         (target (gensym "TARGET"))
+         (node (gensym "NODE")))
+    `(let* ((,node ,metadata)
+            (,source ,usage)
+            ,@(loop for read in accessors for old in before
+                    collect `(,old (,read ,source))))
+       (unwind-protect
+            (progn ,@body)
+         (let ((,target (or (plan-node-metadata-resources ,node)
+                            (setf (plan-node-metadata-resources ,node)
+                                  (make-statement-resource-usage)))))
+           ,@(loop for read in accessors for old in before
+                   collect `(let ((current (,read ,source)))
+                              (unless (eql current ,old)
+                                (incf (,read ,target) (- current ,old))))))))))
 
 (defun instrument-physical-plan-iterator (node input)
   "Count and time pulls from INPUT when execution instrumentation is enabled."
   (unless *query-plan-instrumentation-p*
     (return-from instrument-physical-plan-iterator input))
-  (let* ((metadata (and *cte-active-plan* (gethash node (query-plan-metadata *cte-active-plan*))))
-         (started-p nil))
-    (if (null metadata) input
-        (make-sql-iterator
-         (lambda ()
-           (let* ((started (when (eq *query-plan-instrumentation-p* t)
-                             (funcall *statement-observation-clock*)))
-                  (first-p (not started-p))
-                  (usage (and *query-plan-instrumentation-p* *statement-resource-usage*))
-                  (reads (when usage (statement-resource-usage-relation-reads usage)))
-                  (hits (when usage (statement-resource-usage-clean-cache-hits usage)))
-                  (writes (when usage (statement-resource-usage-relation-writes usage)))
-                  (spill-reads (when usage (statement-resource-usage-spill-read-bytes usage)))
-                  (spill-writes (when usage (statement-resource-usage-spill-written-bytes usage)))
-                  (wal-records (when usage (statement-resource-usage-wal-records usage)))
-                  (wal-bytes (when usage (statement-resource-usage-wal-bytes usage))))
-             (when *query-plan-instrumentation-p*
-               (unless started-p
-                 (incf (plan-node-metadata-actual-loops metadata))
-                 (setf started-p t)))
-             (unwind-protect
-                  (multiple-value-bind (row present origins toast-context presence) (sql-iterator-next input)
-                    (when (and *query-plan-instrumentation-p* present)
-                      (incf (plan-node-metadata-actual-row-count metadata)))
-                    (values row present origins toast-context presence))
-               (when usage
-                 (accumulate-plan-resource-deltas metadata usage reads hits writes
-                                                  spill-reads spill-writes wal-records wal-bytes))
-               (when started
-                 (let ((elapsed (- (funcall *statement-observation-clock*) started)))
-                   (incf (plan-node-metadata-actual-total-time-ticks metadata) elapsed)
-                   (when first-p
-                     (incf (plan-node-metadata-actual-startup-time-ticks metadata) elapsed)))))))
-         (lambda () (close-sql-iterator input))))))
+  (let ((metadata (and *cte-active-plan* (gethash node (query-plan-metadata *cte-active-plan*))))
+        (started-p nil))
+    (unless metadata (return-from instrument-physical-plan-iterator input))
+    (flet ((pull ()
+             ;; The caller has already polled before entering this wrapper.
+             (multiple-value-bind (row present origins toast-context presence)
+                 (sql-iterator-next-after-poll input)
+               (when (and *query-plan-instrumentation-p* present)
+                 (incf (plan-node-metadata-actual-row-count metadata)))
+               (values row present origins toast-context presence))))
+      (declare (inline pull))
+      (make-sql-iterator
+       (lambda ()
+         (let* ((mode *query-plan-instrumentation-p*)
+                (started (when (eq mode t) (funcall *statement-observation-clock*)))
+                (first-p (not started-p))
+                (usage (and mode *statement-resource-usage*)))
+           (when (and mode first-p)
+             (incf (plan-node-metadata-actual-loops metadata))
+             (setf started-p t))
+           (flet ((measure ()
+                    (if usage (with-plan-resource-deltas (metadata usage) (pull)) (pull))))
+             (declare (inline measure))
+             (if started
+                 (unwind-protect (measure)
+                   (let ((elapsed (- (funcall *statement-observation-clock*) started)))
+                     (incf (plan-node-metadata-actual-total-time-ticks metadata) elapsed)
+                     (when first-p
+                       (incf (plan-node-metadata-actual-startup-time-ticks metadata) elapsed))))
+                 (measure)))))
+       (lambda () (close-sql-iterator input))))))
 
 (defun make-physical-plan-iterator (node relations &optional sorted-item-consumer)
   (case (first node)

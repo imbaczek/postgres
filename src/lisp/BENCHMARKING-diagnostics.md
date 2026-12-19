@@ -271,6 +271,36 @@ median of 4.64×. RSS growth stayed below 0.11× C. Absolute peaks reached
 `../pg-ha-artifacts/pg-group-input.O5Oxzl` contains profiles, scripts,
 logs and the patches for each stage. These comparisons are outside Suite v1.
 
+## P02 plan instrumentation
+
+Profiles of the scan and sort attributed 5–6% of samples to adding
+resource deltas. The iterator now skips unchanged fields, forwards the
+call after the outer interrupt check and uses a direct pull when neither
+timing nor resource tracking is active. Timed and counted pulls still
+credit inclusive work on unwind.
+
+Five ABBA blocks switched the iterator constructor between `e2ebf35fc22`
+and the candidate in one server per workload. Each batch ran 60 queries
+for scans and the join holdout or 36 for sorts, with 2,048 input rows.
+The table gives median server CPU in ms and the number of faster pairs
+out of ten in parentheses. Median allocation changed by less than 1%.
+
+| Workload | Rows | Counters | Timing |
+|---|---:|---:|---:|
+| Scan | 20.65 → 19.64 (8) | 23.02 → 21.92 (9) | 28.22 → 26.75 (10) |
+| Sort | 43.46 → 41.54 (7) | 47.53 → 44.07 (9) | 55.16 → 53.69 (8) |
+| Join | 34.88 → 33.02 (9) | 40.00 → 36.71 (10) | 50.42 → 47.46 (10) |
+
+Fresh C comparisons used the original P02 settings. In plain, rows,
+counters and timing order, median CPU ratios were 2.59×, 3.11×, 3.01×
+and 2.76× for scans and 2.41×, 2.75×, 3.02× and 3.06× for sorts.
+CPU met 3× in 15/24 pairs. RSS growth stayed below 0.14× in all 24.
+Absolute peaks reached 159,324 KiB for Lisp and 18,352 KiB for C.
+Sixteen SQL results matched C and 30 paired EXPLAIN checks covered
+child counters and timing. The local archive
+`../pg-ha-artifacts/pg-plan-metrics.zu583o` holds the profiles,
+scripts, logs and patch. These diagnostics are outside Suite v1.
+
 ## Shared page cache
 
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large

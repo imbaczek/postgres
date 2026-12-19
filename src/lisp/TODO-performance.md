@@ -41,8 +41,12 @@ paired checks for workloads outside the scored groups.
   passed all three CPU pairs at 2.42–2.85× C.
   [P01 TOAST compression](BENCHMARKING-writes.md#p01-toast-compression)
   brought RSS growth below 0.24× C and median CPU to 2.88× with one
-  3.13× pair. Prioritize remaining P02 scan and sort cost, then P01
-  mixed transactions, COPY OUT, TOAST and both P03 composite plans.
+  3.13× pair.
+  [P02 plan instrumentation](BENCHMARKING-diagnostics.md#p02-plan-instrumentation)
+  cut median CPU across scans, sorts and joins by 2.7–8.2%. Four scan
+  and sort medians still exceeded 3× at 3.01–3.11×. Prioritize P01
+  mixed transactions, then COPY OUT, remaining scan and sort costs,
+  TOAST and both P03 composite plans.
   Keep the 30 cases separate
   from the frozen score.
 
