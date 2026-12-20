@@ -735,6 +735,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Reduce floating-point conversion and output costs for both widths.
   The ordered float4 and float8 controls still take 5.123× and 5.625×
   C CPU. Preserve overflow, underflow, special values and text precision.
+  [Exact integer casts](BENCHMARKING-joins.md#exact-integer-casts-in-ordered-arithmetic)
+  reduced paired CPU by 15.36% and 20.97% respectively, with medians
+  still at 5.034× and 5.280×. Profile text formatting and the repeated
+  conversion of `extra_float_digits` before changing arithmetic traps.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

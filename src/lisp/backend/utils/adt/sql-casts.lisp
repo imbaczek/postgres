@@ -845,6 +845,14 @@ The second value distinguishes a valid NIL result from an unhandled cast."
   ;; Same-type casts also check the width of arithmetic results.
   (when (member source '(:int2 :int4 :int8))
     (case target
+      ;; Every integer through 2^p in magnitude is exact for p bits of
+      ;; precision. Keep the masked conversion outside that interval.
+      (:float4
+       (when (and (integerp value) (<= (- (ash 1 24)) value (ash 1 24)))
+         (return-from sql-cast-value (float value 1.0f0))))
+      (:float8
+       (when (and (integerp value) (<= (- (ash 1 53)) value (ash 1 53)))
+         (return-from sql-cast-value (float value 1.0d0))))
       (:int2 (return-from sql-cast-value (check-sql-integer-width value :int2)))
       (:int4 (return-from sql-cast-value (check-sql-integer-width value :int4)))
       (:int8

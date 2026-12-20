@@ -2,6 +2,40 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Exact integer casts in ordered arithmetic
+
+Starting at `4cc0033464f`, compare the [six ordered expressions](#typed-arithmetic-in-ordered-projections)
+on CPU 8 and the four decimal division controls on CPU 12. Alternate
+ten pairs per case with C between arms, 18 executions per batch and
+4 MiB work memory. Check every result. Like [C integer casts](../backend/utils/adt/float.c),
+the [Lisp cast dispatcher](backend/utils/adt/sql-casts.lisp) can convert
+an integer directly when its magnitude is at most 2²⁴ for float4 or
+2⁵³ for float8. Larger magnitudes retain masked conversion for rounding.
+Both signs and both tie directions were checked. All 506 integer cast
+outputs and 324 decimal values agreed with C in separate boundary checks.
+
+| Expression | Median CPU ratio before / after | Paired CPU | Wins | Elapsed | Allocation |
+|---|---:|---:|---:|---:|---:|
+| Float4 division | 6.109× / 5.034× | −15.36% | 9/10 | −5.24% | −0.05% |
+| Float8 division | 6.485× / 5.280× | −20.97% | 10/10 | −5.81% | +0.14% |
+
+Neither float case met 3×. The six cases went from 28 to 27 of 60
+within 3× CPU, losing one reversed decimal division sample. Separate
+decimal controls went from 33 to 38 of 40. Neither comparison had a
+2× CPU pass. The candidate profile recorded 42/585 CPU samples setting
+floating-point modes, down from 81/483. Encoding small rows accounted
+for 162/585 samples. Float output recorded 76 and session
+setting lookup recorded 45, including 43 from VALUE->TEXT. Row encoding also accounted for 464/1,106 allocation
+samples. Investigate text output and per-field setting conversion next.
+
+Three fresh server pairs per case on CPU 12 passed 8/18 then 10/18
+at 3× CPU, and 0/18 then 1/18 at 2×. Use the alternating comparison
+to estimate gains. Fresh float8 CPU rose from 29.08 to 29.93 ms while
+C rose from 3.72 to 5.68 ms. Every fresh RSS growth pair met 2×.
+Peak and maximum growth in KiB went from 161,092 / 884 to 161,124 / 784
+for Lisp and 17,696 / 3,172 to 17,560 / 3,172 for C. Other work ran
+on separate cores. See archive `pg-float-cast.3oQ06P`. Suite v1 is unchanged.
+
 ## Typed arithmetic in ordered projections
 
 On `84dbd4ce25b`, binary expression evaluation accounted for 207 of
