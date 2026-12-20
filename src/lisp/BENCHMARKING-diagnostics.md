@@ -109,6 +109,56 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 queued WAL admission
+
+At `e0d5a5be263`, admission built a resource list for every queued
+publication and checked the same projection twice when predecessors
+could stay queued. [Pressure accounting](backend/storage/wal-pressure.lisp)
+now adds each ticket into one private list and repeats the projection
+only after draining predecessors. The ordered comparison validates all
+charges even after exceeding a limit. Equal tickets still require the
+live cleanup check before asynchronous acceptance.
+
+On CPU 9 alternate parent and revised functions under the WAL lock
+between fresh tables on one server. Each run checks 192 transactions
+and all 2,048 final rows. Changes are paired medians including GC.
+On CPU 8, measure the C session backend and all Lisp server threads
+in three fresh pairs per mode.
+
+| synchronous_commit off | A/B pairs | Allocation | CPU | Elapsed | Fresh Lisp/C CPU median | Pairs ≤3× |
+|---|---:|---:|---:|---:|---:|---:|
+| Serial | 10 | −9.60% | +1.99% | +0.65% | 2.433× | 3/3 |
+| Pipeline | 10 | −9.17% | −2.47% | −0.55% | 2.759× | 2/3 |
+| Batch | 10 | −10.27% | −1.79% | +2.44% | 3.202× | 1/3 |
+
+Allocation fell in 24/30 asynchronous pairs, by 9.72% overall. CPU
+fell in 17/30 (−0.96% median) and elapsed rose 0.38%. Synchronous
+controls won 3/12 CPU pairs (+0.78% median) with allocation −0.09%.
+The shared-server runs overlapped warmups on other cores. Treat this
+as an allocation improvement only. All nine fresh asynchronous RSS
+growth pairs passed 2×, with peak / growth maxima in KiB of
+160,860 / 472 Lisp and 19,508 / 4,848 C. No fresh pair met 2× CPU.
+
+In a separate untimed asynchronous batch with the WAL writer paused,
+all 192 preflights saw zero predecessors. The first drain with pending
+work came from [fresh snapshot capture](backend/access/transam/xact-snapshot-export.lisp)
+under the wraparound gate. This batch exercises single-ticket preflight.
+It cannot establish how admission scales with queue depth.
+
+With default durability on CPUs 6 and 11, all six transaction medians
+and 17/18 pairs passed 3× CPU, one at 2×. One pipeline pair took 3.07×.
+All 12 separate serial and bulk UPDATE controls passed 3×, two at 2×.
+All 30 RSS growth pairs passed 2×. Maximum absolute peak / growth in
+KiB was 160,932 / 472 Lisp and 19,696 / 5,176 C. No fresh run recorded
+GC CPU. All 30 recovery checks and three crashes between WAL sync and
+control replacement passed.
+
+Local archive `pg-pressure.uEbbhV` retains the raw samples. An optional
+writer barrier script shadowed Python's queue module at control startup.
+The controls ran separately after renaming it, using the same verified
+private caches. The failed imports' barrier samples are excluded from
+all comparisons above. Suite v1 is unchanged.
+
 ## P01 serial CPU by statement
 
 At `77cb2f19402`, measure the existing 192-transaction serial workload

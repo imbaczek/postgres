@@ -43,24 +43,41 @@ They do not bound the transient allocation of an individual transaction.")
          (or (not complete-p) (= (length seen) (length *wal-publication-pressure-keys*))))))
 
 (defun wal-publication-pressure-exceeded-p (footprint &optional (limits *wal-publication-pressure-limits*))
+  ;; Production footprints and limits have the same complete key order.
+  ;; Validate every pair even after a limit is exceeded. Partial or reordered
+  ;; inputs use the general plist checks below.
+  (loop with costs = footprint and bounds = limits and exceeded = nil
+        for key in *wal-publication-pressure-keys*
+        unless (and (consp costs) (eq key (pop costs))
+                    (consp bounds) (eq key (pop bounds))
+                    (consp costs) (typep (car costs) '(integer 0))
+                    (consp bounds) (typep (car bounds) '(integer 0)))
+          do (return)
+        when (> (pop costs) (pop bounds)) do (setf exceeded t)
+          finally (when (and (null costs) (null bounds))
+                    (return-from wal-publication-pressure-exceeded-p exceeded)))
   (unless (and (wal-pressure-vector-valid-p footprint nil)
                (wal-pressure-vector-valid-p limits t))
     (wal-invalid-input "invalid WAL publication pressure vector"))
   (some (lambda (key) (> (getf footprint key 0) (getf limits key)))
         *wal-publication-pressure-keys*))
 
-(defun wal-pressure-ticket-footprint (ticket)
+(defun wal-pressure-ticket-footprint (ticket &optional cost)
+  "Add TICKET to a private footprint, or return its charges alone.
+Summing into COST avoids constructing a plist for every queued owner."
   (unless (wal-pressure-ticket-p ticket) (wal-invalid-input "missing WAL publication pressure ticket"))
-  (list :owners 1 :page-map-entries (wal-pressure-ticket-page-entries ticket)
-        :contributor-map-entries (wal-pressure-ticket-contributor-entries ticket)
-        :page-map-capacity (wal-pressure-ticket-page-capacity ticket)
-        :contributor-map-capacity (wal-pressure-ticket-contributor-capacity ticket)
-        :contributor-cells (wal-pressure-ticket-contributor-cells ticket)
-        :resets (wal-pressure-ticket-resets ticket)
-        :spool-bytes (wal-pressure-ticket-spool-bytes ticket)
-        :spool-records (wal-pressure-ticket-spool-records ticket)
-        :scratch-disk-references (wal-pressure-ticket-disk-references ticket)
-        :scratch-bytes (* +blcksz+ (wal-pressure-ticket-disk-references ticket))))
+  (incf (getf cost :owners 0))
+  (incf (getf cost :page-map-entries 0) (wal-pressure-ticket-page-entries ticket))
+  (incf (getf cost :contributor-map-entries 0) (wal-pressure-ticket-contributor-entries ticket))
+  (incf (getf cost :page-map-capacity 0) (wal-pressure-ticket-page-capacity ticket))
+  (incf (getf cost :contributor-map-capacity 0) (wal-pressure-ticket-contributor-capacity ticket))
+  (incf (getf cost :contributor-cells 0) (wal-pressure-ticket-contributor-cells ticket))
+  (incf (getf cost :resets 0) (wal-pressure-ticket-resets ticket))
+  (incf (getf cost :spool-bytes 0) (wal-pressure-ticket-spool-bytes ticket))
+  (incf (getf cost :spool-records 0) (wal-pressure-ticket-spool-records ticket))
+  (incf (getf cost :scratch-disk-references 0) (wal-pressure-ticket-disk-references ticket))
+  (incf (getf cost :scratch-bytes 0) (* +blcksz+ (wal-pressure-ticket-disk-references ticket)))
+  cost)
 
 (defun wal-pressure-ticket-from-maps (pages contributors resets bytes records)
   (make-wal-pressure-ticket
@@ -100,12 +117,11 @@ They do not bound the transient allocation of an individual transaction.")
   "Count queued tickets and live domain resources, plus an optional incoming ticket.
 Projection includes the expected owner and file resources for a new spool."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (let ((cost (loop for key in *wal-publication-pressure-keys* append (list key 0))))
+  (let ((cost (loop for key in *wal-publication-pressure-keys* nconc (list key 0))))
     (loop for owner = *wal-pending-page-publication* then (wal-page-publication-next owner)
           while owner do
-            (wal-add-pressure-footprint
-             cost (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner))))
-    (when incoming (wal-add-pressure-footprint cost (wal-pressure-ticket-footprint incoming)))
+            (setf cost (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner) cost)))
+    (when incoming (setf cost (wal-pressure-ticket-footprint incoming cost)))
     (when *wal-temp-cleanup-domain*
       (wal-add-pressure-footprint
        cost (query-temp-cleanup-domain-resource-counts (wal-temp-cleanup-domain-under-lock))))
@@ -126,15 +142,14 @@ Projection includes the expected owner and file resources for a new spool."
 Return the revised ticket and whether this publication must complete synchronously
 before asynchronous acceptance."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
-  (let ((ticket (wal-project-publication-pressure keys resets)))
-    (when (and *wal-pending-page-publication*
-               (wal-publication-pressure-exceeded-p
-                (wal-publication-pressure-footprint ticket t)))
-      (wal-settle-page-publications-under-lock)
-      (setf ticket (wal-project-publication-pressure keys resets)))
-    (values ticket
-            (not (null (wal-publication-pressure-exceeded-p
-                        (wal-publication-pressure-footprint ticket t)))))))
+  (flet ((project ()
+           (let ((ticket (wal-project-publication-pressure keys resets)))
+             (values ticket (wal-publication-pressure-exceeded-p
+                             (wal-publication-pressure-footprint ticket t))))))
+    (multiple-value-bind (ticket exceeded-p) (project)
+      (if (and exceeded-p *wal-pending-page-publication*)
+          (progn (wal-settle-page-publications-under-lock) (project))
+          (values ticket exceeded-p)))))
 
 (defun wal-publication-pressure-requires-flush-p (owner projection forced-p)
   "Recheck the prepared owner's actual cost before publication.
@@ -144,10 +159,13 @@ a limit is exceeded, or preflight already required it."
   (unless (and (eq :stack (wal-page-publication-state owner))
                (wal-page-publication-prepared-p owner))
     (wal-invalid-input "pressure recheck requires an unpublished prepared owner"))
-  (let* ((actual (wal-pressure-ticket-footprint (wal-page-publication-pressure-ticket owner)))
-         (projected (wal-pressure-ticket-footprint projection)))
+  (let ((actual (wal-page-publication-pressure-ticket owner)))
+    (unless (and (wal-pressure-ticket-p actual) (wal-pressure-ticket-p projection))
+      (wal-invalid-input "missing WAL publication pressure ticket"))
     (or forced-p
-        (loop for (key value) on actual by #'cddr thereis (> value (getf projected key 0)))
-        (not (null (wal-publication-pressure-exceeded-p
-                    (wal-publication-pressure-footprint
-                     (wal-page-publication-pressure-ticket owner))))))))
+        ;; Matching tickets still require the live cleanup-domain check.
+        (and (not (equalp actual projection))
+             (let ((projected (wal-pressure-ticket-footprint projection)))
+               (loop for (key value) on (wal-pressure-ticket-footprint actual) by #'cddr
+                       thereis (> value (getf projected key 0)))))
+        (wal-publication-pressure-exceeded-p (wal-publication-pressure-footprint actual)))))

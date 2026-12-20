@@ -499,6 +499,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Serial CPU by statement](BENCHMARKING-diagnostics.md#p01-serial-cpu-by-statement)
   put 22 ms of the 39–40 ms excess in COMMIT on both CPUs. WAL admission
   was the largest measured WAL substage across all three wire modes.
+  [Queued WAL admission](BENCHMARKING-diagnostics.md#p01-queued-wal-admission)
+  reduced asynchronous allocation 9.72% with no clear CPU improvement.
+  Asynchronous batch CPU still measured 3.202× C. Fresh snapshots
+  settle predecessors even with the writer paused. Investigate the
+  visibility and durability requirements before changing this boundary.
   The [wire-mode recovery run](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery)
   passed 30/30 crash checks and 12/12 control CPU pairs. Batch passed
   3/6 at 3× CPU, pipeline 5/6 and serial 6/6. Preserve both the

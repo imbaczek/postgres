@@ -53,6 +53,26 @@
 (rove:deftest wal-pressure-all-components-are-independent
     (unit-check-property 'each-wal-pressure-component-independently-limits-admission))
 
+(rove:deftest wal-pressure-checks-complete-and-reordered-vectors
+    (let ((limits (copy-list *wal-publication-pressure-limits*)))
+      (rove:ok (not (wal-publication-pressure-exceeded-p limits limits)))
+      (let ((reordered (append (cddr limits) (subseq limits 0 2))))
+        (rove:ok (not (wal-publication-pressure-exceeded-p limits reordered)))
+        (rove:ok (wal-publication-pressure-exceeded-p (list :owners (1+ (getf limits :owners))) reordered)))
+      (dolist (key *wal-publication-pressure-keys*)
+        (let ((cost (copy-list limits)))
+          (incf (getf cost key))
+          (rove:ok (wal-publication-pressure-exceeded-p cost limits))
+          (rove:ok (wal-publication-pressure-exceeded-p (append (cddr cost) (subseq cost 0 2)) limits))))
+      ;; A high first charge cannot mask an invalid final charge or extra key.
+      (let ((cost (copy-list limits)))
+        (incf (getf cost :owners))
+        (rove:ok (handler-case (progn (wal-publication-pressure-exceeded-p (append cost '(:owners 0)) limits) nil)
+                   (wal-input-validation-error () t)))
+        (setf (getf cost :temporary-bytes) -1)
+        (rove:ok (handler-case (progn (wal-publication-pressure-exceeded-p cost limits) nil)
+                   (wal-input-validation-error () t))))))
+
 (defun wal-pressure-test-limits (key limit)
   (let ((limits (copy-list *wal-publication-pressure-limits*)))
     (setf (getf limits key) limit)
