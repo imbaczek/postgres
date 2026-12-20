@@ -1618,6 +1618,71 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Checking resident hash buckets before heap decoding
+
+The [preceding run](#borrowing-rows-for-column-equality) left four
+UUID hash joins at 3.30–3.41× C CPU. In profiles of burst and pairs,
+fixed-row decoding accounted for 21–22% of samples and byte hashing
+for 8–10%. Both queries scan 4,992 rows against a smaller build.
+Most probe keys have no matching bucket entry.
+
+After visibility checks, a canonical fixed row can supply a signed
+integer or the 16 UUID octets directly to the resident hash lookup.
+The byte hash reads a bounded span of the heap page with the same
+mixing as an owned UUID. No page pointer escapes. A miss skips the
+rest of the row. A hit transfers the bucket cursor to the join, which
+still checks equality and residual predicates as in PostgreSQL's
+[ExecScanHashBucket](../backend/executor/nodeHash.c).
+
+Only a completed in-memory build publishes a table to the scan.
+Preserved probes and instrumented plans keep ordinary row processing.
+NULL bitmaps and older tuple layouts still use general deformation.
+The collision test forces the same hash on heap and decoded keys,
+and forced spill checks that the scan never sees a partial table.
+
+Against `6c21f20d975`, alternate the two servers for eight batches of
+64 checked queries per case. The four UUID misses won 32/32 CPU
+comparisons. The other four resident builds won 32/32 as well.
+Allocation changed by less than 0.1% on median in both groups.
+
+| Input | CPU | Elapsed | GC CPU before / after |
+|---|---:|---:|---:|
+| UUID pairs, prefix, burst and churn | −25.5% | −22.1% | 30.8 / 26.6 ms |
+| Integer prefix, bigint burst, hot int4 and UUID | −18.9% | −15.6% | 17.0 / 16.2 ms |
+| Twelve loop and merge controls | +2.9% | +3.3% | 72.4 / 72.3 ms |
+
+Controls won 30/96 CPU comparisons. The largest loss was the ordered
+UUID merge at +6.5%. None of the twelve controls uses a hash build.
+
+The full comparison kept all 72 queries and plans unchanged. Against
+C in both engine orders, the four UUID misses went from 0 to 24 of
+24 passing CPU pairs. All eight resident hash medians passed. Only
+one bigint burst pair exceeded 3×. The other 64 cases held at 56
+passing medians and 333/384 passing pairs. The ordered UUID merge
+used 3.2% less CPU in this run and passed 6/6.
+
+| UUID case | CPU median before / after | Lisp CPU ms/query before / after |
+|---|---:|---:|
+| Pairs | 3.55× / 2.55× | 1.170 / 0.832 |
+| Burst | 3.35× / 2.44× | 1.176 / 0.865 |
+| Prefix | 3.23× / 2.52× | 1.154 / 0.839 |
+| Churn | 3.78× / 2.56× | 1.128 / 0.771 |
+
+Across all cases, 3× CPU medians rose from 59 to 64 and passing pairs
+from 353 to 380 of 432. The 2× CPU count fell from 127 to 107 pairs.
+Resident builds gained one while the remaining cases lost 21. All
+432 RSS growth pairs passed 2×. Candidate absolute peaks for C / Lisp
+were 28.89 / 170.44 MiB and maximum growth was 14.97 / 14.79 MiB.
+
+The frozen P05 join subset passed all 15 CPU medians, 44/45 CPU pairs
+at 3× and all 45 RSS growth pairs at 2×. One int4 projection measured
+3.09×. All nine million-row spill cases passed 27/27 at 2× for both
+CPU and growth, with absolute peaks of 109.25 / 231.68 MiB and growth
+of 94.88 / 75.88 MiB. The strict build, C differential joins, portal
+lifecycle, 13 diagnostics, 2,519 Rove groups including cl-spec and
+1,177 legacy checks passed. The archive is
+`../pg-ha-artifacts/pg-hash-probe.0aWev8`. Suite v1 remains unchanged.
+
 ### Borrowing rows for column equality
 
 After [UTF-8 reuse](#reusing-utf-8-across-indexed-join-probes), a

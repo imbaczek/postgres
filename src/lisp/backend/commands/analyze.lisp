@@ -196,17 +196,22 @@ statuses can be reused across pages, and the cache lasts for this scan."
   (and (vectorp value)
        (typep value '(vector (unsigned-byte 8)))))
 
-(defun analyze-byte-vector-content-hash (value)
-  "Return a bounded content hash; bucket equality still checks every octet."
+(defun analyze-byte-vector-content-hash (value &optional (start 0) (end (length value)))
+  "Hash the selected octets identically in an owned value or a heap page.
+Bucket equality still checks every octet."
   (declare (type (vector (unsigned-byte 8)) value)
+           (type fixnum start end)
            (optimize (speed 3)))
-  (loop with hash of-type (unsigned-byte 32) = #x811C9DC5
-        for byte of-type (unsigned-byte 8) across value
-        do (setf hash
-                 (logand #xFFFFFFFF
-                         (* (logxor hash byte) #x01000193)))
-        finally (return (logand #xFFFFFFFF
-                                (logxor hash (length value))))))
+  (flet ((hash-span (bytes)
+           (loop with hash of-type (unsigned-byte 32) = #x811C9DC5
+                 for i fixnum from start below end
+                 do (setf hash (logand #xFFFFFFFF (* (logxor hash (aref bytes i)) #x01000193)))
+                 finally (return (logand #xFFFFFFFF (logxor hash (- end start)))))))
+    (declare (inline hash-span))
+    ;; Specialize page and UUID reads while retaining displaced vectors.
+    (if (typep value '(simple-array (unsigned-byte 8) (*)))
+        (hash-span (the (simple-array (unsigned-byte 8) (*)) value))
+        (hash-span value))))
 
 (defun analyze-statistics-value-equal-p (left right)
   ;; PostgreSQL's analyze.c:compute_distinct_stats calls the column's equality

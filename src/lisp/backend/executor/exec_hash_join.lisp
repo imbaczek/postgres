@@ -17,6 +17,9 @@ use strings. Equal values within each family therefore share an SXHASH."
         ((and (member left '(:text :varchar))
               (member right '(:text :varchar))) :text)))
 
+(defun combine-join-hash (hash value-hash)
+  (logand #x3fffffff (logxor (* hash 33) value-hash)))
+
 (defun hash-join-row-hash (row slots types)
   "Hash the indexed components without allocating an intermediate key."
   (let ((hash 0))
@@ -28,7 +31,7 @@ use strings. Equal values within each family therefore share an SXHASH."
                                  ((:numeric :float4 :float8 :interval :inet :uuid)
                                   (analyze-statistics-value-hash value))
                                  (otherwise (sxhash value)))))
-               (setf hash (logand #x3fffffff (logxor (* hash 33) value-hash)))))
+               (setf hash (combine-join-hash hash value-hash))))
     hash))
 
 (declaim (inline hash-join-key-equal-p))
@@ -650,12 +653,24 @@ Reconstruct both at the boundary where normal join processing needs them."
                     (compact-hash-chain table (aref (compact-hash-build-hashes table) cursor) cursor))))
       (values (car cursor) (cdr cursor))))
 
+(defstruct hash-probe-key
+  "Shared by the probe scan and its parent. A resident build can reject
+misses before the scan decodes a row. A hit transfers its bucket cursor
+to the parent for the normal equality and residual checks."
+  slot scratch table chain)
+
 (defun hash-probe-candidates (table row slots types probe-key)
-  "Detach the scan's scratch UUID before a candidate can expose it to
-the join qualification or result. Only non-preserved probes use scratch."
-  (let ((chain (hash-join-chain table (hash-join-row-hash row slots types))))
-    (when (and chain probe-key) (setf (cdr probe-key) nil))
+  "Consume a page lookup once, or hash a normally decoded row. Detach
+the scan's scratch UUID before a possible match can expose it."
+  (let ((chain (or (and probe-key (shiftf (hash-probe-key-chain probe-key) nil))
+                   (hash-join-chain table (hash-join-row-hash row slots types)))))
+    (when (and chain probe-key) (setf (hash-probe-key-scratch probe-key) nil))
     chain))
+
+(defun publish-hash-build (probe-key buckets stats charged)
+  "Only a completed, in-memory build can reject probes at the heap."
+  (when probe-key (setf (hash-probe-key-table probe-key) buckets))
+  (when (and stats (plusp charged)) (incf (hash-join-stats-build-blocks stats))))
 
 (defun make-hash-join-iterator (probe build probe-slots build-slots types
                                 &key probe-key output-row residual preserve-probe-width preserve-build-width build-left-p stats estimated-build-bytes estimated-build-rows
@@ -705,7 +720,7 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
                (setf active-probe nil phase :load-batch build-limit replay-limit))
              (build-table ()
                (setf phase (feed-hash-join-build build build-slots types #'add-row #'spill-inputs preserve-build-width))
-               (when (and stats (eq phase :probe) (plusp charged)) (incf (hash-join-stats-build-blocks stats))))
+               (when (eq phase :probe) (publish-hash-build probe-key buckets stats charged)))
              (load-batch ()
                (unless buckets (setf buckets (make-hash-table :test #'eql)))
                (clrhash buckets)
@@ -771,6 +786,7 @@ Only immediate consumers may supply OUTPUT-ROW, valid until the next pull or clo
                             (null-probe (setf phase :unmatched-build))
                             (t (finish-block))))))))
              (close-join ()
+               (when probe-key (setf (hash-probe-key-table probe-key) nil (hash-probe-key-chain probe-key) nil))
                (setf phase :done output-row nil buckets nil chain nil unmatched-build nil
                      probe-row nil probe-origins nil probe-presence nil)
                (unwind-protect (close-hash-join-resources probe build replay)

@@ -1231,6 +1231,28 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                (member (pg-column-type (aref columns slot)) '(:text :varchar :uuid)))
       cutoff)))
 
+(defun make-heap-hash-rejector (columns layout probe)
+  "Check one visible fixed key before decoding the payload. Only absent
+buckets reject rows. Every candidate still goes through ordinary join
+qualification. A spilled build never publishes a table."
+  (when (and layout probe)
+    (let* ((slot (hash-probe-key-slot probe))
+           (attribute (aref (cdr layout) slot))
+           (offset (car attribute))
+           (uuid-p (eq (pg-column-type (aref columns slot)) :uuid)))
+      (when (or uuid-p (scan-integer-column-p columns slot))
+        (lambda (page start limit infomask)
+          (let ((table (hash-probe-key-table probe)))
+            (when (and table (canonical-fixed-heap-row-p page start limit infomask layout))
+              (let* ((at (+ start offset))
+                     (value-hash (if uuid-p
+                                     (analyze-byte-vector-content-hash page at (+ at +sql-uuid-size+))
+                                     (sxhash (funcall (cdr attribute) page at))))
+                     (chain (hash-join-chain table (combine-join-hash 0 value-hash))))
+                (setf (hash-probe-key-chain probe) chain)
+                ;; Fall through on hits to reuse the normal scan vector.
+                (values nil (null chain))))))))))
+
 (defun make-scan-fixed-layout (columns scratch cutoff &optional probe-key)
   "Install a UUID reader only on this scan's private layout."
   (let ((layout (make-fixed-heap-row-layout columns)))
@@ -1246,11 +1268,11 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
     ;; Keep this independent of the destination row and any missing value
     ;; supplied by deformation of an older tuple.
     (when (and layout probe-key)
-      (let ((slot (car probe-key)))
+      (let ((slot (hash-probe-key-slot probe-key)))
         (when (eq (pg-column-type (aref columns slot)) :uuid)
           (setf (cdr (aref (cdr layout) slot))
                 (lambda (page offset)
-                  (setf (cdr probe-key) (sql-uuid-from-octets page offset (cdr probe-key))))))))
+                  (setf (hash-probe-key-scratch probe-key) (sql-uuid-from-octets page offset (hash-probe-key-scratch probe-key))))))))
     layout))
 
 (defstruct count-join-probe
@@ -1346,8 +1368,9 @@ requires the physical column count to equal the number of decoded slots."
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
                                                          :text-sample text-sample)))
          (page-predicate
-           (or rejector (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
-                                                         pattern-slot span-compare (cdr scratch))))
+           (or rejector (and (not placement) (make-heap-hash-rejector columns fixed-layout probe-key))
+               (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
+                                                pattern-slot span-compare (cdr scratch))))
          (integer-rejector (prepare-scan-rejector columns values-mode fixed-layout page-predicate scratch))
          (key-projection
            (or (when (and page-predicate (eq values-mode :inline))
@@ -2834,8 +2857,10 @@ finishes its bucket before the next pull. Only a non-preserved probe can borrow 
                (rotatef probe-node build-node)
                (rotatef probe-slots build-slots)
                (rotatef probe-width build-width))
-             (when (and (null probe-width) (not key-only-p) (= 1 (length types)) (eq (aref types 0) :uuid))
-               (setf probe-key (cons (aref probe-slots 0) nil)))
+             (when (and (null probe-width) (not key-only-p) (eq (first probe-node) :seq-scan)
+                        (not *query-plan-instrumentation-p*) (= 1 (length types))
+                        (member (aref types 0) '(:uuid :int2 :int4 :int8)))
+               (setf probe-key (make-hash-probe-key :slot (aref probe-slots 0))))
              (setf probe (make-hash-join-input probe-node relations (and key-only-p (aref probe-slots 0)) probe-key)
                    build (make-hash-join-input build-node relations (and key-only-p (aref build-slots 0))))
              (setf iterator

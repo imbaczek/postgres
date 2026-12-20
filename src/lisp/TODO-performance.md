@@ -1470,6 +1470,14 @@ reproduce and compare results.
     smallint cycles, parameterized index, and variable-length, distinct
     and churn varchar. Check variable-width scratch allocation and
     random page costs independently.
+    [Checking resident hash buckets before heap decoding](BENCHMARKING-probes.md#checking-resident-hash-buckets-before-heap-decoding)
+    closed all four UUID hash gaps (24/24 CPU pairs) and raised the
+    supplemental run from 59 to 64 of 72 passing CPU medians. The
+    eight remaining misses all used nested loops. Start with smallint
+    cycles (3.76×), distinct varchar (3.60×), churn (3.54×) and late
+    UUID (3.27×). Keep bigint stride, bigint triples, UUID cycles and
+    wide varchar (3.01–3.10×) in the same comparison. Preserve the
+    resident and spill results.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

@@ -1375,6 +1375,88 @@
                                  (plan-node-metadata-actual-row-count (gethash part metadata)))))))))
         (setf (symbol-function 'make-sequential-select-scan-iterator) original))))
 
+(cl-spec:defproperty heap-hash-probe-agrees-with-row
+    ((n (range integer -32768 32767)) (offset (range integer 0 15))
+                                      (type (member :int2 :int4 :int8 :uuid)))
+  (:about make-heap-hash-rejector)
+  (:trials (:normal 128))
+  (let* ((columns (vector (make-pg-column :attnum 1 :type :int2)
+                          (make-pg-column :attnum 2 :type type)
+                          (make-pg-column :attnum 3 :type :int4)))
+         (probe (make-hash-probe-key :slot 1))
+         (layout (make-scan-fixed-layout columns nil nil probe))
+         (reject (make-heap-hash-rejector columns layout probe))
+         (uuid (make-array 16 :element-type '(unsigned-byte 8)))
+         (key (case type
+                (:uuid
+                 (dotimes (i 16) (setf (aref uuid i) (logand 255 (+ n i))))
+                 (sql-uuid-from-octets uuid))
+                (:int8 (ash n 48))
+                (otherwise n)))
+         (row (vector 42 key 128))
+         (tuple (form-heap-tuple row columns +frozen-xid+ 0 0 0 0))
+         (end (+ offset (length tuple)))
+         (page (make-array (+ end 7) :element-type '(unsigned-byte 8) :initial-element 255))
+         (types (vector (if (eq type :uuid) :uuid :int8)))
+         (hash (hash-join-row-hash row #(1) types))
+         (table (make-hash-table :test #'eql))
+         (chain (list (make-hash-join-row :values row))))
+    (replace page tuple :start1 offset)
+    (flet ((skip-p (mask) (nth-value 1 (funcall reject page offset end mask))))
+      (and (not (skip-p 0))
+           (progn (publish-hash-build probe table nil 0) (skip-p 0))
+           (not (skip-p +heap-hasnull+))
+           (progn (setf (gethash hash table) chain) (not (skip-p 0)))
+           (eq chain (hash-probe-key-chain probe))
+           (eq chain (hash-probe-candidates table row #(1) types probe))
+           (null (hash-probe-key-chain probe))
+           (progn (clrhash table) (skip-p 0))))))
+
+(rove:deftest heap-hash-rejects-only-definite-misses
+    (unit-check-property 'heap-hash-probe-agrees-with-row)
+  (let* ((probe (make-hash-probe-key :slot 0))
+         (rows (list #(1) #(2)))
+         (build (list #(2)))
+         (join (make-hash-join-iterator
+                (make-sql-iterator
+                 (lambda ()
+                   (when rows
+                     ;; Force a collision. A bucket hit must still recheck equality.
+                     (setf (hash-probe-key-chain probe)
+                           (hash-join-chain (hash-probe-key-table probe)
+                                            (hash-join-row-hash #(2) #(0) #(:int4))))
+                     (values (pop rows) t))))
+                (make-sql-iterator (lambda () (when build (values (pop build) t))))
+                #(0) #(0) #(:int4) :probe-key probe)))
+    (unwind-protect
+         (progn
+           (rove:ok (equalp (sql-iterator-next join) #(2 2)))
+           (rove:ok (hash-probe-key-table probe))
+           (rove:ok (not (nth-value 1 (sql-iterator-next join)))))
+      (close-sql-iterator join))
+    (rove:ok (null (hash-probe-key-table probe)))))
+
+(rove:deftest spilled-hash-build-does-not-filter-the-probe-scan
+    (let ((*query-temp-directory* (uiop:temporary-directory))
+          (probe (make-hash-probe-key :slot 0))
+          (stats (make-hash-join-stats))
+          (seen nil))
+      (with-query-temp-files ()
+                             (flet ((input (probing)
+                                      (let ((n 0))
+                                        (make-sql-iterator
+                                         (lambda ()
+                                           (when probing (assert (null (hash-probe-key-table probe))))
+                                           (when (< n 40) (values (vector (incf n)) t)))))))
+                               (let ((join (make-hash-join-iterator (input t) (input nil) #(0) #(0) #(:int4)
+                                                                    :probe-key probe :memory-limit 512 :stats stats)))
+                                 (unwind-protect
+                                      (map-sql-iterator join (lambda (row) (push (copy-seq row) seen)))
+                                   (close-sql-iterator join)))))
+      (rove:ok (plusp (hash-join-stats-spill-batches stats)))
+      (rove:ok (equalp (sort seen #'< :key (lambda (row) (aref row 0)))
+                       (loop for i from 1 to 40 collect (vector i i))))))
+
 (rove:deftest hash-join-reuses-only-explicit-output-rows
     (flet ((input (&rest rows)
              ;; A heap scan can overwrite its slot on every pull, including EOF.

@@ -377,11 +377,12 @@ def verify_hash_rescans(server, connection):
 
 def verify_hash_collisions_and_limit(server, connection, query):
     before = spill_files(server)
+    # Both decoded rows and visible heap keys must enter the same bucket.
     server.control(
-        "(let ((original (symbol-function 'pg::hash-join-row-hash))) "
+        "(let ((original (symbol-function 'pg::combine-join-hash))) "
         "  (setf (symbol-value 'pg::*hash-join-test-original-function*) original "
-        "        (symbol-function 'pg::hash-join-row-hash) "
-        "        (lambda (&rest args) (when (apply original args) 0))))"
+        "        (symbol-function 'pg::combine-join-hash) "
+        "        (lambda (hash value) (declare (ignore hash value)) 0)))"
     )
     try:
         for work_mem in ("4MB", "64kB"):
@@ -400,7 +401,7 @@ def verify_hash_collisions_and_limit(server, connection, query):
         assert spill_files(server) == before
     finally:
         server.control(
-            "(progn (setf (symbol-function 'pg::hash-join-row-hash) pg::*hash-join-test-original-function*) "
+            "(progn (setf (symbol-function 'pg::combine-join-hash) pg::*hash-join-test-original-function*) "
             "       (makunbound 'pg::*hash-join-test-original-function*))"
         )
         connection.query("RESET work_mem")
