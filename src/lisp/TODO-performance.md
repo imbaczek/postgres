@@ -503,9 +503,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced asynchronous allocation 9.72% with no clear CPU improvement.
   [Queued commit validation](BENCHMARKING-diagnostics.md#p01-queued-commit-validation)
   now scales linearly. Asynchronous batch CPU still measured 3.30× C.
-  Deferring snapshot settlement raised allocation 169%. Before revisiting
-  that boundary, investigate repeated FIFO walks and bounded WAL event
-  reuse across record sizes while preserving page contributor identity.
+  Deferring snapshot settlement raised allocation 169%. With
+  [bounded queues](BENCHMARKING-diagnostics.md#p01-bounded-asynchronous-snapshot-experiment)
+  the warmed event pool had no misses in the second untimed batch at
+  the eight-owner threshold. Investigate recycling superseded
+  page versions for owned reads and reusing small retired map pairs before
+  revisiting settlement. Preserve contributor identity and borrowed pages.
   The [wire-mode recovery run](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery)
   passed 30/30 crash checks and 12/12 control CPU pairs. Batch passed
   3/6 at 3× CPU, pipeline 5/6 and serial 6/6. Preserve both the

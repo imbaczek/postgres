@@ -109,6 +109,48 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 bounded asynchronous snapshot experiment
+
+At `58c221ec557`, a disposable server deferred snapshot-triggered
+settlement below 2, 4 or 8 eligible asynchronous owners. Writer and
+pressure drains remained active.
+The control restored the original settlement functions. Each series
+used eight balanced four-way blocks per wire mode on CPU 9 with the
+same 192 transactions and all 2,048 rows checked. Every timing includes
+a final control round trip to drain and verify an empty FIFO. Compare
+only within each series. Percentages are paired medians against that
+series' control. Suite v1 and production behavior are unchanged.
+
+| Settlement threshold | Paired CPU | CPU wins | Paired allocation | CPU with both reuse changes | Wins | Allocation with both |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | −4.39% | 20/24 | +43.21% | −6.17% | 22/24 | +6.56% |
+| 4 | −5.80% | 22/24 | +67.17% | −7.58% | 24/24 | +8.79% |
+| 8 | −7.88% | 22/24 | +78.96% | −8.84% | 23/24 | +11.58% |
+
+Two untimed batches at eight owners each visited 24,098 FIFO entries
+during validation, up from 960. The exact-size WAL event pool missed
+223,036 bytes on the first batch and zero on the second. In a separate
+allocation profile, VECTOR-SUBSEQ appeared in 104/337 samples at eight
+owners, including 103 from BUF-READ or WAL-BUFFER-READ. The control
+had 6/143. A wider event pool would leave those page copies in place.
+
+The combined experiment kept all home writes, skipped clean cache
+admission for non-tail owners and let shared-page copies draw from
+the primary retired-page pool before local scratch. At eight owners,
+batch, pipeline and serial CPU fell 6.06%, 8.84% and 9.38%. Total GC
+CPU across those 24 pairs changed from 11.23 to 11.82 ms. In separate
+eight-owner comparisons, allocation rose 79.26% with primary pool reads
+alone and 88.89% with only non-tail cache admission suppressed. Among
+these variants, only combining the two changes reduced the allocation penalty.
+
+Local archive `pg-depth.nAimqh` contains four separate series. The
+prototypes lack a writer authority check and a gate specific to ordinary
+Read Committed snapshots. Skipping all non-tail admissions can also leave
+useful pages uncached on disjoint writes. Keep settlement unchanged while testing
+reuse restricted to superseded page versions. PostgreSQL separates
+[snapshot capture](../backend/storage/ipc/procarray.c) from
+[asynchronous commit notification](../backend/access/transam/xact.c).
+
 ## P01 queued commit validation
 
 At `f5e6e4facf6`, a disposable server deferred fresh snapshot settlement
