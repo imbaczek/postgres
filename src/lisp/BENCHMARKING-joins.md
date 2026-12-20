@@ -3615,6 +3615,41 @@ The peak difference cannot be attributed to sorting. Scripts, plans
 and raw results are in `../pg-ha-artifacts/pg-projected-sort.k9IPmK`.
 These diagnostics leave Suite v1 unchanged.
 
+## Bounded backward window history
+
+For sorted stages with only fixed backward column references, keep
+one ring of preceding values per call. Following PostgreSQL's
+[leadlag_common](../backend/utils/adt/windowfuncs.c), evaluate the
+default only when the target is missing. IGNORE NULLS advances the
+ring only on non-NULL input. All rings share a work memory budget.
+The current partition key is separate. Dynamic offsets, unbounded
+values and forward lookups still use replay.
+
+On CPU 9, alternate the previous dispatcher from `4ee5ecf36eb` and
+the new one in eight paired blocks per case. Each arm checked ten
+1,000-row results against C. The last two columns give median CPU
+ratios from three fresh server pairs per revision with warm caches.
+
+| 64 kB case | Paired CPU | Allocation | Wall | Before vs C | After vs C |
+|---|---:|---:|---:|---:|---:|
+| Bigint lag | −34.93% | −39.43% | −7.18% | 3.02× | 2.22× |
+| Varchar(127) lag | −41.15% | −44.78% | −18.39% | 3.65× | 2.36× |
+
+CPU improved in 15/16 affected pairs and allocation in 16/16. At
+4 MB both improved in 16/16, with CPU down 39% and 45%. At 4,000
+rows bigint saved 28% CPU and 42% allocation. The four unchanged
+64 kB controls varied from −15.93% to −0.37% CPU with allocation
+within 0.02%. Timing differences on those controls suggest noise.
+
+Across all six 64 kB cases, the fresh comparison passed 14/18 CPU
+pairs at 3× against 10/18 on the parent. Nullable lead missed all
+three (3.21× median) and varchar missed once (3.32×). No measured
+query recorded GC CPU. RSS growth passed 18/18 at 2× on both builds.
+Absolute Lisp/C peaks were 161,292/20,336 KiB before and
+161,168/20,192 KiB after. Scripts, raw results and six additional
+wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
+These supplemental checks leave Suite v1 unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

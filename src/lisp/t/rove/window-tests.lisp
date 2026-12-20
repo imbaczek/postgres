@@ -534,6 +534,60 @@
                   FROM generate_series(1,192) AS s(i)
                 WINDOW w AS (ORDER BY i) ORDER BY i DESC LIMIT 1")))))
 
+(cl-spec:defproperty backward-window-history-matches-prefix
+    ((distance (range integer 1 7)) (gap (range integer 2 6)))
+  (:about make-window-history-iterator)
+  (:trials (:normal 24))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-work-memory-bytes* 65536)
+         (index 60)
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (plusp index)
+                     (let ((i (decf index)))
+                       (values (vector (floor i 15) i (if (zerop (mod i gap)) i +null+)) t))))))
+         (functions `((:kind :lag :slot 3 :input ((:col 3 :type :int4) (:const ,distance :type :int4)
+                                                                       (:const -1 :type :int4)))
+                      (:kind :lead :slot 4 :null-treatment :ignore
+                       :input ((:col 3 :type :int4) (:const ,(- distance) :type :int4)
+                                                    (:const -1 :type :int4)))))
+         (stage (list :partition '((:col 1 :type :int4)) :order '(((:col 2 :type :int4)))
+                      :sort-required t :width 5 :frame '(:range :current) :functions functions))
+         (reader (make-window-history-iterator input stage functions)))
+    (unwind-protect
+         (and reader
+              (loop with prior = nil
+                    for i below 60
+                    for row = (sql-iterator-next reader)
+                    when (zerop (mod i 15)) do (setf prior nil)
+                      always (and row (= (aref row 1) i)
+                                  (eql (aref row 3) (or (nth (1- distance) prior) -1))
+                                  (eql (aref row 4) (or (nth (1- distance) (remove +null+ prior)) -1))
+                                  (push (aref row 2) prior)))
+              (not (nth-value 1 (sql-iterator-next reader))))
+      (close-sql-iterator (or reader input)))))
+
+(rove:deftest backward-window-history-check
+    (unit-check-property 'backward-window-history-matches-prefix)
+  (dolist (function '((:kind :lag :input ((:col 1 :type :varchar)))
+                      (:kind :lead :input ((:col 1 :type :int4)))
+                      (:kind :lag :input ((:col 1 :type :int4) (:col 2 :type :int4)))))
+    (rove:ok (null (bind-window-history function 65536))))
+  (let* ((function '(:kind :lag :slot 1 :input ((:col 1 :type :varchar :typmod 131))
+                     :null-treatment :ignore))
+         (project (bind-window-history function 65536))
+         (value (copy-seq "before"))
+         (row (vector +null+ nil)))
+    (rove:ok (null (bind-window-history function 100)))
+    (funcall project (vector value nil) t)
+    (setf (char value 0) #\X)
+    (funcall project row nil)
+    (rove:ok (equal "before" (aref row 1)))
+    (setf (char (aref row 1) 0) #\Y)
+    (funcall project row nil)
+    (rove:ok (equal "before" (aref row 1)))))
+
 (rove:deftest relative-windows-pull-only-through-target
     (dolist (case '((:lead 2 7) (:lag 1 -1)))
       (destructuring-bind (kind expected-pulls expected-value) case

@@ -482,23 +482,26 @@ Bind each descriptor once and evaluate its arguments only on demand."
          (when close-values (funcall close-values)))
     (when store (close-query-replay-store store))))
 
+(defun fixed-window-lookback (function)
+  "Return a constant signed distance, positive for backward searches."
+  (let ((kind (getf function :kind)))
+    (when (member kind '(:lag :lead))
+      (let* ((offset (second (getf function :input)))
+             (distance (cond ((null offset) 1)
+                             ((eq (first offset) :const) (second offset)))))
+        (when (integerp distance)
+          (if (eq kind :lag) distance (- distance)))))))
+
 (defun window-relative-lookback (functions)
   "Return the maximum history needed by fixed LAG and LEAD calls.
 Skipping nulls can extend a backward search to the partition head.
 Forward searches may read arbitrarily far ahead, but the next search
 starts from the next output row. Nullness cache indexes stay absolute."
   (loop for function in functions
-        for kind = (getf function :kind)
-        unless (member kind '(:lag :lead)) return nil
-          maximize
-          (let* ((offset (second (getf function :input)))
-                 (distance (cond ((null offset) 1)
-                                 ((eq (first offset) :const) (second offset)))))
-            (unless (integerp distance) (return nil))
-            (let ((back (if (eq kind :lag) distance (- distance))))
-              (when (and (plusp back) (eq (getf function :null-treatment) :ignore))
-                (return nil))
-              (max 0 back)))))
+        for back = (fixed-window-lookback function)
+        unless (and back (not (and (plusp back) (eq (getf function :null-treatment) :ignore))))
+          return nil
+        maximize (max 0 back)))
 
 (defun make-window-buffered-frame-iterator (source stage aggregates)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
@@ -946,6 +949,77 @@ The receiver borrows the result and never needs the source environment."
              (values output t)))
          (lambda () (close-sql-iterator input)))))))
 
+(defun window-history-value-bytes (column)
+  "Bound a saved column including its vector slot and any detached value.
+The generic spill estimate needs an actual value. Here the decision
+must precede the first pull, so use the declared character limit."
+  (case (expr-type column)
+    ((:bool :int2 :int4) 8)
+    ((:int8 :float4 :float8 :uuid) 64)
+    (:varchar
+     (let ((limit (sql-varchar-typmod-length (or (expr-typmod column) -1))))
+       (when limit (+ 40 (* 4 limit)))))))
+
+(defun bind-window-history (function budget)
+  "For a backward reference to a bare column, save just the preceding
+values that can still be requested. Skipping NULLs advances the ring
+only on non-NULL input. An ignored NULL can expose the same result
+again, so detach that output before handing it to the caller."
+  (let ((back (fixed-window-lookback function)))
+    (unless (and back (< 0 back array-dimension-limit)) (return-from bind-window-history nil))
+    (let* ((inputs (getf function :input))
+           (column (first inputs))
+           (bytes (and (eq (first column) :col) (window-history-value-bytes column)))
+           (charge (when bytes (+ 128 (* bytes back)))))
+      (when (and charge (<= charge budget))
+        (let ((history nil) (count 0) (next 0)
+                            (skip (eq (getf function :null-treatment) :ignore))
+                            (fallback (bind-window-value-argument (third inputs)))
+                            (source (1- (second column))) (target (getf function :slot)))
+          (values
+           (lambda (row reset)
+             (unless history (setf history (make-array back)))
+             (when reset (setf count 0 next 0))
+             (let* ((value (aref row source))
+                    (keep (not (and skip (eq value +null+))))
+                    (result (cond ((= count back)
+                                   (if keep (svref history next)
+                                       (copy-query-sort-value (svref history next))))
+                                  (fallback (funcall fallback row nil *query-row-presence*))
+                                  (t +null+))))
+               (when keep
+                 (setf (svref history next) (copy-query-sort-value value))
+                 (when (< count back) (incf count))
+                 (when (= (incf next) back) (setf next 0)))
+               (setf (aref row target) result)))
+           charge))))))
+
+(defun make-window-history-iterator (input stage functions)
+  "Use bounded column histories when the stage sort already consumes
+the source. Unsorted sources retain their normal peer lookahead and
+error timing. Range offsets require separate frame validation."
+  (when (and (not *datum-origin-capture*) (getf stage :sort-required)
+             (not (eq (first (getf stage :frame)) :range-offset)))
+    (let ((budget (effective-query-work-memory-bytes))
+          (key-count (length (getf stage :partition)))
+          (partition nil)
+          (projectors nil))
+      (dolist (function functions)
+        (multiple-value-bind (project bytes) (bind-window-history function budget)
+          (unless project (return-from make-window-history-iterator nil))
+          (decf budget bytes)
+          (push project projectors)))
+      (setf projectors (nreverse projectors))
+      (make-mapping-sql-iterator
+       (make-window-stage-source input stage)
+       (lambda (item)
+         (let* ((key (car item)) (row (cdr item))
+                                 (reset (and (plusp key-count)
+                                             (or (null partition) (not (window-key-prefix-equal-p partition key key-count))))))
+           (when reset (setf partition (subseq key 0 key-count)))
+           (dolist (project projectors) (funcall project row reset))
+           (values row t)))))))
+
 (defun make-window-plan-iterator (input stage)
   (let* ((functions (getf stage :functions))
          (invalid (find-if #'window-invalid-null-treatment-p functions))
@@ -956,5 +1030,6 @@ The receiver borrows the result and never needs the source environment."
           ((or (some #'window-distribution-function-p functions)
                (some #'window-row-value-function-p functions)
                (and aggregates (eq (first (getf stage :frame)) :range-offset)))
-           (make-window-buffered-frame-iterator (make-window-stage-source input stage) stage aggregates))
+           (or (and (not aggregates) (make-window-history-iterator input stage functions))
+               (make-window-buffered-frame-iterator (make-window-stage-source input stage) stage aggregates)))
           (t (make-window-group-iterator input stage functions aggregates invalid)))))
