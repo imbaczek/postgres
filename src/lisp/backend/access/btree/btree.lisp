@@ -2863,10 +2863,10 @@ during the retryable scan. The final pass keeps its relation lock until commit."
 
 (declaim (inline signed-index-bits))
 
-(defun encode-index-inline-text-key (octets)
+(defun encode-index-inline-text-key (octets &optional scratch)
   "Encode an already-transcoded singleton text key, or defer zero escaping."
   (unless (zero-octet-position octets)
-    (encode-index-octet-key +btree-text-key-tag+ octets 2)))
+    (encode-index-octet-key +btree-text-key-tag+ octets 2 scratch)))
 
 (defun encode-index-text-key (text &optional scratch)
   "Encode directly into a singleton key. Embedded zeros need the general

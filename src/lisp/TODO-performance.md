@@ -1453,6 +1453,14 @@ reproduce and compare results.
     seven UUID and one smallint cycles. Prioritize wide text, keeping
     churn and distinct probes separate. Check B-tree and sort semantics
     before extending merge eligibility, and account for duplicate spill.
+    [Reusing UTF-8 across indexed join probes](BENCHMARKING-probes.md#reusing-utf-8-across-indexed-join-probes)
+    won 68/72 multibyte CPU comparisons and cut allocation 14.6%.
+    Varchar medians under 3× moved from 12 to 13 of 24. The whole
+    supplemental run moved from 52 to 50 of 72. Keep short ASCII and
+    integer controls. Seven multibyte cases still miss, as do distinct
+    ASCII probes (3.75×) and churn (3.018×). Profile the remaining
+    allocations across repeated keys and the cost of random page
+    acquisition on distinct probes separately.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

@@ -811,6 +811,20 @@ scan predicates can request ordinary deformation and TOAST handling."
                      (heap-read-int4 bytes (+ offset 8))
                      (heap-read-int8 bytes offset)))
 
+(defstruct heap-text-sample
+  "An executor-owned UTF-8 image and its decoded string. Both are read-only
+until the outer row advances. Never point into a shared page."
+  octets value)
+
+(defun matching-heap-text (sample bytes start end)
+  "Borrow a validated value only for byte-identical plain text. Index
+equality alone cannot establish the contents of a heap attribute."
+  (when (and sample (heap-text-sample-value sample))
+    (let ((octets (heap-text-sample-octets sample)))
+      (when (and (= (- end start) (length octets))
+                 (zerop (compare-octet-vector-to-span octets bytes start (- end start))))
+        (heap-text-sample-value sample)))))
+
 (defun make-fixed-heap-row-layout (columns)
   "Precompute offsets and readers for fixed-width rows with a canonical header."
   (let ((cursor (maxalign +size-of-heap-tuple-header+))
@@ -869,7 +883,7 @@ scan predicates can request ordinary deformation and TOAST handling."
 
 (declaim (inline decode-plain-heap-value))
 
-(defun decode-plain-heap-value (bytes start end type i octet-slots inline-octet-slots wire-text-slots reuse)
+(defun decode-plain-heap-value (bytes start end type i octet-slots inline-octet-slots wire-text-slots text-sample reuse)
   (cond ((or (and octet-slots (member i octet-slots))
              (and inline-octet-slots (member i inline-octet-slots)))
          (heap-inline-octet-count-for-size (- end start)))
@@ -879,10 +893,12 @@ scan predicates can request ordinary deformation and TOAST handling."
         (t (or (and wire-text-slots (member i wire-text-slots)
                     (member type '(:text :varchar))
                     (copy-validated-utf8-span bytes start end))
+               (and text-sample (member type '(:text :varchar))
+                    (matching-heap-text text-sample bytes start end))
                (bytes->string bytes :start start :end end :compact-ascii-p t :reuse reuse)))))
 
 (defun deform-heap-tuple (bytes columns &key demand max-varlena-size wide-value (metadata :full)
-                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots)
+                                          (start 0) (limit (length bytes)) destination reuse-slot octet-slots character-slots wire-text-slots decode-through inline-octet-slots text-sample)
   "Return values, XIDs, command ID, infomask, and successor TID.
 Decoded values never retain the page. Inline compressed attributes are decompressed,
 and external attributes remain physical descriptors for deferred TOAST fetching.
@@ -895,6 +911,7 @@ The caller must ensure its previous value is no longer retained.
 OCTET-SLOTS and CHARACTER-SLOTS request private byte or character counts for proven zero-based slots.
 INLINE-OCTET-SLOTS leaves compressed and external datum decoding in place.
 WIRE-TEXT-SLOTS requests owned UTF-8 bytes at zero-based terminal output slots.
+TEXT-SAMPLE permits borrowing an equal plain string until the next outer pull.
 DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length bytes))
     (ereport "XX001" "invalid heap tuple bounds"))
@@ -935,7 +952,7 @@ DECODE-THROUGH is the last required zero-based slot. Later values remain NULL."
                                   (if character-count-p
                                       (heap-text-character-count bytes start end)
                                       (decode-plain-heap-value bytes start end type i octet-slots
-                                                               inline-octet-slots wire-text-slots
+                                                               inline-octet-slots wire-text-slots text-sample
                                                                (when (eql i reuse-slot) reuse)))
                                   cursor end))
                           (multiple-value-bind (physical-end raw-size)

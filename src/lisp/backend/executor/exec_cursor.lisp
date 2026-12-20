@@ -346,10 +346,23 @@ the ordinary decoder against the complete value."
             (when borrow-p (setf scratch value))
             value))))))
 
-(defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p reuse-key borrow-text-p)
+#+(or x86-64 arm64)
+(defun make-probe-text-reader (sample)
+  "Keep the validated octets alongside the borrowed string for index
+encoding and heap comparison. Copy before releasing the outer page."
+  (let ((read-field (make-scan-text-reader t)))
+    (lambda (page begin end)
+      (setf (heap-text-sample-value sample) nil)
+      (let* ((value (funcall read-field page begin end))
+             (octets (index-key-buffer (- end begin) (heap-text-sample-octets sample))))
+        (replace octets page :start2 begin :end2 end)
+        (setf (heap-text-sample-octets sample) octets
+              (heap-text-sample-value sample) value)))))
+
+(defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p reuse-key text-sample)
   "Prepare a reader for canonical fixed rows or a final plain varlena.
 Return NIL on other layouts. The varlena path expects a simple octet vector.
-No payload references the source page. BORROW-TEXT-P permits overwriting
+No payload references the source page. TEXT-SAMPLE permits overwriting
 plain text after its immediate consumer advances.
 The caller supplies the current destination on each read to allow row ownership
 to transfer to a consumer between reads. A NIL destination allocates the row."
@@ -368,7 +381,7 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                 (wire-text-p (member slot wire-text-slots))
                 (scan-reader #+(or x86-64 arm64)
                              (and varlena-only-p (not reuse-key) (not wire-text-slots)
-                                  (not (eq varlena-type :bytea)) (make-scan-text-reader borrow-text-p))
+                                  (not (eq varlena-type :bytea)) (if text-sample (make-probe-text-reader text-sample) (make-scan-text-reader)))
                              #-(or x86-64 arm64) nil)
                 (reuse (and reuse-key (eql slot (top-n-key-cutoff-slot reuse-key)) reuse-key)))
             (lambda (page start limit infomask destination)
@@ -914,7 +927,7 @@ Return the private TID state as a second value only for a streaming scan."
 (defstruct index-rescan-layout
   "Bound key reader and output layout for a parameterized index scan. Each open scan
 owns its LIMIT counter, cursor, visibility state and page handle."
-  key-reader presence placement reader limit)
+  key-reader presence placement reader limit text-sample)
 
 (defun make-index-probe-reopener (iterator state snapshot demand reset-heap)
   "Reset an idle join-owned scan in place, like ExecReScanIndexScan.
@@ -1001,14 +1014,14 @@ later foreign writes. Own writes and private replacements must read afresh."
 (declaim (inline decode-visible-index-row))
 
 (defun decode-visible-index-row (page offset limit infomask table columns snapshot canonical-reader
-                                 &key destination only-slot reusable-p demand wire-text-slots)
+                                 &key destination only-slot reusable-p demand wire-text-slots text-sample)
   "Decode an already visible index tuple with the scan's projection and TOAST demand."
   (let ((row (and canonical-reader (funcall canonical-reader page offset limit infomask destination))))
     (if row
         (values row nil)
         (multiple-value-bind (values physical-compressed)
             (deform-heap-tuple page columns :start offset :limit limit
-              :metadata :compression :wire-text-slots wire-text-slots
+              :metadata :compression :text-sample text-sample :wire-text-slots wire-text-slots
               :destination (and (or only-slot reusable-p) destination)
               :demand only-slot :decode-through only-slot)
           (materialize-select-row table values snapshot physical-compressed :demand demand)))))
@@ -1032,13 +1045,11 @@ later foreign writes. Own writes and private replacements must read afresh."
 (defun make-select-index-scan-iterator (table path snapshot relation relations environment capture-p demand wire-text-slots
                                         &key row-destination only-slot rescan reusable-p rejector)
   "Read TIDs against SNAPSHOT, holding at most one shared heap buffer.
-ROW-DESTINATION can be reused by a consumer that copies out its values before the next pull.
-ONLY-SLOT permits reading one fixed field or limiting generic decoding
-when no remaining predicate needs other columns.
+Consumers may reuse ROW-DESTINATION after copying out their values.
+ONLY-SLOT limits decoding when no remaining predicate needs other columns.
 REJECTOR's second value skips decoding a visible tuple on a proven mismatch.
-The scan owns its TID iterator and extends its protected release with page
-cleanup. For streaming joins return the reopener and an optional function
-to finish one private probe without closing the iterator. If it returns NIL,
+The TID iterator releases the heap page on close. Streaming joins also
+receive a reopener and an optional finish function. If finish returns NIL,
 the caller must close the iterator before reopening."
   (multiple-value-bind (tids state) (make-select-index-tid-iterator table path environment)
     (when (and state rescan)
@@ -1052,6 +1063,7 @@ the caller must close the iterator before reopening."
                           (make-select-scan-row-placement relations relation)))
            (node (pg-class-relfilenode table))
            (columns (pg-class-columns table))
+           (text-sample (and rescan (index-rescan-layout-text-sample rescan)))
            (canonical-reader (if rescan (index-rescan-layout-reader rescan) :unbound))
            (rescan-reader (and reopen-state snapshot (make-index-heap-rescan-reader state node snapshot)))
            (handle nil)
@@ -1115,6 +1127,7 @@ the caller must close the iterator before reopening."
                               (multiple-value-bind (row origins)
                                   (decode-visible-index-row page offset (+ offset length) infomask table columns
                                                             snapshot canonical-reader :destination row-destination
+                                                            :text-sample text-sample
                                                             :only-slot only-slot :reusable-p reopen-state
                                                             :demand demand :wire-text-slots wire-text-slots)
                                 (multiple-value-bind (projected-row projected-origins)
@@ -1291,7 +1304,7 @@ requires the physical column count to equal the number of decoded slots."
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector borrow-text-p page-count reuse-row-p prefix-layout probe-key)
+                                               rejector text-sample page-count reuse-row-p prefix-layout probe-key)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1331,7 +1344,7 @@ requires the physical column count to equal the number of decoded slots."
            (when (and (not count-only-p) (not accept-value)
                       (not capture-p) (not source) (not slice-plan) (scan-needs-final-attribute-p table demand))
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
-                                                         :borrow-text-p borrow-text-p)))
+                                                         :text-sample text-sample)))
          (page-predicate
            (or rejector (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                          pattern-slot span-compare (cdr scratch))))
@@ -2911,22 +2924,26 @@ the values immediately and never needs the source environment for ordering."
          (funcall project row nil)
          (values output t nil))))))
 
-(defun bind-join-index-key (table path key)
+(defun bind-join-index-key (table path key &optional text-sample)
   "Bind the column admitted by JOIN-PROBE-BINDING, as ExecIndexBuildScanKeys
 binds runtime expressions. Read the current row on the first pull of each probe.
 The reader owns one page or less of key scratch until its next call."
   (when (and (eq (first key) :col) (equal key (select-scan-path-parameter-expr path)))
-    (let ((scratch nil)
-          (slot (1- (second key)))
-          (value-type (expr-type key))
-          (types (index-types (select-scan-path-index path) table)))
+    (let* ((scratch nil)
+           (slot (1- (second key)))
+           (value-type (expr-type key))
+           (types (index-types (select-scan-path-index path) table))
+           (sample (and (null (rest types)) (member (first types) '(:text :varchar)) text-sample)))
       (lambda (outer)
-        (let ((encoded (encode-select-parameter-key (aref outer slot) value-type types scratch)))
+        (let* ((value (aref outer slot))
+               (encoded (or (and sample (stringp value) (eq value (heap-text-sample-value sample))
+                                 (encode-index-inline-text-key (heap-text-sample-octets sample) scratch))
+                            (encode-select-parameter-key value value-type types scratch))))
           (when (and encoded (<= (length encoded) +blcksz+))
             (setf scratch encoded))
           encoded)))))
 
-(defun bind-join-index-rescan (inner scan key relations)
+(defun bind-join-index-rescan (inner scan key relations text-sample)
   "Bind invariant lookup and projection metadata once, as in ExecReScanIndexScan.
 Only use this for admitted single-parameter joins. The parent holds the outer
 row until the inner probe ends. Each pull still uses the normal TID,
@@ -2953,7 +2970,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                              :reader (make-canonical-heap-row-reader columns nil)
                              :presence (vector (ensure-select-source-identity (or lateral relation)))
                              :placement (when lateral (bind-slot-projection (second project)))
-                             :limit limit)))
+                             :text-sample text-sample :limit limit)))
         (lambda (environment origins outer-presence)
           (declare (ignore origins outer-presence))
           (let ((existing (and reopen (funcall reopen environment))))
@@ -2963,7 +2980,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                 (let ((layout template))
                   (when *iterator-index-scan-domain-p*
                     (setf layout (copy-index-rescan-layout template)
-                          (index-rescan-layout-key-reader layout) (bind-join-index-key table probe key)))
+                          (index-rescan-layout-key-reader layout) (bind-join-index-key table probe key text-sample)))
                   (multiple-value-bind (iterator restart end-probe)
                       (make-select-index-scan-iterator
                        table probe *current-snapshot* relation relations environment
@@ -3082,35 +3099,38 @@ The ordered scan may stop as soon as the preserved input runs out."
          (prefix (when (getf join :qual-prefix-width) *from-item-prefix*)))
     (if (physical-join-rescans-inner-p (second node) (fourth node))
         (multiple-value-bind (offset index-kind scan key) (join-probe-binding join (fourth node) relations)
-          (make-lateral-join-iterator
-           join
-           ;; The inner scan finishes before the next outer pull and the
-           ;; memo owns retained keys. Only scalar consumers borrow rows.
-           (if (and offset reuse-row-p (not *query-plan-instrumentation-p*)
-                    (eq (first (third node)) :seq-scan))
-               (make-sequential-select-scan-iterator
-                (third node) relations (physical-scan-relation (third node) relations)
-                :reuse-row-p t
-                :borrow-text-p (and borrow-text-p (eq index-kind :direct)
-                                    (member (expr-type key) '(:text :varchar))))
-               (make-physical-plan-iterator (third node) relations))
-           (or (and index-kind (bind-join-index-rescan (fourth node) scan key relations))
-               (lambda (environment origins presence)
-                 (let* ((prefix-values (first prefix))
-                        (*lateral-outer-environment* (if prefix-values
-                                                         (concatenate 'vector prefix-values environment)
-                                                         environment))
-                        (*query-row-origins* (if prefix-values
-                                                 (combine-select-join-origins
-                                                  prefix-values (second prefix) environment origins nil)
-                                                 origins))
-                        (*query-row-presence* (if prefix-values
-                                                  (combine-query-row-presence (third prefix) presence)
-                                                  presence))
-                        (*from-item-prefix* (when (getf join :from-item-boundary)
-                                              (list environment origins presence))))
-                   (values (make-physical-plan-iterator (fourth node) relations)))))
-           metadata offset index-kind reuse-row-p))
+          (let* ((reuse-scan-p (and offset reuse-row-p (not *query-plan-instrumentation-p*)
+                                    (eq (first (third node)) :seq-scan)))
+                 (text-sample (when (and reuse-scan-p borrow-text-p (eq index-kind :direct)
+                                         (member (expr-type key) '(:text :varchar)))
+                                (make-heap-text-sample))))
+            (make-lateral-join-iterator
+             join
+             ;; The inner scan finishes before the next outer pull and the
+             ;; memo owns retained keys. Only scalar consumers borrow rows.
+             (if reuse-scan-p
+                 (make-sequential-select-scan-iterator
+                  (third node) relations (physical-scan-relation (third node) relations)
+                  :reuse-row-p t
+                  :text-sample text-sample)
+                 (make-physical-plan-iterator (third node) relations))
+             (or (and index-kind (bind-join-index-rescan (fourth node) scan key relations text-sample))
+                 (lambda (environment origins presence)
+                   (let* ((prefix-values (first prefix))
+                          (*lateral-outer-environment* (if prefix-values
+                                                           (concatenate 'vector prefix-values environment)
+                                                           environment))
+                          (*query-row-origins* (if prefix-values
+                                                   (combine-select-join-origins
+                                                    prefix-values (second prefix) environment origins nil)
+                                                   origins))
+                          (*query-row-presence* (if prefix-values
+                                                    (combine-query-row-presence (third prefix) presence)
+                                                    presence))
+                          (*from-item-prefix* (when (getf join :from-item-boundary)
+                                                (list environment origins presence))))
+                     (values (make-physical-plan-iterator (fourth node) relations)))))
+             metadata offset index-kind reuse-row-p)))
         (let* ((join (second node))
                (left-node (third node))
                (right-node (fourth node))

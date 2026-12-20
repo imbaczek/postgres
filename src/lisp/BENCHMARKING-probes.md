@@ -1618,6 +1618,75 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Reusing UTF-8 across indexed join probes
+
+The server profile for repeated Greek keys showed both heap decoding
+and UTF-8 encoding on the index path. Like PostgreSQL's
+[ExecIndexEvalRuntimeKeys](../backend/executor/nodeIndexscan.c), the
+inner scan can rely on the current outer tuple until the next probe.
+For direct sequential inputs feeding read-only scalar aggregates,
+keep a private copy of the validated bytes alongside the decoded text.
+Use it to encode a single text or varchar index key when the parameter
+is that same string. Embedded zeros go through the escaping encoder.
+
+The inner heap decoder can borrow that string for any plain text field
+whose length and bytes match exactly, as in the deterministic comparison
+in [texteq](../backend/utils/adt/varlena.c). This check is independent
+of index equality. Compressed and external values keep their usual paths.
+The sample holds at most one inline field outside the memo budget and
+never references a shared page. The memo still owns its retained values.
+
+Against `df9b5bcf403`, alternate two live servers for eight batches of
+64 checked queries per case. Changes below are medians across the case
+medians. Negative values mean less work.
+
+| Input | CPU wins | CPU | Elapsed | Allocation | Total GC CPU before / after |
+|---|---:|---:|---:|---:|---:|
+| Nine multibyte cases | 68/72 | −7.4% | −6.4% | −14.6% | 179 / 170 ms |
+| Twelve ASCII cases | 62/96 | −1.6% | −2.1% | −9.2% | 113 / 95 ms |
+
+Distinct ASCII probes won 8/8 comparisons with 6.1% less CPU and
+44.3% less allocation. Varying the UTF-8 length requires replacing
+the exact-size byte vector. That case used 1.0% more allocation and
+4.7% less CPU. Short ASCII probes split 4/8 with 2.5% higher CPU.
+
+The 24 varchar cases went from 12 to 13 passing CPU medians and
+72 to 74 of 144 passing pairs. Across nine multibyte cases, 3× CPU
+passes rose from 3 to 13 of 54 pairs. The accent and owl medians
+reached 2.95× and 2.87×. Churn remained at 3.018× and distinct
+ASCII at 3.75×. No SQL or plan changed.
+
+Four ASCII controls showed enough variation to warrant 16 more
+alternating comparisons each. Leading digits used 4.2% less CPU,
+middle digits 6.0% more and scattered digits 0.6% more. Six-byte
+keys cost 4.3% more CPU, a possible copy cost for short strings.
+All four allocated less. For the three integer medians that crossed
+3× in the wrong direction, alternating runs on separate server and
+client cores showed +0.4% for dense int4, +1.1% for bigint stride
+and +1.8% for bigint triples. Dense int4 used 1.11 ms in the candidate
+forward run and 0.46–0.54 ms in reverse. That merge never borrows text.
+
+Across all 72 supplemental cases the paired comparison lost ground.
+CPU medians at 3× went from 52 to 50. Pairs at 3× fell from 306 to
+294 of 432, and at 2× from 114 to 100. All 432 growth ratios stayed
+within 2×. Candidate absolute peaks for C / Lisp were 29.07 / 170.43 MiB,
+and maximum growth above each server's ready reading was 14.91 /
+14.79 MiB. The preceding milestone's independent 53/72 result used
+different server processes. Suite v1 remains unchanged.
+
+The archive `../pg-ha-artifacts/pg-keyspan.wxdS4o` includes the
+original 51 → 50 comparison. A control client shared the UUID server
+core during both candidate runs. Repeat only that seven-case shard
+with exclusive cores in both orders for the figures above. Preserve
+the other 65 cases and use the uncontended alternating integer controls
+in `nontext-alone.txt`.
+
+The frozen P05 subset passed 15/15 CPU medians and 43/45 pairs.
+One int4 residual and one right join measured 3.39× and 4.18×.
+All 45 RSS growth pairs passed 2×. The 13 P05/P06 diagnostics,
+join differential, portal lifecycle, strict build, 2,515 Rove groups
+including cl-spec and 1,177 legacy checks passed.
+
 ### Ordered UUIDs and monotone merge inputs
 
 The [previous comparison](#scattered-probes-and-compact-hash-builds)
