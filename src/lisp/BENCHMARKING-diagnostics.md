@@ -109,6 +109,31 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 WAL publication costs by durability mode
+
+At `d020016cdd8` three separate timer sets each measured ten batches
+of 192 transactions per mode on CPU 9 with a final drain. The timers
+measure process CPU and include work on other threads. Median times
+in ms overlap.
+
+| synchronous_commit | Batch | Admission | Flush | Page drain | Atomic replacement in separate run |
+|---|---:|---:|---:|---:|---:|
+| on | 47.45 | 6.40 | 4.89 | 3.29 | 4.15 |
+| off | 47.59 | 6.24 | 6.04 | 4.92 | 4.93 |
+
+Both modes still replaced control 192 times at the median. Packing
+the image cost only 0.34 and 0.41 ms. Each admission run appended
+960 records at the median, taking 1.34 and 1.28 ms inside the append
+function. This excludes upstream encoding work.
+
+The control REPL exhausted its stack printing a drained owner through
+its CLOG backlink. The [owner printer](backend/storage/wal-page-publication.lisp)
+now reports state, XID and terminal end. All three asynchronous wire
+modes returned a released owner and passed the full table check.
+All three sync-before-control crash probes passed on tmpfs.
+Local archive `pg-wal-cost.a5qvVO` contains the profiles and reproduction.
+These diagnostics leave Suite v1 unchanged.
+
 ## P01 writer authority and PID ownership
 
 At `f80d547d2e9`, a disposable server repeated the bounded snapshot

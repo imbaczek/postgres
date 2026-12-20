@@ -31,6 +31,19 @@
             (gethash (xid32-of xid) *clog-pending-commits*) completion)))
   (wal-publish-page-publication-under-lock owner end))
 
+(rove:deftest page-publication-printer-stops-before-clog-backlink
+    ;; Bound a failing printer so a regression cannot exhaust the test thread's stack.
+    (let* ((owner (%make-wal-page-publication :xid 42 :terminal-end 700 :state :pending))
+           (tag (%make-clog-commit-tag 42 *wal-storage-incarnation* 1 700))
+           (*print-circle* nil)
+           (*print-level* 6))
+      (setf (wal-page-publication-completion owner)
+            (%make-clog-commit-completion tag owner :published))
+      (let ((text (write-to-string owner)))
+        (rove:ok (search "xid=42" text))
+        (rove:ok (search "end=700" text))
+        (rove:ok (not (search "CLOG-COMMIT-COMPLETION" text))))))
+
 (rove:deftest dirty-map-discard-keeps-unrelated-pages-and-contributors
     (call-with-page-publication-test
      (lambda ()

@@ -20,6 +20,12 @@
 
 (defvar *wal-page-publication-appender* nil)
 
+(defmethod print-object ((owner wal-page-publication) stream)
+  "Keep diagnostics out of the circular CLOG ownership graph and queued page images."
+  (print-unreadable-object (owner stream :type t :identity t)
+    (format stream "~s xid=~s end=~s" (wal-page-publication-state owner)
+            (wal-page-publication-xid owner) (wal-page-publication-terminal-end owner))))
+
 (defun wal-check-page-publication-queue-under-lock ()
   "Validate FIFO links, identity and increasing terminal ends under WAL lock."
   (assert (sb-thread:holding-mutex-p *wal-lock*))
