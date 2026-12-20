@@ -2152,7 +2152,7 @@ Scalar replay always reads the original candidates."
         nil))))
 
 (defun update-inline-index-entry (table rel xid node key leaf tid attnum value sets)
-  "Replace the sole physical match under both writer locks. Use the same
+  "Replace the sole candidate under both writer locks. Use the same
 heap claim and savepoint journal as a page batch. If the tuple needs
 TOAST, a lock wait or a recheck, leave it untouched for scalar execution."
   (when (heapam-tid-visible-p rel (car tid) (cdr tid) *current-snapshot*)
@@ -2172,10 +2172,20 @@ TOAST, a lock wait or a recheck, leave it untouched for scalar execution."
             (btree-insert-unlocked node key (car next) (cdr next) leaf)
             1))))))
 
+(defun index-version-retired-before-snapshot-p (rel block offset xid snapshot)
+  "Skip only a version deleted by a transaction committed before SNAPSHOT.
+Uniqueness alone is insufficient here. An old snapshot may still see a
+version whose deletion committed while the statement waited for the lock."
+  (multiple-value-bind (xmin xmax) (heapam-get-tuple-xids rel block offset)
+    (and xmin (plusp xmax) (/= xmax xid)
+         (< xmax (snapshot-xmax snapshot))
+         (not (member xmax (snapshot-xip snapshot) :test #'=))
+         (xid-committed-p xmax))))
+
 (defun try-inline-unique-update (table rel xid index attnum value sets)
   "Use one index descent for lookup, uniqueness and insertion when the
-sole unique key stays unchanged. A second physical TID, even a dead one,
-requires ordinary version checks. Return a row count or NIL for replay."
+sole unique key stays unchanged. Resolve extra TIDs only when all but one
+were already retired at statement start. Return a count or NIL for replay."
   (unless (and (integerp value)
                (usable-plain-unique-index-p index)
                (equal (pg-index-columns index) (list attnum))
@@ -2196,15 +2206,27 @@ requires ordinary version checks. Return a row count or NIL for replay."
                      (equal (list index) (table-indexes table nil #'pg-index-ready-p)))
           (return-from try-inline-unique-update nil))
         (let ((key (encode-index-key (list value) (list type)))
-              (tid nil))
-          (multiple-value-bind (multiple-p leaf)
-              (call-with-btree-equal-tid-probe-unlocked
-               node (lambda (probe)
-                      (funcall probe key (lambda (block off)
-                                           (or tid (progn (setf tid (cons block off)) nil))))))
-            (cond (multiple-p nil)
-                  ((null tid) 0)
-                  (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
+              (tid nil)
+              (retained-p nil)
+              (seen 0))
+          ;; Delay heap probes until there is a second entry. Once a TID
+          ;; cannot be skipped, test only its successors. Bound the work
+          ;; under the writer lock like an ordinary DML batch.
+          (labels ((retired-p (block off)
+                     (index-version-retired-before-snapshot-p rel block off xid *current-snapshot*))
+                   (ambiguous-p (block off)
+                     (cond ((> (incf seen) +dml-page-batch-size+) t)
+                           ((null tid) (setf tid (cons block off)) nil)
+                           ((and (not retained-p) (retired-p (car tid) (cdr tid)))
+                            (setf (car tid) block (cdr tid) off) nil)
+                           (t (setf retained-p t)
+                              (not (retired-p block off))))))
+            (multiple-value-bind (fallback-p leaf)
+                (call-with-btree-equal-tid-probe-unlocked
+                 node (lambda (probe) (funcall probe key #'ambiguous-p)))
+              (cond (fallback-p nil)
+                    ((null tid) 0)
+                    (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets))))))))))
 
 (defun stream-update-candidates (prepared table rel xid scalar toast-demand row-effects-p)
   "Batch independent inline versions. Scalar execution owns any waits, row

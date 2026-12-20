@@ -542,7 +542,10 @@ def check_unique_updates(server, reader, writer):
             assert writer.query(read) == [["11", "first"]]
             writer.query(update + str(key))
             assert writer.query(read) == [["12", "first"]]
-            reader.query("COMMIT")
+            # The old version is still visible to this writer. Its replacement
+            # requires a serialization failure even after a second update.
+            assert reader.observe(update + str(key)) == ("error", "40001")
+            reader.query("ROLLBACK")
             assert reader.query(read) == [["12", "first"]]
             writer.query(update + "3")
             writer.query("BEGIN; SAVEPOINT s")
@@ -550,10 +553,46 @@ def check_unique_updates(server, reader, writer):
             assert writer.query("SELECT v,label FROM versioned WHERE k=2") == [["21", None]]
             writer.query("ROLLBACK TO s; COMMIT")
             assert reader.query("SELECT v,label FROM versioned WHERE k=2") == [["20", None]]
-            server.control("(assert (equal *unique-update-counts* '(1 0 nil 1)))")
+            server.control("(assert (equal *unique-update-counts* '(1 0 nil 1 1)))")
+            writer.query("BEGIN")
+            writer.query(update + str(key))
+            writer.query(update + str(key))
+            assert writer.query(read) == [["14", "first"]]
+            server.control("(assert (equal (subseq *unique-update-counts* 0 2) '(nil 1)))")
+            writer.query("ROLLBACK")
+            assert reader.query(read) == [["12", "first"]]
             assert writer.observe(f"UPDATE versioned SET k=2 WHERE k={key}") == ("error", "23505")
             assert reader.query(read) == [["12", "first"]]
             writer.query("DROP TABLE versioned")
+        # A deleter active at snapshot capture has an XID below the upper
+        # bound. Committing it later must not hide the old writer's target.
+        writer.query("CREATE TABLE active_delete(k integer PRIMARY KEY, v integer)")
+        writer.query("INSERT INTO active_delete VALUES (1, 0)")
+        change = "UPDATE active_delete SET v=v+1 WHERE k=1"
+        writer.query("BEGIN")
+        writer.query(change)
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert reader.query("SELECT v FROM active_delete WHERE k=1") == [["0"]]
+        writer.query("COMMIT")
+        server.control("(setf *unique-update-counts* nil)")
+        assert reader.observe(change) == ("error", "40001")
+        reader.query("ROLLBACK")
+        server.control("(assert (equal *unique-update-counts* '(nil)))")
+        assert reader.query("SELECT v FROM active_delete WHERE k=1") == [["1"]]
+        writer.query("DROP TABLE active_delete")
+        # Pin the oldest version while the chain crosses the writer-lock limit.
+        writer.query("CREATE TABLE long_chain(k integer PRIMARY KEY, v integer)")
+        writer.query("INSERT INTO long_chain VALUES (1, 0)")
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert reader.query("SELECT v FROM long_chain WHERE k=1") == [["0"]]
+        server.control("(setf *unique-update-counts* nil)")
+        for _ in range(65):
+            writer.query("UPDATE long_chain SET v=v+1 WHERE k=1")
+        server.control("(assert (equal (subseq *unique-update-counts* 0 2) '(nil 1)))")
+        assert reader.query("SELECT v FROM long_chain WHERE k=1") == [["0"]]
+        reader.query("COMMIT")
+        assert reader.query("SELECT v FROM long_chain WHERE k=1") == [["65"]]
+        writer.query("DROP TABLE long_chain")
         # A miss in a partial index says nothing about excluded rows.
         writer.query("CREATE TABLE subset_keys(k integer, v integer)")
         writer.query("CREATE UNIQUE INDEX subset_key ON subset_keys(k) WHERE v > 0")

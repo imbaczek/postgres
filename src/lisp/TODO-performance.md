@@ -492,7 +492,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed all six manifest serial pairs, six bulk UPDATE pairs and
   six serial message pairs at 3× CPU and 2× RSS growth.
 - [ ] Improve P01 batch headroom while retaining the serial, pipeline
-  and bulk controls. The [durable control check](BENCHMARKING-diagnostics.md#p01-batch-cpu-and-the-durable-control-boundary)
+  and bulk controls. [Repeated indexed updates](BENCHMARKING-diagnostics.md#p01-repeated-indexed-updates)
+  saved 6.40% CPU and 13.72% allocation in matched comparisons with C.
+  Repeat pipeline reached 2.93× on CPU 8. Batch and serial remained at
+  3.81× and 3.33×. The original single-pass recovery run passed 16/18,
+  with two batch misses on CPU 6.
+  The [durable control check](BENCHMARKING-diagnostics.md#p01-batch-cpu-and-the-durable-control-boundary)
   passed 5/6 batch pairs at 3× with higher absolute CPU on both engines.
   All three wire modes recovered a complete WAL tail after a crash
   between sync and control replacement. Retain these three extra probes.

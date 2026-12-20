@@ -2,6 +2,53 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 repeated indexed updates
+
+The [mixed workload](t/mixed-reference.py) normally visits each of its
+192 keys once. At `6d74fe7f1cd`, the next visit often found two physical
+index entries and repeated the lookup in scalar execution. Like
+[_bt_check_unique](../backend/access/nbtree/nbtinsert.c), the
+[UPDATE probe](backend/executor/exec_subplan_dml.lisp) checks heap
+versions under the writer locks. It can discard a predecessor only
+when its deletion committed before the statement snapshot. Another
+possible target or a 65th entry returns control to scalar execution.
+Single matches still need no extra heap probe. In a separate trace
+over passes two through six the inline path handled 325 of 2,880
+updates before and all 2,880 after.
+
+On CPU 8, run six consecutive passes on the same table, checking every
+response and all 2,048 rows after each pass. Alternate parent and new
+functions on one server with a fresh table per arm. In six pairs per
+wire mode, repeat passes won 73/90 on CPU. Paired medians fell 9.90%
+CPU, 6.00% elapsed and 14.01% allocation. A second comparison on the
+same core inserted a matching C run between the two arms. Changes below
+are paired medians with GC, using the same C observation for both ratios.
+
+| Passes 2–6 | Pairs | CPU before / after | CPU change | Allocation change | CPU ≤3× |
+|---|---:|---:|---:|---:|---:|
+| Batch | 30 | 3.869× / 3.809× | −5.62% | −13.68% | 1 → 1 |
+| Pipeline | 30 | 3.058× / 2.925× | −6.81% | −13.86% | 15 → 16 |
+| Serial | 30 | 3.597× / 3.329× | −6.68% | −13.71% | 2 → 5 |
+
+Across these 90 pairs CPU fell 6.40%, elapsed 3.09% and allocation
+13.72%. First-pass CPU changed −0.12% with 6/18 passing both times.
+None of the 108 pairs met 2× CPU. Separate fresh runs on CPU 6 passed
+25 → 49/54 at 3× CPU, 0 → 5/54 at 2× and 54/54 at 2× RSS growth.
+Both engines slowed during the second run. Median repeat CPU rose from
+20.36 to 28.43 ms for C and 64.65 to 71.83 ms for Lisp. Use the paired
+changes above for attribution. New maximum peak / growth in KiB was
+164408 / 4116 Lisp and 23300 / 8872 C.
+
+The unchanged one-pass recovery run on CPUs 6 and 11 passed 16/18 CPU
+pairs at 3×. Batch measured 3.041× on CPU 6 and 2.719× on CPU 11.
+Separate serial and bulk UPDATE controls passed 12/12. All 30 RSS
+growth comparisons met 2×. All 30 crash probes and three additional
+crashes after WAL sync before control replacement passed. The
+[portal tests](t/portal-snapshot.py) cover old and active snapshots,
+same-transaction changes, rollback, uniqueness and the probe bound.
+Local archive `pg-mixed-hot.mYKEZP` contains raw samples, traces and
+drivers. Suite v1 is unchanged.
+
 ## P04 integer expression scans
 
 At `67a725ed4e9`, the 1% sequential lookup spent 48 of 840 profile
