@@ -111,6 +111,9 @@ three individual join pairs, including two on parameterized index.
   [Four-session diagnostics](BENCHMARKING-diagnostics.md#p01-four-session-diagnostics)
   passed all nine CPU pairs at 3×. Serial mixed transactions still
   missed all three pairs at 3.45× median.
+  The [four-core comparison](BENCHMARKING-diagnostics.md#four-session-workloads-across-cores)
+  passed 9/9 CPU pairs on each placement. Mixed transactions reached
+  2.26× median on four cores, with both read workloads below 2×.
   [TOAST character counts](BENCHMARKING-writes.md#p01-toast-character-counts)
   brought all three TOAST pairs below 2× CPU and RSS growth.
   [Compact payload decoding](BENCHMARKING-writes.md#p01-compact-payload-decoding)

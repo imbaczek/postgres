@@ -2,6 +2,39 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Four-session workloads across cores
+
+On `d31c2ee14d7`, the [four-session diagnostic](#p01-four-session-diagnostics)
+passed 9/9 CPU pairs at 3× on CPU 6 and 9/9 on CPUs 6, 8, 10 and 12
+(four physical cores). At 2× the counts were 7/9 and 6/9. Each placement
+used the same three manifest workloads, three fresh server pairs each
+and four clients. The second placement shared an affinity mask across
+servers and clients. The archived driver calls the same
+`workload-reference.py` pairing function directly because the CLI requires
+one CPU. Both placements used its concurrent report. Suite v1 is unchanged.
+
+| Workload | Median CPU / C, one → four cores | Worst CPU / C, four cores | Four-core median wall ms, Lisp / C | Median Lisp bytes, one → four cores |
+|---|---:|---:|---:|---:|
+| Mixed transactions | 2.004× → 2.258× | 2.312× | 106.60 / 112.11 | 3,925,904 → 3,987,632 |
+| Indexed reads | 0.921× → 1.201× | 1.279× | 43.73 / 53.26 | 761,168 → 760,640 |
+| Aggregate scans | 1.447× → 1.569× | 1.873× | 4.43 / 4.74 | 395,248 → 395,248 |
+
+No sample recorded Lisp GC CPU. Maximum Lisp peak / growth above ready
+was 160,656 / 440 KiB on one core and 160,488 / 488 KiB on four.
+Individual C backends reached 19,356 / 4,916 and 19,548 / 5,120 KiB,
+respectively. Shared pages and different peak times preclude scoring
+the sum of backend high-water marks as a single process peak.
+
+The motivation was a separate P08 profile using prepared text and int8
+hits and misses at depth 32. SB-SPROF sampled 48 batches of 3,000 reads
+per case on CPU 6. Bind accounted for 23.7–28.8% of inclusive samples.
+Across the full request, mutex acquisition and release accounted for
+5.9–9.1% of direct samples. This measures lock operations, including
+uncontended ones. The four-session workloads also change client scheduling
+and use different queries, so they cannot attribute a slowdown to a lock.
+Keep the existing synchronization. Scripts, profiles and paired records
+are in `../pg-ha-artifacts/pg-bind-profile.mSLiv9`.
+
 ## Reusing indexed integer range plans
 
 The earlier 57–59 ms narrow-range outliers remain unexplained. In three
