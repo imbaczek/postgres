@@ -232,6 +232,73 @@ Again, 9/9 passed 2× RSS growth, 0/9 passed 2× CPU and GC CPU was zero.
 See `../pg-ha-artifacts/pg-mixed-ab.bEh5QD` for the raw measurements,
 trace and test logs. Suite v1 remains unchanged.
 
+### P01 reuse of simple mutation analysis
+
+At `9bb53d75a45`, seven instrumented runs of the single-message mixed
+workload took 57.76 ms median CPU per 192 transactions. UPDATE accounted
+for 19.79 ms and COMMIT for 17.62 ms. UPDATE preparation alone used
+2.77 ms and allocated 687,328 bytes. Timers include their children and
+instrumentation. The control file update took 4.63 ms.
+
+The [literal matcher](backend/tcop/extended-query.lisp) can now reuse
+the analysis of a simple UPDATE or DELETE with one integer equality.
+Each connection retains at most one such template. Only the key can
+change. UPDATE assignments must be fixed integer expressions. As in
+[C plan revalidation](../backend/utils/cache/plancache.c), check the
+search path and current dependencies. The executor reopens the table,
+rechecks its columns and catalog generation, and builds a fresh predicate.
+Each statement still acquires its own relation access and chooses its own
+index. The [wire tests](t/portal-snapshot.py) count actual analyses
+across literal changes, rollback, changed assignments and key widths.
+
+On CPU 6 the same server alternated the previous DML preparation
+function and the guarded path. Each pair used two fresh tables and
+checked every reply and both final tables. After one warmup pair per
+mode, the median paired changes were as follows.
+
+| Mode | CPU | Lower CPU | Allocation | Elapsed |
+|---|---:|---:|---:|---:|
+| Serial | −2.62% | 7/8 | −9.73% | −0.37% |
+| Pipeline | −2.91% | 8/8 | −9.67% | −0.36% |
+| Batch | −5.60% | 7/8 | −10.29% | −4.29% |
+
+After adding an explicit original-value check, fresh C comparisons
+gave the following medians in ms for Lisp / C.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 78.13 / 29.08 | 197.39 / 134.20 | 2.610× / 2.979× | 3/3 | 5,143,616 | 0.084× | 160,756 / 19,524 |
+| Pipeline | 66.71 / 21.28 | 130.44 / 78.94 | 3.052× / 3.416× | 1/3 | 5,143,520 | 0.094× | 161,128 / 19,532 |
+| Batch | 55.70 / 14.76 | 95.07 / 45.15 | 3.773× / 4.166× | 0/3 | 5,133,040 | 0.082× | 160,696 / 19,540 |
+
+Batch CPU rose from 3.463× to 3.773× across separate C comparisons.
+C time fell from 15.93 to 14.76 ms while Lisp time fell from 56.14
+to 55.70 ms. The 3× CPU count stayed at 4/9, with 0/9 at 2×.
+All nine RSS growth pairs met 2× and GC CPU was zero.
+
+The separate P01–P03 controls on CPU 9 passed 30/30 CPU medians
+and 85/90 pairs at 3×, down from [87/90](#p01-commit-stages-and-p01p03-verification).
+At 2× they passed 10 medians and 27 pairs, up from eight and 25.
+Bulk UPDATE and DELETE passed all three pairs each at 3×, with medians
+of 2.758× and 2.251×. Serial mixed reached 2.765× median and missed once
+at 3.210×. In that pair Lisp used 77.86 ms, its lowest sample, and C
+used 24.25 ms. Four P02 samples also missed, one each for plain sort,
+plain join, counters sort and rows-only point reads. The last reached
+6.285× with 426 ms Lisp CPU including only 4.2 ms of GC. All 90 RSS
+growth pairs passed 2×. Absolute peaks reached 165,992 KiB Lisp and
+29,824 KiB C.
+
+Four-client CPU passed 9/9 at 3× and 6/9 at 2×. Mixed transactions
+reached 2.170× median with 5,168,320 bytes allocated. Absolute peaks
+reached 161,480 KiB Lisp and 19,544 KiB for an individual C backend.
+Summed C peaks remain unscored.
+The DML and joined DML suites passed 215 C comparisons and 40 controlled
+concurrency cases, including separate checks for rollback and recovery.
+The portal, command completion, statement statistics, TOAST DML and
+concurrent VACUUM checks also passed.
+The local archive is `../pg-ha-artifacts/pg-mixed-stage.Wz2vRF`.
+These supplemental measurements leave Suite v1 unchanged.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

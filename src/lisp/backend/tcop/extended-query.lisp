@@ -421,7 +421,7 @@ analyzed predicate, ordering and limit, including every literal value."
                          (eql (first (pg-index-columns index)) (second column)))
                 (values index argument (second argument) (list* :parameter 1 (cddr argument)) (fourth raw))))))))))
 
-(defun bind-literal-scan-template (ast literal parameter table)
+(defun bind-literal-scan-template (ast literal parameter table &optional dml-p)
   "Match the complete parsed query except for the one proven key literal.
 Use the normal comparison input conversion for a quoted key, without
 applying the column length limit. A numeric input must retain its parsed
@@ -457,9 +457,73 @@ converting so name resolution errors retain precedence."
                                 (index-key-value-fits-p value cast-type type)))
                        (equal path (effective-sql-search-path))
                        (with-write-lock
-                         (and (eq table (select-table-or-error (getf current :from)))
+                         (and (eq table (if dml-p
+                                            (let ((target (getf current :table)))
+                                              (refresh-dml-catalog-bindings target)
+                                              (resolve-table-or-error target))
+                                            (select-table-or-error (getf current :from))))
                               (eq columns (pg-class-columns table)))))
               (values (if quoted (cast-sql-text-literal value type -1) value) parameter))))))))
+
+(defun literal-dml-template (ast prepared generation)
+  "Retain only a single-table integer equality and fixed, pure assignments.
+Check syntax as well as analyzed expressions so folding cannot hide a routine.
+Rebuild the qualification for each key. Executor state, index choice, relation
+admission, row checks and command snapshots remain statement-local."
+  (let* ((raw (getf ast :where))
+         (qual (getf prepared :where))
+         (literal (when (eq (first raw) :binop) (fourth raw)))
+         (argument (when (eq (first qual) :binop) (fourth qual)))
+         (table (getf prepared :table))
+         (planner #'prepare-dml-subqueries))
+    (labels ((integer-expression-p (form)
+               (and (consp form)
+                    (case (first form)
+                      (:column t)
+                      (:const (typep (second form) '(signed-byte 64)))
+                      (:binop (and (member (second form) '("+" "-" "*") :test #'equal)
+                                   (integer-expression-p (third form))
+                                   (integer-expression-p (fourth form))))))))
+      (unless (and (stringp (getf ast :table))
+                   (loop for (key value) on ast by #'cddr
+                         always (or (null value) (member key '(:type :table :alias :where :sets))))
+                   (eq (first literal) :const) (equal (second raw) "=")
+                   (eq (first (third raw)) :column) (integerp (second literal))
+                   (eq (first argument) :const) (equal (second qual) "=")
+                   (eq (first (third qual)) :col) (eql (second literal) (second argument))
+                   (member (expr-type argument) '(:int2 :int4 :int8))
+                   (eq (expr-type (third qual)) (expr-type argument))
+                   (every (lambda (item)
+                            (and (stringp (getf item :column))
+                                 (not (getf item :indices)) (not (getf item :slice))
+                                 (integer-expression-p (getf item :expr))))
+                          (getf ast :sets))
+                   (every #'batch-integer-update-assignment-p (getf prepared :sets)))
+        (return-from literal-dml-template nil)))
+    (let ((bind (bind-literal-scan-template ast literal argument table t)))
+      (when bind
+        (let ((base (copy-list prepared)))
+          (remf base :where)
+          (lambda (current)
+            (when (and (eq planner #'prepare-dml-subqueries)
+                       (eql generation *catalog-durable-generation*))
+              (let ((value (funcall bind current)))
+                (when (and value (eql generation *catalog-durable-generation*))
+                  (list* :where (list* :binop "=" (third qual)
+                                       (list* :const value (cddr argument)) (cddddr qual))
+                         base))))))))))
+
+(defun prepare-simple-dml (ast)
+  "Try the last simple mutation after publishing its original activity text."
+  (let* ((syntax (if (eq (first ast) :activity-statement-text) (cddr ast) ast))
+         (cached (car *simple-dml-cache*))
+         (generation *catalog-durable-generation*))
+    (or (and cached (funcall cached syntax))
+        (let ((prepared (prepare-dml-subqueries ast)))
+          (setf (car *simple-dml-cache*)
+                (when (eql generation *catalog-durable-generation*)
+                  (literal-dml-template syntax prepared generation)))
+          prepared))))
 
 (defun simple-scan-plan-current-p (cached generation)
   "Check the planner and catalog again after opening the relation."

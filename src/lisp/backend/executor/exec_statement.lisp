@@ -338,7 +338,8 @@ Advance the command ID after each successful non-transaction statement."
              (unwind-protect
                   (progn
                     (check-for-interrupts)
-                    (let ((*statement-command-start-advance-p* nil))
+                    (let ((*statement-command-start-advance-p* nil)
+                          (*simple-query-statement* ast))
                       (execute-simple-query-statement stream ast))
                     (when (and (eq (backend-state *backend*) :in-progress)
                                (not (member (getf ast :type) '(:begin :commit :rollback))))

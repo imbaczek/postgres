@@ -344,6 +344,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced socket writes from seven to one per transaction and saved
   4.43% CPU in paired batches. Serial passed 3/3 at 2.786× median.
   Pipeline and batch remain above target at 3.135× and 3.463×.
+  [Reuse of simple mutation analysis](BENCHMARKING-diagnostics.md#p01-reuse-of-simple-mutation-analysis)
+  reduced allocation by 9.7–10.3% across the three modes and improved
+  CPU in 22/24 paired trials. Fresh median CPU ratios were 2.610×
+  serial, 3.052× pipelined and 3.773× batched. The latter two remain open.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

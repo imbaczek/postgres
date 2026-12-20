@@ -966,10 +966,23 @@ and run before the destination coercion."
                (call-with-statement-execution-slice observation function)
              (finish-statement-observation observation :success))))))))
 
+(defvar *simple-dml-cache* nil
+  "One literal mutation template per frontend loop, or NIL outside a connection.")
+
+(defvar *simple-query-statement* nil
+  "The parsed statement being dispatched, excluding nested DML by identity.")
+
+(declaim (ftype function prepare-simple-dml))
+
 (defun dml-execution-preparation (ast)
-  (if (and *dml-bound-preparation* (eq ast (car *dml-bound-preparation*)))
-      (cdr *dml-bound-preparation*)
-      (prepare-dml-subqueries ast)))
+  (cond ((and *dml-bound-preparation* (eq ast (car *dml-bound-preparation*)))
+         (cdr *dml-bound-preparation*))
+        ((and *simple-dml-cache* (eq ast *simple-query-statement*)
+              (member (getf ast :type) '(:update :delete))
+              (not *statement-statistics-store*) (not *prepared-routine-bindings*)
+              (not *query-plan-instrumentation-p*) (not (backend-catalog-transaction *backend*)))
+         (prepare-simple-dml ast))
+        (t (prepare-dml-subqueries ast))))
 
 (defun revalidate-subquery-relations (relations)
   "Revalidate DML subquery reader relations and return RELATIONS."

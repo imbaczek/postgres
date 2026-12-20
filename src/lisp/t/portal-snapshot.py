@@ -469,6 +469,54 @@ def check_literal_inputs(server, reader, writer):
             writer.query("DROP TABLE input_probe")
 
 
+def check_literal_dml(server, reader, writer):
+    """Reuse only the analysis of fixed assignments and a changing integer key."""
+    writer.query("CREATE TABLE literal_write(k int, v int)")
+    writer.query("CREATE UNIQUE INDEX literal_write_key ON literal_write(k)")
+    writer.query("INSERT INTO literal_write VALUES (1, 10), (2, 20)")
+    server.control("""
+        (defparameter *write-analyses* 0)
+        (defparameter *write-analyzer* #'analyze-dml-subqueries)
+        (setf (symbol-function 'analyze-dml-subqueries)
+              (lambda (ast &rest args)
+                (when (equal (getf ast :table) "literal_write") (incf *write-analyses*))
+                (apply *write-analyzer* ast args)))""")
+    try:
+        update = "UPDATE literal_write SET v=v+1 WHERE k="
+        reader.query("BEGIN; " + update + "1; ROLLBACK")
+        reader.query(update + "2")
+        reader.query(update + "3")
+        server.control("(assert (= *write-analyses* 1))")
+        assert writer.query("SELECT * FROM literal_write ORDER BY k") == [["1", "10"], ["2", "21"]]
+        reader.query(update + "2147483648")
+        reader.query("UPDATE literal_write SET v=v+2 WHERE k=1")
+        server.control("(assert (= *write-analyses* 3))")
+        assert writer.query("SELECT * FROM literal_write ORDER BY k") == [["1", "12"], ["2", "21"]]
+        reader.query("SET search_path = pg_catalog")
+        try:
+            assert reader.observe("UPDATE literal_write SET v=v+2 WHERE k=2") == ("error", "42P01")
+        finally:
+            reader.query("RESET search_path")
+        writer.query("INSERT INTO literal_write VALUES (3, 2147483647)")
+        reader.query(update + "1")
+        assert reader.observe(update + "3") == ("error", "22003")
+        assert reader.query("SELECT v FROM literal_write WHERE k=3") == [["2147483647"]]
+        writer.query("DROP TABLE literal_write")
+        writer.query("CREATE TABLE literal_write(v int, k bigint)")
+        writer.query("INSERT INTO literal_write VALUES (30, 4294967296), (40, 4294967297)")
+        server.control("(setf *write-analyses* 0)")
+        delete = "DELETE FROM literal_write WHERE k="
+        reader.query(delete + "4294967296")
+        reader.query("BEGIN; " + delete + "4294967297; ROLLBACK")
+        server.control("(assert (= *write-analyses* 1))")
+        assert writer.query("SELECT * FROM literal_write") == [["40", "4294967297"]]
+        writer.query("ALTER TABLE literal_write RENAME COLUMN k TO other")
+        assert reader.observe(delete + "4294967297") == ("error", "42703")
+    finally:
+        server.control("(setf (symbol-function 'analyze-dml-subqueries) *write-analyzer*)")
+        writer.query("DROP TABLE literal_write")
+
+
 def check_simple_scan(server, reader, writer):
     """Reuse a plan across literals while resolving every value and admission anew."""
     writer.query("CREATE TABLE literal_probe(k int, v int)")
@@ -882,6 +930,7 @@ def run():
         [[runtime]] = writer.query("SELECT pg_catalog.pg_lisp_runtime()")
         assert runtime.startswith("SBCL "), runtime
         check_simple_scan(server, reader, writer)
+        check_literal_dml(server, reader, writer)
         check_partial_scan_fallback(server, reader, writer)
         check_parameter_plan(server, reader, writer)
         check_toast_parameter_plan(server, reader, writer)
