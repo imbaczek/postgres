@@ -2,6 +2,58 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing indexed integer range plans
+
+The earlier 57–59 ms narrow-range outliers remain unexplained. In three
+fresh server pairs, all 27 Lisp blocks of 200 counts took 26–35 ms of
+server CPU. Narrow-count profiles attributed about half the allocation
+samples to analysis and planning combined. Both repeated the same work
+even when the entire query was unchanged.
+
+The simple-query path now saves one additional plan per connection.
+For eligible integer ranges with plain column targets or native
+`COUNT(*)`, the full parsed statement must match, including bounds and
+residual predicates. As in C's `RevalidateCachedQuery` and `CheckCachedPlan`
+in `utils/cache/plancache.c`, reuse depends on valid bindings and a current
+plan. The Lisp path checks search path, table and column identity, catalog
+generation and storage before opening readers under the statement snapshot.
+
+Against `e9e9582919f`, eight alternating pairs per case on one core gave
+these median changes. Each block contained 200 statements except the
+30-query numeric join. The last three controls also ran in a separate
+process pair alongside the interleaved check.
+
+| Workload | CPU wins | Server CPU | Allocated bytes |
+|---|---:|---:|---:|
+| Narrow count | 8/8 | −28.85% | −52.10% |
+| Count with residual | 8/8 | −27.17% | −50.19% |
+| Numeric join | 3/8 | +0.38% | −1.31% |
+| Changing point keys | 3/8 | +4.39% | +0.29% |
+| Fixed range projection | 8/8 | −36.17% | −55.90% |
+| Changing bounds | 3/8 | +2.03% | +1.30% |
+
+With one shared slot, alternating point keys and changing ranges lost
+8/8 pairs (+22% CPU, +45.9% allocation). Separate slots for top-level
+equalities and other scans brought this to 4/8 wins (−1.35% CPU, +1.22%
+allocation). In that process pair, point and varying-range CPU changed
+by −9.79% and −5.42%, respectively. Neither control showed a consistent
+CPU change. Changing bounds still cost 1–2% more allocation. Fixed range
+projection again won 8/8 (−40.90% CPU).
+
+The supplemental P06 comparison against C used three fresh pairs per
+phase. Narrow and residual count CPU medians fell from 2.425× and 2.547×
+to 1.536× and 1.734×. CPU passed 24/24 at 3× on both builds and rose
+from 17/24 to 24/24 at 2×. The seventh new 2× pass was range EXPLAIN,
+outside the reuse path. Join EXPLAIN and numeric join CPU medians rose
+from 1.63× and 1.62× to 1.81× and 1.77×. The direct numeric join
+comparison above was flat.
+
+RSS growth passed 24/24 at 2× on both builds. Maximum absolute peak
+and maximum growth above ready in KiB were 165,896 and 6,528 for Lisp,
+28,548 and 13,832 for C. The parent comparison recorded 166,116 and
+6,344 for Lisp, 28,544 and 13,896 for C. Raw results and scripts are in
+`../pg-ha-artifacts/pg-range-profile.aevISv`. Suite v1 is unchanged.
+
 ## Paired single-session workload diagnostics
 
 [workload-reference.py](t/workload-reference.py) reads the workload-memory

@@ -299,7 +299,18 @@ The state survives transaction boundaries until terminal backend cleanup."
        prepared)))
   prepared)
 
-(defun plain-scan-projection-p (ast relations &optional ordered-p)
+(defun plain-count-projection-p (ast prepared)
+  "COUNT(*) has no input expression to retain. Check the original spelling
+and the native aggregate so a routine or a folded argument cannot qualify."
+  (let ((targets (getf ast :targets))
+        (aggregates (getf prepared :aggregates)))
+    (and (null (rest targets))
+         (equal (getf (first targets) :expr) '(:func "count" nil :call-star t))
+         (null (rest aggregates))
+         (eq (getf (first aggregates) :kind) :count)
+         (getf (first aggregates) :native-oid))))
+
+(defun plain-scan-projection-p (ast relations &optional ordered-p count-p)
   "Exclude extra relations, computed targets and clauses with their own dependencies."
   (let ((spec (first relations)))
     (and spec (null (rest relations))
@@ -311,15 +322,26 @@ The state survives transaction boundaries until terminal backend cleanup."
                always (or (null value)
                           (and ordered-p (member key '(:order-by :limit)))
                           (member key '(:type :targets :from :from-alias :where :normalized-statement-text))))
-         (every (lambda (target) (let ((expr (getf target :expr)))
-                                   (and (consp expr) (eq (first expr) :column))))
-                (getf ast :targets)))))
+         (or count-p (every (lambda (target) (let ((expr (getf target :expr)))
+                                               (and (consp expr) (eq (first expr) :column))))
+                            (getf ast :targets))))))
 
 (defvar *simple-scan-cache* nil
   "Connection-local pair of a literal plan and its admitted parameter scan.")
 
 (defstruct simple-scan-plan
   generation index plan columns (planner #'plan-prepared-select) literal-template)
+
+(defvar *simple-range-cache* nil
+  "Separate connection-local plan and admission for non-point statements.")
+
+(defun simple-scan-cache-slot (ast)
+  "Keep changing ranges from evicting reusable point probes. This syntax
+check only chooses a slot. Both slots require full validation on every hit."
+  (let ((where (getf ast :where)))
+    (if (and (eq (first where) :binop) (equal (second where) "="))
+        *simple-scan-cache*
+        *simple-range-cache*)))
 
 (defun simple-expression-probe (raw qual)
   "Recognize a native unary integer key compared with a literal, optionally
@@ -387,18 +409,25 @@ analyzed predicate, ordering and limit, including every literal value."
        (reusable-scan-qualification-p (getf ast :where) (getf prepared :where) nil)))
 
 (defun simple-scan-index (ast prepared)
-  "Admit parameterized equalities or a fully matched literal ordered scan."
+  "Admit parameterized equalities or fully matched integer scans."
   (let ((raw (getf ast :where))
         (qual (getf prepared :where))
         (table (getf prepared :table))
-        (order (getf ast :order-by)))
+        (order (getf ast :order-by))
+        (count-p (and (getf prepared :aggregate-p) (plain-count-projection-p ast prepared))))
     (unless (and table (member (first raw) '(:binop :and))
                  (or (not order) (consider-ordered-scan-p))
-                 (plain-scan-projection-p ast (getf prepared :relations) order)
+                 (plain-scan-projection-p ast (getf prepared :relations) order count-p)
                  (eq table (getf (first (getf prepared :relations)) :table)))
       (return-from simple-scan-index nil))
+    (when count-p
+      (return-from simple-scan-index
+        (and (not order) (reusable-scan-qualification-p raw qual nil) :exact)))
     (when order
       (return-from simple-scan-index (and (ordered-literal-scan-p ast prepared) :ordered)))
+    (when (and (or (eq (first raw) :and) (member (second raw) '("<" ">" "<=" ">=") :test #'equal))
+               (reusable-scan-qualification-p raw qual nil))
+      (return-from simple-scan-index :exact))
     (when (or (eq (first raw) :and) (eq (first (third raw)) :func) (eq (first (fourth raw)) :func))
       (return-from simple-scan-index (simple-expression-scan-index table raw qual)))
     (when (and (equal (second raw) "=")
@@ -420,6 +449,17 @@ analyzed predicate, ordering and limit, including every literal value."
                          (null (rest (pg-index-columns index)))
                          (eql (first (pg-index-columns index)) (second column)))
                 (values index argument (second argument) (list* :parameter 1 (cddr argument)) (fourth raw))))))))))
+
+(defun literal-scan-source-current-p (current path table columns dml-p)
+  "Reopen the original name before accepting a saved literal plan."
+  (and (equal path (effective-sql-search-path))
+       (with-write-lock
+         (and (eq table (if dml-p
+                            (let ((target (getf current :table)))
+                              (refresh-dml-catalog-bindings target)
+                              (resolve-table-or-error target))
+                            (select-table-or-error (getf current :from))))
+              (eq columns (pg-class-columns table))))))
 
 (defun bind-literal-scan-template (ast literal parameter table &optional dml-p)
   "Match the complete parsed query except for the one proven key literal.
@@ -455,14 +495,7 @@ converting so name resolution errors retain precedence."
                                 (eq input-type (sql-integer-literal-type value))
                                 (index-key-value-fits-p value input-type cast-type)
                                 (index-key-value-fits-p value cast-type type)))
-                       (equal path (effective-sql-search-path))
-                       (with-write-lock
-                         (and (eq table (if dml-p
-                                            (let ((target (getf current :table)))
-                                              (refresh-dml-catalog-bindings target)
-                                              (resolve-table-or-error target))
-                                            (select-table-or-error (getf current :from))))
-                              (eq columns (pg-class-columns table)))))
+                       (literal-scan-source-current-p current path table columns dml-p))
               (values (if quoted (cast-sql-text-literal value type -1) value) parameter))))))))
 
 (defun literal-dml-template (ast prepared generation)
@@ -537,11 +570,13 @@ admission, row checks and command snapshots remain statement-local."
 
 (defun prepare-simple-scan-result (ast prepared cache generation index operand value parameter &optional literal)
   "Reuse the physical shape after fresh analysis or a validated template match.
-A NIL PREPARED means only the already checked probe value needs binding.
+A NIL PREPARED means the template checked the entire statement. Only
+parameterized matches need to install a new value.
 Return an admitted scan only for an exact match. Each execution registers
 fresh readers and uses its statement snapshot and literal. Clear both cache entries
 until admission succeeds."
-  (let* ((qual (getf prepared :where))
+  (let* ((exact-p (eq index :exact))
+         (qual (getf prepared :where))
          (cached (shiftf (car cache) nil))
          (admitted (shiftf (cdr cache) nil))
          (plan (and cached (simple-scan-plan-plan cached)))
@@ -552,10 +587,11 @@ until admission succeeds."
             (setf (query-execution-owner-binding *query-execution-owner* '*query-parameter-values*) values
                   (query-execution-owner-binding *query-execution-owner* '*query-parameter-types*) types)
             ;; The immediate reader binds both specials for this statement only.
-            (setf *query-parameter-values* values *query-parameter-types* types)))
-      (unless prepared
-        (return-from prepare-simple-scan-result
-          (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
+            (setf *query-parameter-values* values *query-parameter-types* types))))
+    (unless prepared
+      (return-from prepare-simple-scan-result
+        (values plan (getf previous :targets) (simple-scan-plan-columns cached) cached admitted)))
+    (when parameter
       (setf (getf prepared :where)
             (if (eq operand (fourth qual))
                 (list* :binop "=" (third qual) parameter (cddddr qual))
@@ -572,7 +608,7 @@ until admission succeeds."
     (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
       ;; For literal bounds, inspect the winning path instead of looking
       ;; up candidate indexes a second time before planning.
-      (when (eq index :ordered)
+      (when (or exact-p (eq index :ordered))
         (let ((chosen (select-reader-index (first (getf (query-plan-prepared plan) :relations)))))
           (setf index (and chosen (not (pg-index-predicate chosen))
                            (not (index-has-expressions-p chosen)) chosen))))
@@ -581,9 +617,17 @@ until admission succeeds."
                 (make-simple-scan-plan :generation generation :index index
                                        :plan plan :columns columns
                                        :literal-template
-                                       (when literal
-                                         (bind-literal-scan-template ast literal parameter
-                                                                     (getf prepared :table)))))))))
+                                       (cond
+                                         (exact-p
+                                          (let* ((table (getf prepared :table))
+                                                 (layout (pg-class-columns table))
+                                                 (path (effective-sql-search-path)))
+                                            (lambda (current)
+                                              (and (equal ast current)
+                                                   (literal-scan-source-current-p current path table layout nil)))))
+                                         (literal
+                                          (bind-literal-scan-template ast literal parameter
+                                                                      (getf prepared :table))))))))))
 
 (defun simple-scan-eligible-p (cache)
   (and cache (not *query-plan-instrumentation-p*)
@@ -635,8 +679,8 @@ until admission succeeds."
 (defun reusable-scan-qualification-p (raw analyzed key)
   "Match raw and analyzed trees so constant folding cannot hide dependencies.
 KEY is the analyzed equality retained by the index path. Only that term
-may use noninteger operands. The executor evaluates the other comparisons
-and integer arithmetic with each portal's own parameters."
+may use noninteger operands. With NIL KEY, exact scans must match the
+entire integer predicate, including literal bounds and residual arithmetic."
   (labels ((operand-p (syntax expr)
              (and (member (expr-type expr) '(:int2 :int4 :int8))
                   ;; Analysis promotes mixed integer operands. Match the same
@@ -853,7 +897,7 @@ its reader registration and RowDescription have already completed."
                        (extended-parameter-scan-relations admitted) admitted))
             (call-with-extended-select-plan
              statement execution (null snapshot) #'install
-             (and snapshot (not (extended-portal-sql-cursor-p portal)) *simple-scan-cache*)))))))
+             (and snapshot (not (extended-portal-sql-cursor-p portal)) (simple-scan-cache-slot (extended-statement-ast statement)))))))))
 
 (defvar *extended-data-row-buffer-in-use-p* nil
   "Keep nested encoders from overwriting the backend buffer while a batch is pending.")
@@ -1444,7 +1488,7 @@ without repeating admission or sending a second description."
 (defun exec-select (stream ast)
   "Run a simple query to completion, opening a portal only for general execution."
   (let ((*query-parameter-values* nil) (*query-parameter-types* nil) (*select-result-formats* nil))
-    (multiple-value-bind (count admitted) (try-simple-index-result stream ast *simple-scan-cache*)
+    (multiple-value-bind (count admitted) (try-simple-index-result stream ast (simple-scan-cache-slot ast))
       (when count (return-from exec-select (send-command-complete stream "SELECT" count)))
       (let ((portal (make-extended-portal :statement (make-extended-statement :ast ast :types (and admitted *query-parameter-types*))
                                           :values (and admitted *query-parameter-values*)))

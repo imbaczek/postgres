@@ -599,6 +599,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   with one nullable input column. All eight supplemental P06 CPU
   medians passed 3×. The first narrow-range sample missed on both
   revisions without measured GC CPU.
+- [x] [Reuse indexed integer range plans](BENCHMARKING-diagnostics.md#reusing-indexed-integer-range-plans)
+  for identical simple queries. Narrow and residual counts won all 16
+  paired comparisons with 27–29% less CPU and 50–52% less allocation.
+  Keep the changing-bound and interleaved point controls.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need multi-column offsets,

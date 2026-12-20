@@ -754,6 +754,7 @@ decoded strings. Bind decodes text and copies binary fields before publication."
 (defun backend-loop (stream)
   "Process frontend messages until termination or suppressed output closes the session."
   (let ((*simple-scan-cache* (list nil))
+        (*simple-range-cache* (list nil))
         (*simple-dml-cache* (list nil))
         (*simple-query-parses* (make-array 16 :initial-element nil))
         (*ordered-scan-history* (cons nil t))

@@ -591,6 +591,46 @@ def check_literal_versions(server, reader, writer, query):
     assert snapshot_count(server) == before
 
 
+def check_literal_ranges(server, reader, writer):
+    """Only identical integer ranges may reuse both the plan and admission."""
+    filtered = "FROM literal_probe WHERE k >= 77 AND k < 80 AND v % 2 = 0"
+    count = "SELECT count(*) " + filtered
+    server.control("(setf *probe-plans* nil *probe-template-hits* 0)")
+    reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    assert reader.query(count) == [["2"]]
+    writer.query("UPDATE literal_probe SET v = 90 WHERE k = 78")
+    assert reader.query(count) == [["2"]]
+    reader.query("COMMIT")
+    assert reader.query(count) == [["3"]]
+    server.control("""
+        (assert (= 2 *probe-template-hits*))
+        (assert (= 3 (length *probe-plans*)))
+        (assert (every (lambda (plan) (eq plan (first *probe-plans*))) *probe-plans*))""")
+    assert reader.query(count.replace("< 80", "< 79")) == [["2"]]
+    assert reader.query(count.replace("% 2", "% 3")) == [["2"]]
+    project = "SELECT k " + filtered
+    for _ in range(2):
+        assert sorted(reader.query(project)) == [["77"], ["78"], ["79"]]
+    server.control("(assert (= 3 *probe-template-hits*))")
+    reader.query("SET search_path = pg_catalog")
+    assert reader.observe(project) == ("error", "42P01")
+    reader.query("RESET search_path")
+    assert reader.query(count) == [["3"]]
+    writer.query("ANALYZE literal_probe")
+    assert reader.query(count) == [["3"]]
+    server.control("(assert (= 3 *probe-template-hits*))")
+    # Neither a changing range nor a new point key should evict the other plan.
+    point = "SELECT v FROM literal_probe WHERE k = "
+    assert reader.query(point + "77") == [["88"]]
+    assert reader.query(count) == [["3"]]
+    assert reader.query(count.replace("< 80", "< 79")) == [["2"]]
+    assert reader.query(point + "78") == [["90"]]
+    server.control("(assert (= 5 *probe-template-hits*))")
+    writer.query("UPDATE literal_probe SET v = 89 WHERE k = 78")
+    assert reader.query(count) == [["2"]]
+    return count
+
+
 def check_simple_scan(server, reader, writer):
     """Reuse a plan across literals while resolving every value and admission anew."""
     writer.query("CREATE TABLE literal_probe(k int, v int)")
@@ -657,13 +697,17 @@ def check_simple_scan(server, reader, writer):
         assert reader.query("SELECT v, k, v FROM literal_probe WHERE k = '1'") == [["90", "1", "90"]]
         assert reader.query("SELECT v, k, v FROM literal_probe WHERE k = '2'") == [["13", "2", "13"]]
         assert reader.query("SELECT k FROM literal_probe WHERE k = '1'") == [["1"]]
-        writer.query("DROP INDEX literal_key")
-        writer.query("INSERT INTO literal_probe VALUES (1, 91)")
-        assert sorted(reader.query(query + "'1'")) == [["90"], ["91"]]
-        # Grow past the sequential-scan crossover for expression keys.
+        # Grow past the sequential-scan crossover for ranges and expression keys.
         for start in range(500, 4000, 500):
             writer.query("INSERT INTO literal_probe VALUES " +
                          ",".join(f"({i},{i + 11})" for i in range(start, start + 500)))
+        writer.query("ANALYZE literal_probe")
+        count = check_literal_ranges(server, reader, writer)
+        writer.query("DROP INDEX literal_key")
+        assert reader.query(count) == [["2"]]
+        server.control("(assert (= 5 *probe-template-hits*))")
+        writer.query("INSERT INTO literal_probe VALUES (1, 91)")
+        assert sorted(reader.query(query + "'1'")) == [["90"], ["91"]]
         writer.query("CREATE INDEX literal_abs ON literal_probe(abs(k)) WHERE v < 100")
         writer.query("ANALYZE literal_probe")
         server.control("(setf *probe-plans* nil *probe-template-hits* 0)")
