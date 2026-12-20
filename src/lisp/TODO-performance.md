@@ -428,6 +428,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   over resident nested-loop inputs. Unkeyed CPU medians fell from
   3.10× and 3.09× to 0.23× and 0.85× C. All six comparison cases
   passed 18/18 CPU pairs and the fixed P05.join controls passed 45/45.
+- [ ] Close the [P05 paired hash and loop gaps](BENCHMARKING-joins.md#p05-paired-hash-and-loop-diagnostics).
+  The five supplemental jobs passed 22/39 CPU and 39/39 RSS pairs.
+  Start with resident fixed-width COUNT(*) joins (3.759× million-row
+  probe) and the 64kB plain loop (4.505×, 206 MB allocated). Both
+  small hash and parameterized controls missed at both budgets.
 - [x] Reduce P06 ANALYZE CPU for a 300-row sample target. The
   [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
   met 3× on all eight default CPU medians and 24/24 RSS pairs.

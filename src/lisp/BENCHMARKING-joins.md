@@ -2,6 +2,65 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P05 paired hash and loop diagnostics
+
+At engine `4120c99f1be`, run from `src/lisp/t` with the qualification
+environment and a dedicated CPU. These five existing diagnostic jobs
+remain outside the 167 Suite v1 phases.
+
+```sh
+taskset -c 6 python3 -B join-reference.py --postgres-bin "$PG_C_BINDIR" > join.jsonl
+python3 -B join-reference.py --report join.jsonl > join.json
+python3 -B performance-report-tests.py
+```
+
+Each job uses three fresh server pairs. The runner shares the original
+fixtures, independent result checks and index definitions. It warms
+each query with EXPLAIN ANALYZE, then times one execution. It records
+the C session backend and the Lisp server. RSS growth includes setup,
+warmup and earlier phases on that server. A flat high-water mark during
+timing therefore says little about a single query's memory use.
+
+C runs serially with merge joins disabled and the requested join method
+favored. Lisp uses its existing diagnostic overrides for the two loop
+controls. Both engines used indexed probes into hash_probe 256 times
+for the parameterized control. C used an index-only scan. In the plain
+loop C materialized 256 inner rows and Lisp buffered 10,000. Compare
+these as explicit algorithm controls, with different physical plans.
+Equal work_mem settings also permit different hash budgets in C and Lisp.
+
+Of 39 pairs, 22 passed 3× CPU and 17 passed 2×. Seven of 13 CPU medians
+passed 3×. All 39 passed 2× RSS growth. Absolute peaks reached 190,524 KiB
+for Lisp and 101,492 KiB for C. Ratios below are median / worst across
+pairs. CPU time and Lisp allocation are medians.
+
+| Job and path | work_mem | CPU × | CPU ms Lisp / C | Lisp bytes | Worst RSS growth × |
+|---|---|---:|---:|---:|---:|
+| probe hash | 4MB | 3.759 / 3.801 | 102.492 / 27.008 | 2,221,104 | 0.423 |
+| probe hash | 64kB | 2.304 / 2.306 | 61.775 / 26.944 | 1,490,848 | 0.424 |
+| build hash | 4MB | 0.906 / 0.918 | 183.721 / 202.695 | 11,129,952 | 0.343 |
+| wide hash | 4MB | 0.042 / 0.043 | 4.149 / 97.641 | 2,178,448 | 0.361 |
+| wide hash | 64kB | 0.078 / 0.080 | 7.748 / 99.215 | 4,718,352 | 0.364 |
+| single hash | 4MB | 1.540 / 2.066 | 208.928 / 135.816 | 318,928 | 0.133 |
+| single hash | 64kB | 0.009 / 0.009 | 1.167 / 135.543 | 217,968 | 0.142 |
+| loops hash | 4MB | 3.673 / 3.955 | 1.350 / 0.357 | 254,816 | 0.129 |
+| loops hash | 64kB | 6.873 / 7.214 | 2.317 / 0.343 | 696,832 | 0.137 |
+| loops plain | 4MB | 1.894 / 1.960 | 81.857 / 42.866 | 1,702,224 | 0.291 |
+| loops plain | 64kB | 4.505 / 4.580 | 191.731 / 42.217 | 205,579,008 | 0.617 |
+| loops parameterized | 4MB | 3.427 / 3.626 | 0.775 / 0.217 | 460,000 | 0.511 |
+| loops parameterized | 64kB | 3.478 / 3.804 | 0.753 / 0.220 | 524,000 | 0.511 |
+
+The million-row probe spent no measured CPU in GC. At 4MB it used the
+general hash iterator. At 64kB it used the fixed-width key counter and
+4,002,048 temporary bytes. The single-key case repeated the same split
+over 5,120,000 matches. In the 64kB plain loop, GC took 8.6–9.3 ms of
+roughly 192 ms CPU. Replay allocation and inner orientation merit study.
+
+Local archive `../pg-ha-artifacts/pg-join-reference.LUdfk0` contains
+the raw pairs, JSON report, plans and all five original diagnostic
+reruns. Their match counts, spill sizes and loop counts agreed with the
+December 20 archive. The report reproduced byte for byte.
+
 ## Pulling plain aggregate inputs directly
 
 The P05 cross join profile attributed 9.4% of self samples to the

@@ -11,6 +11,48 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_join_diagnostics(self):
+        joins = runpy.run_path(str(Path(__file__).with_name("join-reference.py")))
+        configs = joins["configurations"]()
+        self.assertEqual(len(configs), 13)
+        rows = []
+        for name, config in configs.items():
+            case, job, phase = name.split(".", 2)
+            outer = {"Node Type": "Seq Scan", "Relation Name": "hash_build",
+                     "Actual Rows": config["build_rows"]}
+            inner = {"Node Type": "Seq Scan"}
+            if config["algorithm"] == "parameterized":
+                inner = {"Node Type": "Index Scan", "Index Name": "hash_probe_key",
+                         "Index Cond": "(k = b.k)", "Actual Rows": 1, "Actual Loops": 256}
+            target = "Hash Join" if config["algorithm"] == "hash" else "Nested Loop"
+            node = {"Node Type": target, "Actual Rows": config["matches"],
+                    "Actual Loops": 1, "Plans": [outer, inner]}
+            rows.extend(dict(engine=engine, case=case + "." + job, phase=phase, sample=sample,
+                             workload=config, plan=json.dumps([{"Plan": node}]), cpu_ns=100,
+                             wall_ns=200, ready_rss_kib=100, peak_before_kib=110,
+                             peak_after_kib=112, peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0)
+                        for sample in range(1, 4) for engine in ("c", "lisp"))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return joins["report"](path)
+
+            self.assertEqual(report(rows).keys(), configs.keys())
+            with self.assertRaisesRegex(ValueError, "missing"):
+                report(rows[:-1])
+            row = next(r for r in rows if r["phase"] == "parameterized.4MB")
+            plan = json.loads(row["plan"])
+            plan[0]["Plan"]["Plans"][1]["Actual Loops"] = 1
+            row["plan"] = json.dumps(plan)
+            with self.assertRaisesRegex(ValueError, "parameterized"):
+                report(rows)
+            plan[0]["Plan"]["Actual Rows"] = 0
+            row["plan"] = json.dumps(plan)
+            with self.assertRaisesRegex(ValueError, "match count"):
+                report(rows)
+
     def test_planner_diagnostics(self):
         planner = runpy.run_path(str(Path(__file__).with_name("planner-reference.py")))
         plans = {

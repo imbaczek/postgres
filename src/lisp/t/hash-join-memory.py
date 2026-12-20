@@ -81,6 +81,11 @@ def join_plan_metrics(sql, query, algorithm, matches):
     )
 
 
+def create_join_indexes(sql):
+    sql.query("CREATE INDEX hash_probe_key ON hash_probe(k)")
+    sql.query("CREATE INDEX hash_build_key ON hash_build(k)")
+
+
 def algorithms(server, sql, compare_loops):
     yield "hash"
     if compare_loops:
@@ -91,8 +96,7 @@ def algorithms(server, sql, compare_loops):
             "      (constantly nil))"
         )
         yield "nested"
-        sql.query("CREATE INDEX hash_probe_key ON hash_probe(k)")
-        sql.query("CREATE INDEX hash_build_key ON hash_build(k)")
+        create_join_indexes(sql)
         # Prefer the existing index candidate for the inner side even for
         # a small fixture where the cost model chooses a sequential scan.
         server.control(
@@ -105,26 +109,32 @@ def algorithms(server, sql, compare_loops):
         yield "parameterized"
 
 
-def benchmark(server, sql, args):
+def prepare_join(sql, args):
     payload = None
     if args.payload == "external":
         payload = "".join(random.Random(19).choices("0123456789abcdefghijklmnopqrstuvwxyz", k=6400))
     build = load_input(sql, "hash_build", args.build_rows, args.distribution, payload)
     probe = load_input(sql, "hash_probe", args.probe_rows, args.distribution, matching_keys=build)
-    physical_width = verify_external_payload(server, len(payload)) if payload is not None else None
     matches = sum(probe[key] * count for key, count in build.items())
     expected = [str(matches)]
     extra = ", max(length(b.payload))" if payload is not None else ""
     if payload is not None:
         expected.append(str(len(payload)))
     query = f"SELECT count(*){extra} FROM hash_probe p JOIN hash_build b ON p.k = b.k"
+    return query, expected, len(payload) if payload is not None else None
+
+
+def benchmark(server, sql, args):
+    query, expected, payload_bytes = prepare_join(sql, args)
+    physical_width = verify_external_payload(server, payload_bytes) if payload_bytes else None
+    matches = int(expected[0])
 
     def run():
         result = sql.query(query)
         assert result == [expected], (result, expected)
 
     for algorithm in algorithms(server, sql, args.compare_loops):
-        for work_mem in args.work_mem or ("4MB", "64kB"):
+        for work_mem in args.work_mem:
             sql.query(f"SET work_mem = '{work_mem}'")
             temp, counters = join_plan_metrics(sql, query, algorithm, matches)
             for sample in range(args.samples):
@@ -144,7 +154,7 @@ def positive_integer(text):
     return value
 
 
-def main():
+def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe-rows", default=10000, type=positive_integer)
     parser.add_argument("--build-rows", type=positive_integer)
@@ -153,9 +163,16 @@ def main():
     parser.add_argument("--work-mem", action="append", metavar="SIZE")
     parser.add_argument("--samples", default=1, type=positive_integer)
     parser.add_argument("--compare-loops", action="store_true", help="also measure both nested loop paths")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.work_mem:
+        args.work_mem = ("4MB", "64kB")
     if args.build_rows is None:
         args.build_rows = 96 if args.payload == "external" else 512
+    return args
+
+
+def main():
+    args = options()
     server = memory["OwnedLisp"]()
     try:
         server.start()
