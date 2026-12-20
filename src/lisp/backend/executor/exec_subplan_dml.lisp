@@ -1775,16 +1775,19 @@ On success also return its last required zero-based column, or -1 for none."
                        (integer-operand-p (third form)) (integer-operand-p (fourth form)))))))
       (values (or (null where) (predicate-p where)) last-slot))))
 (defconstant +dml-page-batch-size+ 64)
-(defun map-dml-page-batches (prepared table scalar publish toast-demand &key decode-through inline-only-p)
+(defun map-dml-page-batches (prepared table scalar publish toast-demand &key decode-through inline-only-p (page-limit 1))
   "Offer distinct TIDs from one target scan without a joined source.
 Replay a rejected group in its original expression environment. Return only
 the number published in batches. INLINE-ONLY-P keeps expanded TOAST values
-out of the pending group and preserves their origins through scalar execution."
+out of the pending group and preserves their origins through scalar execution.
+Only UPDATE admits multiple pages. Keep distinct blocks increasing within each batch
+so a private page is never published twice from the same validation."
   (let ((block nil)
         (candidates nil)
         (candidate-origins nil)
         (presence nil)
         (size 0)
+        (pages 0)
         (published 0))
     (flet ((flush ()
              (when candidates
@@ -1799,7 +1802,7 @@ out of the pending group and preserves their origins through scalar execution."
                            for origins in candidate-origins
                            do (let ((*query-row-origins* origins))
                                 (funcall scalar candidate #() (htup-values candidate) nil)))))
-               (setf candidates nil candidate-origins nil size 0))))
+               (setf candidates nil candidate-origins nil size 0 pages 0 block nil))))
       (stream-joined-dml-candidates
        prepared table
        (lambda (candidate source environment modified-p)
@@ -1810,8 +1813,13 @@ out of the pending group and preserves their origins through scalar execution."
                (flush)
                (funcall scalar candidate source environment modified-p))
              (let ((candidate-block (htup-block candidate)))
-               (when (or (= size +dml-page-batch-size+) (not (eql block candidate-block)))
+               ;; Stop at a page boundary once half full to avoid splitting dense pages.
+               (when (or (= size +dml-page-batch-size+)
+                         (and candidates (/= block candidate-block)
+                              (or (< candidate-block block) (= pages page-limit)
+                                  (>= size (ash +dml-page-batch-size+ -1)))))
                  (flush))
+               (unless (and candidates (= block candidate-block)) (incf pages))
                (setf block candidate-block
                      presence *query-row-presence*)
                (incf size)
@@ -2234,7 +2242,7 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                      (publish-indexed-insert-batch table rel xid indexes rows
                                                    :inline-toast-p t :branch-scratch scratch
                                                    :update-candidates candidates)))))
-             toast-demand :inline-only-p t))
+             toast-demand :inline-only-p t :page-limit 8))
           (progn
             (stream-joined-dml-candidates prepared table scalar toast-demand)
             0)))))

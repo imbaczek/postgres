@@ -2,6 +2,48 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 sparse updates across heap pages
+
+The [UPDATE scanner](backend/executor/exec_subplan_dml.lisp) used to flush
+after every source page. A sparse UPDATE now batches up to 64 rows from
+at most eight increasing source pages, stopping at a page boundary once
+half full. Dense scans can still flush within a page. DELETE remains
+page-local. As in [heap_update](../backend/access/heap/heapam.c), a
+successor TID belongs to exactly one old tuple. Under the writer lock,
+[heap publication](backend/access/heap/heapam.lisp) validates all source
+pages before inserting anything. A conflict at this point replays the
+group in scan order. Insertion can compact a source page, so reload any
+source that received successors before linking the old versions.
+
+On CPU 8 alternate five functions from `43baec7c47a` with the candidate
+in one server, with C between arms. Keep eight pairs after warmup per
+width on the existing 2,048-row varchar(127) workload. Move 512 keys
+by 4,096 or increment a non-key column. The dense int4 control updates
+all rows. Compare all results. Median paired changes include GC.
+
+| Case | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤3× C before → after |
+|---|---:|---:|---:|---:|---:|
+| Move int2, int4, int8 keys | 21/24 | −11.71% | −8.80% | −0.73% | 16 → 21 |
+| Retain keys | 20/24 | −7.28% | −7.79% | −0.90% | 20 → 22 |
+| Dense | 4/8 | −3.35% | −1.81% | −0.44% | 5 → 5 |
+
+Tracing recorded 15 groups for the 512 int4 moves and 44 single-page
+groups for dense updates. Separate savepoint checks covered successor
+insertion back onto source pages. The concurrency test forces a wait on
+the second of four sparse matches and verifies each increment exactly once.
+Across CPUs 6, 8 and 12 the original UPDATE used 5.30% less median paired
+CPU. Four-client mixed rose 4.18% on CPU 6 alone. Across all three cores
+it split 12/24 CPU wins with −0.31% CPU and +0.75% allocation.
+
+On fresh servers key moves took 2.009×, 2.061× and 2.214× median C CPU
+for int2, int4 and int8. All nine pairs passed 3×. The bulk UPDATE and
+serial controls passed 12/12 and the serial, pipeline and batch recovery
+workloads passed 9/9. Across these 30 pairs three met 2× CPU and all
+met 2× RSS growth. Maximum absolute peak and growth in KiB were
+160916 and 468 for Lisp, 19656 and 5172 for C. These supplemental runs
+leave Suite v1 unchanged. Scripts, trial, final logs and raw measurements
+are in `../pg-ha-artifacts/pg-keymove.6CZzGe`.
+
 ## P02 counting scan rows during scalar reduction
 
 The [scalar reducer](backend/executor/exec_cursor.lisp) can now account

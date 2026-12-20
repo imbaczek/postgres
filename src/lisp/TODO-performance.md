@@ -487,7 +487,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Leaf packing and direct probes](BENCHMARKING-diagnostics.md#p01-wide-update-leaf-packing-and-unique-probes)
   brought int2, int4 and int8 medians to 2.76×, 2.64× and 2.62×.
   All 12 fresh bulk and serial controls passed.
-- [ ] Reduce the cost of moving indexed keys into an empty range.
+- [x] Reduce the cost of moving indexed keys into an empty range.
   The same varchar(127) batches with `SET id=id+4096` still took
   3.20×, 3.29× and 3.11× median C CPU.
   [Filtering before decoding payloads](BENCHMARKING-diagnostics.md#p01-filtering-update-before-decoding-payloads)
@@ -500,6 +500,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   from 22 to 19. Fresh moves passed 8/9 at 3× CPU and 9/9 at 2× RSS.
   Keep the dense control, which allocated 18% less with 17/24 CPU
   passes against 18/24 previously.
+  [Batching sparse updates across pages](BENCHMARKING-diagnostics.md#p01-sparse-updates-across-heap-pages)
+  reduced paired CPU 11.71% on moves and 7.28% on retained keys.
+  All nine fresh moves met 3× CPU and 2× RSS growth. The shared-server
+  comparisons still had three CPU misses on moves and two on retained keys.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

@@ -223,6 +223,25 @@ grep -q '^UPDATE 3$' "$TMP/batch-waiter.out" || fail "batch replay lost rows"
 [ "$(scalar -c 'select value from update_batch order by id')" = "$(printf '1\n11\n1')" ] \
     || fail "batch replay did not use the committed version exactly once"
 
+# Sparse hits span source pages. A conflict on the second hit must
+# recheck the complete group before publishing any successor links.
+run -c "create table sparse_update (id int primary key, v int, payload varchar(127))" \
+    -c "insert into sparse_update select i,0,'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' from generate_series(1,256) g(i)" >/dev/null
+start_writer "$TMP/sparse.sql" "$TMP/sparse-writer.out" 74113 \
+    "update sparse_update set v = 10 where id = 128"
+run -c "update sparse_update set id = id + 4096, v = v + 1 where id % 64 = 0" \
+    > "$TMP/sparse-waiter.out" 2>&1 &
+WAITER=$!
+await_xid_wait
+finish_writer
+wait "$WAITER" || fail "sparse batch waiter failed"
+WAITER=
+grep -q '^UPDATE 4$' "$TMP/sparse-waiter.out" || fail "sparse replay lost rows"
+[ "$(scalar -c 'select id,v from sparse_update where v > 0 order by id')" = '4160|1
+4224|11
+4288|1
+4352|1' ] || fail "sparse replay lost or repeated an update"
+
 # The old row matches B's predicate when its statement starts. A commits a
 # value that makes the predicate false; B must follow the chain and return 0.
 run -c "create table update_predicate (id int, value int)" >/dev/null
