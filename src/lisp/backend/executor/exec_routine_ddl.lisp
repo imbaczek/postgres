@@ -935,21 +935,27 @@ sharing the compiled operands."
                              (lambda (arguments)
                                (let ((,a (funcall read-left arguments)) (,b (funcall read-right arguments)))
                                  ,@body))))))
-           (if (eq type :bool)
-               (let ((predicate (integer-routine-comparison-predicate operator)))
-                 (binary-reader (a b) left right
-                                (if (or (eq a +null+) (eq b +null+)) +null+ (funcall predicate a b))))
-               (let ((arithmetic (sql-integer-arithmetic-operator operator)))
-                 (declare (inline sql-arith))
-                 ;; A literal width lets SBCL inline only the relevant bounds check.
-                 (macrolet ((checked-evaluator (width left right arithmetic)
-                              `(binary-reader (a b) ,left ,right
-                                              (sql-strict-let ((value (sql-arith operator a b ,arithmetic)))
-                                                (pg.sql-runtime:check-sql-integer-width value ,width)))))
-                   (ecase type
-                     (:int2 (checked-evaluator :int2 left right arithmetic))
-                     (:int4 (checked-evaluator :int4 left right arithmetic))
-                     (:int8 (checked-evaluator :int8 left right arithmetic)))))))))
+           (case type
+             (:bool
+              (let ((predicate (integer-routine-comparison-predicate operator)))
+                (binary-reader (a b) left right
+                               (if (or (eq a +null+) (eq b +null+)) +null+ (funcall predicate a b)))))
+             ((:float4 :float8 :numeric)
+              (let ((operation (if (eq type :numeric) #'sql-numeric-arithmetic #'sql-float-arithmetic)))
+                (binary-reader (a b) left right
+                               (if (or (eq a +null+) (eq b +null+)) +null+ (funcall operation operator a b)))))
+             (otherwise
+              (let ((arithmetic (sql-integer-arithmetic-operator operator)))
+                (declare (inline sql-arith))
+                ;; A literal width lets SBCL inline only the relevant bounds check.
+                (macrolet ((checked-evaluator (width left right arithmetic)
+                             `(binary-reader (a b) ,left ,right
+                                             (sql-strict-let ((value (sql-arith operator a b ,arithmetic)))
+                                               (pg.sql-runtime:check-sql-integer-width value ,width)))))
+                  (ecase type
+                    (:int2 (checked-evaluator :int2 left right arithmetic))
+                    (:int4 (checked-evaluator :int4 left right arithmetic))
+                    (:int8 (checked-evaluator :int8 left right arithmetic))))))))))
       (:concat
        (let ((left (compile-child (second expression)))
              (right (compile-child (third expression))))

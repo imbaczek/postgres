@@ -5490,12 +5490,16 @@ the sort because sampled correlation cannot prove monotonicity."
                            (eq node (car *query-sort-project*))
                            (cdr *query-sort-project*)))
             (set-node (and (null deferred) (project-set-projection-node node)))
+            (project (unless (or deferred set-node *datum-origin-capture*)
+                       (bind-arithmetic-projection targets)))
             (*query-project-set* (and set-node (cons set-node targets))))
        (make-mapping-sql-iterator
         (make-physical-plan-iterator (third node) relations)
         (lambda (row)
           (multiple-value-bind (projected origins)
-              (project-physical-row row targets deferred set-node)
+              (if (and project (not *datum-origin-capture*))
+                  (values (funcall project row) nil)
+                  (project-physical-row row targets deferred set-node))
             (dolist (expression window-junk) (eval-expr expression row))
             (values projected t origins))))))
     (:window-input

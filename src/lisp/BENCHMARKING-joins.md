@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Binding arithmetic projections
+
+Starting from `80707c375cf`, use the same [ordered expressions](#already-ordered-projections)
+and decimal controls. Following [ExecBuildProjectionInfo](../backend/executor/execExpr.c),
+the [projection binder](backend/executor/exec_projection.lisp) resolves
+operators and cast types once per iterator. It shares the interpreter's
+operand validation and the routine executor's row readers. Nine of ten
+expressions bound in a server trace. The nullable division with NULLIF
+remained on the interpreter.
+
+Ten alternating pairs per expression compared the parent and final
+evaluators against C with 18 executions per arm. CPU includes GC.
+Changes are medians of paired differences.
+
+| Group | CPU wins | CPU change | Allocation change | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|---:|
+| Six ASC | 49/60 | −11.42% | +0.49% | 37 → 57 | 0 → 2 |
+| Six DESC | 48/60 | −13.71% | +0.02% | 26 → 36 | 0 → 0 |
+| Decimal controls | 37/40 | −11.08% | +0.28% | 40 → 39 | 1 → 7 |
+
+Across 140 bound pairs CPU fell 13.86% and elapsed fell 3.08%.
+The 20 NULLIF controls held at 17 passes with CPU up 0.25%.
+The signed decimal control lost one pass but improved in nine pairs.
+Float4 and float8 medians reached 2.733× and 2.845× ASC, and 3.181×
+and 3.329× DESC. The earlier version without unary binding passed
+128/160 at 3× against 92/160 for its parent. The final comparison
+passed 132/160 against 103/160.
+
+Fresh processes ran the six ASC cases three times on CPU 12. All 18
+RSS growth pairs passed 2× and no CPU pair met 2× in each run.
+Peak RSS and maximum growth above ready are in KiB.
+
+| Build | Float4 CPU | Float8 CPU | CPU ≤3× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| Parent | 3.493× | 3.508× | 9/18 | 161,348 / 1,160 | 17,696 / 3,236 |
+| Initial | 2.931× | 3.168× | 14/18 | 161,324 / 1,096 | 17,628 / 3,364 |
+| Final | 3.588× | 3.577× | 11/18 | 161,216 / 940 | 17,440 / 2,916 |
+
+Fresh float4/float8 CPU went from 14.10/13.91 to 13.21/13.90 ms on
+Lisp and 4.06/4.44 to 3.82/3.80 ms on C. Both widths still miss the
+target. Float text encoding accounted for 48/229 CPU and 137/676
+allocation samples in the final profile. All 113 row and error checks
+and 1,568 arithmetic outcomes matched C. See supplemental archive
+`pg-expr-init.bhHorq`. Suite v1 is unchanged.
+
 ## Floating-point arithmetic and exception modes
 
 On `30444364ff0`, reading and setting floating-point modes accounted

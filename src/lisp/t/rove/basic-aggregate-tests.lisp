@@ -3027,6 +3027,49 @@
             do (rove:ok (key< (encode-index-key (list (first rest)) '(:numeric))
                               (encode-index-key (list (second rest)) '(:numeric)))))))
 
+(cl-spec:defproperty bound-projection-matches-interpreter
+    ((left (range integer -100 100)) (right (range integer 1 101)))
+  (:about bind-arithmetic-projection)
+  (:trials (:normal 32))
+  (let* ((expressions
+           (loop for type in '(:int2 :int4 :int8 :numeric :float4 :float8)
+                 collect `(:binop "/"
+                                  (:cast (:col 1 :type :int4) :type ,type :typmod -1)
+                                  (:cast (:parameter 1 :type :int4) :type ,type :typmod -1)
+                                  :type ,type :typmod -1)))
+         (targets (mapcar (lambda (expr) (list :expr expr)) expressions))
+         (project (bind-arithmetic-projection targets))
+         (row (vector left)))
+    (and project
+         (loop for divisor in (list right (- right) +null+)
+               for *query-parameter-values* = (vector divisor)
+               for result = (funcall project row)
+               for previous = nil then saved
+               for saved = (car result)
+               always (and (eq (cdr result) row)
+                           (not (eq previous saved))
+                           (loop for expr in expressions for actual across saved
+                                 for expected = (eval-expr expr row)
+                                 always (if (floatp expected)
+                                            (and (eq (type-of expected) (type-of actual))
+                                                 (= (sql-float-bits expected (expr-type expr))
+                                                    (sql-float-bits actual (expr-type expr))))
+                                            (equalp actual expected))))))))
+
+(rove:deftest arithmetic-projection-evaluates-both-operands
+    (unit-check-property 'bound-projection-matches-interpreter)
+  (let* ((targets '((:expr (:binop "+" (:col 1 :type :int4)
+                            (:binop "/" (:col 2 :type :int4) (:col 3 :type :int4) :type :int4)
+                            :type :int4))))
+         (project (bind-arithmetic-projection targets)))
+    (rove:ok (eq +null+ (svref (car (funcall project (vector +null+ 1 1))) 0)))
+    (dolist (case '(("22012" 1 0) ("22003" -2147483648 -1)))
+      (rove:ok (equal (first case)
+                      (handler-case (funcall project (vector +null+ (second case) (third case)))
+                        (pg-error (e) (pg-error-sqlstate e)))))))
+  (rove:ok (null (bind-arithmetic-projection
+                  '((:expr (:binop "-" (:col 1 :type :date) (:col 2 :type :date) :type :int4)))))))
+
 (cl-spec:defproperty bounded-float-arithmetic-preserves-modes
     ((a (range integer -60 59)) (b (range integer -60 59)))
   (:about sql-float-arithmetic)

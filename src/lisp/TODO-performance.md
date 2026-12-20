@@ -748,6 +748,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Bounded arithmetic](BENCHMARKING-joins.md#floating-point-arithmetic-and-exception-modes)
   reduced CPU in 37/40 float pairs across both directions. Final fresh
   float4 and float8 medians were 3.133× and 3.311×. Both still need work.
+  [Binding arithmetic projections](BENCHMARKING-joins.md#binding-arithmetic-projections)
+  brought both paired ASC medians below 3×. DESC and fresh ASC medians
+  still exceed 3×. Float text encoding accounts for 48/229 CPU samples.
 - [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the

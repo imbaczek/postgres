@@ -432,6 +432,34 @@ ROW's source environment.  Only final target origins leave this projection."
              (if lateral-p outer-environment #()) :capture-p lateral-p)
             presence)))
 
+(defun arithmetic-projection-expression-p (expression)
+  "Accept numeric trees the row evaluator can bind without routine context.
+Routine validation permits text operations but excludes decimal and float
+arithmetic. Share the interpreter's operator checks for these projections."
+  (and (member (expr-type expression) '(:int2 :int4 :int8 :numeric :float4 :float8))
+       (case (first expression)
+         ((:col :const :parameter) t)
+         (:cast (arithmetic-projection-expression-p (second expression)))
+         (:unary (and (member (second expression) '("+" "-") :test #'string=)
+                      (arithmetic-projection-expression-p (third expression))))
+         (:binop (and (scalar-arithmetic-type expression)
+                      (arithmetic-projection-expression-p (third expression))
+                      (arithmetic-projection-expression-p (fourth expression)))))))
+
+(defun bind-arithmetic-projection (targets)
+  "Bind operators and typed casts once for a scalar arithmetic target list.
+Keep the source row for ORDER BY and allocate a fresh projection per pull."
+  (when (and (some (lambda (target) (eq (first (getf target :expr)) :binop)) targets)
+             (every (lambda (target) (arithmetic-projection-expression-p (getf target :expr))) targets))
+    (let ((readers (mapcar (lambda (target)
+                             (make-simple-routine-expression-evaluator (getf target :expr) :row))
+                           targets))
+          (width (length targets)))
+      (lambda (row)
+        (let ((result (make-array width)))
+          (loop for read in readers for slot from 0 do (setf (svref result slot) (funcall read row)))
+          (cons result row))))))
+
 (defun project-physical-row (environment targets deferred set-node)
   "Return the projected row and its origins for either execution driver."
   (cond
