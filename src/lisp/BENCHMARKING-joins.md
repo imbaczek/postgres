@@ -215,13 +215,53 @@ unchanged hash control. The supplemental comparison passed 7/18 CPU
 pairs at 3× and 18/18 RSS growth pairs at 2×. Absolute peaks reached
 160,856 KiB on Lisp and 18,604 KiB on C. For both keyed comparisons
 with the 60-row input, C used a hash join and Lisp scanned all 14,400
-pairs. The current cutoff requires more than 64 times the sum of input
+pairs. The previous cutoff required more than 64 times the sum of input
 rows before evaluating a hash plan.
 
 The 15 unchanged P05.join controls in `controls.log` passed 45/45 CPU
 pairs at 3×, 23/45 at 2× and 45/45 RSS growth pairs at 2×. Absolute
 peaks were 165,284 KiB on Lisp and 28,060 KiB on C. This targeted
 control run leaves the full Suite v1 score unchanged.
+
+## Choosing hash joins for small inputs
+
+The [planner](backend/executor/exec_plan.lisp) can now choose a resident
+hash build below the usual size cutoff when the ON clause has a residual
+filter. Following [costsize.c](../backend/optimizer/path/costsize.c),
+compare work on the inputs with work on candidate pairs. Use the same
+CPU charges as EXPLAIN. Require statistics for each equality key and
+count only pairs that hashing can eliminate. A local LIMIT, a predicted
+spill or a single shared value covering both inputs keeps the small
+nested loop. A parent query's LIMIT may still be invisible here.
+
+On CPU 9, `../pg-ha-artifacts/pg-join-choice.E5co8N/ab.log` alternates
+the selector from `bfbecf18217` and the new selector on the same six
+[comparison queries](#computed-join-comparisons). Each arm runs five
+checked counts. The two small keyed cases switched to hash joins.
+`matching.log` repeats both after changing the 60-row input to a shared
+key, yielding 1,200 and 400 matches. All 32 affected pairs improved
+both CPU and allocation.
+
+| Predicate | Key overlap | Median CPU change | Allocation change | Wall change |
+|---|---|---:|---:|---:|
+| Single inequality | None | −75.09% | −32.09% | −62.77% |
+| Range | None | −77.30% | −29.04% | −65.38% |
+| Single inequality | Partial | −60.48% | −33.79% | −48.90% |
+| Range | Partial | −59.78% | −26.76% | −47.53% |
+
+Across three fresh server pairs the two small keyed CPU medians fell
+from 13.05× and 12.79× to 2.50× and 2.69× C. The six cases improved
+from 7/18 to 14/18 CPU passes at 3×. One keyed pair and three unkeyed
+pairs missed. No timed Lisp batch in these fresh comparisons recorded
+GC. Two arms of the separate A/B run recorded GC. The cold baseline passed
+12/18 RSS comparisons at 2× and peaked at 374,448 KiB Lisp and 18,280
+KiB C. The warm comparison passed 18/18 at 2× and peaked at 160,580
+KiB and 18,464 KiB. Cache state prevents attributing the peak change
+to the planner.
+
+All 15 fixed P05.join controls passed 45/45 CPU pairs at 3× and 24/45
+at 2×. RSS growth passed 45/45 at 2×. Absolute peaks reached 165,300
+KiB Lisp and 28,252 KiB C. These diagnostics leave Suite v1 unchanged.
 
 ## Binding integer column pairs
 

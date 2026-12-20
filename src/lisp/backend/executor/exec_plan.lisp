@@ -81,7 +81,7 @@
 The bounded search follows joinrels.c's level-by-level idea without building
 PostgreSQL's full join-relation graph. Each parameterized path can reference
 only joined Vars. Join quals normally filter above the reordered tree. A
-physical two-way nested loop can apply a supported integer equality at the join."
+physical two-way nested loop can apply checked integer comparisons at the join."
   (let* ((relations (getf prepared :relations))
          (paths (make-array (length relations)))
          (remaining (loop for index below (length relations) collect index))
@@ -280,6 +280,10 @@ physical two-way nested loop can apply a supported integer equality at the join.
            (hash-join-initial-build-memory (effective-query-work-memory-bytes) preserve-probe-p))
     (ceiling (+ left-bytes right-bytes) +blcksz+)))
 
+(defconstant +hash-join-input-cpu-cost+ 0.02d0)
+
+(defconstant +join-pair-cpu-cost+ 0.01d0)
+
 (defun prefer-streaming-nested-loop-p (prepared join left right relations spill-pages left-rows right-rows)
   "Compare a lazy nested loop's first requested rows with spill startup.
 Use a simple equality with statistics so the estimate has a match rate."
@@ -295,7 +299,7 @@ Use a simple equality with statistics so the estimate has a match rate."
         ;; Charge both full scans to both paths. The lazy loop can stop
         ;; inside its first materialization, before hashing or spill writes.
         (and (< candidates (* left-rows right-rows))
-             (< (* 0.0225d0 candidates) (+ spill-pages (* 0.02d0 (+ left-rows right-rows)))))))))
+             (< (* 0.0225d0 candidates) (+ spill-pages (* +hash-join-input-cpu-cost+ (+ left-rows right-rows)))))))))
 
 (defun hash-join-qual-reorderable-p (qual)
   "Allow stored calls only when execution uses the nonvolatile body pinned to the plan."
@@ -312,6 +316,18 @@ Use a simple equality with statistics so the estimate has a match rate."
                                (analyzed-native-call-volatility node)))
                         '(:immutable :stable)))))))
     qual)))
+
+(defun prefer-residual-hash-join-p (join keys left right relations left-rows right-rows)
+  "Compare hash input work with the pairs eliminated before the ON filter.
+Both plans scan the same inputs. Count only the saved pair cost, leaving
+out any savings from evaluating expensive expressions less often. Require
+statistics on every key so a default distinct count cannot drive the choice."
+  (let ((fraction (explain-equality-join-selectivity
+                   join left right relations left-rows right-rows t
+                   (planner-equality-key-pairs join keys))))
+    (and fraction
+         (> (* +join-pair-cpu-cost+ left-rows right-rows (- 1.0d0 fraction))
+            (* +hash-join-input-cpu-cost+ (+ left-rows right-rows))))))
 
 (defun select-two-table-hash-input (relations joins paths prepared)
   "Choose a two-way hash join when full scans make repeated probing costly."
@@ -333,9 +349,14 @@ Use a simple equality with statistics so the estimate has a match rate."
                   (right (getf (second relations) :table)))
               (ensure-current-table left)
               (ensure-current-table right)
-              (let ((left-rows (table-row-estimate left))
-                    (right-rows (table-row-estimate right)))
-                (when (> (* left-rows right-rows) (* 64 (+ left-rows right-rows)))
+              (let* ((left-rows (table-row-estimate left))
+                     (right-rows (table-row-estimate right))
+                     (large-p (> (* left-rows right-rows) (* 64 (+ left-rows right-rows)))))
+                ;; A residual prevents the nested loop's direct equality shortcut.
+                ;; Keep its low startup cost for bounded queries.
+                (when (or large-p
+                          (and residual (null (getf prepared :limit))
+                               (pg-class-statistics left) (pg-class-statistics right)))
                   (let* ((left-bytes (estimate-hash-build-bytes left left-rows))
                          (right-bytes (estimate-hash-build-bytes right right-rows))
                          (build-left-p (< left-bytes right-bytes))
@@ -345,8 +366,12 @@ Use a simple equality with statistics so the estimate has a match rate."
                                                                        left-bytes right-bytes preserve-probe-p))
                          (left-node (select-scan-plan-form 0 (first relations) (first paths) t))
                          (right-node (select-scan-plan-form 1 (second relations) (second paths) t)))
-                    (unless (prefer-streaming-nested-loop-p prepared join left-node right-node relations
-                                                            spill-pages left-rows right-rows)
+                    (when (if large-p
+                              (not (prefer-streaming-nested-loop-p prepared join left-node right-node relations
+                                                                   spill-pages left-rows right-rows))
+                              (and (null spill-pages)
+                                   (prefer-residual-hash-join-p join keys left-node right-node relations
+                                                                left-rows right-rows)))
                       (list :hash-join (list* :hash-keys keys :hash-residual residual
                                               :build-left-p build-left-p
                                               :estimated-build-bytes (min left-bytes right-bytes)

@@ -395,9 +395,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
   check row estimates and incremental costs against C. All 40 affected
   execution pairs used less CPU and allocated fewer bytes.
-- [ ] Compare hash and nested-loop costs for small analyzed inputs.
-  At 240 × 60 rows the keyed residual cases used 8.76–11.67× C CPU.
-  Preserve early LIMIT and avoid unnecessary spill on wide inputs.
+- [x] Compare [hash and nested-loop costs for small analyzed inputs](BENCHMARKING-joins.md#choosing-hash-joins-for-small-inputs).
+  At 240 × 60 rows the keyed residual cases reached 2.50× and 2.69×
+  median C CPU. Tests cover local LIMIT, wide builds and dense keys.
+  The unkeyed comparison still exceeded 3× at 3.10× median.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

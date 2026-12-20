@@ -372,7 +372,7 @@ term because no other predicate bounds its candidates."
                (rows (explain-join-row-estimate join outer-rows inner-rows (* candidates filter-factor)))
                (spill-pages (getf join :hash-spill-pages)))
           (if (and outer-cost inner-cost filter-cost)
-              (let* ((input-cost (+ outer-cost inner-cost (* 0.02d0 (+ outer-rows inner-rows))))
+              (let* ((input-cost (+ outer-cost inner-cost (* +hash-join-input-cpu-cost+ (+ outer-rows inner-rows))))
                      (build-left-p (getf join :build-left-p))
                      (probe (if build-left-p inner outer))
                      (build-cost (if build-left-p outer-cost inner-cost))
@@ -380,10 +380,10 @@ term because no other predicate bounds its candidates."
                 (values rows
                         (if spill-pages
                             (+ input-cost spill-pages)
-                            (+ build-cost (* 0.02d0 build-rows)
+                            (+ build-cost (* +hash-join-input-cpu-cost+ build-rows)
                                (or (plan-node-metadata-estimated-startup-cost probe) 0.0d0)))
                         (+ input-cost (* 2 (or spill-pages 0))
-                           (* (+ 0.01d0 filter-cost) (max 1 (round candidates))))))
+                           (* (+ +join-pair-cpu-cost+ filter-cost) (max 1 (round candidates))))))
               rows))))))
 
 (defun explain-nested-loop-estimates (node outer inner relations)
@@ -410,7 +410,7 @@ term because no other predicate bounds its candidates."
                            (plan-node-metadata-estimated-startup-cost inner))
                         (+ outer-total
                            (nested-loop-inner-path-cost (getf relation :table) (getf relation :path) outer-rows)
-                           (* (+ 0.01d0 filter-cost) candidates)))
+                           (* (+ +join-pair-cpu-cost+ filter-cost) candidates)))
                 rows)))))))
 
 (defun explain-stored-scalar-cost (expressions)

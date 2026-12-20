@@ -665,6 +665,14 @@ def verify_width_aware_build_side(server):
     assert retained_width() == width_before_restart
     with contextlib.closing(fixture["Connection"](server.port)) as connection:
         connection.query("SET work_mem = '128kB'")
+        # Either build would spill. Keep the small nested loop even though
+        # hashing the unique key could reject nearly all candidate pairs.
+        guarded = ("SELECT l.payload, r.payload FROM width_wide l JOIN width_wide r "
+                   "ON l.id = r.id AND length(l.payload) <= length(r.payload)")
+        assert "Nested Loop" in explain_text(connection, "EXPLAIN " + guarded)
+        connection.query("SET work_mem = '4MB'")
+        assert "Hash Inner Join" in explain_text(connection, "EXPLAIN " + guarded)
+        connection.query("SET work_mem = '128kB'")
         query = ("SELECT w.id, length(w.payload) FROM width_wide w "
                  "JOIN width_narrow n ON w.id = n.id")
         for width in (1500, 6400):
@@ -755,7 +763,7 @@ def verify_composite_estimates(connection, reference):
     plan = json.loads(reference.query("EXPLAIN (FORMAT JSON) " + sql)[0][0])[0]["Plan"]
     assert plan["Plan Rows"] == 2400, plan
     verify_computed_comparisons(connection, reference, keyed)
-    # Leave only the right-only key. A small inner now favors a nested loop.
+    # Leave only the right-only key. The pure equality plan stays unchanged.
     for peer in (connection, reference):
         peer.query("DELETE FROM keys_right WHERE k IS NULL OR k <> 4")
         peer.query("ANALYZE keys_right")
@@ -765,8 +773,34 @@ def verify_composite_estimates(connection, reference):
     assert node["Plan Rows"] == node["Actual Rows"] == 240, node
     assert node["Total Cost"] > node["Startup Cost"], node
     assert sorted(connection.query(outer)) == sorted(reference.query(outer))
+    verify_small_residual_choice(connection, reference, keyed)
     for peer in (connection, reference):
         peer.query("DROP TABLE keys_left, keys_right")
+
+
+def verify_small_residual_choice(connection, reference, keyed):
+    """Keep 240 × 60 rows fixed while changing how many pairs share a key."""
+    filtered = keyed + " AND l.id < r.id"
+    for sql in (filtered, filtered.replace("keys_left l JOIN keys_right r", "keys_right r JOIN keys_left l")):
+        node, _ = hash_join_metrics(connection, sql)
+        assert node["Actual Rows"] == 0 and node["Native Hash Spill Batches"] == 0, node
+        assert connection.query(sql) == reference.query(sql) == []
+    for peer in (connection, reference):
+        peer.query("UPDATE keys_right SET k = 1")
+        peer.query("ANALYZE keys_right")
+    for sql in (filtered, filtered.replace(" JOIN ", " LEFT JOIN ")):
+        node, _ = hash_join_metrics(connection, sql)
+        assert node["Actual Rows"] > 0, node
+        ordered = sql + " ORDER BY l.id, r.k"
+        assert connection.query(ordered) == reference.query(ordered)
+    assert "Nested Loop" in explain_text(connection, "EXPLAIN " + filtered + " LIMIT 1")
+    for peer in (connection, reference):
+        peer.query("UPDATE keys_left SET k = 1")
+        peer.query("ANALYZE keys_left")
+    # Every pair reaches the inequality even with a hash table.
+    assert "Nested Loop" in explain_text(connection, "EXPLAIN " + filtered)
+    count = filtered.replace("l.id, r.k", "count(*)")
+    assert connection.query(count) == reference.query(count) == [["4800"]]
 
 
 def verify_computed_comparisons(connection, reference, keyed):
