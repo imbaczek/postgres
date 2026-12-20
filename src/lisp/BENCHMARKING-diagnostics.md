@@ -109,6 +109,51 @@ Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
 alternating comparisons, intermediate versions and 28 additional
 int2/int8 SQL comparisons. Suite v1 is unchanged.
 
+## P01 writer authority and PID ownership
+
+At `f80d547d2e9`, a disposable server repeated the bounded snapshot
+experiment with the live writer authority check and CLOG state inspection
+under its lock. Across 24 pairs per threshold, deferring settlement at
+2, 4 and 8 owners changed CPU +1.47%, −0.21% and −1.27%. Allocation rose
+24.33%, 28.88% and 35.30%. Discarded the experiment. Keep fresh snapshot
+settlement and durable control replacement unchanged.
+
+The [writer authority check](backend/postmaster/walwriter.lisp) also
+runs at asynchronous commit. The [PID check](backend/postmaster/pidfile.lisp)
+now looks up the directory entry once with lstat and verifies both inode
+and device against the open descriptor, retaining the original inode check.
+It rejects a symlink back to the original. Compare PostgreSQL's
+[lock file recheck](../backend/utils/init/miscinit.c). No ownership result
+is cached across calls.
+
+On CPU 9 alternate just the PID predicate on one server, checking all
+2,048 rows and including the final drain. Across 30 asynchronous pairs
+of 192 transactions, CPU fell in 29 (−4.24% paired median), elapsed in
+29 (−2.13%) and allocation in 25 (−9.12%). Synchronous controls changed
+−1.89% CPU and −0.20% allocation across 12 pairs. On CPU 8 interleaving
+four Repeatable Read sessions, allocation fell in 7/8 pairs (−15.86%)
+and CPU in 5/8 (−1.79%). Other jobs overlapped on separate CPUs.
+
+With 768 transactions per arm, asynchronous CPU fell in 19/24 pairs
+(−3.25%), allocation in 24/24 (−7.45%) and GC CPU totaled 36.50 versus
+29.37 ms. Synchronous CPU rose 1.49% (8/24 wins) with allocation +0.08%.
+In two separate instrumented passes over all three wire modes, each
+192-transaction asynchronous run called the PID check 192 times in
+backends. Synchronous runs made zero backend calls. Background threads
+made 0–2 calls per run. Both policies saved control fields 192–196 times.
+The synchronous variation cannot be attributed to a per-commit PID check.
+
+Fresh asynchronous serial, pipeline and batch CPU measured 2.752×,
+3.147× and 3.063× C, passing 3/3, 1/3 and 1/3 pairs at 3×. Default
+durability passed 12/18 mixed pairs, down from 14/18 in the previous
+run. CPU 6 serial and batch medians missed at 3.012× and 3.114×.
+All 12 bulk UPDATE and serial controls passed. One control and no
+mixed pairs met 2× CPU. All 39 RSS growth pairs passed 2×. Maximum
+absolute peak / growth in KiB was 160,872 / 472 Lisp and 19,692 / 5,180 C.
+All 30 recovery checks and three crashes between WAL sync and control
+replacement passed. Archive `pg-cohort.6KplXW` retains the raw results.
+Suite v1 is unchanged.
+
 ## P01 recycling superseded pages
 
 At `420cdd1c7ce`, a queued transaction could transfer a page to the

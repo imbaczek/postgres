@@ -22,8 +22,8 @@ def assert_flushed_receipt(server):
         '(assert (null *wal-pending-page-publication*)))')
 
 
-def prove_async_write(server, actor, row_id, label, local=False):
-    paused = pause_writer(server, label)
+def prove_async_write(server, actor, row_id, label, local=False, *, call_timeout=15):
+    paused = pause_writer(server, label, call_timeout=call_timeout)
     try:
         server.control(
             '(defparameter *settings-probe-wal* (symbol-function \'wal-commit-transaction)) '
@@ -160,7 +160,10 @@ def run():
                      '(list :default (let ((*backend* nil)) (session-synchronous-commit-value)))',
                      ':DEFAULT "off"', timeout=CONFIG_RELOAD_TIMEOUT,
                      call_timeout=CONFIG_RELOAD_TIMEOUT)
-        prove_async_write(server, actor, 5, 'reloaded-default-write')
+        # The setting can be visible while code reload still holds the
+        # definition lock. Allow that reload to finish before arming the pause.
+        prove_async_write(server, actor, 5, 'reloaded-default-write',
+                          call_timeout=CONFIG_RELOAD_TIMEOUT)
         print('async-settings: aliases, LOCAL/RESET/abort, pressure/reset/DDL/stopped-writer flush, '
               'SIGKILL recovery, client/cold defaults and reload precedence PASS', flush=True)
     finally:

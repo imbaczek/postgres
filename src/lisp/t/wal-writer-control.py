@@ -12,7 +12,7 @@ def wait_file(server, path):
         time.sleep(0.02)
 
 
-def pause_writer(server, label):
+def pause_writer(server, label, *, call_timeout=15):
     paths = tuple(server.root / f'writer-{label}-{suffix}'
                   for suffix in ('ready', 'release', 'done'))
     for path in paths:
@@ -20,7 +20,8 @@ def pause_writer(server, label):
     source = Path(__file__).with_name('wal-writer-failpoints.lisp').resolve()
     server.control(
         f'(load #p"{source}") '
-        f'(wal-writer-test-pause-next-cycle #p"{paths[0]}" #p"{paths[1]}" #p"{paths[2]}")')
+        f'(wal-writer-test-pause-next-cycle #p"{paths[0]}" #p"{paths[1]}" #p"{paths[2]}")',
+        timeout=call_timeout)
     try:
         wait_file(server, paths[0])
     except BaseException:

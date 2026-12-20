@@ -68,12 +68,17 @@
       (port-process-signalable-p pid))))
 
 (defun postmaster-pid-owned-p ()
-  (and *postmaster-pid-stream*
-       (probe-file (postmaster-data-path "postmaster.pid"))
-       (let ((stat (sb-posix:stat (postmaster-data-path "postmaster.pid"))))
-         (and (= (sb-posix:stat-ino stat) *postmaster-pid-inode*)
-              (= (sb-posix:stat-dev stat)
-                 (sb-posix:stat-dev (sb-posix:fstat (sb-sys:fd-stream-fd *postmaster-pid-stream*))))))))
+  "Compare the current PID path with the open file without resolving it twice.
+The PID pathname must still name our inode even when the stream is live."
+  (when *postmaster-pid-stream*
+    (let ((named (handler-case (sb-posix:lstat (postmaster-data-path "postmaster.pid"))
+                   (sb-posix:syscall-error (e)
+                     (unless (member (sb-posix:syscall-errno e) (list sb-posix:enoent sb-posix:enotdir))
+                       (error e))))))
+      (when (and named (= (sb-posix:stat-ino named) *postmaster-pid-inode*))
+        (let ((opened (sb-posix:fstat (sb-sys:fd-stream-fd *postmaster-pid-stream*))))
+          (and (= (sb-posix:stat-ino opened) *postmaster-pid-inode*)
+               (= (sb-posix:stat-dev named) (sb-posix:stat-dev opened))))))))
 
 (defvar *postmaster-ownership-contexts*
   ;; Dynamically scoped ownership objects active on the current thread.

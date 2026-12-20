@@ -84,6 +84,30 @@
          (pg::postmaster-remove-pid-file)
          (ok (equalp (pg::string->bytes "replacement\n") (pg::recovery-read-bytes path)))))))
 
+(deftest pid-ownership-rejects-symlink-to-original-inode
+    (call-with-pid-owner
+     (lambda (root)
+       (let* ((path (merge-pathnames "postmaster.pid" root))
+              (moved (merge-pathnames "moved.pid" root))
+              (image (pg::recovery-read-bytes path)))
+         (sb-posix:rename path moved)
+         (ok (not (pg::postmaster-pid-owned-p)))
+         ;; Following this link would match the still-open original inode.
+         (sb-posix:symlink "moved.pid" (namestring path))
+         (ok (not (pg::postmaster-pid-owned-p)))
+         (ok (intake-fails-p (lambda () (pg::postmaster-update-pid-status "ready   "))))
+         (pg::postmaster-remove-pid-file)
+         (ok (sb-posix:s-islnk (sb-posix:stat-mode (sb-posix:lstat path))))
+         (ok (equalp image (pg::recovery-read-bytes moved)))))))
+
+(deftest pid-ownership-rejects-a-different-open-file-on-the-same-device
+    (call-with-pid-owner
+     (lambda (root)
+       (with-open-file (other (merge-pathnames "other.pid" root) :direction :output)
+         (let ((pg::*postmaster-pid-stream* other))
+           (ok (not (pg::postmaster-pid-owned-p)))))
+       (ok (pg::postmaster-pid-owned-p)))))
+
 (deftest pid-stable-lock-rejects-a-second-open-in-the-same-process
     (call-with-pid-owner
      (lambda (root)
