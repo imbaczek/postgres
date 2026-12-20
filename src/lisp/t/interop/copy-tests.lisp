@@ -80,7 +80,9 @@
                    (pg::payload-push-byte reference 9)
                    (pg::copy-text-field field reference)
                    (pg::payload-push-byte reference 10)
-                   (equalp reference (pg::copy-text-row row targets output))))))
+                   (and (equalp reference (pg::copy-text-row row targets output))
+                        (equalp reference (pg::copy-text-row (vector number (pg::string->bytes field))
+                                                             targets output)))))))
 
 (deftest copy-text-row-reuse
     (let ((data (cl-spec:result-data

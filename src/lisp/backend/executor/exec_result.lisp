@@ -356,9 +356,11 @@ Return NIL when a field needs the streaming encoder or the frame cannot fit."
     (store-wire-u32 buffer (1+ start) (- position start 1))
     position))
 
-(defun write-select-data-row-buffer (stream buffer end flush-p)
+(defun write-frontend-frame-buffer (stream buffer end flush-p)
   "Write BUFFER through END and optionally flush STREAM.
 END can be zero for a flush alone. Close STREAM if transmission fails."
+  (when (backend-frontend-output-suppressed-p stream)
+    (return-from write-frontend-frame-buffer nil))
   (let ((complete nil))
     (sb-sys:without-interrupts
       (unwind-protect
@@ -368,6 +370,28 @@ END can be zero for a flush alone. Close STREAM if transmission fails."
                (when flush-p (force-output stream)))
              (setf complete t))
         (unless complete (ignore-errors (close stream :abort t)))))))
+
+(defmacro with-frontend-frame-batch ((stream buffer used drain) &body body)
+  "Keep complete frames in BUFFER through USED until (DRAIN flush-p).
+STREAM and BUFFER name lexical variables. BUFFER may be allocated lazily.
+Drain before any other message to this stream and even on a later row error."
+  (let ((outer (gensym "OUTER")) (before (gensym "BEFORE")))
+    `(let ((,used 0) (,outer *before-frontend-message*))
+       (labels ((,drain (flush-p)
+                  ;; The writer closes on failure. Never retry a partially sent run.
+                  (sb-sys:without-interrupts
+                    (let ((end ,used))
+                      (setf ,used 0)
+                      (sb-sys:allow-with-interrupts
+                        (write-frontend-frame-buffer ,stream ,buffer end flush-p)))))
+                (,before (destination)
+                  (when ,outer (funcall ,outer destination))
+                  (when (and (eq ,stream destination) (plusp ,used)) (,drain nil))))
+         (declare (dynamic-extent #',before))
+         (when ,outer (funcall ,outer ,stream))
+         (let ((*before-frontend-message* #',before))
+           (unwind-protect (progn ,@body)
+             (when (plusp ,used) (,drain nil))))))))
 
 (defun check-select-data-row-layout (values targets)
   (unless (and (= (length values) (length targets)) (<= (length targets) #xffff))
@@ -385,7 +409,7 @@ Close the stream on a failed write, since a partial frame cannot be retried."
   (when frame-buffer
     (let ((end (encode-small-select-data-row values targets frame-buffer)))
       (when end
-        (write-select-data-row-buffer stream frame-buffer end flush-p)
+        (write-frontend-frame-buffer stream frame-buffer end flush-p)
         (return-from send-select-data-row (values)))))
   (let ((fields nil) (size (+ 6 (* 4 (length targets)))) (cached-bytes 0)
                      (all-encoded-p t))

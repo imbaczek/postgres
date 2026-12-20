@@ -2,6 +2,60 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 COPY frame batching and borrowed text
+
+The allocation profile on `6c25d745937` attributed 377 of 415 samples
+to the canonical heap decoder. When a direct sequential scan projects
+all columns in order, [COPY](backend/executor/exec_copy.lisp) can reuse
+the row and one private copy of a validated inline UTF-8 field. It
+finishes escaping and copying those bytes before the next pull. The
+page stays with the scan. Other consumers retain ordinary SQL values.
+
+Like [CopySendEndOfRow](../backend/commands/copyto.c), the sender
+preserves one CopyData message per row. COPY and extended SELECT now
+share the ordering and error cleanup for complete frame batches. COPY
+uses a 4 KiB batch and sends larger rows separately. Notices and errors
+follow all preceding complete rows.
+
+Eight blocks on CPU 9 alternated parent and candidate order with C
+in between. Each engine ran three 2,048-row queries per block. Every
+frame matched C. The first row below uses the existing P01 fixture. The
+others check different field widths, encodings and a retained sort.
+Changes are medians of paired differences in percent.
+
+| Input | CPU wins | CPU | Allocation | Elapsed | Median CPU vs C before → after | Pairs ≤3× before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| Integer and text | 8/8 | −12.50% | −80.60% | −1.98% | 2.589× → 2.326× | 8 → 8 |
+| Smallint, bigint and varchar(127) | 7/8 | −11.84% | −85.25% | −1.83% | 2.524× → 2.281× | 6 → 7 |
+| Unicode between integer columns | 8/8 | −28.96% | −90.31% | −6.75% | 3.459× → 2.438× | 0 → 8 |
+| Escaped text | 8/8 | −14.93% | −77.07% | −7.39% | 3.351× → 2.922× | 1 → 6 |
+| Sorted control | 4/8 | +0.38% | +0.08% | +0.09% | 2.926× → 2.879× | 5 → 5 |
+
+All 32 direct comparisons allocated less. Varchar timing varied
+enough that its unpaired median CPU increased from 5.83 to 6.01 ms.
+Peak / growth in KiB was 163,180 / 3,724 on the parent, 161,440 /
+2,052 on the candidate and 23,708 / 9,324 on C across these sessions.
+The parent used 3.79 ms of GC CPU in one Unicode block. The candidate
+recorded no GC CPU in any block.
+
+On three fresh pairs from the single-session workload, COPY reached
+2.121× median C CPU and 2.293× worst. Lisp and C used 3.09 and
+1.36 ms median CPU and 19.61 and 17.82 ms elapsed respectively.
+Lisp allocated 262,192 bytes per three queries with no measured GC.
+
+Across all 30 fresh single-session cases, 30 medians and 89/90 CPU
+pairs met 3×. Ten medians and 29/90 pairs met 2×. The rows-only P02
+scan reached 3.041× once with a 2.657× median. All 90 RSS growth
+pairs met 2×. Maximum absolute peak and maximum growth above ready
+were 163,232 and 3,720 KiB on Lisp and 30,004 and 15,548 KiB on C.
+
+All six wire comparisons matched C, including an error after a valid
+row. A cancellation delivered 1,103 complete rows before SQLSTATE
+57014 and the next query succeeded. Strict compilation, 2,537 Rove
+groups, 1,178 legacy checks, four COPY interop tests, portal lifecycle,
+snapshot and command completion passed. Scripts and raw evidence are
+in `../pg-ha-artifacts/pg-copy-frames.qx6PIi`. Suite v1 is unchanged.
+
 ## P01 reusing retired WAL publication maps
 
 On `47c274e1d4c`, 192 batch transactions spent 17.55 ms of 47.09 ms

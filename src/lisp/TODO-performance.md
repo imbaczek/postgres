@@ -70,6 +70,12 @@ separate from the frozen score. All 30 single-session, 45 range,
 38 index and eight planner medians met 3× CPU. COPY OUT, serial mixed,
 the rows-only scan and two bounded LIMIT 100 cases each missed once.
 
+With [COPY frame batching](BENCHMARKING-diagnostics.md#p01-copy-frame-batching-and-borrowed-text),
+COPY OUT allocated 81% less in paired tests and met 3× on all three
+fresh pairs at 2.12× median CPU. The supplemental single-session run
+passed 30/30 CPU medians and 89/90 pairs at 3×. Only the P02 rows-only
+scan missed once at 3.04×. All 90 RSS growth pairs met 2×.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.

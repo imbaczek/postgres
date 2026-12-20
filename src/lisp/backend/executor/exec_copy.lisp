@@ -168,25 +168,47 @@
 (defun exec-copy-from (stream ast)
   (call-with-maintenance-statement (lambda () (exec-copy-from-body stream ast))))
 
+(defun copy-send-query-rows (stream plan relations targets)
+  "Batch complete CopyData frames while keeping one frame per row.
+Encode separately so an error or notice cannot expose a partial field.
+Rows larger than the batch use the ordinary COPY writer."
+  (let ((buffer (make-array +select-data-row-buffer-size+ :element-type '(unsigned-byte 8)))
+        (output (make-payload)) (scratch nil)
+        (count 0))
+    (with-frontend-frame-batch (stream buffer used drain)
+      (flet ((receive-text (page begin end)
+               ;; The page can leave the buffer pool before the row callback.
+               (setf scratch (index-key-buffer (- end begin) scratch))
+               (replace scratch page :start2 begin :end2 end))
+             (send-row (row)
+               (check-for-interrupts)
+               (copy-text-row row targets output)
+               (unless (backend-frontend-output-suppressed-p stream)
+                 (let ((size (+ 5 (length output))))
+                   (when (and (plusp used) (> (+ used size) (length buffer)))
+                     (drain nil))
+                   (if (> size (length buffer))
+                       (copy-write-frame stream #\d output :flush nil)
+                       (progn
+                         (setf (aref buffer used) (char-code #\d))
+                         (store-wire-u32 buffer (1+ used) (1- size))
+                         (replace buffer (sb-ext:array-storage-vector output)
+                                  :start1 (+ used 5) :end2 (length output))
+                         (incf used size)))))
+               (incf count)))
+        (map-query-plan-rows plan relations #'send-row :borrow-row-values-p t :wire-text-receiver #'receive-text)))
+    count))
+
 (defun exec-copy-to (stream ast)
   "Stream a SELECT plan's snapshot rows using C's default text COPY format."
   (let* ((plan (plan-select-query (getf ast :query)))
-         (prepared (query-plan-prepared plan))
-         (targets (getf prepared :targets))
-         (output (make-payload))
-         (count 0))
-    (labels ((send-row (row)
-               (check-for-interrupts)
-               ;; CopyDone or ErrorResponse flushes the last buffered frames.
-               (copy-write-frame stream #\d (copy-text-row row targets output) :flush nil)
-               (incf count))
-             (copy-plan (registered)
-               (send-copy-out-response stream (length targets))
-               (let ((source (getf (getf ast :query) :from)))
-                 (logical-test-failpoint
-                  :after-copy-out-response
-                  (when (sql-relation-name-p source) (sql-relation-name-name source))))
-               (map-query-plan-rows plan registered #'send-row :borrow-row-values-p t)))
-      (call-with-admitted-select-plan plan #'copy-plan)
-      (copy-write-frame stream #\c #())
-      count)))
+         (targets (getf (query-plan-prepared plan) :targets)))
+    (flet ((copy-plan (registered)
+             (send-copy-out-response stream (length targets))
+             (let ((source (getf (getf ast :query) :from)))
+               (logical-test-failpoint
+                :after-copy-out-response
+                (when (sql-relation-name-p source) (sql-relation-name-name source))))
+             (copy-send-query-rows stream plan registered targets)))
+      (prog1 (call-with-admitted-select-plan plan #'copy-plan)
+        (copy-write-frame stream #\c #())))))

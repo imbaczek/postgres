@@ -925,18 +925,11 @@ while no outer encoder owns it. Oversized fields still use streaming."
 (defun extended-send-batched-rows (stream iterator targets &key (values-only-p t) packed-rows row-receiver)
   "Send an unbounded result, writing runs of complete small frames together.
 PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
-  (let ((buffer nil) (used 0) (count 0)
+  (let ((buffer nil) (count 0)
                      (flush-p (not (eq stream *buffered-select-stream*)))
-                     (outer-before-message *before-frontend-message*)
                      (*extended-data-row-buffer-in-use-p* *extended-data-row-buffer-in-use-p*))
-    (labels ((drain (flush-p)
-               ;; A failed write closes the stream. Never retry a partially sent run.
-               (sb-sys:without-interrupts
-                 (let ((end used))
-                   (setf used 0)
-                   (sb-sys:allow-with-interrupts
-                     (write-select-data-row-buffer stream buffer end flush-p)))))
-             (emit (row)
+    (with-frontend-frame-batch (stream buffer used drain)
+      (flet ((emit (row)
                (check-select-data-row-layout row targets)
                (unless buffer
                  (setf buffer (extended-data-row-buffer)
@@ -947,39 +940,30 @@ PACKED-ROWS is the SQL row count when the iterator mixes rows and encoded runs."
                    (setf end (encode-small-select-data-row row targets buffer)))
                  (if end
                      (setf used end)
-                     (send-select-data-row stream row targets nil))))
-             (before-message (destination)
-               (when outer-before-message (funcall outer-before-message destination))
-               (when (and (eq stream destination) (plusp used)) (drain nil))))
-      (declare (dynamic-extent #'before-message))
-      (when outer-before-message (funcall outer-before-message stream))
-      (let ((*before-frontend-message* #'before-message))
-        (unwind-protect
-             (loop
-               (multiple-value-bind (row present) (sql-iterator-next iterator)
-                 (unless present
-                   (when (or buffer packed-rows) (drain flush-p))
-                   (return (values (or packed-rows count) t)))
-                 (cond
-                   ((and packed-rows (typep row 'simple-vector)
-                         (= (length row) 2) (eq t (svref row 1)))
-                    (let ((octets (svref row 0)))
-                      (check-type octets (vector (unsigned-byte 8)))
-                      (when (plusp used) (drain nil))
-                      ;; A spilled run may borrow the reader's frame buffer.
-                      (write-select-data-row-buffer stream octets (length octets) nil)))
-                   (t
-                    (let ((values (if values-only-p row (car row))))
-                      (when row-receiver (funcall row-receiver values))
-                      (let ((*select-toast-demand* nil)
-                            (*select-toast-slice-plan* nil)
-                            (*toast-slice-current* nil))
-                        (if (zerop count)
-                            (send-extended-portal-row stream values targets flush-p)
-                            (emit values))))))
-                 (incf count)))
-          ;; Match stream-buffered delivery if a later row fails to decode.
-          (when (plusp used) (drain nil)))))))
+                     (send-select-data-row stream row targets nil)))))
+        (loop
+          (multiple-value-bind (row present) (sql-iterator-next iterator)
+            (unless present
+              (when (or buffer packed-rows) (drain flush-p))
+              (return (values (or packed-rows count) t)))
+            (cond
+              ((and packed-rows (typep row 'simple-vector)
+                    (= (length row) 2) (eq t (svref row 1)))
+               (let ((octets (svref row 0)))
+                 (check-type octets (vector (unsigned-byte 8)))
+                 (when (plusp used) (drain nil))
+                 ;; A spilled run may borrow the reader's frame buffer.
+                 (write-frontend-frame-buffer stream octets (length octets) nil)))
+              (t
+               (let ((values (if values-only-p row (car row))))
+                 (when row-receiver (funcall row-receiver values))
+                 (let ((*select-toast-demand* nil)
+                       (*select-toast-slice-plan* nil)
+                       (*toast-slice-current* nil))
+                   (if (zerop count)
+                       (send-extended-portal-row stream values targets flush-p)
+                       (emit values))))))
+            (incf count)))))))
 
 (defun send-materialized-portal-row (stream row targets)
   "Send a complete row outside the scan's TOAST demand and slice context."

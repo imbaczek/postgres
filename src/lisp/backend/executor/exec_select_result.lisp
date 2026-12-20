@@ -87,8 +87,13 @@ publishing it, falling back to COPY-TEXT-FIELD for escapes and NUL."
          (when (<= end limit)
            (store-wire-integer value buffer end)
            (setf (fill-pointer output) end))))
-      ((and (member type '(:text :varchar)) (stringp value))
-       (let ((end (try-copy-utf8-string-to-octets value buffer start limit)))
+      ((member type '(:text :varchar))
+       (let ((end (cond ((stringp value)
+                         (try-copy-utf8-string-to-octets value buffer start limit))
+                        ((and (typep value '(simple-array (unsigned-byte 8) (*)))
+                              (<= (+ start (length value)) limit))
+                         (replace buffer value :start1 start)
+                         (+ start (length value))))))
          (when (and end
                     ;; The escape cases in COPY-TEXT-FIELD plus the forbidden zero byte.
                     (loop for index fixnum from start below end
@@ -103,7 +108,9 @@ publishing it, falling back to COPY-TEXT-FIELD for escapes and NUL."
         do (when (plusp index) (payload-push-byte output 9))
            (let ((type (getf target :type)))
              (unless (try-store-copy-field value type output)
-               (copy-text-field (value->text value type) output))))
+               (copy-text-field (if (and (member type '(:text :varchar))
+                                         (typep value '(vector (unsigned-byte 8))))
+                                    value (value->text value type)) output))))
   (payload-push-byte output 10)
   output)
 

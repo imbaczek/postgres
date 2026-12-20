@@ -384,11 +384,13 @@ other field has a fixed reader."
                  (member (pg-column-type column) '(:bytea :text :varchar)))
                columns))
 
-(defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p reuse-key text-sample)
+(defun make-canonical-heap-row-reader (columns wire-text-slots &key varlena-only-p reuse-key text-sample
+                                                                 wire-text-receiver)
   "Prepare a reader for canonical fixed rows or one plain varlena among fixed fields.
 Return NIL on other layouts. The varlena path expects a simple octet vector.
 No payload references the source page. TEXT-SAMPLE permits overwriting
-plain text after its immediate consumer advances.
+plain text after its immediate consumer advances. WIRE-TEXT-RECEIVER
+consumes validated inline text for a terminal scan.
 The caller supplies the current destination on each read to allow row ownership
 to transfer to a consumer between reads. A NIL destination allocates the row."
   (let* ((count (length columns))
@@ -406,9 +408,9 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
           (lambda (page start limit infomask destination)
             (decode-fixed-heap-row page start limit infomask layout destination))
           (let ((alignment (heap-varlena-alignment varlena-type))
-                (wire-text-p (member slot wire-text-slots))
+                (wire-text-p (or wire-text-receiver (member slot wire-text-slots)))
                 (scan-reader #+(or x86-64 arm64)
-                             (and varlena-only-p (not reuse-key) (not wire-text-slots)
+                             (and varlena-only-p (not reuse-key) (not wire-text-slots) (not wire-text-receiver)
                                   (not (eq varlena-type :bytea)) (if text-sample (make-probe-text-reader text-sample) (make-scan-text-reader)))
                              #-(or x86-64 arm64) nil)
                 (reuse (and reuse-key (eql slot (top-n-key-cutoff-slot reuse-key)) reuse-key)))
@@ -433,7 +435,7 @@ to transfer to a consumer between reads. A NIL destination allocates the row."
                                   (subseq page begin end)
                                   (or (and wire-text-p
                                            (copy-validated-utf8-span
-                                            page begin end *canonical-fetch-span-writer*))
+                                            page begin end (or wire-text-receiver *canonical-fetch-span-writer*)))
                                       (and scan-reader (funcall scan-reader page begin end))
                                       (bytes->string page :start begin :end end :compact-ascii-p t
                                                           :reuse (when (active-top-n-reuse-slot reuse)
@@ -1357,7 +1359,7 @@ requires the physical column count to equal the number of decoded slots."
 (defun make-sequential-select-scan-iterator (node relations relation
                                              &key filter-slot accept-value count-only-p span-compare
                                                key-slot scratch toast-count-p pattern-slot ephemeral-slot
-                                               rejector text-sample page-count reuse-row-p prefix-layout probe-key)
+                                               rejector text-sample page-count reuse-row-p prefix-layout probe-key wire-text-receiver)
   ;; An ephemeral row belongs to a consumer that finishes reading it and
   ;; its TOAST context before advancing.
   (let* ((table (getf relation :table))
@@ -1397,7 +1399,7 @@ requires the physical column count to equal the number of decoded slots."
            (when (and (not count-only-p) (not accept-value)
                       (not capture-p) (not source) (not slice-plan) (scan-needs-varlena-attribute-p table demand))
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
-                                                         :text-sample text-sample)))
+                                                         :text-sample text-sample :wire-text-receiver wire-text-receiver)))
          (page-predicate
            (or rejector (and (not placement) (make-heap-hash-page-predicate columns fixed-layout probe-key (car scratch)))
                (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
@@ -2665,7 +2667,8 @@ use the ordinary iterator because they may retain input rows."
           (when (find 1 slots)
             (cons scan slots)))))))
 
-(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot borrow-row-values-p terminal-wire-p terminal-rescan)
+(defun make-resumable-query-plan-iterator (plan relations &key projected-only-p terminal-column-slot borrow-row-values-p
+                                                            terminal-wire-p terminal-rescan wire-text-receiver)
   ;; Restore the plan's TOAST demand and instrumentation context for each pull;
   ;; the caller owns the returned iterator and closes it when the plan ends.
   (multiple-value-bind (demand slice-plan)
@@ -2688,7 +2691,11 @@ use the ordinary iterator because they may retain input rows."
            (set-projection (and terminal-borrow-p (project-set-projection-node node)))
            (unwrap-p (and borrow-row-values-p
                           (not (or identity-input terminal-column-slot set-projection))))
-           (input (cond (identity-input
+           (input (cond ((and wire-text-receiver (eq (first identity-input) :seq-scan))
+                         (make-sequential-select-scan-iterator
+                          identity-input relations (physical-scan-relation identity-input relations)
+                          :reuse-row-p t :wire-text-receiver wire-text-receiver))
+                        (identity-input
                          (make-reusable-identity-scan-iterator
                           identity-input relations (cons (make-array (length (second node))) nil)))
                         ((and terminal-rescan (funcall terminal-rescan relations terminal-column-slot)))
@@ -2717,10 +2724,12 @@ use the ordinary iterator because they may retain input rows."
                             present origins nil presence))))))
       input)))
 
-(defun map-query-plan-rows (plan relations function &key projected-only-p borrow-row-values-p)
+(defun map-query-plan-rows (plan relations function &key projected-only-p borrow-row-values-p wire-text-receiver)
   "Consume a plan in the current statement domain, closing it even on early stop.
 With BORROW-ROW-VALUES-P, FUNCTION receives a read-only projected vector
-that can be reused on the next pull. Copy any values retained after the callback."
+that can be reused on the next pull. WIRE-TEXT-RECEIVER lets a direct
+identity scan deliver borrowed UTF-8 octets in place of text. A consumer
+retaining values must copy both the row and any borrowed fields."
   (let* ((root-p (not *subquery-execution-active-p*))
          (*subquery-registered-relations* (if root-p relations *subquery-registered-relations*))
          (*subquery-outer-frames* (if root-p nil *subquery-outer-frames*))
@@ -2742,7 +2751,7 @@ that can be reused on the next pull. Copy any values retained after the callback
           (lambda ()
             (let ((iterator (make-resumable-query-plan-iterator
                              plan relations :projected-only-p projected-only-p
-                             :borrow-row-values-p borrow-row-values-p)))
+                             :borrow-row-values-p borrow-row-values-p :wire-text-receiver wire-text-receiver)))
               (unwind-protect
                    (map-sql-iterator
                     iterator
