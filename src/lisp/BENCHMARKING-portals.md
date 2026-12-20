@@ -2,6 +2,33 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Serial prepared read controls
+
+The [P08 revision comparison](BENCHMARKING.md#p08-serial-prepared-reads-across-revisions)
+showed a fresh-server CPU increase. To locate it, repeat the four warm
+cases with thread CPU timers around frame reads and dispatch. Compare
+`9e7930012ba` with `c8c099787e5`, then repeat with two instances of
+`c8c099787e5`. Each placement has 32 matched batches of 3,000 requests
+on four connection pairs shared across placements within each experiment.
+
+| Builds | Client CPU | Median paired CPU change | Median absolute change | Absolute change over 10% |
+|---|---:|---:|---:|---:|
+| Old and new | 6 | −4.97% | 13.43% | 25/32 |
+| Both new | 6 | −3.17% | 6.90% | 12/32 |
+| Old and new | 10 | +8.41% | 16.12% | 24/32 |
+| Both new | 10 | −1.15% | 11.58% | 17/32 |
+
+On the newer server with a separate client CPU, reading frames took
+14.74% of server CPU, Bind 34.38%, Execute 27.82% and Sync 19.27%
+(median shares including timer overhead). Opening the equality cursor
+accounted for 5.04% within the overall budget, included in Execute.
+Its median paired change was −0.54%. The timings do not establish
+which change caused the fresh-server slowdown. Retain the frozen
+results and use same-build controls when assessing future changes.
+The [original comparison](BENCHMARKING.md#p08-serial-prepared-reads-across-revisions)
+ran without hooks. The instrumented records and checks are archived
+at `../pg-ha-artifacts/pg-p08-path.yWA6IY`.
+
 ## Index metapage probes
 
 PostgreSQL's [_bt_getroot](../backend/access/nbtree/nbtpage.c) caches

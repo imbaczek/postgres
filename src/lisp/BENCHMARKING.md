@@ -172,6 +172,9 @@ excluding batches with recorded GC did not remove the larger slowdown.
 The responsible change remains unresolved. The scripts and raw samples
 are archived in `../pg-ha-artifacts/pg-p08-ab.J9Sbxf`.
 
+The [phase timings](BENCHMARKING-portals.md#serial-prepared-read-controls)
+include a same-build control for server variability.
+
 ## Suite v1 after bottom-up index builds
 
 The [post-build phase table](performance-v1-postbuild.csv) covers `9e7930012ba`.
