@@ -2,6 +2,61 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P06 startup for integer RANGE lookups
+
+The [estimator](backend/executor/exec_plan_cost.lisp) can now price
+RANGE offsets on integer ordering keys with constant nonnegative integer
+bounds and row lookups. It uses the peer-group approximation from
+[get_windowclause_startup_tuples](../backend/optimizer/path/costsize.c)
+for the end boundary. A following start advances FIRST_VALUE and NTH_VALUE.
+LEAD and LAG measure from the current row. The native reader can seek an
+ordinary NTH_VALUE target past the end before testing membership. IGNORE
+NULLS checks membership as it scans. An unbounded end alone does not force
+FIRST_VALUE to read the entire partition.
+
+The estimate assumes dense integer keys with uniform peer sizes. Sparse
+keys, skew and NULL groups can change the number of rows read. The
+estimator combines mean relative demand with the boundary estimate and
+caps the result at the estimated partition size. A required sort still
+blocks. The estimator never executes offset expressions.
+
+All 12 previously unpriced queries returned the same 1,000 rows as C.
+All total costs and nine startup costs matched within 0.02. On ascending
+unique keys, LEAD by 300 required 301 rows versus C's estimate of four.
+NTH_VALUE at position 25 from ten following required 35 versus 14.
+FIRST_VALUE from ten following through an unbounded end needed 11 versus
+1,000. Generated tests compare the estimate with actual pulls on ordered
+input, including descending keys, without an intervening sort.
+
+Adding the missing fields initially increased JSON EXPLAIN allocation
+13.37%. The [shared cost writer](backend/executor/exec_explain_text.lisp)
+now prints whole units and cents for ordinary doubles, retaining the
+standard formatter near half cents and outside the supported range.
+All 17 text and 17 JSON plans matched the standard formatter byte for
+byte. Another check covered 20,001 values around a large half cent.
+
+On CPU 10 alternate the three original functions from `f5bbd494c15`
+and the final patch in one server. Each query uses eight paired batches
+of 16 statements per mode. Changes are medians of paired differences.
+
+| Queries | Mode | Pairs | CPU | Elapsed | Allocation |
+|---|---|---:|---:|---:|---:|
+| 12 newly priced | EXPLAIN JSON | 96 | +0.15% | −3.43% | −0.65% |
+| 12 newly priced | LIMIT 1 | 96 | −0.66% | −0.77% | +0.003% |
+| Four existing controls | EXPLAIN JSON | 32 | −4.11% | −1.74% | −14.64% |
+| Four existing controls | LIMIT 1 | 32 | −0.70% | −2.46% | −0.08% |
+
+On CPU 6 both builds passed all 24 P06 reference pairs at 3× CPU and
+2× RSS growth. CPU pairs at 2× fell from 24 to 23. One range planning
+sample reached 2.196× with 2.11 ms GC. Range and join planning medians
+changed from 1.930× and 1.510× to 1.695× and 1.635×. Their median
+allocations fell from 14.94 and 20.64 MB to 12.64 and 17.50 MB.
+Lisp peak and growth reached 166072 and 5820 KiB, C 28644 and
+13868 KiB. An initial parent run overlapped recompilation and missed
+three RSS pairs. Its logs are retained alongside the isolated parent
+run in `../pg-ha-artifacts/pg-range-demand.gieFbn`. These measurements
+are supplemental to Suite v1.
+
 ## Direct projection of RANGE aggregates
 
 The allocation profile attributed 22% of sampled allocation for

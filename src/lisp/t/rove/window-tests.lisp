@@ -380,6 +380,74 @@
       (setf (pg-routine-cost routine) sb-ext:single-float-positive-infinity)
       (rove:ok (null (window-function-cost-units sum nil)))))
 
+(cl-spec:defproperty window-range-estimate-matches-lazy-reader
+    ((peers (range integer 1 5)) (distance (range integer 1 24))
+                                 (offset (range integer 0 6)))
+  (:about window-range-lookup-startup-rows)
+  (:trials (:normal 32))
+  (let* ((*backend* nil)
+         (*query-work-memory-bytes* 65536)
+         (rows (* 16 peers))
+         (column (make-pg-column-statistics :distinct-count 16 :null-fraction 0.0d0))
+         (table (make-pg-class :statistics (make-pg-table-statistics :columns (vector column))))
+         (key '(:col 1 :type :int4))
+         (nth (list :const distance :type :int4))
+         (bound (list :following (list :const offset :type :int4))))
+    (loop for (kind tail head ignore-p) in
+                                        (list (list :nth-value bound bound nil)
+                                              (list :nth-value bound :current t)
+                                              (list :lead :current '(:preceding (:const 1 :type :int4)) nil)
+                                              (list :first-value :unbounded-following bound nil)
+                                              (list :last-value bound :current nil)
+                                              (list :lag '(:preceding (:const 2 :type :int4)) '(:preceding (:const 4 :type :int4)) nil))
+          always
+          (let* ((seen 0)
+                 (input (make-sql-iterator
+                         (lambda ()
+                           (when (< seen rows)
+                             (let ((value (floor seen peers)))
+                               (incf seen)
+                               (values (vector (if (oddp distance) (- value) value)) t))))))
+                 (function (list :kind kind :slot 1 :type :int4
+                                 :input (if (member kind '(:lead :lag :nth-value)) (list key nth) (list key))
+                                 :null-treatment (when ignore-p :ignore)))
+                 (stage (list :functions (list function) :order (list (cons key (oddp distance)))
+                              :frame (list :range-offset tail head)
+                              :width 2 :sort-required nil))
+                 (reader (make-window-plan-iterator input stage)))
+            (unwind-protect
+                 (and (sql-iterator-next reader)
+                      (= seen (explain-window-startup-rows stage rows table)))
+              (close-sql-iterator reader))))))
+
+(cl-spec:defproperty explain-cost-matches-fixed-format
+    ((n (range integer 0 999999999)) (scale (range integer 0 9)))
+  (:about write-explain-cost)
+  (:trials (:normal 256))
+  (loop for x in (list (/ n (expt 10.0d0 scale)) (/ (+ n 0.5d0) 100.0d0))
+        always (string= (format nil "~,2f" x)
+                        (with-output-to-string (s) (write-explain-cost s x)))))
+
+(rove:deftest explain-cost-decimal-boundaries
+    (unit-check-property 'explain-cost-matches-fixed-format)
+  (dolist (x '(0.0d0 -0.0d0 0.00499d0 0.005d0 0.00501d0 9.999d0
+               9999999999.995d0 1.0d10 1.0d30 -12.25d0 1.25 1/4 300))
+    (rove:ok (string= (format nil "~,2f" x)
+                      (with-output-to-string (s) (write-explain-cost s x))))))
+
+(rove:deftest window-range-lookup-costs
+    (unit-check-property 'window-range-estimate-matches-lazy-reader)
+  (let* ((key '(:col 1 :type :int4))
+         (stage (list :functions (list (list :kind :lead :input (list key)))
+                      :partition (list key) :order (list (list key))
+                      :frame '(:range-offset (:following (:const 100 :type :int4)) :current)))
+         (table (make-pg-class)))
+    (rove:ok (= 5 (explain-window-startup-rows stage 1000 table)))
+    (dolist (arg '((:parameter 1 :type :int4) (:const -1 :type :int4)
+                   (:binop "/" (:const 1) (:const 0) :type :int4)))
+      (setf (getf stage :frame) (list :range-offset (list :following arg) :current))
+      (rove:ok (null (explain-window-startup-rows stage 1000 table))))))
+
 (rove:deftest window-cost-follows-first-frame
     (unit-check-property 'window-buffering-cost-bounds)
   (let* ((column (make-pg-column-statistics :distinct-count 9 :null-fraction 0.1d0))

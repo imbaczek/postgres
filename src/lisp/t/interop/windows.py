@@ -565,6 +565,12 @@ def check_window_costs(peers):
         "lead(v + 1, 3, k * 2) OVER (ORDER BY k)",
         "nth_value(v, 20) OVER (ORDER BY k)",
         "nth_value(v, 300) IGNORE NULLS OVER (ORDER BY k)",
+        "lead(k) OVER (ORDER BY k RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)",
+        "first_value(k) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING)",
+        "last_value(k) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)",
+        "nth_value(k,120) OVER (ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)",
+        "last_value(v) OVER (ORDER BY v DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)",
+        "last_value(v) OVER (ORDER BY v RANGE BETWEEN 2 PRECEDING AND 2000 FOLLOWING)",
         "lead(v) OVER (), sum(v) OVER ()",
         "lead(v, k) OVER (), sum(v) OVER ()",
         "first_value(v) IGNORE NULLS OVER (), count(*) OVER ()",
@@ -681,6 +687,17 @@ def check_window_costs(peers):
     reference, native = [costs(peer, "lead(v, 300) OVER (ORDER BY k)") for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
     assert abs((native[1] - native[0]) - (reference[1] - reference[0]) * 700 / 900) <= 0.02, (reference, native)
+    # C prices the frame end. Native LEAD and NTH_VALUE can pull beyond
+    # that end, while FIRST_VALUE need not fetch an unbounded tail.
+    for expression, reference_rows, native_rows in (
+        ("lead(v,300) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING)", 4, 301),
+        ("nth_value(v,25) OVER (ORDER BY v RANGE BETWEEN 10 FOLLOWING AND 12 FOLLOWING)", 14, 35),
+        ("first_value(v) OVER (ORDER BY v RANGE BETWEEN 10 FOLLOWING AND UNBOUNDED FOLLOWING)", 1000, 11),
+    ):
+        reference, native = [costs(peer, expression) for peer in peers]
+        assert abs(reference[1] - native[1]) <= 0.02, (expression, reference, native)
+        assert abs(native[0] - reference[0] - (native_rows - reference_rows) * 0.0175) <= 0.02, (
+            expression, reference, native)
     for call in ("avg(v) FILTER (WHERE k > 1)", "avg(v + k) FILTER (WHERE k > 1)",
                   "sum(v * 2)", "count(v - k)", "min(v)", "max(k + v) FILTER (WHERE k > 1)"):
         moving = call + " OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"

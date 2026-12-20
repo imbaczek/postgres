@@ -397,6 +397,41 @@ An empty sample of non-NULLs predicts exhaustion, capped by the caller."
                    ((and skip (eq (second frame) :current) order) 1)
                    (t (search-rows n))))))))))
 
+(defun window-range-lookup-startup-rows (functions table rows frame order partition)
+  "Estimate the first pull of a lazy integer RANGE partition.
+For the end bound use get_windowclause_startup_tuples' assumption
+of one peer group per integer step. The native seeker reads through
+the first row beyond the frame.
+A following start also advances FIRST_VALUE and NTH_VALUE, while
+LEAD and LAG always count from the current row. Never run offset SQL."
+  (let* ((size (explain-window-group-size table partition rows))
+         (peers (and size (member (expr-type (caar order)) '(:int2 :int4 :int8))
+                     (explain-window-group-size table (append partition (mapcar #'car order)) rows))))
+    (unless peers (return-from window-range-lookup-startup-rows nil))
+    (flet ((distance (bound)
+             (if (atom bound) 0
+                 (let ((arg (second bound)))
+                   (unless (and (eq (first arg) :const) (typep (second arg) '(integer 0 *)))
+                     (return-from window-range-lookup-startup-rows nil))
+                   (if (eq (first bound) :preceding) (- (second arg)) (second arg))))))
+      (let* ((skip (* peers (max 0 (distance (third frame)))))
+             ;; Without an aggregate or LAST_VALUE the unbounded end
+             ;; needs no reader. The caller handles partition-wide demand.
+             (end (unless (eq (second frame) :unbounded-following)
+                    (1+ (* peers (max 0 (1+ (distance (second frame))))))))
+             (lookup (max (1+ skip) (or end 1))))
+        (dolist (function functions (min size lookup))
+          (when (window-row-value-function-p function)
+            (let ((demand (window-lookup-startup-rows function table rows frame order partition)))
+              (unless demand (return-from window-range-lookup-startup-rows nil))
+              (when (member (getf function :kind) '(:first-value :nth-value))
+                (incf demand skip)
+                ;; IGNORE NULLS checks membership at each step. An ordinary
+                ;; NTH_VALUE fetches its target before checking membership.
+                (when (and end (eq (getf function :null-treatment) :ignore))
+                  (setf demand (min demand end))))
+              (setf lookup (max lookup demand)))))))))
+
 (defun explain-window-startup-rows (stage rows table)
   "Combine the furthest lazy lookup with frame demand on the first pull.
 The buffered iterator advances ordered peer boundaries even for a
@@ -418,18 +453,22 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
     ;; another lookup has a dynamic offset or skips NULLs.
     (when whole
       (return-from explain-window-startup-rows (explain-window-group-size table partition rows)))
+    (when range-offset-p
+      (return-from explain-window-startup-rows
+        (if (some #'window-row-value-function-p functions)
+            (window-range-lookup-startup-rows functions table rows frame order partition)
+            (explain-window-group-size table partition rows))))
     (dolist (function functions)
       (when (window-row-value-function-p function)
         (let ((demand (window-lookup-startup-rows function table rows frame order partition)))
-          (unless (and demand (not range-offset-p))
+          (unless demand
             (return-from explain-window-startup-rows nil))
           (setf lookup (max lookup demand)))))
-    (when (and (= lookup 1) (not peers-p) (not range-offset-p))
+    (when (and (= lookup 1) (not peers-p))
       (return-from explain-window-startup-rows 1))
     (let ((size (explain-window-group-size table partition rows)))
       (when size
-        (cond (range-offset-p size)
-              (peers-p
+        (cond (peers-p
                (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
                  (when peers (min size (max lookup (1+ peers))))))
               (t (min size lookup)))))))

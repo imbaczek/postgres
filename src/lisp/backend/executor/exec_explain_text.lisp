@@ -171,6 +171,20 @@
           (format stream ",\"Sort Method\":~s,\"Sort Space Type\":~s" name space)
           (format stream "Sort Method: ~a  Space Type: ~a" name space)))))
 
+(defun write-explain-cost (stream cost)
+  "Write a two-place cost without FORMAT's per-node float conversion buffers.
+Use the normal formatter for signed values, other numeric types and
+large costs. Below 2^40 scaled units a double's spacing is at most
+2^-13. Leave a guard band around half cents to preserve FORMAT rounding."
+  (when (and (typep cost 'double-float) (plusp (float-sign cost))
+             (< cost 1.0d10))
+    (multiple-value-bind (cents remainder) (round (* cost 100.0d0))
+      (when (< (abs remainder) 0.499d0)
+        (multiple-value-bind (whole fraction) (floor cents 100)
+          (format stream "~d.~2,'0d" whole fraction))
+        (return-from write-explain-cost))))
+  (format stream "~,2f" cost))
+
 (defun format-query-plan (plan &optional registered-relations analyze-p
                                  execution-time nested-p)
   "Format the selected physical tree for EXPLAIN, with run stats if requested."
@@ -186,8 +200,12 @@
                    (when estimated
                      (let ((cost (plan-node-metadata-estimated-cost metadata)))
                        (if cost
-                           (format stream " (cost=~,2f..~,2f rows=~d)"
-                                   (plan-node-metadata-estimated-startup-cost metadata) cost estimated)
+                           (progn
+                             (write-string " (cost=" stream)
+                             (write-explain-cost stream (plan-node-metadata-estimated-startup-cost metadata))
+                             (write-string ".." stream)
+                             (write-explain-cost stream cost)
+                             (format stream " rows=~d)" estimated))
                            (format stream " (rows=~d)" estimated)))))
                  (when analyze-p
                    (let* ((metadata (gethash node

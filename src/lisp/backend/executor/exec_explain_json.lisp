@@ -70,8 +70,10 @@
                  (when estimated
                    (let ((cost (plan-node-metadata-estimated-cost metadata)))
                      (when cost
-                       (format stream ",\"Startup Cost\":~,2f,\"Total Cost\":~,2f"
-                               (plan-node-metadata-estimated-startup-cost metadata) cost)))
+                       (write-string ",\"Startup Cost\":" stream)
+                       (write-explain-cost stream (plan-node-metadata-estimated-startup-cost metadata))
+                       (write-string ",\"Total Cost\":" stream)
+                       (write-explain-cost stream cost)))
                    (format stream ",\"Plan Rows\":~d" estimated)))
                (when analyze-p
                  (let* ((metadata (gethash node (query-plan-metadata plan)))

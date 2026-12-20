@@ -699,10 +699,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Reduce overall GC cost in the 15-query sequence. All three bigint
   SUM batches incurred GC at 3.212× median CPU despite a 10.57% paired
   CPU improvement at default work memory.
+- [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
+  for constant bounds. All 12 total costs matched C and all 24 P06
+  reference pairs passed 3× CPU and 2× RSS growth.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need correlated offsets,
-  joint NULL densities, RANGE offset lookups, remaining casts, subplans,
+  joint NULL densities, noninteger and dynamic RANGE offsets, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
