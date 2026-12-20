@@ -503,8 +503,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   LAST_VALUE reached 1.230× and 1.363× C in batches. Single queries
   still show GC pauses. The 25-case batch comparison improved from
   67 to 70 of 75 CPU pairs at 3× and kept 75/75 RSS growth within 2×.
-- [ ] Address dynamic LEAD with SUM, the remaining batch median over
-  3×. Retain the single-query measurements alongside batch results.
+- [x] [Share sealed partition rows](BENCHMARKING-joins.md#sealed-partitions-for-relative-window-lookups)
+  for dynamic LEAD with SUM. All three batches and three single
+  queries met 3× CPU, with medians of 2.381× and 2.608×. The 25
+  supplemental cases passed 75/75 batch and 72/75 single CPU pairs.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need standalone

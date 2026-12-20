@@ -677,6 +677,56 @@
               (when path (delete-query-temp-file path))))
           (rove:ok (not (probe-file path)))))))
 
+(cl-spec:defproperty window-lookup-crosses-partitions
+    ((size (range integer 1 16)) (lazy boolean))
+  (:about make-window-partition-store-reader)
+  (:trials (:normal 24))
+  (let* ((*datum-origin-capture* nil)
+         (*query-work-memory-bytes* 65536)
+         (index 0)
+         (source (make-sql-iterator
+                  (lambda ()
+                    (when (< index (* 3 size))
+                      (values (cons (vector (floor index size)) (vector (write-to-string index))) t
+                              nil nil (vector (incf index)))))))
+         (next (make-window-partition-store-reader source 1 :indexed-p t :lazy-p lazy)))
+    (flet ((check (reader i)
+             (multiple-value-bind (item present origins toast presence) (sql-iterator-next reader)
+               (declare (ignore origins toast))
+               (and present (= (floor i size) (svref (car item) 0))
+                    (= (1+ i) (svref presence 0))
+                    (= i (parse-integer (svref (cdr item) 0)))
+                    (setf (char (svref (cdr item) 0) 0) #\x)))))
+      (unwind-protect
+           (and (loop for group below 3
+                      for begin = (* group size)
+                      for store = (funcall next)
+                      always
+                      (unwind-protect
+                           (multiple-value-bind (reader seek)
+                               (make-window-partition-reader store :bookmark-p t :mode :lookup)
+                             (let ((start (funcall seek)))
+                               (and (loop for i from begin repeat size always (check reader i))
+                                    (null (sql-iterator-next reader))
+                                    (progn (funcall seek start) (check reader begin)))))
+                        (close-query-replay-store store)))
+                (null (funcall next)))
+        (close-sql-iterator source)))))
+
+(rove:deftest window-lookup-sealing
+    (unit-check-property 'window-lookup-crosses-partitions)
+  (let ((lead '(:kind :lead :input ((:col 1) (:col 2))))
+        (sum '(:kind :sum :input (:col 1)))
+        (frame '(:range :current)))
+    (rove:ok (window-can-seal-before-lookup-p (list lead sum) frame nil))
+    (rove:ok (not (window-can-seal-before-lookup-p (list lead sum) frame '((:col 1)))))
+    (rove:ok (not (window-can-seal-before-lookup-p (list lead) frame nil)))
+    (dolist (fn '((:kind :lead :input ((:col 1) (:col 2) (:call volatile)))
+                  (:kind :lag :input ((:col 1) (:call divide)))
+                  (:kind :nth-value :input ((:col 1) (:const 0)))
+                  (:kind :rank :null-treatment :ignore)))
+      (rove:ok (not (window-can-seal-before-lookup-p (list fn sum) frame nil))))))
+
 (rove:deftest window-partition-transfers-only-private-scalar-rows
     (let* ((*query-work-memory-bytes* 65536)
            (*datum-origin-capture* nil)
@@ -718,7 +768,7 @@
                                          (spool (query-replay-store-spool store)))
                                     (unwind-protect
                                          (multiple-value-bind (output seek)
-                                             (make-window-partition-reader store :output-p t :bookmark-p t)
+                                             (make-window-partition-reader store :mode :output :bookmark-p t)
                                            (let* ((lookup (make-window-partition-reader store))
                                                   (start (funcall seek))
                                                   (first (sql-iterator-next lookup))
@@ -783,7 +833,7 @@
       (unwind-protect
            (multiple-value-bind (scan mark) (make-window-partition-reader store :bookmark-p t)
              (multiple-value-bind (output seek)
-                 (make-window-partition-reader store :output-p t :bookmark-p t)
+                 (make-window-partition-reader store :mode :output :bookmark-p t)
                (let ((projected (sql-iterator-next output))
                      (stored (sql-iterator-next scan)))
                  (rove:ok (eq (car projected) (car stored)))

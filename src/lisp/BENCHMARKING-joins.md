@@ -3077,6 +3077,56 @@ passed 2× with peaks of 160,956 KiB Lisp and 18,220 KiB C.
 The archive is `../pg-ha-artifacts/pg-window-endpoints.dCv2iZ`.
 These supplemental measurements leave Suite v1 unchanged.
 
+## Sealed partitions for relative window lookups
+
+Like [leadlag_common](../backend/utils/adt/windowfuncs.c), the
+[window executor](backend/executor/exec_cursor_window.lisp) reads
+the offset from the current row and the value from the target row.
+When an aggregate already requires the entire partition and lookup
+arguments are columns or constants, it can seal the indexed store
+before opening the readers. The resident readers then use array
+positions. Lookups detach mutable values and output owns writable
+slots. Computed arguments and NTH_VALUE retain lazy evaluation.
+Both paths now transfer metadata as multiple values, saving a list
+per row except at partition boundaries.
+
+On CPU 9, alternate the six original functions from `ccd1a904053`
+and their replacements in the same server. Compile both before
+measurement and compare every 1,000-row result with C. In six pairs
+of 12 executions dynamic LEAD with SUM used 9.42% less CPU, but
+ordered LEAD used 11.54% more. To check the control, repeat with
+12 pairs of 36 executions after warmup.
+
+| Longer batches | Lower CPU | Median paired CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Dynamic LEAD with SUM | 10/12 | −6.49% | −1.74% | −13.88% |
+| int8 LAG, int2 LEAD with dynamic offsets and COUNT | 11/12 | −8.90% | −0.90% | −12.45% |
+| Ordered LEAD | 5/12 | +1.86% | +0.14% | −8.69% |
+| Moving int4 AVG | 8/12 | −3.92% | −2.02% | −7.63% |
+
+Shared Lisp peak was 177,388 KiB. GC CPU fell from 55.776 to
+50.975 ms. The ordered control still showed a small CPU increase.
+
+The [same 25 cases](#whole-frame-window-endpoints) in three fresh
+server pairs used one C batch per comparison and 12 queries per
+batch. CPU passes rose from 73 to 75 of 75 at 3× and 45 to 46 at
+2×. Both original misses included GC, on moving int2 AVG and
+varchar narrowing. Both versions already passed all 25 medians in
+this run. Dynamic LEAD with SUM moved from 2.497× to 2.381× median
+and 2.836× to 2.614× worst. Across all cases the median pair rose
+from 1.840× to 1.923× and GC CPU rose from 15.751 to 22.812 ms.
+All 75 RSS growth pairs met 2× in both arms, worst 0.631×.
+Absolute peaks were 162,324 KiB Lisp and 18,448 KiB C.
+
+Single queries passed 72/75 at 3× CPU, 28/75 at 2× CPU and 75/75
+at 2× RSS growth. All medians met 3×. Dynamic LEAD with SUM reached
+2.608× median and 2.846× worst, with median elapsed 4.454 ms Lisp
+and 3.760 ms C. Peaks were 161,184 and 18,504 KiB respectively.
+No measured single query incurred Lisp GC. The 335 C differential
+cases, binary portal resume across spilled partitions, cancellation
+and same-connection recovery passed. The supplemental archive is
+`../pg-ha-artifacts/pg-window-replay.P0MPqE`. Suite v1 is unchanged.
+
 ## Window function and cast estimates
 
 The [cost estimator](backend/executor/exec_plan_cost.lisp) now uses the

@@ -33,21 +33,23 @@
 Scalar payloads survive a spill unchanged. Detach mutable values first."
   (if (scalar-replay-row-p (cdr item)) item (cons (car item) (copy-query-sort-value (cdr item)))))
 
-(defun make-window-partition-reader (store &key bookmark-p output-p)
+(defun make-window-partition-reader (store &key bookmark-p (mode :keys))
   "Borrow partition keys for comparisons and give projection its own row.
 Ordinary replay must copy the entire payload for writable consumers. Here
 the CAR of each output item is read-only. The store owns these readers
-and their borrowed keys until partition close."
+and their borrowed keys until partition close. Lookups also need source
+presence and detached mutable values for expression evaluation."
   (let* ((spool (query-replay-store-spool store))
          (sealed-p (query-row-spool-sealed-p spool))
          (rows (query-replay-store-memory-rows store))
          (index 0))
-    (unless (and sealed-p rows (replay-presence-pair-p store))
+    (unless (and sealed-p rows (zerop (query-replay-store-first-index store)) (replay-presence-pair-p store))
       (return-from make-window-partition-reader
         (make-query-replay-reader store :bookmark-p bookmark-p
-                                        :copy-resident-row (if output-p #'window-output-item #'window-lookup-item)
-                                        :values-only-p (not output-p)
-                                        :borrow-memory-p (and sealed-p (not output-p)))))
+                                        :copy-resident-row (if (eq mode :output) #'window-output-item #'window-lookup-item)
+                                        :row-mode (when (eq mode :lookup) :copy-slots)
+                                        :values-only-p (eq mode :keys)
+                                        :borrow-memory-p (and sealed-p (eq mode :keys)))))
     (let ((reader
             (make-sql-iterator
              (lambda ()
@@ -57,9 +59,9 @@ and their borrowed keys until partition close."
                  (let* ((entry (aref rows index))
                         (item (car entry)))
                    (incf index)
-                   (if output-p
-                       (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry)))
-                       (values item t))))))))
+                   (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry))))
+                          (:lookup (values (window-lookup-item item) t nil nil (cdr entry)))
+                          (:keys (values item t)))))))))
       (push reader (query-replay-store-readers store))
       (values reader
               (when bookmark-p
@@ -201,8 +203,7 @@ The caller consumes the borrowed result vector before advancing either reader."
     (return-from make-window-frame-aggregator
       (make-invertible-window-range-aggregator store aggregates)))
   (multiple-value-bind (reader position)
-      (make-query-replay-reader store :bookmark-p t :row-mode :copy-slots
-                                      :copy-resident-row #'window-lookup-item)
+      (make-window-partition-reader store :bookmark-p t :mode :lookup)
     (let ((head nil) (next 0)
                      (transition (make-window-transition :read-inputs (bind-window-aggregate-inputs aggregates))))
       (values
@@ -229,51 +230,38 @@ The caller consumes the borrowed result vector before advancing either reader."
 
 (defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
-SOURCE must yield a fresh pair of private key and row vectors on every
-pull. Only their immutable scalar contents can be shared with the source."
+Only the row crossing a partition boundary needs to retain its metadata
+outside the replay store. Decoration owns the row and its immutable key."
   (let ((pending nil))
     (labels ((read-source ()
+               (if pending
+                   (destructuring-bind (row origins presence) (shiftf pending nil)
+                     (values row t origins nil presence))
+                   (sql-iterator-next source)))
+             (next-row (key)
                (multiple-value-bind (row present origins toast presence) (sql-iterator-next source)
                  (declare (ignore toast))
-                 (when present (list row origins presence))))
-             (same-partition-p (key item)
-               (window-key-prefix-equal-p key (car item) key-count))
-             (next-row (key item)
-               (when item
-                 (if (same-partition-p key (first item))
-                     item
-                     (progn (setf pending item) nil)))))
+                 (when present
+                   (if (or (zerop key-count) (window-key-prefix-equal-p key (car row) key-count))
+                       (values row t origins nil presence
+                               (when (window-item-transferable-p row) :owned-replay-row))
+                       (progn (setf pending (list row origins presence)) nil))))))
       (lambda ()
         (sb-sys:without-interrupts
-          (let ((first-item (or (prog1 pending (setf pending nil))
-                                (sb-sys:with-local-interrupts (read-source)))))
-            (when first-item
-              (let* ((key (subseq (car (first first-item)) 0 key-count))
-                     (producer (when lazy-p
-                                 (make-sql-iterator
-                                  (lambda ()
-                                    (let ((item (or (prog1 first-item (setf first-item nil))
-                                                    (next-row key (read-source)))))
-                                      (when item
-                                        (values (first item) t (second item) nil (third item)
-                                                (when (window-item-transferable-p (first item)) :owned-replay-row))))))))
+          (multiple-value-bind (first present origins toast presence)
+              (sb-sys:with-local-interrupts (read-source))
+            (declare (ignore toast))
+            (when present
+              (let* ((key (subseq (car first) 0 key-count))
+                     (producer (make-sql-iterator (lambda () (next-row key))))
                      (store (make-query-replay-store producer (effective-query-work-memory-bytes)
                                                      nil t (or indexed-p lazy-p)))
                      (complete nil))
                 (unwind-protect
                      (progn
-                       (unless lazy-p
-                         (sb-sys:with-local-interrupts
-                           (loop for item = first-item then (next-row key (read-source))
-                                 while item
-                                 do (destructuring-bind (row origins presence) item
-                                      ;; Window decoration allocates both vectors per row.
-                                      ;; The sort retains them or returns detached spill rows.
-                                      (append-query-replay-row
-                                       store row origins presence
-                                       (window-item-transferable-p row))))
-                           (query-row-spool-seal (query-replay-store-spool store)))
-                         (setf (query-replay-store-eof-p store) t))
+                       (sb-sys:with-local-interrupts
+                         (append-query-replay-row store first origins presence (window-item-transferable-p first))
+                         (unless lazy-p (ensure-query-replay-row store nil)))
                        (setf complete t)
                        (values store key))
                   (unless complete (close-query-replay-store store)))))))))))
@@ -331,8 +319,7 @@ Keep the general evaluator for origin tracking and non-integer expressions."
   "Share one indexed reader across the partition's value functions.
 Bind each descriptor once and evaluate its arguments only on demand."
   (multiple-value-bind (reader bookmark)
-      (make-query-replay-reader store :bookmark-p t :row-mode :copy-slots
-                                      :copy-resident-row #'window-lookup-item)
+      (make-window-partition-reader store :bookmark-p t :mode :lookup)
     (let ((position (cons 0 nil)))
       (labels ((target-row (target index item origins presence)
                  (cond ((minusp target) (values nil nil))
@@ -503,6 +490,30 @@ starts from the next output row. Nullness cache indexes stay absolute."
           return nil
         maximize (max 0 back)))
 
+(defun window-can-seal-before-lookup-p (functions frame order)
+  "Can the partition be read before evaluating the first window row?
+A whole-tail aggregate demands every row before its first transition.
+Only move the read ahead of lookups that cannot fail or have effects."
+  (and (null (third frame))
+       (or (eq (second frame) :unbounded-following)
+           (and (null order) (eq (first frame) :range) (eq (second frame) :current)))
+       (some #'window-aggregate-descriptor-p functions)
+       (every (lambda (fn)
+                (and (not (window-invalid-null-treatment-p fn))
+                     (or (window-frame-function-p fn)
+                         (and (member (getf fn :kind) '(:lead :lag :first-value :last-value))
+                              (every (lambda (arg) (member (first arg) '(:col :const)))
+                                     (getf fn :input))))))
+              functions)))
+
+(defun make-window-frame-partition-reader (source stage row-value-p)
+  "Keep random access for row lookups even when sealing a partition up front."
+  (let ((lazy (and row-value-p
+                   (not (window-can-seal-before-lookup-p
+                         (getf stage :functions) (getf stage :frame) (getf stage :order))))))
+    (make-window-partition-store-reader source (length (getf stage :partition))
+                                        :indexed-p row-value-p :lazy-p lazy)))
+
 (defun make-window-buffered-frame-iterator (source stage aggregates)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
@@ -521,8 +532,7 @@ starts from the next output row. Nullness cache indexes stay absolute."
                  (make-window-transition)))
          (lookback (and row-value-p (not offset-p) (not (and aggregates moving-head-p))
                         (window-relative-lookback (remove-if #'window-frame-function-p functions))))
-         (next-partition (make-window-partition-store-reader source key-slot
-                                                             :indexed-p row-value-p :lazy-p row-value-p))
+         (next-partition (make-window-frame-partition-reader source stage row-value-p))
          (first-position (cons 0 nil))
          (initialized-p nil) (start nil) (end nil)
          (store nil) (output nil) (output-bookmark nil) (partition-key nil)
@@ -543,7 +553,7 @@ starts from the next output row. Nullness cache indexes stay absolute."
                    (sb-sys:allow-with-interrupts (funcall next-partition))))
                (when store
                  (multiple-value-setq (output output-bookmark)
-                   (make-window-partition-reader store :output-p t :bookmark-p (and moving-head-p (not offset-p))))
+                   (make-window-partition-reader store :mode :output :bookmark-p (and moving-head-p (not offset-p))))
                  (setf position 0
                        peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order)
                                   (make-window-peer-end-seeker store)))
@@ -731,7 +741,7 @@ starts from the next output row. Nullness cache indexes stay absolute."
                        (let ((padded (if private-p row
                                          (make-array (getf stage :width) :initial-element +null+))))
                          (unless private-p (replace padded row))
-                         (values (cons (map 'vector (lambda (key) (eval-expr key row)) keys) padded) t
+                         (values (cons (if keys (map 'vector (lambda (key) (eval-expr key row)) keys) #()) padded) t
                                  (if private-p *query-row-origins*
                                      (window-pad-origins *query-row-origins* (length padded)))))))))
     (if (and keys (getf stage :sort-required t))

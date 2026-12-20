@@ -59,6 +59,10 @@ CASES = [
     "SELECT id, lead(v, 1, CASE WHEN id = 6 THEN 42 ELSE 1 / (id - id) END) OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT id, lead(v) OVER w, rank() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) ORDER BY id",
     "SELECT id, lag(v) OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
+    "SELECT id, lead(v, g) OVER (), sum(v) OVER () FROM win_input ORDER BY id",
+    "SELECT id, lag(label, g) IGNORE NULLS OVER w, lead(v, g, 42) OVER w, count(*) OVER w "
+    "FROM win_input WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY id",
+    "SELECT id, lead(v, 1, 1/(id-1)) OVER (), sum(v) OVER () FROM win_input ORDER BY id",
     "SELECT g, lead(sum(v), 1, count(*)) OVER (ORDER BY g NULLS LAST) FROM win_input GROUP BY g ORDER BY g NULLS LAST",
     "SELECT id, lead(v) OVER w, cume_dist() OVER w, sum(v) OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
     "SELECT setval('win_seq',1,false)",
@@ -397,6 +401,16 @@ def check_resumed_relative_windows(peers, base, socket):
     assert spill_counter(base, socket) > before_second_partition
     expect_kinds(compare(peers, [execute(701, name)], "relative completion"),
                  [b"D"] * 646 + [b"C", b"Z"])
+    sql = ("SELECT lead(id, distance) OVER w, lag(id, distance) OVER w, sum(id) OVER w "
+           "FROM (SELECT id, id % 19 AS distance FROM generate_series(1,2048) AS rows(id)) AS input "
+           "WINDOW w AS (PARTITION BY id % 2 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)")
+    name = b"whole_relative_window"
+    before_first_partition = spill_counter(base, socket)
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(701, name)], "whole relative start"),
+                 [b"1", b"2"] + [b"D"] * 701 + [b"s", b"Z"])
+    assert spill_counter(base, socket) > before_first_partition
+    expect_kinds(compare(peers, [execute(0, name)], "whole relative completion"),
+                 [b"D"] * 1347 + [b"C", b"Z"])
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)
