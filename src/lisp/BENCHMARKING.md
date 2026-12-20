@@ -69,9 +69,77 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after mixed transaction, join and ANALYZE changes
+
+The [current phase table](performance-v1-current.csv) covers `33eb6f05728`.
+All 161 jobs completed on CPU 6 in 1,024 seconds of job time. The
+manifest, driver and scorer matched the previous run byte for byte.
+This run used the engine revision's Python harness, including the
+repaired P03 probes. **All 29 diagnostics passed.** Independent checks
+confirmed all 45 million-row range cases and three writer probes.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 160/167 | 1,275/1,285 | 167/167 | 1,285/1,285 | 160/167 | 1,275/1,285 |
+| 2× | 110/167 | 1,115/1,285 | 167/167 | 1,285/1,285 | 110/167 | 1,115/1,285 |
+
+CPU passed 165 medians at 3× and 133 at 2×. Compared with `28fe5b5dd14`,
+six fewer phases passed 3×. At 2× ten fewer phases passed despite five
+more passing pairs. RSS growth peaked at 1.318× on a text127 miss.
+Absolute peaks reached 232.24 MiB Lisp on date spill and 109.06 MiB C
+on interval spill.
+
+| Phases with any CPU sample over 3× | Prior median | Median | Worst | Passing pairs |
+|---|---:|---:|---:|---:|
+| P08 int4 pipeline miss | 2.306× | 5.323× | 6.686× | 0/3 |
+| P08 varchar(127) pipeline hit | 2.377× | 3.979× | 5.500× | 1/3 |
+| P08 varchar(127) pipeline miss | 2.226× | 2.733× | 4.912× | 2/3 |
+| P08 UUID pipeline hit | 2.507× | 2.757× | 3.091× | 2/3 |
+| P08 int8 prepared hit | 2.473× | 2.635× | 3.002× | 2/3 |
+| P08 short hit | 2.443× | 2.464× | 3.204× | 2/3 |
+| P11 shuffled int8 bounded | 2.232× | 2.174× | 4.163× | 30/31 |
+
+All 45 P05 Lisp plans, 118 P06 reference records and nine P06 execution
+node sequences matched the previous qualification. C kept the same
+mixed scan plan shape with an estimate of 20,115 rows, previously 19,666.
+Across revisions, median Lisp allocation for mixed transactions in
+`P01.memory` fell from 6.29 to 5.17 MB and elapsed time from 111.5 to
+106.2 ms. Point reads allocated 1.01 MB, down from 1.24 MB,
+while elapsed time rose from 44.7 to 49.1 ms. Both workloads measured 0 ms
+of GC time. The scored P08 samples do not measure GC.
+
+Portal snapshots, physical replay, spill crash recovery, shutdown and
+streaming shutdown passed. The local archive
+`../pg-ha-artifacts/pg-dec20-combined.0Kiw3r` includes the raw observations
+and independent checks of paired ratios and counts. Regeneration
+reproduced the JSON report and CSV byte for byte.
+
+### P08 pipeline comparison across revisions
+
+Outside qualification, two rounds reversed revision order for each of
+the five existing pipeline jobs on CPU 6. Both revisions used the current
+point harness. Each job seeded a fresh table per engine and measured
+three hit and three miss batches. The earlier engine passed its own
+portal warmup after the current warmup expected a newer DML optimization.
+No timed comparison had started at that point.
+
+| Revision | CPU ≤3× | CPU ≤2× | RSS growth ≤2× | Absolute peak KiB Lisp / C |
+|---|---:|---:|---:|---:|
+| `28fe5b5dd14` | 58/60 | 6/60 | 60/60 | 197,452 / 49,124 |
+| `33eb6f05728` | 55/60 | 3/60 | 60/60 | 197,780 / 49,112 |
+
+Across 60 matched samples the median change in Lisp CPU was +0.91%
+and elapsed time +0.66%. The two qualification median misses did
+not recur. Int4 misses reached 2.573× median and varchar(127) hits
+2.462×, each passing 6/6. All five current misses came from text
+in the first round. Text misses used 25–30% more Lisp CPU in that
+round and ranged from −5.6% to +1.4% in the second. Both revisions
+passed all six text pipeline pairs in qualification. These observations
+leave the cause unresolved. Keep the original qualification counts.
+
 ## December 20, 2026 Suite v1 qualification
 
-The [current phase table](performance-v1-current.csv) covers `28fe5b5dd14`.
+The [earlier phase table](performance-v1-dec20.csv) covers `28fe5b5dd14`.
 I ran the 161 jobs once on CPU 6 with the Python harness from
 `0c67efd907a` and the same C installation and SBCL launcher. Job time
 totaled 997 seconds. The manifest matched byte for byte. All 1,285

@@ -359,6 +359,44 @@ Absolute peaks reached 197,320 KiB Lisp and 48,612 KiB C.
 The local archive is `../pg-ha-artifacts/pg-wal-retire.NuQcy7`.
 Suite v1 remains unchanged.
 
+### P01 heap placement during mixed updates
+
+At `33eb6f05728` the [message diagnostic](t/mixed-reference.py) changes
+`grp` while the only index covers `id`. Each mode used a fresh table
+on each engine. Serial, pipeline and batch gave identical counts per
+192 transactions. All six final table checks passed.
+
+| Per mode | Updates | Changed heap block | Heap-only updates |
+|---|---:|---:|---:|
+| C | 192 | 12 | 180 |
+| Lisp | 192 | 192 | 0 |
+
+After each C run, `pg_stat_force_next_flush()` made the update, new-page
+and HOT counters available in `pg_stat_user_tables`. On Lisp, a control
+REPL probe after setup recorded every successor link. Old versions
+occupied blocks 0–11 and replacements landed on blocks 31–34. All 192
+new TIDs matched B-tree insertions in order. Each commit supplied three
+page keys to WAL, 576 per mode. These counts establish the extra work.
+They do not measure how much CPU a different storage design would save.
+Local scripts and logs are in `../pg-ha-artifacts/pg-dec20-combined.0Kiw3r`
+as `hot.sh`, `hot.log`, `trace.sh` and `trace.log`.
+
+The [C index fetch](../backend/access/heap/heapam_indexscan.c) considers
+[pruning](../backend/access/heap/pruneheap.c) when it pins a new block.
+[heap_update](../backend/access/heap/heapam.c) can use HOT when the new
+version fits on the original page and no attribute used by a HOT-blocking
+index has changed. An unchanged index key alone
+cannot justify skipping index maintenance. The indexed root must still
+reach the version visible to each snapshot.
+
+Lisp [heapam-insert](backend/access/heap/heapam.lisp) takes a page from
+the free space map or extends the heap. It leaves reclamation to VACUUM.
+[Replacement](backend/executor/exec_subplan_dml.lisp) goes through
+[unique insertion](backend/executor/exec_insert.lisp) before linking the
+old TID. Page reuse would need to respect the [removal horizon](backend/commands/vacuum.lisp),
+including standby feedback, and preserve index reachability through
+rollback, pruning and WAL replay.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

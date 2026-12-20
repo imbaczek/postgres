@@ -34,6 +34,13 @@ P09 shuffled rewrite CPU, up 15.6% since December 19. The
 reproduced a 9.7% increase and traced the extra GC to index key
 extraction. With setup included, all 12 pairs used less CPU.
 
+The [combined qualification](BENCHMARKING.md#suite-v1-after-mixed-transaction-join-and-analyze-changes)
+at `33eb6f05728` passed 160/167 CPU phases, 1,275/1,285 CPU pairs,
+all RSS growth pairs at 2× and all 29 diagnostics. Int4 pipeline misses
+and varchar(127) pipeline hits exceeded 3× on median. Both passed 6/6
+in the [paired comparison](BENCHMARKING.md#p08-pipeline-comparison-across-revisions).
+Text lost five pairs in one round. The cause remains open.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
@@ -352,6 +359,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced CPU in 39/40 pairs covering mixed transactions, point reads
   and composite ranges. Serial and pipeline passed all three fresh pairs
   each at 2.528× and 2.869× median. Batch remains open at 3.576×.
+  [Heap placement](BENCHMARKING-diagnostics.md#p01-heap-placement-during-mixed-updates)
+  differs in all three modes. C made 180/192 heap-only updates. Lisp
+  moved all 192 rows across pages and inserted 192 index entries.
+  Investigate safe same-page reuse and index traversal under old snapshots.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
