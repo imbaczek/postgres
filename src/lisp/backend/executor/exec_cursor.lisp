@@ -197,11 +197,15 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
   (declare (dynamic-extent consume))
   (map-visible-fixed-heap-key-batches table snapshot keys consume #'map-visible-interval-page-key-batches))
 
-(defun make-heap-page-visibility-reader (page snapshot &optional terminal-status-cache)
-  "Keep visibility state across sequential visits to tuples on PAGE."
-  (let ((state (make-heap-page-visibility)))
-    (lambda (offset my-xid)
-      (heap-page-item-visibility page offset snapshot my-xid state terminal-status-cache))))
+(defun reset-heap-page-visibility (visibility)
+  "Keep visibility scratch but discard its proofs when a scan changes heap pages."
+  (if visibility
+      (progn
+        (setf (heap-page-visibility-cached-xmin visibility) nil
+              (heap-page-visibility-cached-reference visibility) nil
+              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
+        visibility)
+      (make-heap-page-visibility)))
 
 (declaim (inline inline-varlena-field-cursor))
 
@@ -675,17 +679,11 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
                                         count-only-p page-predicate key-slot scratch materialize-filter-row
                                         pattern-slot octet-slots wire-text-slots only-slot slot-reader
                                         terminal-status-cache canonical-reader reuse-key character-slots)
-  "Visit visible heap tuples from PAGE.
-
-Check visibility before deforming a tuple. In row mode, leave later tuples
-untouched until the next pull. The enclosing scan owns the page handle and snapshot.
-TERMINAL-STATUS-CACHE, if supplied, holds only CLOG statuses for that scan.
-PAGE-PREDICATE returns a match flag and a handled flag. When both are true
-its optional third value supplies the complete row with the usual scan lifetime.
+  "Return a visible-row reader and a function to move it to the next pinned page.
+The scan owns the page handle and snapshot. Only the terminal CLOG cache spans pages.
+PAGE-PREDICATE returns match, handled and optionally a complete scan row.
 If ACCEPT-VALUE is supplied, read FILTER-SLOT before decoding a canonical row.
-With COUNT-ONLY-P, check visibility and any predicate, skipping unnecessary
-decoding. Return one positive count per matching page. COUNT(*) adds these
-counts and receives no marker for pages without matches.
+COUNT-ONLY-P yields one positive count per matching page.
 MATERIALIZE-FILTER-ROW fetches external operands for a count filter.
 With PATTERN-SLOT, ACCEPT-VALUE receives the decoded row containing both operands.
 When KEY-SLOT or a specialized decoder is supplied, a match may yield only its key.
@@ -693,102 +691,108 @@ Return the row, presence, compression provenance, and possible external values."
   (declare (inline page-get-lp))
   (let ((offnum 0)
         (count (page-lp-count page))
-        (visible-row (make-heap-page-visibility-reader page snapshot terminal-status-cache))
-        ;; Counts return a marker, so the decoded row never escapes the reader.
+        (visibility (make-heap-page-visibility))
         (count-row (when (and count-only-p accept-value (member values-mode '(:inline :toast-count)))
                      (make-array (length columns)))))
     (declare (type fixnum offnum count))
-    (lambda ()
-      (loop with matches of-type fixnum = 0
-            while (< offnum count)
-            do (check-for-interrupts)
-               (incf offnum)
-               (with-live-page-item (page offnum offset length count)
-                 (multiple-value-bind (visible infomask)
-                     (funcall visible-row offset (and *backend* (backend-xid *backend*)))
-                   (when (and visible
-                              (or (not page-predicate)
-                                  (multiple-value-bind (matched handled decoded)
-                                      (funcall page-predicate page offset (+ offset length) infomask)
-                                    (when (and handled matched)
-                                      (if count-only-p
-                                          (incf matches)
-                                          (return
-                                            (values (or decoded
-                                                        (decode-page-filter-match page columns offset (+ offset length)
-                                                                                  fixed-layout key-slot))
-                                                    t))))
-                                    (not handled))))
-                     (cond
-                       ((and count-only-p (not accept-value)) (incf matches))
-                       (accept-value
-                        (let* ((limit (+ offset length))
-                               (canonical (and fixed-layout
-                                               (canonical-fixed-heap-row-p
-                                                page offset limit infomask fixed-layout)))
-                               (attribute (when canonical (aref (cdr fixed-layout) filter-slot)))
-                               (row (unless canonical
-                                      (deform-heap-tuple page columns :start offset
-                                        :limit limit :metadata :none :destination count-row
-                                        :wire-text-slots wire-text-slots)))
-                               (value (if canonical
-                                          (funcall (cdr attribute) page (+ offset (car attribute)))
-                                          (aref row filter-slot))))
-                          (when (and materialize-filter-row
-                                     (or (heap-external-varlena-p value)
-                                         (and pattern-slot
-                                              (heap-external-varlena-p (aref row pattern-slot)))))
-                            (funcall materialize-filter-row row)
-                            (setf value (aref row filter-slot)))
-                          (when (and (eq values-mode :inline)
-                                     (some #'heap-external-varlena-p row))
-                            (ereport "XX001" "external value has no owning TOAST relation"))
-                          (when (funcall accept-value (if pattern-slot row value))
-                            (if count-only-p
-                                (incf matches)
-                                (return
-                                  (values (or row
-                                              (if key-slot
-                                                  (decode-page-filter-match
-                                                   page columns offset limit fixed-layout key-slot)
-                                                  (decode-canonical-fixed-heap-row
-                                                   page offset fixed-layout filter-slot value)))
-                                          t))))))
-                       (t
-                        (let ((row (cond (slot-reader (funcall slot-reader page offset (+ offset length) infomask))
-                                         ((and canonical-reader (not wire-text-slots) (not only-slot))
-                                          (funcall canonical-reader page offset (+ offset length)
-                                                   infomask (car scratch))))))
-                          (when row (return (values row t))))
-                        (case values-mode
-                          (:int4
-                           (let ((value (single-int4-heap-tuple-value
-                                         page offset (+ offset length) infomask))
-                                 (row (car scratch)))
-                             (when row (setf (aref row 0) value))
-                             (return (values (or row (vector value)) t))))
-                          ((:fixed :inline)
-                           (let* ((limit (+ offset length))
-                                  (decoded
-                                    (and fixed-layout
-                                         (decode-fixed-heap-row page offset limit infomask fixed-layout (car scratch)))))
-                             (when decoded (return (values decoded t)))
-                             (let* ((slot (active-top-n-reuse-slot reuse-key))
-                                    (row (deform-heap-tuple page columns :start offset :limit limit
-                                                                         :metadata :none :destination (car scratch)
-                                                                         :reuse-slot slot :wire-text-slots wire-text-slots
-                                                                         :demand only-slot :decode-through only-slot)))
-                               (when (and (eq values-mode :inline)
-                                          (some #'heap-external-varlena-p row))
-                                 (ereport "XX001" "external value has no owning TOAST relation"))
-                               (return (values row t))))))
-                        (multiple-value-bind (values physical-compressed may-have-external-values-p)
-                            (deform-heap-tuple page columns :start offset :limit (+ offset length)
-                              :metadata :compression :destination (car scratch)
-                              :octet-slots octet-slots :character-slots character-slots :wire-text-slots wire-text-slots
-                              :demand only-slot :decode-through only-slot)
-                          (return (values values t physical-compressed may-have-external-values-p))))))))
-            finally (return (if (plusp matches) (values matches t) (values nil nil)))))))
+    (let ((pull (lambda ()
+                  (loop with matches of-type fixnum = 0
+                        while (< offnum count)
+                        do (check-for-interrupts)
+                           (incf offnum)
+                           (with-live-page-item (page offnum offset length count)
+                             (multiple-value-bind (visible infomask)
+                                 (heap-page-item-visibility page offset snapshot (and *backend* (backend-xid *backend*)) visibility terminal-status-cache)
+                               (when (and visible
+                                          (or (not page-predicate)
+                                              (multiple-value-bind (matched handled decoded)
+                                                  (funcall page-predicate page offset (+ offset length) infomask)
+                                                (when (and handled matched)
+                                                  (if count-only-p
+                                                      (incf matches)
+                                                      (return
+                                                        (values (or decoded
+                                                                    (decode-page-filter-match page columns offset (+ offset length)
+                                                                                              fixed-layout key-slot))
+                                                                t))))
+                                                (not handled))))
+                                 (cond
+                                   ((and count-only-p (not accept-value)) (incf matches))
+                                   (accept-value
+                                    (let* ((limit (+ offset length))
+                                           (canonical (and fixed-layout
+                                                           (canonical-fixed-heap-row-p
+                                                            page offset limit infomask fixed-layout)))
+                                           (attribute (when canonical (aref (cdr fixed-layout) filter-slot)))
+                                           (row (unless canonical
+                                                  (deform-heap-tuple page columns :start offset
+                                                    :limit limit :metadata :none :destination count-row
+                                                    :wire-text-slots wire-text-slots)))
+                                           (value (if canonical
+                                                      (funcall (cdr attribute) page (+ offset (car attribute)))
+                                                      (aref row filter-slot))))
+                                      (when (and materialize-filter-row
+                                                 (or (heap-external-varlena-p value)
+                                                     (and pattern-slot
+                                                          (heap-external-varlena-p (aref row pattern-slot)))))
+                                        (funcall materialize-filter-row row)
+                                        (setf value (aref row filter-slot)))
+                                      (when (and (eq values-mode :inline)
+                                                 (some #'heap-external-varlena-p row))
+                                        (ereport "XX001" "external value has no owning TOAST relation"))
+                                      (when (funcall accept-value (if pattern-slot row value))
+                                        (if count-only-p
+                                            (incf matches)
+                                            (return
+                                              (values (or row
+                                                          (if key-slot
+                                                              (decode-page-filter-match
+                                                               page columns offset limit fixed-layout key-slot)
+                                                              (decode-canonical-fixed-heap-row
+                                                               page offset fixed-layout filter-slot value)))
+                                                      t))))))
+                                   (t
+                                    (let ((row (cond (slot-reader (funcall slot-reader page offset (+ offset length) infomask))
+                                                     ((and canonical-reader (not wire-text-slots) (not only-slot))
+                                                      (funcall canonical-reader page offset (+ offset length)
+                                                               infomask (car scratch))))))
+                                      (when row (return (values row t))))
+                                    (case values-mode
+                                      (:int4
+                                       (let ((value (single-int4-heap-tuple-value
+                                                     page offset (+ offset length) infomask))
+                                             (row (car scratch)))
+                                         (when row (setf (aref row 0) value))
+                                         (return (values (or row (vector value)) t))))
+                                      ((:fixed :inline)
+                                       (let* ((limit (+ offset length))
+                                              (decoded
+                                                (and fixed-layout
+                                                     (decode-fixed-heap-row page offset limit infomask fixed-layout (car scratch)))))
+                                         (when decoded (return (values decoded t)))
+                                         (let* ((slot (active-top-n-reuse-slot reuse-key))
+                                                (row (deform-heap-tuple page columns :start offset :limit limit
+                                                                                     :metadata :none :destination (car scratch)
+                                                                                     :reuse-slot slot :wire-text-slots wire-text-slots
+                                                                                     :demand only-slot :decode-through only-slot)))
+                                           (when (and (eq values-mode :inline)
+                                                      (some #'heap-external-varlena-p row))
+                                             (ereport "XX001" "external value has no owning TOAST relation"))
+                                           (return (values row t))))))
+                                    (multiple-value-bind (values physical-compressed may-have-external-values-p)
+                                        (deform-heap-tuple page columns :start offset :limit (+ offset length)
+                                          :metadata :compression :destination (car scratch)
+                                          :octet-slots octet-slots :character-slots character-slots :wire-text-slots wire-text-slots
+                                          :demand only-slot :decode-through only-slot)
+                                      (return (values values t physical-compressed may-have-external-values-p))))))))
+                        finally (setf page nil)
+                                (return (if (plusp matches) (values matches t) (values nil nil)))))))
+      (values pull
+              (lambda (next predicate slots)
+                (reset-heap-page-visibility visibility)
+                (setf page next offnum 0 count (page-lp-count next)
+                      page-predicate predicate wire-text-slots slots)
+                pull)))))
 
 (defun make-buffered-select-index-tid-iterator (table path environment &optional (key nil key-p))
   ;; Buffer matching TIDs under the index lease, then release the lease before
@@ -1057,16 +1061,6 @@ later foreign writes. Own writes and private replacements must read afresh."
               :demand only-slot :decode-through only-slot)
           (materialize-select-row table values snapshot physical-compressed :demand demand)))))
 
-(defun reset-index-page-visibility (visibility)
-  "Keep visibility scratch but discard its proofs when the index changes heap pages."
-  (if visibility
-      (progn
-        (setf (heap-page-visibility-cached-xmin visibility) nil
-              (heap-page-visibility-cached-reference visibility) nil
-              (car (heap-page-visibility-committed-xid-cache visibility)) nil)
-        visibility)
-      (make-heap-page-visibility)))
-
 (defun index-scan-row-reader (columns destination only-slot capture-p wire-text-slots)
   "Choose the decoder lazily on the first TID. Empty probes need no layout."
   (unless capture-p
@@ -1130,7 +1124,7 @@ the caller must close the iterator before reopening."
                       (let ((page (if rescan-reader (funcall rescan-reader handle block)
                                       (buf-acquire-read-page handle node block))))
                         (when page
-                          (setf visibility (reset-index-page-visibility visibility))
+                          (setf visibility (reset-heap-page-visibility visibility))
                           ;; Count acquisitions across a join's probes. Like TransactionLogFetch,
                           ;; only final XID statuses survive a page change. Reopen requires
                           ;; the same snapshot and resets page-local visibility separately.
@@ -1366,7 +1360,7 @@ requires the physical column count to equal the number of decoded slots."
          (presence (vector (ensure-select-source-identity relation)))
          (source (getf relation :row-source))
          (placement (make-select-scan-row-placement relations relation))
-         (block 0) (nblocks nil) (rows nil) (page-reader nil) (initialized nil)
+         (block 0) (nblocks nil) (rows nil) (page-reader nil) (move-reader nil) (initialized nil)
          (scan-page nil)
          (terminal-status-cache nil)
          (page-handle (make-buf-page-handle))
@@ -1463,18 +1457,18 @@ requires the physical column count to equal the number of decoded slots."
                  (when matches
                    (buf-release-page page-handle)
                    (return (values matches t)))))
-             (setf page-reader (make-visible-heap-page-reader
-                                page columns snapshot values-mode fixed-layout filter-slot accept-value
-                                count-only-p
-                                (or page-predicate
-                                    (and integer-rejector (top-n-key-cutoff-rejected-p (cdr scratch))
-                                         integer-rejector))
-                                key-projection scratch
-                                materialize-filter-row pattern-slot octet-slots (wire-text-slots-for-scan node)
-                                (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))
+             (let ((predicate (or page-predicate
+                                  (and integer-rejector (top-n-key-cutoff-rejected-p (cdr scratch)) integer-rejector)))
+                   (slots (wire-text-slots-for-scan node)))
+               (if move-reader
+                   (setf page-reader (funcall move-reader page predicate slots))
+                   (multiple-value-setq (page-reader move-reader)
+                     (make-visible-heap-page-reader page columns snapshot values-mode fixed-layout filter-slot accept-value
+                                                    count-only-p predicate key-projection scratch materialize-filter-row pattern-slot octet-slots slots
+                                                    (and scratch ephemeral-slot) slot-reader terminal-status-cache canonical-reader reuse-key character-slots))))))))
      nil
      (lambda ()
-       (setf rows nil page-reader nil scan-page nil terminal-status-cache nil)
+       (setf rows nil page-reader nil move-reader nil scan-page nil terminal-status-cache nil)
        (buf-release-page page-handle)))))
 
 (defun make-physical-index-iterator (node relations relation &key scratch ephemeral-slot rejector)

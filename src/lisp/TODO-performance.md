@@ -948,6 +948,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced nested count allocation 12.57% and set-operation allocation
   17.87%. All 28 supplemental CPU medians passed 2×. Count CPU
   changes varied across interleaved and separate runs.
+  [Sequential page reader reuse](BENCHMARKING-storage.md#p11-sequential-page-readers)
+  cut bounded sort allocation 21.17% across all four types. All 28
+  medians passed 2× without counters but 18/868 pairs missed 3×.
+  Sixteen were primary counts. GC time increased with counters, and
+  only three of nine misses in that run coincided with collection.
 
 ### Prioritized performance investigation
 

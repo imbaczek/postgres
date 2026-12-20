@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P11 sequential page readers
+
+At `64ca12c7fb3`, constructing readers accounted for 42% and 41% of
+allocation samples in the ordered varchar bounded sort and join. Like
+[heap_prepare_pagescan](../backend/access/heap/heapam.c), the
+[sequential scan](backend/executor/exec_cursor.lisp) can keep its scan
+state and refresh the current page. Each move resets visibility proofs,
+line positions, the predicate and wire projection. The scan-wide terminal
+transaction cache survives. The reader releases its reference to the
+page before the scan releases the pin.
+
+On CPU 8, alternate the old and revised functions within each fixture’s backend for
+eight pairs of 12 queries per phase after one warm pair. Include GC.
+Across all 224 pairs the median allocation change was −7.40%. The
+−1.08% CPU change overall is too small to interpret. The 64 bounded
+sort pairs all allocated less (median −21.17%, varchar −42.57% to
+−42.98%). CPU fell in 51/64 (median −4.45%) and elapsed time fell
+3.76%. Join allocation fell 7.40%. GC CPU rose from 8.06 to 21.96 ms
+across the shared backend comparisons, all revised pauses in sorts.
+
+Separate fresh servers on CPU 6 used all 12 P11 jobs with 31 samples.
+Counter queries change allocation and collection timing. Keep the
+uninstrumented result separate.
+
+| Run | CPU pairs ≤3× | ≤2× | Whole phases ≤3× | Medians ≤2× | GC CPU |
+|---|---:|---:|---:|---:|---:|
+| Parent with counters | 855/868 | 666 | 19/28 | 24/28 | 9.25 ms |
+| Revised with counters | 859/868 | 682 | 21/28 | 24/28 | 13.89 ms |
+| Revised without counters | 850/868 | 794 | 19/28 | 28/28 | unavailable |
+
+All RSS growth pairs met 2×. Without counters, median ready, maximum
+peak and maximum growth were 160,312 / 164,400 / 4,028 KiB for Lisp
+and 14,324 / 25,896 / 11,564 KiB for C. Sixteen misses were primary
+counts. Ordered int8 join and shuffled int8 bounded each missed once
+with RSS rising over 1 MiB. Only three of nine revised misses with
+counters coincided with measured GC. These runs do not establish a
+reduction in GC pauses.
+
+The 15 P05 join controls passed 44/45 CPU pairs at 3× and all RSS pairs
+at 2×. One int4 projection reached 3.54×. In 16 alternating comparisons
+of 24 executions around a shared C sample both versions passed 16/16
+with median CPU ratios 2.44× and 2.40×. Local archive
+`pg-view-budget.dZQaS6` holds the profiles, results and audit scripts.
+These supplemental runs leave Suite v1 unchanged.
+
 ## P11 planning through derived tables and set operations
 
 The nested varchar allocation profile in the preceding scan investigation
