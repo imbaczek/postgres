@@ -401,8 +401,8 @@ can trigger an extra attempt, never authorize use of a saved plan."
           (or (shiftf (cdr history) repeated) repeated)))))
 
 (defun ordered-literal-scan-p (ast prepared)
-  "Keep integer bounds visible to the planner. Reuse requires the same
-analyzed predicate, ordering and limit, including every literal value."
+  "Admit column ordering and literal bounds for an exact syntax match.
+PREPARE-SELECT-ROW-COUNT leaves nonliteral counts as expression trees."
   (and (or (null (getf ast :limit)) (integerp (getf prepared :limit)))
        (every (lambda (item) (eq (first (getf item :expr)) :column)) (getf ast :order-by))
        (every (lambda (entry) (member (caar entry) '(:col :sort-output))) (getf prepared :order))
@@ -424,7 +424,7 @@ analyzed predicate, ordering and limit, including every literal value."
       (return-from simple-scan-index
         (and (not order) (reusable-scan-qualification-p raw qual nil) :exact)))
     (when order
-      (return-from simple-scan-index (and (ordered-literal-scan-p ast prepared) :ordered)))
+      (return-from simple-scan-index (and (ordered-literal-scan-p ast prepared) :exact)))
     (when (and (or (eq (first raw) :and) (member (second raw) '("<" ">" "<=" ">=") :test #'equal))
                (reusable-scan-qualification-p raw qual nil))
       (return-from simple-scan-index :exact))
@@ -596,7 +596,7 @@ until admission succeeds."
             (if (eq operand (fourth qual))
                 (list* :binop "=" (third qual) parameter (cddddr qual))
                 (subst parameter operand qual :test #'eq))))
-    (when (and cached (or (eq index :ordered) (eq index (simple-scan-plan-index cached)))
+    (when (and cached (eq index (simple-scan-plan-index cached))
                (simple-scan-plan-current-p cached generation)
                (eq (getf previous :table) (getf prepared :table))
                (equal (getf previous :where) (getf prepared :where))
@@ -608,7 +608,7 @@ until admission succeeds."
     (multiple-value-bind (plan targets columns) (prepare-select-result ast prepared)
       ;; For literal bounds, inspect the winning path instead of looking
       ;; up candidate indexes a second time before planning.
-      (when (or exact-p (eq index :ordered))
+      (when exact-p
         (let ((chosen (select-reader-index (first (getf (query-plan-prepared plan) :relations)))))
           (setf index (and chosen (not (pg-index-predicate chosen))
                            (not (index-has-expressions-p chosen)) chosen))))
@@ -641,6 +641,10 @@ until admission succeeds."
     (when (and template (cdr cache) (simple-scan-plan-current-p cached generation))
       (multiple-value-bind (value parameter) (funcall template ast)
         (when (and value (eql generation *catalog-durable-generation*))
+          ;; An exact hit skips SIMPLE-SCAN-INDEX. Record the repeat so the
+          ;; next distinct ordered query can cache its first execution.
+          (when (and *ordered-scan-history* (getf ast :order-by))
+            (setf (cdr *ordered-scan-history*) t))
           (prepare-simple-scan-result ast nil cache generation
                                       (simple-scan-plan-index cached) nil value parameter))))))
 

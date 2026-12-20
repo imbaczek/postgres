@@ -2,6 +2,22 @@
 
 (in-package #:pg)
 
+(rove:deftest ordered-scan-template-requires-literal-limit
+    (let ((*query-parameter-types* #(:int8)))
+      (flet ((eligible (tail)
+               (let* ((ast (first (parse-statements
+                                   (concatenate 'string "select k from tab where k >= 1 order by " tail))))
+                      (limit (prepare-select-row-count (getf ast :limit) "LIMIT")))
+                 (ordered-literal-scan-p
+                  ast (list :where '(:binop ">=" (:col 1 :type :int4) (:const 1 :type :int4))
+                            :order '(((:sort-output 1) . t)) :limit limit)))))
+        (rove:ok (eligible "k desc"))
+        (rove:ok (eligible "k desc limit 3"))
+        (rove:ok (eligible "k desc limit 3.0"))
+        (rove:ok (not (eligible "k desc limit 1 + 2")))
+        (rove:ok (not (eligible "k desc limit $1")))
+        (rove:ok (not (eligible "k + 0 desc limit 3"))))))
+
 (rove:deftest test-typed-parameter-expressions
     (let* ((tokens (tokenize "$1 + $2"))
            (*query-parameter-types* #(:int4 :text))

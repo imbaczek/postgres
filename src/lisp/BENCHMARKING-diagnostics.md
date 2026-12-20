@@ -2,6 +2,59 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P03 exact ordered scan templates
+
+At `bda59557416`, a repeated ordered probe at 100 basis points and LIMIT
+10 still went through SELECT analysis. It accounted for 35/204 CPU
+samples and 223/619 allocation samples. Changing the lower bound also
+required planning, which accounted for 59/274 CPU samples.
+
+The [simple scan cache](backend/tcop/extended-query.lisp) now uses its
+exact syntax match for ordered integer scans. The row-count analyzer
+keeps only literal counts as integers. A hit checks the entire parsed
+statement, reopens the relation and validates the catalog and storage
+around reader registration. Each execution uses its own snapshot.
+An exact hit must also record the repetition. Otherwise the next
+distinct probe skips initial admission and only every other pair of
+identical queries benefits. The [portal test](t/portal-snapshot.py)
+reproduced three hits instead of five before that fix.
+
+Use the [isolated short probes](#p03-isolated-short-probes) on CPU 11.
+Alternate the parent functions and candidate on separate connections
+to one server with C between them. Each of five selectivities at LIMIT
+10 and 100 gets six pairs of 120 queries after 40 warmups. The changing
+case cycles 40 lower bounds. A separate control repeats each bound twice.
+Check the ordered index paths at both ends and every returned row.
+Changes are median paired differences including GC.
+
+| Bounds | CPU wins | CPU | Elapsed | Allocation | CPU ≤3× | CPU ≤2× |
+|---|---:|---:|---:|---:|---:|---:|
+| Fixed | 59/60 | −20.34% | −13.08% | −38.74% | 60 → 60 | 60 → 60 |
+| Changing | 31/60 | −0.24% | −7.50% | −1.42% | 59 → 60 | 30 → 30 |
+| Twice per bound | 52/60 | −8.14% | −10.47% | −16.72% | 60 → 59 | 46 → 56 |
+
+Fixed probes fell from 13,634 to 8,459 median allocated bytes per
+query. The original two modes passed 120/120 CPU pairs at 3× and
+90/120 at 2×. All ten additional medians passed 3×. One twice-per-bound
+batch at one basis point and LIMIT 10 took 57.86 ms against 7.59 ms
+for C, or 7.62×. The other five Lisp batches took 12.87–15.86 ms.
+The slow batch recorded zero GC CPU and unchanged RSS. Its cause is open.
+
+The separate fresh million-row matrix passed all 45 CPU medians,
+132/135 pairs at 3× and 102/135 at 2×. All 135 RSS growth pairs met
+2×. Maximum absolute peak / growth in KiB was 267,564 / 107,344 for
+Lisp and 99,812 / 85,352 for C. Broad equality LIMIT 10 and two
+bounded cases missed once each. The matrix times one query after
+warmup, so it remains sensitive to admission and sampling overhead.
+
+The 30 independent single-session cases passed 90/90 CPU pairs at 3×,
+28/90 at 2× and 90/90 RSS growth pairs at 2×. Maximum absolute peak /
+growth in KiB was 163,172 / 2,788 for Lisp and 29,756 / 15,420 for C.
+
+Archive `pg-range-startup.xJatOl` includes the parent profiles, plans,
+alternating comparisons, intermediate versions and 28 additional
+int2/int8 SQL comparisons. Suite v1 is unchanged.
+
 ## P01 batch CPU and the durable control boundary
 
 At `18bce6844f7` repeat the [two-core recovery comparison](#p01-mixed-transaction-recovery-after-update-changes)

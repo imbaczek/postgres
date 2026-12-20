@@ -591,6 +591,42 @@ def check_literal_versions(server, reader, writer, query):
     assert snapshot_count(server) == before
 
 
+def check_ordered_ranges(server, reader, writer):
+    """Reopen the ordered query on every snapshot, even after an exact hit."""
+    query = "SELECT v FROM literal_probe WHERE k >= 77 AND k < 80 ORDER BY k DESC LIMIT 2"
+    expected = [["90"], ["89"]]
+    # Allow the repeat detector to admit the first ordered plan.
+    for _ in range(2):
+        assert reader.query(query) == expected
+    server.control("(setf *probe-template-hits* 0)")
+    assert reader.query(query) == expected
+    server.control("(assert (= 1 *probe-template-hits*))")
+    # Each second execution should hit, including after a prior template hit.
+    for limit in (1, 2, 1, 2):
+        limited = query.replace("LIMIT 2", f"LIMIT {limit}")
+        for _ in range(2):
+            assert reader.query(limited) == expected[:limit]
+    server.control("(assert (= 5 *probe-template-hits*))")
+    assert reader.query(query.replace("DESC", "ASC")) == [["88"], ["89"]]
+    assert reader.query(query.replace("LIMIT 2", "LIMIT 1")) == [["90"]]
+    assert reader.query(query.replace("< 80", "< 79")) == [["89"], ["88"]]
+    server.control("(assert (= 5 *probe-template-hits*))")
+    reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    for _ in range(2):
+        assert reader.query(query) == expected
+    server.control("(setf *probe-template-hits* 0)")
+    writer.query("UPDATE literal_probe SET v = 99 WHERE k = 79")
+    assert reader.query(query) == expected
+    reader.query("COMMIT")
+    assert reader.query(query) == [["99"], ["89"]]
+    server.control("(assert (= 2 *probe-template-hits*))")
+    reader.query("SET search_path = pg_catalog")
+    assert reader.observe(query) == ("error", "42P01")
+    server.control("(assert (= 2 *probe-template-hits*))")
+    reader.query("RESET search_path")
+    writer.query("UPDATE literal_probe SET v = 90 WHERE k = 79")
+
+
 def check_literal_ranges(server, reader, writer):
     """Only identical integer ranges may reuse both the plan and admission."""
     filtered = "FROM literal_probe WHERE k >= 77 AND k < 80 AND v % 2 = 0"
@@ -704,6 +740,7 @@ def check_simple_scan(server, reader, writer):
             writer.query("INSERT INTO literal_probe VALUES " +
                          ",".join(f"({i},{i + 11})" for i in range(start, start + 500)))
         writer.query("ANALYZE literal_probe")
+        check_ordered_ranges(server, reader, writer)
         count = check_literal_ranges(server, reader, writer)
         writer.query("DROP INDEX literal_key")
         assert reader.query(count) == [["2"]]

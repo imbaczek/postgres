@@ -264,6 +264,10 @@ The timed scan still came close to the limit at 2.998× worst.
   [Packed equality cursors](BENCHMARKING-diagnostics.md#p03-packed-equality-cursors)
   cut duplicate probe allocation 97.6%. All 45 CPU medians passed
   3×, with 131/135 CPU pairs at 3× and all RSS growth pairs at 2×.
+  [Exact ordered scan templates](BENCHMARKING-diagnostics.md#p03-exact-ordered-scan-templates)
+  reduced repeated short-probe CPU by 20.34% and allocation by 38.74%.
+  All 45 fresh medians and 132/135 pairs met 3× CPU. Changing lower
+  bounds still require analysis and planning. Keep both modes in checks.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).
