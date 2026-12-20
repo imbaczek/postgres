@@ -628,8 +628,80 @@
                                  (null (funcall next)))
                              (close-sql-iterator source)))))
 
+(cl-spec:defproperty resident-window-partition-ownership
+    ((size (range integer 1 32)))
+  (:about make-window-partition-store-reader)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-work-memory-bytes* 4194304)
+         (*query-temp-file-limit-bytes* 0)
+         (left (* 2 size))
+         (input (make-sql-iterator
+                 (lambda ()
+                   (when (plusp left)
+                     (let ((i (decf left)))
+                       (values (vector (if (oddp i) +null+ 1) i (copy-seq "abc"))
+                               t nil nil (vector 7)))))))
+         (stage '(:partition ((:col 1 :type :int4)) :order (((:col 2 :type :int4))) :width 4))
+         (cursor (cons nil 0))
+         (source (make-window-stage-source input stage nil cursor))
+         (next (make-window-partition-store-reader source 1 :sorted-index cursor)))
+    (labels ((check-row (output lookup reader expected index)
+               (multiple-value-bind (item present origins toast presence) (sql-iterator-next output)
+                 (declare (ignore origins toast))
+                 (when present
+                   (setf (char (aref (cdr item) 2) 0) #\x (aref presence 0) 99)
+                   (multiple-value-bind (copy found o buffers p) (sql-iterator-next lookup)
+                     (declare (ignore o buffers))
+                     (when found
+                       (setf (char (aref (cdr copy) 2) 1) #\y)
+                       (and (equalp p #(7))
+                            (equalp (cdr (sql-iterator-next reader))
+                                    (vector expected index "abc" +null+))))))))
+             (check-partition (store expected parity)
+               (let ((output (make-window-partition-reader store :mode :output))
+                     (lookup (make-window-partition-reader store :mode :lookup)))
+                 (multiple-value-bind (reader seek) (make-window-partition-reader store :bookmark-p t)
+                   (let ((start (funcall seek)))
+                     (and (simple-vector-p (query-replay-store-memory-rows store))
+                          (loop for i below size
+                                always (check-row output lookup reader expected (+ (* 2 i) parity)))
+                          (not (nth-value 1 (sql-iterator-next reader)))
+                          (progn (funcall seek start)
+                                 (= parity (aref (cdr (sql-iterator-next reader)) 1)))))))))
+      (with-query-temp-files ()
+                             (unwind-protect
+                                  (and (loop for parity below 2 for expected in (list 1 +null+)
+                                             always (multiple-value-bind (store key) (funcall next)
+                                                      (unwind-protect
+                                                           (and (eql expected (svref key 0))
+                                                                (check-partition store expected parity))
+                                                        (close-query-replay-store store))))
+                                       (null (funcall next)))
+                               (close-sql-iterator source))))))
+
+(rove:deftest singleton-window-partition-needs-no-comparison
+    (let* ((*backend* nil)
+           (*datum-origin-capture* nil)
+           (key (make-sql-record :fields '(("j" :json)) :values (vector "{}")))
+           (row (vector key 1))
+           (input (make-sql-iterator (lambda () (when row (values (shiftf row nil) t)))))
+           (stage '(:partition ((:col 1 :type :record)) :order (((:col 2 :type :int4))) :width 3))
+           (cursor (cons nil 0))
+           (source (make-window-stage-source input stage nil cursor))
+           (next (make-window-partition-store-reader source 1 :sorted-index cursor)))
+      (with-query-temp-files ()
+                             (unwind-protect
+                                  (let ((store (funcall next)))
+                                    (unwind-protect
+                                         (rove:ok (= 1 (length (query-replay-store-memory-rows store))))
+                                      (close-query-replay-store store)))
+                               (close-sql-iterator source)))))
+
 (rove:deftest sorted-window-partition-slices-check
-    (unit-check-property 'sorted-window-partition-slices))
+    (unit-check-property 'sorted-window-partition-slices)
+  (unit-check-property 'resident-window-partition-ownership))
 
 (cl-spec:defproperty mixed-window-prefix-replay
     ((peers (range integer 2 5)) (back (range integer 1 4)))

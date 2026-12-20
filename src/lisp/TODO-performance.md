@@ -614,6 +614,9 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   All five computed CPU medians fell from 10.76–16.68× C to 2.02–2.20×.
   Keep the original five controls. In reverse order, plain SUM/COUNT
   incurred GC on all three fresh servers and reached 4.17× median.
+- [x] [Reuse resident sorts for buffered windows](BENCHMARKING-joins.md#reusing-ordinary-resident-sorts-for-window-frames).
+  All ten warm CPU medians met 2× C. Allocation fell 6–11%. Fresh
+  servers still passed 27/30 at 3× as GC moved to the mixed case.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need multi-column offsets,

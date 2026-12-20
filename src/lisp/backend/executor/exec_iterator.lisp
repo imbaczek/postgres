@@ -162,16 +162,20 @@ iterator into the vacated slot and update its slot index."
                             :capture-origins-p *datum-origin-capture*
                             :capture-presence-p t))
 
-(defun make-indexed-replay-view (count fetch-entry)
-  "Expose an immutable, already materialized sequence to replay readers.
-FETCH-ENTRY decodes a private (row . presence) pair at the requested
-ordinal. Its second argument is NIL for owned results or a reader-local
-scratch cell for read-only access until the next pull."
+(defun make-indexed-replay-view (count source)
+  "Expose an already materialized sequence to replay readers.
+A vector supplies immutable (row . presence) entries. A function decodes
+private entries by ordinal. Its second argument is NIL for owned results
+or a reader-local scratch cell for read-only access until the next pull."
   (let ((spool (make-compact-query-row-spool (effective-query-work-memory-bytes) t)))
     (query-row-spool-seal spool)
     (setf (query-row-spool-count spool) count)
+    (etypecase source
+      (simple-vector (assert (= count (length source))))
+      (function))
     (%make-query-replay-store :spool spool :eof-p t :capture-presence-p t
-                              :memory-rows nil :fetch-entry fetch-entry)))
+                              :memory-rows (when (simple-vector-p source) source)
+                              :fetch-entry (when (functionp source) source))))
 
 (defun close-query-replay-store (store)
   "Close STORE's readers and producer, then release its spool and temporary file.

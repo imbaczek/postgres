@@ -3310,7 +3310,8 @@ synchronously for each row and owns its scan resources.
 RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
 when a full sort fits in memory. Keep the keys and list structure intact
-and advance the second cursor only after the primary reader passes each row.
+and advance the second cursor only after the primary reader passes each row
+or closes. Closing the reader leaves the heap-resident list with the consumer.
 RESIDENT-INDEX-CONSUMER receives the sorted permutation and backing data for a
 single resident compact run. Its ordinal space precedes filtering.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.

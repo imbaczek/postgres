@@ -2,6 +2,46 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing ordinary resident sorts for window frames
+
+PostgreSQL's [spool_tuples](../backend/executor/nodeWindowAgg.c) keeps
+partition rows in a tuplestore for multiple readers. When an ordinary
+sort already holds all rows in memory, the [window executor](backend/executor/exec_cursor_window.lisp)
+can reuse those rows for buffered RANGE aggregates. It closes the sort
+reader and builds one vector of row and presence references per partition.
+This metadata briefly overlaps the resident sort outside replay memory
+accounting. Output readers still copy writable values. Origin tracking,
+lazy value functions, packed indexes and spills retain their existing paths.
+Tracing plain SUM/COUNT and mixed expressions showed 1,000 replay appends
+per query before and zero after.
+
+Repeat the [ten moving cases](#computed-inputs-in-moving-window-aggregates)
+against `8d9d813c59e` on CPU 10. All plans matched between Lisp versions
+and all results matched C. Across six alternating blocks per case, Lisp
+won 56/60 CPU comparisons. Median paired CPU fell 12.9–17.5% and allocation
+fell 5.9–11.4% per case. Elapsed changes ranged from −3.8% to +0.2%.
+CPU pairs within 3× C rose from 57 to 59/60 and within 2× from 6 to 54/60.
+All ten CPU medians reached 1.75–1.85× C. Total GC CPU fell from 9.43 to
+3.63 ms. The remaining int8 miss at 3.23× included 2.46 ms of GC.
+
+In reverse order on three fresh server pairs per version, 27/30 CPU pairs
+met 3× both times and 6 → 14 met 2×. All three GC misses shifted from
+plain SUM/COUNT (median 4.31 → 2.10×) to mixed (2.01 → 3.15×).
+Separately, all 36 pairs across twelve 64 KiB controls met 3× CPU and
+nine met 2×. Every RSS growth comparison below met 2×.
+
+| Run | Lisp max peak / growth KiB | C max peak / growth KiB |
+|---|---:|---:|
+| Alternating parent | 162996 / 3272 | 17572 / 3396 |
+| Alternating candidate | 162496 / 3072 | 17572 / 3396 |
+| Fresh parent | 161328 / 1528 | 17768 / 3320 |
+| Fresh candidate | 161112 / 1684 | 17768 / 3380 |
+| 64 KiB candidate | 161528 / 2260 | 20232 / 5784 |
+
+Scripts and raw samples are in `../pg-ha-artifacts/pg-window-alloc.MeAsbn`.
+Timings precede the review fix skipping the first partition key's
+self-comparison. These supplemental runs leave Suite v1 unchanged.
+
 ## Computed inputs in moving window aggregates
 
 The [window executor](backend/executor/exec_cursor_window.lisp) used to

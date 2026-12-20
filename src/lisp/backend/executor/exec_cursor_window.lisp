@@ -262,6 +262,27 @@ are contiguous even when the remaining order key is descending."
                 do (if (same-p mid) (setf next (1+ mid)) (setf end mid))))
         (values next (if trailing (vector a b) (vector a)))))))
 
+(defun adopt-window-sort-items (source cursor key-count)
+  "Transfer one ordinary resident sort partition to the window readers.
+Close the sequential reader before consuming its list. Replace the sort
+envelopes with one vector of references to rows and presence. The readers
+already detach mutable lookup values and give output its own writable row."
+  (close-sql-iterator source)
+  (let* ((items (car cursor))
+         (key (subseq (car (query-sort-item-row (first items))) 0 key-count))
+         (count (1+ (loop for item in (rest items)
+                          while (or (zerop key-count)
+                                    (window-key-prefix-equal-p key (car (query-sort-item-row item)) key-count))
+                          do (check-for-interrupts)
+                          count t)))
+         (entries (make-array count)))
+    (dotimes (i count)
+      (check-for-interrupts)
+      (let ((item (pop (car cursor))))
+        (setf (svref entries i)
+              (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
+    (values (make-indexed-replay-view count entries) key)))
+
 (defun adopt-window-sort-index (source cursor key-count)
   "Hand each partition a sealed slice with local, zero-based bookmarks.
 Closing the sequential iterator leaves the immutable run with CURSOR.
@@ -315,6 +336,9 @@ outside the replay store. Decoration owns the row and its immutable key."
               (sb-sys:with-local-interrupts (read-source))
             (declare (ignore toast))
             (cond
+              ((consp (car sorted-index))
+               (sb-sys:with-local-interrupts
+                 (adopt-window-sort-items source sorted-index key-count)))
               ((car sorted-index)
                (assert (and (or present (plusp (cdr sorted-index))) (not *datum-origin-capture*)))
                (adopt-window-sort-index source sorted-index key-count))
@@ -869,7 +893,11 @@ depend on the previous partition and require fresh readers."
                collect (cons (list :sort-output position) (cdr entry)))
          :resident-index-consumer (when sorted-index
                                     (lambda (index) (setf (car sorted-index) index)))
-         :resident-items-consumer resident-items-consumer :window-p (null resident-items-consumer))
+         :resident-items-consumer (or resident-items-consumer
+                                      (when (and sorted-index
+                                                 (not (some #'window-row-value-function-p (getf stage :functions))))
+                                        (lambda (items) (setf (car sorted-index) items))))
+         :window-p (null resident-items-consumer))
         decorated)))
 
 (defun make-window-group-reader (store)
