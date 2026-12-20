@@ -69,9 +69,69 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after bottom-up index builds
+
+The [current phase table](performance-v1-current.csv) covers `9e7930012ba`.
+On CPU 6 all 167 phases and all 1,285 observations met both 3×
+targets. The first qualification passed 112 CPU phases. The
+[preceding qualification](performance-v1-prebuild.csv) passed 160.
+This comparison spans 17 commits, including point reads, mixed
+updates, join replay, windows and index construction.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 167/167 | 1,285/1,285 | 167/167 | 1,285/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 120/167 | 1,120/1,285 | 167/167 | 1,285/1,285 | 120/167 | 1,120/1,285 |
+
+CPU passed 133 medians at 2×. The worst CPU pair was 2.842× on
+the shuffled int8 bounded view. The largest RSS growth ratio was
+1.327× on a text127 point miss. Absolute peaks reached 236,664 KiB
+in Lisp and 111,888 KiB in C, both on interval spill.
+
+| Scored group | CPU phases ≤2× | CPU pairs ≤2× |
+|---|---:|---:|
+| P05 joins and spill | 15/24 | 48/72 |
+| P07 catalogs | 5/5 | 15/15 |
+| P08 reads and containment | 20/41 | 65/123 |
+| P09 rewrites | 1/3 | 5/9 |
+| P10 foreign keys | 63/66 | 193/198 |
+| P11 views | 16/28 | 794/868 |
+
+Across the 38 point-read phases, the median change in Lisp CPU
+was −8.05% from the preceding qualification. Array containment
+medians were 1.700× for int4, 1.778× for int8 and 2.017× for
+nullable int2. The int4-to-int8 rewrite measured 1.650×. The
+text-to-int4 rewrite moved from 1.983× to 2.021×, losing its 2×
+pass. The shuffled rewrite moved from 2.052× to 2.071×, with
+Lisp CPU rising from 28.94 to 30.98 ms.
+
+In the separate P01 memory diagnostic, point-read allocation fell
+from 1.01 to 0.71 MB and elapsed time from 49.1 to 42.7 ms. Mixed
+transaction allocation fell from 5.17 to 4.34 MB and elapsed time
+from 106.2 to 100.0 ms. Neither recorded GC time. The
+[paired mixed comparison](BENCHMARKING-diagnostics.md#p01-mixed-transactions-after-bottom-up-builds)
+and [million-row build measurements](BENCHMARKING-diagnostics.md#p03-bottom-up-posting-lists)
+remain outside the frozen score.
+
+All 161 jobs completed in 990 seconds of job time, including
+**29/29 diagnostics**. The manifest, driver and scorer matched the
+previous qualification byte for byte. All 45 P03 range cases and
+three writer probes passed independent checks. All 45 Lisp join
+plans, 118 P06 reference records and nine P06 execution node
+sequences matched. The C mixed scan retained the same plan shape
+with a row estimate of 19,991, previously 20,115.
+
+Portal snapshots, physical replay, spill crash recovery, shutdown
+and streaming shutdown passed. The archive at
+`../pg-ha-artifacts/pg-postings-suite.fXnZVA` contains raw pairs,
+job logs and the independent audit. Regenerating the report reproduced
+both the JSON and the phase table byte for byte. A passing run does
+not establish repeatability for the earlier misses or coverage for
+workloads without C pairs.
+
 ## Suite v1 after mixed transaction, join and ANALYZE changes
 
-The [current phase table](performance-v1-current.csv) covers `33eb6f05728`.
+The [phase table](performance-v1-prebuild.csv) covers `33eb6f05728`.
 All 161 jobs completed on CPU 6 in 1,024 seconds of job time. The
 manifest, driver and scorer matched the previous run byte for byte.
 This run used the engine revision's Python harness, including the

@@ -716,6 +716,28 @@ across the single-client samples and zero in the four-client runs.
 See `../pg-ha-artifacts/pg-mixed-exec.AaSEhm` for the measurements,
 profiles, scripts and verification logs.
 
+## P01 mixed transactions after bottom-up builds
+
+At `9e7930012ba` three fresh pairs per mode ran on CPU 11 with the
+same 2,048 rows and 192 transactions. All nine CPU pairs met 3×
+and all nine RSS growth pairs met 2×. Batch had previously missed
+three pairs on CPU 6. This refresh measures the combined revision
+on a different core and cannot attribute the change to index builds.
+
+| Mode | CPU ms Lisp / C | Median / worst CPU ratio | CPU ≤2× | Allocation bytes | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Serial | 67.64 / 26.97 | 2.549× / 2.556× | 1/3 | 3,719,264 | 160,576 / 19,436 |
+| Pipeline | 55.52 / 20.70 | 2.579× / 2.738× | 1/3 | 3,719,344 | 161,208 / 19,360 |
+| Batch | 45.49 / 16.09 | 2.832× / 2.888× | 0/3 | 3,592,432 | 160,636 / 19,364 |
+
+No sample recorded GC CPU. The median WAL deltas stayed at 4,771,584
+bytes Lisp and 44,704 bytes C in each mode. All nine recovery probes
+passed across page append, durable flush and acknowledgment. In a
+separate seven-batch profile on CPU 6, median server CPU was 49.04 ms.
+COMMIT accounted for 17.96 ms, including 6.63 ms in admission and
+4.42 ms in control publication. The local archive is
+`../pg-ha-artifacts/pg-mixed-control.Wih8uz`.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

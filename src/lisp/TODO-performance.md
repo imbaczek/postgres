@@ -41,6 +41,13 @@ and varchar(127) pipeline hits exceeded 3× on median. Both passed 6/6
 in the [paired comparison](BENCHMARKING.md#p08-pipeline-comparison-across-revisions).
 Text lost five pairs in one round. The cause remains open.
 
+The [post-build qualification](BENCHMARKING.md#suite-v1-after-bottom-up-index-builds)
+at `9e7930012ba` passed 167/167 phases and all 1,285 observations
+at 3× CPU and RSS growth, plus 29/29 diagnostics. At 2×, CPU
+passed 120 phases and 1,120 observations and RSS growth passed
+all comparisons. Keep the supplemental comparisons separate,
+including the P03 bounded probe that still missed on median.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
@@ -406,9 +413,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
     replacement 4.10 ms. Retain the recovery checks for both paths.
     [Single-probe updates](BENCHMARKING-diagnostics.md#p01-single-probe-updates)
     cut paired batch CPU by 12.7% and allocation by 15.0%. Serial and
-    pipeline passed 6/6 against C. Batch remains open at 3.012× median,
+    pipeline passed 6/6 against C. Batch measured 3.012× median,
     3.363× worst and 0/3 passing. All nine crash checks passed with
-    unchanged WAL volume.
+    unchanged WAL volume. The [post-build refresh](BENCHMARKING-diagnostics.md#p01-mixed-transactions-after-bottom-up-builds)
+    passed all nine CPU and recovery checks on CPU 11. Batch reached
+    2.832× median and 2.888× worst. Keep the CPU 6 misses visible
+    when assessing consistency across runs.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.
@@ -606,7 +616,8 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   All 60 pairs passed across the [join](performance-v1-joins.csv),
   [index and wire](performance-v1-admission.csv),
   [December 19](performance-v1-dec19.csv) and
-  [current](performance-v1-current.csv) qualifications.
+  [pre-build](performance-v1-prebuild.csv) qualifications. All 15
+  also passed in the [current](performance-v1-current.csv) run.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
