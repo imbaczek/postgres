@@ -820,6 +820,50 @@ checks cover nullable inputs, text extrema, filtered sums and empty
 frames at both memory settings. The supplemental archive is
 `../pg-ha-artifacts/pg-window-rows.2LC3kI`. Suite v1 is unchanged.
 
+## Bounded queues for moving extrema
+
+The [executor](backend/executor/exec_cursor_window.lisp) divides spare
+partition memory among circular MIN/MAX queues. The planner still
+requires room for the entire estimated input to price inverse
+transitions. At execution, the actual frame width determines whether
+the queues can advance. Before the first oversized frame, close both
+inverse readers and restart aggregation from that frame's head as in
+[eval_windowaggregates](../backend/executor/nodeWindowAgg.c). Replay
+continues until partition end. A 4,200-row peer group triggered exactly
+one switch after opening two queues. All 5,000 rows matched C.
+
+The earlier eight 5,000-row checks below now include timing. Use the same
+nullable bigint, filtered MAX, MIN and COUNT over 23 preceding through
+two following. Time three executions per sample after warmup. On CPU 10
+alternate parent and candidate functions around C for six triples per
+shape. At 64 KiB with one partition, all 12 pairs improved CPU, elapsed
+time and allocation. Paired medians fell 77.69%, 60.39% and 73.49%.
+GC CPU fell from 59.59 to 7.86 ms. The 36 controls changed +0.43% CPU
+and +0.02% allocation. Single-partition 4 MiB CPU rose 2.99% ascending
+and 3.59% descending. All 12 of those pairs still met 2× CPU.
+
+Three fresh server pairs per version on CPU 6 gave these CPU medians.
+
+| Work memory and partitions | ASC before / after | DESC before / after |
+|---|---:|---:|
+| 64 KiB, one | 7.055× / 1.504× | 7.090× / 1.674× |
+| 64 KiB, ten | 3.788× / 3.596× | 3.764× / 3.703× |
+| 4 MiB, one | 0.604× / 0.701× | 0.746× / 0.694× |
+| 4 MiB, ten | 1.548× / 1.742× | 1.735× / 1.568× |
+
+CPU pairs at 3× rose from 12 to 19 of 24 and at 2× from 12 to 17.
+Affected allocation fell from 5,390 to 1,431 bytes per output row.
+All RSS growth pairs met 3×. At 2× the count fell from 24 to 21.
+Three 4 MiB observations shared one server peak, reaching 2.233× growth.
+Median ready / maximum peak / maximum growth in MiB were
+156.54 / 165.47 / 8.98 Lisp and 14.05 / 18.35 / 4.31 C after the change,
+versus 156.43 / 163.25 / 6.77 and 14.10 / 18.54 / 4.43 before.
+
+The 15-query sequence and 12 low-memory controls passed 45/45 and
+36/36 at 3× CPU and 2× RSS growth. Local archive
+`pg-control-floor.bs5pla` contains raw results, plans and drivers.
+Suite v1 is unchanged.
+
 ## Moving integer minima and maxima
 
 PostgreSQL's [eval_windowaggregates](../backend/executor/nodeWindowAgg.c)
@@ -827,9 +871,9 @@ can restart a moving aggregate when no inverse transition exists.
 For deterministic int2, int4 and int8 MIN/MAX, pg-lisp keeps a monotone
 queue per aggregate. Each eligible value enters once. A better value
 discards strictly worse candidates, with ties retained in arrival order.
-The [executor](backend/executor/exec_cursor_window.lisp) reserves
+The original [executor](backend/executor/exec_cursor_window.lisp) reserved
 128 + 8 × partition rows per queue from work memory after accounting for
-owned replay storage. Lazy or oversized partitions retain frame replay.
+owned replay storage. Lazy or oversized partitions retained frame replay.
 The planner bounds queue space using the full input row estimate.
 
 Supplemental measurements use 1,000 rows, RANGE from 100 preceding to

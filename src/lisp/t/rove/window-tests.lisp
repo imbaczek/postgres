@@ -49,7 +49,7 @@
                               (otherwise (ldb (byte 2 (mod i 15)) seed))))))
     (loop for kind in '(:min :max)
           for compare in (list #'min #'max)
-          for update = (make-moving-window-extremum kind (length rows))
+          for update = (make-moving-window-extremum kind width)
           always
           (loop for value in rows for i from 0
                 for start = (max 0 (- (1+ i) width))
@@ -89,10 +89,31 @@
     (rove:ng (moving-window-extrema-fit-p aggregates nil))
     (rove:ok (moving-window-extrema-fit-p aggregates 4000))
     (rove:ng (moving-window-extrema-fit-p aggregates 4096))
+    (rove:ok (= 4080 (moving-window-extrema-capacity aggregates 5000)))
     (let ((spool (make-compact-query-row-spool 65536)))
       (rove:ok (moving-window-extrema-fit-p aggregates 4000 spool))
       (setf (query-row-spool-memory-bytes spool) 2048)
-      (rove:ng (moving-window-extrema-fit-p aggregates 4000 spool)))))
+      (rove:ng (moving-window-extrema-fit-p aggregates 4000 spool))
+      (rove:ok (= 3952 (moving-window-extrema-capacity aggregates 5000 spool)))
+      (setf (query-row-spool-memory-bytes spool) 65536)
+      (rove:ng (moving-window-extrema-capacity aggregates 5000 spool)))))
+
+(rove:deftest moving-extrema-retire-inverse-readers-before-replay
+    (let* ((entries (map 'simple-vector (lambda (v) (cons (cons #() (vector v)) nil)) '(4 3 2 1)))
+           (store (make-indexed-replay-view 4 entries))
+           (aggregates '((:kind :min :input (:col 1 :type :int4) :type :int4)))
+           (readers (map 'simple-vector #'bind-moving-aggregate-input aggregates)))
+      (unwind-protect
+           (multiple-value-bind (step close) (make-bounded-window-aggregator store aggregates readers 2)
+             (unwind-protect
+                  (let ((inverse (copy-list (query-replay-store-readers store))))
+                    (rove:ok (equalp #(3) (funcall step '(0) 2)))
+                    (rove:ok (and (= 2 (length inverse)) (every #'sql-iterator-next-function inverse)))
+                    (rove:ok (equalp #(2) (funcall step '(0) 3)))
+                    (rove:ok (notany #'sql-iterator-next-function inverse))
+                    (rove:ok (equalp #(1) (funcall step '(2) 4))))
+               (funcall close)))
+        (close-query-replay-store store))))
 
 (rove:deftest moving-average-requires-replayable-integer-input
     (flet ((admitted (input &optional filter)

@@ -373,6 +373,28 @@ def check_resumed_windows(peers):
     print("windows: resumed ROWS, RANGE peers and whole partitions PASS", flush=True)
 
 
+def check_moving_extrema_spill(peers, base, socket):
+    # Two bigint queues fit at most 4,080 candidates apiece. Start with
+    # narrow frames, then add a single large peer group and remove it.
+    sql = (
+        "SELECT i,min(v) OVER w,max(v) FILTER (WHERE v>3) OVER w,count(v) OVER w "
+        "FROM (SELECT i,CASE WHEN i BETWEEN 501 AND 4700 THEN 501 ELSE i END AS k,"
+        "CASE WHEN i%4=0 THEN NULL ELSE (i%19)::bigint END AS v "
+        "FROM generate_series(1,5000) g(i)) s "
+        "WINDOW w AS (ORDER BY k RANGE BETWEEN 23 PRECEDING AND CURRENT ROW) ORDER BY i"
+    )
+    before = spill_counter(base, socket)
+    for peer in peers:
+        peer.query("BEGIN")
+        peer.query("SET LOCAL work_mem = '64kB'")
+    expected, actual = [peer.query(sql) for peer in peers]
+    assert len(expected) == 5000 and expected == actual
+    assert spill_counter(base, socket) > before
+    for peer in peers:
+        peer.query("COMMIT")
+    assert_no_spill_files(base, socket)
+
+
 def check_resumed_distribution_windows(peers, base, socket):
     name = b"distribution_window"
     sql = (
@@ -809,6 +831,7 @@ def check(reference_port, native_port, base, socket):
         for oids in ((), (0,), (23,)):
             expect_kinds(compare(peers, [parse(sql, oids)], (sql, oids)), [b"E", b"Z"])
         check_resumed_windows(peers)
+        check_moving_extrema_spill(peers, base, socket)
         check_resumed_distribution_windows(peers, base, socket)
         check_resumed_relative_windows(peers, base, socket)
         check_named_window_view_round_trip(peers)
