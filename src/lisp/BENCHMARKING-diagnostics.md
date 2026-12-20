@@ -155,6 +155,10 @@ Pipeline sends four simple query messages before reading any reply.
 Batch sends one message with four statements. Each transaction finishes
 before the next starts. Timing includes checking the returned key, command
 tags and transaction status. An ordered check of all rows follows timing.
+The current report requires `wal_insert_bytes` for both engines. It
+reports the median change in the cluster WAL insert position per mode.
+Both probes run outside timing. The delta includes record overhead,
+page images and any concurrent WAL activity.
 These are supplemental diagnostics outside Suite v1.
 
 ```sh
@@ -396,6 +400,54 @@ the free space map or extends the heap. It leaves reclamation to VACUUM.
 old TID. Page reuse would need to respect the [removal horizon](backend/commands/vacuum.lisp),
 including standby feedback, and preserve index reachability through
 rollback, pruning and WAL replay.
+
+### P01 same-page replacement trial
+
+At `e71bf05ea82` a control REPL trial reused the bytes of a same-sized
+tuple after its deleting transaction committed and aged past the
+VACUUM horizon. It preserved the dead slot for index cleanup, assigned
+a fresh slot, inserted the successor into the index and cleared
+[row-only WAL certification](PHYSICAL-HA.md) for destructive writes.
+This tests placement alone. A heap-only update would also avoid the
+B-tree insertion.
+
+On CPU 6 each mode had one warmup pair and eight measured pairs in
+alternating order on the same Lisp server. Each arm used a fresh table.
+The trial reused space for 180 of 192 updates in 22 measured batches
+and for 169 and 176 in the other two. Percentages are median paired
+changes.
+
+| Mode | CPU | Lower CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Serial | −0.41% | 4/8 | +1.04% | +1.03% |
+| Pipeline | −0.99% | 5/8 | −0.61% | +1.72% |
+| Batch | −1.64% | 5/8 | −1.45% | +1.95% |
+
+Across the 24 measured pairs, GC used 8.95 ms on the original path
+and 9.93 ms in the trial. The two arms shared a process and its RSS
+high-water mark, which reached 171,188 KiB.
+
+All final table checks passed. In each trial warmup, all 2,048 key
+lookups returned the expected values before and after VACUUM. A separate
+repeatable-read snapshot retained the original rows and prevented reuse
+throughout the batch. With 180 reuses, batch WAL fell from 4,771,584
+to 3,292,704 bytes in a separate trace. The trial was discarded because
+the CPU effect was inconsistent and allocation rose in all three modes.
+
+Fresh C comparisons used the unchanged engine and the WAL probes.
+Every sample measured 4,771,584 bytes on Lisp and 44,704 on C.
+Times are medians in ms for Lisp / C.
+
+| Mode | CPU | Elapsed | CPU median / worst | ≤3× CPU | Lisp allocated bytes | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 72.87 / 28.10 | 185.31 / 152.77 | 2.481× / 2.685× | 3/3 | 4,577,904 | 0.082× | 161,068 / 19,420 |
+| Pipeline | 63.22 / 20.25 | 129.35 / 71.40 | 3.122× / 3.437× | 0/3 | 4,602,672 | 0.092× | 161,128 / 19,560 |
+| Batch | 50.45 / 14.95 | 84.74 / 47.17 | 3.387× / 3.465× | 1/3 | 4,453,072 | 0.096× | 160,996 / 19,440 |
+
+All nine RSS growth pairs met 2× and none met 2× CPU. Measured Lisp
+GC CPU was zero. Pipeline fell from 3/3 to 0/3 at 3× across runs on
+the same engine code. The local archive is
+`../pg-ha-artifacts/pg-placement.W1CKoD`.
 
 ## P01 serial transaction breakdown
 

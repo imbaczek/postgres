@@ -184,6 +184,36 @@ class Qualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "configuration"):
                 report(workload=dict(rows[0]["workload"], percentage=10))
 
+    def test_mixed_wal(self):
+        mixed = runpy.run_path(str(Path(__file__).with_name("mixed-reference.py")))
+        rows = [dict(engine=engine, case=mixed["NAME"], phase=mode, sample=sample,
+                     workload=mixed["configuration"](mode), cpu_ns=100, wall_ns=200,
+                     ready_rss_kib=100, peak_before_kib=110, peak_after_kib=112,
+                     peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0,
+                     wal_insert_bytes=weight * size * scale)
+                for weight, mode in enumerate(mixed["MODES"], 1)
+                for sample, size in enumerate((30, 10, 80), 1)
+                for engine, scale in (("c", 1), ("lisp", 100))]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report():
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                return mixed["report"](path)
+
+            phases = report()
+            self.assertEqual(phases["P01.mixed.serial"]["c"]["wal_insert_bytes"], 30)
+            self.assertEqual(phases["P01.mixed.batch"]["lisp"]["wal_insert_bytes"], 9000)
+            for row in rows[:2]:
+                size = row.pop("wal_insert_bytes")
+                with self.assertRaisesRegex(ValueError, "wal_insert_bytes"):
+                    report()
+                for invalid in (None, 0, -1, True):
+                    row["wal_insert_bytes"] = invalid
+                    with self.assertRaisesRegex(ValueError, "wal_insert_bytes"):
+                        report()
+                row["wal_insert_bytes"] = size
+
     def test_concurrent_diagnostics(self):
         reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
         cases = list(reference["cases"](concurrent=True))

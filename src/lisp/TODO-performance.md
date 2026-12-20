@@ -362,7 +362,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Heap placement](BENCHMARKING-diagnostics.md#p01-heap-placement-during-mixed-updates)
   differs in all three modes. C made 180/192 heap-only updates. Lisp
   moved all 192 rows across pages and inserted 192 index entries.
-  Investigate safe same-page reuse and index traversal under old snapshots.
+  [Same-page placement alone](BENCHMARKING-diagnostics.md#p01-same-page-replacement-trial)
+  reduced batch WAL by 31% with no consistent CPU benefit. The trial
+  was discarded. Pipeline and batch reached 3.122× and 3.387× on the
+  unchanged engine. Any heap-only design must also preserve indexed
+  traversal under old snapshots and handle standby replay conflicts.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

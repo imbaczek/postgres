@@ -61,7 +61,7 @@ def measure(conn, server, sample, mode):
                 transaction(connection, i * 16 + worker, mode)
 
     record = reference["measure_record"](conn, pid, server, sample, NAME, mode, exercise,
-                                         ready, configuration(mode))
+                                         ready, configuration(mode), capture_wal=True)
     # Check the updated partitions independently of the order of execution.
     def expected_row(i):
         step, worker = divmod(i, 16)
@@ -74,6 +74,14 @@ def measure(conn, server, sample, mode):
     return record
 
 
+def report(path):
+    expected = {NAME + "." + mode: configuration(mode) for mode in MODES}
+    results = reference["diagnostic_report"](path, expected, OPTIONS.runs, set(), wal=True)
+    for result in results.values():
+        result["cpu"]["scope"] = "One C session backend versus all Lisp server threads"
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
@@ -81,11 +89,7 @@ def main():
     action.add_argument("--report", type=Path, metavar="JSONL")
     args = parser.parse_args()
     if args.report:
-        expected = {NAME + "." + mode: configuration(mode) for mode in MODES}
-        results = reference["diagnostic_report"](args.report, expected, OPTIONS.runs, set())
-        for result in results.values():
-            result["cpu"]["scope"] = "One C session backend versus all Lisp server threads"
-        print(json.dumps(results, indent=2))
+        print(json.dumps(report(args.report), indent=2))
         return
     if len(os.sched_getaffinity(0)) != 1 or not __debug__:
         parser.error("pin to one CPU and enable Python assertions")

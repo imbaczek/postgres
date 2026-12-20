@@ -212,11 +212,12 @@ def report(path, concurrent=False):
     return phases
 
 
-def diagnostic_report(path, expected, runs, plan_phases, concurrent=False):
+def diagnostic_report(path, expected, runs, plan_phases, concurrent=False, *, wal=False):
     """Check configuration, plan evidence and Lisp counters for each fresh server pair."""
     pairs = read_batches(path, dict(command=["workload-memory"], labels=list(expected), batches=runs))
     phases = {name: summarize(samples, runs) for name, samples in pairs.items()}
     counters = {name: {"allocated_bytes": [], "gc_cpu_ns": []} for name in expected}
+    wal_bytes = {(name, engine): [] for name in expected for engine in ("c", "lisp")} if wal else {}
     for line in path.read_text().splitlines():
         record = json.loads(line)
         name = record["case"] + "." + record["phase"]
@@ -225,6 +226,11 @@ def diagnostic_report(path, expected, runs, plan_phases, concurrent=False):
         if record["workload"] != expected[name]:
             raise ValueError(f"{name} configuration differs from the workload")
         engine = phases[name][record["engine"]]
+        if wal:
+            size = record.get("wal_insert_bytes")
+            if type(size) is not int or size <= 0:
+                raise ValueError(f"{name} invalid wal_insert_bytes")
+            wal_bytes[name, record["engine"]].append(size)
         before = record["peak_before_kib"]
         if type(before) is not int or not record["ready_rss_kib"] <= before <= record["peak_after_kib"]:
             raise ValueError(f"{name} invalid RSS high-water mark")
@@ -240,6 +246,8 @@ def diagnostic_report(path, expected, runs, plan_phases, concurrent=False):
                 if type(value) is not int or value < 0:
                     raise ValueError(f"{name} invalid {key}")
                 samples.append(value)
+    for (name, engine), samples in wal_bytes.items():
+        phases[name][engine]["wal_insert_bytes"] = median(samples)
     for name, metrics in counters.items():
         if concurrent:
             # C backends can share pages and reach their peaks at different times.
