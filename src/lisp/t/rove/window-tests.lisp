@@ -261,8 +261,26 @@
                              sum (if sample (min rows (max 1 (1+ (* sign (- shift sample))))) 1))
                        4)))))
 
+(cl-spec:defproperty window-paired-offset-demand
+    ((x (range integer -500 500)) (y (range integer -500 500)) (rows (range integer 1 200)))
+  (:about window-relative-mean-demand)
+  (:trials (:normal 128))
+  (flet ((column (value)
+           (make-pg-column-statistics :null-fraction 0.25d0
+                                      :most-common-values (list (cons value 0.5d0) (cons (1+ value) 0.25d0))))
+         (demand (n) (min rows (max 1 (1+ n)))))
+    (let* ((stats (make-pg-table-statistics :columns (vector (column x) (column y))))
+           (table (make-pg-class :statistics stats))
+           (expr '(:binop "-" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4)))
+      (= (window-relative-mean-demand table expr #'demand)
+         (/ (loop for a in (list x x (1+ x) nil)
+                  sum (loop for b in (list y y (1+ y) nil)
+                            sum (if (and a b) (demand (- a b)) 1)))
+            16)))))
+
 (rove:deftest window-computed-offset-statistics
     (unit-check-property 'window-shifted-offset-demand)
+  (unit-check-property 'window-paired-offset-demand)
   (let* ((column (make-pg-column-statistics :null-fraction 0.0d0 :histogram-bounds '(1 5 9)))
          (table (make-pg-class :statistics (make-pg-table-statistics :columns (vector column))))
          (key '(:col 1 :type :int4)))

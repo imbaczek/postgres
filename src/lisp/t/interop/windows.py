@@ -571,11 +571,12 @@ def check_window_costs(peers):
     # Stay below the native 300-row reservoir so both halves are sampled exactly.
     for peer in peers:
         peer.query("CREATE TABLE win_nulls(e integer, o integer, z integer, d integer, "
-                   "step integer, skew integer, seq integer, mixed integer, rare integer)")
+                   "step integer, skew integer, seq integer, mixed integer, rare integer, delta integer)")
         peer.query("INSERT INTO win_nulls SELECT CASE WHEN i%2=0 THEN i END, "
                    "CASE WHEN i%2=1 THEN i END, NULL, CASE WHEN i%5<3 THEN i END, "
                    "40, CASE i%4 WHEN 0 THEN -20 WHEN 1 THEN 500 WHEN 2 THEN 0 END, i, "
-                   "CASE WHEN i<=100 THEN -1 ELSE i-100 END, CASE WHEN i=1 THEN 1 ELSE 2 END "
+                   "CASE WHEN i<=100 THEN -1 ELSE i-100 END, CASE WHEN i=1 THEN 1 ELSE 2 END, "
+                   "CASE WHEN i%8<4 THEN 10 ELSE -10 END "
                    "FROM generate_series(1,200) g(i)")
         peer.query("ANALYZE win_nulls")
 
@@ -630,6 +631,13 @@ def check_window_costs(peers):
         ("lag(o, skew) OVER ()", 1, 6),
         ("lead(o, 10 - skew) OVER ()", 1, 11),
         ("lag(o, skew - 10) OVER ()", 1, 11),
+        # Cross the four skew values with both signs of delta. Only
+        # 500 +/- 10 and 0 + 10 read forward, adding 199, 199 and 10.
+        ("lead(o, skew + delta) OVER ()", 200, 52),
+        ("lag(o, skew - step) OVER ()", 1, 26),
+        ("lead(o, skew - skew) OVER ()", 1, 1),
+        ("lead(o, seq - seq) OVER ()", 1, 1),
+        ("lead(o, delta * delta) OVER ()", 101, 101),
         ("lead(o, seq) OVER ()", 2, 101),
         # Half of the sample is a backward lookup, the rest spans 1..100.
         ("lead(o, mixed) OVER ()", 1, 26),
@@ -647,14 +655,17 @@ def check_window_costs(peers):
         assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
     node = window_node(peers[1], "sum(win_add(v)) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)")
     assert "Total Cost" not in node, node
-    for expression in ("lead(v, k + v) OVER ()", "lead(v, v % 17) OVER ()"):
+    reference, native = [costs(peer, "lead(v, k + v) OVER ()") for peer in peers]
+    assert 0 < native[0] < native[1] and abs(reference[1] - native[1]) <= 0.02, (reference, native)
+    for expression in ("lead(v, v / v) OVER ()", "lead(v, v % 17) OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
     node = window_node(peers[1], "first_value(e + o) IGNORE NULLS OVER ()", "win_nulls", 200)
     assert "Startup Cost" not in node and "Total Cost" not in node, node
     # A single non-MCV observation cannot form a histogram bucket.
-    node = window_node(peers[1], "lead(o, rare) OVER ()", "win_nulls", 200)
-    assert "Startup Cost" not in node and "Total Cost" not in node, node
+    for offset in ("rare", "seq + rare"):
+        node = window_node(peers[1], f"lead(o, {offset}) OVER ()", "win_nulls", 200)
+        assert "Startup Cost" not in node and "Total Cost" not in node, node
     print("windows: buffered startup and total costs PASS", flush=True)
 
 

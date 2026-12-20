@@ -4512,6 +4512,34 @@ binary portal resumption without spill. Portal lifecycle and spill
 crash recovery passed. Raw samples, including the intermediate run,
 are in `../pg-ha-artifacts/pg-window-storage.t7HDui`.
 
+## Estimating two-column offsets in LEAD and LAG
+
+The [startup estimator](backend/executor/exec_plan_cost.lisp) can now
+price `lead(v, k + v)` and other single integer sums, differences and
+products returning int4. Like PostgreSQL's [eqjoinsel_inner](../backend/utils/adt/selfuncs.c),
+it pairs common values using their frequencies. It also integrates the
+remaining histogram buckets using the [single-column rule](#estimating-column-offsets-in-lead-and-lag).
+Two different columns are assumed independent. Correlation may bias
+the result. Two references to the same column use a single draw.
+Variable divisors, sampled overflow and incomplete histograms can still
+leave costs unavailable.
+
+The [interop test](t/interop/windows.py) checks C total cost and native
+first-row demand. In 200 rows, four equally frequent offsets (−20, 500,
+zero and NULL) each occur with both +10 and −10. Only three of the
+eight sums require reading ahead. Capping each at the partition end
+gives mean demand of 52 rows. The first lookup reads 200 under LIMIT 1.
+Subtracting a column from itself requires one row, for both common
+values and histogram data. A [property](t/rove/window-tests.lisp)
+checks weighted estimates against explicit nullable pairs.
+
+This changes EXPLAIN estimates only. The twelve 64 KiB controls passed
+12/12 CPU medians and 35/36 CPU pairs at 3×. Bigint LAG measured 1.80×
+median and 3.255× worst with no GC. Nine CPU pairs and all 36 RSS growth
+pairs met 2×. Maximum peak / growth in KiB was 161456 / 2072 for Lisp
+and 20300 / 5848 for C. The supplemental archive is
+`../pg-ha-artifacts/pg-window-columns.7yIZBc`. Suite v1 is unchanged.
+
 ## Estimating column offsets in LEAD and LAG
 
 [WindowAgg startup](backend/executor/exec_plan_cost.lisp) now uses

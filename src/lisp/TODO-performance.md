@@ -617,9 +617,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] [Reuse resident sorts for buffered windows](BENCHMARKING-joins.md#reusing-ordinary-resident-sorts-for-window-frames).
   All ten warm CPU medians met 2× C. Allocation fell 6–11%. Fresh
   servers still passed 27/30 at 3× as GC moved to the mixed case.
+- [x] Estimate [two-column integer offsets](BENCHMARKING-joins.md#estimating-two-column-offsets-in-lead-and-lag)
+  for LEAD and LAG with addition, subtraction and multiplication.
+  Distinct columns use independent statistics. Repeated columns share a draw.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need multi-column offsets,
+  the supported comparisons. Window costs still need correlated offsets,
   remainder histograms, joint NULL densities, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
