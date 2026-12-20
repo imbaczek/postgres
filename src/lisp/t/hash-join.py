@@ -805,6 +805,11 @@ def verify_small_residual_choice(connection, reference, keyed):
 
 def verify_computed_comparisons(connection, reference, keyed):
     """Compare selectivity and incremental cost on the same candidate pairs."""
+    for term in ("l.k < r.k", "r.k <= l.k", "l.k::bigint * 2 > r.id + 1",
+                 "r.k::bigint - 1 >= l.k", "l.k::bigint + r.k < r.id"):
+        sql = "SELECT count(*) FROM keys_left l JOIN keys_right r ON " + term
+        assert connection.query(sql) == reference.query(sql), sql
+
     for kind, base, terms in (
         ("Hash Join", keyed, ("l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
                               "l.id + 1 < r.id AND r.id - 2 <= l.id")),

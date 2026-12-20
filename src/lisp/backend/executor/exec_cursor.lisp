@@ -2132,6 +2132,78 @@ replay spool we need keyed lookups and never spill speculative results."
             (when (or (integerp key) (eq key +null+))
               (gethash key counts 0)))))))
 
+(defun bind-range-join-operand (expression start end width)
+  "Bind one checked integer expression to a single input. Reordered outer
+rows already use query slots. Inner replay rows start at slot zero."
+  (let ((copy (copy-tree expression)) (side nil))
+    (some-local-plan-expression
+     (lambda (node walk)
+       (declare (ignore walk))
+       (case (first node)
+         (:col
+          (let* ((slot (1- (second node)))
+                 (input (if (<= start slot (1- end)) :inner :outer)))
+            (unless (and (<= 0 slot (1- width)) (or (null side) (eq side input)))
+              (return-from bind-range-join-operand nil))
+            (setf side input)
+            (when (eq side :inner) (decf (second node) start))))
+         (:parameter (return-from bind-range-join-operand nil)))
+       nil)
+     copy)
+    (when side
+      (values (make-simple-routine-expression-evaluator copy :row) side))))
+
+(defun make-integer-range-counter (store rows inner outer predicate)
+  "Index non-NULL inner values for COUNT without retaining joined rows.
+The replay stays owned by STORE. Reserve a signed int8 slot per row and
+the vector header within its remaining budget. Order matching values
+first so one binary search handles both strict and inclusive bounds."
+  (let* ((spool (query-replay-store-spool store))
+         (metadata-p (or (query-replay-store-capture-origins-p store)
+                         (query-replay-store-capture-presence-p store))))
+    (when (<= (+ (query-row-spool-memory-bytes spool) 128 (* 8 (length rows)))
+              (query-row-spool-memory-limit spool))
+      (let ((keys (make-array (length rows) :element-type '(signed-byte 64) :fill-pointer 0))
+            (ascending-p (funcall predicate 1 0))
+            (comparisons 0))
+        (loop for item across rows
+              do (check-for-interrupts)
+                 (let ((key (funcall inner (if metadata-p (first item) item))))
+                   (unless (eq key +null+) (vector-push key keys))))
+        (setf keys (sort keys (lambda (a b)
+                                (when (zerop (mod (incf comparisons) +radix-sort-chunk-positions+))
+                                  (check-for-interrupts))
+                                (if ascending-p (< a b) (> a b)))))
+        (lambda (row)
+          (let ((value (funcall outer row)) (low 0) (high (length keys)))
+            (unless (eq value +null+)
+              (loop while (< low high)
+                    for mid = (ash (+ low high) -1)
+                    do (if (funcall predicate value (aref keys mid))
+                           (setf low (1+ mid))
+                           (setf high mid))))
+            low))))))
+
+(defun bind-range-join-count (join store)
+  "Only replace repeated inner scans after the first complete replay.
+The first pass evaluates every inner expression in normal execution order.
+Keep empty, spilled and correlated inputs on the ordinary path."
+  (let ((qual (getf join :qual))
+        (rows (query-replay-store-memory-rows store)))
+    (when (and (query-replay-store-eof-p store) (plusp (length rows))
+               (not (getf join :qual-prefix-width))
+               (consp qual) (eq (first qual) :binop)
+               (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
+               (integer-row-comparison-p qual))
+      (multiple-value-bind (start end width) (join-input-slot-bounds join)
+        (multiple-value-bind (a side-a) (bind-range-join-operand (third qual) start end width)
+          (multiple-value-bind (b side-b) (bind-range-join-operand (fourth qual) start end width)
+            (when (and a b (not (eq side-a side-b)))
+              (let ((reversed-p (eq side-a :inner)))
+                (when reversed-p (rotatef a b))
+                (make-integer-range-counter store rows b a
+                                            (signed-integer-filter-operator (second qual) reversed-p))))))))))
+
 (defun cached-integer-join-counts (store right-offset)
   "Index a small, sealed inner replay by non-NULL integer key."
   (let ((rows (query-replay-store-memory-rows store))
@@ -2168,6 +2240,8 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (probe (when (and count-only-p key-offsets (eq (getf join :type) :inner))
                   (or probe (make-count-join-probe :slot (car key-offsets)))))
          (build-counts-p probe)
+         (range-count (and count-only-p (not (or probe metadata *datum-origin-capture*))
+                           (eq (getf join :type) :inner) :pending))
          (candidate-proven-p nil)
          (candidate-p (when key-offsets
                         (lambda (row)
@@ -2197,7 +2271,10 @@ retain a replayed datum since refilling the row overwrites only its slots."
              (when (and outer-p (not left-seen))
                (setf matches (make-query-match-map match-memory)))
              (setf left-seen t matched nil right-index 0)
-             (let ((count (and probe (count-join-probe-matches probe current-left))))
+             (when (and reader (eq range-count :pending))
+               (setf range-count (bind-range-join-count join store)))
+             (let ((count (cond (probe (count-join-probe-matches probe current-left))
+                                ((and reader range-count) (funcall range-count current-left)))))
                (when count
                  (setf left-present nil)
                  (return (values count t))))
@@ -2264,7 +2341,7 @@ retain a replayed datum since refilling the row overwrites only its slots."
          (close-query-match-map matches)
          (when (query-match-map-pathname matches)
            (delete-query-temp-file (query-match-map-pathname matches))))
-       (setf current-left nil left-origins nil)))))
+       (setf range-count nil current-left nil left-origins nil)))))
 
 (defmacro with-plan-resource-target ((metadata usage) &body body)
   "Keep inclusive counters for this pull, including on nonlocal exit.

@@ -79,6 +79,58 @@
       (rove:ok (merge-hash-join-keys (list :on key) 2 2))
       (rove:ng (merge-hash-join-keys (list :on qual) 2 2))))
 
+(cl-spec:defproperty reordered-range-counts-match-replay
+    ((key (range integer -1000000 1000000)))
+  (:about bind-range-join-count)
+  (:trials (:normal 24))
+  (let* ((values (list key key (- key) +null+ 0 -9223372036854775808 9223372036854775807))
+         (input (copy-list values))
+         (store (make-query-replay-store
+                 (make-sql-iterator (lambda () (when input (values (vector (pop input)) t))))
+                 65536 nil t)))
+    (unwind-protect
+         (progn
+           (ensure-query-replay-row store nil)
+           (loop for op in '("<" "<=" ">" ">=")
+                 for compare in (list #'< #'<= #'> #'>=)
+                 for qual = (list :binop op '(:col 1 :type :int8) '(:col 2 :type :int8) :type :bool)
+                 for join = (list :left-width 1 :right-width 1 :reordered t :right-offset 0 :qual qual)
+                 for probe = (bind-range-join-count join store)
+                 always (and probe
+                             (loop for outer in values
+                                   always (= (funcall probe (vector +null+ outer))
+                                             (count-if (lambda (inner)
+                                                         (and (integerp inner) (integerp outer)
+                                                              (funcall compare inner outer)))
+                                                       values))))))
+      (close-query-replay-store store))))
+
+(rove:deftest range-count-obeys-reordered-bounds
+    (unit-check-property 'reordered-range-counts-match-replay))
+
+(rove:deftest range-count-requires-resident-keys-and-spare-memory
+    (let ((*backend* nil)
+          (*query-temp-directory* (uiop:temporary-directory))
+          (join '(:left-width 1 :right-width 1
+                  :qual (:binop "<" (:col 1 :type :int4) (:col 2 :type :int4) :type :bool))))
+      (with-query-temp-files ()
+                             (dolist (limit '(1 65536))
+                               (let* ((input (list (vector +null+)))
+                                      (store (make-query-replay-store
+                                              (make-sql-iterator (lambda () (when input (values (pop input) t))))
+                                              limit nil t))
+                                      (spool (query-replay-store-spool store)))
+                                 (unwind-protect
+                                      (progn
+                                        (ensure-query-replay-row store nil)
+                                        (if (= limit 1)
+                                            (rove:ok (query-row-spool-pathname spool))
+                                            (progn
+                                              (rove:ok (zerop (funcall (bind-range-join-count join store) #(1))))
+                                              (setf (query-row-spool-memory-limit spool) (query-row-spool-memory-bytes spool))))
+                                        (rove:ng (bind-range-join-count join store)))
+                                   (close-query-replay-store store)))))))
+
 (rove:deftest test-lazy-join-skips-inner-for-empty-outer
     (let ((right-opened 0)
           (emitted 0))

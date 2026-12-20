@@ -263,6 +263,36 @@ All 15 fixed P05.join controls passed 45/45 CPU pairs at 3× and 24/45
 at 2×. RSS growth passed 45/45 at 2×. Absolute peaks reached 165,300
 KiB Lisp and 28,252 KiB C. These diagnostics leave Suite v1 unchanged.
 
+## Counting integer ranges in nested loops
+
+For an eligible inner join feeding COUNT(*), the [iterator](backend/executor/exec_cursor.lisp)
+checks the first outer row against every inner row in the usual
+[nested-loop order](../backend/executor/nodeNestloop.c). For a single
+integer inequality with independent operands, later outer rows can
+count matches by binary search over sorted, non-NULL inner values.
+The signed 64-bit vector must fit beside the resident replay in work_mem.
+Spills and instrumented plans keep evaluating pairs individually.
+
+`../pg-ha-artifacts/pg-range-count.qIIm7C/ab.log` alternates the
+iterator from `1be72281746` with this version on CPU 9. Each arm checks
+five counts against C. Both unkeyed cases improved in all eight CPU
+pairs each. The four keyed controls ranged from −5.62% to +3.67%
+median CPU change. The last two columns use three fresh server pairs
+per case from `baseline.log` and `finalpairs.log`.
+
+| Input rows | Median CPU change | Allocation change | Wall change | Before vs C | After vs C |
+|---|---:|---:|---:|---:|---:|
+| 240 × 240 | −92.22% | +0.52% | −88.71% | 3.10× | 0.23× |
+| 240 × 60 | −77.34% | +7.30% | −69.45% | 3.09× | 0.85× |
+
+Across all six cases CPU passed 12/18 before and 18/18 after at 3×.
+RSS growth passed 12/18 cold and 18/18 warm at 2×. Absolute peaks
+were 374,360/18,548 KiB Lisp/C cold and 160,820/18,608 KiB warm.
+Cache state confounds the RSS comparison. The 15 fixed P05.join
+controls passed 45/45 at 3× CPU, 26/45 at 2× CPU and 45/45 at 2×
+RSS growth. Their absolute peaks were 167,284/28,252 KiB Lisp/C.
+These supplemental measurements leave Suite v1 unchanged.
+
 ## Binding integer column pairs
 
 Like ExecInitExprRec in execExpr.c, bind the operand slots once. A binary
