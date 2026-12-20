@@ -1436,6 +1436,14 @@ reproduce and compare results.
     192 to 213 of 432. All 432 passed growth. Focus on scattered
     misses and unused fills. Twice-only UUID keys still cost 6.59×
     C CPU and added 8,316 bytes/query. Keep the hot and late repeats.
+    [Ordered merge inputs](BENCHMARKING-probes.md#indexed-loops-versus-ordered-merge-inputs)
+    accounted for 19 of 36 missed medians in the 72-case refresh.
+    Compare an ordered index scan against sorted preserved rows with
+    the current parameterized loop. Cost the scanned fraction, duplicate
+    replay and spill. Keep varchar churn as a loop control. PostgreSQL's
+    loop used 1.90× the merge CPU across 126 paired batches on median,
+    but won all six churn batches. A private branch copy did not improve
+    the matrix and regressed wide text.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

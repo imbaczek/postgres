@@ -1618,6 +1618,76 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Indexed loops versus ordered merge inputs
+
+Replayed the [72 archived cases](#admitting-repeated-probes-and-replaying-uuids)
+at `fb531280ba7` with 64 kB work_mem. Each case used three CPU samples
+in both server orders and separate allocation measurements. Four shards
+pinned the server and client to separate cores. This supplemental matrix
+leaves Suite v1 unchanged.
+
+The C plan predicts where indexed loops struggle. Of 36 missed Lisp
+medians, 19 were on queries where PostgreSQL chose a merge right join.
+The Lisp plans used indexed nested loops. The table groups all 432
+pairs by the unmodified C plan.
+
+| C join | Cases at ≤3× CPU on median | Pairs at ≤3× CPU | Median CPU ratio |
+|---|---:|---:|---:|
+| Merge right | 2/21 | 24/126 | 3.45× |
+| Hash right | 8/14 | 46/84 | 2.90× |
+| Nested loop left | 23/34 | 126/204 | 2.66× |
+| Hash left | 3/3 | 17/18 | 1.94× |
+
+On C alone, alternate the original plan with hash and merge disabled
+for the same 21 queries. Verify both plans and every result in six
+paired batches per case. The indexed loop used **1.90× the CPU and
+1.55× the elapsed time** on median. Merge won 120/126 CPU comparisons.
+These controls isolate plan choice and leave the C denominator above
+unchanged. Separate EXPLAIN ANALYZE runs showed one forward index search
+for every merge. The sort was in memory except for the three varchar cases.
+
+| Case | Index rows read by merge | Loop index searches | C loop / merge CPU | Sort blocks written |
+|---|---:|---:|---:|---:|
+| Shuffled int2 | 985 | 911 | 2.11× | 0 |
+| Alternating int4 | 963 | 911 | 1.98× | 0 |
+| Ordered UUID | 985 | 911 | 2.04× | 0 |
+| Duplicate int4 | 2,953 | 911 | 1.35× | 0 |
+| Distinct varchar | 865 | 864 | 1.34× | 17 |
+| Varchar churn | 938 | 313 | 0.91× | 17 |
+
+For shuffled int2 the forward scan stopped after 985 of 4,992 rows.
+The index scan recorded nine shared block hits, versus 2,531 under
+the loop. Varchar churn favored the loop in all six batches. Its
+repeated probes reduced the number of searches and the merge spilled.
+When costing a merge path, follow
+[initial_cost_mergejoin](../backend/optimizer/path/costsize.c)
+and charge for the estimated fraction scanned on the indexed side,
+the complete preserved input and its sort. Include duplicate replay,
+NULL keys and unmatched rows in checks against
+[ExecMergeJoin](../backend/executor/nodeMergejoin.c).
+
+#### Branch reuse experiment
+
+The trial copied one repeatedly visited parent of leaves per read
+lease. Index page acquisitions fell from 1,688 to 827 on distinct
+varchar and from 775 to 208 on clustered varchar. In eight alternating
+pairs of 64 executions per case, these saved 11.69% and 9.63% CPU.
+Scattered varchar saved fewer page acquisitions (1,592 to 1,245) and used 1.25%
+more CPU. Wide text used 2.03% more CPU and 8,196 extra bytes/query
+on median. Accented text lost all eight pairs. Across all 576 pairs,
+median CPU changed −0.33%, elapsed −0.65% and allocation +0.17%.
+GC CPU totaled 681 / 705 ms. The branch copy was discarded.
+
+Fresh C comparisons passed 213 → 208 of 432 CPU pairs at 3× and
+69 → 67 at 2×. Passing medians fell from 36 to 34 of 72 at 3×.
+All plans were stable across builds. Both passed all 432 RSS growth
+pairs at 2×. Maximum ready / peak / growth in KiB was
+159,796 / 174,468 / 15,140 for baseline Lisp and
+14,520 / 29,592 / 15,284 for C. The trial measured
+159,640 / 174,444 / 15,164 and 14,516 / 29,576 / 15,264 respectively.
+The archive at `../pg-ha-artifacts/pg-scattered.DjezoP`
+contains the discarded patch, tests, scripts, raw results and checksums.
+
 ### Admitting repeated probes and replaying UUIDs
 
 [PostgreSQL Memoize](../backend/executor/nodeMemoize.c) reuses complete
