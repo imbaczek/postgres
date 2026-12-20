@@ -1070,15 +1070,22 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
         (publish)))
   (mark-dirty relfilenode))
 
+(declaim (sb-ext:maybe-inline write-heap-successor))
+
+(defun write-heap-successor (page offset block offnum)
+  (declare (inline page-set-u32))
+  (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
+  (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum)
+  t)
+
 (defun heap-page-add-tuple (page tuple block allow-reuse &optional (reuse-start-slot 1) compaction-scratch-cell)
   "Add TUPLE and associate its header with the stable line pointer."
-  (declare (inline page-set-u32))
+  (declare (inline write-heap-successor))
   (multiple-value-bind (offnum reused-p offset)
       (page-add-item page tuple :allow-reuse allow-reuse :reuse-start-slot reuse-start-slot
                                 :compaction-scratch-cell compaction-scratch-cell)
     (when offnum
-      (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
-      (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum))
+      (write-heap-successor page offset block offnum))
     (values offnum reused-p)))
 
 (defun heap-insert-space (tuple)
@@ -1124,6 +1131,29 @@ When a savepoint is active, journal one offset or a newest-first list of offsets
   (let ((page (wal-take-recycled-dirty-page)))
     (if page (page-init page) (page-init))))
 
+(defun append-formed-heap-tuples (page block tuples)
+  "Fill contiguous space on a private page with no reusable slots.
+Unlike PAGE-ADD-ITEM, this writes the page boundaries once per batch.
+Return the unconsumed list and the range of new slots, end exclusive.
+The caller handles any fragmentation through ordinary page insertion."
+  (declare (inline maxalign page-set-u32 page-set-lp write-heap-successor))
+  (let* ((lower (page-lower page))
+         (upper (page-upper page))
+         (first (1+ (line-pointer-count-for-lower lower)))
+         (slot first))
+    (declare (type fixnum lower upper first slot))
+    (loop while tuples
+          for tuple = (first tuples)
+          for length = (length tuple)
+          while (<= (+ +size-of-item-id+ (maxalign length)) (- upper lower))
+          do (setf upper (copy-normal-page-item tuple page slot 0 length upper))
+             (write-heap-successor page upper block slot)
+             (pop tuples)
+             (incf lower +size-of-item-id+)
+             (incf slot))
+    (setf (page-lower page) lower (page-upper page) upper)
+    (values tuples first slot)))
+
 (defun heapam-insert-formed-tuples (relfilenode tuples xmin &key (return-tids-p t) compaction-scratch-cell (maintenance-p t))
   "Insert a bounded list of preformed tuples and return their TIDs in input order.
 When RETURN-TIDS-P is false, report whether any tuples were supplied.
@@ -1141,20 +1171,25 @@ reuse a private workspace across batches, allocated only when compaction runs."
       (flet ((fill-page (page block allow-reuse)
                (let ((offsets nil)
                      (inserted-count 0)
-                     (reuse-start-slot 1))
-                 (loop while tuples
-                       for tuple = (first tuples)
-                       while (or allow-reuse
-                                 (<= (heap-insert-space tuple)
-                                     (page-free-space page)))
-                       for offnum = (heap-page-add-tuple page tuple block allow-reuse reuse-start-slot compaction-scratch-cell)
-                       while offnum
-                       ;; No earlier slot becomes unused while filling this private page.
-                       do (setf reuse-start-slot (1+ offnum))
-                          (pop tuples)
-                          (incf inserted-count)
-                          (when record-offsets-p (push offnum offsets))
-                          (when return-tids-p (push (cons block offnum) tids)))
+                     (reuse-start-slot (and allow-reuse (page-first-unused-slot page))))
+                 (flet ((record-slots (start end)
+                          (setf reuse-start-slot end)
+                          (incf inserted-count (- end start))
+                          (when (or record-offsets-p return-tids-p)
+                            (loop for offnum from start below end
+                                  do (when record-offsets-p (push offnum offsets))
+                                     (when return-tids-p (push (cons block offnum) tids))))))
+                   (declare (inline record-slots))
+                   (unless reuse-start-slot
+                     (multiple-value-bind (rest first end) (append-formed-heap-tuples page block tuples)
+                       (setf tuples rest)
+                       (record-slots first end)))
+                   ;; Existing pages may have unused slots or reclaimable holes.
+                   (when allow-reuse
+                     (loop while tuples
+                           for offnum = (heap-page-add-tuple page (first tuples) block t reuse-start-slot compaction-scratch-cell)
+                           while offnum
+                           do (pop tuples) (record-slots offnum (1+ offnum)))))
                  (let ((capacity (if allow-reuse
                                      (heap-page-insert-capacity page reuse-start-slot)
                                      (page-free-space page))))
@@ -1236,11 +1271,6 @@ With OWNED-P, BODY must keep the private page local to the edit."
 (defun heapam-set-xmax (relfilenode block offnum xmax cid)
   (with-heap-tuple-edit (page offset relfilenode block offnum :recycle)
     (write-heap-delete-header page offset xmax cid)))
-
-(defun write-heap-successor (page offset block offnum)
-  (page-set-u32 page (+ offset +heap-tuple-ctid-block-off+) block)
-  (page-set-u16 page (+ offset +heap-tuple-ctid-offnum-off+) offnum)
-  t)
 
 (defun publish-heap-claims (relfilenode block page items xid cid &optional successors)
   "Publish validated deletions or update links in a single private page edit.

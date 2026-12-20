@@ -489,7 +489,7 @@ OFFSETS is this block's entry, so the walk avoids a store lookup for each dead s
       (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
       (cond
         ((= flags +lp-normal+)
-         (setf upper (copy-compacted-page-item source page slot off len upper))
+         (setf upper (copy-normal-page-item source page slot off len upper))
          (multiple-value-setq (status normalized)
            (vacuum-freeze-surviving-tuple page upper len oldest-xmin freeze-cutoff status normalized)))
         ((= flags +lp-dead+)

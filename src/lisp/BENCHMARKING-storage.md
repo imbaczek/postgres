@@ -2,6 +2,64 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P09 heap batch append
+
+On `d6533e6c5b1`, PAGE-ADD-ITEM accounted for 10–14% of inclusive
+CPU samples in repeated 36,000-row rewrites. As in C heap_multi_insert,
+the executor already grouped tuples by page. On private pages with
+no unused line pointers the heap now appends the whole contiguous
+prefix, storing page boundaries once. Ordinary page insertion handles
+slot reuse and compaction. Both paths use the same CTID writer, undo
+accounting, WAL publication and visibility map updates.
+
+The supplemental comparison pinned storage-performance.py to CPU 6.
+Each arm used three fresh C/Lisp pairs per case, including commit, with
+allocation and GC capture. Each checked counts, sums, index plan and
+lookup. For the live A/B, switch just heapam-insert-formed-tuples in
+one server per case. Alternate implementations for eight pairs of four
+BEGIN, ALTER and ROLLBACK cycles after warmup, then verify a committed
+rewrite. A/B retains the shared page helpers in both arms.
+
+| Rewrite | Fresh median CPU / C, parent → new | Fresh Lisp CPU ms | A/B CPU change | Faster batches |
+|---|---:|---:|---:|---:|
+| Ordered int4 → int8 | 1.676 → 1.563 | 22.77 → 23.16 | −15.0% | 7/8 |
+| Shuffled int4 → int8 | 1.822 → 1.595 | 25.90 → 25.59 | −8.7% | 8/8 |
+| Text → int4 | 2.212 → 1.995 | 32.49 → 31.35 | −9.7% | 5/8 |
+
+Fresh CPU passed 9/9 at 3× on both builds and improved from 6/9 to
+8/9 at 2×. The largest ratio was 2.002×. C timings also moved, and
+fresh paired Lisp CPU fell only 1.0% on median. The live A/B showed
+the more consistent gain, with substantial time variation on text.
+Median paired allocation changed by less than 0.1% per case. Median
+GC CPU during the fresh text rewrite rose from 3.13 to 3.50 ms.
+Neither integer case had GC at the median. RSS growth passed 9/9
+at 2× on both builds, with absolute Lisp/C peaks of 171,080/30,628
+and 171,236/30,440 KiB.
+
+The shared-server P10 control reused the preceding commit's archived
+comparison. CPU fell within 3× on 191/198 pairs, down from 193. At
+2× it passed 151, up from 130. Phase medians improved from 65/66 to
+66/66 within 3×. Median paired INSERT CPU rose 0.69% and allocation
+was flat. The worst individual CPU ratio was 17.60×. RSS growth passed
+198/198 at 2× and absolute Lisp/C peaks moved from 165,012/27,964 to
+165,136/28,040 KiB.
+
+In the live comparison of the same 22 plain INSERT statements on
+fresh tables, the batch path used less CPU in 99/132 pairs and on
+20/22 case medians. Median paired CPU fell 3.65%. Reusing the table
+after rollback gave a 1.44% reduction. Physical scan order changed
+in both implementations as slots became reusable, so the reused
+table check compared all rows with multiplicity. Fresh tables also
+matched in scan order. The new property test compares the complete
+page image and unconsumed list with single inserts.
+
+Archive `../pg-ha-artifacts/pg-rewrite-path.q2KYPW` includes the
+fresh rewrite logs, `final-ab.log`, `fk-before.log`, `fk-after.log`,
+`fresh.log` and `order.log`. Use `validated/` for the final strict
+build and tests after correcting the indexed VACUUM caller. The
+transactional catalog, VACUUM, physical replay and spill recovery
+checks passed. This work leaves Suite v1 unchanged.
+
 ## P09 rewrite timing and collection
 
 The [December 20 qualification](BENCHMARKING.md#december-20-2026-suite-v1-qualification)

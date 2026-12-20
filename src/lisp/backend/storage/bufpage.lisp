@@ -269,7 +269,7 @@ A non-NIL PIN-PAGE-P at expansion time enables the bounded page walk."
 (defun page-free-space (page)
   (- (page-upper page) (page-lower page)))
 
-(declaim (inline initialize-compacted-page-header copy-compacted-page-item))
+(declaim (inline initialize-compacted-page-header copy-normal-page-item))
 
 (defun initialize-compacted-page-header (source destination slots)
   "Copy the header into a cleared compaction destination and reserve its line pointers."
@@ -277,8 +277,8 @@ A non-NIL PIN-PAGE-P at expansion time enables the bounded page walk."
   (replace destination source :end2 +size-of-page-header+)
   (setf (page-lower destination) (+ +size-of-page-header+ (* +size-of-item-id+ slots))))
 
-(defun copy-compacted-page-item (source destination slot offset length upper)
-  "Copy a normal item and return the new upper boundary, preserving SLOT."
+(defun copy-normal-page-item (source destination slot offset length upper)
+  "Copy a normal item and return the new upper boundary, setting SLOT."
   (declare (type (unsigned-byte 15) offset length) (type fixnum upper))
   (decf upper (the fixnum (maxalign length)))
   ;; Specialize short tuple copies and keep bulk REPLACE for wide tuples.
@@ -302,7 +302,7 @@ SCRATCH, when supplied, is a separate private page reused for compaction."
                         (declare (type (unsigned-byte 15) off len) (type (unsigned-byte 2) flags))
                         (cond
                           ((= flags +lp-normal+)
-                           (setf upper (copy-compacted-page-item page new i off len upper)))
+                           (setf upper (copy-normal-page-item page new i off len upper)))
                           ;; The cleared destination already encodes LP_UNUSED.
                           ((/= flags +lp-unused+)
                            (page-set-lp new i 0 flags 0)))))

@@ -209,6 +209,30 @@
           (rove:ok (equalp buffer (form-heap-tuple row columns 15 0 2 0 0)))
           (rove:ok (equalp row (deform-heap-tuple buffer columns)))))))
 
+(cl-spec:defproperty heap-append-matches-individual-inserts
+    ((seed (range integer 0 65535)) (prefix (range integer 0 8)) (count (range integer 1 80)))
+  (:about append-formed-heap-tuples heap-page-add-tuple)
+  (:trials (:normal 100))
+  (let* ((state (sb-ext:seed-random-state seed))
+         (page (page-init (make-page)))
+         (tuples (loop repeat (+ prefix count)
+                       collect (make-array (+ +size-of-heap-tuple-header+ (random 512 state))
+                                           :element-type '(unsigned-byte 8)
+                                           :initial-element (random 256 state)))))
+    (dotimes (i prefix)
+      (heap-page-add-tuple page (pop tuples) seed nil))
+    (let ((expected (copy-seq page)))
+      (multiple-value-bind (remaining start end) (append-formed-heap-tuples page seed tuples)
+        (loop while (and tuples (<= (heap-insert-space (first tuples)) (page-free-space expected)))
+              do (heap-page-add-tuple expected (pop tuples) seed nil))
+        (and (eq remaining tuples)
+             (= start (1+ prefix))
+             (= end (1+ (page-lp-count expected)))
+             (equalp expected page))))))
+
+(rove:deftest heap-batch-keeps-tuple-bytes-and-slot-order
+    (unit-check-property 'heap-append-matches-individual-inserts))
+
 (rove:deftest rewrite-batch-maintenance-and-savepoint-accounting
     (call-with-queued-clog-test
      (lambda ()

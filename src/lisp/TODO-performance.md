@@ -572,6 +572,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
   met both limits after the iterator changes.
+- [x] [Append formed tuples in page batches](BENCHMARKING-storage.md#p09-heap-batch-append).
+  P09 passed all nine fresh CPU and RSS comparisons at 3×, including
+  eight CPU and all nine RSS pairs at 2×. The shared P10 control passed
+  all 66 CPU medians with seven individual misses.
 - [x] Reduce P10 memory growth across repeated connections. The
   [standard runtime sweep](BENCHMARKING-storage.md#foreign-key-checks-after-relation-admission-changes)
   passed all 66 CPU comparisons. Eight of 22 cases exceeded 3× C RSS
