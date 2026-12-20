@@ -1489,12 +1489,14 @@
                          :input ((:col 1 :type :int4) (:const 1 :type :int4))))))
          (node (list :project '((:expr (:col 3)) (:expr (:col 2)) (:expr (:col 3))) (list :window stage))))
     (multiple-value-bind (slots mode) (terminal-window-result-indices node)
-      (let ((reader (make-buffered-window-stage input stage nil (lambda (results) (values results t)))))
+      (let ((reader (make-buffered-window-stage input stage nil (lambda (results row) (values (cons row results) t)))))
         (unwind-protect
              (and (eq mode :relative) (equal slots '(1 0 1))
                   (loop for i from 1 to size
-                        for row = (sql-iterator-next reader)
-                        always (and (eql (if (= i 1) +null+ (1- i)) (aref row 1))
+                        for pair = (sql-iterator-next reader)
+                        for row = (cdr pair)
+                        always (and (eql i (aref (car pair) 0))
+                                    (eql (if (= i 1) +null+ (1- i)) (aref row 1))
                                     (eql (if (> (+ i distance) size) +null+ (+ i distance)) (aref row 0))))
                   (not (nth-value 1 (sql-iterator-next reader))))
           (close-sql-iterator reader))))))
@@ -1514,11 +1516,19 @@
                                :input ((:col 1 :type :int4) (:const 1 :type :int4) (:const 42 :type :int4))))))
          (node (list :project '((:expr (:col 3)) (:expr (:col 2)) (:expr (:col 3)))
                      (list :window stage '(:window-input ((:const 7 :type :int4)) (:result) 3))))
-         (reader (make-terminal-window-iterator node nil t)))
+         (reader (make-terminal-window-iterator node nil t))
+         (sorted (make-sorted-relative-window-input node nil '(((:col 1)) ((:sort-output 2))))))
     (unwind-protect
          (progn
+           (let ((pair (sql-iterator-next sorted)))
+             (rove:ok (equalp (car pair) #(42 7 42)))
+             (rove:ok (eql (aref (cdr pair) 0) 7)))
+           (rove:ok (null (make-sorted-relative-window-input node nil '(((:col 2))))))
+           (rove:ok (null (make-sorted-relative-window-input node nil '(((:const 3))))))
+           (rove:ok (null (make-sorted-relative-window-input (list :project '((:expr (:col 1))) (third node)) nil '(((:col 1))))))
            (rove:ok (equalp (sql-iterator-next reader) #(42 7 42)))
            (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+      (close-sql-iterator sorted)
       (close-sql-iterator reader))))
 
 (rove:deftest terminal-range-restores-column-slots

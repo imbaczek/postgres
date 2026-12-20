@@ -724,6 +724,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   brought all 12 paired 4 MiB medians under 3×. Fresh comparisons
   passed 11/12 medians and 32/36 pairs. GC moved to skewed partitions
   on all three servers, with total GC CPU unchanged at about 7.2 ms.
+  [Direct projection into the final sort](BENCHMARKING-joins.md#sorting-projected-lead-and-lag-results)
+  reduced allocation in all 48 affected pairs. All 12 fresh 4 MiB
+  medians passed with zero measured GC CPU. At 64 KiB wide partitions
+  incurred GC on all three servers, leaving 11/12 medians under 3×.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.

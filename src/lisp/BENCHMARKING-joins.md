@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Sorting projected LEAD and LAG results
+
+The 4 MiB allocation profile attributed 1,096 of 8,290 sampled
+regions to vector copies from `window-output-item`. A terminal
+[sort](backend/executor/exec_cursor.lisp) can consume an input row
+before the next pull, as in [ExecSort](../backend/executor/nodeSort.c).
+For bare LEAD and LAG targets the [window reader](backend/executor/exec_cursor_window.lisp)
+now hands it a fresh target vector and a borrowed input row.
+The sort extracts unprojected column keys immediately. Keys that
+require an unwritten window slot still take the ordinary path.
+
+Use the [same 12 queries](#reusing-resident-rows-for-window-lookups)
+at `12c538c0246`. Tracing identified four affected queries at each
+memory limit. They cover partitioned LEAD, variable offsets on wide
+partitions, skewed LAG and small partitions. Alternate six pairs of
+eight executions per query in one Lisp server, replacing the new input
+helper with a function returning NIL for the ordinary arm. Run C between
+arms and check every result. Include GC in paired median changes.
+
+| work_mem, CPU | Cases | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB, 14 | Four affected | 12/24 | −0.24% | +0.03% | −22.86% | 22 → 24 | 4 → 9 |
+| 4 MiB, 14 | All 12 | 39/72 | −0.81% | +0.03% | −0.79% | 70 → 72 | 29 → 35 |
+| 64 KiB, 10 | Four affected | 14/24 | −5.07% | −0.30% | −24.07% | 22 → 23 | 2 → 4 |
+| 64 KiB, 10 | All 12 | 40/72 | −3.07% | −0.40% | −0.62% | 67 → 69 | 14 → 17 |
+
+All 48 affected pairs allocated less. CPU changes were variable,
+especially at 4 MiB. All 12 CPU medians met 3× in both arms at both
+limits. Fresh runs on CPU 8 used three pairs per case. All RSS growth
+pairs met 2×. Peak and maximum growth below are in KiB.
+
+| Run | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| 4 MiB parent | 11/12 | 33/36 | 14/36 | 161,560 / 1,352 | 20,188 / 5,796 |
+| 4 MiB candidate | 12/12 | 35/36 | 19/36 | 161,648 / 1,360 | 20,416 / 5,960 |
+| 64 KiB candidate | 11/12 | 33/36 | 10/36 | 161,744 / 1,520 | 20,188 / 5,828 |
+
+Mean allocation per 4 MiB sequence fell from 8.14 to 7.55 MB.
+GC CPU across three fresh servers fell from 6.74 ms to zero, though
+the longer 4 MiB A/B run still recorded GC in both arms. At 64 KiB
+all three wide partition samples incurred GC and the median reached
+6.899× C. The fresh runs overlapped work on separate cores.
+Another 288 output comparisons matched C with the helper enabled,
+disabled and enabled again. See local archive `pg-window-alloc.l9VqUa`.
+
 ## Reusing resident rows for window lookups
 
 The [window executor](backend/executor/exec_cursor_window.lisp) used

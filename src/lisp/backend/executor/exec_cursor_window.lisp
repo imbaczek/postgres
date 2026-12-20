@@ -824,7 +824,7 @@ depend on the previous partition and require fresh readers."
                      (when lookback
                        (trim-indexed-replay-prefix store (- position lookback)))
                      (if terminal-project
-                         (funcall terminal-project (or result-row results))
+                         (funcall terminal-project (or result-row results) (cdr item))
                          (values (window-project-row (cdr item) frame-functions results row-position row-rank dense)
                                  t (window-output-origins origins width frame-functions aggregate-origins)
                                  nil presence)))))))
@@ -1197,6 +1197,30 @@ remains valid. Terminal projection never writes into their missing slots."
             (getf copy :functions) (mapcar #'restore-function (getf stage :functions)))
       (values (third input) copy))))
 
+(defun make-sorted-relative-window-input (node relations order)
+  "Feed a projected-only sort from LEAD/LAG results and borrowed source columns.
+The ordinary projector copies the entire window row to fill its output slots.
+Here the sort keeps only a fresh target vector and extracts keys before
+the next pull. Retain the window key projection because ORDER BY may
+read its materialized columns. The first zero-based result slot bounds
+the one-based input column numbers. Reject keys needing unwritten slots."
+  (multiple-value-bind (indices mode) (terminal-window-result-indices node)
+    (when (and indices (eq mode :relative))
+      (let* ((window (third node))
+             (stage (second window))
+             (width (reduce #'min (getf stage :functions) :key (lambda (fn) (getf fn :slot))))
+             (pair (cons nil nil)))
+        (when (loop for (key) in order
+                    always (case (first key)
+                             (:sort-output t)
+                             (:col (<= 1 (second key) width))))
+          (make-buffered-window-stage
+           (make-physical-plan-iterator (third window) relations) stage nil
+           (lambda (results row)
+             (setf (car pair) (map 'vector (lambda (index) (svref results index)) indices)
+                   (cdr pair) row)
+             (values pair t))))))))
+
 (defun make-terminal-window-iterator (node relations values-only-p)
   "Project bare window results for the synchronous wire encoder.
 The receiver borrows the result and never needs the source environment."
@@ -1216,7 +1240,8 @@ The receiver borrows the result and never needs the source environment."
             (return-from make-terminal-window-iterator
               (make-buffered-window-stage
                (make-physical-plan-iterator input relations) stage (when (eq mode :range) (getf stage :functions))
-               (lambda (results)
+               (lambda (results row)
+                 (declare (ignore row))
                  (loop for index in indices for slot from 0
                        do (setf (svref values slot) (aref results index)))
                  (values output t)))))))

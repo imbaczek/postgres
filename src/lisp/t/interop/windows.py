@@ -454,6 +454,17 @@ def check_resumed_relative_windows(peers, base, socket):
     expect_kinds(compare(peers, [execute(0, name)], "finish resident partitions"),
                  [b"D"] * 390 + [b"C", b"Z"])
     assert spill_counter(base, socket) == before
+    # The final sort keeps each projected result and reads the unprojected
+    # tie breaker before the window reader advances to another row.
+    sql = ("SELECT lead(id % 7, 2, -1) OVER w, lag(id, id % 23, -id) OVER w "
+           "FROM generate_series(1,4096) AS rows(id) "
+           "WINDOW w AS (PARTITION BY id % 5 ORDER BY id) ORDER BY 1, id DESC")
+    name = b"sorted_relative_window"
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(0, name)],
+                         "sorted relative results"), [b"1", b"2"] + [b"D"] * 4096 + [b"C", b"Z"])
+    expect_kinds(compare(peers, [close_portal(name)], "close sorted results"), [b"3", b"Z"])
+    assert spill_counter(base, socket) > before
+    before = spill_counter(base, socket)
     # Compare the synchronous wire projection with the resumable path.
     # Suspend inside a peer group and resume across a partition.
     sql = ("SELECT sum(id) OVER w, min(id) OVER w, sum(id) OVER w "
