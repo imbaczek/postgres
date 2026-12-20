@@ -758,8 +758,9 @@ scan predicates can request ordinary deformation and TOAST handling."
   (unless (<= 0 start (+ start +size-of-heap-tuple-header+) limit (length page))
     (ereport "XX001" "invalid heap tuple bounds"))
   (let ((cursor (heap-tuple-data-offset page start limit 1 infomask)))
-    (unless (and (logtest infomask +heap-hasnull+)
-                 (logbitp 0 (aref page (+ start +size-of-heap-tuple-header+))))
+    (unless (or (zerop (page-u16 page (+ start +heap-tuple-natts-off+)))
+                (and (logtest infomask +heap-hasnull+)
+                     (logbitp 0 (aref page (+ start +size-of-heap-tuple-header+)))))
       cursor)))
 
 (defun single-fixed-heap-tuple-offset (bytes start limit infomask width alignment)

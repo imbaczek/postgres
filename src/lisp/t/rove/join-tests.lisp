@@ -1075,6 +1075,26 @@
 (rove:deftest slot-projection-respects-destination-lifetime
     (unit-check-property 'slot-projection-borrowed-and-owned-results))
 
+(cl-spec:defproperty resident-hash-capacity-bounds-physical-keys
+    ((blocks (range integer 0 32)) (power (range integer 2 4)))
+  (:about fixed-hash-counter)
+  (:trials (:normal 128))
+  (let* ((width (ash 1 power))
+         (tuple-bytes (maxalign (+ (maxalign +size-of-heap-tuple-header+) width)))
+         (rows (* blocks (floor (- +blcksz+ +size-of-page-header+)
+                                (+ +size-of-item-id+ tuple-bytes))))
+         (resident (fixed-hash-counter blocks width nil)))
+    (if resident
+        (and (<= rows +int4-hash-load-limit+)
+             (eq resident (fixed-hash-counter blocks width t)))
+        (and (> blocks 1) (fixed-hash-counter blocks width t) t))))
+
+(rove:deftest fixed-hash-count-admission
+    (unit-check-property 'resident-hash-capacity-bounds-physical-keys)
+  (dolist (width '(4 8 16))
+    (rove:ok (fixed-hash-counter 1 width nil))
+    (rove:ok (null (fixed-hash-counter 32 width nil)))))
+
 (rove:deftest hash-count-prunes-only-pure-equality-inputs
     ;; The two equality keys occupy different slots. Swapping the build side
     ;; must swap key demand too, even under EXPLAIN ANALYZE.

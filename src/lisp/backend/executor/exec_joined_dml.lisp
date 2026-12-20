@@ -139,13 +139,13 @@
 (defun prepared-single-column-heap-filter (table expression)
   "Reject nonmatching single-column equality rows before deforming their values."
   (let ((columns (pg-class-columns table)))
-    (when (and (= (length columns) 1) (eq (first expression) :binop)
+    (when (and (direct-single-column-layout-p columns) (eq (first expression) :binop)
                (or (eq (first (third expression)) :const)
                    (eq (first (fourth expression)) :const)))
       (multiple-value-bind (attnum literal found-p) (equality-column-constant expression)
         (let* ((column (aref columns 0))
                (type (pg-column-type column)))
-          (when (and found-p (= attnum 1) (not (pg-column-dropped-p column))
+          (when (and found-p (= attnum 1)
                      (indexable-equality-value-p literal type))
             (let ((test
                     (case type

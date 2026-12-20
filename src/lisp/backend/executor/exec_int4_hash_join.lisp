@@ -394,15 +394,14 @@ suffice. Partitions with a single distinct key multiply full counts directly."
          (mask (1- fanout)))
     (flet ((scan ()
              (let ((rows
-                     (map-visible-fixed-heap-key-batches
+                     (map-visible-interval-heap-key-batches
                       table snapshot keys
                       (lambda (batch count)
                         (declare (type (simple-array (signed-byte 32) (*)) batch) (type fixnum count))
                         (loop for index fixnum from 0 below count by 3
                               do (route-interval-hash-spill-key
                                   parts present shift mask (aref batch index)
-                                  (aref batch (+ index 1)) (aref batch (+ index 2)))))
-                      #'map-visible-interval-page-key-batches)))
+                                  (aref batch (+ index 1)) (aref batch (+ index 2))))))))
                (values (seal-int4-hash-spill-parts parts) rows))))
       (declare (dynamic-extent #'scan))
       (if observer (funcall observer #'scan) (scan)))))
@@ -502,6 +501,58 @@ bits of the canonical span, so a signed 16-bit array holds it exactly."
                                                         (lambda (build probe)
                                                           (count-interval-hash-leaf build probe lows day-words highs counts read-buffer))
                                                         stats (lambda (part) (interval-hash-shift-limit part read-buffer))))))
+
+(defmacro define-resident-hash-count (name heap-reader slot-function count-bits &rest key-bits)
+  "Specialize one build/probe loop for each fixed heap representation.
+Use the spill leaf's slot function and unboxed arrays without writing partitions."
+  (let* ((words (length key-bits))
+         (arrays (loop repeat words collect (gensym "KEYS")))
+         (values (loop for i below words collect `(aref keys (+ index ,i))))
+         (bytes (/ (+ count-bits (reduce #'+ key-bits)) 8)))
+    `(defun ,name (build probe snapshot &key stats observe-build observe-probe)
+       (let ((batch (make-array (* ,words +int4-hash-batch-size+) :element-type '(signed-byte 32)))
+             (counts (make-array +int4-hash-slot-count+ :element-type '(unsigned-byte ,count-bits)
+                                                        :initial-element 0))
+             ,@(loop for array in arrays for bits in key-bits
+                     collect `(,array (make-array +int4-hash-slot-count+ :element-type '(signed-byte ,bits))))
+             (matches 0)
+             (probes 0))
+         (labels ((scan (table observer consume)
+                    (flet ((run ()
+                             (values nil (,heap-reader table snapshot batch consume))))
+                      (declare (dynamic-extent #'run))
+                      (if observer (funcall observer #'run) (run))))
+                  (insert (keys size)
+                    (declare (type (simple-array (signed-byte 32) (*)) keys) (type fixnum size))
+                    (loop for index fixnum from 0 below size by ,words
+                          for slot = (,slot-function ,@arrays counts ,@values)
+                          do (when (zerop (aref counts slot))
+                               (setf ,@(loop for array in arrays for value in values
+                                             append (list `(aref ,array slot) value))))
+                             (incf (aref counts slot))))
+                  (lookup (keys size)
+                    (declare (type (simple-array (signed-byte 32) (*)) keys) (type fixnum size))
+                    (when stats (incf probes (truncate size ,words)))
+                    (loop for index fixnum from 0 below size by ,words
+                          for slot = (,slot-function ,@arrays counts ,@values)
+                          do (incf matches (aref counts slot)))))
+           (declare (dynamic-extent #'insert #'lookup))
+           (scan build observe-build #'insert)
+           (scan probe observe-probe #'lookup)
+           (when stats
+             (incf (hash-join-stats-build-blocks stats))
+             (setf (hash-join-stats-key-probes stats) (+ probes (or (hash-join-stats-key-probes stats) 0))
+                   (hash-join-stats-peak-build-bytes stats) (* +int4-hash-slot-count+ ,bytes)))
+           matches)))))
+
+(define-resident-hash-count count-resident-int4-join map-visible-int4-heap-key-batches
+  int4-hash-frequency-slot 64 32)
+
+(define-resident-hash-count count-resident-int8-join map-visible-int8-heap-key-batches
+  int8-hash-frequency-slot 16 32 32)
+
+(define-resident-hash-count count-resident-interval-join map-visible-interval-heap-key-batches
+  interval-hash-frequency-slot 16 32 32 16)
 
 (defun count-int4-heap-hash-join (build probe snapshot &key stats observe-build observe-probe)
   "Count matches within the minimum SQL work_mem using compact key partitions.

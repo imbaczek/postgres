@@ -193,6 +193,10 @@ KEYS is writable, nonempty workspace. CONSUME may read but must not retain it."
   (map-visible-fixed-heap-key-batches table snapshot keys consume #'map-visible-int8-page-key-batches
                                       (eq (pg-column-type (aref (pg-class-columns table) 0)) :float8)))
 
+(defun map-visible-interval-heap-key-batches (table snapshot keys consume)
+  (declare (dynamic-extent consume))
+  (map-visible-fixed-heap-key-batches table snapshot keys consume #'map-visible-interval-page-key-batches))
+
 (defun make-heap-page-visibility-reader (page snapshot &optional terminal-status-cache)
   "Keep visibility state across sequential visits to tuples on PAGE."
   (let ((state (make-heap-page-visibility)))
@@ -1131,8 +1135,15 @@ the caller must close the iterator before reopening."
                      remaining (index-rescan-layout-limit rescan)))))
         (values tids reopen finish)))))
 
-(defun single-int4-scan-layout-p (columns)
+(defun direct-single-column-layout-p (columns)
+  "Direct readers treat a missing first attribute as NULL. A non-NULL ADD
+COLUMN default needs ordinary deformation to supply the catalog value."
   (and (= (length columns) 1)
+       (not (pg-column-dropped-p (aref columns 0)))
+       (eq (pg-column-missing-value (aref columns 0)) +null+)))
+
+(defun single-int4-scan-layout-p (columns)
+  (and (direct-single-column-layout-p columns)
        (eq (pg-column-type (aref columns 0)) :int4)
        (= (column-align (aref columns 0)) 4)))
 
@@ -3799,7 +3810,7 @@ also closes the active child and input, then removes its remaining files."
     (let* ((relation (physical-scan-relation node relations))
            (table (getf relation :table))
            (columns (and table (pg-class-columns table))))
-      (when (and (= (length columns) 1)
+      (when (and (direct-single-column-layout-p columns)
                  (eq (pg-column-type (aref columns 0)) type)
                  (= (column-fixed-size (aref columns 0)) width)
                  (= (column-align (aref columns 0)) (min width 8))
@@ -3841,15 +3852,31 @@ also closes the active child and input, then removes its remaining files."
       (declare (dynamic-extent #'run))
       (if observer (funcall observer #'run) (run)))))
 
+(defun fixed-hash-counter (blocks width spill-p)
+  "Bound visible build keys by physical capacity, even with stale statistics.
+Every non-NULL key needs at least a header, its datum and a line pointer.
+New rows appended by other transactions cannot enter this statement's snapshot."
+  (let ((per-page (floor (- +blcksz+ +size-of-page-header+)
+                         (+ +size-of-item-id+ +size-of-heap-tuple-header+ width))))
+    (cond ((<= (* blocks per-page) +int4-hash-load-limit+)
+           (ecase width
+             (4 #'count-resident-int4-join)
+             (8 #'count-resident-int8-join)
+             (16 #'count-resident-interval-join)))
+          (spill-p
+           (ecase width
+             (4 #'count-int4-heap-hash-join)
+             (8 #'count-int8-heap-hash-join)
+             (16 #'count-interval-heap-hash-join))))))
+
 (defun make-fixed-hash-count-iterator (aggregate relations)
-  "Reduce a pure fixed-width scalar equality join directly to COUNT(*) when its build spills."
+  "Reduce a pure fixed-width scalar equality join directly to COUNT(*)."
   (let* ((node (fourth aggregate))
          (join (second node)))
     (when (and (null (second aggregate))
                ;; The planner only uses HashAggregate for COUNT(*) transitions.
                (eql (third aggregate) 1)
                (eq (first node) :hash-join) (eq (getf join :type) :inner)
-               (getf join :hash-spill-pages)
                (not *datum-origin-capture*)
                (>= (effective-query-work-memory-bytes) (* 64 1024))
                (not *query-temp-file-limit-bytes*)
@@ -3864,10 +3891,6 @@ also closes the active child and input, then removes its remaining files."
                           ((:int4 :oid :float4 :date) 4)
                           (:interval 16)
                           (otherwise 8)))
-                 (count-join (case width
-                               (4 #'count-int4-heap-hash-join)
-                               (8 #'count-int8-heap-hash-join)
-                               (16 #'count-interval-heap-hash-join)))
                  (left-node (third node))
                  (right-node (fourth node))
                  (left-table (fixed-hash-count-scan-table left-node relations type width))
@@ -3878,15 +3901,18 @@ also closes the active child and input, then removes its remaining files."
               (when (getf join :build-left-p)
                 (rotatef left-table right-table)
                 (rotatef left-node right-node))
-              (make-sql-iterator
-               (lambda ()
-                 (unless done
-                   (setf done t)
-                   (let ((count (execute-fixed-hash-count
-                                 node right-node left-node right-table left-table snapshot count-join)))
-                     (unless (typep count '(signed-byte 64))
-                       (ereport "22003" "bigint out of range"))
-                     (values (vector count) t))))))))))))
+              (let ((count-join (fixed-hash-counter (buf-nblocks (pg-class-relfilenode right-table))
+                                                    width (getf join :hash-spill-pages))))
+                (when count-join
+                  (make-sql-iterator
+                   (lambda ()
+                     (unless done
+                       (setf done t)
+                       (let ((count (execute-fixed-hash-count
+                                     node right-node left-node right-table left-table snapshot count-join)))
+                         (unless (typep count '(signed-byte 64))
+                           (ereport "22003" "bigint out of range"))
+                         (values (vector count) t))))))))))))))
 
 (defun scalar-scan-comparator (type)
   "Select a comparator for values whose SQL type is established by the scan."

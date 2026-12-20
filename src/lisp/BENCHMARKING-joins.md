@@ -2,6 +2,83 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Resident fixed-width hash counts
+
+A scalar COUNT(*) over an inner equality join can add the build key's
+frequency for each probe. This eliminates pair enumeration for duplicates
+and lets the same fixed-width heap readers serve both resident and
+partitioned joins. As in [ExecHashJoinImpl](../backend/executor/nodeHashjoin.c),
+the build side comes from the chosen plan. C uses estimates to
+[choose the batch count](../backend/executor/nodeHash.c). The Lisp
+resident counter requires a physical bound because its open-addressed
+table has a fixed 4,096 slots. Heap capacity must guarantee at most
+2,730 non-NULL build keys. Larger cases retain their prior execution
+paths, even when statistics underestimate the table.
+
+Repeat the [paired diagnostics](#p05-paired-hash-and-loop-diagnostics)
+on CPU 6. The local archive `../pg-ha-artifacts/pg-key-count.gmCGtO`
+contains the plans, raw measurements, comparison script and test logs.
+The first run, before the missing-attribute fix below, covered the same
+39 supplemental pairs. The 3× CPU count
+rose from 22 to 30 and the 2× count from 17 to 27. All 27 hash pairs
+passed 3× CPU and 24 passed 2×. All 39 pairs passed 2× RSS growth.
+The worst growth ratio was 0.435×. Absolute peaks were 190,180 KiB
+for Lisp and 101,428 KiB for the C backend.
+
+| Hash case | work_mem | CPU median × before → after | Worst × after | Lisp CPU / wall ms after | Lisp allocation bytes after |
+|---|---|---:|---:|---:|---:|
+| probe | 4MB | 3.759 → 1.596 | 1.626 | 42.514 / 42.986 | 753,024 |
+| probe | 64kB | 2.304 → 1.566 | 1.594 | 42.609 / 43.001 | 675,968 |
+| single | 4MB | 1.540 → 0.005 | 0.005 | 0.703 / 1.056 | 254,944 |
+| single | 64kB | 0.009 → 0.005 | 0.005 | 0.688 / 1.107 | 195,952 |
+| loops | 4MB | 3.673 → 1.793 | 2.082 | 0.684 / 1.145 | 248,176 |
+| loops | 64kB | 6.873 → 2.005 | 2.104 | 0.667 / 1.058 | 195,904 |
+
+These six paths had no GC or spill. Million-row build stayed on the
+partitioned path at 0.923× median. Wide hash stayed at 0.042× and
+0.081×. The forced plain loop passed at 4MB (1.802×) and missed at
+64kB (4.616×, about 206 MB allocated). Parameterized controls missed
+at 3.593× and 3.482×. One formerly passing parameterized pair crossed
+3×, with both medians still above target. None uses the new counter.
+
+After sharing heap readers with the partitioned path, `ab.sh` alternated
+the old iterator from `f50cd7c1fac` and the new one on the same loaded
+server. Four pairs per budget followed warmup. Each sample executed one
+probe or single query, or ten queries for the smaller cases. The million-row
+probe used 61% and 33% less CPU respectively at 4MB and 64kB, allocating
+68% and 53% less. Wide control CPU stayed within 1% at both budgets.
+As a separate generalization check, the existing `hash-join-fixed-width.py`
+fixtures at 1,024 rows covered nine key types, including both integer
+widths, float, temporal and interval keys. Median paired CPU fell 49–63%
+at 4MB and 84–91% at 64kB. Allocations fell 63–84% and 84–92%.
+These small fixtures exercise resident admission separately from the
+million-row partitioned workload.
+
+Run `python3 -B hash-join.py --reference-bin "$PG_C_BINDIR"` for C
+differential checks, including duplicate and NULL keys, signed zeros,
+NaNs, month/day equivalence, actual scan rows, cancellation and cleanup.
+The Rove property checks capacity against aligned heap sizes.
+
+The table and alternating runs above preceded a correction for old rows
+in a table whose first column was added with ALTER TABLE. Such rows have
+no physical attributes. Like C's [getmissingattr](../backend/access/common/heaptuple.c),
+ordinary deformation supplies the missing value. Direct readers skip absent
+NULL keys and defer to ordinary deformation for non-NULL missing values.
+The regression compares scans, join counts and deletes against C under
+both defaults.
+
+The final guarded run (`checked.jsonl`) passed 31/39 CPU pairs at 3×
+and 28/39 at 2×, including 27/27 and 25/27 hash pairs respectively.
+All 39 RSS growth pairs passed 2×, with a worst ratio of 0.439×.
+Absolute peaks were 189,968 KiB for Lisp and 101,392 KiB for C.
+The million-row probe used 45.756 and 47.905 ms CPU (1.673× and
+1.760×) and allocated 726,656 and 683,904 bytes. Small hash took
+1.722× and 2.014×. The single-key case stayed at 0.005× for both.
+The million-row build used 187.767 ms versus 183.721 ms initially.
+C took 259.329 ms versus 202.695 ms initially, so the lower ratio
+on this unchanged partitioned control reflects C timing variation.
+The 64kB plain loop and both parameterized medians still missed.
+
 ## P05 paired hash and loop diagnostics
 
 At engine `4120c99f1be`, run from `src/lisp/t` with the qualification

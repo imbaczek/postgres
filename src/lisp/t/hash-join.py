@@ -946,6 +946,57 @@ def verify_reference_keys(connection, reference):
     print(f"Join differential cases matched PostgreSQL C across {len(constants)} key types", flush=True)
 
 
+def verify_added_join_key(connection, reference):
+    query = "SELECT count(*) FROM added_probe p JOIN added_build b ON p.k = b.k"
+    for default, old_value in (("", None), (" DEFAULT 7", "7")):
+        for peer in (connection, reference):
+            peer.query("CREATE TABLE added_build (CHECK (true))")
+            peer.query("INSERT INTO added_build DEFAULT VALUES")
+            peer.query("ALTER TABLE added_build ADD COLUMN k int" + default)
+            assert peer.query("SELECT k FROM added_build") == [[old_value]]
+            peer.query("CREATE TABLE added_probe (k int)")
+            for table, rows in (("added_build", 256), ("added_probe", 512)):
+                peer.query(f"INSERT INTO {table} VALUES " + ",".join(["(7)"] * rows))
+                peer.query(f"ANALYZE {table}")
+        for budget in ("4MB", "64kB"):
+            connection.query(f"SET work_mem = '{budget}'")
+            assert connection.query(query) == reference.query(query) == [[str(512 * (256 + bool(default)))]]
+            plan, _ = hash_join_metrics(connection, query)
+            assert ("Native Hash Key Probes" in plan) == (not default), plan
+        for peer in (connection, reference):
+            peer.query("DELETE FROM added_build WHERE k = 7")
+            assert peer.query("SELECT k FROM added_build") == ([] if default else [[None]])
+            peer.query("DROP TABLE added_probe, added_build")
+    connection.query("RESET work_mem")
+
+
+def verify_resident_hash_counts(connection, reference):
+    query = "SELECT count(*) FROM resident_probe p JOIN resident_build b ON p.k = b.k"
+    for kind, a, b, c in (
+        ("int4", "-2147483648", "-2147483648", "2147483647"),
+        ("int8", "-9223372036854775808", "-9223372036854775808", "0"),
+        ("float4", "'-0.0'", "'0.0'", "'NaN'"),
+        ("float8", "'0.0'", "'-0.0'", "'NaN'"),
+        ("interval", "'1 month'", "'30 days'", "'-1 microsecond'"),
+    ):
+        for peer in (connection, reference):
+            for table, key, repeats in (("resident_probe", a, 128), ("resident_build", b, 64)):
+                peer.query(f"CREATE TABLE {table} (k {kind})")
+                values = ",".join([f"({key}),({key}),({c}),(NULL)"] * repeats)
+                peer.query(f"INSERT INTO {table} VALUES " + values)
+                peer.query(f"ANALYZE {table}")
+        for budget in ("4MB", "64kB"):
+            connection.query(f"SET work_mem = '{budget}'")
+            assert connection.query(query) == reference.query(query) == [["40960"]], kind
+            plan, temp = hash_join_metrics(connection, query)
+            assert temp == plan["Native Hash Spill Batches"] == 0, plan
+            assert plan["Native Hash Key Probes"] == (384 if plan["Build Side"] == "Right" else 192), plan
+            assert [scan["Actual Rows"] for scan in plan["Plans"]] == [512, 256], plan
+        for peer in (connection, reference):
+            peer.query("DROP TABLE resident_probe, resident_build")
+    connection.query("RESET work_mem")
+
+
 def verify_compact_hash_count(server, connection, reference=None, key_type="int4"):
     expected = [["1619"]]
     query = "SELECT count(*) FROM compact_probe p JOIN compact_build b ON p.k = b.k"
@@ -1176,6 +1227,8 @@ def main(reference_bin=None):
                 with reference_server(reference_bin) as reference:
                     verify_reference_keys(connection, reference)
                     verify_cross_type_keys(connection, reference)
+                    verify_added_join_key(connection, reference)
+                    verify_resident_hash_counts(connection, reference)
                     verify_compact_hash_count(server, connection, reference)
                     verify_compact_hash_count(server, connection, reference, key_type="int8")
                     verify_compact_temporal_counts(connection, reference)
