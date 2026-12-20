@@ -280,15 +280,15 @@ selects a specialized execution plan:
 ## Performance
 
 Benchmarks below were measured on one logical CPU of an Intel Core i7-12700K
-(x86-64, AVX2) with SBCL 2.6.11.47, Rust `regex` 1.13.2, and PCRE2 10.47 JIT.
+(x86-64, AVX2). Ratios divide the `pg-are` median by the faster available
+competitor (Rust is omitted on lookahead and backreference cases).
 
 ### Warm matching vs. Rust `regex` and PCRE2 JIT
 
-Across 45 warm-match cases—21 shared 10 MiB fixtures, 12 holdouts (short
-records, captures, assertions, wide strings, false-candidate scans), 8
-real-text row suites (CPython/Rust source, logs, UnicodeData), and 4 PostgreSQL
-C-source suites—ratios divide the `pg-are` median by the faster available
-competitor (Rust is omitted on lookahead and backreference cases):
+Original 45-case baseline (SBCL 2.6.11.47, Rust `regex` 1.13.2, PCRE2 10.47
+JIT)—21 shared 10 MiB fixtures, 12 holdouts (short records, captures,
+assertions, wide strings, false-candidate scans), 8 real-text row suites
+(CPython/Rust source, logs, UnicodeData), and 4 PostgreSQL C-source suites:
 
 | Backend & suite | Cases | Within 1.2× | Within 1.4× | Within 2× | Worst ratio |
 |---|---:|---:|---:|---:|---:|
@@ -297,9 +297,27 @@ competitor (Rust is omitted on lookahead and backreference cases):
 | SWAR, 10 MiB fixtures & holdouts | 33 | 22 | 27 | 33 | 1.86× |
 | SWAR, real-text & C-source rows | 12 | 4 | 9 | 12 | 1.54× |
 
-On all 34,924 15-capture UnicodeData rows, switching from `scan` to `scan-into`
-cuts AVX2 median time from 110 ns to **70 ns/row** (vs. 73 ns for PCRE2 JIT)
-and eliminates Lisp heap allocation (288 B/row → 0 B/row).
+On all 34,924 real 15-capture UnicodeData rows in that baseline, switching
+from `scan` to `scan-into` cuts AVX2 median time from 110 ns to **70 ns/row**
+(vs. 73 ns for PCRE2 10.47 JIT) and eliminates Lisp heap allocation
+(288 B/row → 0 B/row).
+
+A 36-case AVX2 re-run at `53563b8` (SBCL 2.6.11.396, Rust `regex` 1.13.2,
+PCRE2 10.42 JIT; measured before the later `v1.1.0` fast paths) covered 21
+stock 10 MiB fixtures, 5 holdouts, 4 C-source suites, and 6 row suites (using
+`scan-into` on multi-capture rows, with Rust omitted on lookahead,
+backreference, and the 5 multi-capture row suites):
+
+| Suite (AVX2) | Cases | Within 1.2× | Within 1.4× | Within 2× | Worst ratio |
+|---|---:|---:|---:|---:|---:|
+| 10 MiB stock fixtures | 21 | 21 | 21 | 21 | 1.03× |
+| Extra holdouts & C-source rows | 9 | 8 | 9 | 9 | 1.35× |
+| Row suites (multi-capture: `scan-into`) | 6 | 5 | 6 | 6 | 1.36× |
+
+On 4,096 synthetic UnicodeData-shaped 15-capture rows in that re-run,
+`scan-into` cuts AVX2 median time from **61.6 ns** to **48.6 ns/row**
+(vs. **54.6 ns** for PCRE2 10.42 JIT), again with 288 B/row → 0 B/row Lisp
+heap allocation.
 
 ### Large-subject throughput (10 MiB – 10 GiB)
 
@@ -312,6 +330,19 @@ PostgreSQL's native C engine across 21 large-haystack workloads (9 at 10 GiB):
 - **Throughput & memory**: **10.1–17.8 GiB/s** at 10 GiB (up to 10.3 GiB peak
   RSS), with **0 bytes** of Lisp heap allocation during measured `pg-are` runs
   at all four sizes.
+
+### Non-SBCL performance (`v1.2.0`)
+
+Without SBCL's AVX2/SWAR backends, `v1.2.0` adds portable ASCII
+Boyer-Moore-Horspool literal search and pre-flattened 128-byte 2-/3-byte Teddy
+prefilter masks for `simple-base-string` (same warmed best-of-3 microbenchmark,
+identical iteration counts; `SBCL` keeps its existing AVX2/SWAR paths):
+
+| Case | SBCL 2.6.11.396 | CCL 1.14 | ECL 21.2.1 | ABCL 1.9.2 | CLISP 2.49.93+ |
+|---|---:|---:|---:|---:|---:|
+| `lit-miss` (`50× 184 KB`) | 0.12 ms | 37.8 → **3.2 ms** (12×) | 125 → **4.0 ms** (31×) | 362 → **51 ms** (7.1×) | 185 → **47 ms** (3.9×) |
+| `lit-ci` (`20× 184 KB`) | 0.05 ms | 35.3 → **2.0 ms** (18×) | 118 → **3.0 ms** (39×) | 308 → **39 ms** (7.9×) | 168 → **47 ms** (3.5×) |
+| `word-boundary` (`5× 92 KB`) | 0.30 ms | 38.8 → **3.1 ms** (13×) | 135 → **4.0 ms** (34×) | 1,289 → **23 ms** (56×) | 831 → **35 ms** (24×) |
 
 See [Benchmark methodology](BENCHMARKS.md) for workload selection,
 correctness checks, and measurement details.

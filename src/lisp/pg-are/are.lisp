@@ -301,14 +301,15 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
                               (tail-var (gensym "TAIL"))
                               probe-cond probe-call
                               (poll-end end)
-                              skip-initial-poll)
+                              skip-initial-poll
+                              (specialize t))
                            &body scalar-tail-form)
   "Scan [START, END) in 4096-character pollable chunks.
 When PROBE-CALL is supplied, invoke it on chunks of at least 32 characters
 whenever PROBE-COND holds; otherwise (and for the remaining scalar tail)
-evaluate SCALAR-TAIL-FORM specialized for SIMPLE-BASE-STRING and
-(SIMPLE-ARRAY CHARACTER (*)). SCALAR-TAIL-FORM should return a match offset
-or NIL."
+evaluate SCALAR-TAIL-FORM (specialized for SIMPLE-BASE-STRING and
+(SIMPLE-ARRAY CHARACTER (*)) when SPECIALIZE is true). SCALAR-TAIL-FORM
+should return a match offset or NIL."
   (let ((hit (gensym "HIT"))
         (rest (gensym "REST")))
     `(progn
@@ -324,8 +325,9 @@ or NIL."
                         (multiple-value-bind (,hit ,rest) ,probe-call
                           (when ,hit (return (the fixnum ,hit)))
                           (setf ,tail-var (the fixnum ,rest))))))
-                (let ((,hit (%with-string-layout ,text
-                              ,@scalar-tail-form)))
+                (let ((,hit ,(if specialize
+                                 `(%with-string-layout ,text ,@scalar-tail-form)
+                                 `(progn ,@scalar-tail-form))))
                   (when ,hit (return ,hit)))
                 (when (and ,poll (< ,limit-var ,poll-end)
                            ,@(unless (eq poll-end end)
@@ -423,8 +425,18 @@ or NIL."
 
 (declaim (type (or null function) *are-swar-probe-teddy2*))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +are-base-char-ascii-p+
+    (and (not (subtypep 'character 'base-char))
+         (or (<= char-code-limit 128)
+             (not (typep (code-char 128) 'base-char)))))
+  (defconstant +are-base-char-byte-p+
+    (and (not (subtypep 'character 'base-char))
+         (or (<= char-code-limit 256)
+             (not (typep (code-char 256) 'base-char))))))
+
 (defun are-seek-teddy2 (text start end tables poll)
-  "Seek the first offset in [START, END) matching a 2-byte Teddy nibble-LUT fingerprint."
+  "Seek the first offset in [START, END) matching a 2-byte (or 3-byte ASCII) Teddy fingerprint."
   (declare (type simple-string text) (type fixnum start end)
            (type simple-vector tables)
            (type (or null function) poll) (optimize (speed 3)))
@@ -432,26 +444,84 @@ or NIL."
          (swar *are-swar-probe-teddy2*)
          (lo0 (svref tables 0)) (hi0 (svref tables 1))
          (lo1 (svref tables 2)) (hi1 (svref tables 3))
-         (scan-end (min (1- end) (the fixnum (1- (length text))))))
-    (declare (type fixnum scan-end)
+         (has-masks (>= (length tables) 9))
+         (m0 (when has-masks (svref tables 6)))
+         (m1 (when has-masks (svref tables 7)))
+         (m2 (when has-masks (svref tables 8)))
+         (effective-end (min end (length text)))
+         (use-simd-swar (and (or probe (and swar (>= (length tables) 6)
+                                            (consp (svref tables 4)) (consp (svref tables 5))))
+                             (typep text 'simple-base-string)))
+         (use-m2 (and (not use-simd-swar) m0 m1 m2))
+         (scan-end (if use-m2
+                       (the fixnum (- effective-end 2))
+                       (the fixnum (1- effective-end)))))
+    (declare (type fixnum effective-end scan-end)
              (type (simple-array (unsigned-byte 8) (32)) lo0 hi0 lo1 hi1)
+             (type (or null (simple-array (unsigned-byte 8) (128))) m0 m1 m2)
              (ignorable swar))
     (when (<= scan-end start) (return-from are-seek-teddy2 nil))
-    (are-seek-chunks (text start scan-end poll
-                           :position-var position :limit-var limit :tail-var tail
-                           :probe-cond (and (or probe swar) (typep text 'simple-base-string))
-                           :probe-call (if probe
-                                           (funcall probe text position limit lo0 hi0 lo1 hi1)
-                                           (funcall (the function swar) text position limit tables)))
-      (loop for idx of-type fixnum from tail below limit
-            for a = (char-code (char text idx))
-            for b = (char-code (char text (the fixnum (1+ idx))))
-            when (and (< a 256) (< b 256)
-                      (plusp (logand (aref lo0 (logand a 15))
-                                     (aref hi0 (ash a -4))
-                                     (aref lo1 (logand b 15))
-                                     (aref hi1 (ash b -4)))))
-              return idx))))
+    (cond
+      (use-simd-swar
+       (locally (declare (type simple-base-string text))
+         (are-seek-chunks (text start scan-end poll
+                                :position-var position :limit-var limit :tail-var tail
+                                :probe-cond t
+                                :specialize nil
+                                :probe-call (if probe
+                                                (funcall probe text position limit lo0 hi0 lo1 hi1)
+                                                (funcall (the function swar) text position limit tables)))
+           (loop for idx of-type fixnum from tail below limit
+                 for a of-type fixnum = (char-code (schar text idx))
+                 for b of-type fixnum = (char-code (schar text (the fixnum (1+ idx))))
+                 when (and #.(if +are-base-char-byte-p+ t '(and (< a 256) (< b 256)))
+                           (plusp (logand (aref lo0 (logand a 15))
+                                          (aref hi0 (ash a -4))
+                                          (aref lo1 (logand b 15))
+                                          (aref hi1 (ash b -4)))))
+                   return idx))))
+      ((and m0 m1)
+       (are-seek-chunks (text start scan-end poll
+                              :position-var position :limit-var limit :tail-var tail
+                              :specialize nil)
+         (macrolet ((scan-loop (base-p)
+                      (let ((check-128 (and base-p +are-base-char-ascii-p+)))
+                        `(let ((prev (char-code ,(if base-p '(schar text tail) '(char text tail)))))
+                           (declare (type fixnum prev))
+                           (loop for idx of-type fixnum from tail below limit
+                                 for next-code of-type fixnum
+                                   = (char-code ,(if base-p
+                                                     '(schar text (the fixnum (1+ idx)))
+                                                     '(char text (the fixnum (1+ idx)))))
+                                 when (and ,(if check-128 t '(< prev 128))
+                                           ,(if check-128 t '(< next-code 128))
+                                           (let ((h (logand (aref m0 prev) (aref m1 next-code))))
+                                             (declare (type (unsigned-byte 8) h))
+                                             (and (plusp h)
+                                                  (or (not m2)
+                                                      (let ((c2 (char-code ,(if base-p
+                                                                                '(schar text (the fixnum (+ idx 2)))
+                                                                                '(char text (the fixnum (+ idx 2)))))))
+                                                        (declare (type fixnum c2))
+                                                        (and ,(if check-128 t '(< c2 128))
+                                                             (plusp (logand h (aref m2 c2)))))))))
+                                   return idx
+                                 do (setf prev next-code))))))
+           (%string-layout-case text
+                                (simple-base-string (scan-loop t))
+                                ((simple-array character (*)) (scan-loop nil))))))
+      (t
+       (are-seek-chunks (text start scan-end poll
+                              :position-var position :limit-var limit :tail-var tail)
+         (loop for idx of-type fixnum from tail below limit
+               for a of-type fixnum = (char-code (char text idx))
+               for b of-type fixnum = (char-code (char text (the fixnum (1+ idx))))
+               when (and (< a 256) (< b 256)
+                         (plusp (logand (aref lo0 (logand a 15))
+                                        (aref hi0 (ash a -4))
+                                        (aref lo1 (logand b 15))
+                                        (aref hi1 (ash b -4)))))
+                 return idx))))))
 
 (defun are-seek-range-lit (text start end low high lit-code poll)
   "Seek the first offset i in [START, END) with TEXT[i] in [LOW, HIGH] and TEXT[i+1] = LIT-CODE."
@@ -971,6 +1041,69 @@ The final load stays in bounds and masks lanes already visited."
       (unless (zerop (sb-sys:sap-int hit))
         (ash (the fixnum (sb-sys:sap- hit data)) -2)))))
 
+(defun are-bmh-find (text pattern first last start limit fold poll)
+  "Portable Boyer-Moore-Horspool search for ASCII-pattern literals on SIMPLE-BASE-STRING.
+Returns the first match start in [START, LIMIT], or NIL."
+  (declare (type simple-base-string text) (type simple-string pattern)
+           (type fixnum first last start limit)
+           (type (or null function) poll)
+           (optimize (speed 3)))
+  (macrolet ((fold-ascii (code)
+               (let ((g (gensym "CODE")))
+                 `(let ((,g ,code))
+                    (declare (type fixnum ,g))
+                    (if (<= 65 ,g 90) (the fixnum (+ ,g 32)) ,g)))))
+    (let* ((width (the fixnum (- last first)))
+           (last-idx (the fixnum (1- width)))
+           (skip-table (make-array 128 :element-type '(unsigned-byte 16)
+                                       :initial-element (the (unsigned-byte 16) (min width 65535))))
+           (pat-last (char-code (char pattern (the fixnum (+ first last-idx)))))
+           (pat-last-fold (if fold (fold-ascii pat-last) pat-last))
+           (offset start)
+           (next-poll (if poll (the fixnum (+ (logand start (lognot 4095)) 4096)) 0))
+           (until-poll 4096))
+      (declare (dynamic-extent skip-table)
+               (type (simple-array (unsigned-byte 16) (128)) skip-table)
+               (type fixnum width last-idx pat-last pat-last-fold offset next-poll until-poll))
+      (when (and poll (<= start limit) (zerop (logand start 4095)))
+        (funcall poll))
+      (loop for i of-type fixnum from 0 below last-idx
+            for code of-type fixnum = (char-code (char pattern (the fixnum (+ first i))))
+            for skip of-type (unsigned-byte 16) = (the (unsigned-byte 16) (min (- last-idx i) 65535))
+            do (when (and poll (zerop (decf until-poll)))
+                 (funcall poll)
+                 (setf until-poll 4096))
+               (setf (aref skip-table code) skip)
+               (when fold
+                 (cond ((<= 65 code 90) (setf (aref skip-table (the fixnum (+ code 32))) skip))
+                       ((<= 97 code 122) (setf (aref skip-table (the fixnum (- code 32))) skip)))))
+      (macrolet ((verify (polling)
+                   `(loop for j of-type fixnum from 0 below last-idx
+                          for tc of-type fixnum = (char-code (schar text (the fixnum (+ offset j))))
+                          for pc of-type fixnum = (char-code (char pattern (the fixnum (+ first j))))
+                          ,@(when polling
+                              '(do (when (zerop (decf until-poll))
+                                     (funcall poll)
+                                     (setf until-poll 4096))))
+                          always (if fold
+                                     (= (fold-ascii tc) (fold-ascii pc))
+                                     (= tc pc)))))
+        (loop while (<= offset limit)
+              do (when (and poll (>= offset next-poll))
+                   (funcall poll)
+                   (setf next-poll (the fixnum (+ (logand offset (lognot 4095)) 4096))))
+                 (let ((c (char-code (schar text (the fixnum (+ offset last-idx))))))
+                   (when (if fold
+                             (= (fold-ascii c) pat-last-fold)
+                             (= c pat-last))
+                     (when (if poll (verify t) (verify nil))
+                       (return-from are-bmh-find offset)))
+                   (incf offset
+                         #.(if +are-base-char-ascii-p+
+                               '(the fixnum (aref skip-table c))
+                               '(if (< c 128) (the fixnum (aref skip-table c)) width))))))
+      nil)))
+
 (defun are-literal-find (text pattern first last ignore-case anchored-start anchored-end poll
                          &optional (subject-start 0) (subject-end (length text)))
   "Return the half-open character offsets of a literal match, or NIL."
@@ -1031,44 +1164,63 @@ The final load stays in bounds and masks lanes already visited."
                          (pair-p (and seek-p (>= width 2)
                                       (or *are-vector-probe-pair*
                                           (and (<= width 4) (typep text 'simple-base-string)
-                                               *are-swar-probe-pair*)))))
-                    (if pair-p
-                        (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last ,fold)
-                          (declare (type fixnum pos0 pos1))
-                          (let* ((ch0 (char pattern (+ first pos0)))
-                                 (ch1 (char pattern (+ first pos1)))
-                                 (c0 (char-code (if ,fold (are-fold-c ch0) ch0)))
-                                 (c1 (char-code (if ,fold (are-fold-c ch1) ch1)))
-                                 (fold0 (and ,fold (<= 97 c0 122)))
-                                 (fold1 (and ,fold (<= 97 c1 122)))
-                                 (delta (- pos1 pos0)))
-                            (declare (type (unsigned-byte 32) c0 c1) (type fixnum delta))
-                            (loop for offset of-type fixnum from start to limit
-                                  do (when (and poll (zerop (logand offset 4095))) (funcall poll))
-                                  when (and (let ((a (char-code (char text (the fixnum (+ offset pos0)))))
-                                                  (b (char-code (char text (the fixnum (+ offset pos1))))))
-                                              (or (and (if fold0 (= (logior a 32) c0) (= a c0))
-                                                       (if fold1 (= (logior b 32) c1) (= b c1)))
-                                                  (let ((hit (are-seek-literal-pair
-                                                              text
-                                                              (the fixnum (+ (the fixnum (1+ offset)) pos0))
-                                                              (the fixnum (+ (the fixnum (1+ limit)) pos0))
-                                                              c0 c1 delta fold0 fold1 poll)))
-                                                    (unless hit (return))
-                                                    (setf offset (the fixnum (- (the fixnum hit) pos0))))))
-                                            (if poll (matches ,fold t nil) (matches ,fold nil nil)))
-                                    return (values offset (the fixnum (+ offset width))))))
-                        (loop for offset of-type fixnum from start to limit
-                              do (when (and poll (zerop (logand offset 4095))) (funcall poll))
-                              when (and (or (not (are-leading-literal-miss-p (char text offset)
-                                                                             leading nil uppercase))
-                                            (and seek-p
-                                                 (setf offset
-                                                       (or (are-seek-literal leading text (1+ offset)
-                                                                             (1+ limit) poll nil uppercase)
-                                                           (return)))))
-                                        (if poll (matches ,fold t t) (matches ,fold nil t)))
-                                return (values offset (the fixnum (+ offset width)))))))
+                                               *are-swar-probe-pair*))))
+                         (bmh-p (and seek-p
+                                     (not *are-vector-probe-pair*)
+                                     (not *are-swar-probe-pair*)
+                                     (>= width 2)
+                                     (<= width (- limit start))
+                                     (typep text 'simple-base-string)
+                                     (or (and #.+are-base-char-ascii-p+
+                                              (typep pattern 'simple-base-string))
+                                         (loop for i of-type fixnum from first below last
+                                               do (when (and poll (zerop (decf until-poll)))
+                                                    (funcall poll)
+                                                    (setf until-poll 4096))
+                                               always (< (char-code (char pattern i)) 128))))))
+                    (cond
+                      (bmh-p
+                       (let ((hit (are-bmh-find text pattern first last start limit ,fold poll)))
+                         (when hit
+                           (values (the fixnum hit) (the fixnum (+ (the fixnum hit) width))))))
+                      (pair-p
+                       (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last ,fold)
+                         (declare (type fixnum pos0 pos1))
+                         (let* ((ch0 (char pattern (+ first pos0)))
+                                (ch1 (char pattern (+ first pos1)))
+                                (c0 (char-code (if ,fold (are-fold-c ch0) ch0)))
+                                (c1 (char-code (if ,fold (are-fold-c ch1) ch1)))
+                                (fold0 (and ,fold (<= 97 c0 122)))
+                                (fold1 (and ,fold (<= 97 c1 122)))
+                                (delta (- pos1 pos0)))
+                           (declare (type (unsigned-byte 32) c0 c1) (type fixnum delta))
+                           (loop for offset of-type fixnum from start to limit
+                                 do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+                                 when (and (let ((a (char-code (char text (the fixnum (+ offset pos0)))))
+                                                 (b (char-code (char text (the fixnum (+ offset pos1))))))
+                                             (or (and (if fold0 (= (logior a 32) c0) (= a c0))
+                                                      (if fold1 (= (logior b 32) c1) (= b c1)))
+                                                 (let ((hit (are-seek-literal-pair
+                                                             text
+                                                             (the fixnum (+ (the fixnum (1+ offset)) pos0))
+                                                             (the fixnum (+ (the fixnum (1+ limit)) pos0))
+                                                             c0 c1 delta fold0 fold1 poll)))
+                                                   (unless hit (return))
+                                                   (setf offset (the fixnum (- (the fixnum hit) pos0))))))
+                                           (if poll (matches ,fold t nil) (matches ,fold nil nil)))
+                                   return (values offset (the fixnum (+ offset width)))))))
+                      (t
+                       (loop for offset of-type fixnum from start to limit
+                             do (when (and poll (zerop (logand offset 4095))) (funcall poll))
+                             when (and (or (not (are-leading-literal-miss-p (char text offset)
+                                                                            leading nil uppercase))
+                                           (and seek-p
+                                                (setf offset
+                                                      (or (are-seek-literal leading text (1+ offset)
+                                                                            (1+ limit) poll nil uppercase)
+                                                          (return)))))
+                                       (if poll (matches ,fold t t) (matches ,fold nil t)))
+                               return (values offset (the fixnum (+ offset width))))))))
                (dispatch ()
                  '(if ignore-case (scan t) (scan nil))))
       (%with-string-layout text

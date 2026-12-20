@@ -28,6 +28,14 @@ consed per subject. Foreign allocations fall outside that count. The
 UnicodeData comparison measures the effect of using caller-supplied capture
 buffers with `scan-into`.
 
+The README also includes a 36-case AVX2 re-run at commit `53563b8` (SBCL
+2.6.11.396, Rust `regex` 1.13.2, PCRE2 10.42 JIT) covering the 21 stock
+10 MiB fixtures, 5 holdouts, 4 C-source suites, and 6 row suites (using
+4,096 synthetic UnicodeData-shaped rows and 1,024 synthetic log rows).
+In that re-run, Rust was omitted on lookahead and backreference cases as
+well as the 5 multi-capture row suites (`python-def`, `rust-test-attribute`,
+`c-function-end`, `rebar-log-5-captures`, and `rebar-ucd-15-captures`).
+
 ## Large-subject throughput
 
 The sweep compared pg-are with CL-PPCRE, one-more-re-nightmare with SIMD, Rust
@@ -49,3 +57,11 @@ subjects. For these ASCII fixtures, the Lisp and Rust engines used
 one-byte subject representations and PostgreSQL's C engine used four-byte
 characters. The SBCL allocation figure measures Lisp heap allocation during
 the timed searches, so it excludes subject preparation.
+
+## Multi-Lisp microbenchmark (`v1.2.0`)
+
+The non-SBCL comparison in the README warmed each scanner once, verified
+identical match counts across all five implementations, and took the minimum
+wall time across three batches of fixed iteration counts on ASCII
+`base-string` log subjects (`needle_not_present_xyz`, `(?i)postgresql`, and
+`\merror\M|\mwarning\M|\mnotice\M`).
