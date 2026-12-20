@@ -3574,6 +3574,47 @@ The first run (`pairs.log`) passed 5/18 CPU and 12/18 RSS. Its first
 server already had a 332,724 KiB peak before measurement, well above
 202,144 KiB ready RSS. All three reports are supplemental to Suite v1.
 
+## Packed projected results with separate sort keys
+
+The final ORDER BY in three partitioned cases sorts by a column absent
+from the output. The [sorter](backend/executor/exec_sort.lisp) can keep
+one or two evaluated signed 32-bit integer keys beside a flat vector
+of projected fixnums and NULLs. Stable radix ordering preserves ties.
+Like [tuplesort.c](../backend/utils/sort/tuplesort.c), the sorter can
+return a resident run directly. It shares the window run budget and
+spill writer. A NULL or wider key or an unsupported result layout
+resumes ordinary sorting without evaluating expressions again. As with
+window runs, late fallback can temporarily retain both the packed and
+ordinary rows. Six 4,000-row wire checks matched C for ascending and
+descending external merges with NULL and out-of-range keys.
+
+On CPU 9 the same six queries and controls as the
+[window run comparison](#packed-integer-window-runs) alternated the
+sort entry point from `afccd810c5f` and the new one. Each arm ran ten
+queries with all 1,000 ordered rows checked against C. EXPLAIN ANALYZE
+confirmed that all three final sorts moved from disk to memory at
+64 kB. CPU fell in 23/24 affected pairs and allocation in 22/24.
+The last two columns use three fresh server pairs per case.
+
+| Case | Paired CPU | Allocation | Wall | Before vs C | After vs C |
+|---|---:|---:|---:|---:|---:|
+| Smallint lead | −22.80% | −2.09% | −8.55% | 3.63× | 2.52× |
+| Frame | −26.03% | −0.64% | −11.28% | 3.61× | 2.79× |
+| Mixed | −11.95% | −0.26% | −5.88% | 2.85× | 2.33× |
+
+The controls without a final sort changed +5.64% CPU for bigint lag,
+−0.02% for nullable lead and −3.06% for varchar. At 4 MB median CPU
+changed +1.03% and allocation was flat across 48 pairs. The 4,000-row
+check across lag, lead and mixed saved 2.58% median CPU in 24 pairs.
+
+At 64 kB CPU passed 12/18 at 3×, up from 3/18. Nullable lead and
+varchar still missed on median. RSS growth passed 12/18 cold and
+18/18 warm at 2×. Absolute peaks were 374,600/19,972 KiB Lisp/C cold
+and 161,376/20,128 KiB warm. The cold server compiled during startup.
+The peak difference cannot be attributed to sorting. Scripts, plans
+and raw results are in `../pg-ha-artifacts/pg-projected-sort.k9IPmK`.
+These diagnostics leave Suite v1 unchanged.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed

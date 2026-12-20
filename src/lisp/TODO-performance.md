@@ -398,8 +398,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Packed integer runs](BENCHMARKING-joins.md#packed-integer-window-runs)
   reduced CPU 12–26% across five cases and improved all 40 paired blocks.
   The final 64 kB comparison passed 3/18 CPU pairs and 18/18 RSS pairs.
-  Only bigint lag met the 3× median CPU target. The remaining cases
-  include variable-width rows and the final output sort.
+  Only bigint lag met the 3× median CPU target.
+  [Packing the final projection](BENCHMARKING-joins.md#packed-projected-results-with-separate-sort-keys)
+  kept three final sorts resident and saved 12–26% paired CPU.
+  All nine affected comparisons met 3×, with 12/18 CPU pairs and
+  18/18 RSS pairs passing overall. Nullable lead and varchar lag
+  still exceed 3× on median.
 - [x] Estimate computed scalar inequalities in P02/P06 joins. The
   [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
   check row estimates and incremental costs against C. All 40 affected
