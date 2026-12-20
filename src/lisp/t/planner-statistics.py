@@ -9,6 +9,12 @@ from pathlib import Path
 FIXTURE = runpy.run_path(str(Path(__file__).with_name("hash-join-fixed-width.py")))
 
 
+def plan_nodes(plan):
+    yield plan
+    for child in plan.get("Plans", []):
+        yield from plan_nodes(child)
+
+
 def evaluated_plan(connection, query, expected):
     plan = json.loads(connection.query("EXPLAIN (ANALYZE, FORMAT JSON) " + query)[0][0])[0]["Plan"]
     while plan["Node Type"] == "Project":
@@ -141,7 +147,13 @@ def verify_fractional_distribution(connection, engine):
         connection.query("DROP TABLE stats_float")
 
 
-def measure_analyze(server, connection, sample_kind="integer"):
+ANALYZE_ROWS = 36000
+ANALYZE_REPEATS = 15
+RANGE_ROWS = 4000
+JOIN_COPIES = 12
+
+
+def prepare_analyze(connection, sample_kind):
     key_types = {
         "integer": ("int", "int", "bigint", "int"),
         "float": ("float4", "float8", "float8", "float4"),
@@ -152,7 +164,7 @@ def measure_analyze(server, connection, sample_kind="integer"):
         ",".join(f"{column} {kind}" for column, kind in zip(("k", "skew", "distinct_key", "nullable"), key_types))
         + ")"
     )
-    for start in range(0, 36000, 500):
+    for start in range(0, ANALYZE_ROWS, 500):
         rows = ",".join(
             f"({i % 47},{0 if i % 5 else 500 + i % 97},"
             f"{2**62 + i if sample_kind == 'integer' else i / 7},{'NULL' if i % 5 else i % 179})"
@@ -160,60 +172,63 @@ def measure_analyze(server, connection, sample_kind="integer"):
         )
         connection.query("INSERT INTO measured_analyze VALUES " + rows)
 
-    def analyze_batch():
-        for _ in range(15):
+    def batch():
+        for _ in range(ANALYZE_REPEATS):
             connection.query("ANALYZE measured_analyze")
 
-    analyze_batch()
+    return batch
+
+
+def measure_batches(server, batch):
+    batch()
     for _ in range(3):
-        print(json.dumps(FIXTURE["MEMORY"]["measure"](server, analyze_batch, None)), flush=True)
+        print(json.dumps(FIXTURE["MEMORY"]["measure"](server, batch, None)), flush=True)
 
 
 def seed_measured_ranges(connection):
     connection.query("CREATE TABLE measured_range (k integer, payload integer)")
-    for start in range(0, 4000, 500):
+    for start in range(0, RANGE_ROWS, 500):
         rows = ",".join(f"({i if i % 9 else 0},{i})" for i in range(start, start + 500))
         connection.query("INSERT INTO measured_range VALUES " + rows)
     connection.query("ANALYZE measured_range")
     connection.query("CREATE INDEX measured_range_idx ON measured_range(k)")
 
 
-def measure_range_planning(server, connection):
+EXPLAIN = "EXPLAIN (FORMAT JSON) "
+RANGE_PLANS = (
+    EXPLAIN + "SELECT payload FROM measured_range WHERE k >= 1024 AND k < 1048",
+    EXPLAIN + "SELECT payload FROM measured_range WHERE k > 10 AND k > 100",
+)
+RANGE_REPEATS = 300
+JOIN_REPEATS = 600
+
+
+def prepare_range_planning(connection):
     seed_measured_ranges(connection)
-    queries = (
-        "EXPLAIN (FORMAT JSON) SELECT payload FROM measured_range WHERE k >= 1024 AND k < 1048",
-        "EXPLAIN (FORMAT JSON) SELECT payload FROM measured_range WHERE k > 10 AND k > 100",
-    )
 
     def batch():
-        for _ in range(300):
-            for query in queries:
+        for _ in range(RANGE_REPEATS):
+            for query in RANGE_PLANS:
                 if not connection.query(query):
                     raise AssertionError(query)
 
-    batch()
-    for _ in range(3):
-        print(json.dumps(FIXTURE["MEMORY"]["measure"](server, batch, None)), flush=True)
+    return batch
 
 
-def measure_join_planning(server, connection):
-    seed_typed_join(connection, "numeric", copies=12)
+def prepare_join_planning(connection):
+    seed_typed_join(connection, "numeric", copies=JOIN_COPIES)
 
     def batch():
-        for _ in range(600):
-            if not connection.query("EXPLAIN (FORMAT JSON) " + JOIN_QUERY):
+        for _ in range(JOIN_REPEATS):
+            if not connection.query(EXPLAIN + JOIN_QUERY):
                 raise AssertionError(JOIN_QUERY)
 
-    batch()
-    for _ in range(3):
-        print(json.dumps(FIXTURE["MEMORY"]["measure"](server, batch, None)), flush=True)
+    return batch
 
 
-def measure_execution(server, connection):
-    seed_measured_ranges(connection)
-    seed_typed_join(connection, "numeric")
+def execution_cases():
     narrow = [i for i in range(1024, 1048) if i % 9]
-    cases = (
+    return (
         ("narrow_range", "SELECT count(*) FROM measured_range WHERE k >= 1024 AND k < 1048",
          len(narrow), 200),
         ("range_residual",
@@ -221,20 +236,25 @@ def measure_execution(server, connection):
          sum(i % 3 == 0 for i in narrow), 200),
         ("numeric_join", JOIN_QUERY.replace("SELECT l.k", "SELECT count(*)"), 6800, 30),
     )
-    for case, query, expected, repeats in cases:
-        plan = json.loads(connection.query("EXPLAIN (FORMAT JSON) " + query)[0][0])[0]["Plan"]
-        nodes = []
-        todo = [plan]
-        while todo:
-            node = todo.pop()
-            nodes.append(node["Node Type"])
-            todo.extend(reversed(node.get("Plans", [])))
 
-        def batch():
+
+def execution_batches(connection):
+    seed_measured_ranges(connection)
+    seed_typed_join(connection, "numeric")
+    for case, query, expected, repeats in execution_cases():
+        plan = json.loads(connection.query(EXPLAIN + query)[0][0])[0]["Plan"]
+        nodes = [node["Node Type"] for node in plan_nodes(plan)]
+
+        def batch(repeats=repeats, query=query, expected=expected, case=case):
             for _ in range(repeats):
                 if connection.query(query) != [[str(expected)]]:
                     raise AssertionError(case)
 
+        yield case, repeats, nodes, batch
+
+
+def measure_execution(server, connection):
+    for case, repeats, nodes, batch in execution_batches(connection):
         batch()
         for _ in range(3):
             result = FIXTURE["MEMORY"]["measure"](server, batch, None)
@@ -256,11 +276,11 @@ def main():
     if args.analyze_memory or args.range_planning_memory or args.join_planning_memory or args.execution_memory:
         with FIXTURE["lisp_connection"]() as (server, connection):
             if args.analyze_memory:
-                measure_analyze(server, connection, args.sample_kind)
+                measure_batches(server, prepare_analyze(connection, args.sample_kind))
             elif args.range_planning_memory:
-                measure_range_planning(server, connection)
+                measure_batches(server, prepare_range_planning(connection))
             elif args.join_planning_memory:
-                measure_join_planning(server, connection)
+                measure_batches(server, prepare_join_planning(connection))
             else:
                 measure_execution(server, connection)
         return

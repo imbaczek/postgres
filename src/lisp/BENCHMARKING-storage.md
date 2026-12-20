@@ -212,6 +212,75 @@ commit, all three cases preserved the new type, row count, sums, index
 plan and point result on restart (`glrestart.log`). These targeted checks
 leave the full Suite v1 result unchanged.
 
+## P06 paired planner diagnostics
+
+Use the six P06 performance fixtures from [planner-statistics.py](t/planner-statistics.py)
+with the same batches and one warmup batch per phase. Start three
+fresh server pairs for each fixture, alternating engine order. The three
+execution phases share a server within each sample. These measurements
+supplement the frozen Suite v1 diagnostics.
+
+```sh
+taskset -c 6 python3 -B src/lisp/t/planner-reference.py \
+  --postgres-bin "$PG_C_BINDIR" > planner.jsonl
+python3 -B src/lisp/t/planner-reference.py --report planner.jsonl
+```
+
+At `c94546c0d28` all eight CPU medians and 23/24 CPU pairs passed 3×.
+At 2×, CPU passed 18/24 and ready-relative RSS growth passed 24/24.
+Absolute peaks reached 166,172 KiB Lisp and 28,616 KiB C. CPU ratios
+are computed per pair. Allocation is the median per Lisp batch.
+
+| Phase | Statements | CPU median / worst | Worst RSS growth | Allocated MB |
+|---|---:|---:|---:|---:|
+| Integer ANALYZE | 15 | 0.273× / 0.279× | 0.359× | 8.36 |
+| Float ANALYZE | 15 | 0.233× / 0.245× | 0.374× | 10.17 |
+| Numeric ANALYZE | 15 | 0.159× / 0.160× | 0.434× | 8.90 |
+| Range EXPLAIN | 600 | 1.863× / 1.897× | 0.139× | 14.97 |
+| Join EXPLAIN | 600 | 1.689× / 1.787× | 0.111× | 20.66 |
+| Narrow range | 200 | 2.736× / 3.014× | 0.124× | 4.02 |
+| Range with residual | 200 | 2.710× / 2.943× | 0.129× | 4.48 |
+| Numeric join | 30 | 1.614× / 1.694× | 0.126× | 2.59 |
+
+Only numeric ANALYZE recorded GC CPU, 3.02–3.08 ms. Both engines used
+the range index for the narrow query and scanned for the broad one.
+The larger planning join produced 979,200 rows. C chose a merge join
+and estimated 979,200. Lisp chose a hash join and estimated 996,624.
+Both used hash joins on the smaller execution fixture.
+
+### ANALYZE sample size control
+
+The default comparison uses different statistics budgets.
+[PostgreSQL](../backend/commands/analyze.c) targets 300 times the
+statistics target, normally 30,000 rows, and samples heap blocks.
+[Lisp](backend/commands/analyze.lisp) counts visible tuples across the
+heap and retains a reservoir of 300 rows. For a separate comparison
+with a 300-row target on both sides, use `--sample-control` on both
+commands above. This sets C's statistics target to 1. It also changes
+the detail retained in C's statistics. Neither page sampling nor
+histogram capacity is identical across engines.
+
+On three additional pairs per type, median CPU reached 5.428× C for
+integer, 5.239× for float and 5.655× for numeric. All nine CPU pairs
+missed 3×. RSS growth passed all nine at 2×, peaking at 0.728×.
+Absolute peaks reached 166,624 KiB Lisp and 24,416 KiB C. After
+measurement, both engines returned 28,800 matching rows for the
+high-frequency value.
+
+The final CLI verification passed 24/24 default CPU pairs at 3× and
+17/24 at 2×. All nine sample controls again missed 3× CPU, ranging
+from 5.097× to 5.855×. All 33 RSS growth pairs met 2×. Absolute
+peaks were 166,244/28,680 KiB Lisp/C for the default comparison and
+165,996/24,228 KiB for the control. The original P06 diagnostic
+commands reproduced the 118 reference records and all nine execution
+node sequences from December 20.
+
+Five instrumented Lisp batches per type placed 28.81–29.59 ms of
+36.97–39.14 ms median table statistics CPU in the visibility scan
+and reservoir selection. Building column statistics used 6.96–9.75 ms.
+Raw results, scripts and stage traces are archived locally in
+`../pg-ha-artifacts/pg-planner-reference.k7fQEw`.
+
 ## Planner statistics and costing
 
 The same harness accepts `--analyze-memory` and an optional

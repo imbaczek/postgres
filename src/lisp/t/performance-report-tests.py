@@ -11,6 +11,51 @@ SUITE = runpy.run_path(str(Path(__file__).with_name("performance-suite.py")))["m
 
 
 class Qualification(unittest.TestCase):
+    def test_planner_diagnostics(self):
+        planner = runpy.run_path(str(Path(__file__).with_name("planner-reference.py")))
+        plans = {
+            "range-planning.explain": [
+                {"Node Type": "Bitmap Heap Scan", "Actual Rows": 21,
+                 "Plans": [{"Node Type": "Bitmap Index Scan", "Index Name": "measured_range_idx"}]},
+                {"Node Type": "Seq Scan", "Actual Rows": 3466}],
+            "join-planning.explain": [{"Node Type": "Hash Join", "Plan Rows": 996624, "Actual Rows": 979200}],
+            "execution.narrow_range": ["Aggregate", "Index Scan"],
+            "execution.range_residual": ["Aggregate", "Bitmap Heap Scan", "Bitmap Index Scan"],
+            "execution.numeric_join": ["Aggregate", "Hash Join", "Seq Scan", "Seq Scan"],
+        }
+        rows = [dict(engine=engine, case=name.split(".")[0], phase=name.split(".")[1],
+                     sample=sample, workload=config, plan=json.dumps(plans.get(name, ["Filter", 28680])),
+                     cpu_ns=100, wall_ns=200, ready_rss_kib=100, peak_before_kib=110,
+                     peak_after_kib=112, peak_growth_kib=12, allocated_bytes=100, gc_cpu_ns=0)
+                for name, config in planner["configuration"]().items()
+                for sample in range(1, 4) for engine in ("c", "lisp")]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "samples.jsonl"
+
+            def report(records, sample_control=False):
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return planner["report"](path, sample_control)
+
+            self.assertEqual(len(report(rows)), 8)
+            control = [dict(row, workload=dict(row["workload"], c_statistics_target=1))
+                       for row in rows if row["case"] == "analyze"]
+            self.assertEqual(len(report(control, True)), 3)
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report([row for row in rows if row["case"] == "analyze"], True)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                report(rows[:-1])
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                report([dict(rows[0], workload=dict(rows[0]["workload"], repeats=1)), *rows[1:]])
+            for name, plan, error in [
+                ("analyze.float", ["Filter", 100], "skew"),
+                ("execution.range_residual", ["Aggregate", "Seq Scan"], "Index"),
+                ("join-planning.explain", [{"Node Type": "Hash Join", "Actual Rows": 6800}], "actual rows"),
+                ("range-planning.explain", [{"Actual Rows": 21}, {"Actual Rows": 3466}], "range plans"),
+            ]:
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                    report([dict(row, plan=json.dumps(plan)) if row["case"] + "." + row["phase"] == name
+                            else row for row in rows])
+
     def test_range_diagnostics(self):
         ranges = runpy.run_path(str(Path(__file__).with_name("range-reference.py")))
         plans = {"sequential": "Top-N Sort\n  Seq Scan on range_workload",

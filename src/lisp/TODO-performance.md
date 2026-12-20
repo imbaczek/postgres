@@ -428,6 +428,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   over resident nested-loop inputs. Unkeyed CPU medians fell from
   3.10× and 3.09× to 0.23× and 0.85× C. All six comparison cases
   passed 18/18 CPU pairs and the fixed P05.join controls passed 45/45.
+- [ ] Reduce P06 ANALYZE CPU for a 300-row sample target. The
+  [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
+  met 3× on all eight default CPU medians and 24/24 RSS pairs.
+  At C statistics target 1, all nine CPU pairs exceeded 3× while
+  all nine RSS growth pairs met 2×. Profile visibility and reservoir
+  sampling across integer, float and numeric inputs.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent
