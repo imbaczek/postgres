@@ -24,6 +24,13 @@ both metrics. At 2× all RSS growth pairs and 1,019 CPU pairs passed,
 covering 101 complete phases. All 29 diagnostics passed. Keep separate
 paired checks for workloads outside the scored groups.
 
+The [December 20 qualification](BENCHMARKING.md#december-20-2026-suite-v1-qualification)
+at `28fe5b5dd14` passed 166/167 CPU phases, 1,284/1,285 CPU pairs and
+all RSS comparisons at 3×. All CPU medians passed. At 2×, CPU passed
+120 phases and 1,110 pairs. Two P03 hooks in the previous harness missed
+new scan paths, leaving 27/29 diagnostics in the recorded run. Track
+P09 shuffled rewrite CPU, up 15.6% since December 19.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
@@ -473,13 +480,14 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The latest RAM disk check passed all 15 catalog pairs at 2×,
   with autocommit CPU reaching 1.797×.
 - [x] Meet the P07 2× CPU stretch goal across Suite v1 catalog workloads.
-  All 45 pairs passed across the [join](performance-v1-joins.csv),
-  [index and wire](performance-v1-admission.csv) and
+  All 60 pairs passed across the [join](performance-v1-joins.csv),
+  [index and wire](performance-v1-admission.csv),
+  [December 19](performance-v1-dec19.csv) and
   [current](performance-v1-current.csv) qualifications.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
 - [ ] Monitor P11 primary, ordered and shuffled holdouts in full qualifications.
-  All 868 Suite v1 pairs passed at 3× in the December 19 qualification.
+  All 868 Suite v1 pairs passed at 3× on both December 19 and 20.
   Investigate repeatable regressions across matched runs. Across three
   [paired sweeps](BENCHMARKING-storage.md#bounded-sort-and-ascii-validation),
   83 of 84 CPU comparisons passed. One nested varchar count reached

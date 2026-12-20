@@ -69,9 +69,54 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## December 20, 2026 Suite v1 qualification
+
+The [current phase table](performance-v1-current.csv) covers `28fe5b5dd14`.
+I ran the 161 jobs once on CPU 6 with the Python harness from
+`0c67efd907a` and the same C installation and SBCL launcher. Job time
+totaled 997 seconds. The manifest matched byte for byte. All 1,285
+pairs were present. **27/29 diagnostics passed in the run.** Two P03
+probes relied on executor hooks that the new scan paths bypass.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 166/167 | 1,284/1,285 | 167/167 | 1,285/1,285 | 166/167 | 1,284/1,285 |
+| 2× | 120/167 | 1,110/1,285 | 167/167 | 1,285/1,285 | 120/167 | 1,110/1,285 |
+
+All CPU medians met 3× and 135 met 2×. The only miss was short-key
+P08 hit sample 2 at 194.75 ms Lisp versus 64.11 ms C (3.038×).
+Its phase median improved from 2.606× to 2.443×. GC was unmeasured.
+RSS growth peaked at 1.306× on a text127 miss. Absolute peaks during
+interval spill reached 229.88 MiB Lisp and 109.25 MiB C.
+
+At 2× the CPU phase counts were P05 14/24, P07 5/5, P08 19/41,
+P09 1/3, P10 63/66 and P11 18/28. The shuffled int4 to int8 rewrite
+rose from 25.42 to 29.39 ms Lisp CPU while C stayed near 14.2 ms.
+Track that change separately. All 45 P05 Lisp plans, 118 P06 reference
+records and nine P06 execution node sequences matched December 19.
+P01 mixed median allocation fell from 34.99 to 6.29 MB and elapsed
+time from 234.7 to 111.5 ms. These are cross-revision observations.
+
+The old P03 range counter missed batched TIDs. The current harness
+counts consumed TIDs on both paths. The old writer probe timed out
+waiting for a row reader that scalar top-N never constructs. The
+updated probe pauses after acquiring a main-fork page of the target
+heap. Indexed reads still pause before pulling a TID under the lease.
+Separate million-row checks passed all 45 range cases and three
+writer probes. The sequential writer finished while the reader was
+paused. Both indexed writers acquired their locks after release.
+The recorded diagnostic count remains 27/29.
+
+Report tests, portal snapshots, physical replay, spill crash recovery,
+shutdown and streaming shutdown all passed.
+
+Local archive `../pg-ha-artifacts/pg-dec20-suite.Ji1Xr0` contains
+the raw jobs, failures and independent counts. Regeneration reproduced
+both the report and phase table byte for byte.
+
 ## December 19, 2026 Suite v1 qualification
 
-The [current phase table](performance-v1-current.csv) covers `0c67efd907a`.
+The [December 19 phase table](performance-v1-dec19.csv) covers `0c67efd907a`.
 One run on CPU 6 passed all 161 jobs in 1,054 seconds of job time. The
 local archive `../pg-ha-artifacts/pg-dml-suite.uQqad9` includes the frozen
 manifest, raw logs, statuses and independent counts. Regeneration reproduced

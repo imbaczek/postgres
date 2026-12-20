@@ -144,15 +144,22 @@ def run_matrix(server, connection, args, variant, table_pages):
 
 
 def install_writer_probe(server, variant, reader_ready, writer_ready, release):
-    reader = ("pg::make-visible-heap-page-reader" if variant == "sequential"
-              else "pg::range-probe-pull")
+    # Scalar top-N visits pages without constructing a row reader. Pause
+    # both sequential paths with the first table page already acquired.
+    sequential = variant == "sequential"
+    reader = "pg::buf-acquire-read-page" if sequential else "pg::range-probe-pull"
+    pull = ("(let ((page (apply reader args))) "
+            "  (when (and page (eql (second args) heap) (eq (fourth args) :main)) (pause-reader)) page)"
+            if sequential else "(progn (pause-reader) (apply reader args))")
     server.control(
         "(let* ((pg::*backend* (pg::make-backend :database \"postgres\")) "
         f"       (reader (symbol-function '{reader})) "
         "       (writer (symbol-function 'pg::call-with-btree-relation-write-lock)) "
         "       (index (pg::lookup-index \"range_workload_ix\")) "
         "       (target (and index (pg::pg-index-relfilenode index))) "
+        '       (heap (pg::pg-class-relfilenode (pg::lookup-table "range_workload"))) '
         "       (reader-armed t) (writer-armed t)) "
+        "  (declare (ignorable heap)) "
         "  (defparameter pg::*range-probe-reader* reader) "
         "  (defparameter pg::*range-probe-writer* writer) "
         "  (defparameter pg::*range-probe-wait-ms* nil) "
@@ -161,14 +168,14 @@ def install_writer_probe(server, variant, reader_ready, writer_ready, release):
         f"  (setf (symbol-function '{reader}) "
         "        (lambda (&rest args) "
         "          (declare (dynamic-extent args)) "
-        "          (when reader-armed "
+        "          (flet ((pause-reader () (when reader-armed "
         "            (setf reader-armed nil) "
         f"            (with-open-file (marker {json.dumps(str(reader_ready))} :direction :output) "
         '              (write-line "ready" marker)) '
         f"            (loop until (probe-file {json.dumps(str(release))}) "
         "                  do (pg::check-for-interrupts) (sleep 0.001)) "
-        "            (setf pg::*range-probe-release-tick* (get-internal-real-time))) "
-        "          (apply reader args)) "
+        "            (setf pg::*range-probe-release-tick* (get-internal-real-time))))) "
+        f"            {pull})) "
         "        (symbol-function 'pg::call-with-btree-relation-write-lock) "
         "        (lambda (node callback) "
         "          (if (and writer-armed target (= node target)) "
