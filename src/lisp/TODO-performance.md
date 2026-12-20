@@ -451,11 +451,17 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Improve P01 batch headroom while retaining the serial, pipeline
   and bulk controls. Five of six single-message pairs passed 3× CPU.
   CPU 11 peaked at 3.054×. All 18 recovery checks passed.
-- [ ] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
+- [x] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
   Retaining checked leaf hints reduced individual B-tree insertions from
   158 to 27. The original bulk workload passed 6/6. With varchar(127)
   payloads, int2 and int4 keys still took 3.13× and 3.22× median C CPU.
-  Keep the int8 control and the original mixed transaction checks.
+  [Leaf packing and direct probes](BENCHMARKING-diagnostics.md#p01-wide-update-leaf-packing-and-unique-probes)
+  brought int2, int4 and int8 medians to 2.76×, 2.64× and 2.62×.
+  All 12 fresh bulk and serial controls passed.
+- [ ] Reduce the cost of moving indexed keys into an empty range.
+  The same varchar(127) batches with `SET id=id+4096` still took
+  3.20×, 3.29× and 3.11× median C CPU. Preserve the unchanged-key
+  gains and check allocation on both paths.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

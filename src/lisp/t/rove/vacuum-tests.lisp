@@ -1089,6 +1089,16 @@
                          (rove:ok (insert-batch-unique-keys-free-p index 0 1 keys #*01 (list other owner)))
                          (rove:ok (not (insert-batch-unique-keys-free-p index 0 1 keys #*01 (list owner other)))))
                        (rove:ok (empty-p 11 12))
+                       (let ((candidates (list (make-htup :block 7 :offnum 1)
+                                               (make-htup :block 7 :offnum 2))))
+                         (multiple-value-bind (free leaves)
+                             (insert-batch-unique-keys-free-p index 0 1 (vector (key 11) (key 12))
+                                                              #*11 candidates)
+                           (rove:ok free)
+                           (rove:ok (equalp leaves #(1 1))))
+                         (rove:ok (equal '(t) (multiple-value-list
+                                               (insert-batch-unique-keys-free-p
+                                                index 0 1 #(nil nil) #*00 candidates)))))
                        (rove:ok (not (empty-p 9 11)))
                        (rove:ok (not (empty-p 10 11)))
                        (rove:ok (not (empty-p 12 12)))
@@ -1236,6 +1246,30 @@
                   (rove:ok (equalp reused expected))))))
           (rove:ok (null (btree-rebuild-packed-leaf page key 12 2)))
           (rove:ok (equalp page original))))))
+
+(rove:deftest packed-leaf-rebuild-respects-line-pointer-boundary
+    ;; 408 eight-byte keys leave eight free bytes. One posting saves
+    ;; twelve bytes, enough for one more singleton of the same width.
+    (let* ((entries (loop for i below 408
+                          for key = (make-array 8 :element-type '(unsigned-byte 8) :initial-element 0)
+                          do (setf (aref key 6) (ash i -8)
+                                   (aref key 7) (ldb (byte 8 0) i))
+                          collect (list key i 1)))
+           (page (btree-page-build entries nil))
+           (original (copy-seq page))
+           (key (caar entries))
+           (rebuilt (btree-rebuild-packed-leaf page key 0 2)))
+      (rove:ok (zerop (page-free-space rebuilt)))
+      (rove:ok (equalp rebuilt (btree-page-build
+                                (btree-pack-leaf-entries
+                                 (list* (first entries) (list key 0 2) (rest entries))) nil)))
+      (rove:ok (equalp original page))
+      (let ((wide (make-array 9 :element-type '(unsigned-byte 8) :initial-element 255)))
+        (setf (aref (first (second entries)) 7) 0)
+        (let* ((full (btree-page-build entries nil))
+               (before (copy-seq full)))
+          (rove:ok (null (btree-rebuild-packed-leaf full wide 408 1)))
+          (rove:ok (equalp full before))))))
 
 (rove:deftest btree-plain-leaf-slot-checks-posting-bounds
     (let* ((key (make-array 8 :element-type '(unsigned-byte 8) :initial-element 71))

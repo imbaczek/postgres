@@ -237,15 +237,20 @@ Any existing TID requires the normal scalar conflict and transaction-wait checks
 
 (defun insert-batch-unique-keys-free-p (index index-position index-count keys uniqueness-checks &optional candidates)
   "Prove that a prepared chunk needs no scalar uniqueness checks.
-The caller holds the index writer lock. Check only keys marked for uniqueness,
-first by range and then by individual probes. EQUALP compares the plain octet
-vectors accepted by batch preparation byte for byte. For UPDATE, ignore only the
-current row's own TID. A repeated key or any other physical match requires
-scalar replay in input order for visibility, waits and errors.
+The caller holds the index writer lock. Check only keys marked for uniqueness.
+INSERT first tries an empty range. UPDATE usually retains its keys, so
+probe them directly and keep the leaf hints even for a move to an empty
+range. EQUALP compares the plain octet vectors accepted by batch preparation
+byte for byte. For UPDATE, ignore only the current row's own TID.
+A repeated key or any other physical match requires scalar replay in
+input order for visibility, waits and errors.
 Individual probes return a second value of leaf hints in row order. Skipped
 or ambiguous probes leave NIL slots. The empty-range shortcut returns no
 hint vector. Hints expire on a split or release of the index writer lock."
-  (or (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks)
+  (or (if candidates
+          (loop for i from index-position below (length keys) by index-count
+                never (= 1 (sbit uniqueness-checks i)))
+          (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks))
       (let* ((rows (truncate (length keys) index-count))
              (seen (make-hash-table :test #'equalp :size rows))
              (leaves (make-array rows :initial-element nil)))

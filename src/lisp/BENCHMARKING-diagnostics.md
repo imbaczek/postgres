@@ -2,6 +2,56 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 wide UPDATE leaf packing and unique probes
+
+On `3288e99200b`, updating 512 of 2,048 rows with int4 keys and
+varchar(127) payloads took 4.67 ms median CPU on CPU 6. Twenty packed
+leaf rebuilds consumed 1.07 ms. Empty-range checks across 44 batches
+consumed another 0.24 ms before the individual uniqueness probes.
+
+Like PostgreSQL's [_bt_dedup_pass](../backend/access/nbtree/nbtdedup.c),
+[leaf rebuilds](backend/access/btree/btree.lisp) group equal keys into
+postings on a fresh page. The writer now uses the page compactor's
+item copier, reserving room for both the aligned tuple and its line
+pointer. It sets the two header boundaries once after packing the page.
+[UPDATE](backend/executor/exec_insert.lisp) probes unique keys directly
+because the old versions commonly occupy the range. Each probe ignores
+only its own old TID and can return a destination leaf even for absent
+keys. INSERT retains its empty-range shortcut.
+
+Compare eight alternating pairs after one warmup, with fresh tables,
+all rows checked and GC included. CPU 8 runs the same varchar(127)
+holdouts with C between arms. CPU 6 runs the original bulk UPDATE and
+four-session mixed controls. Percent changes are medians of paired
+ratios. Suite v1 is unchanged.
+
+| Case | CPU wins | CPU | Elapsed | Allocation | Median CPU vs C, before → after |
+|---|---:|---:|---:|---:|---:|
+| int2 | 7/8 | −9.35% | −10.00% | −13.77% | 3.24× → 2.76× |
+| int4 | 8/8 | −10.32% | −12.24% | −13.83% | 3.18× → 2.64× |
+| int8 | 7/8 | −11.98% | −11.11% | −15.73% | 2.91× → 2.62× |
+| Bulk UPDATE | 6/8 | −5.79% | −7.22% | −10.41% | |
+| Concurrent mixed | 6/8 | −8.73% | −5.06% | +2.10% | |
+
+Wide CPU passes at 3× rose from 13 to 20 of 24. Excluding pairs with
+GC, 18/20 were faster. The concurrent mixed effect varied across runs,
+with CPU flat in the initial trial.
+
+To check the cost of bypassing the shortcut, move the same 512 keys
+to an empty range with `SET id=id+4096`. CPU fell 5–10% across widths
+and 18/24 pairs improved, but allocation rose 3–4%. Median ratios
+remain high at 3.20×, 3.29× and 3.11× respectively. Keep these
+separate from updates to the payload.
+
+Fresh bulk and serial controls passed 12/12 on CPUs 6 and 11. The
+three message modes passed 8/9 on CPU 6 with one pipeline sample at
+3.15× and a 2.70× median. All nine recovery checks passed. All 21
+RSS growth pairs passed 2×. Maximum peak / growth in KiB was
+160,984 / 668 for Lisp and 19,672 / 5,180 for C.
+Strict compilation, 2,534 Rove tests, 1,177 legacy checks, portal
+snapshots, concurrent updates and command completion passed. See
+`../pg-ha-artifacts/pg-update-wide.ZYiYhh`.
+
 ## P04 private expression builds and VALUES allocation
 
 The five repeated lookup misses on `419d4034437` all charged GC to
