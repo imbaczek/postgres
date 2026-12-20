@@ -712,6 +712,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Direct projection cut allocation in all 54 affected pairs. All 12
   fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the
   skewed and small partition controls still exceeded 3× in both runs.
+  [Sharing resident sort rows](BENCHMARKING-joins.md#reusing-resident-rows-for-window-lookups)
+  brought all 12 paired 4 MiB medians under 3×. Fresh comparisons
+  passed 11/12 medians and 32/36 pairs. GC moved to skewed partitions
+  on all three servers, with total GC CPU unchanged at about 7.2 ms.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.

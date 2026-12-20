@@ -843,9 +843,53 @@
                                       (close-query-replay-store store)))
                                (close-sql-iterator source)))))
 
+(cl-spec:defproperty resident-relative-partition-slide
+    ((size (range integer 2 19)) (distance (range integer 1 4)))
+  (:about make-window-frame-output)
+  (:trials (:normal 16))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-work-memory-bytes* 4194304)
+         (lengths (list size 1 (1+ size)))
+         (rows (loop for count in lengths for group from 0
+                     append (loop for i below count collect (vector group i "payload"))))
+         (input (make-sql-iterator (lambda () (when rows (values (pop rows) t)))))
+         (functions `((:kind :lead :slot 3 :type :int4
+                       :input ((:col 2 :type :int4) (:const ,distance :type :int4)))))
+         (stage (list :partition '((:col 1 :type :int4)) :order '(((:col 2 :type :int4)))
+                      :functions functions :width 4))
+         (cursor (cons nil 0))
+         (source (make-window-stage-source input stage nil cursor))
+         (next (make-window-partition-store-reader source 1 :indexed-p t :lazy-p t :sorted-index cursor)))
+    (with-query-temp-files ()
+                           (unwind-protect
+                                (multiple-value-bind (store key slide) (funcall next)
+                                  (declare (ignore key))
+                                  (unwind-protect
+                                       (multiple-value-bind (output bookmark advance)
+                                           (make-window-frame-output store slide functions nil nil nil)
+                                         (declare (ignore bookmark))
+                                         (let ((project (funcall (make-window-row-value-binder store nil nil nil)
+                                                                 (first functions) nil 0)))
+                                           (and advance (simple-vector-p (query-replay-store-memory-rows store))
+                                                (loop for count in lengths for group from 0
+                                                      always (and (or (zerop group) (funcall advance))
+                                                                  (= count (query-row-spool-count (query-replay-store-spool store)))
+                                                                  (loop for i below count
+                                                                        for item = (sql-iterator-next output)
+                                                                        for target = (+ i distance)
+                                                                        do (funcall project item nil nil i nil)
+                                                                        always (equalp (cdr item)
+                                                                                       (vector group i "payload" (if (< target count) target +null+))))
+                                                                  (not (nth-value 1 (sql-iterator-next output)))))
+                                                (not (funcall advance)))))
+                                    (close-query-replay-store store)))
+                             (close-sql-iterator source)))))
+
 (rove:deftest sorted-window-partition-slices-check
     (unit-check-property 'sorted-window-partition-slices)
-  (unit-check-property 'resident-window-partition-ownership))
+  (unit-check-property 'resident-window-partition-ownership)
+  (unit-check-property 'resident-relative-partition-slide))
 
 (cl-spec:defproperty mixed-window-prefix-replay
     ((peers (range integer 2 5)) (back (range integer 1 4)))

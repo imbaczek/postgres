@@ -2,6 +2,62 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Reusing resident rows for window lookups
+
+The [window executor](backend/executor/exec_cursor_window.lisp) used
+the [ordinary sort's rows](#reusing-ordinary-resident-sorts-for-window-frames)
+for aggregates but built a second replay store for value functions.
+As in [spool_tuples](../backend/executor/nodeWindowAgg.c), multiple
+readers need stable partition rows. When a full sort already owns those
+rows, transfer the row and presence references into a vector and let
+each reader detach mutable values. Partition metadata briefly overlaps
+the sort list. Release the exhausted vector before taking the next one.
+
+Stateless relative lookups can reuse the readers, rewinding output
+and seeking each nonlocal lookup explicitly. IGNORE NULLS and frame
+state still require new readers per partition. Streaming sources keep
+their lookahead. Tracing the 4 MiB small and skewed cases showed 1,000
+replay appends and 334 and 101 producer stores respectively. Each now
+uses one sealed view with no appends. The mixed partition case uses
+ten views. At 64 KiB all seven traced cases retained their prior counts.
+
+Use the [same 12 queries](#terminal-lead-and-lag). Alternate four
+functions from `c77f486176a` with the candidate on one Lisp server,
+with C between arms. Six pairs per case each measure eight executions.
+Changes are paired medians with GC. The two fixed backward controls
+retain their bounded histories.
+
+| work_mem, CPU | Cases | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB, 14 | Ten buffered | 57/60 | −27.04% | −8.46% | −12.90% | 36 → 59 | 0 → 11 |
+| 4 MiB, 14 | All 12 | 65/72 | −25.89% | −7.55% | −10.67% | 48 → 71 | 7 → 19 |
+| 64 KiB, 10 | All 12 | 31/72 | +1.61% | +0.93% | 0.00% | 71 → 69 | 10 → 14 |
+
+At 4 MiB all 60 buffered comparisons allocated less. Small partitions
+saved 59.92% and skewed partitions saved 33.91%. CPU medians within
+3× rose from eight to 12. Nullable LEAD went from 3.012× to 2.264×,
+skewed partitions from 3.703× to 2.536× and small partitions from
+4.105× to 2.568×. At 64 KiB all 12 medians passed both times. All
+three candidate misses recorded GC.
+
+Fresh servers on CPU 8 used three pairs per case. Every RSS growth
+pair met 2×. Peak and maximum growth below are in KiB.
+
+| Run | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| 4 MiB parent | 8/12 | 24/36 | 4/36 | 161,828 / 1,560 | 20,376 / 5,856 |
+| 4 MiB candidate | 11/12 | 32/36 | 11/36 | 161,664 / 1,392 | 20,224 / 5,832 |
+| 64 KiB candidate | 12/12 | 34/36 | 11/36 | 161,880 / 1,644 | 20,372 / 5,860 |
+
+At 4 MiB mean allocation per measured sequence fell from 10.06 to
+8.16 MB. GC shifted from wide to skewed partitions on all three
+servers. Total GC CPU stayed near 7.2 ms across the three sequences.
+The skewed median reached 7.908× C. Mixed partitions missed once
+without GC. Another 132 result comparisons matched C with terminal
+projection enabled, disabled and enabled again. See archive
+`pg-resident-relative.zBPATo` for the supplemental data and scripts.
+Suite v1 is unchanged.
+
 ## Terminal LEAD and LAG
 
 The [window iterator](backend/executor/exec_cursor_window.lisp) can

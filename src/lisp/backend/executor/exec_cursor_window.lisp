@@ -43,9 +43,8 @@ On packed integer runs, keys and lookup rows expire on this reader's
 next pull. Only output rows may escape or be modified."
   (let* ((spool (query-replay-store-spool store))
          (sealed-p (query-row-spool-sealed-p spool))
-         (rows (query-replay-store-memory-rows store))
          (index 0))
-    (unless (and sealed-p rows (zerop (query-replay-store-first-index store)) (replay-presence-pair-p store))
+    (unless (and sealed-p (query-replay-store-memory-rows store) (zerop (query-replay-store-first-index store)) (replay-presence-pair-p store))
       (return-from make-window-partition-reader
         (make-query-replay-reader store :bookmark-p bookmark-p
                                         :copy-resident-row (if (eq mode :output) #'window-output-item #'window-lookup-item)
@@ -59,13 +58,15 @@ next pull. Only output rows may escape or be modified."
              (lambda ()
                (when (query-replay-store-closed-p store)
                  (error "Cannot read a closed query replay store"))
-               (when (< index (length rows))
-                 (let* ((entry (aref rows index))
-                        (item (car entry)))
-                   (incf index)
-                   (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry))))
-                          (:lookup (values (window-lookup-item item) t nil nil (cdr entry)))
-                          (:keys (values item t)))))))))
+               ;; A slide can replace the vector between pulls.
+               (let ((rows (query-replay-store-memory-rows store)))
+                 (when (< index (length rows))
+                   (let* ((entry (aref rows index))
+                          (item (car entry)))
+                     (incf index)
+                     (ecase mode (:output (values (window-output-item item) t nil nil (copy-query-sort-value (cdr entry))))
+                            (:lookup (values (window-lookup-item item) t nil nil (cdr entry)))
+                            (:keys (values item t))))))))))
       (push reader (query-replay-store-readers store))
       (values reader
               (when bookmark-p
@@ -307,25 +308,38 @@ are contiguous even when the remaining order key is descending."
         (values next (if trailing (vector a b) (vector a)))))))
 
 (defun adopt-window-sort-items (source cursor key-count)
-  "Transfer one ordinary resident sort partition to the window readers.
-Close the sequential reader before consuming its list. Replace the sort
-envelopes with one vector of references to rows and presence. The readers
-already detach mutable lookup values and give output its own writable row."
+  "Expose an ordinary resident sort as a sequence of sealed partitions.
+The sequential reader relinquishes its list before the first transfer.
+Readers detach mutable values. As with a packed run, only stateless
+relative lookups can slide the store and reuse its readers."
   (close-sql-iterator source)
-  (let* ((items (car cursor))
-         (key (subseq (car (query-sort-item-row (first items))) 0 key-count))
-         (count (1+ (loop for item in (rest items)
-                          while (or (zerop key-count)
-                                    (window-key-prefix-equal-p key (car (query-sort-item-row item)) key-count))
-                          do (check-for-interrupts)
-                          count t)))
-         (entries (make-array count)))
-    (dotimes (i count)
-      (check-for-interrupts)
-      (let ((item (pop (car cursor))))
-        (setf (svref entries i)
-              (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
-    (values (make-indexed-replay-view count entries) key)))
+  (flet ((take-partition ()
+           (let* ((items (car cursor))
+                  (key (subseq (car (query-sort-item-row (first items))) 0 key-count))
+                  (count (1+ (loop for item in (rest items)
+                                   while (or (zerop key-count)
+                                             (window-key-prefix-equal-p key (car (query-sort-item-row item)) key-count))
+                                   do (check-for-interrupts)
+                                   count t)))
+                  (entries (make-array count)))
+             (dotimes (i count)
+               (check-for-interrupts)
+               (let ((item (pop (car cursor))))
+                 (setf (svref entries i)
+                       (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
+             (values entries key))))
+    (multiple-value-bind (entries key) (take-partition)
+      (let ((store (make-indexed-replay-view (length entries) entries)))
+        (values store key
+                (when (car cursor)
+                  (lambda ()
+                    (when (car cursor)
+                      ;; No reader can return to the exhausted partition.
+                      (setf (query-replay-store-memory-rows store) nil)
+                      (let ((next (take-partition)))
+                        (setf (query-replay-store-memory-rows store) next
+                              (query-row-spool-count (query-replay-store-spool store)) (length next))
+                        t)))))))))
 
 (defun adopt-window-sort-index (source cursor key-count)
   "Hand each partition a sealed slice with local, zero-based bookmarks.
@@ -678,7 +692,7 @@ Only move the read ahead of lookups that cannot fail or have effects."
   "Relative lookups ignore the frame. Skip the peer scan when the sort
 has already materialized all rows. Streaming sources retain lookahead
 and its error timing."
-  (or (not (query-replay-store-fetch-entry store))
+  (or (not (query-replay-store-eof-p store))
       (some (lambda (function) (not (member (getf function :kind) '(:lead :lag)))) functions)))
 
 (defun make-window-frame-output (store advance functions offset-p moving-head-p terminal-project)
@@ -951,8 +965,7 @@ depend on the previous partition and require fresh readers."
          :resident-index-consumer (when sorted-index
                                     (lambda (index) (setf (car sorted-index) index)))
          :resident-items-consumer (or resident-items-consumer
-                                      (when (and sorted-index
-                                                 (not (some #'window-row-value-function-p (getf stage :functions))))
+                                      (when sorted-index
                                         (lambda (items) (setf (car sorted-index) items))))
          :window-p (null resident-items-consumer))
         decorated)))
