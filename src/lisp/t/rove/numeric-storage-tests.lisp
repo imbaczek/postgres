@@ -12,6 +12,19 @@
          (= (* (signum scaled) (floor (+ (abs scaled) 1/2)))
             (sql-numeric-scaled-quotient a divisor shift t)))))
 
+(rove:deftest integer-absolute-value-and-filter-boundaries
+    (loop for type in '(:int2 :int4 :int8)
+          for bits in '(16 32 64)
+          for minimum = (- (ash 1 (1- bits)))
+          for maximum = (lognot minimum)
+          do (rove:ok (equal "22003" (handler-case (sql-integer-abs minimum type)
+                                       (pg-error (condition) (pg-error-sqlstate condition)))))
+             (let ((magnitude (sql-integer-abs (1+ minimum) type)))
+               (rove:ok (= maximum magnitude))
+               (rove:ok (funcall (signed-integer-filter-operator "=" nil) maximum magnitude))
+               (rove:ok (not (funcall (signed-integer-filter-operator "<>" t) maximum magnitude)))
+               (rove:ok (funcall (signed-integer-filter-operator "<>" nil) minimum magnitude)))))
+
 (rove:deftest numeric-quotient-rounding-and-weight-limits
     (unit-check-property 'numeric-scaled-quotient-matches-rational)
   ;; Division at each chunk boundary, including exact halves, either

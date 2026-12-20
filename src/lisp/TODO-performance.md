@@ -325,6 +325,9 @@ The timed scan still came close to the limit at 2.998× worst.
   RSS growth pairs passed 2×. One partial INSERT missed once at
   3.20× with a 1.74× median.
   Keep benchmark compilation caches separate from concurrent test builds.
+  [Integer expression scans](BENCHMARKING-diagnostics.md#p04-integer-expression-scans)
+  cut paired ABS CPU by 16.3% across three widths. Sequential lookup
+  medians now span 1.84–2.42×. All 38 P04 CPU medians passed 3×.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
 

@@ -360,10 +360,8 @@ and the selected CASE or COALESCE branch retain origin. Other computations clear
   (sql-byte-bit-operation value index :bit t t bit))
 
 (defun sql-integer-abs (input type)
-  (let ((value (abs input)))
-    (when (and (eq type :int8) (> value +int8-max+))
-      (ereport "22003" "bigint out of range"))
-    (sql-cast-value value type type -1)))
+  "ABS already produces an integer. Only the result width needs checking."
+  (pg.sql-runtime:check-sql-integer-width (abs input) type))
 
 (defun sql-integer-bitwise (op l r type)
   "Evaluate bitwise operators on already coerced, non-NULL integer operands.

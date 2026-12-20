@@ -4366,8 +4366,9 @@ Check the first byte before loading words, which skip shared UUID prefixes."
     (make-text-span-comparison (make-octet-span-comparison (string->bytes constant) accept t))))
 
 (defun signed-integer-filter-operator (operator reversed-p)
-  (cond ((string= operator "=") #'=)
-        ((string= operator "<>") #'/=)
+  ;; All three SQL widths use Lisp integers. EQL also compares bignums by value.
+  (cond ((string= operator "=") #'eql)
+        ((string= operator "<>") (lambda (a b) (not (eql a b))))
         ((string= operator "<") (if reversed-p #'> #'<))
         ((string= operator ">") (if reversed-p #'< #'>))
         ((string= operator "<=") (if reversed-p #'>= #'<=))

@@ -2,6 +2,38 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P04 integer expression scans
+
+At `67a725ed4e9`, the 1% sequential lookup spent 48 of 840 profile
+samples in SQL-CAST-VALUE alone. Integer ABS now checks the result
+width directly, as in PostgreSQL's int.c and int8.c. Integer filters
+use EQL for equality and its complement for inequality, including
+bigints outside the fixnum range.
+
+Local archive `pg-expr-scan.M3k6Mc` alternated the parent and new
+functions on one server for ten pairs of 20 queries per shape over
+10,000 rows. Median paired CPU fell 16.3% for ABS and 7.5% for plain
+equality across int2, int4 and int8, and 5.9% for int8not. Across
+all seven shapes, CPU fell 11.0% (62/70 wins), elapsed time fell 9.3%
+and median allocation change rounded to zero. All seven CPU medians
+passed 3×. Pairs passing 2× rose from 13 to 30. Pairs passing 3× fell
+from 70 to 68. Both misses included GC (4.62 and 3.81 ms), retained
+in the totals. GC CPU rose from 7.31 to 11.95 ms overall.
+
+The alternating run shared one Lisp high-water mark across both arms
+and all fixtures (298940 KiB absolute, 36020 KiB growth). C peaked at
+28756 KiB absolute and 14432 KiB growth. Each arm passed 3× RSS growth
+in only 30/70 pairs. This run cannot isolate memory effects by arm.
+
+In the separate 38-case P04 run, sequential lookup CPU medians at
+1/10/90/100% moved from 2.80/2.82/2.33/2.29× in the previous
+qualification to 2.22/2.42/1.84/1.91×. All 38 medians and 113/114
+pairs passed 3×, with 73 pairs at 2×. One 1% partial INSERT took
+3.52× (2.19× median, no measured GC). All nine P02 scan and P03
+composite range control pairs passed 3×. All 123 RSS growth pairs
+passed 2×. Maximum absolute peaks in KiB were 172084 Lisp and 31476 C
+for P04, 163224 Lisp and 30000 C for controls. Suite v1 is unchanged.
+
 ## P03 exact ordered scan templates
 
 At `bda59557416`, a repeated ordered probe at 100 basis points and LIMIT
