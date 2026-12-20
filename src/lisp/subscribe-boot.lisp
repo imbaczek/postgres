@@ -6,6 +6,10 @@
 (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
   (pushnew here asdf:*central-registry* :test #'equal))
 
+;; Bound temporary allocations during ASDF loading and streaming, as in boot.lisp.
+(setf (sb-ext:bytes-consed-between-gcs)
+      (min (sb-ext:bytes-consed-between-gcs) (* 32 1024 1024)))
+
 (asdf:load-system "pg")
 
 (handler-case

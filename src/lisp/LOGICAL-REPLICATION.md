@@ -336,6 +336,15 @@ and a 300-row blocked apply with eight supported `varchar(126)` payloads per
 row. It also records RSS for both worker states and exercises repeated
 connection attempts.
 
+The subscriber applies the server's 32 MiB GC interval ceiling before
+loading the system, preserving lower settings. In the backpressure test
+the fast and blocked workers peaked at 179,892 and 158,452 KiB under the
+unchanged 262,144 KiB limit. These are absolute worker measurements.
+The over-cap slot reports `unreserved` while its WAL is still available,
+then `lost` after checkpoint, following
+[GetWALAvailability](../backend/access/transam/xlog.c).
+Logs are in `../pg-ha-artifacts/pg-subscriber-boot.NGXVT5`.
+
 The schema contract is deliberately strict for this implemented catalog
 subset: table, standalone-index, and sequence definitions must match exactly;
 sequence values are excluded. A drifted subscriber rejects the DDL event before

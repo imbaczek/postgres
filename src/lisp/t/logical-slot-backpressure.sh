@@ -406,8 +406,9 @@ if [ "$slow_target_marker" = "$slow_confirmed_lsn" ] \
 fi
 fast_status_before=$(slot_status fast_slot)
 slow_status_before=$(slot_status slow_slot)
-if [ "$fast_status_before" != reserved ] || [ "$slow_status_before" != reserved ]; then
-    echo "logical-slot-backpressure: a slot was lost before checkpoint" >&2
+# As in GetWALAvailability, the slow slot's WAL is eligible for removal but still present.
+if [ "$fast_status_before" != reserved ] || [ "$slow_status_before" != unreserved ]; then
+    echo "logical-slot-backpressure: expected reserved/unreserved before checkpoint, got $fast_status_before/$slow_status_before" >&2
     exit 1
 fi
 
