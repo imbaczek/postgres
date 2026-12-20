@@ -497,6 +497,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Repeat pipeline reached 2.93× on CPU 8. Batch and serial remained at
   3.81× and 3.33×. The original single-pass recovery run passed 16/18,
   with two batch misses on CPU 6.
+  [Point reads after updates](BENCHMARKING-diagnostics.md#p01-point-reads-after-updates)
+  then saved 8.73% CPU and 17.16% allocation on repeats. All three
+  repeat medians met 3× on CPU 8. Serial still missed 5/30 pairs.
+  One-pass batch missed once per core. The 19 P08 control jobs had
+  five missed pipeline medians including three absent-key cases.
+  Check pipeline CPU for present and absent keys together.
   The [durable control check](BENCHMARKING-diagnostics.md#p01-batch-cpu-and-the-durable-control-boundary)
   passed 5/6 batch pairs at 3× with higher absolute CPU on both engines.
   All three wire modes recovered a complete WAL tail after a crash

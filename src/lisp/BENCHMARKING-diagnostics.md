@@ -2,6 +2,61 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 point reads after updates
+
+At `e774965fd4b`, a second physical index entry made an immediate
+unique-key read restart through a portal. Across the six passes of the
+[repeated UPDATE comparison](#p01-repeated-indexed-updates), inclusive
+SELECT CPU rose from 7.02 ms on the first pass to 11.18 ms on repeats.
+Index insertion took 0.99 ms on repeats and WAL commit took 16.89 ms.
+These medians include timer overhead and two instrumentation SELECTs.
+Sharing the transaction status cache across SELECT and UPDATE saved
+lookups but changed CPU by +0.28% in 90 repeat pairs. Discarded.
+
+The [point probe](backend/executor/exec_cursor.lisp) now checks the
+heap visibility of each match under the same snapshot, as in
+[IndexNext](../backend/executor/nodeIndexscan.c). Only a second physical
+entry enters the version walk. The first visible row stays private until
+EOF. A second visible row hands off to streaming before sending either
+row. Long chains still require visiting every entry. [Portal tests](t/portal-snapshot.py)
+cover multiple Bind snapshots across deletion and reinsertion, text and
+binary results, and forced fallback with one RowDescription.
+
+On CPU 8, alternate the parent and candidate around C with the same
+six passes and six triples per mode. A separate trace counted immediate
+completion on 573/2,877 admitted repeat probes before and 2,878/2,878
+after. Each arm checked all responses and every final row.
+
+| Passes 2–6 | Pairs | CPU before / after | Paired CPU | Allocation | CPU ≤3× |
+|---|---:|---:|---:|---:|---:|
+| Batch | 30 | 2.727× / 2.318× | −15.00% | −17.37% | 23 → 30 |
+| Pipeline | 30 | 2.606× / 2.510× | −9.05% | −16.33% | 25 → 27 |
+| Serial | 30 | 2.148× / 2.146× | −3.62% | −17.19% | 28 → 25 |
+
+Across 90 repeat pairs, median CPU fell 8.73%, elapsed 5.73% and
+allocation 17.16%. Including first passes, CPU passes rose from 92
+to 97/108 at 3× and 15 to 20/108 at 2×. First passes alone cost
+2.42% more CPU. A separate 36-pair first-pass check changed CPU
+−0.17% with 35/36 passing at 3× and one at 2× on both versions.
+
+All 19 P08 point jobs ran separately across four CPUs alongside other
+checks. CPU passed 100/114 pairs and 33/38 medians at 3×, 69 pairs
+and 23 medians at 2×. All 14 CPU misses at 3× were at pipeline depth
+32. The five missed medians were int4 absent, text and varchar(127) present and
+absent. Worst median was 4.07×. All RSS growth ratios met 2×.
+Maximum peak / growth in KiB was 205652 / 45264 Lisp and 50660 / 36284 C.
+On one server, 40 alternating prepared hit pairs across five types and
+both depths changed CPU −2.06% with flat allocation. The pipeline
+varchar subset cost 6.46% more CPU with two wins in four pairs.
+
+On CPUs 6 and 11 the one-pass recovery driver passed 16/18 at 3× CPU
+with one batch miss per core. All 12 serial and bulk UPDATE controls
+met 3×. All 30 pairs met 2× RSS growth. Maximum peak / growth in KiB
+was 160692 / 464 Lisp and 19696 / 5180 C. All 30 crash probes passed.
+Local archive `pg-xid-visibility.QLNH5w` holds the raw observations,
+including the discarded cache experiment and an earlier probe that
+also changed singleton handling. Suite v1 is unchanged.
+
 ## P01 repeated indexed updates
 
 The [mixed workload](t/mixed-reference.py) normally visits each of its

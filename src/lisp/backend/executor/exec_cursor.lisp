@@ -4711,10 +4711,23 @@ The caller must check the actual value against the indexed width."
                       (index-rescan-layout-reader layout) :only-slot slot)))
             (vector (svref row slot))))))))
 
+(defun read-terminal-index-versions (table layout slot cursor tid first-block first-offset)
+  "TID already holds the second physical match. Keep the first visible
+result private until the cursor ends. Two visible rows require streaming
+before the probe has sent any DataRow."
+  (let ((result (read-terminal-index-tid table layout slot first-block first-offset)))
+    (loop
+      (check-for-interrupts)
+      (let ((row (read-terminal-index-tid table layout slot (car tid) (cdr tid))))
+        (when row
+          (when result (return nil))
+          (setf result row)))
+      (unless (btree-cursor-next-tid cursor tid)
+        (return (values result t))))))
+
 (defun probe-terminal-index-row (table index layout slot value)
   "Use the normal leased index cursor without building a portal iterator.
-Only a singleton TID can finish here. Leave ambiguous versions to the
-streaming scan so it retains responsibility for multi-row visibility."
+Check multiple versions only after the second physical match."
   (let* ((node (pg-index-relfilenode index))
          (lease (borrow-select-index-lease node))
          (key (and lease (funcall (index-rescan-layout-key-reader layout) value))))
@@ -4725,8 +4738,9 @@ streaming scan so it retains responsibility for multi-row visibility."
         (unless (btree-cursor-next-tid cursor tid)
           (return-from probe-terminal-index-row (values nil t)))
         (let ((block (car tid)) (offnum (cdr tid)))
-          (unless (btree-cursor-next-tid cursor tid)
-            (values (read-terminal-index-tid table layout slot block offnum) t)))))))
+          (if (btree-cursor-next-tid cursor tid)
+              (read-terminal-index-versions table layout slot cursor tid block offnum)
+              (values (read-terminal-index-tid table layout slot block offnum) t)))))))
 
 (defun bind-terminal-index-rescan (plan relations)
   "Bind invariant key and projection metadata for a prepared point lookup.

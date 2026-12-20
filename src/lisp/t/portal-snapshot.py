@@ -605,7 +605,7 @@ def check_unique_updates(server, reader, writer):
 
 
 def check_literal_versions(server, reader, writer, query):
-    """A second physical TID must resume with the same snapshot and one description."""
+    """Resolve both snapshots in the literal probe with one description each."""
     def lookup(expected, status):
         reader.send(b"Q", (query + "'1'").encode() + b"\0")
         kind, description = reader.receive()
@@ -622,11 +622,21 @@ def check_literal_versions(server, reader, writer, query):
     writer.query("UPDATE literal_probe SET v = 90 WHERE k = 1")
     server.control("(setf *probe-handled* nil *probe-owned* nil)")
     assert lookup("12", b"T") == description
+    # Simulate an ambiguous probe without changing the streaming scan.
+    # Neither tentative row may escape ahead of the old snapshot's result.
+    server.control("""
+        (defparameter *saved-terminal-read* #'read-terminal-index-tid)
+        (setf (symbol-function 'read-terminal-index-tid)
+              (lambda (&rest args) (declare (ignore args)) (vector -1)))""")
+    try:
+        assert lookup("12", b"T") == description
+    finally:
+        server.control("(setf (symbol-function 'read-terminal-index-tid) *saved-terminal-read*)")
     reader.query("COMMIT")
     assert lookup("90", b"I") == description
     server.control("""
-        (assert (equal *probe-handled* '(nil nil)))
-        (assert (equal *probe-owned* '(nil nil)))""")
+        (assert (equal *probe-handled* '(t nil t)))
+        (assert (equal *probe-owned* '(nil nil nil)))""")
     assert snapshot_count(server) == before
 
 
@@ -957,12 +967,21 @@ def check_parameter_plan(server, reader, writer):
         assert reader.execute("binary_hit", raw=True) == (
             [struct.pack("!Hii", 1, 4, 14)], ["SELECT 1"], b"T", [])
         check_scope("binary_hit", True)
-        # A second physical version requires the streaming visibility walk.
+        # A deleted predecessor must not force a streaming scan. Keep the
+        # Bind snapshots across a later replacement and a second deletion.
         writer.query("INSERT INTO probe_rows VALUES (3, 300)")
         bind("reinserted", 3)
+        writer.query("UPDATE probe_rows SET v=301 WHERE k=3")
+        bind("replaced", 3, (1,))
+        writer.query("DELETE FROM probe_rows WHERE k=3")
+        bind("gone", 3)
+        assert reader.execute("gone") == ([], ["SELECT 0"], b"T", [])
+        assert reader.execute("replaced", raw=True) == (
+            [struct.pack("!Hii", 1, 4, 301)], ["SELECT 1"], b"T", [])
         assert reader.execute("reinserted") == ([["300"]], ["SELECT 1"], b"T", [])
-        check_scope("reinserted", False)
-        server.control("(assert (equal *probe-outcomes* '(:fallback :hit :miss :hit :miss)))")
+        for portal in ("gone", "replaced", "reinserted"):
+            check_scope(portal, True)
+        server.control("(assert (equal *probe-outcomes* '(:hit :hit :miss :hit :miss :hit :miss)))")
     finally:
         server.control("(setf (symbol-function 'probe-terminal-index-row) *probe-saved*)")
     writer.query("UPDATE probe_rows SET v = v + 100 WHERE k IN (1, 2)")

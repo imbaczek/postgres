@@ -1447,7 +1447,7 @@ On completion or error, close the iterators while those leases are still held."
 
 (defun try-simple-index-result (stream ast cache)
   "Use the active statement snapshot for a cached, unsuspendable literal lookup.
-No iterator or spill state can escape this call. If multiple physical versions
+No iterator or spill state can escape this call. If multiple visible rows
 require a streaming scan, hand the admitted plan and key to a transient portal
 without repeating admission or sending a second description."
   (let* ((admitted (cdr cache))
