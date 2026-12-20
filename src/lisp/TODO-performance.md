@@ -708,6 +708,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   reduced measured allocation from 18.65 to 15.45 MB per sequence.
   GC moved to SUM/COUNT at 3.094× median. The separate 64 KiB nullable
   LEAD control missed twice without GC at 3.495× median.
+- [ ] Follow up on [resident LEAD and LAG](BENCHMARKING-joins.md#terminal-lead-and-lag).
+  Direct projection cut allocation in all 54 affected pairs. All 12
+  fresh 64 KiB CPU medians met 3×. At 4 MiB nullable LEAD and the
+  skewed and small partition controls still exceeded 3× in both runs.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.

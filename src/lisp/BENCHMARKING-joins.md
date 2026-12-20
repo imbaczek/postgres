@@ -2,6 +2,55 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Terminal LEAD and LAG
+
+The [window iterator](backend/executor/exec_cursor_window.lisp) can
+project bare LEAD and LAG results directly to the synchronous wire
+receiver. Like [WinGetFuncArgInPartition](../backend/executor/nodeWindowAgg.c),
+it keeps current-row and target-row access separate. The output reader
+now borrows scalar rows and detaches mutable values. A reusable vector
+holds one result per function, including when a target repeats. Fixed
+backward calls retain bounded history. Origin capture, instrumentation,
+RANGE offsets and additional sorts keep their previous paths.
+
+Use the 12 existing [low-memory cases](#terminal-range-input-rows).
+Alternate six functions from `e510cead0d4` with the candidate, six pairs
+per query with C between arms. Nullable LEAD with IGNORE NULLS and
+dynamic LEAD and LAG use this path. The nine controls include partitioned
+lookups with a final sort and fixed backward offsets. Changes below are
+paired medians including GC. The last two columns include all 12 cases.
+
+| work_mem, CPU, statements per batch | Affected CPU wins | CPU | Elapsed | Allocation | Control CPU | All CPU pairs ≤3× | All CPU pairs ≤2× |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 KiB, 10, 3 | 18/18 | −14.23% | −5.53% | −44.33% | +0.11% | 70 → 66 | 15 → 23 |
+| 4 MiB, 14, 3 | 13/18 | −9.86% | −2.26% | −33.34% | −0.07% | 43 → 51 | 7 → 9 |
+| 4 MiB, 10, 12 | 16/18 | −11.44% | −2.02% | −36.50% | +1.55% | 36 → 41 | 8 → 6 |
+
+All 54 affected pairs allocated less. At 64 KiB all 18 affected CPU
+pairs passed 3×, up from 16. Five of six candidate control misses
+recorded GC. At 4 MiB nullable LEAD CPU rose 9.04% in the short run.
+With reversed starting order and longer batches it fell 10.37%, still
+3.43× C. Skewed and small partitions also missed on median in both
+4 MiB comparisons. The longer run passed nine CPU medians, up from six.
+
+On CPU 8 across three fresh server pairs at 64 KiB, all 12 medians
+passed 3× on both revisions. Nullable LEAD went from 2.916× to 1.894×
+median with one miss each. Across all cases, CPU pairs at 3× fell
+from 34 to 32 of 36 and pairs at 2× rose from three to 12. Neither run
+recorded GC. All RSS growth pairs passed 2×. Maximum peak and growth
+were 161,792 and 1,528 KiB Lisp, 20,176 and 5,796 KiB C.
+
+An additional 64 comparisons matched C with terminal projection
+enabled, disabled and re-enabled, including text, repeated targets,
+NULL offsets and computed keys. After timing, a lifetime guard removed
+unused frame-head bookmarks for terminal relative calls. None of the
+timed cases had a moving frame head. The 64 comparisons passed again,
+as did 32 checks with both RANGE bounds at CURRENT ROW.
+Two exploratory ROWS bounds were
+unsupported by pg-lisp. The archive `pg-relative-wire.Sq69Fz` retains
+both errors and the checks using supported frames. These measurements
+are supplemental to Suite v1.
+
 ## Terminal RANGE input rows
 
 C's [create_windowagg_plan](../backend/optimizer/plan/createplan.c)

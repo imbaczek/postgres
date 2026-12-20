@@ -1424,6 +1424,59 @@
                                         (car (last data)) tail))))))
       (close-sql-iterator input))))
 
+(cl-spec:defproperty terminal-relative-window-slots
+    ((distance (range integer 1 5)) (size (range integer 6 22)))
+  (:about make-buffered-window-stage)
+  (:trials (:normal 16))
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-plan-instrumentation-p* nil)
+         (*query-sort-project* nil)
+         (*query-work-memory-bytes* 65536)
+         (index 0)
+         (input (make-sql-iterator
+                 (lambda () (when (< index size) (values (vector (incf index)) t)))))
+         (stage (list :private-input-p t :width 3 :order '(((:col 1 :type :int4)))
+                      :frame '(:range :current)
+                      :functions
+                      `((:kind :lead :slot 1 :type :int4
+                         :input ((:col 1 :type :int4) (:const ,distance :type :int4)))
+                        (:kind :lag :slot 2 :type :int4
+                         :input ((:col 1 :type :int4) (:const 1 :type :int4))))))
+         (node (list :project '((:expr (:col 3)) (:expr (:col 2)) (:expr (:col 3))) (list :window stage))))
+    (multiple-value-bind (slots mode) (terminal-window-result-indices node)
+      (let ((reader (make-buffered-window-stage input stage nil (lambda (results) (values results t)))))
+        (unwind-protect
+             (and (eq mode :relative) (equal slots '(1 0 1))
+                  (loop for i from 1 to size
+                        for row = (sql-iterator-next reader)
+                        always (and (eql (if (= i 1) +null+ (1- i)) (aref row 1))
+                                    (eql (if (> (+ i distance) size) +null+ (+ i distance)) (aref row 0))))
+                  (not (nth-value 1 (sql-iterator-next reader))))
+          (close-sql-iterator reader))))))
+
+(rove:deftest terminal-relative-window-slots-check
+    (unit-check-property 'terminal-relative-window-slots)
+  (let* ((*backend* nil)
+         (*datum-origin-capture* nil)
+         (*query-plan-instrumentation-p* nil)
+         (*query-sort-project* nil)
+         (*query-work-memory-bytes* 65536)
+         (stage '(:private-input-p t :width 3 :order (((:col 1 :type :int4)))
+                  :frame (:range :current)
+                  :functions ((:kind :lead :slot 1 :type :int4
+                               :input ((:col 1 :type :int4) (:const 0 :type :int4)))
+                              (:kind :lag :slot 2 :type :int4
+                               :input ((:col 1 :type :int4) (:const 1 :type :int4) (:const 42 :type :int4))))))
+         (node (list :project '((:expr (:col 3)) (:expr (:col 2)) (:expr (:col 3)))
+                     (list :window stage '(:window-input ((:const 7 :type :int4)) (:result) 3))))
+         (reader (make-terminal-window-iterator node nil t)))
+    (unwind-protect
+         (progn
+           (rove:ok (equalp (sql-iterator-next reader) #(42 7 42)))
+           (rove:ok (not (nth-value 1 (sql-iterator-next reader)))))
+      (close-sql-iterator reader))))
+
 (rove:deftest terminal-range-restores-column-slots
     (let* ((column '(:col 1 :type :int4))
            (slot (list :col 2 :type :int4 :window-input-expression column))
@@ -1435,7 +1488,7 @@
            (scan '(:seq-scan 0 42))
            (input (list :window-input (list column) scan 3))
            (saved (copy-tree stage)))
-      (multiple-value-bind (source restored) (terminal-range-input input stage)
+      (multiple-value-bind (source restored) (terminal-window-input input stage)
         (let ((function (first (getf restored :functions))))
           (rove:ok (eq scan source))
           (rove:ok (equal (getf restored :order) '(((:col 1 :type :int4) :desc))))
@@ -1443,7 +1496,7 @@
           (rove:ok (equal (third (getf function :aggregate-filter)) column))
           (rove:ok (equal stage saved))))
       (setf (second input) (list (list :binop "+" column column)))
-      (multiple-value-bind (source unchanged) (terminal-range-input input stage)
+      (multiple-value-bind (source unchanged) (terminal-window-input input stage)
         (rove:ok (eq source input))
         (rove:ok (eq stage unchanged)))))
 
