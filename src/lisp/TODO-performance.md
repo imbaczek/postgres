@@ -476,7 +476,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed all six manifest serial pairs, six bulk UPDATE pairs and
   six serial message pairs at 3× CPU and 2× RSS growth.
 - [ ] Improve P01 batch headroom while retaining the serial, pipeline
-  and bulk controls. Five of six single-message pairs passed 3× CPU.
+  and bulk controls. The [post-UPDATE comparison](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery-after-update-changes)
+  passed 3/6 batch CPU pairs at 3× with zero GC. Serial, pipeline and
+  separate controls passed 24/24. All 18 recovery checks passed.
+  The largest batch miss exceeded the CPU target by 6.79 ms.
+  Earlier, five of six single-message pairs passed 3× CPU.
   CPU 11 peaked at 3.054×. All 18 recovery checks passed.
   The [UPDATE prefix comparison](BENCHMARKING-diagnostics.md#p01-filtering-update-before-decoding-payloads)
   measured 2.52× and 3.18× batch medians on CPU 6 in separate runs.

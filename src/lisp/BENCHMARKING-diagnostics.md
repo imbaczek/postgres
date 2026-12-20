@@ -2,6 +2,57 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 mixed transaction recovery after UPDATE changes
+
+At `dd1eda0debf`, run [mixed-reference.py](t/mixed-reference.py) on
+CPUs 6 and 11 in separate checkouts with independent warmed caches.
+All 546 compiled-file timestamps on each core were unchanged across
+the timed runs. Use three fresh pairs per mode and core, each measuring
+192 transactions on one connection. CPU compares all Lisp server
+threads with the C session backend. Times are medians in milliseconds.
+
+| CPU | Mode | CPU Lisp / C | Elapsed Lisp / C | CPU ratio median / worst | Pairs ≤3× | Lisp allocated MB |
+|---|---|---:|---:|---:|---:|---:|
+| 6 | Serial | 66.41 / 29.64 | 185.94 / 139.34 | 2.229 / 2.721 | 3/3 | 3.47 |
+| 6 | Pipeline | 56.46 / 20.53 | 116.06 / 73.82 | 2.676 / 2.808 | 3/3 | 3.47 |
+| 6 | Batch | 46.23 / 15.21 | 82.95 / 48.99 | 3.039 / 3.499 | 1/3 | 3.32 |
+| 11 | Serial | 67.24 / 28.08 | 193.26 / 136.49 | 2.395 / 2.650 | 3/3 | 3.47 |
+| 11 | Pipeline | 57.28 / 20.17 | 119.75 / 83.09 | 2.859 / 2.895 | 3/3 | 3.47 |
+| 11 | Batch | 46.61 / 15.39 | 83.29 / 46.64 | 2.957 / 3.191 | 2/3 | 3.32 |
+
+CPU passed 15/18 at 3× and 0/18 at 2×. The three batch misses exceeded
+the limit by 0.59, 2.80 and 6.79 ms. Every pair recorded 4,771,584 WAL
+bytes for Lisp and 44,704 for C. All 18 recovery checks passed. After
+each timed mode on each core, the first two samples interrupted a
+separate COMMIT after page images and after WAL flush respectively.
+The third sample crashed after acknowledgment of another transaction
+in the measured mode. The harness checked the full table, index plan,
+visible version and clean shutdown after restart.
+
+The separate [workload-reference.py](t/workload-reference.py) serial
+and bulk UPDATE controls passed 12/12 CPU pairs at 3× and 2/12 at 2×.
+All 30 RSS growth pairs passed 2× with zero measured GC CPU. Peak and
+maximum growth in KiB were 160,248 / 468 Lisp and 19,700 / 5,180 C for
+the message modes, 160,100 / 668 Lisp and 19,548 / 5,088 C for controls.
+
+Four separate CPU 6 profiles each ran seven single-message batches.
+Inclusive median times overlap. Of 45.76 ms in the statement profile,
+COMMIT took 16.83 ms, UPDATE 13.40 ms and parsing 0.66 ms. The
+[publication path](backend/storage/wal-transaction-publication.lisp)
+spent 7.39 ms in admission, 4.95 ms flushing and 3.02 ms draining the
+page owner in the publication profile. The write profile measured
+0.64 ms encoding page images, 0.43 ms syncing WAL output and 4.33 ms
+saving the durable position. The file profile attributed 4.29 ms
+to atomic replacement across 192 calls.
+
+These costs favor investigating commit publication as a whole. Even
+the entire median cost of saving the durable position is smaller than
+the largest observed shortfall. Preserve the flush-before-commit-status
+ordering in [RecordTransactionCommit](../backend/access/transam/xact.c)
+and verify the [Lisp durable position](backend/storage/wal-control.lisp)
+on restart. The supplemental archive `pg-mixed-refresh.z0fNhi` contains
+the scripts, probes, raw observations and audits. Suite v1 is unchanged.
+
 ## P01–P03 after scan and write changes
 
 At `811b29ab697`, run [workload-reference.py](t/workload-reference.py)
