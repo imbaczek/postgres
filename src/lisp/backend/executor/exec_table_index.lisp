@@ -245,7 +245,34 @@ unchanged rows, even when one key has many entries."
                                       (index-key-requires-uniqueness-check-p index values)))
    built-snapshot))
 
-(defun fixed-index-build-reader (layout my-xid attribute type evaluate filter accept)
+(defun bind-composite-build-key (keys columns layout)
+  "Encode plain columns into one retained key. INDEX-STORAGE-KEY also
+handles independently compressed segments. Canonical fixed fields need
+only one tag and the ordered bits per component."
+  (let ((size 0)
+        (parts nil))
+    (dolist (key keys)
+      (unless (integerp key) (return-from bind-composite-build-key nil))
+      (let* ((slot (1- key))
+             (column (aref columns slot))
+             (type (pg-column-type column))
+             (width (column-fixed-size column)))
+        ;; Exclude fixed heap types without a scalar B-tree component.
+        (when (member type '(:name :uuid :timetz :xid))
+          (return-from bind-composite-build-key nil))
+        (push (list (aref (cdr layout) slot) type size width) parts)
+        (incf size (1+ width))))
+    (setf parts (nreverse parts))
+    (lambda (page off)
+      (let ((key (index-key-buffer size nil)))
+        (loop for (field type position reserved) in parts
+              for value = (funcall (cdr field) page (+ off (car field)))
+              do (multiple-value-bind (tag bits width) (fixed-index-key-component value type)
+                   (unless (and tag (= width reserved)) (return nil))
+                   (write-fixed-index-key-component key position tag bits width))
+              finally (return key))))))
+
+(defun fixed-index-build-reader (layout my-xid filter accept &key composite attribute type evaluate)
   "Bind the precomputed field readers to the retained-version checks."
   (lambda (page off len)
     (block read-key
@@ -261,19 +288,20 @@ unchanged rows, even when one key has many entries."
                (funcall (cdr field) page (+ off (car field)))))
         (when (and filter (not (funcall accept (read-value filter))))
           (return-from read-key :excluded))
+        (when composite (return-from read-key (funcall composite page off)))
         (let ((value (read-value attribute)))
           (encode-single-index-component
            (if evaluate (funcall evaluate value) value) type))))))
 
 (defun make-index-build-key-reader (idx columns my-xid)
-  "Read one plain column or native integer call on canonical fixed rows.
+  "Read plain columns or one native integer call on canonical fixed rows.
 A valid insert by this transaction or a committed transaction with no
 xmax cannot be pruned. Other headers and layouts need the full heap path.
 Return :EXCLUDED only for an exact false predicate and NIL to defer."
   (let* ((keys (index-key-specifications idx))
          (key (first keys))
          (predicate (pg-index-predicate idx)))
-    (unless (and key (null (rest keys)) (notany #'pg-column-dropped-p columns))
+    (unless (and key (notany #'pg-column-dropped-p columns))
       (return-from make-index-build-key-reader nil))
     (multiple-value-bind (evaluate slot)
         (if (integerp key) (values nil (1- key)) (native-unary-integer-column key))
@@ -288,10 +316,15 @@ Return :EXCLUDED only for an exact false predicate and NIL to defer."
         (when (and predicate (not accept)) (return-from make-index-build-key-reader nil))
         (let ((layout (make-fixed-heap-row-layout columns)))
           (unless layout (return-from make-index-build-key-reader nil))
-          (let ((attribute (aref (cdr layout) slot))
-                (filter (and accept (aref (cdr layout) filter-slot)))
-                (type (if evaluate (expr-type key) (pg-column-type (aref columns slot)))))
-            (fixed-index-build-reader layout my-xid attribute type evaluate filter accept)))))))
+          (let ((filter (and accept (aref (cdr layout) filter-slot))))
+            (if (rest keys)
+                (let ((encode (bind-composite-build-key keys columns layout)))
+                  (when encode
+                    (fixed-index-build-reader layout my-xid filter accept :composite encode)))
+                (let ((attribute (aref (cdr layout) slot))
+                      (type (if evaluate (expr-type key) (pg-column-type (aref columns slot)))))
+                  (fixed-index-build-reader layout my-xid filter accept
+                                            :attribute attribute :type type :evaluate evaluate)))))))))
 
 (defun map-index-build-entries (idx table snapshot removal-horizon function &key keys-only)
   "Visit retained TIDs and keys. KEYS-ONLY callers need no tuple or SQL values."

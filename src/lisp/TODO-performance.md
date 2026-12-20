@@ -185,8 +185,12 @@ Text lost five pairs in one round. The cause remains open.
   [Grouping B-tree build batches](BENCHMARKING-diagnostics.md#p03-and-p04-grouped-index-builds)
   reduced composite build allocation 90% and CPU 37%. All 135 RSS
   growth pairs passed 2×. CPU passed 132/135 pairs and 45/45 medians
-  at 3×. Construction remains much slower than C. The next comparison
-  should separate sorting, leaf writes and WAL publication during builds.
+  at 3×. Construction remains much slower than C.
+  [Direct composite key encoding](BENCHMARKING-diagnostics.md#p03-fixed-width-composite-builds)
+  reduced build allocation another 23% and paired CPU 7.72%.
+  The writer still inserted 663,501 of a million TIDs individually.
+  Investigate refreshing batch routes after full descents under the
+  writer lock. Never reuse stale leaf numbers across a split.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

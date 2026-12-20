@@ -2736,6 +2736,61 @@ recovery check observed 3,907 grouped batches and reads from spilled
 pages. All 15 bounded plans and results passed after immediate stop
 and restart. The local archive is `../pg-ha-artifacts/pg-range-build.SWTatq`.
 
+## P03 fixed-width composite builds
+
+A profile at `5ce1ee2bda7` measured 6.26 s of CPU inside the million-row
+composite build. Batch insertion consumed 5.67 s, including 5.22 s
+in the writer after sorting and routing. Heap scanning and key
+preparation outside those batches allocated about 450 MB.
+
+The [index builder](backend/executor/exec_table_index.lisp) can read
+the required fields directly from a canonical fixed-width heap row.
+It binds field readers and destination offsets in index order and
+writes the existing B-tree component encoding into one retained vector.
+Rows with NULLs, a nonzero xmax or a different layout still use the
+heap decoder. Unsupported codecs and composite expressions defer at
+setup. As in [C index builds](../backend/access/nbtree/nbtsort.c),
+the heap scan still decides which versions to retain.
+
+The [timestamp fixture](t/btree-range.py) and five variations each
+used 16,000 rows on CPU 9. After one warmup pair, eight pairs alternated
+the parent and current reader in one server. Each build was followed
+by an ordered lookup, row verification and index drop. All 96 follow-up
+lookups used an index scan. Changes are medians of paired percentages.
+
+| Key or row layout | Build CPU ms before / after | CPU change | Allocation change | Lower CPU |
+|---|---:|---:|---:|---:|
+| Integer and timestamp | 22.95 / 16.14 | −32.13% | −44.31% | 8/8 |
+| Smallint and bigint | 22.02 / 14.82 | −35.30% | −44.25% | 8/8 |
+| Every seventh bigint NULL | 26.83 / 18.11 | −33.42% | −35.13% | 8/8 |
+| Partial index on one tenant | 8.25 / 2.32 | −71.56% | −75.23% | 8/8 |
+| Single bigint | 7.77 / 8.02 | +2.45% | +0.06% | 4/8 |
+| Additional varchar(127) column | 23.92 / 25.04 | +2.66% | −0.05% | 4/8 |
+
+An earlier version added a callback to the singleton path and measured
++9.56% CPU there. The final code keeps the direct singleton encoder.
+Before this adjustment the full supplemental range matrix passed all
+45 CPU medians, 131/135 CPU pairs at 3×, 92/135 at 2× and 135/135 RSS
+growth pairs at 2×. Absolute peaks were 312,604 / 111,616 KiB.
+
+On CPU 11 three fresh pairs compared the final code with the parent
+reader. Each built the single-column and composite indexes in sequence
+and verified all 15 plans and results per index. Composite CPU fell in
+all three pairs (6.36 to 6.00 s per-arm medians, −7.72% paired).
+Allocation fell 23.36% from 1.643 to 1.259 GB. GC CPU fell 22.79%
+to 69.44 ms. Median growth from ready was 148,768 / 148,024 KiB and
+median absolute peaks were 309,012 / 308,200 KiB, parent / current.
+The single-column control measured +0.83% CPU and flat allocation.
+
+After an immediate stop and restart, all 15 bounded plans and results
+passed. A separate count showed 332,014 TIDs inserted in checked runs,
+4,485 in rightmost runs and 663,501 individually. A full insertion
+descent invalidates the batch's remaining hints. Investigate refreshing
+them under the writer lock. The CPU profile recorded 222 of 1,600
+samples in read, 97 in seek and 90 in write. See
+`../pg-ha-artifacts/pg-composite-reader.uOb7Lg` for the raw comparisons,
+profiles, counters and tests.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)
