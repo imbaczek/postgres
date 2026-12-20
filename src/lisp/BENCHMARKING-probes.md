@@ -1618,6 +1618,80 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Reusing repeated index probes
+
+The smallint cycle queried 150 keys six times each. With `8f26865e498`
+it missed the memo 468 times. Admitting the first completed result
+reduced misses to 360. Four adjacent slots still evicted one another
+even though the directory had 682 slots. Using the hash quotient for
+the probe step reduced misses to 150. The home slot still uses the
+remainder. Three steps span less than one directory length, so four
+probes visit four different slots even across the end of the array.
+
+The executor uses analyzed group counts as in
+[cost_memoize_rescan](../backend/optimizer/path/costsize.c). A direct
+index probe can fill on the first search when a base sequential scan
+averages at least two rows per key and the estimated groups fit the
+directory. Stale statistics can waste a fill. Actual byte charges,
+the last-quarter reserve, full key comparison and completion before
+replay still apply. Forcing first fills on distinct varchar cost
+16% more allocation in the exploratory trial, so that case retains
+the existing repeat check.
+
+Alternate eight batches of 64 checked queries per case. Count misses
+in a separate instrumented query after timing. The twelve cases using
+the new policy won 91/96 CPU pairs. Their median CPU fell 11.7%,
+elapsed time 9.8% and allocation 1.0%. Misses fell from 3,219 to 2,112.
+
+| Input | Misses before / after | CPU | Allocation |
+|---|---:|---:|---:|
+| Smallint cycles | 468 / 150 | −32.5% | −19.2% |
+| Integer repeats | 252 / 107 | −17.4% | −6.7% |
+| Bigint repeats | 239 / 107 | −28.9% | −8.9% |
+| UUID cycles | 300 / 186 | −13.9% | −2.2% |
+| Varchar churn | 778 / 718 | −6.3% | −1.0% |
+| Wide varchar | 167 / 109 | −11.7% | +0.7% |
+
+The eight controls won 25/64 CPU pairs. Median CPU rose 0.45%,
+elapsed fell 0.73% and allocation was flat. The controls retained
+the same 3,176 misses. GC CPU totaled 79.4 / 76.5 ms on repeated
+inputs and 55.6 / 52.1 ms on controls.
+
+The full supplemental matrix preserved every query and plan in both
+orders. The twelve repeated cases above improved from 54 to 66/72
+CPU pairs at 3× and from 1 to 16 at 2×. Smallint cycles moved from
+3.51× to 2.30× C and passed all six. Split varchar and varchar gap
+also crossed below 3×.
+
+| Supplemental CPU | Before | After |
+|---|---:|---:|
+| Cases with median ≤3× | 67/72 | 69/72 |
+| Cases with median ≤2× | 20/72 | 19/72 |
+| Pairs ≤3× | 389/432 | 413/432 |
+| Pairs ≤2× | 120/432 | 125/432 |
+
+Distinct varchar (3.57×), accented varchar (3.25×) and varchar churn
+(3.24×) missed. Accented varchar rose from 2.95×. In twelve separate
+alternating pairs it won 12/12, saving 9.65% CPU and reducing lookups
+from 193 to 138. The two slowest controls in the first alternating
+run were mixed integer (+8.47%) and hot integer (+6.09%). Across both
+matrix orders they used 5.0% and 3.1% more CPU. In the separate check
+mixed integer won 10/12 (−2.17%) and hot integer won 2/12 (+1.57%).
+Mixed integer kept 496 lookups. Hot integer uses a hash join.
+
+All 432 RSS growth pairs passed 2× with a maximum ratio of 1.238×.
+Absolute C / Lisp peaks were 29,592 / 174,484 KiB and maximum growth
+was 15,208 / 15,124 KiB. The frozen P05 join subset passed all 15
+CPU medians, 44/45 CPU pairs at 3×, 22/45 at 2× and 45/45 RSS pairs
+at 2×. One hash right join sample reached 3.10× CPU. All 13 P05/P06
+diagnostic jobs passed. The full Suite v1 scoreboard is unchanged.
+
+The archive at `../pg-ha-artifacts/pg-probe-profile.Ow0Gye` contains
+the profiles, first-fill trial, alternating comparisons, matrix and
+verification scripts. The first alternating run and frozen P05 join
+subset preceded naming the probe width constant. The matrix and
+follow-up comparisons used the final source.
+
 ### Pricing cached index descents
 
 The [previous comparison](#checking-resident-hash-buckets-before-heap-decoding)

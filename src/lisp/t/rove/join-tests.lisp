@@ -839,7 +839,7 @@
 
 (rove:deftest indexed-memo-distinguishes-strided-hashes
     (let* ((*backend* nil) (*query-work-memory-bytes* 1024)
-                           (old-bits (* 8 (floor *query-work-memory-bytes* 96)))
+                           (old-bits (* 8 (join-memo-slot-count *query-work-memory-bytes*)))
                            (bits (1- old-bits))
                            ;; Find a pair sharing a home slot and the same three low bits
                            ;; without assuming a particular SBCL hash for integers.
@@ -860,9 +860,71 @@
           (let ((hit (funcall probe other)))
             (rove:ok (and hit (equalp (join-memo-entry-rows hit) '(#(1))))))))))
 
+(cl-spec:defproperty direct-memo-fills-from-analyzed-repeats
+    ((groups (range integer 20 100)))
+  (:about join-memo-admission-mode)
+  (:trials (:normal 12))
+  (let* ((*backend* nil)
+         (*query-work-memory-bytes* 65536)
+         (rows (* 2 groups))
+         (table (make-pg-class
+                 :oid 41 :statistics
+                 (make-pg-table-statistics
+                  :row-count rows :sample-count rows
+                  :columns (vector (make-pg-column-statistics :distinct-count rows :null-fraction 0d0)
+                                   (make-pg-column-statistics :distinct-count groups :null-fraction 0d0)))))
+         (relations (list (list :table table)))
+         (outer '(:seq-scan 0 41))
+         (mode (join-memo-admission-mode :direct 1 outer relations)))
+    (and (eq mode :repeating)
+         (eq :direct (join-memo-admission-mode :direct 0 outer relations))
+         (eq :direct (join-memo-admission-mode :direct 1 (list :filter nil outer) relations))
+         (eq :lateral (join-memo-admission-mode :lateral 1 outer relations))
+         (eq :direct (join-memo-admission-mode :direct 1 outer
+                                               (list (list :table table :row-source #'identity))))
+         (let ((*query-work-memory-bytes* 1024))
+           (eq :direct (join-memo-admission-mode :direct 1 outer relations)))
+         (multiple-value-bind (probe remember complete) (make-join-memo-probe 1 mode)
+           (and (null (funcall probe #(7 11)))
+                (progn (funcall remember #(11 42) nil #(1))
+                       (funcall complete)
+                       (let ((hit (funcall probe #(8 11))))
+                         (and hit (equalp (join-memo-entry-rows hit) '(#(11 42)))))))))))
+
+(rove:deftest direct-memo-admission-from-statistics
+    (unit-check-property 'direct-memo-fills-from-analyzed-repeats)
+  (rove:ok (eq :direct (join-memo-admission-mode
+                        :direct 0 '(:seq-scan 0 41)
+                        (list (list :table (make-pg-class :oid 41)))))))
+
+(rove:deftest repeated-memo-disperses-colliding-keys
+    (let* ((*backend* nil)
+           (*query-work-memory-bytes* 8192)
+           (size (join-memo-slot-count *query-work-memory-bytes*))
+           (home (1- size))
+           (steps nil)
+           ;; Five keys cannot coexist in a four-slot linear cluster.
+           ;; Start at the last slot so every secondary probe wraps.
+           (keys (loop for i below 65536
+                       for hash = (sxhash i)
+                       for step = (mod (floor hash size) (floor (1- size) 3))
+                       when (and (= home (mod hash size)) (not (member step steps)))
+                         collect (vector i) into chosen and do (push step steps)
+                       until (= 5 (length steps))
+                       finally (return chosen))))
+      (rove:ok (= 5 (length keys)))
+      (multiple-value-bind (probe remember complete) (make-join-memo-probe 0 :repeating)
+        (dolist (key keys)
+          (rove:ok (null (funcall probe key)))
+          (funcall remember key nil #(1))
+          (funcall complete))
+        (dolist (key keys)
+          (let ((hit (funcall probe key)))
+            (rove:ok (and hit (equalp (join-memo-entry-rows hit) (list key)))))))))
+
 (rove:deftest direct-memo-limits-first-probe-admission
     (let* ((*backend* nil) (*query-work-memory-bytes* 65536)
-                           (size (floor *query-work-memory-bytes* 96))
+                           (size (join-memo-slot-count *query-work-memory-bytes*))
                            (bits (join-memo-admission-bits size))
                            ;; Keep bitmap aliases and home-slot collisions out of the trial.
                            (keys (loop with homes and marks
@@ -905,7 +967,7 @@
 (rove:deftest indexed-lateral-memo-favors-late-repeats
     (let* ((*backend* nil) (*query-work-memory-bytes* 4096)
                            ;; Keep the two keys on distinct admission bits.
-                           (bits (join-memo-admission-bits (floor *query-work-memory-bytes* 96)))
+                           (bits (join-memo-admission-bits (join-memo-slot-count *query-work-memory-bytes*)))
                            (late (vector (loop for i from 2 to 512
                                                unless (= (mod (sxhash 1) bits) (mod (sxhash i) bits))
                                                  return i))))

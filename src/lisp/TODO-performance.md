@@ -1477,11 +1477,15 @@ reproduce and compare results.
     [Pricing cached index descents](BENCHMARKING-probes.md#pricing-cached-index-descents)
     moved five cases to resident hash plans (17 to 30/30 CPU pairs).
     The paired comparison held at 67/72 passing medians and raised
-    2× medians from 19 to 25. Prioritize the persistent nested-loop
-    misses on smallint cycles (4.56×), varchar churn (3.98×) and
-    distinct varchar (3.64×). Investigate repeated probe work and
-    variable-width key comparison. Keep indexed UUID repeats (3.45×)
-    and split varchar (3.11×) in the same comparison.
+    2× medians from 19 to 25.
+    [Reusing repeated index probes](BENCHMARKING-probes.md#reusing-repeated-index-probes)
+    closed smallint cycles (468 to 150 lookups) and raised passing
+    medians from 67 to 69/72. Focus on the two persistent varchar gaps.
+    Distinct keys (3.57×) made 864 lookups for 864 probes and churn
+    (3.24×) still made 718 for 900. Investigate the shared cost of
+    descending the index and fetching heap rows. Keep accented varchar
+    (3.25×) in the comparison. It missed in the matrix despite winning
+    all twelve separate alternating comparisons.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

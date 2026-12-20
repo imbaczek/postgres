@@ -1858,6 +1858,29 @@ MIDDLE owns the intervening characters of this key."
                     (string= key sample :start1 end :start2 (- (length sample) suffix))))))
         (t (equal key stored))))
 
+(defconstant +join-memo-entry-overhead+ 96)
+
+(defconstant +join-memo-probe-width+ 4)
+
+(defun join-memo-slot-count (budget)
+  (min 4093 (floor budget +join-memo-entry-overhead+)))
+
+(defun join-memo-admission-mode (kind offset outer relations)
+  "Allow first-probe fills when analyzed keys should recur and fit the directory.
+Like cost_memoize_rescan, compare distinct parameters with calls and cache
+capacity. Only an unfiltered base scan supplies both estimates directly.
+Actual entry charges and completed probes still govern retention and reuse."
+  (let* ((relation (and (eq kind :direct) offset (eq (first outer) :seq-scan)
+                        (physical-scan-relation outer relations)))
+         (table (unless (getf relation :row-source) (getf relation :table)))
+         (stats (and table (pg-class-statistics table)))
+         (rows (and stats (pg-table-statistics-row-count stats)))
+         (groups (and rows (explain-column-groups table (1+ offset) rows))))
+    (if (and groups (<= (* 2 groups) rows)
+             (<= groups (join-memo-slot-count (effective-query-work-memory-bytes))))
+        :repeating
+        kind)))
+
 (defun begin-join-memo-entry (key available &optional sample)
   "Own the probe key only if it fits. A wide SBCL string uses four bytes
 per scalar. Share equal ends with the probe's already charged sample if
@@ -1865,7 +1888,7 @@ the descriptor and middle cost less than even a two-byte copy. Otherwise
 pack BMP keys and keep supplementary characters at full width."
   (let* ((wide (typep key '(simple-array character (*))))
          (packed-bytes (when wide (+ +query-spill-vector-overhead+ (* 2 (length key)))))
-         (room (- available 96))
+         (room (- available +join-memo-entry-overhead+))
          (overhead (* 2 +query-spill-vector-overhead+))
          (limit (when (and wide sample) (min room (1- packed-bytes)))))
     (when (and limit (<= overhead limit))
@@ -1880,7 +1903,7 @@ pack BMP keys and keep supplementary characters at full width."
             (make-join-memo-entry
              :key (make-join-memo-text-key sample prefix (subseq key prefix end)
                                            (- (length key) end))
-             :bytes (+ 96 bytes))))))
+             :bytes (+ +join-memo-entry-overhead+ bytes))))))
     (let* ((pack (and wide (<= packed-bytes room)
                       (loop for ch across key always (< (char-code ch) #x10000))))
            (bytes (if pack packed-bytes (query-spill-value-size key))))
@@ -1889,7 +1912,7 @@ pack BMP keys and keep supplementary characters at full width."
          :key (cond (pack (map '(simple-array (unsigned-byte 16) (*)) #'char-code key))
                     ((sql-uuid-p key) (sql-uuid-from-octets (sql-uuid-bytes key)))
                     (t (copy-query-sort-value key)))
-         :bytes (+ 96 bytes))))))
+         :bytes (+ +join-memo-entry-overhead+ bytes))))))
 
 (defun join-memo-text-sample (entry allowance)
   "Select an owned prefix source only after a complete result fits.
@@ -2007,26 +2030,32 @@ own the reconstructed key and all other mutable fields."
     (setf (svref result (car row)) (if borrow-p key (copy-join-memo-key (join-memo-entry-key entry))))
     result))
 
-(defun make-join-memo-probe (offset &optional index-kind)
+(defun make-join-memo-probe (offset &optional admission)
   "Return a lookup, a row collector and a completion callback for one join.
 Bound lookups to four slots and charge retained copies
 against work_mem before copying. A full cluster evicts one entry, while a
 result too large for the remaining budget bypasses the cache. Unlike the
 replay spool we need keyed lookups and never spill speculative results."
   (let* ((budget (effective-query-work-memory-bytes))
-         (size (min 4093 (floor budget 96))))
+         (size (join-memo-slot-count budget)))
     (when (plusp size)
       (let ((slots (make-array size :initial-element nil))
-            ;; LATERAL admits new hashes until the last quarter of work_mem.
-            ;; Direct lookups start by admitting only repeated bitmap bits.
+            ;; LATERAL and repeated keys admit first probes until the last
+            ;; quarter of work_mem. Other direct lookups wait for a repeat.
             ;; The first replay of each nonempty entry also admits up to
             ;; four new bits. A single hot entry cannot sustain that window.
             ;; Bitmap aliases can trigger a fill but never authorize replay.
             (reserve (floor budget 4))
-            (early-probes (when (eq index-kind :direct) 0))
-            (seen (when index-kind
+            ;; Four adjacent slots can evict each other on every cycle
+            ;; through a strided key set. For recurring keys use the hash
+            ;; quotient as a second hash. Three steps span less than SIZE,
+            ;; so the four candidate slots are distinct even after wrap.
+            (max-step (when (and (eq admission :repeating) (>= size +join-memo-probe-width+))
+                        (floor (1- size) (1- +join-memo-probe-width+))))
+            (early-probes (when (eq admission :direct) 0))
+            (seen (when admission
                     (make-array (join-memo-admission-bits size) :element-type 'bit :initial-element 0)))
-            (available (- budget 128 (* (if index-kind 9 8) size)))
+            (available (- budget 128 (* (if admission 9 8) size)))
             (sample-limit (floor budget 32)) (sample nil) (pending nil) (index 0))
         (flet ((lookup (left)
                  (setf pending nil)
@@ -2042,12 +2071,14 @@ replay spool we need keyed lookups and never spill speculative results."
                          (when (or (<= available reserve) (eql early-probes 0))
                            (return-from lookup nil))
                          (when early-probes (decf early-probes)))))
-                   (let ((home (mod hash size)))
+                   (multiple-value-bind (quotient home) (floor hash size)
                      ;; A short probe handles collisions without an unbounded
                      ;; search. If the cluster is full, evict its home entry.
                      (setf index nil)
-                     (loop repeat (min size 4)
-                           for slot = home then (if (= (1+ slot) size) 0 (1+ slot))
+                     (loop with step = (if max-step (1+ (mod quotient max-step)) 1)
+                           repeat (min size +join-memo-probe-width+)
+                           for slot = home then (let ((next (+ slot step)))
+                                                  (if (< next size) next (- next size)))
                            for entry = (svref slots slot)
                            ;; An abandoned fill may leave a hole before a hit.
                            if entry
@@ -2092,11 +2123,11 @@ replay spool we need keyed lookups and never spill speculative results."
                          pending nil))))
           (values #'lookup #'remember #'complete))))))
 
-(defun make-lateral-join-iterator (join left right-factory &optional metadata memo-offset index-kind reuse-row-p)
+(defun make-lateral-join-iterator (join left right-factory &optional metadata memo-offset admission reuse-row-p)
   ;; A hit replays only the inner rows. The join qual still sees every left row.
   (multiple-value-bind (qualify mode extend) (bind-select-join-pair join reuse-row-p)
     (multiple-value-bind (probe remember complete)
-        (when memo-offset (make-join-memo-probe memo-offset index-kind))
+        (when memo-offset (make-join-memo-probe memo-offset admission))
       (let ((left-join-p (eq (getf join :type) :left))
             (borrow-p (eq mode :read-only))
             ;; The factory's optional second value ends a private probe.
@@ -3124,7 +3155,8 @@ The ordered scan may stop as soon as the preserved input runs out."
          (prefix (when (getf join :qual-prefix-width) *from-item-prefix*)))
     (if (physical-join-rescans-inner-p (second node) (fourth node))
         (multiple-value-bind (offset index-kind scan key) (join-probe-binding join (fourth node) relations)
-          (let* ((reuse-scan-p (and offset reuse-row-p (not *query-plan-instrumentation-p*)
+          (let* ((admission (join-memo-admission-mode index-kind offset (third node) relations))
+                 (reuse-scan-p (and offset reuse-row-p (not *query-plan-instrumentation-p*)
                                     (eq (first (third node)) :seq-scan)))
                  (text-sample (when (and reuse-scan-p borrow-text-p (eq index-kind :direct)
                                          (member (expr-type key) '(:text :varchar)))
@@ -3155,7 +3187,7 @@ The ordered scan may stop as soon as the preserved input runs out."
                           (*from-item-prefix* (when (getf join :from-item-boundary)
                                                 (list environment origins presence))))
                      (values (make-physical-plan-iterator (fourth node) relations)))))
-             metadata offset index-kind reuse-row-p)))
+             metadata offset admission reuse-row-p)))
         (let* ((join (second node))
                (left-node (third node))
                (right-node (fourth node))
