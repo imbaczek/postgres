@@ -50,7 +50,6 @@ Safe to share across threads and concurrent matches."
   (fold nil :read-only t)
   (anchored-start nil :read-only t)
   (anchored-end nil :read-only t)
-  (packed nil :type (or null (unsigned-byte 64)) :read-only t)
   (short-plan nil :read-only t))
 
 (defun compile-literal-program (source ignore-case &optional newline-stop newline-anchor expanded)
@@ -67,13 +66,6 @@ Safe to share across threads and concurrent matches."
                    #-(and little-endian 64-bit) nil))
              (make-literal-program :pattern source :first first :last last :fold fold
                                    :anchored-start anchored-start :anchored-end anchored-end
-                                   :packed
-                                   #+(and little-endian 64-bit)
-                                   (when ascii-short
-                                     (loop for index from first below last
-                                           for shift from 0 by 8
-                                           sum (ash (char-code (char source index)) shift)))
-                                   #-(and little-endian 64-bit) nil
                                    :short-plan
                                    #+(and sbcl little-endian 64-bit)
                                    (when ascii-short
@@ -267,12 +259,8 @@ must use separate workspaces."
           #+(and sbcl little-endian 64-bit)
           (when (and (literal-program-p program) (typep subject 'simple-base-string)
                      (literal-program-short-plan program))
-            (let ((short-plan (literal-program-short-plan program))
-                  (probe *are-vector-probe-short-literal*))
-              (return-from run-pattern
-                (if probe
-                    (funcall (the function probe) short-plan subject 0 length)
-                    (are-short-literal-swar-search short-plan subject 0 length)))))
+            (return-from run-pattern
+              (are-short-literal-search (literal-program-short-plan program) subject 0 length)))
           (when (and (are-nfa-p program) (are-nfa-dfa program)
                      (not (are-nfa-literal-run program)))
             (return-from run-pattern (are-small-dfa-match-p program subject))))))
@@ -321,11 +309,8 @@ capacity >= (LENGTH TEXT) and not currently in use."
            (let ((short-plan (literal-program-short-plan program)))
              (when short-plan
                (check-workspace workspace pattern text)
-               (let ((probe *are-vector-probe-short-literal*))
-                 (return-from match-p
-                   (if probe
-                       (funcall (the function probe) short-plan text 0 (length text))
-                       (are-short-literal-swar-search short-plan text 0 (length text))))))))
+               (return-from match-p
+                 (are-short-literal-search short-plan text 0 (length text))))))
           ((are-nfa-p program)
            (let ((length (length text)))
              (let ((probe (are-nfa-start-probe program)))
@@ -337,7 +322,7 @@ capacity >= (LENGTH TEXT) and not currently in use."
                  ((and (< length 128) run)
                   (check-workspace workspace pattern text)
                   (return-from match-p (not (null (are-match-literal-run run text)))))
-                 ((and (not run) (are-nfa-dfa program))
+                 ((are-nfa-dfa program)
                   (check-workspace workspace pattern text)
                   (return-from match-p (are-small-dfa-match-p program text)))))))
           ((are-backref-p program)
@@ -377,10 +362,7 @@ POLL and WORKSPACE follow the same contracts as MATCH-P."
          (let ((short-plan (literal-program-short-plan program)))
            (when short-plan
              (check-workspace workspace pattern text)
-             (let* ((probe *are-vector-probe-short-literal*)
-                    (hit (if probe
-                             (funcall (the function probe) short-plan text 0 length)
-                             (are-short-literal-swar-search short-plan text 0 length))))
+             (let ((hit (are-short-literal-search short-plan text 0 length)))
                (return-from match-span
                  (if hit
                      (values hit (the fixnum (+ (the fixnum hit) (are-short-literal-width short-plan))))

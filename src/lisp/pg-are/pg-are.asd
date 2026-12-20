@@ -1,6 +1,6 @@
 (asdf:defsystem "pg-are"
   :description "Fast PostgreSQL advanced regular expressions for Common Lisp"
-  :version "1.1.0"
+  :version "1.1.3"
   :license "PostgreSQL License with Spencer and Tcl notices (see LICENSE and are.lisp)"
   :in-order-to ((asdf:test-op (asdf:test-op "pg-are/tests")))
   :serial t
@@ -26,7 +26,8 @@
                           (when (and field-bits-p (not (member :pg-are-portable-swar *features*)))
                             '((:file "field-bits")))
                           (cond
-                            ((and (member :x86-64 *features*)
+                            ((and (member :sbcl *features*)
+                                  (member :x86-64 *features*)
                                   (not (member :pg-are-force-swar *features*))
                                   (ignore-errors
                                    (flet ((simd-symbols-p ()
@@ -45,7 +46,9 @@
                                            (require :sb-simd)
                                            (simd-symbols-p))))))
                              (append '((:file "simd"))
-                                     (when field-bits-p '((:file "simd-fields")))))
+                                     (when (and field-bits-p
+                                                (not (member :pg-are-portable-swar *features*)))
+                                       '((:file "simd-fields")))))
                             ((and (member :64-bit *features*)
                                   (member :little-endian *features*)
                                   (member :sb-unicode *features*))
