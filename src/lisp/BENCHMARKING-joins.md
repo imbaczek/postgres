@@ -177,6 +177,52 @@ projection reached 3.005× and parameterized index reached 3.004×.
 All RSS growth pairs met 2×. Absolute peaks across these cases were
 172,180 KiB Lisp and 26,376 KiB C.
 
+## Computed join comparisons
+
+The [hash join fixture](t/hash-join.py) has 7,200 equality candidates
+on two 240-row inputs. C estimates 2,400 rows after one cross-input
+inequality and 800 after two. Lisp previously estimated 7,200 for both
+when the operands included arithmetic. Reordered nested loops left
+those comparisons above the join and reported no final row estimate.
+
+Use the [scalar join default](../backend/utils/adt/selfuncs.c) once
+per supported comparison and charge its operators on candidate pairs
+before applying the [outer row floor](../backend/optimizer/path/costsize.c).
+The executor binds checked integer conjunctions and evaluates them on
+the joined slots, preserving SQL UNKNOWN through the last comparison.
+Ungrouped COUNT can reuse the output row on the next pull.
+
+`../pg-ha-artifacts/pg-join-estimates.MwHQkg/slot.log` alternates the
+planner and executor entry points from `003bb107de5` and this revision
+in one process on CPU 9. Each of eight pairs per query times five
+COUNTs per arm and checks each result against C. The range adds two
+computed inequalities to the key equality. The unkeyed comparison uses
+arithmetic on both sides. The smaller input retains only 60 unmatched
+rows, with reversed input order for the range. The last column uses
+three fresh C/Lisp pairs per query in `finalpairs.log`.
+
+| Input and predicate | CPU change | Allocation change | Wall change | Median CPU vs C |
+|---|---:|---:|---:|---:|
+| 240 × 240, key and simple inequality | −1.19% | −3.89% | +1.83% | 1.99× |
+| 240 × 240, keyed range | −65.01% | −80.29% | −58.50% | 2.49× |
+| 240 × 240, unkeyed | −73.14% | −96.13% | −71.77% | 3.15× |
+| 240 × 60, key and simple inequality | −25.15% | −87.55% | −22.99% | 8.76× |
+| 60 × 240, keyed range | −71.59% | −86.78% | −67.39% | 11.67× |
+| 240 × 60, unkeyed | −70.16% | −87.51% | −67.08% | 3.24× |
+
+CPU and allocation fell in all 40 affected pairs. The first row is an
+unchanged hash control. The supplemental comparison passed 7/18 CPU
+pairs at 3× and 18/18 RSS growth pairs at 2×. Absolute peaks reached
+160,856 KiB on Lisp and 18,604 KiB on C. For both keyed comparisons
+with the 60-row input, C used a hash join and Lisp scanned all 14,400
+pairs. The current cutoff requires more than 64 times the sum of input
+rows before evaluating a hash plan.
+
+The 15 unchanged P05.join controls in `controls.log` passed 45/45 CPU
+pairs at 3×, 23/45 at 2× and 45/45 RSS growth pairs at 2×. Absolute
+peaks were 165,284 KiB on Lisp and 28,060 KiB on C. This targeted
+control run leaves the full Suite v1 score unchanged.
+
 ## Binding integer column pairs
 
 Like ExecInitExprRec in execExpr.c, bind the operand slots once. A binary

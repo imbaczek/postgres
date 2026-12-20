@@ -272,11 +272,11 @@ term to be an equality before estimating matches from the key distribution."
            (max (planner-join-distinct-estimate left-stats left-rows left-table)
                 (planner-join-distinct-estimate right-stats right-rows right-table))))))
 
-(defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p hash-keys)
+(defun explain-equality-join-selectivity (join left right relations &optional left-rows right-rows require-statistics-p
+                                                                      (pairs (planner-equality-key-pairs join nil)))
   "Combine key selectivities as in clauselist_selectivity without joint statistics.
 Only unfiltered base scans can use full-table distributions."
-  (let* ((pairs (planner-equality-key-pairs join hash-keys))
-         (left-scan (and pairs (base-scan-through-filters left)))
+  (let* ((left-scan (and pairs (base-scan-through-filters left)))
          (right-scan (and pairs (base-scan-through-filters right)))
          (left-relation (when left-scan (nth (second left-scan) relations)))
          (right-relation (when right-scan (nth (second right-scan) relations)))
@@ -296,20 +296,28 @@ Only unfiltered base scans can use full-table distributions."
                                              left-stats right-stats left-rows right-rows left-table right-table))))
         fraction))))
 
-(defun hash-join-inequality-count (join)
-  "Count bare cross-input scalar inequalities using C's scalar join default."
-  (let ((left-width (getf join :left-width))
-        (width (+ (getf join :left-width) (getf join :right-width))))
-    (count-if
-     (lambda (qual)
-       (when (and (eq (first qual) :binop)
-                  (member (second qual) '("<" "<=" ">" ">=") :test #'equal))
-         (let ((left (third qual)) (right (fourth qual)))
-           (when (and (eq (first left) :col) (eq (first right) :col))
-             (let ((a (second left)) (b (second right)))
-               (when (> a b) (rotatef a b))
-               (and (<= 1 a left-width) (< left-width b (1+ width))))))))
-     (where-conjuncts (getf join :qual)))))
+(defun join-inequality-cost-units (join term)
+  "Count operators in a scalar comparison that references both join inputs.
+A restriction on one input needs column statistics instead of scalarltjoinsel.
+Reject unknown operands and outer references to avoid guessing their slots."
+  (when (and (eq (first term) :binop)
+             (member (second term) '("<" "<=" ">" ">=") :test #'equal)
+             (not (getf join :qual-prefix-width)))
+    (multiple-value-bind (start end width) (join-input-slot-bounds join)
+      (let ((left nil) (right nil) (units 0))
+        (flet ((unsupported-p (node walk)
+                 (declare (ignore walk))
+                 (case (first node)
+                   (:col
+                    (let ((slot (1- (second node))))
+                      (cond ((not (<= 0 slot (1- width))) t)
+                            ((<= start slot (1- end)) (setf right t) nil)
+                            (t (setf left t) nil))))
+                   ((:binop :unary) (incf units) nil)
+                   ((:const :parameter) (values nil t))
+                   (otherwise t))))
+          (unless (some-local-plan-expression #'unsupported-p term)
+            (when (and left right) units)))))))
 
 (defun explain-join-row-estimate (join left-rows right-rows matches)
   "Apply calc_joinrel_size_estimate's preserved-side floor after all ON terms."
@@ -320,6 +328,36 @@ Only unfiltered base scans can use full-table distributions."
          (otherwise 1))
        (round matches)))
 
+(defun explain-join-qual-estimates (node relations outer-rows inner-rows)
+  "Return candidate selectivity, residual selectivity and cost per candidate.
+Hash keys restrict candidates before the filter runs. Nested loops evaluate
+every comparison on the Cartesian product. Decline an unknown nested-loop
+term because no other predicate bounds its candidates."
+  (let* ((join (second node))
+         (keys (getf join :hash-keys))
+         (qual (getf join :qual))
+         (terms (where-conjuncts (if keys (getf join :hash-residual qual) qual)))
+         (pairs (when keys (planner-equality-key-pairs join keys))) (factor 1.0d0) (units 0))
+    (dolist (term terms)
+      (let ((cost (join-inequality-cost-units join term))
+            (routine (explain-routine-qual-selectivity term)))
+        (cond (cost (incf units cost) (setf factor (/ factor 3)))
+              (routine (setf factor (* factor routine)))
+              ((and (eq (first term) :bool) (eq (second term) t)))
+              ((not keys)
+               (let ((pair (equality-join-key-offsets join term #'common-hash-join-key-type)))
+                 (unless pair (return-from explain-join-qual-estimates nil))
+                 (pushnew pair pairs :test #'equal)
+                 (incf units))))))
+    (let* ((fraction (when pairs
+                       (explain-equality-join-selectivity
+                        join (third node) (fourth node) relations outer-rows inner-rows nil pairs)))
+           (calls (explain-stored-scalar-cost (list qual)))
+           (cost (when calls (+ (* units 0.0025d0) calls))))
+      (cond (keys (values (or fraction 0.01d0) factor cost))
+            ((or fraction (null pairs))
+             (values 1.0d0 (* factor (or fraction 1.0d0)) cost))))))
+
 (defun explain-hash-join-estimates (node outer inner relations)
   "Estimate input, hash and match work, including spill before the first output."
   (let* ((join (second node))
@@ -328,73 +366,51 @@ Only unfiltered base scans can use full-table distributions."
          (outer-cost (plan-node-metadata-estimated-cost outer))
          (inner-cost (plan-node-metadata-estimated-cost inner)))
     (when (and outer-rows inner-rows)
-      (let* ((selectivity (or (explain-equality-join-selectivity
-                               join (third node) (fourth node) relations outer-rows inner-rows
-                               nil (getf join :hash-keys)) 0.01d0))
-             (candidates (* outer-rows inner-rows selectivity))
-             (candidate-count (max 1 (round candidates)))
-             (inequalities (hash-join-inequality-count join))
-             (qual (getf join :qual))
-             (routine-selectivity (loop with selectivity = 1.0d0
-                                        for term in (where-conjuncts qual)
-                                        for factor = (explain-routine-qual-selectivity term)
-                                        when factor do (setf selectivity (* selectivity factor))
-                                          finally (return selectivity)))
-             (rows (explain-join-row-estimate
-                    join outer-rows inner-rows
-                    (* candidates (expt (/ 1.0d0 3) inequalities) routine-selectivity)))
-             (routine-cost (explain-stored-scalar-cost (list qual)))
-             (spill-pages (getf join :hash-spill-pages)))
-        (if (and outer-cost inner-cost routine-cost)
-            (let* ((input-cost (+ outer-cost inner-cost (* 0.02d0 (+ outer-rows inner-rows))))
-                   (build-left-p (getf join :build-left-p))
-                   (probe (if build-left-p inner outer))
-                   (build-cost (if build-left-p outer-cost inner-cost))
-                   (build-rows (if build-left-p outer-rows inner-rows)))
-              (values rows
-                      (if spill-pages
-                          (+ input-cost spill-pages)
-                          (+ build-cost (* 0.02d0 build-rows)
-                             (or (plan-node-metadata-estimated-startup-cost probe) 0.0d0)))
-                      (+ input-cost (* 2 (or spill-pages 0))
-                         (* (+ 0.01d0 (* 0.0025d0 inequalities) routine-cost)
-                            candidate-count))))
-            rows)))))
+      (multiple-value-bind (selectivity filter-factor filter-cost)
+          (explain-join-qual-estimates node relations outer-rows inner-rows)
+        (let* ((candidates (* outer-rows inner-rows selectivity))
+               (rows (explain-join-row-estimate join outer-rows inner-rows (* candidates filter-factor)))
+               (spill-pages (getf join :hash-spill-pages)))
+          (if (and outer-cost inner-cost filter-cost)
+              (let* ((input-cost (+ outer-cost inner-cost (* 0.02d0 (+ outer-rows inner-rows))))
+                     (build-left-p (getf join :build-left-p))
+                     (probe (if build-left-p inner outer))
+                     (build-cost (if build-left-p outer-cost inner-cost))
+                     (build-rows (if build-left-p outer-rows inner-rows)))
+                (values rows
+                        (if spill-pages
+                            (+ input-cost spill-pages)
+                            (+ build-cost (* 0.02d0 build-rows)
+                               (or (plan-node-metadata-estimated-startup-cost probe) 0.0d0)))
+                        (+ input-cost (* 2 (or spill-pages 0))
+                           (* (+ 0.01d0 filter-cost) (max 1 (round candidates))))))
+              rows))))))
 
 (defun explain-nested-loop-estimates (node outer inner relations)
-  "Estimate independent nested loops with Cartesian, equality or routine predicates."
+  "Estimate independent nested loops with Cartesian, comparison or routine predicates."
   (let* ((join (second node))
-         (qual (getf join :qual))
-         (routine-selectivity (explain-routine-qual-selectivity qual))
-         (left (third node))
          (right (fourth node))
          (outer-rows (plan-node-metadata-estimated-rows outer))
          (inner-rows (plan-node-metadata-estimated-rows inner)))
     (when (and outer-rows inner-rows
                (member (getf join :type) '(:inner :cross :left))
                (not (physical-join-rescans-inner-p join right)))
-      (let* ((cartesian-p (or (null qual) (and (eq (first qual) :bool) (eq (second qual) t))))
-             (selectivity (or (when cartesian-p 1)
-                              routine-selectivity
-                              (explain-equality-join-selectivity join left right relations outer-rows inner-rows))))
+      (multiple-value-bind (candidate-factor selectivity filter-cost)
+          (explain-join-qual-estimates node relations outer-rows inner-rows)
         (when selectivity
-          (let* ((candidates (* outer-rows inner-rows))
+          (let* ((candidates (* outer-rows inner-rows candidate-factor))
                  (rows (explain-join-row-estimate join outer-rows inner-rows (* candidates selectivity)))
-                 (routine-cost (if routine-selectivity (explain-stored-scalar-cost (list qual)) 0.0d0))
                  (relation (when (member (first right) '(:seq-scan :index-scan))
                              (nth (second right) relations)))
                  (outer-total (plan-node-metadata-estimated-cost outer)))
-            (if (and outer-total routine-cost (plan-node-metadata-estimated-cost inner)
+            (if (and outer-total filter-cost (plan-node-metadata-estimated-cost inner)
                      (getf relation :table) (getf relation :path))
                 (values rows
                         (+ (plan-node-metadata-estimated-startup-cost outer)
                            (plan-node-metadata-estimated-startup-cost inner))
                         (+ outer-total
                            (nested-loop-inner-path-cost (getf relation :table) (getf relation :path) outer-rows)
-                           (* (+ 0.01d0 (if (or cartesian-p routine-selectivity) 0.0d0
-                                            (* 0.0025d0 (length (where-conjuncts qual))))
-                                 routine-cost)
-                              candidates)))
+                           (* (+ 0.01d0 filter-cost) candidates)))
                 rows)))))))
 
 (defun explain-stored-scalar-cost (expressions)

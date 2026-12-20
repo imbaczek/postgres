@@ -391,6 +391,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   The final 64 kB comparison passed 3/18 CPU pairs and 18/18 RSS pairs.
   Only bigint lag met the 3× median CPU target. The remaining cases
   include variable-width rows and the final output sort.
+- [x] Estimate computed scalar inequalities in P02/P06 joins. The
+  [comparison tests](BENCHMARKING-joins.md#computed-join-comparisons)
+  check row estimates and incremental costs against C. All 40 affected
+  execution pairs used less CPU and allocated fewer bytes.
+- [ ] Compare hash and nested-loop costs for small analyzed inputs.
+  At 240 × 60 rows the keyed residual cases used 8.76–11.67× C CPU.
+  Preserve early LIMIT and avoid unnecessary spill on wide inputs.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

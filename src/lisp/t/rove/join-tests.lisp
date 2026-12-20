@@ -835,6 +835,32 @@
                                  (setf (symbol-function 'check-for-interrupts) original)
                                  (close-sql-iterator iterator))))))
 
+(cl-spec:defproperty comparison-cost-follows-reordered-inputs
+    ((left (range integer 1 32)) (right (range integer 1 32)))
+  (:about join-inequality-cost-units)
+  (:trials (:normal 64))
+  (let ((join (list :left-width left :right-width right :reordered t :right-offset 0)))
+    (flet ((cost (a b)
+             (join-inequality-cost-units
+              join (list :binop "<" (list :binop "+" (list :col a) '(:const 1)) (list :col b)))))
+      (and (eql 2 (cost right (1+ right)))
+           (eql 2 (cost (+ left right) 1))
+           (null (cost 1 right))
+           (null (cost (1+ right) (+ left right)))
+           (null (cost 1 (1+ (+ left right))))))))
+
+(rove:deftest join-comparisons-preserve-unknown-and-short-circuit
+    (unit-check-property 'comparison-cost-follows-reordered-inputs)
+  (let ((test (bind-integer-row-comparison
+               '(:and (:binop "<" (:col 1 :type :int4) (:col 2 :type :int8) :type :bool)
+                 (:binop ">" (:binop "+" (:col 3 :type :int4) (:const 1 :type :int4) :type :int4)
+                  (:col 2 :type :int8) :type :bool) :type :bool))))
+    (rove:ok (funcall test #(1 2 2)))
+    (rove:ok (null (funcall test (vector 3 2 +int4-max+))))
+    (rove:ok (null (funcall test (vector +null+ 2 2))))
+    (rove:ok (handler-case (progn (funcall test (vector +null+ 2 +int4-max+)) nil)
+               (pg-error (condition) (equal (pg-error-sqlstate condition) "22003"))))))
+
 (rove:deftest bound-join-comparison-reads-current-parameters
     (let ((qualify (bind-select-join-pair
                     '(:qual (:binop "<" (:binop "+" (:col 1 :type :int4)

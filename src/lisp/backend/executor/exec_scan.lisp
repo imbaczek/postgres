@@ -126,13 +126,26 @@ can itself park.  A new cursor restores coverage if an earlier park released it.
      (or right-origins (make-array (length right) :initial-element nil))
      offset)))
 
+(defun integer-row-comparison-p (expression)
+  "Recognize integer comparison trees safe to evaluate on a borrowed join row."
+  (case (and (consp expression) (first expression))
+    (:and (and (integer-row-comparison-p (second expression))
+               (integer-row-comparison-p (third expression))))
+    (:binop (and (eq (expr-type expression) :bool)
+                 (simple-routine-expression-p expression t t)))))
+
 (defun bind-integer-row-comparison (expression)
-  "Prepare a checked row predicate for a join or filter. SQL NULL rejects the row."
-  (when (and (consp expression) (eq (first expression) :binop)
-             (eq (expr-type expression) :bool)
-             (simple-routine-expression-p expression t t))
-    (let ((evaluate (make-simple-routine-expression-evaluator expression :row)))
-      (lambda (row) (true-p (funcall evaluate row))))))
+  "Bind the checked comparisons once. Preserve SQL UNKNOWN until the final test."
+  (when (integer-row-comparison-p expression)
+    (labels ((bind-term (term)
+               (if (eq (first term) :and)
+                   (let ((left (bind-term (second term))) (right (bind-term (third term))))
+                     (lambda (row)
+                       (let ((value (funcall left row)))
+                         (when value (sql-3val-and value (funcall right row))))))
+                   (make-simple-routine-expression-evaluator term :row))))
+      (let ((evaluate (bind-term expression)))
+        (lambda (row) (true-p (funcall evaluate row)))))))
 
 (defun bind-select-join-pair (join &optional reuse-row-p)
   "Bind the row layout and qualification once per nested or lateral join.

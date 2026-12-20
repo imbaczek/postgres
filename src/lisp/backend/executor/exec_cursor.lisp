@@ -2869,7 +2869,8 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                     (make-count-join-probe-iterator left-node relations probe)
                     (make-physical-plan-iterator left-node relations))
            (make-physical-plan-iterator (fourth node) relations)
-           metadata count-only-p reuse-row-p probe)))))
+           ;; COUNT consumes each match before the next pull.
+           metadata count-only-p (or count-only-p reuse-row-p) probe)))))
 
 (defun make-distinct-on-sort-filter (order indices)
   "Keep the first sorted item for each DISTINCT ON key, detaching only its key values."

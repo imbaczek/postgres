@@ -551,25 +551,27 @@ sorting and adjacent equality. The remaining key order controls sort priority."
                    keys)
         keys)))
 
+(defun join-input-slot-bounds (join)
+  "Return the right input's half-open slot interval and combined row width."
+  (let* ((left (getf join :left-width))
+         (right (getf join :right-width))
+         (start (if (getf join :reordered) (getf join :right-offset) left)))
+    (values start (+ start right) (+ left right))))
+
 (defun equality-join-key-offsets (join qual compatible-types-p)
   "Return the two input offsets for a bare column equality with compatible types."
   (declare (dynamic-extent compatible-types-p))
   (multiple-value-bind (a b equality-p) (equality-column-references qual)
     (when (and equality-p (not (getf join :qual-prefix-width))
                (funcall compatible-types-p (expr-type a) (expr-type b)))
-      (let* ((start (if (getf join :reordered)
-                        (getf join :right-offset)
-                        (getf join :left-width)))
-             (end (+ start (getf join :right-width)))
-             (width (+ (getf join :left-width) (getf join :right-width)))
-             (a (1- (second a)))
-             (b (1- (second b))))
-        (when (and (<= 0 a) (< a width) (<= 0 b) (< b width))
-          (cond
-            ((and (not (<= start a (1- end))) (<= start b (1- end)))
-             (cons a (- b start)))
-            ((and (not (<= start b (1- end))) (<= start a (1- end)))
-             (cons b (- a start)))))))))
+      (multiple-value-bind (start end width) (join-input-slot-bounds join)
+        (let ((a (1- (second a))) (b (1- (second b))))
+          (when (and (<= 0 a) (< a width) (<= 0 b) (< b width))
+            (cond
+              ((and (not (<= start a (1- end))) (<= start b (1- end)))
+               (cons a (- b start)))
+              ((and (not (<= start b (1- end))) (<= start a (1- end)))
+               (cons b (- a start))))))))))
 
 (defun integer-join-key-offsets (join qual)
   "Recognize signed integer equality for executor paths that require integer keys."
@@ -597,10 +599,9 @@ sorting and adjacent equality. The remaining key order controls sort priority."
           (if (and physical-p
                    (= (length (getf prepared :join-order)) 2)
                    (eq (first input) :nested-loop-join)
-                   (integer-join-key-offsets (second input) join-qual))
-              ;; Both Vars have their final source slots at this two-way join,
-              ;; even if scan order changed. Test the equality here so failed
-              ;; pairs do not need an owned result row.
+                   (integer-row-comparison-p join-qual))
+              ;; Both inputs have their final slots here even after reordering.
+              ;; Reject failed pairs before returning a row to the parent.
               (setf (getf (second input) :qual) join-qual)
               (setf input (list :filter join-qual input))))))
     (when degenerate-having-p

@@ -746,13 +746,15 @@ def verify_composite_estimates(connection, reference):
             peer.query(f"INSERT INTO keys_{side} SELECT id % 3, k FROM diff_{side} WHERE id < 240")
             peer.query(f"ANALYZE keys_{side}")
     # Two shared non-NULL keys with three independent buckets of 20 rows each.
-    sql = "SELECT l.id, r.k FROM keys_left l JOIN keys_right r ON l.k = r.k AND r.id = l.id"
+    keyed = "SELECT l.id, r.k FROM keys_left l JOIN keys_right r ON l.k = r.k"
+    sql = keyed + " AND r.id = l.id"
     for suffix in ("", " AND r.k = l.k", " LIMIT 1"):
         node, _ = hash_join_metrics(connection, sql + suffix)
         assert node["Plan Rows"] == 2400, node
         assert node["Actual Rows"] == (1 if "LIMIT" in suffix else 2400), node
     plan = json.loads(reference.query("EXPLAIN (FORMAT JSON) " + sql)[0][0])[0]["Plan"]
     assert plan["Plan Rows"] == 2400, plan
+    verify_computed_comparisons(connection, reference, keyed)
     # Leave only the right-only key. A small inner now favors a nested loop.
     for peer in (connection, reference):
         peer.query("DELETE FROM keys_right WHERE k IS NULL OR k <> 4")
@@ -765,6 +767,30 @@ def verify_composite_estimates(connection, reference):
     assert sorted(connection.query(outer)) == sorted(reference.query(outer))
     for peer in (connection, reference):
         peer.query("DROP TABLE keys_left, keys_right")
+
+
+def verify_computed_comparisons(connection, reference, keyed):
+    """Compare selectivity and incremental cost on the same candidate pairs."""
+    for kind, base, terms in (
+        ("Hash Join", keyed, ("l.id + 1 < r.id", "r.id * 2 >= l.id + 1",
+                              "l.id + 1 < r.id AND r.id - 2 <= l.id")),
+        ("Nested Loop", keyed.replace("l.k = r.k", "l.id < r.id"), ("l.id * 2 < r.id + 1",)),
+    ):
+        for term in (None, *terms):
+            sql = base
+            if term:
+                sql = base + " AND " + term if kind == "Hash Join" else base.replace("l.id < r.id", term)
+            nodes, _ = explain_plan_nodes(connection, sql)
+            actual = next(n for n in nodes if n["Node Type"] == kind)
+            expected = json.loads(reference.query(
+                "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql)[0][0])[0]["Plan"]
+            for field in ("Plan Rows", "Actual Rows"):
+                assert actual[field] == expected[field], (sql, field, actual, expected)
+            difference = actual["Total Cost"] - expected["Total Cost"]
+            if term is None:
+                base_difference = difference
+            else:
+                assert abs(difference - base_difference) <= 0.02, (sql, actual, expected)
 
 
 def verify_cross_type_keys(connection, reference):
