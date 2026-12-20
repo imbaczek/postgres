@@ -36,7 +36,9 @@ Safe to share across threads and concurrent matches."
 (defun compile-plan (source ignore-case capture)
   (let* ((primary (are-compile-general source ignore-case capture))
          (secondary (when (or (null primary)
-                              (and (are-backref-p primary) (not (are-backref-delimited-repeat primary))))
+                              (and (are-backref-p primary)
+                                   (not (are-backref-delimited-repeat primary))
+                                   (not (are-backref-fast-ascii primary))))
                       (are-compile-capture-sequence source ignore-case t))))
     (when (or primary secondary)
       (cons (or primary secondary) (when primary secondary)))))
@@ -138,7 +140,9 @@ Create with MAKE-WORKSPACE; use for at most one active match at a time."
   busy-p)
 
 (defun make-program-scratch (program maximum-length capture)
-  (when (and (are-backref-p program) (are-backref-delimited-repeat program))
+  (when (and (are-backref-p program)
+             (or (are-backref-delimited-repeat program)
+                 (are-backref-fast-ascii program)))
     (return-from make-program-scratch nil))
   (flet ((fixnums (size) (when (plusp size) (make-array size :element-type 'fixnum)))
          (bits (size) (when (plusp size) (make-array size :element-type 'bit)))
@@ -307,6 +311,10 @@ capacity >= (LENGTH TEXT) and not currently in use."
       (when (literal-choices-p program)
         (check-workspace workspace pattern text)
         (return-from match-p (not (null (find-literal-choice program text 0 (length text))))))
+      (when (and (are-backref-p program) (are-backref-fast-ascii program))
+        (check-workspace workspace pattern text)
+        (return-from match-p
+          (not (null (are-exec-fast-ascii-backref (are-backref-fast-ascii program) text nil nil)))))
       (when (< (length text) 256)
         (cond
           ((literal-program-p program)

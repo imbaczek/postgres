@@ -200,9 +200,9 @@
                 (eq :cancelled
                     (catch 'cancel
                       (funcall api pattern text :workspace workspace
-                               :poll (lambda ()
-                                       (when (>= (incf polls) cancel-after)
-                                         (throw 'cancel :cancelled))))
+                                                :poll (lambda ()
+                                                        (when (>= (incf polls) cancel-after)
+                                                          (throw 'cancel :cancelled))))
                       :completed))
                 () "~A completed before polling enough to cancel on ~D characters."
                 api (length text))
@@ -873,7 +873,7 @@
                   () "Wrong capture dissection for ~s on ~s" pattern subject)
           (assert (equal (list (1+ begin) (1+ finish) (length starts))
                          (multiple-value-list (scan-into scanner-into text starts ends
-                                                          :start 1 :end end))))
+                                                         :start 1 :end end))))
           (assert (equalp starts (shift expected-starts)))
           (assert (equalp ends (shift expected-ends))))))))
 
@@ -1332,7 +1332,7 @@
                       (lambda () (match-p re-br "a-a" :workspace small-ws))
                       (lambda () (match-span re-macro "int x;" :workspace small-ws))))
       (assert (nth-value 1 (ignore-errors (funcall fn)))))))
-  (defun test-phase2-vm-and-compile-paths ()
+(defun test-phase2-vm-and-compile-paths ()
   ;; Anchored direct-VM unique-end patterns, scan-into zero-clobber & slice offsets,
   ;; and backtracking through repeated prefix tags.
   (let* ((re-def "^[ 	]*(?:async )?def ([A-Za-z_][A-Za-z_0-9]*)\\(([^()]*)\\)[ 	]*:")
@@ -1465,7 +1465,7 @@
                                               (pg-are::are-nfa-assertions nfa)
                                               (length (pg-are::are-nfa-atoms nfa))
                                               (pg-are::are-nfa-fold nfa))))))))))
-  (defun test-phase3-long-poles ()
+(defun test-phase3-long-poles ()
   ;; 1. Word-boundary and multiline assertion-aware literal-anchor & required-prefix prefilters.
   (let ((re-wb (compile-pattern "\\yMemoryContextReset\\y" :capture nil))
         (re-ml (compile-pattern "(?n)^#define[ 	]+[A-Z_]+" :capture nil))
@@ -1590,8 +1590,105 @@
         (assert (and (= ms 4) (= me 22) (= n 2)))
         (assert (string= "example.com" (subseq u-opt (svref s2 0) (svref e2 0))))
         (assert (and (null (svref s2 1)) (null (svref e2 1))))))))
-  ;; Verify invalid workspace errors still trigger on fast paths.
-  (defun run-tests ()
+(defun test-phase4-backrefs-and-multiline ()
+  ;; 1. Fast ASCII backreferences: :delimited-tag and :word-dup.
+  (let ((re-html (compile-pattern "<([a-z]+)>[^<]*</\\1>"))
+        (re-dup (compile-pattern "\\m([a-z]{3,}) \\1\\M"))
+        (re-dup-max (compile-pattern "\\m([a-z]{2,4}) \\1\\M")))
+    (assert (pg-are::are-backref-fast-ascii (car (pg-are::compiled-pattern-boolean-plan re-html))))
+    (assert (pg-are::are-backref-fast-ascii (car (pg-are::compiled-pattern-boolean-plan re-dup))))
+    (assert (match-p re-html "<div>hello</div>"))
+    (assert (equal '(3 6) (multiple-value-list (match-span re-html "xx<div>hello</div>yy"))))
+    (assert (equal '(4 5) (multiple-value-list (match-span re-html "<a><b>hi</b></a>"))))
+    (assert (not (match-p re-html "<div>hello</span>")))
+    (assert (equal '(3 6) (multiple-value-list (match-span re-html "λ <div>ok</div>"))))
+    (assert (match-p re-dup "the the"))
+    (assert (equal '(4 7) (multiple-value-list (match-span re-dup "foo bar bar baz"))))
+    (assert (not (match-p re-dup "ahello hello")))
+    (assert (not (match-p re-dup "hello helloa")))
+    (assert (not (match-p re-dup "hi hi")))
+    (assert (match-p re-dup-max "abcd abcd"))
+    (assert (not (match-p re-dup-max "abcde abcde")))
+    (assert (equal '(2 7) (multiple-value-list (match-span re-dup "λ hello hello!"))))
+    ;; Poll cancellation and workspace validation.
+    (let ((big (make-string 10000 :element-type 'base-char :initial-element #\a))
+          (polls 0))
+      (replace big "<div>" :start1 9000)
+      (replace big "</div>" :start1 9010)
+      (assert (eq :cancelled
+                  (catch 'stop
+                    (match-p re-html big :poll (lambda ()
+                                                 (when (= (incf polls) 2)
+                                                   (throw 'stop :cancelled)))))))
+      (let ((small-ws (make-workspace re-html 4)))
+        (assert (nth-value 1 (ignore-errors (match-p re-html "<a></a>" :workspace small-ws)))))))
+  ;; 2. Multiline ^LITERAL direct-VM fast path (scan & scan-into).
+  (let* ((sc-ml (create-scanner "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+         (sc-ml-into (create-scanner-into "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+         (s1 (vector :keep))
+         (e1 (vector :keep))
+         (blob (format nil "int x;~%/* #define NO */~%#define FIRST_DEF 1~%#define SECOND_DEF 2~%")))
+    (multiple-value-bind (ms me cs ce) (scan sc-ml blob)
+      (assert (string= "#define FIRST_DEF" (subseq blob ms me)))
+      (assert (string= "FIRST_DEF" (subseq blob (svref cs 0) (svref ce 0)))))
+    (multiple-value-bind (ms me n) (scan-into sc-ml-into blob s1 e1)
+      (assert (and (= n 1) (string= "#define FIRST_DEF" (subseq blob ms me))))
+      (assert (string= "FIRST_DEF" (subseq blob (svref s1 0) (svref e1 0)))))
+    ;; Slice :start acts as BOL.
+    (let* ((mid "xx#define SLICE_DEF 1")
+           (disp (make-array (- (length mid) 2) :element-type 'character
+                                                :displaced-to mid :displaced-index-offset 2)))
+      (multiple-value-bind (ms me n) (scan-into sc-ml-into mid s1 e1 :start 2)
+        (assert (and (= ms 2) (= n 1) (string= "#define SLICE_DEF" (subseq mid ms me))))
+        (assert (string= "SLICE_DEF" (subseq mid (svref s1 0) (svref e1 0)))))
+      (multiple-value-bind (ms me cs ce) (scan sc-ml disp)
+        (assert (and (= ms 0) (string= "SLICE_DEF" (subseq disp (svref cs 0) (svref ce 0))))))
+      ;; Miss leaves output vectors untouched.
+      (setf (svref s1 0) :untouched)
+      (assert (null (scan-into sc-ml-into mid s1 e1)))
+      (assert (eq (svref s1 0) :untouched))))
+  ;; 3. Lazy fallback contract for top-level :sequence captures (rebar-log-5).
+  (let* ((pat "^([^ ]+ [^ ]+) ([DIWEF])[1234]: ((?:(?:\\[[^\\]]*?\\]|\\([^\\)]*?\\)): )*)(.*?) \\{([^\\}]*)\\}$")
+         (src (coerce pat 'simple-string))
+         (tree (pg-are::are-parse-regular src 0 :advanced nil nil nil nil nil nil 4096)))
+    (loop for i from 1 to 5
+          do (assert (pg-are::scan-capture-plan-fast-p tree i nil))))
+  ;; 4. Specialized SWAR prefix-value scanner (^PREFIX CLASS1* (CLASS2+)).
+  (let* ((sc-hdr (create-scanner "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-hdr-into (create-scanner-into "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-uncap (create-scanner "(?i)^host:[ 	]*[^ \\r\\n]+" :single-line-mode t))
+         (s1 (vector :keep)) (e1 (vector :keep)))
+    (let ((hit "Content-Type: application/json; charset=utf-8")
+          (hit-ws "CONTENT-TYPE:   ;foo")
+          (hit-uni "content-type: text/λ; x")
+          (hit-short "content-type:a"))
+      (multiple-value-bind (ms me n) (scan-into sc-hdr-into hit s1 e1)
+        (assert (and (= ms 0) (= me 30) (= n 1)))
+        (assert (string= "application/json" (subseq hit (svref s1 0) (svref e1 0)))))
+      ;; Subset backtrack: when CLASS2 stops immediately after CLASS1*, give back 1 char.
+      (multiple-value-bind (ms me n) (scan-into sc-hdr-into hit-ws s1 e1)
+        (assert (and (= ms 0) (= me 16) (= n 1)))
+        (assert (string= " " (subseq hit-ws (svref s1 0) (svref e1 0)))))
+      (multiple-value-bind (ms me cs ce) (scan sc-hdr hit-uni)
+        (assert (and (= ms 0) (= me 20)))
+        (assert (string= "text/λ" (subseq hit-uni (svref cs 0) (svref ce 0)))))
+      (multiple-value-bind (ms me n) (scan-into sc-hdr-into hit-short s1 e1)
+        (assert (and (= ms 0) (= me 14) (= n 1)))
+        (assert (string= "a" (subseq hit-short (svref s1 0) (svref e1 0)))))
+      ;; Slice :start/:end and miss preservation.
+      (let ((padded (concatenate 'string "xx" hit "yy")))
+        (multiple-value-bind (ms me n) (scan-into sc-hdr-into padded s1 e1 :start 2 :end (+ 2 (length hit)))
+          (assert (and (= ms 2) (= me 32) (= n 1)))
+          (assert (string= "application/json" (subseq padded (svref s1 0) (svref e1 0))))))
+      (setf (svref s1 0) :untouched)
+      (assert (null (scan-into sc-hdr-into "Content-Length: 1024" s1 e1)))
+      (assert (null (scan-into sc-hdr-into "Content-Type:" s1 e1)))
+      (assert (null (scan-into sc-hdr-into "Content-Type:;" s1 e1)))
+      (assert (eq (svref s1 0) :untouched))
+      ;; Uncaptured variant (len < 8 prefix, scalar fallback).
+      (assert (equalp '(0 17 #() #()) (multiple-value-list (scan sc-uncap "HOST: example.com ok")))))))
+;; Verify invalid workspace errors still trigger on fast paths.
+(defun run-tests ()
   (assert (zerop (pg-are::are-lookaround-list-frontier-size nil)))
   ;; Without a lock, an uninitialized cache must stay private to each call.
   (let ((cell nil))
@@ -1610,6 +1707,7 @@
   (test-simd-and-dispatch-fast-paths)
   (test-phase2-vm-and-compile-paths)
   (test-phase3-long-poles)
+  (test-phase4-backrefs-and-multiline)
   (test-high-byte-and-field-boundaries)
   (test-backref-and-sequence-edge-cases)
   (test-portable-matches)

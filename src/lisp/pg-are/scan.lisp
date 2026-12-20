@@ -28,7 +28,7 @@
       (walk tree))))
 
 (defun scan-program (tree fold lookarounds source)
-  (let ((program (are-build-nfa tree fold (not (null (are-nfa-first-capture tree))) lookarounds t)))
+  (let ((program (are-build-nfa tree fold (not (null (are-nfa-first-capture tree))) lookarounds t :scan)))
     (or (when (or (are-wide-nfa-p program) (and program (are-nfa-extractable-p program)))
           program)
         (are-build-general-reference tree fold lookarounds (not (null lookarounds)) t t)
@@ -43,14 +43,31 @@
           (cons prefix suffix)
           (scan-program selected fold lookarounds source)))))
 
+(defun scan-node-has-lookaround-or-backref-p (node)
+  (when (consp node)
+    (case (first node)
+      ((:lookaround :backref) t)
+      (:capture (scan-node-has-lookaround-or-backref-p (second node)))
+      (:repeat (scan-node-has-lookaround-or-backref-p (second node)))
+      ((:sequence :alternate) (some #'scan-node-has-lookaround-or-backref-p (rest node))))))
+
 (defun scan-capture-plan-fast-p (tree index fold)
   "Return T when SCAN-CAPTURE-PLAN on INDEX is guaranteed to compile via trim or
-an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
+an NFA/sequence capture plan within +ARE-COMPILE-WORK-LIMIT+."
   (let ((selected (select-capture-in-tree tree index)))
     (or (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
           (and (typep pre 'fixnum) (typep suf 'fixnum)))
         (and (<= (are-nfa-build-steps selected fold) +are-compile-work-limit+)
-             (are-capture-plan-supported-p selected)))))
+             (or (are-capture-plan-supported-p selected)
+                 ;; A top-level :SEQUENCE whose direct child holds the sole
+                 ;; capture (no enclosing :ALTERNATE) and has no nested
+                 ;; constrained/lookaround nodes is split cleanly at mixed
+                 ;; preference boundaries by ARE-BUILD-CAPTURE-SEQUENCE.
+                 (and (consp selected) (eq (first selected) :sequence)
+                      (let ((first (are-nfa-first-capture selected)))
+                        (and first
+                             (member first (rest selected) :test #'eq)
+                             (not (scan-node-has-lookaround-or-backref-p selected))))))))))
 
 (defstruct scan-capture-layout
   (count 0 :read-only t)
@@ -70,7 +87,7 @@ an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
             ;; An earlier capture is a dissection boundary for later captures.
             ;; Keep the original capture tree intact when building the layout.
             (let* ((program (are-build-capture-sequence (list :sequence tree) fold lookarounds
-                                                       (not (null lookarounds)) t))
+                                                        (not (null lookarounds)) t))
                    (steps (when program (are-capture-sequence-steps program)))
                    (entries (when (and steps (null (rest steps)))
                               (are-capture-sequence-step-nested-captures (first steps)))))
@@ -100,7 +117,7 @@ an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
                   (scan-capture-layout-lookarounds layout) subject nil nil
                   (lambda ()
                     (are-store-nested-captures (scan-capture-layout-entries layout) subject begin end
-                                              local-starts local-ends nil origins next-origins budget)
+                                               local-starts local-ends nil origins next-origins budget)
                     t)
                   *are-backref-frontier*))
                ;; Nested splits reuse two endpoint bitsets within this span.
@@ -462,21 +479,21 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                               when (tail-matches-p hit) return t
                                 do (setf pos (1+ (the fixnum hit)))))))
         (%string-layout-case text
-          (simple-base-string
-           #+(and little-endian 64-bit sb-unicode)
-           (when (and (not fold-first) (< code 128))
-             (return-from scan-prefilter-find-folded-literal
-               (if (>= (- search-end start) 8)
-                   (do-swar-byte-masks
-                       (base mask text start search-end (swar-broadcast code) :ascii t)
-                     (do-swar-mask-hits (hit base mask)
-                       (when (tail-matches-p hit)
-                         (return-from scan-prefilter-find-folded-literal t))))
-                   (loop for pos of-type fixnum from start below search-end
-                         when (and (= (char-code (char text pos)) code) (tail-matches-p pos))
-                           return t))))
-           (search-loop))
-          ((simple-array character (*)) (search-loop)))))))
+                             (simple-base-string
+                              #+(and little-endian 64-bit sb-unicode)
+                              (when (and (not fold-first) (< code 128))
+                                (return-from scan-prefilter-find-folded-literal
+                                  (if (>= (- search-end start) 8)
+                                      (do-swar-byte-masks
+                                          (base mask text start search-end (swar-broadcast code) :ascii t)
+                                        (do-swar-mask-hits (hit base mask)
+                                          (when (tail-matches-p hit)
+                                            (return-from scan-prefilter-find-folded-literal t))))
+                                      (loop for pos of-type fixnum from start below search-end
+                                            when (and (= (char-code (char text pos)) code) (tail-matches-p pos))
+                                              return t))))
+                              (search-loop))
+                             ((simple-array character (*)) (search-loop)))))))
 
 (defun scan-prefilter-find-char-pair (text start end char0 delta char1)
   "Return T if CHAR0 (and CHAR1 at +DELTA when DELTA is non-NIL) occurs in TEXT[START, END)."
@@ -1112,7 +1129,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   ;; A one-character repeat has a unique split if it excludes every
   ;; possible first character of its mandatory successor.
   (let ((node (loop for child = (are-nfa-unwrap-singleton-sequences node)
-                       then (are-nfa-unwrap-singleton-sequences (second child))
+                      then (are-nfa-unwrap-singleton-sequences (second child))
                     while (and (consp child) (eq (first child) :capture))
                     finally (return child)))
         (code (are-leading-exact-code next-node)))
@@ -1159,7 +1176,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   (when tail-nodes
     (or (direct-vm-delimited-repeat-p node (first tail-nodes))
         (let ((inner (loop for child = (are-nfa-unwrap-singleton-sequences node)
-                                then (are-nfa-unwrap-singleton-sequences (second child))
+                             then (are-nfa-unwrap-singleton-sequences (second child))
                            while (and (consp child) (eq (first child) :capture))
                            finally (return child))))
           (when (and (consp inner) (eq (first inner) :repeat))
@@ -1238,7 +1255,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                     (or (not capture) (direct-vm-width-ordered-seq-p prefix tail)))
           return nil
         when capture do (setf prefix (rest tail))
-        finally (return t)))
+          finally (return t)))
 
 (defun direct-vm-eligible-p (node &optional ignore-invariant)
   "Check that NODE uses only constructs where single-pass backtracking matches ARE semantics."
@@ -2451,27 +2468,257 @@ maximal leftmost-longest match end)."
                              (and (consp n) (eq (first n) :class))))
                        prefix)))))))))
 
+(defun scan-try-anchored-prefix-value (middle fold count into-p)
+  "Compile a specialized zero-backtrack scanner for anchored
+^PREFIX CLASS1* (CLASS2+) (or uncaptured ^PREFIX CLASS1* CLASS2+)
+where PREFIX is a nonempty ASCII literal sequence and CLASS1 is a subset
+of CLASS2."
+  (when (<= count 1)
+    (let* ((flat (labels ((flatten (nodes)
+                            (loop for n in nodes
+                                  append (if (and (consp n) (eq (first n) :sequence))
+                                             (flatten (rest n))
+                                             (list n)))))
+                   (flatten middle)))
+           (len (length flat)))
+      (when (>= len 3)
+        (let* ((last-node (nth (1- len) flat))
+               (prev-node (nth (- len 2) flat))
+               (prefix-nodes (subseq flat 0 (- len 2)))
+               (cap-p (and (consp last-node) (eq (first last-node) :capture)))
+               (tail-rep (if cap-p
+                             (are-nfa-unwrap-singleton-sequences (second last-node))
+                             last-node)))
+          (when (and (= count (if cap-p 1 0))
+                     (every (lambda (x) (typep x '(integer 0 127))) prefix-nodes)
+                     (consp prev-node) (eq (first prev-node) :repeat)
+                     (eql (third prev-node) 0) (null (fourth prev-node))
+                     (not (eq (fifth prev-node) :shorter))
+                     (consp (second prev-node)) (eq (first (second prev-node)) :class)
+                     (consp tail-rep) (eq (first tail-rep) :repeat)
+                     (eql (third tail-rep) 1) (null (fourth tail-rep))
+                     (not (eq (fifth tail-rep) :shorter))
+                     (consp (second tail-rep)) (eq (first (second tail-rep)) :class))
+            (multiple-value-bind (lo1 hi1 na1 nar1) (direct-vm-class-masks (second prev-node) fold)
+              (multiple-value-bind (lo2 hi2 na2 nar2) (direct-vm-class-masks (second tail-rep) fold)
+                (when (and (not nar1) (not nar2)
+                           (zerop (logandc2 lo1 lo2))
+                           (zerop (logandc2 hi1 hi2))
+                           (<= na1 na2))
+                  (let* ((plen (length prefix-nodes))
+                         (pbytes (coerce (loop for c in prefix-nodes
+                                               collect (if (and fold (<= 65 c 90)) (+ c 32) c))
+                                         '(simple-array (unsigned-byte 8) (*))))
+                         (lut2 (let ((tab (make-array 128 :element-type '(unsigned-byte 8) :initial-element 0)))
+                                 (dotimes (c 128 tab)
+                                   (when (if (< c 64) (logbitp c lo2) (logbitp (- c 64) hi2))
+                                     (setf (aref tab c) 1)))))
+                         (swar-p #+(and sbcl little-endian 64-bit) (<= 8 plen 16)
+                                 #-(and sbcl little-endian 64-bit) nil)
+                         (pword0 0) (pmask0 0) (pword1 0) (pmask1 0)
+                         (min-width (the fixnum (1+ plen)))
+                         (lo1 lo1) (hi1 hi1) (na1-p (= na1 1))
+                         (na2-p (= na2 1)))
+                    (declare (type (unsigned-byte 64) lo1 hi1 pword0 pmask0 pword1 pmask1)
+                             (type (simple-array (unsigned-byte 8) (128)) lut2)
+                             (type fixnum plen min-width))
+                    (when swar-p
+                      (dotimes (i 8)
+                        (let ((b (aref pbytes i)))
+                          (setf pword0 (logior pword0 (ash b (* i 8))))
+                          (when (and fold (<= 97 b 122))
+                            (setf pmask0 (logior pmask0 (ash #x20 (* i 8)))))))
+                      (let ((off (- plen 8)))
+                        (dotimes (i 8)
+                          (let ((b (aref pbytes (+ off i))))
+                            (setf pword1 (logior pword1 (ash b (* i 8))))
+                            (when (and fold (<= 97 b 122))
+                              (setf pmask1 (logior pmask1 (ash #x20 (* i 8)))))))))
+                    (flet ((run (text start end out-starts out-ends)
+                             (declare (optimize (speed 3) (safety 0)))
+                             (let ((base-p (typep text 'simple-base-string)))
+                               (if base-p
+                                   (let ((tlen (length (the simple-base-string text))))
+                                     (declare (type fixnum tlen))
+                                     (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                                                  (<= 0 (the fixnum start) (the fixnum end) tlen))
+                                       (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end tlen)))
+                                   (progn
+                                     (check-type text string)
+                                     (unless (<= 0 start end (length text))
+                                       (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))))
+                               (when out-starts (check-scan-output out-starts out-ends count))
+                               (let ((start (the fixnum start)) (end (the fixnum end)))
+                                 (declare (type fixnum start end))
+                                 (when (>= (the fixnum (- end start)) min-width)
+                                   (let* ((simple (or base-p (simple-string-p text)))
+                                          (subject (if simple text (scan-subject text start end)))
+                                          (offset (if simple 0 start))
+                                          (from (the fixnum (- start offset)))
+                                          (to (the fixnum (- end offset))))
+                                     (declare (type simple-string subject) (type fixnum offset from to))
+                                     (macrolet ((finish-match ()
+                                                  `(let* ((ws-start (the fixnum (+ from plen)))
+                                                          (pos ws-start))
+                                                     (declare (type fixnum ws-start pos))
+                                                     (loop while (< pos to)
+                                                           for c of-type (unsigned-byte 32) = (char-code (char subject pos))
+                                                           while (if (< c 128)
+                                                                     (if (< c 64) (logbitp c lo1) (logbitp (- c 64) hi1))
+                                                                     na1-p)
+                                                           do (incf pos))
+                                                     (let ((cap-end pos))
+                                                       (declare (type fixnum cap-end))
+                                                       (loop while (< cap-end to)
+                                                             for c of-type (unsigned-byte 32) = (char-code (char subject cap-end))
+                                                             while (if (< c 128)
+                                                                       (= 1 (aref lut2 c))
+                                                                       na2-p)
+                                                             do (incf cap-end))
+                                                       (let ((cap-start pos))
+                                                         (declare (type fixnum cap-start))
+                                                         (when (= cap-end pos)
+                                                           (when (= pos ws-start) (return-from match-block nil))
+                                                           (setf cap-start (the fixnum (1- pos))))
+                                                         (let ((abs-end (the fixnum (+ offset cap-end))))
+                                                           (if out-starts
+                                                               (progn
+                                                                 (when cap-p
+                                                                   (setf (svref out-starts 0) (the fixnum (+ offset cap-start))
+                                                                         (svref out-ends 0) abs-end))
+                                                                 (values start abs-end count))
+                                                               (if cap-p
+                                                                   (let ((s (make-array 1))
+                                                                         (e (make-array 1)))
+                                                                     (setf (svref s 0) (the fixnum (+ offset cap-start))
+                                                                           (svref e 0) abs-end)
+                                                                     (values start abs-end s e))
+                                                                   (values start abs-end #() #())))))))))
+                                       (block match-block
+                                         (if base-p
+                                             (let ((subject (the simple-base-string subject)))
+                                               (declare (type simple-base-string subject))
+                                               #+(and sbcl little-endian 64-bit)
+                                               (when swar-p
+                                                 (sb-sys:with-pinned-objects (subject)
+                                                   (let ((sap (sb-sys:vector-sap subject)))
+                                                     (unless (and (= (logior (sb-sys:sap-ref-64 sap from) pmask0) pword0)
+                                                                  (= (logior (sb-sys:sap-ref-64 sap (the fixnum (+ from plen -8))) pmask1) pword1))
+                                                       (return-from match-block nil))))
+                                                 (return-from match-block (finish-match)))
+                                               (loop for i of-type fixnum from 0 below plen
+                                                     for c of-type (unsigned-byte 32) =
+                                                                                      (char-code (char subject (the fixnum (+ from i))))
+                                                     do (when (and fold (<= 65 c 90)) (incf c 32))
+                                                        (unless (= c (aref pbytes i))
+                                                          (return-from match-block nil)))
+                                               (finish-match))
+                                             (progn
+                                               (loop for i of-type fixnum from 0 below plen
+                                                     for c of-type (unsigned-byte 32) =
+                                                                                      (char-code (char subject (the fixnum (+ from i))))
+                                                     do (when (and fold (<= 65 c 90)) (incf c 32))
+                                                        (unless (= c (aref pbytes i))
+                                                          (return-from match-block nil)))
+                                               (finish-match)))))))))))
+                      (declare (inline run))
+                      (values (lambda (text start end) (run text start end nil nil))
+                              (when into-p
+                                (lambda (text start end starts ends)
+                                  (run text start end starts ends)))))))))))))))
+
 (defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source into-p)
   "Compile an anchored direct scanner when the VM can select the complete match."
   (when (and (null lookarounds) (not newline-anchor) (<= count 32))
     (let ((tree (are-nfa-unwrap-singleton-sequences resolved)))
       (when (and (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos) (cddr tree))
         (let* ((require-eos (eq (car (last tree)) :eos))
-               (middle (if require-eos (butlast (cddr tree)) (cddr tree)))
-               (vm (compile-direct-vm middle count require-eos fold)))
-          ;; A prefix can stop before END only when the VM has one possible path
-          ;; (or ends in a greedy CLASS1* CLASS2+ with CLASS1 subset of CLASS2).
-          (when (and vm (or require-eos
-                            (not (direct-vm-has-splits-p vm))
-                            (direct-vm-trailing-subset-split-p middle fold)))
-            (multiple-value-bind (separator field-count checks accept)
-                (when (and require-eos (not fold)) (compile-captured-fields middle))
-              (if separator
-                  (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
-                                                           resolved count source nil fold)))
-                    (make-captured-fields-scanner separator field-count checks accept scanner into-p))
-                  (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
-                                            resolved count source into-p fold)))))))))
+               (middle (if require-eos (butlast (cddr tree)) (cddr tree))))
+          (unless require-eos
+            (multiple-value-bind (fast-scanner fast-into)
+                (scan-try-anchored-prefix-value middle fold count into-p)
+              (when fast-scanner
+                (return-from scan-try-anchored-direct (values fast-scanner fast-into)))))
+          (let ((vm (compile-direct-vm middle count require-eos fold)))
+            ;; A prefix can stop before END only when the VM has one possible path
+            ;; (or ends in a greedy CLASS1* CLASS2+ with CLASS1 subset of CLASS2).
+            (when (and vm (or require-eos
+                              (not (direct-vm-has-splits-p vm))
+                              (direct-vm-trailing-subset-split-p middle fold)))
+              (multiple-value-bind (separator field-count checks accept)
+                  (when (and require-eos (not fold)) (compile-captured-fields middle))
+                (if separator
+                    (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
+                                                             resolved count source nil fold)))
+                      (make-captured-fields-scanner separator field-count checks accept scanner into-p))
+                    (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
+                                              resolved count source into-p fold))))))))))
+
+(defun scan-try-multiline-direct (resolved fold lookarounds newline-anchor count into-p)
+  "Compile a multiline ^LITERAL... scanner using SIMD literal seeking + split-free DIRECT-VM."
+  (when (and (null lookarounds) newline-anchor (not fold) (<= count 32))
+    (let ((tree (are-nfa-unwrap-singleton-sequences resolved)))
+      (when (and (consp tree) (eq (first tree) :sequence) (eq (second tree) :bol) (cddr tree))
+        (let* ((middle (cddr tree))
+               (require-eos (eq (car (last middle)) :eol))
+               (body (if require-eos (butlast middle) middle))
+               (prefix-codes (loop for node in body
+                                   while (typep node '(integer 0 127))
+                                   collect node)))
+          (when (and (>= (length prefix-codes) 2)
+                     (not require-eos))
+            (let ((vm (compile-direct-vm body count nil nil)))
+              (when (and vm (not (direct-vm-has-splits-p vm)))
+                (let* ((plen (length prefix-codes))
+                       (prefix (make-string plen :element-type 'base-char))
+                       (pair (progn
+                               (loop for c in prefix-codes for i from 0 do (setf (char prefix i) (code-char c)))
+                               (are-make-literal-pair prefix nil)))
+                       (min-width (direct-vm-min-width vm)))
+                  (flet ((run (text start end out-starts out-ends)
+                           (declare (optimize (speed 3)))
+                           (let ((base-p (typep text 'simple-base-string)))
+                             (if base-p
+                                 (let ((len (length (the simple-base-string text))))
+                                   (declare (type fixnum len))
+                                   (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                                                (<= 0 (the fixnum start) (the fixnum end) len))
+                                     (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len)))
+                                 (progn
+                                   (check-type text string)
+                                   (unless (<= 0 start end (length text))
+                                     (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))))
+                             (when out-starts (check-scan-output out-starts out-ends count))
+                             (let ((start (the fixnum start)) (end (the fixnum end)))
+                               (declare (type fixnum start end))
+                               (when (>= (the fixnum (- end start)) min-width)
+                                 (let* ((simple (or base-p (simple-string-p text)))
+                                        (subject (if simple text (scan-subject text start end)))
+                                        (offset (if simple 0 start))
+                                        (from (the fixnum (- start offset)))
+                                        (to (the fixnum (- end offset))))
+                                   (declare (type simple-string subject) (type fixnum offset from to))
+                                   (loop for pos of-type fixnum = from then (the fixnum (1+ (the fixnum hit)))
+                                         while (<= (the fixnum (+ pos min-width)) to)
+                                         for hit = (if (and pair base-p (>= (the fixnum (- to pos)) 64))
+                                                       (are-find-literal-with-pair subject pos to prefix plen pair)
+                                                       (are-literal-find subject prefix 0 plen nil nil nil nil pos to))
+                                         while hit
+                                         do (when (or (= (the fixnum hit) from)
+                                                      (char= (char subject (the fixnum (1- (the fixnum hit)))) #\Newline))
+                                              (multiple-value-bind (status starts ends match-end)
+                                                  (run-direct-vm-det vm subject (the fixnum hit) to out-starts out-ends offset)
+                                                (when (eq status t)
+                                                  (let ((ms (the fixnum (+ offset (the fixnum hit))))
+                                                        (me (the fixnum (+ offset (the fixnum match-end)))))
+                                                    (return (if out-starts
+                                                                (values ms me count)
+                                                                (values ms me starts ends))))))))))))))
+                    (declare (inline run))
+                    (values (lambda (text start end) (run text start end nil nil))
+                            (when into-p
+                              (lambda (text start end starts ends)
+                                (run text start end starts ends))))))))))))))
 
 (defun make-direct-capture-scan-function (whole vm resolved fold count source min-width
                                           req-lit req-lit-fold req-char0 req-delta req-char1
@@ -2482,6 +2729,13 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
   (let ((whole-slice-safe (scan-whole-slice-safe-p whole))
         (start-probe (when (are-nfa-p whole) (are-nfa-start-probe whole)))
         (whole-small-dfa (when (and (are-nfa-p whole) (are-nfa-dfa whole)) whole))
+        (req-short-plan #+(and sbcl little-endian 64-bit)
+                        (when (and req-lit (not req-lit-fold)
+                                   (<= 2 (length req-lit) 8)
+                                   (every (lambda (c) (< (char-code c) 128)) req-lit))
+                          (make-are-short-literal req-lit 0 (length req-lit)))
+                        #-(and sbcl little-endian 64-bit) nil)
+        (req-short-probe *are-vector-probe-short-literal*)
         (req-first (when (and req-lit req-lit-fold (plusp (length req-lit)))
                      (let ((char (char req-lit 0)))
                        (when (and (typep char 'base-char)
@@ -2523,11 +2777,21 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                   (are-start-probe-p start-probe text start end)))
                      (let* ((direct (and whole-slice-safe (or base-p (simple-string-p text))))
                             (subject (unless direct (scan-subject text start end))))
+                       #+(and sbcl little-endian 64-bit)
+                       (when (and req-short-plan direct base-p
+                                  (>= (the fixnum (- end start)) minimum-width)
+                                  (< (the fixnum (- end start)) 256))
+                         (unless (if req-short-probe
+                                     (funcall (the function req-short-probe) req-short-plan text start end)
+                                     (are-short-literal-swar-search req-short-plan text start end))
+                           (return-from hit nil)))
                        (when (and whole-small-dfa direct base-p
                                   (zerop start) (= end (length (the simple-base-string text))) (< end 256))
                          (unless (are-small-dfa-match-p whole-small-dfa text)
                            (return-from hit nil)))
-                       (when (and direct req-lit (not (and whole-small-dfa base-p (zerop start) (< end 256))))
+                       (when (and direct req-lit
+                                  (not (and base-p (< (the fixnum (- end start)) 256)
+                                            (or req-short-plan (and whole-small-dfa (zerop start))))))
                          (let ((candidate (cond ((not req-first) start)
                                                 (base-p
                                                  (are-byte-position req-first text start end))
@@ -2802,6 +3066,11 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                        (multiple-value-bind (scanner into)
                            (scan-try-anchored-direct resolved fold lookarounds newline-anchor
                                                      count source into-p)
+                         (setf direct-into into)
+                         scanner)
+                       (multiple-value-bind (scanner into)
+                           (scan-try-multiline-direct resolved fold lookarounds newline-anchor
+                                                      count into-p)
                          (setf direct-into into)
                          scanner)
                        (let* ((whole

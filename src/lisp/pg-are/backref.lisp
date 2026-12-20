@@ -9,10 +9,10 @@
                 (&optional (frontier-size 0) (endpoint-size 0) (capture-size +are-capture-slots+)
                    (repeat-size 512) (repeat-retain-limit 0)
                  &aux (starts (make-array capture-size :element-type 'fixnum))
-                      (ends (make-array capture-size :element-type 'fixnum))
-                      (frontier (make-array frontier-size :element-type 'fixnum))
-                      (endpoints (make-array endpoint-size :element-type 'bit))
-                      (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
+                   (ends (make-array capture-size :element-type 'fixnum))
+                   (frontier (make-array frontier-size :element-type 'fixnum))
+                   (endpoints (make-array endpoint-size :element-type 'bit))
+                   (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
   "Reusable scratch for one active compiled match."
   (starts (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
   (ends (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
@@ -65,6 +65,7 @@
 
 (defstruct are-backref
   (delimited-repeat nil :read-only t)
+  (fast-ascii nil :read-only t)
   (adjacent-state nil :type (or null fixnum) :read-only t)
   (prefix nil :read-only t)
   (capture nil :read-only t)
@@ -1285,7 +1286,7 @@ The second value is true when the rewrite removes every reference."
 
 (declaim (inline call-with-are-backref-scratch))
 (defun call-with-are-backref-scratch (needed wide-variable-p text workspace function
-                                    &optional dissection-width)
+                                      &optional dissection-width)
   (declare (dynamic-extent function))
   (let* ((*are-backref-frontier*
            (when (plusp needed)
@@ -1424,11 +1425,230 @@ Returns the capture width on a match, or NIL on a miss."
               (setf (aref span 0) 0 (aref span 1) width))
             (values matched t)))))))
 
+(defstruct are-fast-ascii-backref
+  (kind :word-dup :type keyword :read-only t)
+  (open-byte 0 :type (unsigned-byte 8) :read-only t)
+  (low 0 :type (unsigned-byte 8) :read-only t)
+  (high 0 :type (unsigned-byte 8) :read-only t)
+  (min-len 1 :type fixnum :read-only t)
+  (max-len most-positive-fixnum :type fixnum :read-only t)
+  (close1-byte 0 :type (unsigned-byte 8) :read-only t)
+  (excl-byte 0 :type (unsigned-byte 8) :read-only t)
+  (close2-bytes (make-array 0 :element-type '(unsigned-byte 8))
+   :type (simple-array (unsigned-byte 8) (*)) :read-only t)
+  (suffix-byte -1 :type fixnum :read-only t)
+  (prefix-word-start-p nil :read-only t)
+  (suffix-word-end-p nil :read-only t))
+
+(defun are-compile-fast-ascii-backref (tree fold)
+  "Recognize unanchored single-copy ASCII backreference shapes:
+  1. :WORD-DUP:      \\m([lo-hi]{min,max}) <sep> \\1 \\M
+     where [lo-hi] is a subset of word chars and <sep> is a non-word ASCII byte.
+  2. :DELIMITED-TAG: <open>([lo-hi]{min,max})<close1>[^<excl>]*<close2...>\\1<suffix>
+     where <open>, <close1>, <excl>, <suffix> are ASCII bytes disjoint from [lo-hi]
+     and <close2...> starts with <excl>."
+  (when fold (return-from are-compile-fast-ascii-backref nil))
+  (labels ((flatten (node)
+             (if (and (consp node) (eq (first node) :sequence))
+                 (loop for child in (rest node) append (flatten child))
+                 (list node)))
+           (ascii-byte-p (x) (and (integerp x) (<= 0 x 127)))
+           (word-byte-p (c)
+             (or (<= 48 c 57) (<= 65 c 90) (<= 97 c 122) (= c 95)))
+           (extract-cap (node)
+             (when (and (consp node) (eq (first node) :capture))
+               (let ((body (are-nfa-unwrap-singleton-sequences (second node))))
+                 (when (and (consp body) (eq (first body) :repeat))
+                   (destructuring-bind (atom min max pref) (rest body)
+                     (when (and (integerp min) (>= min 1)
+                                (not (eq pref :shorter))
+                                (consp atom) (eq (first atom) :class) (null (second atom)))
+                       (let ((ranges (third atom)))
+                         (when (and (simple-vector-p ranges) (= (length ranges) 1))
+                           (let ((lo (car (svref ranges 0)))
+                                 (hi (cdr (svref ranges 0))))
+                             (when (<= 0 lo hi 127)
+                               (values lo hi min (or max most-positive-fixnum))))))))))))
+           (extract-neg-star (node)
+             (when (and (consp node) (eq (first node) :repeat))
+               (destructuring-bind (atom min max pref) (rest node)
+                 (when (and (eql min 0) (null max)
+                            (not (eq pref :shorter))
+                            (consp atom) (eq (first atom) :class)
+                            (eq (second atom) :negated))
+                   (let ((ranges (third atom)))
+                     (when (and (simple-vector-p ranges) (= (length ranges) 1)
+                                (eql (car (svref ranges 0)) (cdr (svref ranges 0)))
+                                (ascii-byte-p (car (svref ranges 0))))
+                       (car (svref ranges 0)))))))))
+    (let* ((items (flatten tree))
+           (n (length items)))
+      ;; Shape 1: :word-start (:capture [lo-hi]{min,max}) sep (:backref 1) :word-end
+      (when (and (= n 5)
+                 (eq (first items) :word-start)
+                 (ascii-byte-p (third items))
+                 (equal (fourth items) '(:backref 1))
+                 (eq (fifth items) :word-end))
+        (multiple-value-bind (lo hi min-len max-len) (extract-cap (second items))
+          (let ((sep (third items)))
+            (when (and lo (not (word-byte-p sep))
+                       (loop for c from lo to hi always (word-byte-p c)))
+              (return-from are-compile-fast-ascii-backref
+                (make-are-fast-ascii-backref
+                 :kind :word-dup
+                 :low lo :high hi
+                 :min-len min-len :max-len max-len
+                 :close1-byte sep
+                 :prefix-word-start-p t
+                 :suffix-word-end-p t))))))
+      ;; Shape 2: open (:capture [lo-hi]{min,max}) close1 [^excl]* close2... (:backref 1) suffix
+      (when (and (>= n 6)
+                 (ascii-byte-p (first items))
+                 (ascii-byte-p (third items)))
+        (multiple-value-bind (lo hi min-len max-len) (extract-cap (second items))
+          (let ((excl (extract-neg-star (fourth items))))
+            (when (and lo excl)
+              (let ((ref-pos (position '(:backref 1) items :start 4 :test #'equal)))
+                (when (and ref-pos (> ref-pos 4) (= ref-pos (- n 2)))
+                  (let ((open (first items))
+                        (close1 (third items))
+                        (close2-list (subseq items 4 ref-pos))
+                        (suffix (nth (1+ ref-pos) items)))
+                    (when (and (every #'ascii-byte-p close2-list)
+                               (eql (first close2-list) excl)
+                               (ascii-byte-p suffix)
+                               (not (<= lo open hi))
+                               (not (<= lo close1 hi)))
+                      (make-are-fast-ascii-backref
+                       :kind :delimited-tag
+                       :open-byte open :low lo :high hi
+                       :min-len min-len :max-len max-len
+                       :close1-byte close1
+                       :excl-byte excl
+                       :close2-bytes (coerce close2-list '(simple-array (unsigned-byte 8) (*)))
+                       :suffix-byte suffix))))))))))))
+
+(declaim (inline are-fast-ascii-word-byte-p))
+(defun are-fast-ascii-word-byte-p (code)
+  (declare (type (unsigned-byte 32) code))
+  (or (<= 48 code 57) (<= 65 code 90) (<= 97 code 122) (= code 95)))
+
+(defun are-exec-fast-ascii-backref (plan text span poll)
+  "Execute ARE-FAST-ASCII-BACKREF in one zero-allocation pass."
+  (declare (type are-fast-ascii-backref plan)
+           (type simple-string text)
+           (type (or null (simple-array span-word (*))) span)
+           (type (or null function) poll)
+           (optimize (speed 3) (safety 0)))
+  (let* ((kind (are-fast-ascii-backref-kind plan))
+         (lo (are-fast-ascii-backref-low plan))
+         (hi (are-fast-ascii-backref-high plan))
+         (min-len (are-fast-ascii-backref-min-len plan))
+         (max-len (are-fast-ascii-backref-max-len plan))
+         (len (length text))
+         (char-probe (and (typep text 'simple-base-string) *are-vector-probe-char*)))
+    (declare (type (unsigned-byte 8) lo hi)
+             (type fixnum min-len max-len len))
+    (flet ((find-byte (from code limit)
+             (declare (type fixnum from limit) (type (unsigned-byte 8) code))
+             (cond
+               ((and char-probe (>= (the fixnum (- limit from)) 16))
+                (funcall (the function char-probe) text from limit code))
+               (t
+                (loop for i of-type fixnum from from below limit
+                      when (= (char-code (char text i)) code)
+                        return i))))
+           (eq-slice (s1 s2 count)
+             (declare (type fixnum s1 s2 count))
+             (loop for k of-type fixnum from 0 below count
+                   always (= (char-code (char text (the fixnum (+ s1 k))))
+                             (char-code (char text (the fixnum (+ s2 k))))))))
+      (declare (inline find-byte eq-slice))
+      (ecase kind
+        (:word-dup
+         (let ((sep (are-fast-ascii-backref-close1-byte plan))
+               (pos min-len))
+           (declare (type (unsigned-byte 8) sep) (type fixnum pos))
+           (loop while (< pos len)
+                 for limit of-type fixnum = (if poll (are-poll-chunk-end pos len) len)
+                 do (when poll (funcall poll))
+                    (let ((sp (find-byte pos sep limit)))
+                      (if (not sp)
+                          (setf pos limit)
+                          (let* ((sp (the fixnum sp))
+                                 (ws sp))
+                            (declare (type fixnum sp ws))
+                            (loop while (> ws 0)
+                                  for c of-type (unsigned-byte 32) = (char-code (char text (the fixnum (1- ws))))
+                                  while (<= lo c hi)
+                                  do (decf ws))
+                            (let ((wlen (the fixnum (- sp ws))))
+                              (declare (type fixnum wlen))
+                              (when (and (>= wlen min-len) (<= wlen max-len)
+                                         (or (zerop ws)
+                                             (not (are-fast-ascii-word-byte-p (char-code (char text (the fixnum (1- ws)))))))
+                                         (<= (the fixnum (+ sp 1 wlen)) len)
+                                         (or (= (the fixnum (+ sp 1 wlen)) len)
+                                             (not (are-fast-ascii-word-byte-p (char-code (char text (the fixnum (+ sp 1 wlen)))))))
+                                         (eq-slice ws (the fixnum (1+ sp)) wlen))
+                                (when span
+                                  (setf (aref span 0) ws (aref span 1) sp))
+                                (return (values t t))))
+                            (setf pos (the fixnum (1+ sp))))))
+                 finally (return (values nil t)))))
+        (:delimited-tag
+         (let* ((open (are-fast-ascii-backref-open-byte plan))
+                (close1 (are-fast-ascii-backref-close1-byte plan))
+                (excl (are-fast-ascii-backref-excl-byte plan))
+                (close2 (are-fast-ascii-backref-close2-bytes plan))
+                (c2-len (length close2))
+                (suffix (are-fast-ascii-backref-suffix-byte plan))
+                (pos 0))
+           (declare (type (unsigned-byte 8) open close1 excl)
+                    (type (simple-array (unsigned-byte 8) (*)) close2)
+                    (type fixnum c2-len suffix pos))
+           (loop while (< pos len)
+                 for limit of-type fixnum = (if poll (are-poll-chunk-end pos len) len)
+                 do (when poll (funcall poll))
+                    (let ((op (find-byte pos open limit)))
+                      (if (not op)
+                          (setf pos limit)
+                          (let* ((op (the fixnum op))
+                                 (cap-s (the fixnum (1+ op)))
+                                 (p cap-s))
+                            (declare (type fixnum op cap-s p))
+                            (loop while (< p len)
+                                  for c of-type (unsigned-byte 32) = (char-code (char text p))
+                                  while (<= lo c hi)
+                                  do (incf p))
+                            (let ((clen (the fixnum (- p cap-s))))
+                              (declare (type fixnum clen))
+                              (when (and (>= clen min-len) (<= clen max-len)
+                                         (< p len) (= (char-code (char text p)) close1))
+                                (let ((c2-pos (find-byte (the fixnum (1+ p)) excl len)))
+                                  (when (and c2-pos
+                                             (let ((c2p (the fixnum c2-pos)))
+                                               (declare (type fixnum c2p))
+                                               (and (<= (the fixnum (+ c2p c2-len clen 1)) len)
+                                                    (= (char-code (char text (the fixnum (+ c2p c2-len clen)))) suffix)
+                                                    (loop for k of-type fixnum from 1 below c2-len
+                                                          always (= (char-code (char text (the fixnum (+ c2p k))))
+                                                                    (aref close2 k)))
+                                                    (eq-slice cap-s (the fixnum (+ c2p c2-len)) clen))))
+                                    (when span
+                                      (setf (aref span 0) cap-s (aref span 1) p))
+                                    (return (values t t))))))
+                            (setf pos cap-s))))
+                 finally (return (values nil t)))))))))
+
 (defun are-backref-exec (program text span poll &optional lookaround-workspace workspace)
   "Execute a compiled backreference with optional caller-owned scratch."
   (let ((plan (are-backref-delimited-repeat program)))
     (when plan
       (return-from are-backref-exec (are-backref-match-delimited-repeat plan text span poll))))
+  (let ((fast (are-backref-fast-ascii program)))
+    (when fast
+      (return-from are-backref-exec (are-exec-fast-ascii-backref fast text span poll))))
   (let ((state (are-backref-adjacent-state program)))
     (when state
       (return-from are-backref-exec
@@ -2299,7 +2519,10 @@ Returns the capture width on a match, or NIL on a miss."
   (multiple-value-bind (tree fold lookarounds has-lookarounds normalized-regular)
       (are-parse-reference-pattern pattern ignore-case capture-only)
     (when tree
-      (or (when normalized-regular
+      (or (when (and (not has-lookarounds) (not fold))
+            (let ((fast (are-compile-fast-ascii-backref tree fold)))
+              (when fast (make-are-backref :fast-ascii fast))))
+          (when normalized-regular
             (let ((program (are-build-nfa tree fold capture-only lookarounds t)))
               (when (and program (or (not capture-only)
                                      (are-wide-nfa-p program)

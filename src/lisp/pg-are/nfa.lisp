@@ -571,6 +571,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
 
 (defstruct are-literal-anchor
   (literal "" :type simple-string :read-only t)
+  (pair nil :type (or null simple-vector) :read-only t)
   (rev-prefix nil :read-only t)
   (suffix nil :read-only t))
 
@@ -1501,6 +1502,70 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                 do (setf (aref vec i) c))
           vec)))))
 
+(defun are-make-literal-pair (lit fold)
+  "Precompute a rare-pair probe vector #(pos0 c0 c1 delta) for unfolded ASCII LIT of length >= 2."
+  (when (and (not fold) (>= (length lit) 2)
+             (every (lambda (c) (< (char-code c) 128)) lit))
+    (multiple-value-bind (p0 p1) (are-literal-rare-pair lit 0 (length lit) nil)
+      (when (> p0 p1) (rotatef p0 p1))
+      (vector p0
+              (char-code (char lit p0))
+              (char-code (char lit p1))
+              (- p1 p0)))))
+
+(defun are-find-literal-with-pair (text pos end lit lit-len pair)
+  "Find the first exact occurrence of unfolded ASCII LIT in simple-base-string TEXT[POS, END)
+using precomputed rare-pair probe vector PAIR."
+  (declare (type simple-base-string text) (type simple-string lit)
+           (type fixnum pos end lit-len) (type simple-vector pair)
+           (optimize (speed 3) (safety 0)))
+  (let ((last-start (the fixnum (- end lit-len)))
+        (p0 (the fixnum (svref pair 0)))
+        (c0 (the (unsigned-byte 8) (svref pair 1)))
+        (c1 (the (unsigned-byte 8) (svref pair 2)))
+        (delta (the fixnum (svref pair 3)))
+        (probe *are-vector-probe-pair*))
+    (declare (type fixnum last-start p0 delta))
+    (when (> pos last-start) (return-from are-find-literal-with-pair nil))
+    (if (and probe (>= (the fixnum (- last-start pos)) 32))
+        (let ((pair-end (the fixnum (+ last-start p0 1))))
+          (declare (type fixnum pair-end))
+          (flet ((check-cand (cand)
+                   (declare (type fixnum cand))
+                   (loop for k of-type fixnum from 0 below lit-len
+                         always (= (char-code (char text (the fixnum (+ cand k))))
+                                   (char-code (char lit k))))))
+            (declare (inline check-cand))
+            (let ((cur (the fixnum (+ pos p0))))
+              (declare (type fixnum cur))
+              (loop while (< cur pair-end)
+                    do (multiple-value-bind (hit rest)
+                           (if (>= (the fixnum (- pair-end cur)) 32)
+                               (funcall (the function probe) text cur pair-end c0 c1 delta nil nil)
+                               (values nil cur))
+                         (cond
+                           (hit
+                            (let* ((hit-pos (the fixnum hit))
+                                   (cand (the fixnum (- hit-pos p0))))
+                              (declare (type fixnum hit-pos cand))
+                              (when (check-cand cand)
+                                (return-from are-find-literal-with-pair cand))
+                              (setf cur (the fixnum (1+ hit-pos)))))
+                           (t
+                            (loop for i of-type fixnum from (the fixnum rest) below pair-end
+                                  when (and (= (char-code (char text i)) c0)
+                                            (= (char-code (char text (the fixnum (+ i delta)))) c1)
+                                            (check-cand (the fixnum (- i p0))))
+                                    do (return-from are-find-literal-with-pair (the fixnum (- i p0))))
+                            (return-from are-find-literal-with-pair nil))))))))
+        (loop for cand of-type fixnum from pos to last-start
+              when (and (= (char-code (char text (the fixnum (+ cand p0)))) c0)
+                        (= (char-code (char text (the fixnum (+ cand p0 delta)))) c1)
+                        (loop for k of-type fixnum from 0 below lit-len
+                              always (= (char-code (char text (the fixnum (+ cand k))))
+                                        (char-code (char lit k)))))
+                return cand))))
+
 (defun are-tree-literal-anchor (tree fold)
   "Build an interior/suffix literal anchor plan for an assertion-free sequence."
   (let ((node tree))
@@ -1562,6 +1627,7 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                            (and (are-nfa-p suffix)
                                 (not (are-nfa-lookarounds suffix)))))
               (make-are-literal-anchor :literal best-lit
+                                       :pair (are-make-literal-pair best-lit fold)
                                        :rev-prefix rev-prefix
                                        :suffix suffix))))))))
 
@@ -2110,8 +2176,8 @@ assertion-free greedy NFAs."
                              (when (>= best-end 0)
                                (return-from are-start-dfa-find (values start best-end)))))))
       (%string-layout-case text
-        (simple-base-string (run #.(not (subtypep 'character 'base-char))))
-        ((simple-array character (*)) (run nil)))))
+                           (simple-base-string (run #.(not (subtypep 'character 'base-char))))
+                           ((simple-array character (*)) (run nil)))))
   nil)
 
 (defun are-leading-exact-code (node)
@@ -2213,35 +2279,35 @@ assertion-free greedy NFAs."
                                         (logbitp raw mask))
                               return (check-at i raw)))))
       (%string-layout-case text
-        (simple-base-string
-         (if (zerop mask)
-             (and (< start end)
-                  (check-at start (char-code (char text start))))
-             (let ((i start))
-               (declare (type fixnum i))
-               #+(and sbcl little-endian 64-bit)
-               (when (and (logbitp 32 mask) (<= (the fixnum (+ i 8)) end))
-                 (sb-sys:with-pinned-objects (text)
-                   (let ((data (sb-sys:vector-sap text))
-                         (limit (the fixnum (- end 8))))
-                     (declare (type fixnum limit))
-                     (loop while (<= i limit)
-                           for word of-type (unsigned-byte 64) = (sb-sys:sap-ref-64 data i)
-                           for diff of-type (unsigned-byte 64) = (logxor word #x2020202020202020)
-                           when (plusp diff)
-                             do (let* ((lane (ash (are-mask-ctz64 diff) -3))
-                                       (pos (the fixnum (+ i lane)))
-                                       (raw (ldb (byte 8 (ash lane 3)) word)))
-                                  (declare (type fixnum lane pos) (type (unsigned-byte 8) raw))
-                                  (if (and (< raw (integer-length most-positive-fixnum))
-                                           (logbitp raw mask))
-                                      (setf i (the fixnum (1+ pos)))
-                                      (return-from are-start-probe-p (check-at pos raw))))
-                                (return)
-                           do (incf i 8)))))
-               (probe-loop i))))
-        ((simple-array character (*))
-         (probe-loop start))))))
+                           (simple-base-string
+                            (if (zerop mask)
+                                (and (< start end)
+                                     (check-at start (char-code (char text start))))
+                                (let ((i start))
+                                  (declare (type fixnum i))
+                                  #+(and sbcl little-endian 64-bit)
+                                  (when (and (logbitp 32 mask) (<= (the fixnum (+ i 8)) end))
+                                    (sb-sys:with-pinned-objects (text)
+                                      (let ((data (sb-sys:vector-sap text))
+                                            (limit (the fixnum (- end 8))))
+                                        (declare (type fixnum limit))
+                                        (loop while (<= i limit)
+                                              for word of-type (unsigned-byte 64) = (sb-sys:sap-ref-64 data i)
+                                              for diff of-type (unsigned-byte 64) = (logxor word #x2020202020202020)
+                                              when (plusp diff)
+                                                do (let* ((lane (ash (are-mask-ctz64 diff) -3))
+                                                          (pos (the fixnum (+ i lane)))
+                                                          (raw (ldb (byte 8 (ash lane 3)) word)))
+                                                     (declare (type fixnum lane pos) (type (unsigned-byte 8) raw))
+                                                     (if (and (< raw (integer-length most-positive-fixnum))
+                                                              (logbitp raw mask))
+                                                         (setf i (the fixnum (1+ pos)))
+                                                         (return-from are-start-probe-p (check-at pos raw))))
+                                                   (return)
+                                              do (incf i 8)))))
+                                  (probe-loop i))))
+                           ((simple-array character (*))
+                            (probe-loop start))))))
 
 (defun are-tree-edge-ascii-mask (node from-end-p)
   "Return (VALUES LO HI ALL-ASCII-P) for the first (or last, if FROM-END-P) character of NODE.
@@ -2547,9 +2613,9 @@ capping at (1+ +ARE-COMPILE-WORK-LIMIT+)."
                       (are-nfa-leading-literal opt-init atoms classes fold))
                   (let* ((leading-bytes (when (and can-prefilter (not leading-range) (not leading))
                                           (are-compute-leading-bytes opt-init atoms classes fold)))
-                         (literal-anchor (when (and anchor-p (not lookarounds) can-prefilter)
+                         (literal-anchor (when (and anchor-p (not (eq anchor-p :scan)) (not lookarounds) can-prefilter)
                                            (are-tree-literal-anchor tree fold)))
-                         (alt-triples (when (and anchor-p (zerop assertions) (not lookarounds)
+                         (alt-triples (when (and anchor-p (not (eq anchor-p :scan)) (zerop assertions) (not lookarounds)
                                                  (not anchored-start) (not (logbitp 0 initial)))
                                         (are-tree-alt-triples tree fold)))
                          (req-lit (or (are-tree-required-literal tree)
@@ -3135,6 +3201,7 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((lit (are-literal-anchor-literal anchor))
          (lit-len (length lit))
+         (pair (are-literal-anchor-pair anchor))
          (rev-prefix (are-literal-anchor-rev-prefix anchor))
          (suffix (are-literal-anchor-suffix anchor))
          (length (length text))
@@ -3219,11 +3286,16 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
         (funcall poll))
       (loop for pos of-type fixnum = (if pre-range 1 0) then (the fixnum (1+ hit))
             for nil = (unless (<= (the fixnum (+ pos lit-len)) length) (loop-finish))
-            for hit = (if pre-range
-                          (let ((prev (are-seek-range-lit text (the fixnum (1- pos)) length
-                                                          pre-low pre-high lit0-code poll)))
-                            (when prev (the fixnum (1+ prev))))
-                          (are-literal-find text lit 0 lit-len fold nil nil poll pos length))
+            for hit = (cond
+                        (pre-range
+                         (let ((prev (are-seek-range-lit text (the fixnum (1- pos)) length
+                                                         pre-low pre-high lit0-code poll)))
+                           (when prev (the fixnum (1+ prev)))))
+                        ((and pair (not poll) (typep text 'simple-base-string)
+                              (>= (the fixnum (- length pos)) 64))
+                         (are-find-literal-with-pair text pos length lit lit-len pair))
+                        (t
+                         (are-literal-find text lit 0 lit-len fold nil nil poll pos length)))
             unless hit return (values nil t)
               do (let ((pre-res (if rev-prefix (verify-backward rev-prefix hit) :match)))
                    (when (eq pre-res :budget)
@@ -4874,13 +4946,13 @@ A right-hand state retains only the best split reaching it at the current offset
                             do (setf state (aref ,table (+ state ,code)))
                               thereis (= state #xffff))))
           (%string-layout-case text
-            (simple-base-string
-             (scan transitions
-                   #.(if (and (not (subtypep 'character 'base-char))
-                              (not (typep (code-char 128) 'base-char)))
-                         'code
-                         '(min code last-code))))
-            ((simple-array character (*)) (scan transitions (min code last-code)))))))))
+                               (simple-base-string
+                                (scan transitions
+                                      #.(if (and (not (subtypep 'character 'base-char))
+                                                 (not (typep (code-char 128) 'base-char)))
+                                            'code
+                                            '(min code last-code))))
+                               ((simple-array character (*)) (scan transitions (min code last-code)))))))))
 
 (defun are-nfa-match-p (program text poll &optional lookaround-workspace assertion-frontier)
   "Test for any match in an immutable compiled program."
@@ -5256,8 +5328,8 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                           ((and probe-teddy3 teddy2 (= (length teddy2) 6)
                                 (>= (- (1+ last-start) start) ,(if base-p 16 8)))
                            (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
-                                 (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
-                                 (lo2 (svref teddy2 4)) (hi2 (svref teddy2 5)))
+                                                        (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3))
+                                                        (lo2 (svref teddy2 4)) (hi2 (svref teddy2 5)))
                              (probe-loop ,(if base-p 32 8)
                                          (funcall (the function probe-teddy3)
                                                   text pos limit lo0 hi0 lo1 hi1 lo2 hi2)
@@ -5266,7 +5338,7 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                                                         text pos limit lo0 hi0 lo1 hi1 lo2 hi2))))))
                           ((and probe-teddy teddy2 (>= (- (1+ last-start) start) ,(if base-p 32 8)))
                            (let ((lo0 (svref teddy2 0)) (hi0 (svref teddy2 1))
-                                 (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3)))
+                                                        (lo1 (svref teddy2 2)) (hi1 (svref teddy2 3)))
                              (probe-loop ,(if base-p 32 8)
                                          (funcall (the function probe-teddy)
                                                   text pos limit lo0 hi0 lo1 hi1))))
@@ -5315,5 +5387,5 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                                  do (when (and poll (zerop (logand position 4095))) (funcall poll))
                                     (try-at position))))))))
         (%string-layout-case text
-          (simple-base-string (scan #.(not (subtypep 'character 'base-char))))
-          ((simple-array character (*)) (scan nil)))))))
+                             (simple-base-string (scan #.(not (subtypep 'character 'base-char))))
+                             ((simple-array character (*)) (scan nil)))))))
