@@ -2,6 +2,47 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 batch CPU and the durable control boundary
+
+At `18bce6844f7` repeat the [two-core recovery comparison](#p01-mixed-transaction-recovery-after-update-changes)
+with independent warm caches. The compiled file timestamps stayed
+unchanged during measurement. Each row covers three fresh pairs of
+192 transactions. CPU and elapsed times are medians in milliseconds.
+
+| CPU | Mode | CPU Lisp / C | Elapsed Lisp / C | CPU ratio median / worst | Pairs ≤3× | Lisp allocated bytes |
+|---|---|---:|---:|---:|---:|---:|
+| 6 | Serial | 73.44 / 33.47 | 186.72 / 150.23 | 2.160× / 2.240× | 3/3 | 3,468,256 |
+| 6 | Pipeline | 61.45 / 24.33 | 118.94 / 80.75 | 2.548× / 2.630× | 3/3 | 3,468,144 |
+| 6 | Batch | 47.97 / 16.98 | 86.76 / 50.66 | 2.825× / 3.120× | 2/3 | 3,330,960 |
+| 11 | Serial | 80.58 / 34.62 | 200.45 / 156.13 | 2.337× / 2.471× | 3/3 | 3,480,624 |
+| 11 | Pipeline | 58.40 / 24.78 | 123.81 / 84.85 | 2.387× / 2.434× | 3/3 | 3,468,144 |
+| 11 | Batch | 46.73 / 18.17 | 87.56 / 58.76 | 2.572× / 2.857× | 3/3 | 3,330,960 |
+
+CPU passed 17/18 at 3×. The separate serial and bulk UPDATE controls
+passed 12/12. No CPU pair passed 2× and no measured Lisp batch incurred
+GC. All 30 RSS growth pairs passed 2×. Maximum absolute peak / growth
+in KiB was 160,932 / 468 for Lisp and 19,696 / 5,176 for C. The one
+miss exceeded 3× by 1.869 ms. Batch CPU rose on both engines since
+the previous comparison. C rose more, explaining the better ratios.
+
+Seven separate instrumented batches on CPU 6 measured 47.95 ms median
+server CPU. WAL commit used 16.64 ms, including 7.01 ms in admission,
+5.04 ms in flush and 3.10 ms draining page publication. Appending page
+images used 1.30 ms within admission. Saving the durable position used
+4.45 ms within flush. Timers include instrumentation and overlap.
+
+All 30 crash probes passed, including 12 standalone COMMIT probes.
+Three additional crashes tested [WAL sync before control replacement](backend/storage/wal-core.lisp),
+one per message mode. No final reply arrived before SIGKILL. The
+CRC-checked durable position remained at 5,419,749 while the segment
+ended at 5,444,601. After restart the durable position covered that
+tail, the full table and indexed read included the extra update exactly
+once, and shutdown was clean. Preserve this distinction between a
+complete tail and an unterminated page batch when changing publication.
+
+Archive `pg-wal-admission.EhONs9` includes the paired runs, stage timings,
+wire traces and separate control checks. Suite v1 is unchanged.
+
 ## P01 relation writes per commit
 
 At `4764df1e887`, trace one fresh C/Lisp pair per wire mode on CPU 11
