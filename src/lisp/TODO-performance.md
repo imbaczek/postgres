@@ -29,7 +29,10 @@ at `28fe5b5dd14` passed 166/167 CPU phases, 1,284/1,285 CPU pairs and
 all RSS comparisons at 3×. All CPU medians passed. At 2×, CPU passed
 120 phases and 1,110 pairs. Two P03 hooks in the previous harness missed
 new scan paths, leaving 27/29 diagnostics in the recorded run. Track
-P09 shuffled rewrite CPU, up 15.6% since December 19.
+P09 shuffled rewrite CPU, up 15.6% since December 19. The
+[paired rewrite check](BENCHMARKING-storage.md#p09-rewrite-timing-and-collection)
+reproduced a 9.7% increase and traced the extra GC to index key
+extraction. With setup included, all 12 pairs used less CPU.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)

@@ -2,6 +2,52 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P09 rewrite timing and collection
+
+The [December 20 qualification](BENCHMARKING.md#december-20-2026-suite-v1-qualification)
+showed a 15.6% increase in shuffled rewrite CPU since December 19.
+To check it, alternate `0c67efd907a` and `28fe5b5dd14` on CPU 6 in
+six fresh pairs per case, reversing revision order each round. Each
+revision used the December 19 Python harness, 36,000 rows, one sample
+per invocation and its own C comparison. The timer includes commit.
+Every invocation checks sums, row count, index plan and point lookup.
+
+| Rewrite | Lisp CPU ms old → new | Median paired change | New CPU / C median, max | New max RSS growth / C |
+|---|---:|---:|---:|---:|
+| Ordered int4 → int8 | 25.73 → 23.01 | −9.90% | 1.643×, 1.829× | 0.31× |
+| Shuffled int4 → int8 | 26.23 → 29.00 | +9.70% | 1.978×, 2.098× | 0.72× |
+| Text → int4 | 27.37 → 29.27 | +7.14% | 2.000×, 2.111× | 0.42× |
+
+All six pairs per case moved in the indicated direction. Both revisions
+passed 18/18 CPU pairs at 3× and 18/18 growth pairs at 2×. CPU passes
+at 2× fell from 17 to 13. Absolute Lisp/C peaks were 166,876/30,688 KiB
+before and 170,916/30,848 KiB after.
+
+Four separate allocation pairs per case showed slightly lower bytes
+allocated during ALTER on the newer revision. Median GC CPU moved from
+2.23 ms to zero on ordered integers, zero to 2.92 ms on shuffled keys
+and zero to 1.90 ms on text. A stage trace placed the shuffled collection
+during key extraction for the index rebuild and the text collection
+during heap copying. The shuffled sort itself recorded no GC.
+
+As a diagnostic, collect the full heap immediately before timing ALTER.
+In four such pairs per case, neither revision collected during ALTER.
+Median paired CPU changed +0.01%, +0.18% and −0.61% respectively.
+This control changes the initial heap state and increases peak RSS.
+It explains why setup needs separate measurement. Production collection
+policy and Suite v1 are unchanged.
+
+Finally, time CREATE, all INSERTs, ANALYZE and ALTER together on Lisp.
+All 12 pairs used less CPU on the new revision. The ordered, shuffled
+and text cases saved 14.11%, 5.88% and 11.53% on median respectively.
+Median allocation dropped from 93.65 to 79.25 MB, 101.45 to 89.29 MB
+and 111.27 to 92.84 MB. The shuffled median peak growth increased
+from 6,744 to 10,588 KiB. Each arm also verified all 36,000 ordered
+key and payload pairs outside the timer. These results support keeping
+the setup improvements while tracking the two slower ALTER timings.
+Scripts, traces and raw observations are in the local archive
+`../pg-ha-artifacts/pg-rewrite-ab.PYBNMV`.
+
 ## Bounded sorts on improving input
 
 For ORDER BY with a bound, the executor keeps the best rows in the
