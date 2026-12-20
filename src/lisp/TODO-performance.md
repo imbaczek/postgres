@@ -497,8 +497,14 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [window cast costs and partition demand](BENCHMARKING-joins.md#window-cast-costs-and-partition-demand)
   for supported scalar I/O, varchar and numeric type modifiers, and
   dynamic lookups sharing a whole partition. All 12 added estimates
-  matched C within 0.02. Execution still missed 3× on four medians,
-  including LAST_VALUE IGNORE NULLS and Boolean-to-text FILTER.
+  matched C within 0.02. Four execution medians initially exceeded 3×.
+- [x] Reduce [whole-frame window endpoints](BENCHMARKING-joins.md#whole-frame-window-endpoints)
+  once for repeated terminal output. FIRST_VALUE with COUNT(*) and
+  LAST_VALUE reached 1.230× and 1.363× C in batches. Single queries
+  still show GC pauses. The 25-case batch comparison improved from
+  67 to 70 of 75 CPU pairs at 3× and kept 75/75 RSS growth within 2×.
+- [ ] Address dynamic LEAD with SUM, the remaining batch median over
+  3×. Retain the single-query measurements alongside batch results.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need standalone

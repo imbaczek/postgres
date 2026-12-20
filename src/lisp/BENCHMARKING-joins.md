@@ -3023,6 +3023,60 @@ forced spill, cancellation and connection recovery passed. The archive
 is `../pg-ha-artifacts/pg-window-cost.9ogDeq`. These checks leave
 the Suite v1 score unchanged.
 
+## Whole-frame window endpoints
+
+For an unordered, unpartitioned frame whose entire output repeats,
+the synchronous encoder can consume the input once and repeat a
+single result row. The [executor](backend/executor/exec_cursor_window.lisp)
+retains the first, last or positive constant Nth eligible column
+value, counting NULLs only under RESPECT NULLS. This follows the
+head and tail semantics of [C window functions](../backend/utils/adt/windowfuncs.c).
+It requires LAST_VALUE or unfiltered COUNT(*) so the first output
+already needs the entire partition. Computed arguments, unbounded
+types, dynamic offsets and suspended portals retain normal frame
+lookup. The work_mem check includes both copies during replacement.
+
+On CPU 9, alternate the original iterator from `c389d2568b0` and
+the compiled replacement in one server. Check all 1,000 output
+rows against C on each execution. After one warmup, each arm ran
+six batches of 12 queries. All 18 endpoint pairs used less CPU.
+
+| Expression | Median paired CPU | Elapsed | Allocation | Median batch CPU ms before → after |
+|---|---:|---:|---:|---:|
+| FIRST_VALUE IGNORE NULLS and COUNT(*) | −59.17% | −15.55% | −86.81% | 10.718 → 4.358 |
+| LAST_VALUE IGNORE NULLS | −57.97% | −15.26% | −86.77% | 9.396 → 4.000 |
+| int2 LAST_VALUE, int8 NTH_VALUE(401) IGNORE NULLS and FIRST_VALUE | −98.46% | −87.16% | −89.12% | 316.464 → 4.883 |
+
+Dynamic LEAD with SUM changed by +0.22% CPU. Numeric narrowing
+initially cost 6.29% more. On 12 further pairs of 48 executions,
+each control improved in six pairs, with median CPU changes of
++0.78% and +0.52% respectively. Allocation changed by under 0.1%.
+
+The [same 25 cases](#window-cast-costs-and-partition-demand)
+in three fresh server pairs gave the following results for batches
+of 12. Both Lisp versions shared the same C comparison per case.
+
+| Version | CPU ≤3× | CPU ≤2× | FIRST_VALUE median / worst | LAST_VALUE median / worst |
+|---|---:|---:|---:|---:|
+| Original | 67/75 | 29/75 | 2.977× / 3.057× | 3.213× / 3.221× |
+| Compiled | 70/75 | 35/75 | 1.230× / 1.463× | 1.363× / 1.381× |
+
+Other cases moved from 65 to 64 of 69 at 3×. Dynamic LEAD with SUM
+was the only remaining median miss. Both arms passed 75/75 at 2×
+RSS growth, worst 0.646×. Shared peaks were 162,848 KiB Lisp and
+18,252 KiB C. GC CPU totaled 18.923 and 18.845 ms respectively.
+
+Single executions still expose pauses. The separate one-query run
+passed 57/75 at 3× CPU and 7/75 at 2×, down from 61 and 28 above.
+All three FIRST_VALUE samples incurred GC (2.060–2.293 ms),
+reaching 9.298× median and 10.329× worst including GC. LAST_VALUE
+reached 2.048× median and 2.158× worst. Other median misses were
+the partitioned filter, MIN/MAX expression, ordered LEAD, dynamic
+LEAD with SUM and Boolean-to-text filter. All 75 RSS growth samples
+passed 2× with peaks of 160,956 KiB Lisp and 18,220 KiB C.
+The archive is `../pg-ha-artifacts/pg-window-endpoints.dCv2iZ`.
+These supplemental measurements leave Suite v1 unchanged.
+
 ## Window function and cast estimates
 
 The [cost estimator](backend/executor/exec_plan_cost.lisp) now uses the

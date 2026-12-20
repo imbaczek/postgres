@@ -567,6 +567,14 @@ def check(reference_port, native_port, base, socket):
         # the binary payload and row count, including an empty partition.
         for sql, count in (
             ("SELECT count(*) OVER () FROM win_input WHERE false", 0),
+            ("SELECT last_value(v) IGNORE NULLS OVER () FROM win_input WHERE false", 0),
+            ("SELECT first_value(v) IGNORE NULLS OVER (), count(*) OVER () FROM win_input", 6),
+            ("SELECT last_value(v) IGNORE NULLS OVER (), nth_value(v, 2) OVER () "
+             "FROM win_input WHERE id=4", 1),
+            ("SELECT last_value(label) OVER w, first_value(v) IGNORE NULLS OVER w, "
+             "nth_value(v, 4) IGNORE NULLS OVER w, nth_value(v, 4) RESPECT NULLS OVER w, "
+             "last_value(label) OVER w FROM win_input "
+             "WINDOW w AS (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", 6),
             ("SELECT array_agg(v) OVER () FROM win_input", 6),
             ("SELECT max(label) OVER w, sum(v) FILTER (WHERE id>2) OVER w, max(label) OVER w "
              "FROM win_input WINDOW w AS (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", 6),

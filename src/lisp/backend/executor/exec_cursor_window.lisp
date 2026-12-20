@@ -882,8 +882,8 @@ belong to the stage input and must be detached for the consumer."
                (window-transition-read-inputs transition) nil
                resident nil pending nil))))))
 
-(defun terminal-window-aggregate-indices (node)
-  "Map bare targets to aggregate results shared by every row of one frame.
+(defun terminal-window-result-indices (node)
+  "Map bare targets to results shared by every row of one frame.
 Without ORDER BY all rows are peers in RANGE mode. ROWS prefixes still
 depend on the current position. Only a terminal receiver can discard
 the original rows and their presence metadata."
@@ -897,7 +897,6 @@ the original rows and their presence metadata."
                  (null (third frame))
                  (or (eq (second frame) :unbounded-following)
                      (and (eq (first frame) :range) (eq (second frame) :current)))
-                 (every #'window-aggregate-descriptor-p functions)
                  (notany #'window-invalid-null-treatment-p functions))
         (loop for target in (second node)
               for expr = (getf target :expr)
@@ -931,17 +930,21 @@ directly. The ordinary group iterator also needs padded rows for replay."
 (defun make-terminal-window-iterator (node relations values-only-p)
   "Repeat a whole-frame projection for the synchronous wire encoder.
 The receiver borrows the result and never needs the source environment."
-  (let ((indices (terminal-window-aggregate-indices node)))
-    (when indices
-      (let* ((window (third node))
-             (aggregates (getf (second window) :functions))
-             (input (make-physical-plan-iterator (third window) relations))
+  (let* ((indices (terminal-window-result-indices node))
+         (window (third node))
+         (functions (when indices (getf (second window) :functions)))
+         (reducer (when indices
+                    (if (every #'window-aggregate-descriptor-p functions)
+                        (lambda (input) (reduce-terminal-window input functions indices))
+                        (bind-terminal-window-values functions indices)))))
+    (when reducer
+      (let* ((input (make-physical-plan-iterator (third window) relations))
              (remaining nil)
              (output nil))
         (make-sql-iterator
          (lambda ()
            (unless remaining
-             (multiple-value-bind (row count) (reduce-terminal-window input aggregates indices)
+             (multiple-value-bind (row count) (funcall reducer input)
                (close-sql-iterator input)
                (setf remaining count output (if values-only-p row (cons row nil)))))
            (when (plusp remaining)
@@ -959,6 +962,67 @@ must precede the first pull, so use the declared character limit."
     (:varchar
      (let ((limit (sql-varchar-typmod-length (or (expr-typmod column) -1))))
        (when limit (+ 40 (* 4 limit)))))))
+
+(defun bind-terminal-window-endpoint (function results index budget)
+  "Retain only a selected column value. A general expression could have
+effects or fail on rows the frame lookup would never visit."
+  (let* ((kind (getf function :kind))
+         (inputs (getf function :input))
+         (column (first inputs))
+         (offset (second inputs))
+         (remaining (case kind
+                      (:first-value 1)
+                      (:nth-value (when (eq (first offset) :const) (second offset)))
+                      (:last-value nil)))
+         (bytes (and (eq (first column) :col) (window-history-value-bytes column)))
+         ;; LAST_VALUE may hold both copies while replacing a string.
+         (charge (when bytes (+ 128 (if (eq kind :last-value) (* 2 bytes) bytes)))))
+    (when (and charge (<= charge budget)
+               (or (eq kind :last-value) (and (integerp remaining) (plusp remaining))))
+      (let ((source (1- (second column)))
+            (ignore-nulls (eq (getf function :null-treatment) :ignore)))
+        (values
+         (lambda (row)
+           (when (or (null remaining) (plusp remaining))
+             (let ((value (aref row source)))
+               (unless (and ignore-nulls (eq value +null+))
+                 (when (or (null remaining) (zerop (decf remaining)))
+                   (setf (svref results index) (copy-query-sort-value value)))))))
+         charge)))))
+
+(defun bind-terminal-window-values (functions indices)
+  "Reduce fixed frame lookups and COUNT(*) in one pass. Require a tail
+lookup or count so the first output already needs the entire input.
+Leave filtered counts and other transitions on the ordinary path to
+preserve evaluation order relative to reading the partition."
+  (unless (some (lambda (fn) (member (getf fn :kind) '(:last-value :count))) functions)
+    (return-from bind-terminal-window-values nil))
+  (let ((results (make-array (length functions) :initial-element +null+))
+        (budget (effective-query-work-memory-bytes))
+        (readers nil)
+        (counts nil))
+    (loop for fn in functions for index from 0
+          do (case (getf fn :kind)
+               (:count
+                (when (or (getf fn :input) (getf fn :aggregate-filter))
+                  (return-from bind-terminal-window-values nil))
+                (push index counts))
+               ((:first-value :last-value :nth-value)
+                (multiple-value-bind (reader bytes)
+                    (bind-terminal-window-endpoint fn results index budget)
+                  (unless reader (return-from bind-terminal-window-values nil))
+                  (decf budget bytes)
+                  (push reader readers)))
+               (otherwise (return-from bind-terminal-window-values nil))))
+    (lambda (input)
+      (let ((count 0))
+        (map-sql-iterator input (lambda (row)
+                                  (incf count)
+                                  (dolist (reader readers) (funcall reader row))))
+        (dolist (index counts) (setf (svref results index) count))
+        (values (when (plusp count)
+                  (map 'vector (lambda (index) (svref results index)) indices))
+                count)))))
 
 (defun bind-window-history (function budget)
   "For a backward reference to a bare column, save just the preceding
