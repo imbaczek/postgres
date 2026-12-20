@@ -11,6 +11,15 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [scan and transaction qualification](BENCHMARKING.md#suite-v1-after-scan-and-transaction-changes)
+at `85254049d4c` passed 165/167 CPU phases, 167/167 CPU medians
+and 1,283/1,285 CPU pairs at 3×. All RSS growth pairs met 2×.
+All 29 diagnostics passed. Two P11 int8 samples also missed in the
+standalone run. All 121 supplemental CPU medians met 3×. P02 timing
+scan and point reads were above 2.6× in both qualifications. The P04
+ordinary external build rose from 2.61× to 2.87× with median allocation
+up from 812,112 to 879,184 bytes. Check these under sustained load.
+
 The [projection and window qualification](BENCHMARKING.md#suite-v1-after-projection-and-window-changes)
 at `bf3f463a3e5` passed 163/167 complete CPU phases, 167/167 CPU
 medians and 1,281/1,285 CPU pairs at 3×. All RSS growth pairs passed

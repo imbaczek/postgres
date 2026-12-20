@@ -69,9 +69,75 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after scan and transaction changes
+
+The [current phase table](performance-v1-current.csv) covers `85254049d4c`
+on CPU 6, 17 commits after [the previous run](performance-v1-projection.csv).
+All 29 diagnostics passed. At 3× CPU, complete phases rose from 163 to
+165 and passing observations from 1,281 to 1,283. At 2×, passing medians
+rose from 134 to 141 and complete phases from 117 to 120.
+
+| Limit | CPU medians | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs |
+|---|---:|---:|---:|---:|---:|
+| 3× | 167/167 | 165/167 | 1,283/1,285 | 167/167 | 1,285/1,285 |
+| 2× | 141/167 | 120/167 | 1,158/1,285 | 167/167 | 1,285/1,285 |
+
+The 2× CPU pair total held steady. P08 gained 14 pairs, P11 lost 13
+and the shuffled P09 rewrite lost one. Across ten prepared phases the
+median change in Lisp CPU was −1.8% and in C CPU +10.5%. The P08 ratio
+improvement includes that change in reference timing.
+
+| P11 miss | Sample | Median | Worst | Lisp / C CPU on miss (ms) |
+|---|---:|---:|---:|---:|
+| Ordered int8 join | 30 | 1.340× | 7.293× | 4.224 / 0.579 |
+| Shuffled int8 bounded | 31 | 1.278× | 6.030× | 4.218 / 0.699 |
+
+Both positions also missed in the [standalone scan run](BENCHMARKING-storage.md#p11-sequential-page-readers).
+Each added 1,664 KiB of resident memory during the sample here.
+Neither run collected GC counters during those samples. All 28 view
+medians passed 2×.
+
+Interval spill set both absolute peaks. Ready / peak / growth in KiB
+were 159,288 / 231,112 / 71,824 for Lisp and 14,584 / 111,684 / 97,100
+for C. Interval and float8 timed batches added 16 and zero KiB to
+their respective Lisp peaks. All 27 spill pairs met both 2× targets.
+The largest RSS growth ratio was 1.282× on a P08 text127 miss.
+P01 tracking-on sort allocation fell from 719,067 to 709,280 bytes
+per query and tracking-off from 719,728 to 709,317.
+
+The following separate comparisons started after all 132 scored jobs.
+Each used three fresh pairs per case and a private compilation cache.
+All 363 RSS growth pairs passed 2×. The four CPU misses had no measured
+GC and occurred in a plain join, two bounded ranges and a partial
+expression lookup.
+
+| Supplemental run | CPU | Medians ≤3× | Pairs ≤3× | Pairs ≤2× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| P01–P03 single session | 11 | 30/30 | 89/90 | 32/90 | 163,028 / 3,344 | 29,792 / 15,560 |
+| P03 ranges | 9 | 45/45 | 133/135 | 115/135 | 267,500 / 107,820 | 100,164 / 85,716 |
+| P04 indexes | 8 | 38/38 | 113/114 | 76/114 | 172,044 / 12,308 | 31,488 / 17,196 |
+| P06 planner | 14 | 8/8 | 24/24 | 23/24 | 165,720 / 6,360 | 28,716 / 14,060 |
+
+All 45 P05 Lisp join plans and 135 supplemental Lisp range plans matched.
+C retained the mixed sequential scan and the same range plans after
+removing estimates. All 118 P06 reference records and nine execution
+node sequences matched. Physical replay, spill crash recovery, shutdown
+and streaming shutdown passed.
+
+The unscored frozen portal warm-up failed its old assertion that both
+multi-version probes must fall back. Since `4889f555ac9` both can resolve
+a single visible row directly. The [current portal test](t/portal-snapshot.py)
+passed, including a forced ambiguous result that must fall back.
+The suite started with an empty output directory after verifying all
+232 Python files against `9e7930012ba`. Its manifest matched byte for
+byte. The statistics reload changed 298 compiled files after scoring.
+Archive `../pg-ha-artifacts/pg-scan-suite.KGC0I7` includes both portal
+logs, raw records, comparisons and independent checks. Regeneration
+reproduced the JSON report and phase CSV byte for byte.
+
 ## Suite v1 after projection and window changes
 
-The [current phase table](performance-v1-current.csv) covers `bf3f463a3e5`
+The [projection phase table](performance-v1-projection.csv) covers `bf3f463a3e5`
 on CPU 6, 31 commits after the [index and WAL run](performance-v1-index-wal.csv).
 All 167 CPU medians met 3× again. At 2×, passing medians fell from
 137 to 134 while complete phases rose from 114 to 117 and passing
