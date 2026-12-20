@@ -470,6 +470,51 @@
            (setf (symbol-function 'btree-record-mutation) record)
            (smgr-close-all))))))
 
+(cl-spec:defproperty grouped-build-retains-physical-order
+    ((seed (range integer 0 65535)) (groups (range integer 3 97)))
+  (:about btree-insert-build-batch)
+  (:trials (:normal 12))
+  (call-with-wal-scan-test-files
+   nil 0
+   (lambda ()
+     (let ((*relation-streams* (make-hash-table :test #'equal))
+           (*wal-ready* nil)
+           (*backend* (make-backend :xid 44))
+           (node 8818)
+           (state (sb-ext:seed-random-state seed))
+           (expected nil))
+       (unwind-protect
+            (progn
+              (btree-init node)
+              (with-btree-relation-lock (node)
+                ;; Include equal keys, splits, a short final batch and changes
+                ;; between grouped and low-budget insertion on the same tree.
+                (loop for base from 0 below 2055 by 256
+                      for count = (min 256 (- 2055 base))
+                      for keys = (make-array 256)
+                      for tids = (loop for i below count
+                                       for tid = (cons (+ base i) 1)
+                                       for key = (encode-index-key
+                                                  (list (random groups state) (random 31 state))
+                                                  '(:int2 :int8))
+                                       do (setf (svref keys i) key)
+                                          (push (cons key tid) expected)
+                                       collect tid)
+                      do (if (= base 1024)
+                             (btree-insert-grouped-build-batch node keys count tids)
+                             (btree-insert-build-batch node keys count tids nil
+                                                       (if (= base 768) 0 49152))))
+                (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                  (and (plusp (btree-read-meta node))
+                       (loop for (key . tid) in (stable-sort (nreverse expected) #'key< :key #'car)
+                             always (equal tid (btree-scan-next-tid cursor)))
+                       (null (btree-scan-next-tid cursor))))))
+         (smgr-close-all)
+         (btree-forget node))))))
+
+(rove:deftest test-grouped-build-order
+    (unit-check-property 'grouped-build-retains-physical-order))
+
 (rove:deftest dense-build-postings-preserve-every-tid-across-splits
     (call-with-wal-scan-test-files
      nil 0

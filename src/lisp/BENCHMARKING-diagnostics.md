@@ -2655,6 +2655,87 @@ bounded RSS gap to scan execution. These figures establish a baseline
 with direct counters. Earlier runs also used different engine revisions.
 The records and scripts are in `../pg-ha-artifacts/pg-range-isolated.RwGydJ`.
 
+## P03 and P04 grouped index builds
+
+A stage profile on `8ecefc35e5d` measured Lisp high-water marks of
+160,468 KiB ready, 190,496 after loading, 295,036 after building the
+tenant index and 383,856 after building the composite index. The
+composite build allocated 16.70 GB. The composite query stage, including
+30 queries, 15 EXPLAINs and control work, allocated 2.88 MB.
+C spent 166 ms building that index, Lisp 9,787 ms.
+Build time is separate from the query scores.
+
+Like [C nbtree](../backend/access/nbtree/nbtsort.c), the
+[builder](backend/access/btree/btree.lisp) can order incoming keys
+before filling leaves. Lisp uses the existing bounded batch of up to
+256 rows. For unordered nonunique keys, a stable sort preserves heap
+TID order on ties. The writer routes the batch one level at a time,
+reusing branch reads and one spill buffer. It releases reads before
+inserting. A full insertion descent discards the remaining leaf hints
+because a split can move their targets. Dense posting builds retain
+their packing path. Unique builds retain their original check order.
+
+The first experiment sorted by destination after routing each key
+independently. Repeated reads of spilled branches raised allocation
+to 23.36 GB. A single scratch page reduced it to 1.76 GB, but the
+writer still descended for every row. Routing sorted keys together
+reduced branch reads as well.
+
+Three fresh pairs on CPU 11 alternated the parent functions and
+grouped builder. Both built the single-column index, verified the
+15 indexed ranges, dropped it and repeated with the composite index.
+The table gives medians per arm and medians of paired changes.
+
+| Composite build | Parent | Grouped | Change |
+|---|---:|---:|---:|
+| Server CPU (s) | 10.289 | 6.653 | −37.46% |
+| Allocation (GB) | 16.697 | 1.643 | −90.16% |
+| GC CPU (ms) | 878.25 | 99.62 | −88.91% |
+| Peak growth from ready (KiB) | 222,884 | 150,212 | −32.61% |
+| Absolute peak (KiB) | 386,424 | 310,556 | −19.86% |
+
+All three composite pairs improved on each metric. The single-column
+control used the existing posting path. Its allocation was flat and
+CPU changed by +2.46% with mixed signs. The first parent server
+started at 196,744 KiB, the other five near 160,000 KiB.
+
+The full P03 matrix passed 132/135 CPU pairs at 3× and 85/135 at
+2×, versus 129 and 93 previously. All 45 CPU medians met 3×.
+Sequential, equality and bounded CPU passes at 3× were 45, 44 and
+43 of 45 respectively. RSS growth passed 135/135 at 2×, up from
+90/135. Peak KiB were 346,536 Lisp and 111,444 C. Sample two started
+at 275,924 KiB on Lisp, so its growth ratio had an unusually high
+baseline. Samples one and three started near 160,000 KiB with worst
+RSS ratios of 1.939× and 1.935× across all variants.
+
+The P04 matrix passed 111/114 CPU pairs at 3× and 56/114 at 2×.
+All RSS pairs passed 2× with absolute peaks of 172,276 / 31,412 KiB.
+One server exited during startup. The run kept the first 18 complete
+pairs, resumed at the next pair and passed the full report validation.
+The only CPU median above 3× was the full expression build at 1%
+selectivity (3.294×). Twelve alternating pairs on this increasing
+input showed +5.25% CPU (`first/full.log` in the archive).
+Checking every key for disorder duplicated
+comparisons in the rightmost writer.
+
+The final gate samples the first 16 adjacent comparisons. Missing
+disorder later in a batch just keeps the original insertion order.
+The P03 composite input descends at its third key in each batch,
+so both gates choose the grouped writer. The matrix and paired build
+results above precede this gate adjustment. On the final version,
+12 expression build pairs measured +0.65% median CPU with mixed
+signs. A separate C comparison of all four full expression cases
+passed 36/36 at 3× CPU and 2× RSS growth. It does not replace
+the 114-pair result.
+
+The 13 existing 4,000-row controls each ran four ABBA blocks. Shuffled
+and descending bigint builds saved 27.47% and 11.73% CPU at the cost
+of 5.23% and 3.34% more allocation. Building on the 100 repeating
+buckets saved 6.82% CPU and 1.20% allocation. A separate million-row
+recovery check observed 3,907 grouped batches and reads from spilled
+pages. All 15 bounded plans and results passed after immediate stop
+and restart. The local archive is `../pg-ha-artifacts/pg-range-build.SWTatq`.
+
 ## P03 ordered range planning
 
 [PostgreSQL's index planner](../backend/optimizer/path/indxpath.c)

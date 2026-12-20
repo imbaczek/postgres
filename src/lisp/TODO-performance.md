@@ -182,6 +182,11 @@ Text lost five pairs in one round. The cause remains open.
   passed 45/45 CPU medians, 129/135 CPU pairs and 135/135 RSS growth
   pairs at 3×. All bounded RSS ratios exceeded 2× before the timed
   query. Separate build and warmup peaks when investigating memory.
+  [Grouping B-tree build batches](BENCHMARKING-diagnostics.md#p03-and-p04-grouped-index-builds)
+  reduced composite build allocation 90% and CPU 37%. All 135 RSS
+  growth pairs passed 2×. CPU passed 132/135 pairs and 45/45 medians
+  at 3×. Construction remains much slower than C. The next comparison
+  should separate sorting, leaf writes and WAL publication during builds.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

@@ -1788,19 +1788,22 @@ Return NIL without changing PAGE when the general rebuild or split is needed."
       (ereport "XX000" "index page ~a is missing" block))
     (btree-page-entries page t)))
 
+(defun btree-insert-page-child (page block key)
+  (unless page
+    (ereport "XX000" "index page ~a is missing" block))
+  (let ((count (page-lp-count page)))
+    (multiple-value-bind (bound position) (btree-branch-bound page (btree-logical-key key) count t)
+      (if position
+          (values (page-u32 page position) (= bound (1+ count)) t)
+          (let ((entries (btree-page-entries page t)))
+            (unless entries (ereport "XX001" "empty B-tree internal page"))
+            (let ((remaining (nthcdr (nth-value 1 (btree-equal-child-range entries key)) entries)))
+              (values (cdar remaining) (null (cdr remaining)))))))))
+
 (defun btree-insert-branch-child (relfilenode block key &optional scratch)
   "Return the downlink, whether it is last, and whether the encoded search found it."
   (with-buf-read-page (page relfilenode block :main scratch)
-    (unless page
-      (ereport "XX000" "index page ~a is missing" block))
-    (let ((count (page-lp-count page)))
-      (multiple-value-bind (bound position) (btree-branch-bound page (btree-logical-key key) count t)
-        (if position
-            (values (page-u32 page position) (= bound (1+ count)) t)
-            (let ((entries (btree-page-entries page t)))
-              (unless entries (ereport "XX001" "empty B-tree internal page"))
-              (let ((remaining (nthcdr (nth-value 1 (btree-equal-child-range entries key)) entries)))
-                (values (cdar remaining) (null (cdr remaining))))))))))
+    (btree-insert-page-child page block key)))
 
 (defun btree-try-plain-insert (relfilenode block page key tid-block tid-off)
   "Insert into an owned plain leaf and write it.
@@ -2079,8 +2082,8 @@ RIGHTMOST-P means descent used the last child of every ancestor."
 Hold the writer lock and use this route for every insertion into the index
 during the series. Discard the route if an enclosing WAL batch aborts.
 ROOT-BLOCK is NIL until the first metapage read.
-CHECKED-LEAVES holds unambiguous block numbers by input row from the
-batch uniqueness probes. A full descent may split a leaf, so only
+CHECKED-LEAVES holds target blocks by row from batch uniqueness probes
+or a build descent. A full descent may split a leaf, so only
 successful plain inserts can preserve those hints."
   checked-leaves
   rightmost-leaf
@@ -2090,7 +2093,8 @@ successful plain inserts can preserve those hints."
 
 (defun btree-insert-unlocked (relfilenode key tid-block tid-off &optional checked-leaf branch-scratch route)
   "Insert under the caller's writer lock.
-CHECKED-LEAF comes from an equality probe for KEY under the same writer lock.
+CHECKED-LEAF is the target of an equality probe or build descent for KEY
+under the same writer lock.
 BRANCH-SCRATCH belongs to the writer and is reused after each branch read.
 ROUTE belongs to this index until the writer lock is released. It caches the
 metapage root block and level and records the last-child route for increasing keys."
@@ -2256,9 +2260,38 @@ a full leaf. On overlap or segmented keys, finish the entire run individually."
            (setf (btree-leaf-posting-count posting) (- left added)
                  (btree-leaf-posting-entries posting) (nthcdr added entries))))
 
+(defun btree-insert-grouped-build-batch (node keys count tids)
+  "Order a nonunique build batch by key and route one level at a time.
+Equal keys retain physical TID order. Ordered probes share a branch
+page until the next downlink, including when dirty pages have spilled.
+Release all reads before writing. The checked writer discards the
+remaining leaf hints on a full descent, including a split."
+  (let* ((rows (loop for tid in tids for i from 0 collect (cons (svref keys i) tid)))
+         (ordered (stable-sort rows #'key< :key #'car))
+         (grouped (make-array count))
+         (scratch (make-buf-spill-read-cache :spill-only-p t)))
+    ;; Reuse the sorted list spine for the writer's parallel TID list.
+    (loop for cell on ordered for i from 0
+          do (setf (svref grouped i) (caar cell)
+                   (car cell) (cdar cell)))
+    (multiple-value-bind (level root) (btree-read-meta node)
+      (let ((leaves (make-array count :initial-element root)))
+        (loop repeat level do
+          (call-with-buf-read-page-cache
+           node
+           (lambda (read-page)
+             (dotimes (i count)
+               (let ((block (svref leaves i)))
+                 (setf (svref leaves i)
+                       (btree-insert-page-child (funcall read-page block) block (svref grouped i))))))
+           scratch))
+        (btree-insert-batch-unlocked node (make-btree-insert-route :checked-leaves leaves)
+                                     grouped 0 1 ordered scratch)))))
+
 (defun btree-insert-build-batch (node keys count tids unique remaining)
   "Pack dense duplicates in a bounded nonunique build batch under the writer lock.
-Sample both halves so a short repeated prefix cannot force a sort. Allow
+Sample both halves before packing. Group unordered plain keys by leaf
+when there is room for the sort and routing vectors. Allow
 128 bytes per row for the three-cell entry, list cells and posting groups.
 Unique checks and ordinary DML require their original insertion order."
   (flet ((repeats-p (start)
@@ -2272,12 +2305,21 @@ Unique checks and ordinary DML require their original insertion order."
                            collect (list (svref keys i) block offset))
                      #'leaf-entry-less-p)))))
       ;; Keep the routed writer unless packing removes at least half the items.
-      (if (and packed (<= (* 2 (length packed)) count))
-          (dolist (entry packed)
-            (if (btree-leaf-posting-p entry)
-                (btree-insert-build-posting node entry)
-                (btree-insert-unlocked node (first entry) (second entry) (third entry))))
-          (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil)))))
+      (cond ((and packed (<= (* 2 (length packed)) count))
+             (dolist (entry packed)
+               (if (btree-leaf-posting-p entry)
+                   (btree-insert-build-posting node entry)
+                   (btree-insert-unlocked node (first entry) (second entry) (third entry)))))
+            ((and (not unique) (not packed)
+                  ;; Two conses and two pointer slots per key. A spilled
+                  ;; branch can require one shared scratch page.
+                  (>= remaining (+ +blcksz+ 256 (* count 48)))
+                  ;; Sample only. Rechecking an entire increasing batch
+                  ;; duplicates the rightmost writer's comparisons.
+                  (loop for i from 1 below (min count 17)
+                          thereis (key< (svref keys i) (svref keys (1- i)))))
+             (btree-insert-grouped-build-batch node keys count tids))
+            (t (btree-insert-batch-unlocked node (make-btree-insert-route) keys 0 1 tids nil))))))
 
 (defun btree-private-build-key-p (key)
   "Keep compressed keys on the posting-aware path and leave room for
