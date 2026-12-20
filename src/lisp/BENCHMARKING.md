@@ -69,9 +69,70 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after join and window changes
+
+The [current phase table](performance-v1-current.csv) covers `07430d09b47`
+on CPU 6 with the frozen Python harness from `9e7930012ba`. Compared
+with the [previous qualification](performance-v1-packed.csv), complete
+CPU phases at 3× rose from 160 to 163. All 167 CPU medians passed 3×
+in both runs. At 2×, CPU pairs rose from 1,142 to 1,150 while passing
+medians fell from 138 to 137.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 163/167 | 1,281/1,285 | 167/167 | 1,285/1,285 | 163/167 | 1,281/1,285 |
+| 2× | 115/167 | 1,150/1,285 | 167/167 | 1,285/1,285 | 115/167 | 1,150/1,285 |
+
+All four CPU misses occurred in P11. All 28 view medians passed 2×.
+The three int4 misses repeated at the same sample numbers as in the
+previous run. They were the only samples among the 868 view pairs
+where Lisp RSS grew by at least 1 MiB during the timed query in either
+run. The timed records lack GC counters. The varchar miss moved from
+sample 10 to 23, with no RSS change on either miss.
+
+| View | Sample | Median CPU | Worst CPU | Lisp / C CPU on miss (ms) | Lisp RSS change on miss (KiB) |
+|---|---:|---:|---:|---:|---:|
+| Primary int4 direct | 5 | 1.228× | 10.215× | 3.307 / 0.324 | 1,492 |
+| Primary varchar127 direct | 23 | 1.686× | 3.176× | 1.783 / 0.561 | 0 |
+| Ordered int4 bounded | 3 | 1.316× | 3.459× | 4.990 / 1.443 | 1,576 |
+| Shuffled int4 bounded | 3 | 1.138× | 4.765× | 3.955 / 0.830 | 1,568 |
+
+All P08 pairs passed 3× CPU, up from 120/123. At 2× CPU, P08 gained
+four pairs, P10 gained one and P11 gained eight. P05 fell from 55 to
+50 of 72 at 2×. The nine spill cases kept all 27. Int8 residual lost
+two as Lisp median CPU rose 2.3% and C fell 9.8%. Int4 residual,
+int4 right, int8 rows, parameterized index and text join lost one
+each. Int4 scan and projection gained one each. All 45 Lisp join
+plans matched. The C mixed scan retained its shape with a row
+estimate of 19,617 instead of 20,015.
+
+The separate P05 allocation diagnostic measured 174,288 bytes per
+int8 residual query, up 14.8% from 151,861. Both typed skew and
+typed sparse rose 4%. Int4 projection and int8 rows fell 18.7%
+and 7.6%. At 2× CPU, P05 passed 16 medians instead of 19 while
+P08 passed 19 instead of 17. Check the residual allocation increase
+with matched builds before attributing it to a particular change.
+
+The largest RSS growth ratio was 1.331× on a text127 point miss.
+Absolute peaks were 231,548 KiB in Lisp on int8 spill and 111,896 KiB
+in C on interval spill.
+
+All 161 jobs completed in 989 seconds of job time. All 29 diagnostics
+passed. The 118 P06 reference records and nine execution node sequences
+matched the previous run. Independent checks verified all 45 P03 range
+cases and three writer probes. Portal snapshots, physical replay,
+spill crash recovery, shutdown and streaming shutdown passed separately.
+
+The archive at `../pg-ha-artifacts/pg-join-window-suite.kInsnc`
+includes raw data and independent CPU and RSS checks. The manifest
+and 232 Python files matched the frozen harness. Regeneration reproduced
+the JSON report and phase CSV byte for byte. Of 546 compiled files,
+294 changed checksum during the P01 statement statistics reload test.
+All 132 scored jobs finished before that diagnostic started.
+
 ## Suite v1 after packed scans and bounded sorts
 
-The [current phase table](performance-v1-current.csv) covers engine
+The [packed scan phase table](performance-v1-packed.csv) covers engine
 `c8c099787e5` on CPU 6 with the frozen harness from `9e7930012ba`.
 All 167 CPU medians met 3×. Seven phases missed on one observation
 each. Compared with the [post-build run](performance-v1-postbuild.csv),

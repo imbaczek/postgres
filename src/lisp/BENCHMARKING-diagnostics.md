@@ -3607,7 +3607,7 @@ the TOAST index. These decode scalar fields under the cache lock.
 The counters cover page ownership at the buffer boundary, excluding
 tuple decoding and result materialization.
 
-The [frozen run](performance-v1-current.csv) timed the uninstrumented
+The [frozen run](performance-v1-packed.csv) timed the uninstrumented
 workloads separately. Each cell gives Lisp / C. CPU per query and
 growth above each server's ready RSS are medians over three samples.
 The last column reports the highest absolute RSS.

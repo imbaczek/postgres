@@ -48,6 +48,15 @@ All RSS growth observations passed at 2×. The
 [post-build run](BENCHMARKING.md#suite-v1-after-bottom-up-index-builds)
 had passed every observation at 3×. Keep supplemental comparisons separate.
 
+The [join and window qualification](BENCHMARKING.md#suite-v1-after-join-and-window-changes)
+at `07430d09b47` passed 163/167 complete CPU phases, 167/167 CPU
+medians and 1,281/1,285 CPU pairs at 3×. All RSS growth pairs passed
+2× and all 29 diagnostics passed. Three P11 int4 misses repeated at
+the same sample positions with RSS increases over 1 MiB. All 28 view
+medians passed 2×. P05 int8 residual allocation rose 14.8% in the
+separate diagnostic. Check that change alongside int4 residual,
+projection and typed skew before further join tuning.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
