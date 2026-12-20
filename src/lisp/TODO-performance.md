@@ -11,6 +11,15 @@ A/B measurements, medians, 2× headroom and holdout checks to evaluate
 changes. Reserve full runs for qualification and report both phase and
 observation counts. See the [scan and portal evidence](BENCHMARKING.md#december-18-2026-scan-and-portal-changes).
 
+The [projection and window qualification](BENCHMARKING.md#suite-v1-after-projection-and-window-changes)
+at `bf3f463a3e5` passed 163/167 complete CPU phases, 167/167 CPU
+medians and 1,281/1,285 CPU pairs at 3×. All RSS growth pairs passed
+2× and all 29 diagnostics passed. Four P11 misses repeated at the
+same sample positions. All 28 view medians met 2×. Monitor interval
+and float8 spill growth, up about 16 MiB each. All 27 spill pairs
+passed both 2× targets. Separately, all 121 supplemental CPU medians
+met 3× and all 363 RSS growth pairs met 2×.
+
 The [index and wire qualification](BENCHMARKING.md#december-18-2026-index-and-wire-qualification)
 at `18731a9657e` passed 164/167 CPU phases, 1,282/1,285 observations and
 29/29 diagnostics. All CPU medians met 3× and all RSS growth pairs met

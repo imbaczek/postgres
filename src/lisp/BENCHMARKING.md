@@ -69,9 +69,79 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after projection and window changes
+
+The [current phase table](performance-v1-current.csv) covers `bf3f463a3e5`
+on CPU 6, 31 commits after the [index and WAL run](performance-v1-index-wal.csv).
+All 167 CPU medians met 3× again. At 2×, passing medians fell from
+137 to 134 while complete phases rose from 114 to 117 and passing
+pairs rose from 1,135 to 1,158. All 29 diagnostics passed.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 3× | 163/167 | 1,281/1,285 | 167/167 | 1,285/1,285 | 163/167 | 1,281/1,285 |
+| 2× | 117/167 | 1,158/1,285 | 167/167 | 1,285/1,285 | 117/167 | 1,158/1,285 |
+
+The four remaining 3× CPU misses repeated at the same sample numbers.
+All 28 P11 medians passed 2×. Three misses coincided with RSS increases
+above 1 MiB. The timed records lack GC counters.
+
+| P11 phase | Sample | Median | Worst | Lisp / C CPU on miss (ms) | Lisp RSS increase during sample (KiB) |
+|---|---:|---:|---:|---:|---:|
+| Ordered int4 join | 27 | 1.401× | 6.882× | 3.457 / 0.502 | 1,564 |
+| Ordered int8 bounded | 24 | 1.406× | 3.115× | 4.241 / 1.362 | 76 |
+| Shuffled int4 join | 29 | 1.132× | 5.986× | 3.358 / 0.561 | 1,520 |
+| Shuffled int8 bounded | 26 | 1.341× | 5.078× | 4.133 / 0.814 | 1,652 |
+
+All 114 P08 point-read pairs met 3×. Prepared UUID hit and miss medians
+both crossed above 2×. Median hit CPU fell from 185.43 to 174.78 ms for
+Lisp and from 93.56 to 64.93 ms for C. On misses Lisp fell from 159.49
+to 154.04 ms and C from 88.38 to 57.84 ms. The faster C measurements
+explain the higher ratios on these two phases.
+
+Interval hash spill recorded the highest absolute peaks at 234,020 KiB
+for Lisp and 111,888 KiB for C. Lisp median growth rose from 58,120
+to 74,612 KiB on interval and from 53,076 to 70,228 KiB on float8.
+Both increases were already present before the first timed sample.
+The three timed samples added just 16 KiB to the interval peak and
+688 KiB to the float8 peak. The score includes growth since ready.
+All 27 spill pairs met 2× CPU and RSS growth. The worst RSS growth
+ratio across the suite was 1.304× on a P08 text127 miss.
+
+All 45 P05 Lisp join plans matched the preceding run. C retained the
+mixed sequential scan with 20,039 estimated rows versus 19,991.
+All 118 P06 reference records and nine execution node sequences matched.
+In the P01 memory diagnostic, median allocation per batch fell from
+1,146,176 to 196,560 bytes for COPY OUT and from 2,115,920 to 1,872,944
+for UPDATE. Mixed transactions rose from 4,299,616 to 4,342,480 bytes.
+Portal, physical replay, spill crash recovery, shutdown and streaming
+shutdown checks passed.
+
+The following comparisons ran after all scored jobs, with three fresh
+pairs per case and private caches. They overlapped unscored diagnostics.
+Each RSS growth pair met 2×. These results remain outside Suite v1.
+
+| Supplemental run | CPU | Medians ≤3× | Pairs ≤3× | Pairs ≤2× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| P01–P03 single session | 11 | 30/30 | 89/90 | 32/90 | 163,112 / 3,312 | 29,756 / 15,304 |
+| P03 ranges | 9 | 45/45 | 131/135 | 91/135 | 266,312 / 107,032 | 100,340 / 85,820 |
+| P04 indexes | 8 | 38/38 | 112/114 | 68/114 | 171,748 / 12,124 | 31,592 / 17,196 |
+| P06 planner | 14 | 8/8 | 24/24 | 21/24 | 166,196 / 6,496 | 28,604 / 13,836 |
+
+The timing scan, four bounded ranges, sequential expression lookup
+and ordinary external build each missed once without GC. The bounded
+misses took 296–343 µs of Lisp CPU. All 135 Lisp range plans matched.
+The C plans matched after removing cost and row estimates.
+
+Archive `../pg-ha-artifacts/pg-projection-suite.uPMERK` contains raw
+records, plans and independent checks. The manifest and all 232 Python
+files matched the frozen harness at `9e7930012ba`. Regeneration reproduced
+the JSON report and phase CSV byte for byte. All 132 scored jobs finished
+before the statistics reload changed 296 of 546 compiled file checksums.
+
 ## Suite v1 after index and WAL changes
 
-The [current phase table](performance-v1-current.csv) covers engine
+The [phase table](performance-v1-index-wal.csv) covers engine
 `07062e83a0b` on CPU 6 with the frozen harness at `9e7930012ba`.
 The run used a separate checkout throughout, so it excludes the later
 pg-are update at `656b1e0c410`. Compared with the [previous qualification](performance-v1-windows.csv),
