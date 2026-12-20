@@ -2,6 +2,57 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Already ordered window inputs
+
+On `4ca4466dbf4`, sort records accounted for 1,087 of 5,631 allocation
+samples across the [15 moving RANGE queries](#terminal-range-input-rows).
+The [sort collector](backend/executor/exec_sort.lisp) can keep the
+evaluated rows with their source presence directly for the partition
+readers. As in [spool_tuples](../backend/executor/nodeWindowAgg.c),
+the readers need stable rows in window order. Verify every adjacent
+pair before handing over the complete input. At the first inversion,
+unsupported key or charge over one eighth of work_mem, feed the saved
+rows to the ordinary sort in arrival order. Key expressions run once.
+
+Alternate six paired batches per query on one Lisp server, with C
+between arms. Disable the ordered collector for the original arm.
+Each RANGE batch runs three executions. Each [relative and frame
+batch](#sorting-projected-lead-and-lag-results) runs eight. CPU includes
+GC. Changes are paired medians. At 4 MiB all 15 RANGE cases and four
+of the 12 other cases took the ordered path. All 114 affected batches
+allocated less. The four cases were nullable LEAD, variable LEAD and
+LAG offsets and small partitions. Their median allocation fell 20.49%
+and CPU fell 4.65%. At 64 KiB the collector fell back to sorting.
+
+| work_mem, CPU | Cases | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤3× | CPU pairs ≤2× |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB, 14 | RANGE | 61/90 | −4.64% | −1.02% | −17.93% | 90 → 90 | 85 → 85 |
+| 4 MiB, 14 | Relative and frame | 47/72 | −2.99% | −0.45% | −0.35% | 69 → 70 | 20 → 25 |
+| 64 KiB, 10 | RANGE | 44/90 | +0.03% | +0.88% | +0.05% | 87 → 89 | 68 → 68 |
+| 64 KiB, 10 | Relative and frame | 36/72 | +0.15% | +0.78% | +0.03% | 67 → 65 | 15 → 14 |
+
+Both arms met 3× for all 54 CPU medians. Fresh server pairs on CPU 10
+for RANGE and CPU 8 for relative and frame queries recorded more misses.
+All RSS growth pairs met 2×. Peak and maximum growth below are in KiB.
+
+| Fresh run | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|---:|
+| RANGE default parent | 15/15 | 43/45 | 39/45 | 161,088 / 880 | 17,604 / 3,408 |
+| RANGE default candidate | 14/15 | 41/45 | 38/45 | 160,952 / 676 | 17,792 / 3,528 |
+| Relative 4 MiB parent | 12/12 | 36/36 | 13/36 | 161,604 / 1,280 | 20,384 / 5,924 |
+| Relative 4 MiB candidate | 11/12 | 33/36 | 15/36 | 161,432 / 1,116 | 20,192 / 5,796 |
+| Relative 64 KiB candidate | 11/12 | 33/36 | 9/36 | 161,736 / 1,864 | 20,180 / 5,796 |
+
+Median RANGE allocation per sequence fell from 15.42 to 12.73 MB.
+GC hit all three int2 AVG samples (3.085× median), small partitions
+at 4 MiB (6.936×) and wide partitions at 64 KiB (6.735×). One
+SUM/COUNT sample missed without GC. For a sustained check, repeat the
+same 12 relative and frame queries ten times per batch at 4 MiB.
+Both arms passed 12/12 at 3×. Allocation fell 4.18%, CPU fell 0.59%
+and total GC CPU went from 39.50 to 38.31 ms. GC remains an open gap.
+Runs overlapped other work on separate cores. See supplemental archive
+`pg-window-input.DN7Oe1`. Suite v1 is unchanged.
+
 ## Sorting projected LEAD and LAG results
 
 The 4 MiB allocation profile attributed 1,096 of 8,290 sampled

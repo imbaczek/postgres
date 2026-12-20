@@ -1128,10 +1128,39 @@ that would need another pass must first write the remaining rows."
   "True when every key can be read from the projected vector alone."
   (every (lambda (entry) (eq (caar entry) :sort-output)) order))
 
-(defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p source)
+(defun collect-ordered-window-rows (input order memory-limit consume)
+  "Recognize a complete ordered window run before building sort records.
+Keep replay entries with their source presence. As in OFFER-INTEGER-SORT-ITEM,
+stop at one eighth of work_mem so the ordinary collector can take over
+before packing or spilling. Compare only integer and NULL keys here to
+avoid raising ordering errors ahead of later input expressions.
+On fallback, transfer the prefix in arrival order without reevaluating it."
+  (let ((entries nil)
+        (budget (floor memory-limit 8))
+        (item (make-query-sort-item-with-metadata 0 nil nil nil nil)))
+    (flet ((offer (row)
+             (setf (query-sort-item-row item) row
+                   (query-sort-item-with-metadata-presence item) *query-row-presence*)
+             (when (or (minusp (decf budget (projected-sort-item-charge item)))
+                       (not (every (lambda (k) (or (integerp k) (eq k +null+))) (car row)))
+                       (and entries (row-less-p row (caar entries) order)))
+               (loop for (saved . presence) in (nreverse entries)
+                     do (check-for-interrupts)
+                        (let ((*query-row-presence* presence))
+                          (funcall consume saved)))
+               (funcall consume row)
+               (return-from offer :stop))
+             (push (cons row *query-row-presence*) entries)
+             nil))
+      (unless (eq :stop (map-sql-iterator input #'offer))
+        (values (nreverse entries) t)))))
+
+(defun prepare-select-sort (input order arena limit projected-only-p scratch memory-limit &optional publish reuse-envelope-p source indexed-window-p)
   "Consume INPUT and return an iterator over sorted items.
 The second value names the method selected for this invocation.
 A third value supplies the resident list for a second forward cursor when available.
+For indexed windows the fourth value can instead hold a packed index or
+an ordered list of replay entries. The latter replaces sequential output.
 LIMIT bounds the initial top-N collector. If it exceeds the memory budget,
 its retained items become sorted runs and the reader enforces the final limit.
 PROJECTED-ONLY-P stores projected values without row metadata. The caller owns
@@ -1210,6 +1239,14 @@ iterator. In-memory arena items are copied out before the arena is destroyed."
                nil))
       (unwind-protect
            (progn
+             (when (and indexed-window-p (eq reuse-envelope-p :window) projected-keys-p
+                        (not (or limit source arena projected-only-p *datum-origin-capture*)))
+               (multiple-value-bind (entries complete-p)
+                   (collect-ordered-window-rows input order memory-limit #'consume)
+                 (when complete-p
+                   ;; Partition readers take the complete index on the first pull.
+                   (return-from prepare-select-sort
+                     (values (make-sql-iterator (constantly nil)) :in-memory nil entries)))))
              (if source (funcall source #'consume) (map-sql-iterator input #'consume))
              (when top-n
                (setf (query-sort-run-buffer-items buffer)

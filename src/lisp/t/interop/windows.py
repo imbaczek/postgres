@@ -248,6 +248,12 @@ CASES = [
     "SELECT 1 FROM win_input WINDOW w AS(ORDER BY nextval('win_seq'))",
     "SELECT currval('win_seq')",
     "SELECT 1 FROM win_input WINDOW w AS(ORDER BY 1/0)",
+    # Ordered partitions ending in NULL and a late inversion of a volatile key.
+    "SELECT id, lead(label) OVER (PARTITION BY g ORDER BY -id DESC) FROM win_input ORDER BY id",
+    "SELECT setval('win_seq',1,false)",
+    "SELECT id, lead(label) OVER (ORDER BY nextval('win_seq') - CASE WHEN id=6 THEN 10 ELSE 0 END) "
+    "FROM win_input ORDER BY id",
+    "SELECT currval('win_seq')",
 ]
 
 CASES += [

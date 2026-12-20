@@ -1468,6 +1468,37 @@
                                         (car (last data)) tail))))))
       (close-sql-iterator input))))
 
+(cl-spec:defproperty ordered-window-prefix-preserves-rows
+    ((size (range integer 4 41)) (pivot (range integer 1 40)))
+  (:about collect-ordered-window-rows)
+  (:trials (:normal 24))
+  (loop for failure in '(nil :inversion :noninteger :budget)
+        always
+        (let* ((*datum-origin-capture* nil)
+               (stop (1+ (mod pivot (1- size))))
+               (rows (loop for i below size
+                           for key = (cond ((and (= i stop) (eq failure :inversion)) -1)
+                                           ((and (= i stop) (eq failure :noninteger)) "late")
+                                           (t (floor i 2)))
+                           collect (cons (cons (vector key) (vector i)) (vector (+ i 100)))))
+               (remaining rows)
+               (seen nil)
+               (input (make-sql-iterator
+                       (lambda ()
+                         (when remaining
+                           (let ((entry (pop remaining)))
+                             (values (car entry) t nil nil (cdr entry))))))))
+          (flet ((consume (row) (push (cons row *query-row-presence*) seen)))
+            (unwind-protect
+                 (multiple-value-bind (entries complete)
+                     (collect-ordered-window-rows input '(((:sort-output 1))) (if (eq failure :budget) 4096 65536) #'consume)
+                   (unless complete (map-sql-iterator input #'consume))
+                   (and (eq complete (null failure))
+                        (null remaining)
+                        (if complete (and (null seen) (equal rows entries))
+                            (and (null entries) (equal rows (nreverse seen))))))
+              (close-sql-iterator input))))))
+
 (cl-spec:defproperty terminal-relative-window-slots
     ((distance (range integer 1 5)) (size (range integer 6 22)))
   (:about make-buffered-window-stage)
@@ -1502,7 +1533,8 @@
           (close-sql-iterator reader))))))
 
 (rove:deftest terminal-relative-window-slots-check
-    (unit-check-property 'terminal-relative-window-slots)
+    (unit-check-property 'ordered-window-prefix-preserves-rows)
+  (unit-check-property 'terminal-relative-window-slots)
   (let* ((*backend* nil)
          (*datum-origin-capture* nil)
          (*query-plan-instrumentation-p* nil)

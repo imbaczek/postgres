@@ -3323,6 +3323,8 @@ and advance the second cursor only after the primary reader passes each row
 or closes. Closing the reader leaves the heap-resident list with the consumer.
 RESIDENT-INDEX-CONSUMER receives the sorted permutation and backing data for a
 single resident compact run. Its ordinal space precedes filtering.
+For an already ordered buffered window it takes the entire list of replay
+entries instead, leaving the sequential reader empty.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
 The reader retains its runs until close. If there is no enclosing temporary
 owner, the iterator creates one and closes it after the reader and input."
@@ -3360,7 +3362,7 @@ owner, the iterator creates one and closes it after the reader and input."
                         (prepare-select-sort (or hash-input input) order arena limit
                                              projected-only-p scratch memory-limit
                                              (lambda (iterator) (setf reader iterator))
-                                             (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source)))
+                                             (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source resident-index-consumer)))
                    (setf reader sorted)
                    (when (and index resident-index-consumer)
                      (funcall resident-index-consumer index))

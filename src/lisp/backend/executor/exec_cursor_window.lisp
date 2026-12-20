@@ -310,24 +310,27 @@ are contiguous even when the remaining order key is descending."
 (defun adopt-window-sort-items (source cursor key-count)
   "Expose an ordinary resident sort as a sequence of sealed partitions.
 The sequential reader relinquishes its list before the first transfer.
+An ordered run already holds replay entries (row . presence). Ordinary
+sorts supply metadata vectors that still need to be unpacked.
 Readers detach mutable values. As with a packed run, only stateless
 relative lookups can slide the store and reuse its readers."
   (close-sql-iterator source)
-  (flet ((take-partition ()
-           (let* ((items (car cursor))
-                  (key (subseq (car (query-sort-item-row (first items))) 0 key-count))
-                  (count (1+ (loop for item in (rest items)
-                                   while (or (zerop key-count)
-                                             (window-key-prefix-equal-p key (car (query-sort-item-row item)) key-count))
-                                   do (check-for-interrupts)
-                                   count t)))
-                  (entries (make-array count)))
-             (dotimes (i count)
-               (check-for-interrupts)
-               (let ((item (pop (car cursor))))
-                 (setf (svref entries i)
-                       (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item)))))
-             (values entries key))))
+  (labels ((row (item) (if (consp item) (car item) (query-sort-item-row item)))
+           (take-partition ()
+             (let* ((items (car cursor))
+                    (key (subseq (car (row (first items))) 0 key-count))
+                    (count (1+ (loop for item in (rest items)
+                                     while (or (zerop key-count)
+                                               (window-key-prefix-equal-p key (car (row item)) key-count))
+                                     do (check-for-interrupts)
+                                     count t)))
+                    (entries (make-array count)))
+               (dotimes (i count)
+                 (check-for-interrupts)
+                 (let ((item (pop (car cursor))))
+                   (setf (svref entries i)
+                         (if (consp item) item (cons (query-sort-item-row item) (query-sort-item-with-metadata-presence item))))))
+               (values entries key))))
     (multiple-value-bind (entries key) (take-partition)
       (let ((store (make-indexed-replay-view (length entries) entries)))
         (values store key
