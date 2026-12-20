@@ -428,7 +428,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   over resident nested-loop inputs. Unkeyed CPU medians fell from
   3.10× and 3.09× to 0.23× and 0.85× C. All six comparison cases
   passed 18/18 CPU pairs and the fixed P05.join controls passed 45/45.
-- [ ] Reduce P06 ANALYZE CPU for a 300-row sample target. The
+- [x] Reduce P06 ANALYZE CPU for a 300-row sample target. The
   [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
   met 3× on all eight default CPU medians and 24/24 RSS pairs.
   At C statistics target 1, all nine CPU pairs exceeded 3× while
@@ -436,7 +436,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [Shared visibility and reservoir selection](BENCHMARKING-storage.md#shared-visibility-and-reservoir-selection)
   reduced CPU 46–53% and allocation 6–11%. All 24 default CPU pairs
   passed 3×. The 300-row control passed 5/9 CPU and 9/9 RSS pairs.
-  Numeric still misses on median at 3.208× with GC in all three runs.
+  Numeric missed on median at 3.208× with GC in all three runs.
+  [Row buffer reuse](BENCHMARKING-storage.md#reusing-the-analyze-row-buffer)
+  reduced allocation 38–45%. All nine control pairs and 24 default
+  pairs passed 3× CPU and 2× RSS growth. Numeric reached 2.393× median
+  with no GC during the measured control batches.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

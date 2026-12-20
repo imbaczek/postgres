@@ -303,12 +303,18 @@ collision test without changing the production hash implementation."
                                           (max 1 sample-count))))))
       (analyze-finish-column-statistics row-count sample-count null-count wide-count counts mcv))))
 
-(defun analyze-physical-column-value (table bytes index snapshot)
-  "Decode only INDEX from an owned sampled tuple under the parent snapshot."
-  (let* ((values (deform-heap-tuple bytes (pg-class-columns table) :demand index
-                                                                   :max-varlena-size 1024 :wide-value +analyze-wide-value+))
-         (tuple (make-htup :values values)))
-    (materialize-select-tuple table tuple snapshot :demand (cons table (list (1+ index))))
+(defun analyze-physical-column-value (table bytes index snapshot &optional scratch)
+  "Fetch a sampled column using a reusable row vector. Like analyze.c's
+std_fetch_func, stop at the requested field. Only a selected external
+value needs the parent snapshot. Decoded values can outlive SCRATCH
+because DEFORM-HEAP-TUPLE never reuses a datum without REUSE-SLOT."
+  (let* ((columns (pg-class-columns table))
+         (values (deform-heap-tuple bytes columns :demand index :decode-through index
+                                                  :metadata :none :destination scratch
+                                                  :max-varlena-size 1024 :wide-value +analyze-wide-value+)))
+    (when (or (pg-column-dropped-p (aref columns index))
+              (heap-external-varlena-p (aref values index)))
+      (materialize-select-row table values snapshot nil :demand (list table (1+ index))))
     (aref values index)))
 
 (defun analyze-scalar-histogram (entries value-at mcv-entries sample-count)
@@ -362,15 +368,16 @@ NULLs are excluded and equal keys keep physical order, as in analyze.c."
   "Count values using physical tuple references for representatives.
 REMAINING limits decoded distribution values retained across all columns."
   (let* ((type (pg-column-type (aref (pg-class-columns table) index)))
+         (scratch (make-array (length (pg-class-columns table))))
          (buckets (make-hash-table :test #'equal))
          (entries nil) (null-count 0) (wide-count 0)
          (scalar-sample (when (planner-scalar-range-type-p type)
                           (make-array (length sample)))))
     (flet ((value-at (row-index)
              (if scalar-sample (aref scalar-sample row-index)
-                 (analyze-physical-column-value table (aref sample row-index) index snapshot))))
+                 (analyze-physical-column-value table (aref sample row-index) index snapshot scratch))))
       (loop for bytes across sample for row-index from 0
-            for value = (analyze-physical-column-value table bytes index snapshot)
+            for value = (analyze-physical-column-value table bytes index snapshot scratch)
             do (check-for-interrupts)
                (when scalar-sample (setf (aref scalar-sample row-index) value))
                (cond ((eq value +null+) (incf null-count))

@@ -330,6 +330,41 @@ each tenth of the input contributed 89,514–90,741 of 900,000 total
 selections. No sample contained duplicate positions. Scripts, results
 and checks are in `../pg-ha-artifacts/pg-sample-scan.pD4MgV`.
 
+### Reusing the ANALYZE row buffer
+
+Like [std_fetch_func](../backend/commands/analyze.c), the sampler reads
+only through the requested field. Each column gets one scratch vector.
+The decoder clears its slots on each call and leaves previously returned
+values intact. A selected external field still uses the table snapshot
+and TOAST reader. This removes a heap tuple wrapper and demand list
+from ordinary field reads.
+
+On CPU 6 alternate the column statistics function from `4ee0eb2c42b`
+and its replacement in the same 15-statement batches as above.
+All 24 pairs allocated less and 21 used less CPU. The last two columns
+give the fresh 300-row comparison against C, three pairs per type.
+
+| Input | Paired CPU | Paired allocation | Paired wall | Median CPU / C | Worst CPU / C |
+|---|---:|---:|---:|---:|---:|
+| Integer | −8.21% | −45.11% | −8.72% | 2.720× | 2.839× |
+| Float | −4.91% | −39.07% | −3.65% | 2.374× | 2.661× |
+| Numeric | −8.52% | −37.68% | −3.97% | 2.393× | 2.439× |
+
+All nine control pairs passed 3× CPU and 2× RSS growth. No timed
+control recorded GC CPU. Absolute peaks reached 165,232 KiB Lisp and
+24,244 KiB C. At default settings P06 passed 24/24 CPU pairs at 3×,
+19/24 at 2× and 24/24 growth pairs at 2×. Absolute peaks reached
+165,732 KiB Lisp and 28,540 KiB C.
+
+On CPU 11 the existing skew fixture with wide text padding saved
+16.81% CPU and 19.56% allocation. On the varchar join's left table,
+CPU changed −1.65%, wall time +0.91% and allocation −49.93%.
+All 16 holdout pairs allocated less. The 118 P06 reference records,
+nine execution node sequences and all 45 P03 million-row results,
+scan choices and candidate counts matched the parent. See the local
+archive `../pg-ha-artifacts/pg-sample-decode.ktPovy` for raw evidence.
+These diagnostics leave the frozen Suite v1 score unchanged.
+
 ## Planner statistics and costing
 
 The same harness accepts `--analyze-memory` and an optional

@@ -3705,6 +3705,31 @@
         (rove:ok (= (cost 1.0d0) (cost -1.0d0) 53.0d0))
         (rove:ok (< (cost 1.0d0) (cost 0.5d0) (cost 0.0d0))))))
 
+(cl-spec:defproperty analyze-reused-row-preserves-values
+    ((size (range integer 1 200)) (key (range integer -30000 30000)))
+  (:about analyze-physical-column-value)
+  (:trials (:normal 40))
+  (let* ((columns (vector (make-pg-column :name "prefix" :type :text)
+                          (make-pg-column :name "k" :type :int4)
+                          (make-pg-column :name "v" :type :text)
+                          (make-pg-column :name "added" :type :int8 :missing-value 42)))
+         (table (make-pg-class :columns columns))
+         (scratch (make-array 4))
+         (text (make-string size :initial-element #\x))
+         (older (form-heap-tuple (vector text key text) (subseq columns 0 3) 1 0 0 0 1))
+         (other (form-heap-tuple (vector +null+ +null+ (make-string size :initial-element #\y) 99)
+                                 columns 1 0 0 0 1))
+         (saved (analyze-physical-column-value table older 2 nil scratch)))
+    (and (= 99 (analyze-physical-column-value table other 3 nil scratch))
+         (= 42 (analyze-physical-column-value table older 3 nil scratch))
+         (= key (analyze-physical-column-value table older 1 nil scratch))
+         (eq +null+ (analyze-physical-column-value table other 1 nil scratch))
+         (char= #\y (char (analyze-physical-column-value table other 2 nil scratch) 0))
+         (equal saved text))))
+
+(rove:deftest sampled-column-reuse
+    (unit-check-property 'analyze-reused-row-preserves-values))
+
 (rove:deftest test-analyze-physical-column-width-and-distinct
     (let* ((column (make-pg-column :name "v" :type :text))
            (columns (vector column))
