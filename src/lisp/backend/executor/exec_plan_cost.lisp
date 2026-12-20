@@ -254,11 +254,37 @@ cannot tell how often two distinct nullable columns are NULL together."
                               (visit (third input)) (visit (fourth input)))))))
       (when (visit (window-input-expression expression)) fraction))))
 
-(defun window-offset-mean-demand (stats demand)
+(defun window-remainder-bucket-demand (low high divisor lag-p size demand)
+  "Mean startup rows for a uniform integer bucket with a constant modulus.
+Endpoint interpolation misses wraps. Sum whole periods and at most two
+partial periods without visiting each value. The forward demand above one
+row grows linearly at the non-NULL search rate until the partition ends."
+  (when lag-p (psetf low (- high) high (- low)))
+  ;; SQL remainder has the dividend's sign. Backward targets cost one row.
+  (when (or (not (plusp high)) (= 1 (abs divisor)) (<= size 1))
+    (return-from window-remainder-bucket-demand 1))
+  (let* ((period (abs divisor))
+         (cap (1- size))
+         (step (1- (funcall demand (if lag-p -1 1))))
+         (stop (1+ (floor cap step))))
+    (flet ((extra (start end)
+             ;; Sum the increasing and saturated parts of [START,END).
+             (let* ((split (max start (min end stop)))
+                    (sum (ash (* (- split start) (+ start split -1)) -1)))
+               (+ (* step sum) (* cap (- end split))))))
+      (multiple-value-bind (start-cycle start) (floor (max 0 low) period)
+        (multiple-value-bind (end-cycle end) (floor (1+ high) period)
+          (let ((cycles (- end-cycle start-cycle)))
+            (1+ (/ (if (zerop cycles)
+                       (extra start end)
+                       (+ (extra start period) (* (1- cycles) (extra 0 period)) (extra 0 end)))
+                   (1+ (- high low))))))))))
+
+(defun window-offset-mean-demand (stats demand &optional bucket-demand)
   "Estimate rows needed for a relative lookup with a column offset.
 Range selectivity alone loses the distance to each target. Weight
 common values directly and approximate each remaining equidepth bucket
-by its endpoints. A NULL offset needs only the current row."
+by its endpoints unless BUCKET-DEMAND integrates the interior. A NULL offset needs only the current row."
   (let* ((mass (pg-column-statistics-null-fraction stats))
          (mean mass)
          (bounds (pg-column-statistics-histogram-bounds stats)))
@@ -268,19 +294,23 @@ by its endpoints. A NULL offset needs only the current row."
     ;; Allow for roundoff when the common values cover the entire sample.
     (cond ((>= mass (- 1.0d0 1.0d-12)) mean)
           ((rest bounds)
-           (let ((previous (funcall demand (first bounds)))
-                 (sum 0.0d0))
+           (let* ((low (first bounds))
+                  (previous (unless bucket-demand (funcall demand low)))
+                  (sum 0.0d0))
              (dolist (bound (rest bounds))
-               (let ((next (funcall demand bound)))
-                 (incf sum (+ previous next))
-                 (setf previous next)))
-             (+ mean (* (- 1.0d0 mass) (/ sum (* 2 (1- (length bounds)))))))))))
+               (if bucket-demand
+                   (incf sum (funcall bucket-demand low bound))
+                   (let ((next (funcall demand bound)))
+                     (incf sum (/ (+ previous next) 2))
+                     (setf previous next)))
+               (setf low bound))
+             (+ mean (* (- 1.0d0 mass) (/ sum (1- (length bounds))))))))))
 
-(defun window-relative-mean-demand (table expression demand)
+(defun window-relative-mean-demand (table expression demand lag-p size)
   "Estimate relative offsets without evaluating SQL or raising sample errors.
 Use one draw for a repeated column and independent marginal distributions
-for distinct columns. Division needs a known nonzero denominator. Remainders
-wrap, so histogram endpoints cannot represent their interior."
+for distinct columns. Division needs a known nonzero denominator. For remainder
+histograms sum the wrapped forward distances inside each bucket."
   (unless table (return-from window-relative-mean-demand nil))
   (let* ((input (window-input-expression expression))
          (operator (and (eq (expr-type input) :int4) (window-integer-operator input))))
@@ -304,8 +334,7 @@ wrap, so histogram endpoints cannot represent their interior."
              (rhs (statistics right)))
         (when (member op '("/" "%") :test #'string=)
           (unless (and lhs (eq (first right) :const) (integerp (second right))
-                       (not (zerop (second right)))
-                       (or (string= op "/") (null (pg-column-statistics-histogram-bounds lhs))))
+                       (not (zerop (second right))))
             (return-from window-relative-mean-demand nil)))
         (flet ((paired (x)
                  (flet ((given-right (y) (combine x y)))
@@ -314,12 +343,14 @@ wrap, so histogram endpoints cannot represent their interior."
                        (return-from window-relative-mean-demand nil))))
                (repeated (x) (combine x x))
                (fixed-right (x) (combine x (second right)))
+               (remainder-bucket (low high)
+                 (window-remainder-bucket-demand low high (second right) lag-p size demand))
                (fixed-left (y) (combine (second left) y)))
-          (declare (dynamic-extent #'paired #'repeated #'fixed-left #'fixed-right))
+          (declare (dynamic-extent #'paired #'repeated #'remainder-bucket #'fixed-left #'fixed-right))
           (cond ((and lhs rhs)
                  (window-offset-mean-demand lhs (if (eql (second left) (second right)) #'repeated #'paired)))
                 ((and lhs (eq (first right) :const) (integerp (second right)))
-                 (window-offset-mean-demand lhs #'fixed-right))
+                 (window-offset-mean-demand lhs #'fixed-right (when (string= op "%") #'remainder-bucket)))
                 ((and rhs (eq (first left) :const) (integerp (second left)))
                  (window-offset-mean-demand rhs #'fixed-left))))))))
 
@@ -353,7 +384,7 @@ An empty sample of non-NULLs predicts exhaustion, capped by the caller."
                             (let ((forward (if (eq kind :lead) offset (- offset))))
                               (if (plusp forward) (min size (1+ (search-rows forward))) 1))))
                      (declare (dynamic-extent #'demand))
-                     (window-relative-mean-demand table (second args) #'demand)))))))
+                     (window-relative-mean-demand table (second args) #'demand (eq kind :lag) size)))))))
         (:last-value 1)
         ((:first-value :nth-value)
          (let ((n (if (eq kind :first-value) 1

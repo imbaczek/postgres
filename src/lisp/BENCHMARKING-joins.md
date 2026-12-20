@@ -2,6 +2,42 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Window offsets with a constant divisor
+
+For `LEAD` and `LAG` with integer offsets such as `v % 17`, histogram
+endpoints can straddle many wraps. The [cost estimator](backend/executor/exec_plan_cost.lisp)
+assumes a uniform integer distribution inside each bucket. It sums full
+periods and the two partial intervals, accounting for the sign of the
+dividend, the non-NULL search rate and the partition limit. The calculation
+is constant work per bucket. Common values retain their own frequencies.
+Zero and variable divisors still decline estimates.
+
+PostgreSQL's [cost_windowagg](../backend/optimizer/path/costsize.c)
+uses the unordered frame for startup. Lisp prices the mean first lookup.
+On 1,000 rows, LEAD and LAG totals matched C at 30.00. Native startup
+costs were 0.24 and 0.00. The first lookups read two rows and one row
+respectively. On 200 rows with half NULL inputs, LEAD IGNORE NULLS
+read three rows and both totals were 7.00.
+
+Against `f5e0f84a239` on CPU 10, eight alternating blocks of 64
+JSON EXPLAINs now returned cost fields for the remainder query.
+This additional coverage cost 9.35% CPU and 32.15% allocation
+(28,100 → 37,310 bytes per call). The existing addition estimate used
+35,813 bytes. Executing the remainder query with LIMIT 1 changed CPU
+by +2.09% and allocation by +0.72%. The four execution controls
+changed by −3.11% and +0.02%. No execution speedup is claimed.
+
+| Supplemental controls | CPU ≤3× | CPU ≤2× | Growth ≤2× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|
+| P06 planner | 24/24 | 22/24 | 24/24 | 165,564 / 6,276 | 28,556 / 13,832 |
+| 64 kB windows | 34/36 | 8/36 | 36/36 | 161,892 / 2,080 | 20,184 / 5,920 |
+
+All twelve window CPU medians met 3×. Frame and small partitions
+missed once each without GC. All 342 C differential cases passed,
+as did separate checks of costs, forced spills and portal cleanup.
+Scripts and results are in `../pg-ha-artifacts/pg-window-rem.8x3jpG`.
+Suite v1 is unchanged.
+
 ## Reusing ordinary resident sorts for window frames
 
 PostgreSQL's [spool_tuples](../backend/executor/nodeWindowAgg.c) keeps

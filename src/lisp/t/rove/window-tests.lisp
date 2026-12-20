@@ -39,6 +39,30 @@
                       (or (zerop divisor)
                           (= (truncate amount divisor) (funcall reader (vector amount divisor))))))))
 
+(cl-spec:defproperty window-remainder-bucket-matches-enumeration
+    ((low (range integer -200 200))
+     (width (range integer 0 100))
+     (period (range integer 1 43))
+     (size (range integer 1 100)))
+  (:about window-remainder-bucket-demand)
+  (:trials (:normal 128))
+  (flet ((matches (lag-p rate)
+           (flet ((demand (k)
+                    (min size (1+ (* rate (max 0 (if lag-p (- k) k)))))))
+             (let* ((high (+ low width))
+                    (sum (loop for x from low to high sum (demand (rem x period))))
+                    (mean (window-remainder-bucket-demand low high (- period) lag-p size #'demand)))
+               (< (abs (- mean (/ sum (1+ width)))) 1d-9)))))
+    (loop for rate in '(1 1.5d0 100)
+          always (and (matches nil rate) (matches t rate)))))
+
+(rove:deftest window-remainder-full-integer-domain
+    (unit-check-property 'window-remainder-bucket-matches-enumeration)
+  ;; Half of all int4 values are negative. Half of those have remainder -1.
+  (flet ((lag-demand (k) (1+ (max 0 (- k)))))
+    (rove:ok (= 5/4 (window-remainder-bucket-demand +int4-min+ +int4-max+ 2 t 20 #'lag-demand)))
+    (rove:ok (= 1 (window-remainder-bucket-demand +int4-min+ +int4-min+ -1 t 20 #'lag-demand)))))
+
 (rove:deftest moving-average-requires-replayable-integer-input
     (flet ((admitted (input &optional filter)
              (bind-moving-aggregate-value
@@ -272,7 +296,7 @@
     (let* ((stats (make-pg-table-statistics :columns (vector (column x) (column y))))
            (table (make-pg-class :statistics stats))
            (expr '(:binop "-" (:col 1 :type :int4) (:col 2 :type :int4) :type :int4)))
-      (= (window-relative-mean-demand table expr #'demand)
+      (= (window-relative-mean-demand table expr #'demand nil rows)
          (/ (loop for a in (list x x (1+ x) nil)
                   sum (loop for b in (list y y (1+ y) nil)
                             sum (if (and a b) (demand (- a b)) 1)))
@@ -286,12 +310,13 @@
          (key '(:col 1 :type :int4)))
     (flet ((estimate (op value)
              (window-relative-mean-demand
-              table (list :binop op key (list :const value :type :int4) :type :int4) #'identity)))
-      (rove:ok (= 8 (estimate "+" 3)))
+              table (list :binop op key (list :const value :type :int4) :type :int4) #'1+ nil 20)))
+      (rove:ok (= 9 (estimate "+" 3)))
       (rove:ng (estimate "+" +int4-max+))
       (rove:ng (estimate "/" 0))
       (rove:ng (estimate "%" 0))
-      (rove:ng (estimate "%" 4)))))
+      ;; Each bucket spans residues 1, 2, 3, 0, 1, plus the current row.
+      (rove:ok (< (abs (- (estimate "%" 4) 2.4d0)) 1d-9)))))
 
 (rove:deftest window-operator-cost-coverage
     (unit-check-property 'window-operator-cost-scales-with-input)

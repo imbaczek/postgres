@@ -606,6 +606,11 @@ def check_window_costs(peers):
         check_demand(expression, demand)
     check_demand("lead(v, k * 2) OVER ()", 3, estimated=10)
     check_demand("lead(v, k + 1) OVER ()", 3, estimated=6.5)
+    # A full period contributes residues 0..16. Offsets read forward
+    # for LEAD, while LAG never looks ahead for positive dividends.
+    check_demand("lead(v, v % 17) OVER ()", 2, estimated=9)
+    check_demand("lag(v, v % 17) OVER ()", 1)
+    check_demand("lead(o, seq % 17) IGNORE NULLS OVER ()", 3, "win_nulls", 200, estimated=17)
     for expression, demand in (
         ("first_value(e) IGNORE NULLS OVER ()", 2),
         ("nth_value(e, 40) IGNORE NULLS OVER ()", 80),
@@ -657,7 +662,7 @@ def check_window_costs(peers):
     assert "Total Cost" not in node, node
     reference, native = [costs(peer, "lead(v, k + v) OVER ()") for peer in peers]
     assert 0 < native[0] < native[1] and abs(reference[1] - native[1]) <= 0.02, (reference, native)
-    for expression in ("lead(v, v / v) OVER ()", "lead(v, v % 17) OVER ()"):
+    for expression in ("lead(v, v / v) OVER ()", "lead(v, v % v) OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
     node = window_node(peers[1], "first_value(e + o) IGNORE NULLS OVER ()", "win_nulls", 200)

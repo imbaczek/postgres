@@ -655,10 +655,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [two-column integer offsets](BENCHMARKING-joins.md#estimating-two-column-offsets-in-lead-and-lag)
   for LEAD and LAG with addition, subtraction and multiplication.
   Distinct columns use independent statistics. Repeated columns share a draw.
+- [x] Estimate [constant-divisor remainder offsets](BENCHMARKING-joins.md#window-offsets-with-a-constant-divisor)
+  over integer histograms, including partition caps and IGNORE NULLS.
+  The P06 controls passed 24/24 at 3× CPU and 2× RSS growth.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need correlated offsets,
-  remainder histograms, joint NULL densities, RANGE offset lookups, remaining casts, subplans,
+  joint NULL densities, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.
