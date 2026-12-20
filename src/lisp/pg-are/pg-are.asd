@@ -1,6 +1,6 @@
 (asdf:defsystem "pg-are"
   :description "Fast PostgreSQL advanced regular expressions for Common Lisp"
-  :version "1.0.0"
+  :version "1.1.0"
   :license "PostgreSQL License with Spencer and Tcl notices (see LICENSE and are.lisp)"
   :in-order-to ((asdf:test-op (asdf:test-op "pg-are/tests")))
   :serial t
@@ -29,19 +29,21 @@
                             ((and (member :x86-64 *features*)
                                   (not (member :pg-are-force-swar *features*))
                                   (ignore-errors
-                                   ;; Replay exports the compiler's SIMD symbols
-                                   ;; so ASDF selects the same compiled components.
-                                   (unless (member :pg-precompiled-simd-runtime *features*)
-                                     (require :sb-simd))
-                                   (and
-                                    (every (lambda (name)
-                                             (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
-                                           '("S8.32-SAP-REF" "S32.8-SAP-REF" "U32.4-SHIFTR"))
-                                    (every (lambda (name)
-                                             (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX"))))
-                                           '("U8.16-SAP-REF" "S8.16-SAP-REF" "S8.16=" "S8.16>"
-                                             "U8.16-AND" "U8.16-OR" "U8.16-ANDC1" "U8.16-MOVEMASK"
-                                             "VZEROUPPER")))))
+                                   (flet ((simd-symbols-p ()
+                                            (and (find-package "SB-SIMD-AVX2")
+                                                 (find-package "SB-SIMD-AVX")
+                                                 (every (lambda (name)
+                                                          (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX2"))))
+                                                        '("S8.32-SAP-REF" "S32.8-SAP-REF" "U32.4-SHIFTR"))
+                                                 (every (lambda (name)
+                                                          (eq :external (nth-value 1 (find-symbol name "SB-SIMD-AVX"))))
+                                                        '("U8.16-SAP-REF" "S8.16-SAP-REF" "S8.16=" "S8.16>"
+                                                          "U8.16-AND" "U8.16-OR" "U8.16-ANDC1" "U8.16-MOVEMASK"
+                                                          "VZEROUPPER")))))
+                                     (or (simd-symbols-p)
+                                         (progn
+                                           (require :sb-simd)
+                                           (simd-symbols-p))))))
                              (append '((:file "simd"))
                                      (when field-bits-p '((:file "simd-fields")))))
                             ((and (member :64-bit *features*)
@@ -54,7 +56,7 @@
   :depends-on ("pg-are")
   :serial t
   :components ((:file "tests") (:file "rebar-tests")
-               (:file "postgres-cases") (:file "postgres-tests"))
+                               (:file "postgres-cases") (:file "postgres-tests"))
   :perform (asdf:test-op (op system)
                          (declare (ignore op system))
                          (uiop:symbol-call :pg-are-tests :run-tests)
