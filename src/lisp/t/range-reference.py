@@ -32,11 +32,7 @@ def check_plan(variant, plan, engine):
     elif variant == "equality":
         valid = indexed and "Sort" in plan
     else:
-        valid = indexed and "Sort" not in plan and plan.startswith("Limit")
-        if engine == "c":
-            valid = valid and "Scan Backward" in plan and any(
-                "Index Cond:" in line and "tenant =" in line and "id >=" in line and "id <" in line
-                for line in plan.splitlines())
+        valid = reference["ordered_range_plan"](plan, engine, "range_workload_ix", "range_workload", "tenant")
     if not valid:
         raise ValueError(f"unexpected {variant} plan: {plan}")
 

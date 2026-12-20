@@ -136,6 +136,20 @@ class Qualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "four clients"):
                 report(clients=3)
 
+    def test_copy_validation(self):
+        reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
+        frames = [(b"H", b"\0\0\3" + bytes(6)), (b"d", b"2\t2\tx\n"), (b"d", b"1\t1\tx\n"),
+                  (b"c", b""), (b"C", b"COPY 2\0"), (b"Z", b"I")]
+
+        class CopyConnection:
+            def send(self, kind, query):
+                self.receive = iter(frames).__next__
+
+        self.assertEqual(reference["copy_rows"](CopyConnection(), 2), [b"1\t1\tx\n", b"2\t2\tx\n"])
+        frames[1] = (b"d", b"1\t1\tx\n2\t2\tx\n")
+        with self.assertRaisesRegex(ValueError, "CopyData"):
+            reference["copy_rows"](CopyConnection(), 2)
+
     def test_single_session_diagnostics(self):
         reference = runpy.run_path(str(Path(__file__).with_name("workload-reference.py")))
         cases = list(reference["cases"]())
@@ -148,6 +162,15 @@ class Qualification(unittest.TestCase):
                 for name, case, options in cases for sample in range(1, options.runs + 1)
                 for engine in ("c", "lisp")]
         self.assertEqual(len(rows), 180)
+        indexed = {"c": "Limit\n  -> Index Only Scan Backward using items_range on items\n"
+                        "     Index Cond: ((grp = 0) AND (id >= 8192) AND (id < 12288))",
+                   "lisp": "Limit\n  Project\n    Index Scan using items_range on items"}
+        sequential = "Top-N Sort (limit 10)\n  Seq Scan on items"
+        for row in rows:
+            if row["phase"] == "composite_range":
+                row["plan"] = indexed[row["engine"]]
+            elif row["phase"] == "composite_range_seq":
+                row["plan"] = sequential
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "samples.jsonl"
 
@@ -162,8 +185,14 @@ class Qualification(unittest.TestCase):
             for peak in (99, 113, float("nan")):
                 with self.assertRaisesRegex(ValueError, "high-water"):
                     report(rows[:-1] + [dict(rows[-1], peak_before_kib=peak)])
-            self.assertEqual(phases["P03.composite.composite_range_seq"]["c"]["plans"][2],
-                             "c sample 2")
+            self.assertEqual(phases["P03.composite.composite_range_seq"]["c"]["plans"][2], sequential)
+            for bad in (sequential, indexed["c"].replace("Index Cond:", "Filter:"),
+                        indexed["c"].replace("items_range", "items_range_old")):
+                with self.assertRaisesRegex(ValueError, "unexpected composite_range plan"):
+                    report([dict(row, plan=bad) if row["phase"] == "composite_range"
+                            and row["engine"] == "c" and row["sample"] == 2 else row for row in rows])
+            with self.assertRaisesRegex(ValueError, "unexpected composite_range_seq plan"):
+                report([*rows[:-1], dict(rows[-1], plan=indexed["lisp"])])
             for key in ("allocated_bytes", "gc_cpu_ns"):
                 with self.assertRaisesRegex(ValueError, key):
                     report(rows[:-1] + [dict(rows[-1], **{key: -1})])

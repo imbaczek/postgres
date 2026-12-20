@@ -322,6 +322,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   found 576 images of 19 pages. The existing LZ4 path reduced WAL volume
   but cost 30% more serial CPU and 19% more bulk UPDATE CPU. Keep local
   publication independent of any proposed compact log representation.
+  The [commit stage profile](BENCHMARKING-diagnostics.md#p01-commit-stages-and-p01p03-verification)
+  put page image append at 1.75 ms of 88.60 ms. Three fresh serial
+  samples passed at 2.58–2.83× C and all nine concurrent CPU pairs
+  passed. This run alone cannot establish consistent headroom.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

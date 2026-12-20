@@ -29,7 +29,12 @@ memory reused below a prior peak. CPU excludes setup and warmup.
 Allocation and GC counters surround the batch. The control socket can
 affect peak RSS. Unlike the Lisp-only memory diagnostic, this comparison
 does not force GC. EXPLAIN checks the root row count, timing and the
-engine's own buffer counters. COPY checks the row count in the completion tag.
+engine's own buffer counters. The report checks composite scan paths
+and the presence of both range predicates in C's index condition.
+COPY checks the row count in the timed batch, then
+repeats the export outside timing. Compare the multiset of row bytes
+and check one CopyData frame per row as in
+[CopySendEndOfRow](../backend/commands/copyto.c).
 
 The [baseline table](workload-reference.csv) covers `4b2f2904b2b` on CPU 9.
 Local archive `../pg-ha-artifacts/pg-workload-reference.EaTx8k` contains
@@ -257,6 +262,45 @@ future compact WAL design should retain stamped full images for local
 publication and account separately for replay and base retention.
 The scripts, captures and results are in
 `../pg-ha-artifacts/pg-commit-io.pfOUUO`. No Suite v1 scores changed.
+
+### P01 commit stages and P01–P03 verification
+
+On `bceefd2c550` five instrumented batches of 192 serial transactions
+on CPU 9 took 88.60 ms median server CPU. WAL commit used 20.56 ms,
+including 9.30 ms for admission, 5.99 ms for flush and 3.64 ms for
+page publication through the target. Appending page images took only
+1.75 ms inside admission. Even eliminating this cost would save about
+2% overall. The durable control update took 5.37 ms inside flush.
+A second five-batch profile measured 23.88 ms in UPDATE, including
+6.44 ms replacing tuples and 2.67 ms finding targets. These inclusive
+timers include instrumentation. Both profiles also checked four-client
+mixed transactions and the bulk UPDATE against repeat runs on fresh tables.
+
+The separate uninstrumented comparison on CPU 9 checked final tables
+against C. Median wall times below include the client. Median GC CPU
+was zero in these four cases.
+
+| Workload | Median CPU / C | Wall ms Lisp / C | Lisp allocation per batch |
+|---|---:|---:|---:|
+| Serial mixed | 2.765× | 211.45 / 145.84 | 5,773,680 B |
+| Four-client mixed | 2.395× | 103.06 / 60.69 | 5,867,600 B |
+| Bulk UPDATE | 2.765× | 4.84 / 1.99 | 2,696,800 B |
+| COPY OUT | 2.639× | 19.71 / 17.59 | 1,178,976 B |
+
+All 30 single-session CPU medians and 87/90 pairs met 3×. Eight
+medians and 25 pairs met 2×. The rows-only scan, counters scan and
+indexed composite range missed 3× once each. RSS growth passed 90/90
+at 2×. Absolute peaks reached 166,128 KiB Lisp and 29,992 KiB C.
+The [four-session comparison](#p01-four-session-diagnostics) passed
+9/9 CPU pairs at 3× and 6/9 at 2×. Absolute peaks reached 161,304 KiB
+Lisp and 19,364 KiB for one C backend. Summed C peaks reached 70,872
+KiB and remain unscored.
+
+The timed run used the original COPY completion check. Three additional
+fresh server pairs on CPU 11 each verified 2,048 rows and 180,842
+payload bytes against C and the fixture. The stricter plan checks
+also accepted the archived 30-case and 45-case reports. See
+`../pg-ha-artifacts/pg-commit-stages.f42Gr6`. Suite v1 is unchanged.
 
 ## P04 paired index diagnostics
 

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 from statistics import median
@@ -53,6 +54,25 @@ def measure_record(connection, pid, server, sample, name, case, operation, ready
         support["measure"](connection, pid, server, sample, name, case, operation, True,
                            capture_gc=True, ready_rss_kib=ready, workload=workload, **kwargs)
     return json.loads(output.getvalue())
+
+
+def copy_rows(connection, rows):
+    """Repeat the measured text COPY outside timing and retain one payload per row."""
+    connection.send(b"Q", b"COPY (SELECT id,grp,payload FROM items) TO STDOUT\0")
+    if connection.receive() != (b"H", b"\x00\x00\x03" + b"\x00\x00" * 3):
+        raise ValueError("expected text CopyOutResponse for three columns")
+    result = []
+    for i in range(rows):
+        kind, data = connection.receive()
+        if kind != b"d" or not data.endswith(b"\n") or data.count(b"\n") != 1:
+            raise ValueError(f"expected one CopyData row at offset {i}")
+        result.append(data)
+    for frame in ((b"c", b""), (b"C", f"COPY {rows}\0".encode()), (b"Z", b"I")):
+        if connection.receive() != frame:
+            raise ValueError(f"expected COPY completion frame {frame!r}")
+    # The query has no ORDER BY. Compare multisets, including duplicates.
+    result.sort()
+    return result
 
 
 def measure(connections, server, sample, name, case, options):
@@ -103,6 +123,8 @@ def measure(connections, server, sample, name, case, options):
         return record, connection.query("SELECT payload,id FROM items ORDER BY grp DESC,id")
     if case == "aggregate":
         return record, connection.query("SELECT grp,count(*),sum(id) FROM items GROUP BY grp ORDER BY grp")
+    if case == "copy_out":
+        return record, copy_rows(connection, options.rows)
     return record, None
 
 
@@ -154,12 +176,40 @@ def check_clients(record, name):
         raise ValueError(f"{name} invalid backend growth")
 
 
+def ordered_range_plan(plan, engine, index, table, prefix):
+    """Lisp reports the access path. C also exposes direction and index conditions."""
+    scan = r"Index (?:Only )?Scan Backward" if engine == "c" else "Index Scan"
+    if "Sort" in plan or not re.match(r"Limit\b", plan) or not re.search(
+            rf"(?m)^\s*(?:->\s*)?{scan} using {index} on {table}\b", plan):
+        return False
+    return engine != "c" or any(
+        line.strip().startswith("Index Cond:") and re.search(rf"\b{prefix} = ", line)
+        and re.search(r"\bid >= ", line) and re.search(r"\bid < ", line)
+        for line in plan.splitlines())
+
+
+def check_composite_plan(case, engine, sample, plan):
+    if case == "composite_range":
+        valid = ordered_range_plan(plan, engine, "items_range", "items", "grp")
+    else:
+        valid = ("Sort" in plan and "items_range" not in plan
+                 and re.search(r"(?m)^\s*(?:->\s*)?Seq Scan on items\b", plan))
+    if not valid:
+        raise ValueError(f"unexpected {case} plan for {engine} sample {sample}: {plan}")
+
+
 def report(path, concurrent=False):
     """Reject missing pairs and configuration changes before comparing diagnostics."""
     entries = list(cases(concurrent))
     expected = {name + "." + case: configuration(options) for name, case, options in entries}
     runs, = {options.runs for _, _, options in entries}
-    return diagnostic_report(path, expected, runs, memory["BTREE_RANGE_WORKLOADS"], concurrent)
+    phases = diagnostic_report(path, expected, runs, memory["BTREE_RANGE_WORKLOADS"], concurrent)
+    for name, case, _ in entries:
+        if case in memory["BTREE_RANGE_WORKLOADS"]:
+            for engine in ("c", "lisp"):
+                for sample, plan in phases[name + "." + case][engine]["plans"].items():
+                    check_composite_plan(case, engine, sample, plan)
+    return phases
 
 
 def diagnostic_report(path, expected, runs, plan_phases, concurrent=False):
