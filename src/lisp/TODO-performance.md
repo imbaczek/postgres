@@ -578,6 +578,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Keep tracking absolute peaks separately. All 18 additional
   [array and rewrite pairs](BENCHMARKING-storage.md#storage-regression-after-the-sync-and-iterator-changes)
   met both limits after the iterator changes.
+- [ ] Isolate the [serial prepared-read slowdown](BENCHMARKING.md#p08-serial-prepared-reads-across-revisions)
+  between `9e7930012ba` and `c8c099787e5`. Median CPU rose 13.62% across
+  fresh servers. Warm alternating batches showed about 1% with the
+  client sharing the server CPU and 13.21% with a separate client CPU.
+  Keep both placements as controls when isolating the responsible path.
 - [x] [Reduce filtered arrays directly](BENCHMARKING-storage.md#scalar-reductions-over-array-predicates)
   for P08 counts and shared integer aggregates. Counts passed 9/9 CPU
   pairs at 3× and 8/9 at 2×. Overlap aggregates used 76–86% less CPU

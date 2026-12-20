@@ -103,8 +103,9 @@ P08 fell from 65 to 52 CPU pairs at 2×. The ten named prepared
 hit/miss phases dropped from 16 to 1 such pair. Across those phases
 the median change in server CPU was +10.3% in Lisp and −9.5% in C.
 Simple reads kept all 30 pairs and pipeline32 rose from 1 to 7.
-The eight other point phases lost five pairs. Prepared reads warrant
-a controlled A/B before attributing this change to an engine revision.
+The eight other point phases lost five pairs. A separate
+[prepared-read comparison](#p08-serial-prepared-reads-across-revisions)
+examined the change across fresh and warm servers.
 P09 passed all nine rewrite pairs at 2×, up from five. P11 gained
 22 pairs at 2×, including a drop in shuffled int4 bounded median
 CPU from 2.010× to 1.141×.
@@ -128,6 +129,48 @@ The archive at `../pg-ha-artifacts/pg-integrated-suite.zPzj1P`
 contains raw samples, logs and the independent CPU and RSS audit.
 The manifest and harness matched the prior run byte for byte.
 Regeneration reproduced the JSON report and phase CSV exactly.
+
+### P08 serial prepared reads across revisions
+
+Outside qualification, A (`9e7930012ba`) and B (`c8c099787e5`) ran
+on CPU 6 with the frozen harness. The nine serial prepared configurations
+alternated between A, B, C PostgreSQL, B, A and B, A, C PostgreSQL, A, B
+on fresh servers. Each server used 50,000 rows, three 3,000-read
+hit batches and three miss batches. Match the same C sample to both
+rounds, giving 54 distinct C samples. The harness checked answers,
+command tags and use of the prepared index.
+
+| Revision | CPU medians ≤3× | CPU pairs ≤3× | CPU pairs ≤2× | RSS growth pairs ≤2× | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| A | 36/36 | 106/108 | 39/108 | 108/108 | 206,288 / 50,856 |
+| B | 35/36 | 102/108 | 10/108 | 108/108 | 206,868 / 50,856 |
+
+B used more server CPU in 30 of 36 comparisons of three-sample
+medians. Median change was +13.62% overall, +12.32% with A first
+and +15.19% with B first. The second text hit batch group on B
+missed at 3.296× median. These supplemental results leave the
+qualification counts above unchanged.
+
+Two additional checks alternated the same 3,000 requests between
+two live servers on CPU 6. They covered int8, UUID, varchar(127)
+and multibyte varchar, with hits and misses measured separately.
+The first used six matched batches per phase. The second reversed
+server startup order and switched the client between CPUs 6 and 10
+on the same connections, four matched batches per phase per CPU.
+Both alternated which revision ran first. Changes below are medians
+of paired B/A changes. Allocation snapshots bracketed each batch.
+
+| Warm check | Client CPU | B slower | Server CPU | Elapsed | Allocation | Server CPU without recorded GC |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 6 | 25/48 | +0.97% | +1.08% | −0.001% | +5.71% (29 pairs) |
+| Reversed | 6 | 19/32 | +1.03% | −0.41% | +0.001% | −0.55% (16 pairs) |
+| Reversed | 10 | 29/32 | +13.21% | +7.10% | +0.007% | +12.56% (21 pairs) |
+
+With the client on CPU 10, client CPU also rose 6.35%. The difference
+varied with placement and server instance. Allocation was stable and
+excluding batches with recorded GC did not remove the larger slowdown.
+The responsible change remains unresolved. The scripts and raw samples
+are archived in `../pg-ha-artifacts/pg-p08-ab.J9Sbxf`.
 
 ## Suite v1 after bottom-up index builds
 
