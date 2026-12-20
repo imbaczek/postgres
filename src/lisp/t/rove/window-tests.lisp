@@ -211,8 +211,25 @@
       (and (= estimated rows) (zerop startup)
            (< (abs (- total (+ 15 (* rows 0.0025d0 (+ depth 6))))) 1d-9)))))
 
+(cl-spec:defproperty window-typmod-cost-follows-relabel
+    ((old (range integer 1 50)) (new (range integer 1 50)) (scale (range integer -8 8)))
+  (:about window-cast-cost-units)
+  (:trials (:normal 64))
+  (flet ((cost (type source target)
+           (window-cast-cost-units
+            (list :cast (list :col 1 :type type :typmod source) :type type :typmod target))))
+    (let ((expected (if (<= old new) 0 1))
+          (source (sql-numeric-typmod old scale)))
+      (and (= expected (cost :varchar (+ 4 old) (+ 4 new)))
+           (= expected (cost :numeric source (sql-numeric-typmod new scale)))
+           (= 1 (cost :numeric source (sql-numeric-typmod new (1+ scale))))))))
+
 (rove:deftest window-operator-cost-coverage
     (unit-check-property 'window-operator-cost-scales-with-input)
+  (unit-check-property 'window-typmod-cost-follows-relabel)
+  (rove:ng (window-cast-cost-units '(:cast (:col 1) :typmod -1)))
+  (rove:ok (= 2 (window-cast-cost-units '(:cast (:col 1 :type :json) :type :jsonb :typmod -1))))
+  (rove:ok (= 3 (window-cast-cost-units '(:cast (:col 1 :type :int4) :type :varchar :typmod 8))))
   (let ((function '(:kind :sum
                     :input (:binop "+" (:col 1) (:parameter 1 :type :int4))
                     :aggregate-filter (:binop "<" (:parameter 2 :type :int4) (:col 2)))))
@@ -220,8 +237,8 @@
   (dolist (field '(:input :aggregate-filter))
     (dolist (operand '((:func "unknown" nil)
                        (:func "abs" ((:subplan nil)) :builtin-argument-types (:int4))
-                       (:cast (:col 1 :type :int4) :type :text :typmod -1)
-                       (:cast (:col 1 :type :int4) :type :numeric :typmod 42)))
+                       (:cast (:col 1 :type :int4-array) :type :int8-array :typmod -1)
+                       (:cast (:col 1 :type :timestamp :typmod -1) :type :timestamp :typmod 3)))
       (let ((function (list :kind :sum field (list :binop "+" '(:col 1) operand))))
         (rove:ok (null (window-function-cost-units function nil)))))))
 

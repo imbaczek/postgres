@@ -2975,6 +2975,54 @@ execution, streaming joins, index scans, physical replay, shutdown and
 30,000-row spill crash recovery. The evidence directory is
 `../pg-ha-artifacts/pg-mixed.tZZoqh`.
 
+## Window cast costs and partition demand
+
+The [window tests](t/interop/windows.py) now compare another 12
+WindowAgg startup and total estimates against C within 0.02 cost
+units. The planner checks catalog casts first, then charges both
+built-in I/O functions for supported conversions through text, as in
+[cost_qual_eval_walker](../backend/optimizer/path/costsize.c).
+The varchar and numeric checks share the rules used to preserve
+datum origins. Widening at constant scale costs nothing. Narrowing
+or changing scale costs one additional call per row.
+
+On 1,000 rows, 14 direct cast probes matched C total cost, up from
+three. For example, COUNT of an integer converted to varchar(4)
+costs 35.00. Widening to varchar(6) leaves it at 35.00. Reversing
+the two widths raises the estimate to 37.50. A dynamic offset or
+IGNORE NULLS still leaves startup unknown unless a function already
+needs the full partition. The tests cover each case independently
+and in combination with a whole-frame aggregate.
+
+These are EXPLAIN changes. To measure execution separately, repeat
+the [13 existing cases](#shared-results-for-unpartitioned-windows)
+on CPU 9 with the 12 additions after them. Each of three fresh
+server pairs runs the engines in alternating order. Each engine
+returns 1,000 rows before timing. The second engine's results must
+match the first. The samples preceded the final
+guard for missing type annotations. No sample recorded Lisp GC CPU.
+
+| Group | CPU ≤3× | CPU ≤2× | RSS growth ≤2× | Max growth ratio | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Existing | 38/39 | 23/39 | 39/39 | 0.141× | 160,856 / 18,228 |
+| Added | 23/36 | 5/36 | 36/36 | 0.218× | 160,860 / 18,316 |
+
+All existing CPU medians met 3×. Four additions exceeded it.
+
+| Expression | Median / worst CPU ratio | Elapsed ms Lisp / C | Median Lisp bytes |
+|---|---:|---:|---:|
+| Dynamic LEAD with SUM | 3.015× / 3.085× | 4.81 / 4.06 | 588,592 |
+| LAST_VALUE IGNORE NULLS | 3.287× / 4.851× | 4.53 / 3.42 | 719,648 |
+| COUNT with narrower numeric precision | 3.053× / 3.311× | 6.87 / 3.56 | 262,080 |
+| COUNT with Boolean-to-text FILTER | 3.354× / 4.648× | 6.98 / 3.49 | 197,856 |
+
+The four frozen P02 and seven P06 diagnostic jobs passed. All 118
+planner reference records and nine execution node sequences matched
+the previous qualification. The 332-case window differential,
+forced spill, cancellation and connection recovery passed. The archive
+is `../pg-ha-artifacts/pg-window-cost.9ogDeq`. These checks leave
+the Suite v1 score unchanged.
+
 ## Window function and cast estimates
 
 The [cost estimator](backend/executor/exec_plan_cost.lisp) now uses the
@@ -2983,8 +3031,8 @@ as in [cost_windowagg](../backend/optimizer/path/costsize.c). It walks
 arguments, FILTER, CASE and COALESCE. Function casts use the conversion
 procedure. Binary relabels are free. The accumulator uses double precision
 so adding finite single-precision routine costs cannot overflow it.
-Conversions via I/O, typmod enforcement and unknown signatures still
-leave the cost absent.
+At this point conversions via I/O, typmod enforcement and unknown
+signatures left the cost absent.
 
 The [window differential](t/interop/windows.py) checks eight more
 expressions against C within 0.02 startup and total cost units on 1,000

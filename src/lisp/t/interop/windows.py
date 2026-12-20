@@ -492,6 +492,9 @@ def check_window_costs(peers):
         "lead(v + 1, 3, k * 2) OVER (ORDER BY k)",
         "nth_value(v, 20) OVER (ORDER BY k)",
         "lead(v) OVER (), sum(v) OVER ()",
+        "lead(v, k) OVER (), sum(v) OVER ()",
+        "first_value(v) IGNORE NULLS OVER (), count(*) OVER ()",
+        "last_value(v) IGNORE NULLS OVER ()",
         "count(*) FILTER (WHERE v > 100 AND k < 5) OVER ()",
         "sum(v * 2 + k) FILTER (WHERE v > 100) OVER (PARTITION BY k)",
         "sum(v + k) OVER (ORDER BY k), count(*) FILTER (WHERE k IS NOT NULL) OVER (ORDER BY k)",
@@ -499,6 +502,15 @@ def check_window_costs(peers):
         "sum(mod(abs(v), k + 1)) FILTER (WHERE abs(k) > 1) OVER (PARTITION BY k)",
         "sum(abs(win_add(v))) OVER ()",
         "count(v::oid) OVER (), count(v::smallint) OVER (), avg(v::numeric) OVER ()",
+        "sum(length(v::text)) OVER ()",
+        "count(v::bigint::text::integer) OVER (PARTITION BY k)",
+        "count(v::varchar(4)) OVER ()",
+        "count(v::varchar(4)::varchar(6)) OVER ()",
+        "count(v::varchar(6)::varchar(4)) OVER ()",
+        "count(v::numeric(6,1)::numeric(8,1)) OVER ()",
+        "count(v::numeric(8,1)::numeric(6,1)) OVER ()",
+        "count(v::numeric(6,1)::numeric(8,2)) OVER ()",
+        "count(*) FILTER (WHERE (k > 0)::text = 'true') OVER ()",
         "sum(CASE WHEN k > 0 THEN abs(v) ELSE coalesce(k, v) END) OVER ()",
         "sum(CASE abs(k) WHEN 1 THEN v ELSE k + 1 END) OVER ()",
         "max(greatest(k, least(v, k + 1))) OVER ()",
@@ -534,8 +546,7 @@ def check_window_costs(peers):
     moving = "avg(v) FILTER (WHERE k > 1) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
     reference, native = [costs(peer, moving) for peer in peers]
     assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)
-    for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()",
-                       "sum(length(v::text)) OVER ()"):
+    for expression in ("lead(v, k) OVER ()", "first_value(v) IGNORE NULLS OVER ()"):
         node = window_node(peers[1], expression)
         assert "Startup Cost" not in node and "Total Cost" not in node, node
     print("windows: buffered startup and total costs PASS", flush=True)

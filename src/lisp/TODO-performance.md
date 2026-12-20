@@ -494,10 +494,15 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed 3×. [Sharing scan identity during replay](BENCHMARKING-joins.md#sharing-scan-identity-across-nested-loop-replays)
   brought the unkeyed loop from 4.740× to 2.596× C at 64kB and
   eliminated the spill. All nine CPU and RSS growth pairs passed 3×.
+- [x] Estimate [window cast costs and partition demand](BENCHMARKING-joins.md#window-cast-costs-and-partition-demand)
+  for supported scalar I/O, varchar and numeric type modifiers, and
+  dynamic lookups sharing a whole partition. All 12 added estimates
+  matched C within 0.02. Execution still missed 3× on four medians,
+  including LAST_VALUE IGNORE NULLS and Boolean-to-text FILTER.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
-  the supported comparisons. Window costs still need data-dependent
-  lookups, RANGE offset lookups, I/O and typmod casts, subplans,
+  the supported comparisons. Window costs still need standalone
+  data-dependent lookups, RANGE offset lookups, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

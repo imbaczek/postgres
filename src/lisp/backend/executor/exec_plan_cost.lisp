@@ -94,6 +94,7 @@ lookup alone. Without ordering only aggregates and LAST_VALUE need the
 frame tail. Cap lookahead as in get_windowclause_startup_tuples."
   (let* ((functions (getf stage :functions))
          (frame (getf stage :frame))
+         (range-offset-p (eq (first frame) :range-offset))
          (partition (getf stage :partition))
          (order (getf stage :order))
          (tail (or (some #'window-aggregate-descriptor-p functions)
@@ -103,17 +104,21 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
                                   (and (null order) (eq (first frame) :range))))))
          (peers-p (and order (eq (first frame) :range) (eq (second frame) :current)))
          (lookup 1))
+    ;; A partition-wide consumer already forces every row, even when
+    ;; another lookup has a dynamic offset or skips NULLs.
+    (when whole
+      (return-from explain-window-startup-rows (explain-window-group-size table partition rows)))
     (dolist (function functions)
       (when (window-row-value-function-p function)
         (let ((demand (window-lookup-startup-rows function)))
-          (unless (and demand (not (eq (first frame) :range-offset)))
+          (unless (and demand (not range-offset-p))
             (return-from explain-window-startup-rows nil))
           (setf lookup (max lookup demand)))))
-    (when (and (= lookup 1) (not whole) (not peers-p) (not (eq (first frame) :range-offset)))
+    (when (and (= lookup 1) (not peers-p) (not range-offset-p))
       (return-from explain-window-startup-rows 1))
     (let ((size (explain-window-group-size table partition rows)))
       (when size
-        (cond ((or whole (eq (first frame) :range-offset)) size)
+        (cond (range-offset-p size)
               (peers-p
                (let ((peers (explain-window-group-size table (append partition (mapcar #'car order)) rows)))
                  (when peers (min size (max lookup (1+ peers))))))
@@ -136,18 +141,39 @@ frame tail. Cap lookahead as in get_windowclause_startup_tuples."
           ((or (getf options :builtin-argument-types) (null (third node)))
            (native-procedure-cost (native-procedure-entry name (getf options :builtin-argument-types)))))))
 
+(defun window-conversion-cost-units (source target)
+  "Price the conversion before any target typmod is enforced.
+Follow find_coercion_pathway, preferring pg_cast to the string fallback.
+The local pg_proc subset omits type I/O routines. For the built-in scalar
+types below C charges one operator each for output and input."
+  (unless (and source target) (return-from window-conversion-cost-units nil))
+  (when (eq source target) (return-from window-conversion-cost-units 0))
+  (let ((oid (or (fourth (sql-scalar-cast-function source target))
+                 (loop for (nil from to function nil method) in +sql-builtin-casts+
+                       when (and (eq from source) (eq to target))
+                         return (ecase method (#\b 0) (#\f function) (#\i :io))))))
+    (cond ((eql oid 0) 0)
+          ((eq oid :io) 2)
+          (oid (native-procedure-cost (nth-value 1 (sql-native-procedure-by-oid oid))))
+          ((member (cond ((member source '(:text :varchar)) target)
+                         ((member target '(:text :varchar)) source))
+                   '(:int2 :int4 :int8 :numeric :float4 :float8 :bool :uuid :bytea
+                     :date :time :timetz :timestamp :timestamptz :interval :json :jsonb))
+           2))))
+
 (defun window-cast-cost-units (node)
-  "Charge the catalog conversion function, or zero for a binary relabel.
-Typmod enforcement and conversions via I/O need separate cost estimates."
-  (when (= (expr-typmod node) -1)
-    (let* ((source (expr-type (second node)))
-           (target (expr-type node))
-           (oid (or (fourth (sql-scalar-cast-function source target))
-                    (loop for (nil from to function nil method) in +sql-builtin-casts+
-                          when (and (eq from source) (eq to target))
-                            return (case method (#\b 0) (#\f function))))))
-      (cond ((eql oid 0) 0)
-            (oid (native-procedure-cost (nth-value 1 (sql-native-procedure-by-oid oid))))))))
+  "Add one built-in call when varchar or numeric must enforce a typmod.
+The same relabel rules that preserve datum origins elide widening checks."
+  (let* ((input (second node))
+         (source (expr-type input))
+         (target (expr-type node))
+         (typmod (expr-typmod node))
+         (cost (window-conversion-cost-units source target)))
+    (when (and cost (integerp typmod))
+      (cond ((or (= typmod -1)
+                 (datum-origin-coercion-compatible-p source (or (expr-typmod input) -1) target typmod))
+             cost)
+            ((member target '(:varchar :numeric)) (1+ cost))))))
 
 (defun window-function-cost-units (function moving-offset-p)
   "Price the window call, retained arguments and filter as in cost_windowagg.
