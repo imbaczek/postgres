@@ -414,6 +414,17 @@ def check_resumed_relative_windows(peers, base, socket):
     assert spill_counter(base, socket) > before_first_partition
     expect_kinds(compare(peers, [execute(0, name)], "whole relative completion"),
                  [b"D"] * 1347 + [b"C", b"Z"])
+    # This sort fits in one packed run. Expanded partition replay would spill.
+    sql = ("SELECT lead(id, id % 17) OVER w, lag(id, id % 23) OVER w, "
+           "nth_value(id, 9) OVER w FROM generate_series(1,800) AS rows(id) "
+           "WINDOW w AS (ORDER BY id DESC)")
+    name = b"resident_relative_window"
+    before = spill_counter(base, socket)
+    expect_kinds(compare(peers, [parse(sql, ()), bind((1,), portal=name), execute(397, name)],
+                         "resident window start"), [b"1", b"2"] + [b"D"] * 397 + [b"s", b"Z"])
+    expect_kinds(compare(peers, [execute(0, name)], "resident window completion"),
+                 [b"D"] * 403 + [b"C", b"Z"])
+    assert spill_counter(base, socket) == before
     for peer in peers:
         peer.query("COMMIT")
     assert_no_spill_files(base, socket)

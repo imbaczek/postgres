@@ -992,14 +992,19 @@ for a full run and fall back without evaluating input expressions again."
   nil)
 
 (defun make-compact-sort-run-reader (run order)
+  "Return a sequential reader and independent access by sorted ordinal.
+Indexed reads can reuse a caller's envelope but own all decoded fields."
   (let ((indices (compact-sort-run-permutation run order))
         (envelope nil)
         (position 0))
-    (make-sql-iterator
-     (lambda ()
-       (when (< position (length indices))
-         (let ((index (aref indices (prog1 position (incf position)))))
-           (values (setf envelope (read-compact-sort-run-item run index envelope)) t)))))))
+    (values
+     (make-sql-iterator
+      (lambda ()
+        (when (< position (length indices))
+          (let ((index (aref indices (prog1 position (incf position)))))
+            (values (setf envelope (read-compact-sort-run-item run index envelope)) t)))))
+     (lambda (ordinal &optional scratch)
+       (read-compact-sort-run-item run (aref indices ordinal) scratch)))))
 
 (defun copy-sort-run-into-arena (items arena)
   ;; Batch allocations to avoid switching arenas for each item.
@@ -1069,11 +1074,11 @@ that would need another pass must first write the remaining rows."
     (when compact
       (if (query-sort-run-buffer-runs buffer)
           (flush-compact-sort-run buffer)
-          (let ((reader (make-compact-sort-run-reader compact order)))
+          (multiple-value-bind (reader fetch) (make-compact-sort-run-reader compact order)
             (setf (query-sort-run-buffer-compact-run buffer) nil
                   (query-sort-run-buffer-compact-key-slots buffer) nil
                   (query-sort-run-buffer-spill-buffer buffer) nil)
-            (return-from finish-query-sort-run-buffer (values reader :in-memory))))
+            (return-from finish-query-sort-run-buffer (values reader :in-memory nil fetch (compact-sort-run-count compact)))))
       (setf (query-sort-run-buffer-compact-run buffer) nil
             (query-sort-run-buffer-compact-key-slots buffer) nil))
     (cond

@@ -4156,6 +4156,64 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Reusing a resident sort for window lookups
+
+The [window executor](backend/executor/exec_cursor_window.lisp)
+used to unpack a sorted run and build a second indexed copy. On each
+1,000-row dynamic offset case at 64 kB, 869 rows arrived after the
+replay file opened. PostgreSQL's [spool_tuples](../backend/executor/nodeWindowAgg.c)
+avoids interleaving reads and writes once the tuplestore spills.
+Here the [compact sort](backend/executor/exec_sort.lisp) already
+has a random-access permutation. An unpartitioned window can use
+that permutation directly when the whole sort fits in one compact
+run and origin tracking is off. Each reader gets private decoded
+values. Relative-only calls also skip the peer scan. External sorts,
+partitioned windows and streaming input keep their existing behavior.
+Both dynamic cases now append zero rows to replay.
+
+On CPU 9, alternate the parent `f9e2d4b3a96` and the indexed reader
+on live servers. Check every answer against C. The first run used
+six paired batches of ten queries per case. The second reversed server
+startup order and used eight batches of 24. All 84 affected batches
+used less CPU. The six other cases had median paired CPU changes of
++2.87% and +1.00%, with allocation up 0.02% in both. The initial
+varchar LAG increase of 10.81% narrowed to 1.24% on reversal.
+
+| Affected case | CPU change, first | CPU change, reversed | Allocation change, reversed |
+|---|---:|---:|---:|
+| Dynamic LEAD | −58.24% | −60.59% | −37.86% |
+| Dynamic LAG | −58.22% | −59.21% | −38.04% |
+| Signed offsets and default | −56.18% | −58.65% | −37.73% |
+| FIRST_VALUE and NTH_VALUE | −82.06% | −82.41% | −16.22% |
+| Dynamic LEAD and LAG with SUM | −46.89% | −51.35% | −11.84% |
+| Nullable LEAD | −27.82% | −24.27% | −2.40% |
+
+Fresh C comparisons after compiler warmup used the same six controls
+and two dynamic queries as the [offset estimate checks](#estimating-column-offsets-in-lead-and-lag).
+These supplemental measurements leave Suite v1 unchanged.
+
+| 64 kB case | Median CPU vs C, before → after | CPU pairs ≤3×, before → after | Final elapsed ms Lisp / C | Final Lisp bytes/query |
+|---|---:|---:|---:|---:|
+| Dynamic LEAD | 5.22× → 2.34× | 0/3 → 3/3 | 4.43 / 3.68 | 685,072 |
+| Dynamic LAG | 5.20× → 2.08× | 0/3 → 3/3 | 4.28 / 3.71 | 684,400 |
+| Six original controls | 2.83× → 2.78× | 10/18 → 13/18 | 5.53 / 3.93 | 1,013,568 |
+
+The frame and varchar LAG medians still missed at 3.11× and 3.29×.
+Varchar LAG recorded 6.49 ms GC CPU across three executions.
+Neither dynamic case recorded GC. All 24 growth pairs passed 2×
+before and after. Absolute peak KiB in Lisp / C went from
+161,472 / 20,224 to 161,916 / 20,404.
+
+An intermediate run after formatting had a 338,260 KiB Lisp peak
+before its first timed query, with 191,144 KiB resident at ready.
+All eight growth pairs on that first server missed. The other
+16 passed at 2×. CPU passed 15/18 controls and 6/6 dynamic pairs.
+The [property](t/rove/window-tests.lisp) checks writable output,
+presence and forced spill. [Interop](t/interop/windows.py) checks
+binary portal resumption without spill. Portal lifecycle and spill
+crash recovery passed. Raw samples, including the intermediate run,
+are in `../pg-ha-artifacts/pg-window-storage.t7HDui`.
+
 ## Estimating column offsets in LEAD and LAG
 
 [WindowAgg startup](backend/executor/exec_plan_cost.lisp) now uses

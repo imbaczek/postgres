@@ -464,6 +464,53 @@
 (rove:deftest relative-window-prefix-replay-check
     (unit-check-property 'relative-window-prefix-replay))
 
+(cl-spec:defproperty sorted-window-index-replay
+    ((distance (range integer 1 11)))
+  (:about make-window-plan-iterator)
+  (:trials (:normal 6))
+  ;; The 64 kB sort holds all 600 decorated rows in one compact run.
+  ;; Replaying expanded rows would exceed the zero temp-file allowance.
+  (loop for spill-p in '(nil t)
+        always
+        (let* ((*backend* nil)
+               (*datum-origin-capture* nil)
+               (*query-temp-directory* (uiop:temporary-directory))
+               (*query-work-memory-bytes* (if spill-p 8192 65536))
+               (*query-temp-file-limit-bytes* (unless spill-p 0))
+               (*statement-resource-usage* (make-statement-resource-usage))
+               (left 600)
+               (input (make-sql-iterator
+                       (lambda ()
+                         (when (plusp left)
+                           (let ((value (prog1 left (decf left))))
+                             (values (vector value (if (oddp value) distance (- distance)))
+                                     t nil nil (vector 7)))))))
+               (stage '(:partition nil :order (((:col 1 :type :int4))) :sort-required t
+                        :width 4 :frame (:range :current)
+                        :functions ((:kind :lead :slot 2 :type :int4
+                                     :input ((:col 1 :type :int4) (:col 2 :type :int4)))
+                                    (:kind :lag :slot 3 :type :int4
+                                     :input ((:col 1 :type :int4) (:col 2 :type :int4))))))
+               (reader (make-window-plan-iterator input stage)))
+          (flet ((expected (n) (if (<= 1 n 600) n +null+)))
+            (with-query-temp-files ()
+                                   (unwind-protect
+                                        (and (loop for i from 1 to 600
+                                                   for offset = (if (oddp i) distance (- distance))
+                                                   always
+                                                   (multiple-value-bind (row present origins toast presence) (sql-iterator-next reader)
+                                                     (declare (ignore origins toast))
+                                                     (and present (equalp presence #(7))
+                                                          (equalp row (vector i offset (expected (+ i offset)) (expected (- i offset))))
+                                                          ;; Later backward lookups must see the stored input.
+                                                          (progn (setf (svref row 0) -1 (svref presence 0) 99) t))))
+                                             (not (nth-value 1 (sql-iterator-next reader)))
+                                             (eq spill-p (plusp (statement-resource-usage-spill-written-bytes *statement-resource-usage*))))
+                                     (close-sql-iterator reader)))))))
+
+(rove:deftest sorted-window-index-replay-check
+    (unit-check-property 'sorted-window-index-replay))
+
 (cl-spec:defproperty mixed-window-prefix-replay
     ((peers (range integer 2 5)) (back (range integer 1 4)))
   (:about make-window-plan-iterator)

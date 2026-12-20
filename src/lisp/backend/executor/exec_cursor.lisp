@@ -3060,8 +3060,17 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                    nil (aref record (+ width 2))))))
      (lambda () (close-sql-iterator winners)))))
 
+(defun hash-distinct-on-sort-order (input-order distinct-node)
+  "Sort the already evaluated DISTINCT ON keys by output position."
+  (loop for (expression . options) in input-order
+        for position from 1 to (fourth distinct-node)
+        collect (cons (annotate-expression-collation
+                       (list :sort-output position :type (expr-type expression))
+                       (expr-collation expression) nil)
+                      options)))
+
 (defun make-select-sort-iterator (input order &key limit projected-only-p metadata scratch source raw-projection-p
-                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node window-p)
+                                                memory-limit sorted-item-consumer resident-items-consumer distinct-node sort-node window-p resident-index-consumer)
   "Prepare the sort on the first pull and return one sorted row per call.
 SOURCE can replace INPUT for a blocking sort. It calls the sort consumer
 synchronously for each row and owns its scan resources.
@@ -3069,6 +3078,8 @@ RAW-PROJECTION-P returns projected vectors directly for value-only consumers.
 RESIDENT-ITEMS-CONSUMER borrows the unfiltered list before the first pull
 when a full sort fits in memory. Keep the keys and list structure intact
 and advance the second cursor only after the primary reader passes each row.
+RESIDENT-INDEX-CONSUMER receives a private-item accessor and count for a
+single resident compact run. Its ordinal space precedes filtering.
 MEMORY-LIMIT overrides the session budget when a caller shares work_mem.
 The reader retains its runs until close. If there is no enclosing temporary
 owner, the iterator creates one and closes it after the reader and input."
@@ -3077,14 +3088,7 @@ owner, the iterator creates one and closes it after the reader and input."
          (hash-p (eq (first distinct-node) :hash-distinct-on))
          (hash-input nil)
          (input-order order)
-         (order (if hash-p
-                    (loop for (expression . options) in input-order
-                          for position from 1 to (fourth distinct-node)
-                          collect (cons (annotate-expression-collation
-                                         (list :sort-output position :type (expr-type expression))
-                                         (expr-collation expression) nil)
-                                        options))
-                    input-order))
+         (order (if hash-p (hash-distinct-on-sort-order input-order distinct-node) input-order))
          (owner nil)
          (private-owner-p nil)
          (remaining limit)
@@ -3107,7 +3111,7 @@ owner, the iterator creates one and closes it after the reader and input."
                               (values (make-query-sort-item-with-metadata
                                        0 #() row (datum-origins-for-spill origins) presence)
                                       t))))))
-                 (multiple-value-bind (sorted method items)
+                 (multiple-value-bind (sorted method items fetch count)
                      (call-with-query-sort-arena
                       (lambda (arena)
                         (prepare-select-sort (or hash-input input) order arena limit
@@ -3115,6 +3119,8 @@ owner, the iterator creates one and closes it after the reader and input."
                                              (lambda (iterator) (setf reader iterator))
                                              (unless (or distinct-node sorted-item-consumer) (if window-p :window t)) source)))
                    (setf reader sorted)
+                   (when (and fetch resident-index-consumer)
+                     (funcall resident-index-consumer fetch count))
                    (when (and items resident-items-consumer (eq method :in-memory))
                      (funcall resident-items-consumer items))
                    (when metadata

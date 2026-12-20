@@ -118,6 +118,9 @@ iterator into the vacated slot and update its slot index."
   ;; Capture flags describe the spool layout.  An adopted RETURNING spool has
   ;; raw rows and must not be decoded as a metadata-bearing spool.
   producer spool eof-p readers closed-p
+  ;; A sealed indexed source may decode private entries by ordinal
+  ;; instead of materializing a second array of resident rows.
+  fetch-entry
   (first-index 0 :type fixnum)
   (capture-origins-p nil :read-only t)
   (capture-presence-p nil :read-only t)
@@ -159,6 +162,16 @@ iterator into the vacated slot and update its slot index."
                             :capture-origins-p *datum-origin-capture*
                             :capture-presence-p t))
 
+(defun make-indexed-replay-view (count fetch-entry)
+  "Expose an immutable, already materialized sequence to replay readers.
+FETCH-ENTRY decodes a private (row . presence) pair at the requested
+ordinal. No producer or second in-memory index is needed."
+  (let ((spool (make-compact-query-row-spool (effective-query-work-memory-bytes) t)))
+    (query-row-spool-seal spool)
+    (setf (query-row-spool-count spool) count)
+    (%make-query-replay-store :spool spool :eof-p t :capture-presence-p t
+                              :memory-rows nil :fetch-entry fetch-entry)))
+
 (defun close-query-replay-store (store)
   "Close STORE's readers and producer, then release its spool and temporary file.
 If reader cleanup is interrupted, the remaining cleanup still runs.
@@ -180,6 +193,7 @@ Repeated calls have no effect."
                      (delete-query-temp-file (query-row-spool-pathname spool))))
               (setf (query-row-spool-rows spool) nil
                     (query-replay-store-memory-rows store) nil
+                    (query-replay-store-fetch-entry store) nil
                     (query-replay-store-readers store) nil
                     (query-replay-store-producer store) nil)))))))
   (values))
@@ -368,12 +382,13 @@ value to transfer the complete payload. Metadata remains borrowed."
   (let* ((origins-p (query-replay-store-capture-origins-p store))
          (presence-p (query-replay-store-capture-presence-p store))
          (row (if (or origins-p presence-p) (first value) value))
-         (disk-p (query-row-spool-pathname (query-replay-store-spool store))))
+         (owned-p (or (query-row-spool-pathname (query-replay-store-spool store))
+                      (query-replay-store-fetch-entry store))))
     (case (if candidate-p (funcall candidate-p row) t)
       ((nil) (values nil t))
       (:count-match (values #() t))
       (otherwise
-       (values (cond ((or disk-p borrow-memory-p (eq row-mode :read-only)
+       (values (cond ((or owned-p borrow-memory-p (eq row-mode :read-only)
                           (and row-mode (scalar-replay-row-p row))) row)
                      (copy-resident-row (funcall copy-resident-row row))
                      (t (copy-query-sort-value row)))
@@ -383,7 +398,7 @@ value to transfer the complete payload. Metadata remains borrowed."
                nil
                (when (and presence-p (not values-only-p))
                  (let ((presence (if (replay-presence-pair-p store) (cdr value) (third value))))
-                   (if (or disk-p row-mode) presence (copy-query-sort-value presence)))))))))
+                   (if (or owned-p row-mode) presence (copy-query-sort-value presence)))))))))
 
 (defun check-query-replay-reader-options (store bookmark-p borrow-memory-p values-only-p)
   (let* ((spool (query-replay-store-spool store))
@@ -441,6 +456,8 @@ Unsealed stores require an index so bookmarks remain valid after spill."
                         (value
                           (cond
                             (recent (decode-recent-spool-frame spool recent))
+                            ((query-replay-store-fetch-entry store)
+                             (funcall (query-replay-store-fetch-entry store) local-index))
                             ((query-row-spool-pathname spool)
                              (flet ((read-row ()
                                       (cond (block-reader (funcall block-reader))

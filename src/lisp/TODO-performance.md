@@ -567,8 +567,12 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [LEAD and LAG offsets from integer columns](BENCHMARKING-joins.md#estimating-column-offsets-in-lead-and-lag)
   using analyzed frequencies and histogram bounds. Startup estimates
   now include signed lookahead and cap each distance before averaging.
-  Execution remains expensive at 64 kB for dynamic LEAD and LAG
-  (4.84× and 5.06× C CPU with no recorded GC).
+  The first execution checks at 64 kB measured 4.84× and 5.06× C CPU.
+- [x] [Reuse resident compact sorts for window lookups](BENCHMARKING-joins.md#reusing-a-resident-sort-for-window-lookups).
+  Dynamic LEAD and LAG reached 2.34× and 2.08× C CPU. All six
+  dynamic pairs passed 3× and all 24 RSS growth pairs passed 2×.
+  The original six controls passed 13/18 CPU pairs. The frame and
+  varchar LAG cases still missed on median.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need computed offsets,

@@ -228,7 +228,20 @@ The caller consumes the borrowed result vector before advancing either reader."
   "Stage decoration owns both vectors, but mutable slots can belong to the source."
   (and (scalar-replay-row-p (car item)) (scalar-replay-row-p (cdr item))))
 
-(defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p)
+(defun adopt-window-sort-index (source index)
+  "Use the completed sort as a sealed partition for all its readers.
+Without partition keys, ordinal zero is the first row already pulled.
+Closing the sequential iterator leaves its immutable run with FETCH."
+  (let ((fetch (shiftf (car index) nil))
+        (envelope nil))
+    (close-sql-iterator source)
+    (make-indexed-replay-view
+     (cdr index)
+     (lambda (ordinal)
+       (setf envelope (funcall fetch ordinal envelope))
+       (cons (query-sort-item-row envelope) (query-sort-item-with-metadata-presence envelope))))))
+
+(defun make-window-partition-store-reader (source key-count &key indexed-p lazy-p sorted-index)
   "Transfer one bounded partition store, pulling remaining rows on demand when LAZY-P.
 Only the row crossing a partition boundary needs to retain its metadata
 outside the replay store. Decoration owns the row and its immutable key."
@@ -251,20 +264,24 @@ outside the replay store. Decoration owns the row and its immutable key."
           (multiple-value-bind (first present origins toast presence)
               (sb-sys:with-local-interrupts (read-source))
             (declare (ignore toast))
-            (when present
-              (let* ((key (subseq (car first) 0 key-count))
-                     (producer (make-sql-iterator (lambda () (next-row key))))
-                     (store (make-query-replay-store producer (effective-query-work-memory-bytes)
-                                                     nil t (or indexed-p lazy-p)))
-                     (complete nil))
-                (unwind-protect
-                     (progn
-                       (sb-sys:with-local-interrupts
-                         (append-query-replay-row store first origins presence (window-item-transferable-p first))
-                         (unless lazy-p (ensure-query-replay-row store nil)))
-                       (setf complete t)
-                       (values store key))
-                  (unless complete (close-query-replay-store store)))))))))))
+            (cond
+              ((car sorted-index)
+               (assert (and present (zerop key-count) (not *datum-origin-capture*)))
+               (values (adopt-window-sort-index source sorted-index) #()))
+              (present
+               (let* ((key (subseq (car first) 0 key-count))
+                      (producer (make-sql-iterator (lambda () (next-row key))))
+                      (store (make-query-replay-store producer (effective-query-work-memory-bytes)
+                                                      nil t (or indexed-p lazy-p)))
+                      (complete nil))
+                 (unwind-protect
+                      (progn
+                        (sb-sys:with-local-interrupts
+                          (append-query-replay-row store first origins presence (window-item-transferable-p first))
+                          (unless lazy-p (ensure-query-replay-row store nil)))
+                        (setf complete t)
+                        (values store key))
+                   (unless complete (close-query-replay-store store))))))))))))
 
 (defun window-row-value-function-p (descriptor)
   (member (getf descriptor :kind) '(:lead :lag :first-value :last-value :nth-value)))
@@ -529,15 +546,22 @@ Only move the read ahead of lookups that cannot fail or have effects."
                                      (getf fn :input))))))
               functions)))
 
-(defun make-window-frame-partition-reader (source stage row-value-p)
+(defun make-window-frame-partition-reader (source stage row-value-p sorted-index)
   "Keep random access for row lookups even when sealing a partition up front."
   (let ((lazy (and row-value-p
                    (not (window-can-seal-before-lookup-p
                          (getf stage :functions) (getf stage :frame) (getf stage :order))))))
     (make-window-partition-store-reader source (length (getf stage :partition))
-                                        :indexed-p row-value-p :lazy-p lazy)))
+                                        :indexed-p row-value-p :lazy-p lazy :sorted-index sorted-index)))
 
-(defun make-window-buffered-frame-iterator (source stage aggregates)
+(defun window-needs-peer-reader-p (store functions)
+  "Relative lookups ignore the frame. Skip the peer scan when the sort
+has already materialized all rows. Streaming sources retain lookahead
+and its error timing."
+  (or (not (query-replay-store-fetch-entry store))
+      (some (lambda (function) (not (member (getf function :kind) '(:lead :lag)))) functions)))
+
+(defun make-window-buffered-frame-iterator (source stage aggregates sorted-index)
   "Evaluate a buffered frame, with ordinary window functions preceding aggregate transitions."
   (let* ((functions (getf stage :functions))
          (row-value-p (some #'window-row-value-function-p functions))
@@ -555,7 +579,7 @@ Only move the read ahead of lookups that cannot fail or have effects."
                  (make-window-transition)))
          (lookback (and row-value-p (not offset-p) (not (and aggregates moving-head-p))
                         (window-relative-lookback (remove-if #'window-frame-function-p functions))))
-         (next-partition (make-window-frame-partition-reader source stage row-value-p))
+         (next-partition (make-window-frame-partition-reader source stage row-value-p sorted-index))
          (first-position (cons 0 nil))
          (initialized-p nil) (start nil) (end nil)
          (store nil) (output nil) (output-bookmark nil) (partition-key nil)
@@ -578,7 +602,8 @@ Only move the read ahead of lookups that cannot fail or have effects."
                  (multiple-value-setq (output output-bookmark)
                    (make-window-partition-reader store :mode :output :bookmark-p (and moving-head-p (not offset-p))))
                  (setf position 0
-                       peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order)
+                       peer-end (when (and (or aggregates row-value-p) (not rows-p) (eq (second frame) :current) order
+                                           (window-needs-peer-reader-p store functions))
                                   (make-window-peer-end-seeker store)))
                  (when offset-p
                    (setf head (when moving-head-p
@@ -753,7 +778,7 @@ Only move the read ahead of lookups that cannot fail or have effects."
        (lambda ()
          (unwind-protect (close-partition) (close-sql-iterator source)))))))
 
-(defun make-window-stage-source (input stage &optional resident-items-consumer)
+(defun make-window-stage-source (input stage &optional resident-items-consumer sorted-index)
   "Decorate input rows with private output slots before sorting the stage."
   (let* ((order (window-stage-order stage))
          (keys (mapcar #'car order))
@@ -772,6 +797,9 @@ Only move the read ahead of lookups that cannot fail or have effects."
          decorated
          (loop for entry in order for position from 1
                collect (cons (list :sort-output position) (cdr entry)))
+         :resident-index-consumer (when sorted-index
+                                    (lambda (fetch count)
+                                      (setf (car sorted-index) fetch (cdr sorted-index) count)))
          :resident-items-consumer resident-items-consumer :window-p (null resident-items-consumer))
         decorated)))
 
@@ -1128,5 +1156,8 @@ error timing. Range offsets require separate frame validation."
                (some #'window-row-value-function-p functions)
                (and aggregates (eq (first (getf stage :frame)) :range-offset)))
            (or (and (not aggregates) (make-window-history-iterator input stage functions))
-               (make-window-buffered-frame-iterator (make-window-stage-source input stage) stage aggregates)))
+               (let* ((index (when (and (not *datum-origin-capture*) (null (getf stage :partition)))
+                               (cons nil nil)))
+                      (source (make-window-stage-source input stage nil index)))
+                 (make-window-buffered-frame-iterator source stage aggregates index))))
           (t (make-window-group-iterator input stage functions aggregates invalid)))))
