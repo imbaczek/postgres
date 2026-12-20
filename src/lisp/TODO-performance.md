@@ -83,6 +83,11 @@ two P01 controls passed 18/18 CPU pairs at 3× and RSS growth at 2×.
 The timed scan still came close to the limit at 2.998× worst.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
+  The [integrated refresh](BENCHMARKING-diagnostics.md#p01p03-after-scan-and-write-changes)
+  passed 30/30 CPU medians and 88/90 pairs at 3×. Plain and timed
+  scans each missed once without GC. CPU pairs at 2× fell from 32 to
+  30. All 90 RSS growth pairs and all nine separate four-session CPU
+  pairs passed 2×.
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.
   [P01 COPY OUT](BENCHMARKING-diagnostics.md#p01-text-copy-out) fell from

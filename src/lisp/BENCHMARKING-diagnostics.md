@@ -2,6 +2,51 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01–P03 after scan and write changes
+
+At `811b29ab697`, run [workload-reference.py](t/workload-reference.py)
+on CPU 11 and its separate `--concurrent` comparison on CPU 14. Use
+three fresh C/Lisp pairs per case after the portal snapshot smoke test.
+The single-session cases and parameters match `07062e83a0b`. All 12
+recorded P03 plans matched the corresponding engine and sample.
+These diagnostics are outside Suite v1.
+
+| Single session | CPU medians ≤3× | CPU pairs ≤3× before → now | CPU pairs ≤2× before → now | RSS growth pairs ≤2× now |
+|---|---:|---:|---:|---:|
+| P01 | 12/12 | 34 → 36 | 19 → 17 | 36/36 |
+| P02 | 16/16 | 47 → 46 | 7 → 7 | 48/48 |
+| P03 | 2/2 | 6 → 6 | 6 → 6 | 6/6 |
+| Total | 30/30 | 87 → 88 | 32 → 30 | 90/90 |
+
+At 3× CPU, 28 cases passed every pair. At 2×, ten medians and nine
+complete cases passed. The plain scan missed once at 3.018× (3.248 ms
+vs 1.076 ms) and the timed scan once at 3.097× (5.374 vs 1.735 ms).
+Neither recorded GC. Both combined the highest Lisp and lowest C CPU
+of their three pairs. Their medians were 2.52× and 2.65×. COPY OUT
+and serial mixed passed at 2.12× and 2.76× median. Maximum peaks
+were 163,164 KiB Lisp and 29,756 KiB C. Maximum growth above ready
+was 3,352 and 15,304 KiB respectively.
+
+Across runs, median batch allocation fell 78% for COPY OUT, 13% for
+UPDATE, 13% for the rows-only scan and 7% for the counters scan.
+Instrumented point reads still allocated 22.87, 28.95 and 34.15 MB
+per batch in rows, counters and timing modes against 2.38 MB plain.
+These use JSON with COSTS OFF. In separate SB-SPROF runs, JSON output
+accounted for 11–15% of CPU samples, row execution 14–19%, and planning
+after preparation 11–15% (533–587 samples per mode, inclusive stacks).
+[ExplainNode](../backend/commands/explain.c) also emits actual rows
+and optional times separately from estimated costs. The profile gives
+little evidence for focusing on cost formatting here.
+
+With four clients on one core, indexed reads, aggregate scans and
+mixed transactions took 1.10×, 1.39× and 1.90× C median CPU.
+All nine pairs passed 2× comparing all Lisp threads to the four
+C session backends. Lisp peaked at 160,644 KiB with at most 440 KiB
+growth. The largest sum of C backend peaks was 70,984 KiB. Shared
+pages and different peak times preclude scoring concurrent RSS.
+Archive `pg-workload-refresh.M3i4G8` includes the scripts, raw samples,
+profiles and cross-revision checks.
+
 ## P01 sparse updates across heap pages
 
 The [UPDATE scanner](backend/executor/exec_subplan_dml.lisp) used to flush
