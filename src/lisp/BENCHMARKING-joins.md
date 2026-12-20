@@ -2,6 +2,46 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Terminal RANGE input rows
+
+C's [create_windowagg_plan](../backend/optimizer/plan/createplan.c)
+requests a small input target list to limit tuplestore space. For bare
+RANGE aggregate results on a sequential scan, the
+[terminal iterator](backend/executor/exec_cursor_window.lisp) can keep
+the scan row and read column keys directly. It removes the padded key
+projection only when all keys are columns. The parser can also substitute
+key slots inside aggregate arguments and FILTER, so restore those column
+references on a private copy of the stage. Computed keys still use
+the ordinary projection to preserve evaluation order.
+
+Use the 15 [moving window queries](#direct-projection-of-range-aggregates)
+and alternate the entry point from `a1377969efd` with the candidate,
+with C between arms. Six pairs per query and memory setting include GC.
+All 180 candidate batches allocated less. Changes are paired medians.
+
+| work_mem | CPU wins | CPU | Elapsed | Allocation | CPU pairs ≤3× before → after | CPU pairs ≤2× before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| Default, CPU 10 | 66/90 | −6.30% | +0.16% | −16.88% | 90 → 90 | 83 → 83 |
+| 64 KiB, CPU 14 | 73/90 | −6.00% | −0.87% | −14.89% | 89 → 89 | 54 → 72 |
+
+Across three fresh server pairs per version, median measured allocation
+per sequence fell from 18.65 to 15.45 MB. Total measured GC CPU across
+the three sequences was nearly unchanged at 6.66 and 6.57 ms. Bigint SUM
+fell from 3.282× to 1.473× median CPU versus C. GC moved to the SUM/COUNT
+control, now at 3.094×. Both versions passed 14/15 medians and 42/45
+pairs at 3×. At 2×, CPU pairs rose from 41 to 42 and all 45 RSS growth
+pairs passed. Candidate peak and maximum growth were 160,984 and 820 KiB
+for Lisp, 17,860 and 3,476 KiB for C.
+
+The 12 separate low-memory controls use row lookups outside this path.
+They passed 11/12 CPU medians and 26/36 pairs at 3×. Nullable LEAD with
+IGNORE NULLS took 3.495× median without GC. All RSS growth pairs passed
+2×. Peak and maximum growth were 161,744 and 1,460 KiB for Lisp, 20,576
+and 6,116 KiB for C. Terminal and ordinary execution matched C for 16
+queries at both memory settings. Another 56 partitioned comparisons
+matched C. Archive `pg-window-input.EdlPku` contains the supplemental
+scripts and measurements. Suite v1 is unchanged.
+
 ## P06 startup for integer RANGE lookups
 
 The [estimator](backend/executor/exec_plan_cost.lisp) can now price

@@ -1146,6 +1146,34 @@ directly. The ordinary group iterator also needs padded rows for replay."
          (source (make-window-stage-source input stage nil index)))
     (make-window-buffered-frame-iterator source stage aggregates index terminal-project)))
 
+(defun terminal-range-input (input stage)
+  "Keep the original scan row when a terminal aggregate only needs column keys.
+Window analysis can also reference key slots in arguments and FILTER.
+Undo that substitution on a private stage. Computed keys still need the
+ordinary projection for evaluation order and single evaluation.
+The ordinary sequential scan supplies owned rows, so :PRIVATE-INPUT-P
+remains valid. Terminal projection never writes into their missing slots."
+  (unless (and (eq (first input) :window-input)
+               (getf stage :private-input-p)
+               (eq (first (third input)) :seq-scan)
+               (every (lambda (key) (eq (first key) :col)) (second input)))
+    (return-from terminal-range-input (values input stage)))
+  (labels ((restore (expr)
+             (cond ((atom expr) expr)
+                   ((eq (first expr) :col) (window-input-expression expr))
+                   ((member (first expr) '(:subplan :outer-ref)) expr)
+                   (t (map-local-expression-operands #'restore expr))))
+           (restore-function (descriptor)
+             (let ((copy (copy-list descriptor)))
+               (map-window-row-expressions #'restore copy)
+               copy)))
+    (let ((copy (copy-list stage)))
+      (setf (getf copy :partition) (mapcar #'restore (getf stage :partition))
+            (getf copy :order) (mapcar (lambda (item) (cons (restore (car item)) (cdr item)))
+                                       (getf stage :order))
+            (getf copy :functions) (mapcar #'restore-function (getf stage :functions)))
+      (values (third input) copy))))
+
 (defun make-terminal-window-iterator (node relations values-only-p)
   "Project bare window results for the synchronous wire encoder.
 The receiver borrows the result and never needs the source environment."
@@ -1161,13 +1189,14 @@ The receiver borrows the result and never needs the source environment."
     (when range-offset-p
       (let* ((values (make-array (length indices)))
              (output (if values-only-p values (cons values nil))))
-        (return-from make-terminal-window-iterator
-          (make-buffered-window-stage
-           (make-physical-plan-iterator (third window) relations) stage functions
-           (lambda (results)
-             (loop for index in indices for slot from 0
-                   do (setf (svref values slot) (aref results index)))
-             (values output t))))))
+        (multiple-value-bind (input stage) (terminal-range-input (third window) stage)
+          (return-from make-terminal-window-iterator
+            (make-buffered-window-stage
+             (make-physical-plan-iterator input relations) stage (getf stage :functions)
+             (lambda (results)
+               (loop for index in indices for slot from 0
+                     do (setf (svref values slot) (aref results index)))
+               (values output t)))))))
     (when reducer
       (let* ((input (make-physical-plan-iterator (third window) relations))
              (remaining nil)

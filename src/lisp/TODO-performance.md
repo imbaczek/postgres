@@ -704,6 +704,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Reduce overall GC cost in the 15-query sequence. All three bigint
   SUM batches incurred GC at 3.212× median CPU despite a 10.57% paired
   CPU improvement at default work memory.
+  [Narrower terminal inputs](BENCHMARKING-joins.md#terminal-range-input-rows)
+  reduced measured allocation from 18.65 to 15.45 MB per sequence.
+  GC moved to SUM/COUNT at 3.094× median. The separate 64 KiB nullable
+  LEAD control missed twice without GC at 3.495× median.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.
