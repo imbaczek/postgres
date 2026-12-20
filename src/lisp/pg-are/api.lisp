@@ -58,12 +58,13 @@ Safe to share across threads and concurrent matches."
     (cond ((stringp first) (error 'invalid-pattern :pattern source :diagnostic first))
           (first
            (let ((ascii-short
-                   #+(and little-endian 64-bit)
+                   #+(and sbcl little-endian 64-bit)
                    (and (not (or fold anchored-start anchored-end))
                         (<= 2 (- last first) 8)
                         (loop for index from first below last
                               always (< (char-code (char source index)) 128)))
-                   #-(and little-endian 64-bit) nil))
+                   #-(and sbcl little-endian 64-bit) nil))
+             (declare (ignorable ascii-short))
              (make-literal-program :pattern source :first first :last last :fold fold
                                    :anchored-start anchored-start :anchored-end anchored-end
                                    :short-plan

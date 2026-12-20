@@ -1700,11 +1700,11 @@ using precomputed rare-pair probe vector PAIR."
         (pending (logand initial assertions))
         (seen 0))
     (loop while (plusp pending)
-          for bit = (logand pending (- pending))
-          for index = (1- (integer-length bit))
-          do (setf seen (logior seen bit)
-                   expanded (logior expanded (aref next index))
-                   pending (logand expanded assertions (lognot seen))))
+          do (let* ((bit (logand pending (- pending)))
+                    (index (1- (integer-length bit))))
+               (setf seen (logior seen bit)
+                     expanded (logior expanded (aref next index))
+                     pending (logand expanded assertions (lognot seen)))))
     (logandc2 expanded assertions)))
 
 (defun are-tree-strip-assertions (node)
@@ -2299,19 +2299,20 @@ assertion-free greedy NFAs."
                                             (limit (the fixnum (- end 8))))
                                         (declare (type fixnum limit))
                                         (loop while (<= i limit)
-                                              for word of-type (unsigned-byte 64) = (sb-sys:sap-ref-64 data i)
-                                              for diff of-type (unsigned-byte 64) = (logxor word #x2020202020202020)
-                                              when (plusp diff)
-                                                do (let* ((lane (ash (are-mask-ctz64 diff) -3))
-                                                          (pos (the fixnum (+ i lane)))
-                                                          (raw (ldb (byte 8 (ash lane 3)) word)))
-                                                     (declare (type fixnum lane pos) (type (unsigned-byte 8) raw))
-                                                     (if (and (< raw (integer-length most-positive-fixnum))
-                                                              (logbitp raw mask))
-                                                         (setf i (the fixnum (1+ pos)))
-                                                         (return-from are-start-probe-p (check-at pos raw))))
-                                                   (return)
-                                              do (incf i 8)))))
+                                              do (let* ((word (sb-sys:sap-ref-64 data i))
+                                                        (diff (logxor word #x2020202020202020)))
+                                                   (declare (type (unsigned-byte 64) word diff))
+                                                   (when (plusp diff)
+                                                     (let* ((lane (ash (are-mask-ctz64 diff) -3))
+                                                            (pos (the fixnum (+ i lane)))
+                                                            (raw (ldb (byte 8 (ash lane 3)) word)))
+                                                       (declare (type fixnum lane pos) (type (unsigned-byte 8) raw))
+                                                       (if (and (< raw (integer-length most-positive-fixnum))
+                                                                (logbitp raw mask))
+                                                           (setf i (the fixnum (1+ pos)))
+                                                           (return-from are-start-probe-p (check-at pos raw))))
+                                                     (return))
+                                                   (incf i 8))))))
                                   (probe-loop i))))
                            ((simple-array character (*))
                             (probe-loop start))))))
@@ -4777,11 +4778,7 @@ A right-hand state retains only the best split reaching it at the current offset
                (anchor-plan
                 (are-short-literal-search anchor-plan text start limit))
                (t
-                (let* ((probe *are-vector-probe-short-pair*)
-                       (end (1+ (- limit width))))
-                  (if (and probe (<= 2 width 3) (>= (- end start) 32))
-                      (funcall probe text start end packed width)
-                      (are-short-literal-find text start limit packed width))))))
+                (are-short-literal-find text start limit packed width))))
            (found (start end)
              (declare (type fixnum start end))
              (return-from are-match-literal-run
@@ -5309,31 +5306,32 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                                           (search-end (1+ last-start)))
                                       (declare (type fixnum pos search-end))
                                       (loop while (< pos search-end)
-                                            for limit of-type fixnum = (if poll
-                                                                           (min search-end (are-poll-chunk-end pos search-end))
-                                                                           search-end)
-                                            do (when poll (funcall poll))
-                                               (loop while (< pos limit)
-                                                     do (cond
-                                                          ((>= (- limit pos) ,min-span)
-                                                           (multiple-value-bind (hit rest) ,call
-                                                             (if hit
-                                                                 (progn
-                                                                   (try-at (the fixnum hit))
-                                                                   (setf pos (1+ (the fixnum hit))))
-                                                                 (setf pos (the fixnum rest)))))
-                                                          ,@(when short-call
-                                                              `(((and probe-short-teddy3 (>= (- limit pos) 16))
-                                                                 (multiple-value-bind (hit rest) ,short-call
-                                                                   (if hit
-                                                                       (progn
-                                                                         (try-at (the fixnum hit))
-                                                                         (setf pos (1+ (the fixnum hit))))
-                                                                       (setf pos (the fixnum rest)))))))
-                                                          (t
-                                                           (loop for p of-type fixnum from pos below limit
-                                                                 do (try-at p))
-                                                           (setf pos limit))))))))
+                                            do (let ((limit (if poll
+                                                                (min search-end (are-poll-chunk-end pos search-end))
+                                                                search-end)))
+                                                 (declare (type fixnum limit))
+                                                 (when poll (funcall poll))
+                                                 (loop while (< pos limit)
+                                                       do (cond
+                                                            ((>= (- limit pos) ,min-span)
+                                                             (multiple-value-bind (hit rest) ,call
+                                                               (if hit
+                                                                   (progn
+                                                                     (try-at (the fixnum hit))
+                                                                     (setf pos (1+ (the fixnum hit))))
+                                                                   (setf pos (the fixnum rest)))))
+                                                            ,@(when short-call
+                                                                `(((and probe-short-teddy3 (>= (- limit pos) 16))
+                                                                   (multiple-value-bind (hit rest) ,short-call
+                                                                     (if hit
+                                                                         (progn
+                                                                           (try-at (the fixnum hit))
+                                                                           (setf pos (1+ (the fixnum hit))))
+                                                                         (setf pos (the fixnum rest)))))))
+                                                            (t
+                                                             (loop for p of-type fixnum from pos below limit
+                                                                   do (try-at p))
+                                                             (setf pos limit)))))))))
                         (cond
                           ((and probe-teddy3 teddy2 (= (length teddy2) 6)
                                 (>= (- (1+ last-start) start) ,(if base-p 16 8)))
@@ -5366,36 +5364,38 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                                  (hi (the (integer 0 127) range-high)))
                              (declare (type fixnum pos))
                              (loop while (<= pos last-start)
-                                   for chunk-end of-type fixnum = (if poll (min end (are-poll-chunk-end pos end)) end)
-                                   do (when poll (funcall poll))
-                                      (multiple-value-bind (hit rest run)
-                                          (funcall (the function probe-run) text pos chunk-end lo hi min-len range-fold-p)
-                                        (if hit
-                                            (let ((p (the fixnum hit)))
-                                              (declare (type fixnum p))
-                                              (let ((run-end (+ p min-len)))
-                                                (declare (type fixnum run-end))
-                                                (loop for ch = (if (< run-end end) (char text run-end) (loop-finish))
-                                                      for c of-type (unsigned-byte 32) =
-                                                                                       (char-code (if range-fold-p (are-fold-c ch) ch))
-                                                      while (<= lo c hi)
-                                                      do (when (and poll (zerop (logand run-end 4095))) (funcall poll))
-                                                         (incf run-end))
-                                                (let ((run-limit (- run-end min-len)))
-                                                  (declare (type fixnum run-limit))
-                                                  (loop for q of-type fixnum from p to run-limit
-                                                        do (when (and poll (zerop (logand q 4095))) (funcall poll))
-                                                           (try-at q)))
-                                                (setf pos (1+ run-end))))
-                                            (progn
-                                              (let ((tail-start (- (the fixnum rest) (the fixnum run))))
-                                                (declare (type fixnum tail-start))
-                                                (loop for q of-type fixnum from (max pos tail-start)
-                                                        to (min last-start (- chunk-end min-len))
-                                                      do (try-at q)))
-                                              (if (< chunk-end end)
-                                                  (setf pos (max (1+ pos) (- chunk-end (1- min-len))))
-                                                  (return))))))))
+                                   do (let ((chunk-end (if poll (min end (are-poll-chunk-end pos end)) end)))
+                                        (declare (type fixnum chunk-end))
+                                        (when poll (funcall poll))
+                                        (multiple-value-bind (hit rest run)
+                                            (funcall (the function probe-run) text pos chunk-end lo hi min-len range-fold-p)
+                                          (if hit
+                                              (let ((p (the fixnum hit)))
+                                                (declare (type fixnum p))
+                                                (let ((run-end (+ p min-len)))
+                                                  (declare (type fixnum run-end))
+                                                  (loop while (< run-end end)
+                                                        do (let* ((ch (char text run-end))
+                                                                  (c (char-code (if range-fold-p (are-fold-c ch) ch))))
+                                                             (declare (type (unsigned-byte 32) c))
+                                                             (unless (<= lo c hi) (return))
+                                                             (when (and poll (zerop (logand run-end 4095))) (funcall poll))
+                                                             (incf run-end)))
+                                                  (let ((run-limit (- run-end min-len)))
+                                                    (declare (type fixnum run-limit))
+                                                    (loop for q of-type fixnum from p to run-limit
+                                                          do (when (and poll (zerop (logand q 4095))) (funcall poll))
+                                                             (try-at q)))
+                                                  (setf pos (1+ run-end))))
+                                              (progn
+                                                (let ((tail-start (- (the fixnum rest) (the fixnum run))))
+                                                  (declare (type fixnum tail-start))
+                                                  (loop for q of-type fixnum from (max pos tail-start)
+                                                          to (min last-start (- chunk-end min-len))
+                                                        do (try-at q)))
+                                                (if (< chunk-end end)
+                                                    (setf pos (max (1+ pos) (- chunk-end (1- min-len))))
+                                                    (return)))))))))
                           (t
                            (loop for position of-type fixnum from start to last-start
                                  do (when (and poll (zerop (logand position 4095))) (funcall poll))

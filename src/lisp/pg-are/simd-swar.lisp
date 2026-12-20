@@ -572,7 +572,6 @@ The caller guarantees 32 readable bytes in TEXT and all bounds in [0, 127]."
         *are-vector-match-fixed-prefix* #'are-swar-match-fixed-prefix
         *are-vector-probe-literals* #'are-swar-probe-literals
         *are-vector-probe-pair* nil
-        *are-vector-probe-short-pair* nil
         *are-swar-probe-pair* #'are-swar-probe-pair
         *are-vector-probe-bytes8* #'are-swar-probe-bytes8
         *are-vector-probe-two-triples* #'are-swar-probe-two-triples

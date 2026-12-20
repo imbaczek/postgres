@@ -1308,7 +1308,7 @@
     (assert (match-p re-b "abcd-abcd"))
     (assert (not (match-p re-b "abcde-abcde"))))
   ;; 5. Start-probe capture miss and SIMD required-byte pair+range filtering.
-  (let* ((re-macro (compile-pattern "^[ 	]*#[ 	]*define[ 	]+([A-Z_][A-Z_0-9]*)[ 	]+"))
+  (let* ((re-macro (compile-pattern "^[ \\t]*#[ \\t]*define[ \\t]+([A-Z_][A-Z_0-9]*)[ \\t]+"))
          (re-err (compile-pattern "(?:elog|ereport)\\([A-Z]+," :capture nil))
          (ws-macro (make-workspace re-macro 128))
          (ws-err (make-workspace re-err 140)))
@@ -1325,7 +1325,7 @@
   ;; Verify invalid workspace errors still trigger on fast paths.
   (let* ((re-lit (compile-pattern "ereport"))
          (re-br (compile-pattern "^([a-z]+)-\\1$"))
-         (re-macro (compile-pattern "^[ 	]*#[ 	]*define[ 	]+([A-Z_]+)[ 	]+"))
+         (re-macro (compile-pattern "^[ \\t]*#[ \\t]*define[ \\t]+([A-Z_]+)[ \\t]+"))
          (small-ws (make-workspace re-lit 2)))
     (dolist (fn (list (lambda () (match-p re-lit "abcdef" :workspace small-ws))
                       (lambda () (match-span re-lit "abcdef" :workspace small-ws))
@@ -1335,7 +1335,7 @@
 (defun test-phase2-vm-and-compile-paths ()
   ;; Anchored direct-VM unique-end patterns, scan-into zero-clobber & slice offsets,
   ;; and backtracking through repeated prefix tags.
-  (let* ((re-def "^[ 	]*(?:async )?def ([A-Za-z_][A-Za-z_0-9]*)\\(([^()]*)\\)[ 	]*:")
+  (let* ((re-def "^[ \\t]*(?:async )?def ([A-Za-z_][A-Za-z_0-9]*)\\(([^()]*)\\)[ \\t]*:")
          (sc-def (create-scanner re-def :single-line-mode t))
          (sc-def-into (create-scanner-into re-def :single-line-mode t))
          (s2 (vector :keep0 :keep1 :extra))
@@ -1468,11 +1468,11 @@
 (defun test-phase3-long-poles ()
   ;; 1. Word-boundary and multiline assertion-aware literal-anchor & required-prefix prefilters.
   (let ((re-wb (compile-pattern "\\yMemoryContextReset\\y" :capture nil))
-        (re-ml (compile-pattern "(?n)^#define[ 	]+[A-Z_]+" :capture nil))
-        (re-ml-end (compile-pattern "(?n)^[ 	]*foo$" :capture nil))
+        (re-ml (compile-pattern "(?n)^#define[ \\t]+[A-Z_]+" :capture nil))
+        (re-ml-end (compile-pattern "(?n)^[ \\t]*foo$" :capture nil))
         (re-ws (compile-pattern "\\m[a-z]+_end\\M" :capture nil))
-        (sc-ml (create-scanner "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
-        (sc-ml-into (create-scanner-into "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+        (sc-ml (create-scanner "^#define[ \\t]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+        (sc-ml-into (create-scanner-into "^#define[ \\t]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
         (s1 (vector :keep))
         (e1 (vector :keep)))
     (assert (match-p re-wb "MemoryContextReset"))
@@ -1544,12 +1544,12 @@
         (assert (nth-value 1 (ignore-errors (match-p re-16 "zzzzzz" :workspace small-ws))))
         (assert (nth-value 1 (ignore-errors (match-span re-16 "zzzzzz" :workspace small-ws)))))))
   ;; 3. Case-insensitive, anchored, and unanchored multi-capture scan & scan-into.
-  (let* ((sc-hdr (create-scanner "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
-         (sc-hdr-into (create-scanner-into "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
-         (sc-from (create-scanner-into "^from[ 	]+([A-Za-z0-9_.]+)[ 	]+import[ 	]+([A-Za-z0-9_.*]+)"
+  (let* ((sc-hdr (create-scanner "(?i)^content-type:[ \\t]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-hdr-into (create-scanner-into "(?i)^content-type:[ \\t]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-from (create-scanner-into "^from[ \\t]+([A-Za-z0-9_.]+)[ \\t]+import[ \\t]+([A-Za-z0-9_.*]+)"
                                        :single-line-mode t))
          (sc-err (create-scanner-into "(elog|ereport)\\(([A-Z]+)," :single-line-mode t))
-         (sc-url (create-scanner-into "https?://([A-Za-z0-9.-]+)(/[^ 	\"'<>)]*)?" :single-line-mode t))
+         (sc-url (create-scanner-into "https?://([A-Za-z0-9.-]+)(/[^ \\t\"'<>)]*)?" :single-line-mode t))
          (s1 (vector :keep)) (e1 (vector :keep))
          (s2 (vector :k0 :k1)) (e2 (vector :k0 :k1)))
     ;; Folded HTTP header hits, subset-split trailing-spaces backtrack, miss preservation.
@@ -1623,8 +1623,8 @@
       (let ((small-ws (make-workspace re-html 4)))
         (assert (nth-value 1 (ignore-errors (match-p re-html "<a></a>" :workspace small-ws)))))))
   ;; 2. Multiline ^LITERAL direct-VM fast path (scan & scan-into).
-  (let* ((sc-ml (create-scanner "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
-         (sc-ml-into (create-scanner-into "^#define[ 	]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+  (let* ((sc-ml (create-scanner "^#define[ \\t]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
+         (sc-ml-into (create-scanner-into "^#define[ \\t]+([A-Z_]+)" :single-line-mode t :multi-line-mode t))
          (s1 (vector :keep))
          (e1 (vector :keep))
          (blob (format nil "int x;~%/* #define NO */~%#define FIRST_DEF 1~%#define SECOND_DEF 2~%")))
@@ -1655,9 +1655,9 @@
     (loop for i from 1 to 5
           do (assert (pg-are::scan-capture-plan-fast-p tree i nil))))
   ;; 4. Specialized SWAR prefix-value scanner (^PREFIX CLASS1* (CLASS2+)).
-  (let* ((sc-hdr (create-scanner "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
-         (sc-hdr-into (create-scanner-into "(?i)^content-type:[ 	]*([^;\\r\\n]+)" :single-line-mode t))
-         (sc-uncap (create-scanner "(?i)^host:[ 	]*[^ \\r\\n]+" :single-line-mode t))
+  (let* ((sc-hdr (create-scanner "(?i)^content-type:[ \\t]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-hdr-into (create-scanner-into "(?i)^content-type:[ \\t]*([^;\\r\\n]+)" :single-line-mode t))
+         (sc-uncap (create-scanner "(?i)^host:[ \\t]*[^ \\r\\n]+" :single-line-mode t))
          (s1 (vector :keep)) (e1 (vector :keep)))
     (let ((hit "Content-Type: application/json; charset=utf-8")
           (hit-ws "CONTENT-TYPE:   ;foo")

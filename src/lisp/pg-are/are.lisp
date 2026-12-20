@@ -99,12 +99,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-literals* nil
   "The optional multi-literal vector scanner, installed only on a CPU that supports it.")
 
-(defvar *are-vector-probe-short-pair* nil
-  "Optional SIMD probe for two packed bytes in a short base-string slice.")
 (defvar *are-vector-probe-short-literal* nil
   "Optional SIMD rare-pair probe for a packed 2..8-byte literal in a short base-string slice.")
 (declaim (type (or null function) *are-vector-probe-short-literal*))
-(declaim (type (or null function) *are-vector-probe-short-pair*))
 
 (defvar *are-vector-probe-pair* nil
   "The optional dual-offset vector scanner, installed only on a CPU that supports it.")
@@ -872,6 +869,20 @@ The final load stays in bounds and masks lanes already visited."
          :c0 c0 :c1 c1)))))
 
 #+(and sbcl little-endian 64-bit)
+(defmacro are-sap-ref-short-literal-word (data pos last-word)
+  "Load a 64-bit word starting at POS, shifting down from LAST-WORD if POS > LAST-WORD."
+  (let ((gdata (gensym "DATA"))
+        (gpos (gensym "POS"))
+        (glast (gensym "LAST-WORD")))
+    `(let ((,gdata ,data)
+           (,gpos ,pos)
+           (,glast ,last-word))
+       (if (<= ,gpos ,glast)
+           (sb-sys:sap-ref-64 ,gdata ,gpos)
+           (ash (sb-sys:sap-ref-64 ,gdata ,glast)
+                (* (the (integer -7 -1) (- ,glast ,gpos)) 8))))))
+
+#+(and sbcl little-endian 64-bit)
 (defun are-short-literal-swar-search (plan text start end)
   "Search a validated base-string slice [START, END) using a rare-pair SWAR plan."
   (declare (type are-short-literal plan)
@@ -919,11 +930,7 @@ The final load stays in bounds and masks lanes already visited."
                                for lane of-type (integer 0 7) = (swar-first-lane candidates)
                                for pos of-type fixnum = (+ base lane)
                                while (<= pos limit)
-                               for word of-type (unsigned-byte 64) =
-                                                                   (if (<= pos last-word)
-                                                                       (sb-sys:sap-ref-64 data pos)
-                                                                       (ash (sb-sys:sap-ref-64 data last-word)
-                                                                            (* (the (integer -7 -1) (- last-word pos)) 8)))
+                               for word of-type (unsigned-byte 64) = (are-sap-ref-short-literal-word data pos last-word)
                                when (= packed (logand mask word))
                                  do (return-from are-short-literal-swar-search pos)
                                do (setf candidates (logand candidates (1- candidates))))))))
@@ -979,7 +986,8 @@ The final load stays in bounds and masks lanes already visited."
          (limit (if (or anchored-start anchored-end) start last-start))
          (seek-p (>= (- limit start) 64))
          (until-poll 4096))
-    (declare (type fixnum width last-start start limit until-poll) (ignorable seek-p))
+    (declare (type fixnum width last-start start limit until-poll)
+             (ignorable seek-p until-poll))
     (when (or (< last-start subject-start)
               (and anchored-start anchored-end (> last-start subject-start)))
       (return-from are-literal-find nil))
