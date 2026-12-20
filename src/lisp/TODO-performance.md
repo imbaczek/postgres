@@ -554,6 +554,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   for dynamic LEAD with SUM. All three batches and three single
   queries met 3× CPU, with medians of 2.381× and 2.608×. The 25
   supplemental cases passed 75/75 batch and 72/75 single CPU pairs.
+- [x] Remove repeated counting in [fixed forward IGNORE NULLS searches](BENCHMARKING-joins.md#forward-ignore-nulls-searches).
+  Sparse values, large offsets and long NULL tails used 66–70% less CPU.
+  The six existing 64 kB cases still miss on short nullable LEAD and
+  varchar LAG. Keep those separate from the four scale checks.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need standalone

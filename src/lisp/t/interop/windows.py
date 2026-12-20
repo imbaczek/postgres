@@ -33,6 +33,8 @@ CASES = [
     "SELECT id, lead(abs(id - 4), 1, 25 / (id - 1)) OVER (ORDER BY id) FROM win_input ORDER BY id",
     "SELECT id, lead(v, 1, 42) IGNORE NULLS OVER w, lag(v, 1, 42) IGNORE NULLS OVER w, lead(v) RESPECT NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
     "SELECT id, lead(v, -1) IGNORE NULLS OVER w, lag(v, -1) IGNORE NULLS OVER w, lead(v, 0, 42) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
+    "SELECT id, lead(v, 2, -id) IGNORE NULLS OVER w, lag(label, -2, id::text) IGNORE NULLS OVER w "
+    "FROM win_input WINDOW w AS (ORDER BY id) ORDER BY id",
     "SELECT id, first_value(v) IGNORE NULLS OVER w, last_value(v) IGNORE NULLS OVER w, nth_value(v, 2) IGNORE NULLS OVER w FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) ORDER BY id",
     "SELECT first_value(NULL::int) IGNORE NULLS OVER (), nth_value(NULL::int, 2) IGNORE NULLS OVER () FROM win_input",
     "SELECT rank() RESPECT NULLS OVER () FROM win_input WHERE false",
@@ -381,6 +383,7 @@ def check_resumed_relative_windows(peers, base, socket):
     name = b"relative_window"
     sql = (
         "SELECT lead(id, 17, -1) OVER w, "
+        "lead(CASE WHEN id % 2 = 1 AND id % 101 = 0 THEN id END, 2, -id) IGNORE NULLS OVER w, "
         "lag(CASE WHEN id % 7 = 0 THEN NULL ELSE payload END, id % 23) IGNORE NULLS OVER w, "
         "first_value(payload) RESPECT NULLS OVER w, last_value(id) OVER w, nth_value(id, 4) OVER w, "
         "avg(id) FILTER (WHERE id % 3 <> 0) OVER w "

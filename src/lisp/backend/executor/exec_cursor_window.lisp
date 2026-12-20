@@ -298,10 +298,10 @@ outside the replay store. Decoration owns the row and its immutable key."
                                    do (query-match-map-append cache))
                              (query-match-map-mark cache index (if (eq value +null+) 1 2)))
                            (when (and (not (eq value +null+)) (zerop (decf remaining)))
-                             (return (values value origin t)))))
+                             (return (values value origin t index)))))
                       (2 (when (zerop (decf remaining))
                            (multiple-value-bind (value origin) (funcall evaluate row origins presence)
-                             (return (values value origin t)))))))))))
+                             (return (values value origin t index)))))))))))
 
 (defun bind-window-value-argument (expression)
   "Prepare a reader without evaluating defaults or offsets ahead of demand.
@@ -314,6 +314,25 @@ Keep the general evaluator for origin tracking and non-integer expressions."
           (cond (*datum-origin-capture* (eval-expr-with-origin expression row origins))
                 (bound (values (funcall bound row) nil))
                 (t (values (eval-expr expression row) nil))))))))
+
+(defun bind-forward-window-search (cache distance scan input)
+  "Advance a fixed IGNORE NULLS search one output row at a time.
+The preceding search classified every row through its target. Crossing
+a NULL keeps that target (evaluate it again as in nodeWindowAgg.c).
+Crossing a non-NULL requires just one more match. Once exhausted, no
+later row can have enough matches. Retain only the absolute position,
+so replay may discard rows and the nullness map can still spill."
+  (let ((target 0))
+    (lambda (index item origins presence)
+      (when target
+        (let ((start (cond ((zerop index) 1)
+                           ((= 1 (query-match-map-byte cache index)) target)
+                           (t (1+ target)))))
+          (multiple-value-bind (value origin found position)
+              (funcall scan cache start 1 (if (zerop index) distance 1)
+                       input index item origins presence nil)
+            (setf target position)
+            (values value origin found)))))))
 
 (defun make-window-row-value-binder (store frame-head frame-tail in-tail-p)
   "Share one indexed reader across the partition's value functions.
@@ -335,7 +354,7 @@ Bind each descriptor once and evaluate its arguments only on demand."
                   eligible-p
                   (lambda (row row-origins row-presence)
                     (funcall input (cdr row) row-origins row-presence))))
-               (relative-value (kind input offset default index item origins presence cache)
+               (relative-value (kind input offset default index item origins presence cache forward)
                  (let* ((row (cdr item))
                         (distance (if offset (funcall offset row origins presence) 1)))
                    (if (eq distance +null+)
@@ -345,8 +364,9 @@ Bind each descriptor once and evaluate its arguments only on demand."
                          (when (and cache (not (zerop delta)))
                            (let ((direction (signum delta)))
                              (multiple-value-bind (value origin found)
-                                 (scan-values cache (+ index direction) direction (abs delta)
-                                              input index item origins presence nil)
+                                 (if forward (funcall forward index item origins presence)
+                                     (scan-values cache (+ index direction) direction (abs delta)
+                                                  input index item origins presence nil))
                                (return-from relative-value
                                  (cond (found (values value origin))
                                        (default (funcall default row origins presence))
@@ -385,13 +405,16 @@ Bind each descriptor once and evaluate its arguments only on demand."
                 (slot (getf function :slot)))
             (destructuring-bind (input &optional offset default)
                 (mapcar #'bind-window-value-argument (getf function :input))
-              (lambda (item origins presence index current-bookmark)
-                (multiple-value-bind (value origin)
-                    (if (member kind '(:lead :lag))
-                        (relative-value kind input offset default index item origins presence cache)
-                        (frame-value kind input offset index item origins presence current-bookmark cache))
-                  (setf (aref (cdr item) slot) value)
-                  (when origins (setf (aref origins slot) origin)))))))))))
+              (let* ((back (and (typep cache 'query-match-map) (fixed-window-lookback function)))
+                     (forward (and back (minusp back)
+                                   (bind-forward-window-search cache (- back) #'scan-values input))))
+                (lambda (item origins presence index current-bookmark)
+                  (multiple-value-bind (value origin)
+                      (if (member kind '(:lead :lag))
+                          (relative-value kind input offset default index item origins presence cache forward)
+                          (frame-value kind input offset index item origins presence current-bookmark cache))
+                    (setf (aref (cdr item) slot) value)
+                    (when origins (setf (aref origins slot) origin))))))))))))
 
 (defun window-invalid-null-treatment-p (function)
   (and (getf function :null-treatment) (not (window-row-value-function-p function))))

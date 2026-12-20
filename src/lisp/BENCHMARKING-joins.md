@@ -4156,6 +4156,47 @@ Absolute Lisp/C peaks were 161,292/20,336 KiB before and
 wire comparisons are in `../pg-ha-artifacts/pg-lag-history.E8Bj4C`.
 These supplemental checks leave Suite v1 unchanged.
 
+## Forward IGNORE NULLS searches
+
+The fixed forward LEAD and negative LAG paths used to restart at each
+output row and recount cached non-NULL rows. A long NULL tail could
+require quadratic work. Each partition now keeps the previous target
+position. If the current row is NULL, re-evaluate that target. Otherwise
+find one new match. Exhaustion lasts until the partition ends, with the
+default still evaluated on each requesting row. This preserves the
+target evaluation in C's WinGetFuncArgInPartition. Dynamic offsets and
+uncached expressions keep the original search.
+
+Supplemental diagnostics against `0b27528af34`, 1,000 rows, 64 kB,
+three independent C pairs each. The four scale checks are separate
+from the existing six cases and from frozen Suite v1. A/B columns are
+median paired changes from switching the binder and scanner in one
+live server, eight alternating pairs of ten queries per case.
+
+| Scale check | Parent CPU / C | Final CPU / C | A/B CPU | A/B allocation |
+|---|---:|---:|---:|---:|
+| Every 300th value present | 5.98× | 2.05× | −66.4% | −3.9% |
+| Offset 400 | 8.03× | 2.38× | −70.1% | −5.2% |
+| Negative LAG with NULL tail | 6.49× | 2.26× | −69.2% | −9.1% |
+| Ten partitions | 3.19× | 2.96× | −0.5% | −1.0% |
+
+CPU improved in all 24 A/B pairs for the first three cases. Scale
+checks passed 10/12 CPU pairs at 3×, up from 0/12. Offset 400 and
+ten partitions each missed once. The existing six cases passed 12/18,
+down from 13/18. Short nullable LEAD moved from 3.30× to 3.57× C,
+flat in A/B (−0.09%). The varchar LAG control remained over budget
+(6.52× to 7.11×). Unaffected controls varied from −3.7% to +4.4%
+CPU in A/B. All 12 and 18 RSS growth pairs passed 2× on both builds.
+Absolute Lisp/C peaks in KiB were 161,576/20,024 to 161,060/20,028
+for scale and 161,288/20,220 to 161,324/19,968 for the existing cases.
+
+Archive `../pg-ha-artifacts/pg-window-forward.jZ8knL` contains
+`finalreport.py`, `abrept.py`, scripts and logs. The exploratory
+`after` logs include a discarded peer reader change. The final logs
+retain ordinary peer handling. Binary portal tests crossed replay
+spill, exhaustion and partition reset. A separate 70,000-row 64 kB
+comparison exceeded the resident nullness map budget and matched C.
+
 ## Resident window group replay
 
 The FILTER profile in `pg-window-access.9uYG5L/jkprof.log` showed
