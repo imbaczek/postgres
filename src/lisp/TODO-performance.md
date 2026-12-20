@@ -480,6 +480,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   passed 30/30 crash checks and 12/12 control CPU pairs. Batch passed
   3/6 at 3× CPU, pipeline 5/6 and serial 6/6. Preserve both the
   standalone COMMIT and measured-mode probes when changing WAL publication.
+  The [relation write profile](BENCHMARKING-diagnostics.md#p01-relation-writes-per-commit)
+  measured just 1.12 ms writing 576 spans in a 46.85 ms batch.
+  Prioritize shared work in WAL admission and publication over deferring
+  relation writes alone.
   The [post-UPDATE comparison](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery-after-update-changes)
   passed 3/6 batch CPU pairs at 3× with zero GC. Serial, pipeline and
   separate controls passed 24/24. All 18 recovery checks passed.

@@ -2,6 +2,53 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 relation writes per commit
+
+At `4764df1e887`, trace one fresh C/Lisp pair per wire mode on CPU 11
+with `strace -f -y -ttt -qq -s 0`. Use the [mixed workload](t/mixed-reference.py)
+setup, 192 transactions, response checks and final table check. Count
+calls started between the first request and last reply in the C session
+backend and all Lisp server threads. Both engines reported synchronous
+commit and full-page writes on with replica WAL. C reported fsync on
+and fdatasync. Lisp lacks those two SHOW settings. The trace confirms
+the sync calls. All runs used RAM storage.
+
+| Mode | Calls C / Lisp | WAL syncs C / Lisp | WAL bytes written C / Lisp | Relation pages written C / Lisp |
+|---|---:|---:|---:|---:|
+| Serial | 4,270 / 9,317 | 192 / 196 | 1,613,824 / 4,991,997 | 1 / 607 |
+| Pipeline | 3,118 / 7,989 | 192 / 192 | 1,613,824 / 4,771,584 | 1 / 576 |
+| Batch | 1,966 / 6,753 | 192 / 192 | 1,613,824 / 4,771,584 | 1 / 576 |
+
+Bytes count successful writes including repeated blocks. C advances
+its WAL position by much less than it writes. The C backend can leave
+dirty pages in shared buffers for [later writeback](../backend/storage/buffer/bufmgr.c).
+These counts exclude C background processes and subsequent checkpoints.
+The Lisp serial trace includes extra catalog and visibility map activity.
+
+Lisp wrote three 8 KiB relation pages in batch and pipeline after every
+WAL sync, touching only 19 distinct file and offset pairs. Each also
+replaced the control file and synced its directory 192 times. Counting
+each location once per eight consecutive commits gives 124 page writes
+across 24 groups, with at most seven distinct pages per group. This
+models only relation writes and assumes no intervening forced writeback.
+
+Seven separate instrumented batches without strace on CPU 6 measured
+46.85 ms median server CPU. Median inclusive times were 16.19 ms for
+WAL commit, 3.87 ms for draining the
+[publication queue](backend/storage/wal-page-publication.lisp),
+3.07 ms for applying the spool and 1.12 ms for writing relation spans.
+The timers overlap and include other server activity. Six batches
+wrote 576 spans and one wrote 586. Even eliminating the
+span cost would leave most of the largest
+[batch shortfall](#p01-mixed-transaction-recovery-after-update-changes).
+The trace gives little reason to introduce deferred transaction writes
+for P01 alone. Keep the existing durability and visibility boundaries.
+
+Local archive `pg-mixed-cpu.ANqnIl` contains `fresh.py`, `fresh-windows`,
+`fresh.gz`, `audit.py` and the separate `home.samples` profile.
+Run `python3 audit.py` in the archive to reproduce the counts.
+These diagnostics leave Suite v1 unchanged.
+
 ## P01 mixed transaction recovery after UPDATE changes
 
 At `dd1eda0debf`, run [mixed-reference.py](t/mixed-reference.py) on
