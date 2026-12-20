@@ -2279,19 +2279,22 @@ rows already use query slots. Inner replay rows start at slot zero."
     (when side
       (values (make-simple-routine-expression-evaluator copy :row) side))))
 
-(defun make-integer-range-counter (store rows inner outer predicate)
+(defun make-integer-range-counter (store rows inner outer operator reversed-p)
   "Index non-NULL inner values for COUNT without retaining joined rows.
 The replay stays owned by STORE. Reserve a signed int8 slot per row and
-the vector header within its remaining budget. Order matching values
-first so one binary search handles both strict and inclusive bounds."
+the vector header within its remaining budget. Use one boundary for an ordered
+comparison or two to isolate all duplicates for equality and its negator."
   (let* ((spool (query-replay-store-spool store))
          (metadata-p (or (query-replay-store-capture-origins-p store)
                          (query-replay-store-capture-presence-p store))))
     (when (<= (+ (query-row-spool-memory-bytes spool) 128 (* 8 (length rows)))
               (query-row-spool-memory-limit spool))
-      (let ((keys (make-array (length rows) :element-type '(signed-byte 64) :fill-pointer 0))
-            (ascending-p (funcall predicate 1 0))
-            (comparisons 0))
+      (let* ((keys (make-array (length rows) :element-type '(signed-byte 64) :fill-pointer 0))
+             (predicate (signed-integer-filter-operator operator reversed-p))
+             (exclude-p (equal operator "<>"))
+             (two-bounds-p (or exclude-p (equal operator "=")))
+             (ascending-p (or two-bounds-p (funcall predicate 1 0)))
+             (comparisons 0))
         (loop for item across rows
               do (check-for-interrupts)
                  (let ((key (funcall inner (if metadata-p (first item) item))))
@@ -2300,15 +2303,24 @@ first so one binary search handles both strict and inclusive bounds."
                                 (when (zerop (mod (incf comparisons) +radix-sort-chunk-positions+))
                                   (check-for-interrupts))
                                 (if ascending-p (< a b) (> a b)))))
-        (lambda (row)
-          (let ((value (funcall outer row)) (low 0) (high (length keys)))
-            (unless (eq value +null+)
-              (loop while (< low high)
-                    for mid = (ash (+ low high) -1)
-                    do (if (funcall predicate value (aref keys mid))
-                           (setf low (1+ mid))
-                           (setf high mid))))
-            low))))))
+        (flet ((boundary (value test)
+                 (let ((low 0) (high (length keys)))
+                   (loop while (< low high)
+                         for mid = (ash (+ low high) -1)
+                         do (if (funcall test value (aref keys mid))
+                                (setf low (1+ mid))
+                                (setf high mid)))
+                   low)))
+          (if two-bounds-p
+              (lambda (row)
+                (let ((value (funcall outer row)))
+                  (if (eq value +null+) 0
+                      (let ((matches (- (boundary value #'>=)
+                                        (boundary value #'>))))
+                        (if exclude-p (- (length keys) matches) matches)))))
+              (lambda (row)
+                (let ((value (funcall outer row)))
+                  (if (eq value +null+) 0 (boundary value predicate))))))))))
 
 (defun bind-range-join-count (join store)
   "Only replace repeated inner scans after the first complete replay.
@@ -2319,7 +2331,6 @@ Keep empty, spilled and correlated inputs on the ordinary path."
     (when (and (query-replay-store-eof-p store) (plusp (length rows))
                (not (getf join :qual-prefix-width))
                (consp qual) (eq (first qual) :binop)
-               (member (second qual) '("<" "<=" ">" ">=") :test #'equal)
                (integer-row-comparison-p qual))
       (multiple-value-bind (start end width) (join-input-slot-bounds join)
         (multiple-value-bind (a side-a) (bind-range-join-operand (third qual) start end width)
@@ -2327,8 +2338,7 @@ Keep empty, spilled and correlated inputs on the ordinary path."
             (when (and a b (not (eq side-a side-b)))
               (let ((reversed-p (eq side-a :inner)))
                 (when reversed-p (rotatef a b))
-                (make-integer-range-counter store rows b a
-                                            (signed-integer-filter-operator (second qual) reversed-p))))))))))
+                (make-integer-range-counter store rows b a (second qual) reversed-p)))))))))
 
 (defun cached-integer-join-counts (store right-offset)
   "Index a small, sealed inner replay by non-NULL integer key."

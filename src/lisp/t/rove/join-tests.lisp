@@ -169,8 +169,8 @@
     (unwind-protect
          (progn
            (ensure-query-replay-row store nil)
-           (loop for op in '("<" "<=" ">" ">=")
-                 for compare in (list #'< #'<= #'> #'>=)
+           (loop for op in '("<" "<=" ">" ">=" "=" "<>")
+                 for compare in (list #'< #'<= #'> #'>= #'= #'/=)
                  for qual = (list :binop op '(:col 1 :type :int8) '(:col 2 :type :int8) :type :bool)
                  for join = (list :left-width 1 :right-width 1 :reordered t :right-offset 0 :qual qual)
                  for probe = (bind-range-join-count join store)

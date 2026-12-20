@@ -606,6 +606,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   for identical simple queries. Narrow and residual counts won all 16
   paired comparisons with 27–29% less CPU and 50–52% less allocation.
   Keep the changing-bound and interleaved point controls.
+- [x] [Count duplicate and unequal integer keys](BENCHMARKING-joins.md#counting-duplicate-and-unequal-integer-keys)
+  over resident replay and estimate bare column `<>` filters. Computed
+  equality fell from 13.24× to 1.02× C. Both unequal counts used
+  90–92% less CPU. All 45 P05.join and 39 supplemental pairs met 3×.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need multi-column offsets,

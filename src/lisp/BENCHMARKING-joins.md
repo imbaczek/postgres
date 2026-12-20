@@ -2,6 +2,64 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Counting duplicate and unequal integer keys
+
+The [range counter](backend/executor/exec_cursor.lisp) can now count
+computed integer equality and `<>` after one complete inner replay.
+It sorts non-NULL int8 keys once. Two binary searches locate the first
+and last boundaries of the equal group. For `<>`, subtract the size
+of that group from the non-NULL count. A NULL probe always returns
+zero. The existing direct equality probe takes precedence. Spilled
+inputs, insufficient memory, outer joins and instrumented execution
+keep their existing paths.
+
+The [cost model](backend/executor/exec_plan_cost.lisp) follows PostgreSQL's
+[`neqjoinsel`](../backend/utils/adt/selfuncs.c) for a bare column on each
+input, using one minus the equality estimate. That approximation can
+overestimate matches on nullable columns. In the 240 × 240 fixture both
+engines estimate 50,400 rows for `l.k <> r.k` and return 25,200.
+For a hash join this filter applies after candidate selection.
+Computed equality and inequality still lack column distributions.
+
+On CPU 10, use the [join differential](t/hash-join.py) fixture at 64 kB
+and alternate `9b324d29818` and the candidate around C. Each case had
+six matched blocks of twelve counts per engine after warmup. The table
+gives median paired changes and median server CPU ratios. All counts
+matched C. Both Lisp builds used nested loops except for the hash
+control. C chose a merge join for computed equality.
+
+| Predicate | CPU wins | CPU | Elapsed | Allocation | CPU / C before → after |
+|---|---:|---:|---:|---:|---:|
+| l.k <> r.k | 6/6 | −90.07% | −84.42% | +3.26% | 2.227× → 0.224× |
+| r.k::bigint − 1 <> l.k | 6/6 | −92.40% | −87.62% | +3.07% | 2.789× → 0.204× |
+| l.id + 1 = r.id × 2 | 6/6 | −92.31% | −88.10% | +1.49% | 13.243× → 1.020× |
+| l.k < r.k | 4/6 | −2.02% | +8.64% | +1.44% | 0.242× → 0.242× |
+| r.k::bigint − 1 >= l.k | 2/6 | +4.26% | +12.82% | +0.20% | 0.216× → 0.226× |
+| l.k = r.k AND r.id <> l.id | 2/6 | +2.04% | +4.20% | +2.47% | 1.820× → 1.863× |
+
+CPU pairs rose from 30/36 to 36/36 at 3× and from 18/36 to 35/36
+at 2×. The shifted range control rose from 4.06 to 4.25 ms per block.
+RSS growth passed 36/36 at 2× on both. Maximum peak / growth above
+ready in KiB was 160,572 / 1,352 before, 160,736 / 1,604 after and
+18,600 / 4,148 for C. Measured Lisp GC CPU totaled 2.63 and 2.65 ms.
+
+The independent controls below used fresh server pairs. All RSS growth
+pairs met 2×. Peak and growth columns are separate maxima in KiB.
+
+| Control | CPU ≤3× | CPU ≤2× | Lisp peak / growth | C peak / growth |
+|---|---:|---:|---:|---:|
+| P05.join | 45/45 | 23/45 | 165,928 / 6,800 | 28,260 / 13,552 |
+| P05 supplemental | 39/39 | 30/39 | 183,212 / 23,796 | 101,308 / 87,052 |
+| P06 parent | 24/24 | 21/24 | 195,020 / 6,348 | 28,500 / 13,932 |
+| P06 candidate | 24/24 | 21/24 | 165,708 / 6,484 | 28,692 / 14,052 |
+
+All 45 P05.join Lisp plans and repeat counts matched the archived
+Suite v1 run. These controls leave that score unchanged. The C
+differential checks plan rows, actual rows and incremental costs.
+The reordered replay property covers duplicates, NULLs and int8 limits
+for all six comparisons. See `../pg-ha-artifacts/pg-join-negator.ZBDaFu`
+for scripts, raw results and checks.
+
 ## Estimating arithmetic window lookups
 
 The [column offset estimator](#estimating-column-offsets-in-lead-and-lag)
