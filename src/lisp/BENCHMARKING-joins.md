@@ -2,6 +2,58 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Private index rescans after join reordering
+
+In the P05.loops parameterized control, 36.2% of allocation samples
+included MAKE-SELECT-INDEX-SCAN-ITERATOR. The planner put hash_build
+first, so the outer key occupied its original query slot after the
+indexed relation's columns. Reordering disabled the memo table and
+also prevented the join from reusing its private scan. The frozen
+parameterized_index control already reused scans in a left join.
+
+The executor now checks the global key slot against the original
+environment and the inner relation's slot interval. As in
+[ExecReScanIndexScan](../backend/executor/nodeIndexscan.c), the direct
+scan can keep its private state and take the current outer value on
+each restart. Reordered joins still bypass memoization. Instrumentation,
+origin tracking, prefixed joins and lateral subqueries keep their
+previous paths.
+
+Run the [paired diagnostics](#p05-paired-hash-and-loop-diagnostics)
+and `python3 -B hash-join.py --reference-bin "$PG_C_BINDIR"`.
+The C differential tests reverse source order and exercise repeated
+keys, misses, NULLs, multiple hits, sorting and suspension between
+rows. The Rove property varies input widths and slot positions.
+Local archive `../pg-ha-artifacts/pg-loop-probe.752wwO` includes the
+profiles, raw samples and plans. `ab.sh` alternates the old reordered
+guard and the new binding for six pairs of 32 checked queries per
+budget. Constructor counts are measured outside timing.
+
+| work_mem | Median CPU × before → after | Worst × after | Lisp CPU / wall ms | C CPU ms | Lisp bytes before → after |
+|---|---:|---:|---:|---:|---:|
+| 4MB | 3.619 → 2.147 | 2.425 | 0.538 / 0.962 | 0.229 | 459,968 → 287,040 |
+| 64kB | 4.248 → 2.615 | 2.659 | 0.550 / 1.006 | 0.211 | 531,664 → 170,512 |
+
+All six formerly missing pairs met 3× with zero measured GC. These
+single-query samples include startup costs and coarse allocation
+counters. The longer alternating runs below isolate the change.
+
+The scan constructor ran once instead of 256 times. Across alternating
+pairs median CPU fell 49.1% and 48.5%, respectively, and allocation fell
+77.7% and 77.6%. All 12 pairs improved on both measures.
+
+All 39 supplemental CPU and RSS growth pairs met 3×. At 2×, CPU
+passed 30/39 and RSS growth passed 39/39. Worst RSS growth was 0.500×.
+Absolute peaks were 189,788 KiB for Lisp and 101,308 KiB for C.
+The separate frozen P05.join controls passed 45/45 at 3× on both measures,
+with peaks of 165,180 and 28,188 KiB. RSS growth passed 45/45 at 2×.
+CPU passed 24/45 at 2×, down from 28. Five pairs lost that margin
+(int4_projection, both residual joins, parameterized_index and text_join)
+and one int8_rows pair gained it. These cases do not use the new
+reordered index path. The parameterized left join changed from
+5.166 to 5.265 ms median Lisp CPU while C went from 2.784 to 2.563 ms.
+These controls leave the full Suite v1 qualification unchanged.
+
 ## Counting integer matches across nested-loop replays
 
 Using the original P05.loops inputs, swapping the two sequential scans

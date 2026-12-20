@@ -741,9 +741,50 @@ def verify_reference_lateral(connection, reference):
         plan = explain_text(connection, "EXPLAIN " + indexed)
         assert "Index Scan using diff_right_probe" in plan, plan
         assert connection.query(indexed) == reference.query(indexed), predicate
+    verify_reordered_probes(connection, reference)
     for peer in (connection, reference):
         peer.query("DROP INDEX diff_right_probe")
         peer.query("DELETE FROM diff_right WHERE id >= 320")
+
+
+def verify_reordered_probes(connection, reference):
+    """Keep the indexed inner on both sides of the original column numbering."""
+    for peer in (connection, reference):
+        peer.query("CREATE INDEX diff_right_id ON diff_right(id)")
+    # Repeated keys interleaved with misses and NULLs, a duplicate posting
+    # list, then successive distinct hits. Sort retains rows across probes.
+    for predicate, index in (("r.id = l.k", "diff_right_id"), ("r.k = l.id", "diff_right_probe"),
+                             ("r.id = l.id", "diff_right_id")):
+        for source in ("diff_right r JOIN diff_left l", "diff_left l JOIN diff_right r"):
+            query = f"SELECT l.id,r.k,r.id FROM {source} ON {predicate} ORDER BY l.id,r.id"
+            plan = explain_text(connection, "EXPLAIN " + query)
+            assert "Nested Loop Inner Join" in plan and f"Index Scan using {index}" in plan, plan
+            assert connection.query(query) == reference.query(query), query
+    # Start with the last input. The first index depends on that high
+    # slot and the second must wait for the middle relation's key.
+    chain = ("SELECT r.id,l.id,s.k FROM diff_right r JOIN diff_right s ON r.id=s.id "
+             "JOIN diff_left l ON s.id=l.id ORDER BY l.id")
+    plan = explain_text(connection, "EXPLAIN " + chain)
+    assert plan.count("Index Scan using diff_right_id") == 2, plan
+    assert connection.query(chain) == reference.query(chain)
+    # Park without a sort between the join and the portal, both inside a
+    # duplicate posting list and between hits separated by misses and NULLs.
+    for predicate in ("r.k = l.id", "r.id = l.k"):
+        query = f"SELECT r.id FROM diff_right r JOIN diff_left l ON {predicate}"
+        plan = explain_text(connection, "EXPLAIN " + query)
+        assert "Nested Loop Inner Join" in plan and "Index Scan using diff_right" in plan, plan
+        bind_join_portal(connection, query.encode())
+        rows = []
+        assert pull_join_portal(connection, rows) == b"s"
+        while pull_join_portal(connection, rows) == b"s":
+            pass
+        connection.send(b"C", b"Shash_stmt\0")
+        connection.send(b"S", b"")
+        assert connection.receive()[0] == b"3"
+        assert connection.receive()[0] == b"Z"
+        assert sorted(rows) == sorted(int(row[0]) for row in reference.query(query))
+    for peer in (connection, reference):
+        peer.query("DROP INDEX diff_right_id")
 
 
 def verify_composite_estimates(connection, reference):

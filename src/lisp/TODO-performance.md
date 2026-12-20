@@ -435,10 +435,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] [Count repeated integer matches in plain loops](BENCHMARKING-joins.md#counting-integer-matches-across-nested-loop-replays).
   At 64kB CPU fell from 4.713× to 0.298× and allocation from 205.5 MB
   to 2.36 MB. All 45 frozen P05.join control pairs passed 3× CPU and RSS.
-- [ ] Close the P05 parameterized loop gap. The five supplemental jobs
-  passed 33/39 CPU and 39/39 RSS pairs. The 256-probe controls took
-  3.619× and 4.248× C CPU. The frozen parameterized_index control
-  passed all three pairs at 1.855× median.
+- [x] [Reuse index scans for reordered joins](BENCHMARKING-joins.md#private-index-rescans-after-join-reordering).
+  The 256-probe controls fell from 3.619× and 4.248× to 2.147× and
+  2.615× C CPU. All 39 supplemental pairs and all 45 frozen P05.join
+  controls passed 3× CPU and 2× RSS growth.
 - [x] Reduce P06 ANALYZE CPU for a 300-row sample target. The
   [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
   met 3× on all eight default CPU medians and 24/24 RSS pairs.

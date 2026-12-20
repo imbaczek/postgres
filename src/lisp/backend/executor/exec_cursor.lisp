@@ -1724,24 +1724,39 @@ or nested subquery can affect a cached result."
         (when (eq (first a) :col)
           (values (immediate-outer-column b) scan))))))
 
-(defun join-memo-key-offset (join inner relations)
-  "Admit single-parameter table scans. Replay never reconstructs datum origins."
-  (unless (or *datum-origin-capture* (getf join :qual-prefix-width)
-              (getf join :reordered))
+(defun join-probe-binding (join inner relations)
+  "Return the optional memo slot, index kind, scan and runtime key.
+Reordered joins place outer values in original query slots. They can
+reuse a direct index scan without caching rows or assuming a dense
+outer prefix. Origins and prefixed environments need the general path."
+  (when (or *datum-origin-capture* (getf join :qual-prefix-width))
+    (return-from join-probe-binding nil))
+  (let ((reordered-p (getf join :reordered)))
     (multiple-value-bind (key scan)
         (case (first inner)
-          (:subquery-scan (lateral-equality-key inner))
+          (:subquery-scan (unless reordered-p (lateral-equality-key inner)))
           (:index-scan
-           (when (and (null (sixth inner)) (eq (first (physical-index-scan-parameter inner)) :col)
-                      (equality-column-references (fifth inner)))
-             (values (physical-index-scan-parameter inner) inner))))
-      (when (and key (<= 1 (second key) (getf join :left-width))
-                 (member (expr-type key) '(:int2 :int4 :int8 :uuid :varchar :text))
-                 (not (getf (physical-scan-relation scan relations) :row-source)))
-        (values (1- (second key))
-                (when (eq (first scan) :index-scan)
-                  (if (eq (first inner) :index-scan) :direct :lateral))
-                scan key)))))
+           (let ((parameter (physical-index-scan-parameter inner)))
+             (when (and (null (sixth inner)) (eq (first parameter) :col)
+                        (equality-column-references (fifth inner)))
+               (values parameter inner)))))
+      (when (and key (member (expr-type key) '(:int2 :int4 :int8 :uuid :varchar :text)))
+        (let ((relation (physical-scan-relation scan relations))
+              (slot (1- (second key))))
+          (when (or (minusp slot) (getf relation :row-source))
+            (return-from join-probe-binding nil))
+          (if reordered-p
+              ;; The planner restricts parameters to already joined relations.
+              ;; Their slots can follow this scan or leave gaps before it.
+              (multiple-value-bind (start end) (join-input-slot-bounds join)
+                (when (and (< slot (or (getf relation :environment-width) 0))
+                           (or (< slot start) (>= slot end)))
+                  (values nil :direct scan key)))
+              (when (< slot (getf join :left-width))
+                (values slot
+                        (when (eq (first scan) :index-scan)
+                          (if (eq (first inner) :index-scan) :direct :lateral))
+                        scan key))))))))
 
 (defun join-memo-scalar-p (value)
   (or (eq value +null+) (integerp value) (stringp value)
@@ -2839,7 +2854,7 @@ the values immediately and never needs the source environment for ordering."
          (values output t nil))))))
 
 (defun bind-join-index-key (table path key)
-  "Bind the column admitted by JOIN-MEMO-KEY-OFFSET, as ExecIndexBuildScanKeys
+  "Bind the column admitted by JOIN-PROBE-BINDING, as ExecIndexBuildScanKeys
 binds runtime expressions. Read the current row on the first pull of each probe.
 The reader owns one page or less of key scratch until its next call."
   (when (and (eq (first key) :col) (equal key (select-scan-path-parameter-expr path)))
@@ -2907,7 +2922,7 @@ visibility, parking and cleanup paths. Instrumented plans need every node."
                         (gethash node (query-plan-metadata *cte-active-plan*))))
          (prefix (when (getf join :qual-prefix-width) *from-item-prefix*)))
     (if (physical-join-rescans-inner-p (second node) (fourth node))
-        (multiple-value-bind (offset index-kind scan key) (join-memo-key-offset join (fourth node) relations)
+        (multiple-value-bind (offset index-kind scan key) (join-probe-binding join (fourth node) relations)
           (make-lateral-join-iterator
            join
            ;; The inner scan finishes before the next outer pull and the
