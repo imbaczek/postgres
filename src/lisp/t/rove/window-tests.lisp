@@ -39,6 +39,25 @@
                       (or (zerop divisor)
                           (= (truncate amount divisor) (funcall reader (vector amount divisor))))))))
 
+(cl-spec:defproperty moving-extrema-match-frame-replay
+    ((seed (range integer 0 65535)) (width (range integer 1 16)))
+  (:about make-moving-window-extremum)
+  (:trials (:normal 128))
+  (let ((rows (loop for i below 32
+                    collect (case (mod (+ seed (* i i) i) 11)
+                              (0 +int8-min+) (1 +int8-max+)
+                              (otherwise (ldb (byte 2 (mod i 15)) seed))))))
+    (loop for kind in '(:min :max)
+          for compare in (list #'min #'max)
+          for update = (make-moving-window-extremum kind (length rows))
+          always
+          (loop for value in rows for i from 0
+                for start = (max 0 (- (1+ i) width))
+                when (>= i width)
+                  do (funcall update (nth (- i width) rows) -1 (1- width))
+                always (= (reduce compare rows :start start :end (1+ i))
+                          (funcall update value 1 (min (1+ i) width)))))))
+
 (cl-spec:defproperty window-remainder-bucket-matches-enumeration
     ((low (range integer -200 200))
      (width (range integer 0 100))
@@ -62,6 +81,18 @@
   (flet ((lag-demand (k) (1+ (max 0 (- k)))))
     (rove:ok (= 5/4 (window-remainder-bucket-demand +int4-min+ +int4-max+ 2 t 20 #'lag-demand)))
     (rove:ok (= 1 (window-remainder-bucket-demand +int4-min+ +int4-min+ -1 t 20 #'lag-demand)))))
+
+(rove:deftest moving-extrema-respect-the-partition-budget
+    (unit-check-property 'moving-extrema-match-frame-replay)
+  (let ((*query-work-memory-bytes* 65536)
+        (aggregates '((:kind :min) (:kind :max) (:kind :sum))))
+    (rove:ng (moving-window-extrema-fit-p aggregates nil))
+    (rove:ok (moving-window-extrema-fit-p aggregates 4000))
+    (rove:ng (moving-window-extrema-fit-p aggregates 4096))
+    (let ((spool (make-compact-query-row-spool 65536)))
+      (rove:ok (moving-window-extrema-fit-p aggregates 4000 spool))
+      (setf (query-row-spool-memory-bytes spool) 2048)
+      (rove:ng (moving-window-extrema-fit-p aggregates 4000 spool)))))
 
 (rove:deftest moving-average-requires-replayable-integer-input
     (flet ((admitted (input &optional filter)
@@ -372,6 +403,8 @@
       (rove:ok (= 1000 (explain-window-startup-rows stage 1000 table)))
       (rove:ok (third (multiple-value-list (explain-window-cost stage 1000 0 15 table))))
       (setf (getf stage :functions) '((:kind :min :input (:col 1 :type :int4))))
+      (rove:ok (= 30 (nth-value 2 (explain-window-cost stage 1000 0 15 table))))
+      (setf (getf stage :functions) '((:kind :min :input (:col 1 :type :text))))
       (rove:ok (equal '(1000) (multiple-value-list (explain-window-cost stage 1000 0 15 table)))))
     (rove:ok (equal '(1000)
                     (multiple-value-list

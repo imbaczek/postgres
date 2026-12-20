@@ -686,6 +686,10 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [constant-divisor remainder offsets](BENCHMARKING-joins.md#window-offsets-with-a-constant-divisor)
   over integer histograms, including partition caps and IGNORE NULLS.
   The P06 controls passed 24/24 at 3× CPU and 2× RSS growth.
+- [x] Maintain [moving integer MIN/MAX](BENCHMARKING-joins.md#moving-integer-minima-and-maxima)
+  within the partition budget. All 15 fresh extrema pairs passed 2× CPU and RSS growth.
+- [ ] Investigate conditional SUM after moving extrema in the fresh window
+  sequence. GC affected all three batches at 3.485× median CPU versus C.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need correlated offsets,

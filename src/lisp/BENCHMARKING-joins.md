@@ -2,6 +2,48 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## Moving integer minima and maxima
+
+PostgreSQL's [eval_windowaggregates](../backend/executor/nodeWindowAgg.c)
+can restart a moving aggregate when no inverse transition exists.
+For deterministic int2, int4 and int8 MIN/MAX, pg-lisp keeps a monotone
+queue per aggregate. Each eligible value enters once. A better value
+discards strictly worse candidates, with ties retained in arrival order.
+The [executor](backend/executor/exec_cursor_window.lisp) reserves
+128 + 8 × partition rows per queue from work memory after accounting for
+owned replay storage. Lazy or oversized partitions retain frame replay.
+The planner bounds queue space using the full input row estimate.
+
+Supplemental measurements use 1,000 rows, RANGE from 100 preceding to
+current row and batches of three queries. Six alternating A/B blocks
+per query exchanged five definitions from `2148e0b4913` in the same
+server. Every result matched C. Across five extrema queries all 30
+pairs improved both CPU and allocation. Median paired changes were
+−90.22% CPU, −69.09% wall time and −20.61% allocation. The ten existing
+controls changed −1.19% CPU and 0.00% allocation across 60 pairs.
+
+| Three fresh server pairs per version | CPU ≤3× | CPU ≤2× | RSS growth ≤2× | Peak KiB Lisp / C | Growth KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|
+| Before | 42/45 | 11/45 | 45/45 | 161096 / 17864 | 784 / 3600 |
+| With queues | 42/45 | 38/45 | 45/45 | 161244 / 17860 | 968 / 3464 |
+| Separate 64 KiB controls with patch | 35/36 | 13/36 | 36/36 | 161760 / 20224 | 1488 / 5860 |
+
+Fresh extrema all passed 2×. Mixed MIN/MAX with SUM and COUNT went
+from 3.388× to 0.294× C. The three misses moved to conditional SUM,
+from 2.060× to 3.485× median with 2.17–2.26 ms GC in every batch.
+Its alternating median was 1.947× versus 1.885× before. Keep this
+cost in the fresh sequence open. The nullable 64 KiB control had one 3.043×
+sample and a 2.770× median. Eight separate 5,000-row checks traced
+fallback at 64 KiB, two queues at 4 MiB and 20 across ten partitions
+at either limit in both sort directions.
+
+Both fresh comparisons used precompiled caches. An earlier cold-build
+trial peaked at 336228 KiB with 145488 KiB growth, missing 3× RSS on
+all 15 queries on its first server. The archive retains that trial,
+scripts, raw observations and test logs under
+`../pg-ha-artifacts/pg-window-extrema.Z5Vu2J`. A concurrent pg-are
+vendor update landed between baseline and commit. Suite v1 is unchanged.
+
 ## Window offsets with a constant divisor
 
 For `LEAD` and `LAG` with integer offsets such as `v % 17`, histogram

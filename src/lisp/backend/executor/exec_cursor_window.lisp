@@ -113,7 +113,7 @@ also accepts any direct column or constant because it only tests for NULL."
          (if (member (first input) '(:col :const))
              (make-simple-routine-expression-evaluator input :row)
              (bind-integer-aggregate-expression input t)))
-        ((:sum :avg)
+        ((:sum :avg :min :max)
          (when (member (expr-type input) '(:int2 :int4 :int8))
            (bind-integer-aggregate-expression input t)))))))
 
@@ -137,34 +137,76 @@ Return NIL if an entering or leaving row would need general frame replay."
           (lambda (row) (if (funcall test row) (funcall read-value row) +null+)))
         read-value)))
 
-(defun adjust-integer-window-frame (reader rows input-readers accumulator-types counts totals direction)
-  "Add or remove rows according to each integer transition's arithmetic."
-  (declare (type simple-vector input-readers accumulator-types counts totals))
+(defun window-frame-head-moves-p (frame)
+  (if (eq (first frame) :range-offset)
+      (not (eq (third frame) :unbounded-preceding))
+      (eq (third frame) :current)))
+
+(defun moving-window-extrema-fit-p (functions size &optional spool)
+  "Reserve one signed 64-bit candidate per partition row per integer MIN/MAX.
+A lazy partition has no size bound yet. Count owned spool bytes against
+the same budget. A borrowed sort has its own storage."
+  (let ((queues (count-if (lambda (item) (member (getf item :kind) '(:min :max))) functions)))
+    (or (zerop queues)
+        (and size
+             (<= (* queues (+ 128 (* 8 size)))
+                 (if spool
+                     (- (query-row-spool-memory-limit spool) (query-row-spool-memory-bytes spool))
+                     (effective-query-work-memory-bytes)))))))
+
+(defun make-moving-window-extremum (kind size)
+  "Maintain a monotone queue of candidates in arrival order.
+Each partition row enters at most once, so the tail cannot exceed SIZE.
+Keep equal values separately so removing the older one preserves its peer.
+COUNT is the non-NULL frame count after this step, reset on disjoint frames."
+  (let ((queue (make-array size :element-type '(signed-byte 64)))
+        (minimum-p (eq kind :min))
+        (head 0) (end 0))
+    (lambda (value direction count)
+      (cond ((plusp direction)
+             (when (= count 1) (setf head 0 end 0))
+             (loop while (and (< head end)
+                              (let ((last (aref queue (1- end))))
+                                (if minimum-p (< value last) (> value last))))
+                   do (decf end))
+             (setf (aref queue end) value)
+             (incf end))
+            ((= value (aref queue head)) (incf head)))
+      (if (< head end) (aref queue head) +null+))))
+
+(defun adjust-integer-window-frame (reader rows input-readers transitions counts totals direction)
+  "Add or remove rows using a count, a sum type or an extremum queue."
+  (declare (type simple-vector input-readers transitions counts totals))
   (dotimes (index rows)
     (multiple-value-bind (item present) (sql-iterator-next reader)
       (unless present (error "Window frame exceeded its partition"))
-      (loop for read-value across input-readers for accumulator-type across accumulator-types for slot from 0
+      (loop for read-value across input-readers for transition across transitions for slot from 0
             for value = (funcall read-value (cdr item))
             unless (eq value +null+)
               do (incf (aref counts slot) direction)
-                 (when accumulator-type
+                 (when transition
                    (setf (aref totals slot)
-                         (adjust-window-integer-sum (aref totals slot) value accumulator-type direction)))))))
+                         (if (functionp transition)
+                             (funcall transition value direction (aref counts slot))
+                             (adjust-window-integer-sum (aref totals slot) value transition direction))))))))
 
 (defun make-invertible-window-range-aggregator (store aggregates input-readers)
-  "Maintain COUNT, integer SUM and integer AVG with one forward reader per boundary.
+  "Maintain counts, integer sums, averages and extrema with one forward reader per boundary.
 The caller consumes the borrowed result vector before advancing either reader."
   (multiple-value-bind (entering enter-position)
       (make-window-partition-reader store :bookmark-p t)
     (multiple-value-bind (leaving leave-position)
         (make-window-partition-reader store :bookmark-p t)
-      (let* ((accumulator-types (map 'simple-vector (lambda (item)
-                                                      ;; AVG returns numeric even with a checked int8 accumulator.
-                                                      (case (getf item :kind)
-                                                        (:sum (getf item :type))
-                                                        (:avg (if (eq (expr-type (getf item :input)) :int8)
-                                                                  :numeric :int8))))
-                                     aggregates))
+      (let* ((transitions (map 'simple-vector (lambda (item)
+                                                ;; AVG returns numeric even with a checked int8 accumulator.
+                                                (case (getf item :kind)
+                                                  ((:min :max)
+                                                   (make-moving-window-extremum
+                                                    (getf item :kind) (query-row-spool-count (query-replay-store-spool store))))
+                                                  (:sum (getf item :type))
+                                                  (:avg (if (eq (expr-type (getf item :input)) :int8)
+                                                            :numeric :int8))))
+                               aggregates))
              (averages (map 'simple-vector (lambda (item) (eq (getf item :kind) :avg)) aggregates))
              (counts (make-array (length aggregates) :initial-element 0))
              (totals (make-array (length aggregates) :initial-element 0))
@@ -180,15 +222,15 @@ The caller consumes the borrowed result vector before advancing either reader."
                    (funcall leave-position head-bookmark)
                    (setf next new-head))
                   ((> new-head head)
-                   (adjust-integer-window-frame leaving (- new-head head) input-readers accumulator-types counts totals -1)))
+                   (adjust-integer-window-frame leaving (- new-head head) input-readers transitions counts totals -1)))
             (setf head new-head)
             (when (> tail next)
-              (adjust-integer-window-frame entering (- tail next) input-readers accumulator-types counts totals 1)
+              (adjust-integer-window-frame entering (- tail next) input-readers transitions counts totals 1)
               (setf next tail))
             (loop for average-p across averages for slot from 0
-                  for count across counts for total across totals for accumulator-type across accumulator-types
+                  for count across counts for total across totals for transition across transitions
                   do (setf (aref results slot)
-                           (cond ((not accumulator-type) count)
+                           (cond ((not transition) count)
                                  ((zerop count) +null+)
                                  (average-p (sql-numeric-division total count))
                                  (t total))))
@@ -205,8 +247,10 @@ The caller consumes the borrowed result vector before advancing either reader."
         (lambda (head tail)
           (fill results (max 0 (- tail (car head))))))))
   (when moving-head-p
-    (let ((readers (map 'simple-vector #'bind-moving-aggregate-input aggregates)))
-      (when (every #'identity readers)
+    (let* ((spool (query-replay-store-spool store))
+           (size (and (query-replay-store-eof-p store) (query-row-spool-count spool)))
+           (readers (map 'simple-vector #'bind-moving-aggregate-input aggregates)))
+      (when (and (every #'identity readers) (moving-window-extrema-fit-p aggregates size spool))
         (return-from make-window-frame-aggregator
           (make-invertible-window-range-aggregator store aggregates readers)))))
   (multiple-value-bind (reader position)
@@ -665,8 +709,7 @@ depend on the previous partition and require fresh readers."
          (frame (getf stage :frame))
          (offset-p (and (or aggregates row-value-p) (eq (first frame) :range-offset)))
          (rows-p (eq (first frame) :rows))
-         (moving-head-p (if offset-p (not (eq (third frame) :unbounded-preceding))
-                            (eq (third frame) :current)))
+         (moving-head-p (window-frame-head-moves-p frame))
          (whole-tail-p (eq (second frame) :unbounded-following))
          (rank (when (some #'window-ranking-function-p frame-functions)
                  (make-window-transition)))

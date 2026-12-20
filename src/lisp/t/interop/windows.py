@@ -21,6 +21,14 @@ SETUP = (
 
 CASES = [
     "SELECT row_number() OVER (),rank() OVER (),dense_rank() OVER ()",
+    "SELECT id, min(v) OVER w, max(v) OVER w, sum(v) OVER w, count(*) OVER w "
+    "FROM win_input WINDOW w AS (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id",
+    "SELECT id, min(v*2) FILTER (WHERE g=1) OVER w, max(v::bigint) OVER w, avg(v) OVER w "
+    "FROM win_input WINDOW w AS (ORDER BY id DESC RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING) ORDER BY id",
+    "SELECT id, min(v) OVER w, max(v) OVER w FROM win_input "
+    "WINDOW w AS (PARTITION BY g ORDER BY id RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING) ORDER BY id",
+    "SELECT id, min(id) OVER w, max(id) OVER w FROM win_input "
+    "WINDOW w AS (ORDER BY v RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) ORDER BY id",
     "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, 2) OVER w FROM win_input WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY id",
     "SELECT id, first_value(v) OVER w, last_value(v) OVER w, nth_value(v, id % 3 + 1) OVER w FROM win_input WINDOW w AS (ORDER BY id ROWS CURRENT ROW) ORDER BY id",
     "SELECT id, first_value((id + 1) / 2) OVER w, last_value((id + 1) / 2) OVER w, nth_value((id + 1) / 2, 2) OVER w FROM win_input WINDOW w AS (ORDER BY (id + 1) / 2 RANGE BETWEEN CURRENT ROW AND CURRENT ROW) ORDER BY id",
@@ -654,7 +662,7 @@ def check_window_costs(peers):
     assert abs(reference[1] - native[1]) <= 0.02, (reference, native)
     assert abs((native[1] - native[0]) - (reference[1] - reference[0]) * 700 / 900) <= 0.02, (reference, native)
     for call in ("avg(v) FILTER (WHERE k > 1)", "avg(v + k) FILTER (WHERE k > 1)",
-                 "sum(v * 2)", "count(v - k)"):
+                  "sum(v * 2)", "count(v - k)", "min(v)", "max(k + v) FILTER (WHERE k > 1)"):
         moving = call + " OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"
         reference, native = [costs(peer, moving) for peer in peers]
         assert abs(reference[1] - native[1]) <= 0.02, (moving, reference, native)

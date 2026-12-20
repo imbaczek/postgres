@@ -519,9 +519,15 @@ NIL for unpriced expressions or a moving frame requiring aggregate replay."
 Keep the internal sort blocking."
   (let* ((functions (getf stage :functions))
          (frame (getf stage :frame))
-         (moving-offset-p (and (eq (first frame) :range-offset)
-                               (not (eq (third frame) :unbounded-preceding)))))
+         (moving-head-p (window-frame-head-moves-p frame))
+         (moving-offset-p (and moving-head-p (eq (first frame) :range-offset))))
     (unless (and rows startup total (plusp rows))
+      (return-from explain-window-cost rows))
+    ;; Use the full input as a conservative size estimate. A row lookup
+    ;; can leave the partition lazy, without a known queue bound.
+    (when (and moving-head-p
+               (not (moving-window-extrema-fit-p functions
+                                                 (unless (some #'window-row-value-function-p functions) rows))))
       (return-from explain-window-cost rows))
     (when (getf stage :sort-required)
       (unless table (return-from explain-window-cost rows))
