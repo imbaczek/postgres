@@ -3581,6 +3581,51 @@ scripts, logs and patch. These diagnostics are outside Suite v1.
 
 ## Shared page cache
 
+### Page ownership in P05 scans and joins
+
+Run `python3 -B src/lisp/t/scan-page-copies.py` with the test server
+environment. This standalone diagnostic uses the existing P05 SQL and
+checks the results on disposable single-client servers at 64 kB work_mem.
+Each query runs warm after CHECKPOINT and again inside a transaction
+after `UPDATE ... SET k = k WHERE k = 1`. The update leaves the answers
+unchanged and ensures dirty pages are present. Loading alone left the
+int4 scan entirely clean.
+
+| Case at `c8c099787e5` | Acquisitions per query | Clean after checkpoint | Clean after update | Dirty after update |
+| --- | ---: | ---: | ---: | ---: |
+| int4_scan | 433 | 433 | 431 | 2 |
+| mixed_scan | 217 | 217 | 215 | 2 |
+| wide_left | 1,028 | 1,028 | 1,024 | 4 |
+
+Across both stages all 3,356 normal pins returned the original page
+vector and registered the borrow. A zero-page borrow limit forced
+3,356 copies over the same queries. Neither mode retained pins after
+the statement or issued direct buffer reads, spilled dirty-page
+reads or physical page reads.
+The wide join made another 170 clean metapage lookups per query for
+the TOAST index. These decode scalar fields under the cache lock.
+The counters cover page ownership at the buffer boundary, excluding
+tuple decoding and result materialization.
+
+The [frozen run](performance-v1-current.csv) timed the uninstrumented
+workloads separately. Each cell gives Lisp / C. CPU per query and
+growth above each server's ready RSS are medians over three samples.
+The last column reports the highest absolute RSS.
+
+| Case | CPU ms/query | Growth KiB | Peak KiB |
+| --- | ---: | ---: | ---: |
+| int4_scan | 4.611 / 2.296 | 6,756 / 13,740 | 165,592 / 28,252 |
+| mixed_scan | 2.274 / 1.367 | 2,464 / 11,656 | 161,296 / 26,360 |
+| wide_left | 2.938 / 5.097 | 3,452 / 9,476 | 164,900 / 23,984 |
+
+The separate P05 allocation diagnostic measured median Lisp allocation
+of 37,440, 41,109 and 3,646,176 bytes/query respectively, with zero
+recorded GC time. The historical wide join allocated 22.63 MB/query.
+The ownership check rules out a full-page copy per pin on these warm
+queries. It does not isolate the cause of the historical improvement.
+
+### Buffer access microbenchmarks
+
 Compare resident dirty hits, spilled dirty reads, warm clean hits, and large
 streaming scans separately. Measure copies, physical reads, allocation,
 retained page versions, WAL-lock wait and writer latency.

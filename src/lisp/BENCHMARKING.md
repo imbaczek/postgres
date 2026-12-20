@@ -69,9 +69,69 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after packed scans and bounded sorts
+
+The [current phase table](performance-v1-current.csv) covers engine
+`c8c099787e5` on CPU 6 with the frozen harness from `9e7930012ba`.
+All 167 CPU medians met 3×. Seven phases missed on one observation
+each. Compared with the [post-build run](performance-v1-postbuild.csv),
+2× CPU coverage rose from 133 to 138 medians and from 1,120 to
+1,142 individual pairs. The number of phases passing every sample
+at 2× fell from 120 to 115.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3× | 160/167 | 1,278/1,285 | 167/167 | 1,285/1,285 | 160/167 | 1,278/1,285 |
+| 2× | 115/167 | 1,142/1,285 | 167/167 | 1,285/1,285 | 115/167 | 1,142/1,285 |
+
+| Phase missing 3× | CPU median | Worst pair | Lisp / C CPU on that pair (ms) |
+| --- | ---: | ---: | ---: |
+| P08 int8 pipeline32 hit | 2.499× | 3.181× | 50.045 / 15.735 |
+| P08 uuid prepared miss | 2.285× | 3.740× | 247.566 / 66.194 |
+| P08 varchar(127) prepared miss | 2.555× | 3.009× | 187.452 / 62.300 |
+| P11 primary int4 direct | 1.290× | 10.420× | 3.205 / 0.308 |
+| P11 primary varchar127 direct | 1.720× | 3.312× | 1.997 / 0.603 |
+| P11 ordered int4 bounded | 1.348× | 3.515× | 5.010 / 1.425 |
+| P11 shuffled int4 bounded | 1.141× | 4.938× | 3.837 / 0.777 |
+
+On the largest ratio, the Lisp batch rose from its 0.417 ms median
+to 3.205 ms while C stayed close to its 0.318 ms median. The timed
+records do not identify a cause for the extra CPU. Keep all seven
+observations in the score.
+
+P08 fell from 65 to 52 CPU pairs at 2×. The ten named prepared
+hit/miss phases dropped from 16 to 1 such pair. Across those phases
+the median change in server CPU was +10.3% in Lisp and −9.5% in C.
+Simple reads kept all 30 pairs and pipeline32 rose from 1 to 7.
+The eight other point phases lost five pairs. Prepared reads warrant
+a controlled A/B before attributing this change to an engine revision.
+P09 passed all nine rewrite pairs at 2×, up from five. P11 gained
+22 pairs at 2×, including a drop in shuffled int4 bounded median
+CPU from 2.010× to 1.141×.
+
+The largest RSS growth ratio was 1.321× on a text127 point miss.
+Absolute peaks reached 228,632 KiB in Lisp and 111,860 KiB in C
+on interval spill. P01 heap insert allocation fell from 5.01 to
+4.29 MB and indexed insert from 7.75 to 7.07 MB. The separate
+[page ownership audit](BENCHMARKING-diagnostics.md#page-ownership-in-p05-scans-and-joins)
+used disposable servers outside the timed suite.
+
+All 161 jobs completed in 999 seconds of job time, including
+29/29 diagnostics. All 45 P03 range cases and three writer probes
+passed independent checks. All 45 Lisp join plans, 118 P06 reference
+records and nine P06 execution node sequences matched the prior run.
+The C mixed scan retained its shape with a row estimate of 20,015
+instead of 19,991. Portal snapshots, physical replay, spill crash
+recovery, shutdown and streaming shutdown passed.
+
+The archive at `../pg-ha-artifacts/pg-integrated-suite.zPzj1P`
+contains raw samples, logs and the independent CPU and RSS audit.
+The manifest and harness matched the prior run byte for byte.
+Regeneration reproduced the JSON report and phase CSV exactly.
+
 ## Suite v1 after bottom-up index builds
 
-The [current phase table](performance-v1-current.csv) covers `9e7930012ba`.
+The [post-build phase table](performance-v1-postbuild.csv) covers `9e7930012ba`.
 On CPU 6 all 167 phases and all 1,285 observations met both 3×
 targets. The first qualification passed 112 CPU phases. The
 [preceding qualification](performance-v1-prebuild.csv) passed 160.

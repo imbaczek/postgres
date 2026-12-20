@@ -41,12 +41,12 @@ and varchar(127) pipeline hits exceeded 3× on median. Both passed 6/6
 in the [paired comparison](BENCHMARKING.md#p08-pipeline-comparison-across-revisions).
 Text lost five pairs in one round. The cause remains open.
 
-The [post-build qualification](BENCHMARKING.md#suite-v1-after-bottom-up-index-builds)
-at `9e7930012ba` passed 167/167 phases and all 1,285 observations
-at 3× CPU and RSS growth, plus 29/29 diagnostics. At 2×, CPU
-passed 120 phases and 1,120 observations and RSS growth passed
-all comparisons. Keep the supplemental comparisons separate,
-including the P03 bounded probe that still missed on median.
+The [integrated qualification](BENCHMARKING.md#suite-v1-after-packed-scans-and-bounded-sorts)
+at `c8c099787e5` passed 167/167 CPU medians and 160/167 complete
+phases at 3×. Seven of 1,285 observations missed across P08 and P11.
+All RSS growth observations passed at 2×. The
+[post-build run](BENCHMARKING.md#suite-v1-after-bottom-up-index-builds)
+had passed every observation at 3×. Keep supplemental comparisons separate.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
@@ -638,7 +638,7 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [index and wire](performance-v1-admission.csv),
   [December 19](performance-v1-dec19.csv) and
   [pre-build](performance-v1-prebuild.csv) qualifications. All 15
-  also passed in the [current](performance-v1-current.csv) run.
+  also passed in the [post-build](performance-v1-postbuild.csv) run.
   Preserve crash safety, replay and shutdown behavior. Keep explicit commit,
   rollback and constraints as independent checks.
 - [x] [Reject integer keys before full row decoding](BENCHMARKING-storage.md#p11-integer-keys-in-bounded-sorts)
@@ -1071,10 +1071,11 @@ reproduce and compare results.
    within both limits in [24 fresh pairs](BENCHMARKING-storage.md#rewrite-results-after-wal-publication-changes).
    Worst CPU was 2.93× and worst RSS growth was 2.97×. Keep plan, replay
    and rollback checks in the regression sweep.
-4. [ ] Measure page copies in real scans and the `wide_left` join alongside
-   the shared page cache work above. The historical join allocated 22.63 MB per
-   query and peaked at 553 MiB. Obtain a matching C baseline before drawing
-   conclusions. Preserve replay and shutdown safety while changing ownership.
+4. [x] Measure [page copies in scans and the wide join](BENCHMARKING-diagnostics.md#page-ownership-in-p05-scans-and-joins).
+   All 3,356 normal acquisitions borrowed pages. The zero-budget control
+   copied all 3,356. Neither mode retained pins. The matched `wide_left`
+   comparison measured 2.94 ms per query in Lisp and 5.10 ms in C.
+   Replay, crash recovery and shutdown checks passed.
    [Compact replay](BENCHMARKING-joins.md#nested-loop-replay-and-spill-formats)
    cut cross join CPU from 330.61 to 83.77 ms for five queries, still
    11.12× C. All 120 original join pairs met the RSS growth target.
