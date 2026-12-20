@@ -243,6 +243,49 @@ queries at both memory settings. Another 56 partitioned comparisons
 matched C. Archive `pg-window-input.EdlPku` contains the supplemental
 scripts and measurements. Suite v1 is unchanged.
 
+## P06 startup for dynamic and noninteger RANGE bounds
+
+The [window estimator](backend/executor/exec_plan_cost.lisp) used to
+omit both costs for a lazy RANGE lookup unless the key and constant
+offsets were integers. Retain the [integer calculation](#p06-startup-for-integer-range-lookups)
+and follow [get_windowclause_startup_tuples](../backend/optimizer/path/costsize.c)
+for other FOLLOWING ends. Estimate one third of the partition plus
+the current peer group and one boundary row, capped at the partition
+size. Assume an unknown PRECEDING offset is positive. For a FOLLOWING
+start, use the same one-third distance to estimate where the native
+reader begins searching. These are estimates for unknown distances.
+EXPLAIN never evaluates the bound to obtain its value.
+
+Compare `3cf1c3d2fa2` and the candidate on CPU 10. Four dynamic integer
+queries and eight float8, numeric, date and timestamp cases gained
+costs. All 12 total costs and ten startup costs matched C within 0.02.
+With a dynamic start and unbounded end, NTH_VALUE at position five
+cost 70.73 versus C's 82.31 because it can stop before partition end.
+LEAD by 500 cost 73.58 versus 70.67 because it needs more rows than
+the estimated frame. All 12 integer controls retained their costs.
+All 24 queries returned the same 1,000 rows as C. A separate volatile
+bound test checked that only execution advanced its sequence.
+
+Alternate the two estimator versions on one server for eight pairs
+of 16 statements per query and mode. Both EXPLAIN and execution use
+LIMIT 1. The controls include four more queries without RANGE offsets.
+Changes below are paired medians.
+
+| Queries | Mode | Pairs | CPU | Elapsed | Allocation |
+|---|---|---:|---:|---:|---:|
+| 12 newly priced | EXPLAIN JSON | 96 | +1.70% | −0.73% | +0.25% |
+| 12 newly priced | LIMIT 1 | 96 | −0.53% | −2.77% | +0.005% |
+| 16 controls | EXPLAIN JSON | 128 | −1.01% | +0.61% | −0.05% |
+| 16 controls | LIMIT 1 | 128 | +1.04% | +0.14% | −0.02% |
+
+On CPU 6 both builds passed all 24 P06 CPU pairs at 3× and all 24
+RSS growth pairs at 2×. CPU pairs at 2× rose from 22 to 23. Range
+planning median allocation changed from 12.64 to 12.67 MB and join
+planning stayed at 17.50 MB. Candidate peak and maximum growth were
+166,092 and 5,760 KiB for Lisp and 28,496 and 13,768 KiB for C.
+Other jobs ran on separate cores. The supplemental archive is
+`../pg-ha-artifacts/pg-range-following.LK7ANs`. Suite v1 is unchanged.
+
 ## P06 startup for integer RANGE lookups
 
 The [estimator](backend/executor/exec_plan_cost.lisp) can now price

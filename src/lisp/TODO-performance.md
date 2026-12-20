@@ -738,10 +738,14 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [x] Estimate [integer RANGE offsets with row lookups](BENCHMARKING-joins.md#p06-startup-for-integer-range-lookups)
   for constant bounds. All 12 total costs matched C and all 24 P06
   reference pairs passed 3× CPU and 2× RSS growth.
+- [x] Price [dynamic and noninteger RANGE bounds](BENCHMARKING-joins.md#p06-startup-for-dynamic-and-noninteger-range-bounds)
+  for lazy window lookups with estimable peer sizes. All 12 previously
+  missing total costs matched C. All 24 P06 pairs passed 3× CPU and
+  2× RSS growth. Unknown distances use C's default selectivity.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need correlated offsets,
-  joint NULL densities, noninteger and dynamic RANGE offsets, remaining casts, subplans,
+  joint NULL densities, computed ordering keys, remaining casts, subplans,
   non-invertible moving frame replay and spill I/O.
 - [x] Bring Suite v1 P08 indexed scalar probes within 3× C CPU and
   ready-relative RSS growth. All 114 point pairs passed at `0c67efd907a`.

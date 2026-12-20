@@ -561,12 +561,17 @@ def check_window_costs(peers):
         peer.query("CREATE FUNCTION win_add(integer) RETURNS integer LANGUAGE SQL "
                    "VOLATILE COST 7 AS 'SELECT $1 + 1 OFFSET 0'")
 
-    def window_node(peer, expression, table="win_cost", rows=1000):
-        sql = f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT {expression} FROM {table}"
-        node = json.loads(peer.query(sql)[0][0])[0]["Plan"]
+    def window_plan(peer, sql, analyze=True):
+        prefix = "EXPLAIN (ANALYZE, FORMAT JSON) " if analyze else "EXPLAIN (FORMAT JSON) "
+        node = json.loads(peer.query(prefix + sql)[0][0])[0]["Plan"]
         while node["Node Type"] == "Project":
             node = node["Plans"][0]
-        assert node["Node Type"] == "WindowAgg" and node["Plan Rows"] == node["Actual Rows"] == rows, node
+        assert node["Node Type"] == "WindowAgg", node
+        return node
+
+    def window_node(peer, expression, table="win_cost", rows=1000):
+        node = window_plan(peer, f"SELECT {expression} FROM {table}")
+        assert node["Plan Rows"] == node["Actual Rows"] == rows, node
         return node
 
     def costs(peer, expression, table="win_cost", rows=1000):
@@ -715,6 +720,31 @@ def check_window_costs(peers):
         assert abs(reference[1] - native[1]) <= 0.02, (expression, reference, native)
         assert abs(native[0] - reference[0] - (native_rows - reference_rows) * 0.0175) <= 0.02, (
             expression, reference, native)
+    # Dynamic and noninteger FOLLOWING bounds use C's default inequality
+    # selectivity. Compare estimates separately from actual result rows.
+    for peer in peers:
+        peer.query("CREATE TABLE win_extra(v int, f double precision, n numeric, d date, ts timestamp)")
+        peer.query("INSERT INTO win_extra SELECT i, i::float8, i::numeric, date '2020-01-01'+i, "
+                   "timestamp '2020-01-01'+i*interval '1 day' FROM generate_series(1,1000) g(i)")
+        peer.query("ANALYZE win_extra")
+    for key, offset in (("v", "win_add(2)"), ("f", "2.5"), ("n", "3.5"),
+                        ("d", "interval '2 days'"), ("ts", "interval '4 days'")):
+        for value, bounds in (("first_value", f"{offset} PRECEDING AND CURRENT ROW"),
+                              ("last_value", f"CURRENT ROW AND {offset} FOLLOWING")):
+            expression = f"{value}(v) OVER (ORDER BY {key} RANGE BETWEEN {bounds})"
+            reference, native = [costs(peer, expression, "win_extra") for peer in peers]
+            assert all(abs(a - b) <= 0.02 for a, b in zip(reference, native)), (expression, reference, native)
+            sql = f"SELECT {expression} FROM win_extra"
+            assert peers[0].query(sql) == peers[1].query(sql), sql
+    # EXPLAIN must price a volatile bound without advancing its sequence.
+    sql = ("SELECT last_value(v) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND "
+           "nextval('win_offset') FOLLOWING) FROM win_cost")
+    for peer in peers:
+        peer.query("CREATE SEQUENCE win_offset START 2")
+        node = window_plan(peer, sql, analyze=False)
+        assert 0 < node["Startup Cost"] < node["Total Cost"], node
+        assert peer.query(sql) == [[str(min(i + 2, 1000))] for i in range(1, 1001)]
+        assert peer.query("SELECT currval('win_offset')") == [["2"]]
     for call in ("avg(v) FILTER (WHERE k > 1)", "avg(v + k) FILTER (WHERE k > 1)",
                   "sum(v * 2)", "count(v - k)", "min(v)", "max(k + v) FILTER (WHERE k > 1)"):
         moving = call + " OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND CURRENT ROW)"

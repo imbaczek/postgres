@@ -398,22 +398,31 @@ An empty sample of non-NULLs predicts exhaustion, capped by the caller."
                    (t (search-rows n))))))))))
 
 (defun window-range-lookup-startup-rows (functions table rows frame order partition)
-  "Estimate the first pull of a lazy integer RANGE partition.
-For the end bound use get_windowclause_startup_tuples' assumption
-of one peer group per integer step. The native seeker reads through
-the first row beyond the frame.
+  "Estimate the first pull of a lazy RANGE partition.
+Follow get_windowclause_startup_tuples for integer steps and use
+DEFAULT_INEQ_SEL for unknown FOLLOWING distances. Apply the same
+estimate to a following start because the native seeker must reach it.
+The end seeker reads through the first row beyond the frame.
 A following start also advances FIRST_VALUE and NTH_VALUE, while
 LEAD and LAG always count from the current row. Never run offset SQL."
   (let* ((size (explain-window-group-size table partition rows))
-         (peers (and size (member (expr-type (caar order)) '(:int2 :int4 :int8))
+         (peers (and size order
                      (explain-window-group-size table (append partition (mapcar #'car order)) rows))))
     (unless peers (return-from window-range-lookup-startup-rows nil))
     (flet ((distance (bound)
              (if (atom bound) 0
-                 (let ((arg (second bound)))
-                   (unless (and (eq (first arg) :const) (typep (second arg) '(integer 0 *)))
-                     (return-from window-range-lookup-startup-rows nil))
-                   (if (eq (first bound) :preceding) (- (second arg)) (second arg))))))
+                 (let* ((arg (second bound))
+                        (preceding (eq (first bound) :preceding))
+                        (literal (eq (first arg) :const)))
+                   (cond ((and literal (eq (second arg) +null+))
+                          (return-from window-range-lookup-startup-rows nil))
+                         ((and literal (member (expr-type arg) '(:int2 :int4 :int8)))
+                          (unless (typep (second arg) '(integer 0 *))
+                            (return-from window-range-lookup-startup-rows nil))
+                          (if preceding (- (second arg)) (second arg)))
+                         ;; Assume an unknown preceding end is positive, as in C.
+                         (preceding -1)
+                         (t (/ size peers 3)))))))
       (let* ((skip (* peers (max 0 (distance (third frame)))))
              ;; Without an aggregate or LAST_VALUE the unbounded end
              ;; needs no reader. The caller handles partition-wide demand.
