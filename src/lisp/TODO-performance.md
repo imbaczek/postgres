@@ -1480,12 +1480,18 @@ reproduce and compare results.
     2× medians from 19 to 25.
     [Reusing repeated index probes](BENCHMARKING-probes.md#reusing-repeated-index-probes)
     closed smallint cycles (468 to 150 lookups) and raised passing
-    medians from 67 to 69/72. Focus on the two persistent varchar gaps.
+    medians from 67 to 69/72. Two varchar gaps persisted.
     Distinct keys (3.57×) made 864 lookups for 864 probes and churn
-    (3.24×) still made 718 for 900. Investigate the shared cost of
-    descending the index and fetching heap rows. Keep accented varchar
-    (3.25×) in the comparison. It missed in the matrix despite winning
+    (3.24×) still made 718 for 900. Accented varchar (3.25×) also
+    missed in the matrix despite winning
     all twelve separate alternating comparisons.
+    [Reusing buffer pins during multilevel index rescans](BENCHMARKING-probes.md#reusing-buffer-pins-during-multilevel-index-rescans)
+    closed the remaining supplemental join medians. Distinct varchar
+    reached 2.63× and churn 2.57× C CPU. The paired run passed 72/72
+    CPU medians and 423/432 CPU pairs at 3×. All 432 RSS growth pairs
+    passed 2×.
+    Keep the ordered walk, scattered probes and lease cleanup checks
+    as controls. The 3× CPU target still has nine individual misses.
 5. [ ] Extend P02 and P06 estimates as listed above. P11 ordered top-N
    now reuses evicted payloads and bounds memory for constrained varchar.
    Profile nested varchar counts, including filter evaluation and view

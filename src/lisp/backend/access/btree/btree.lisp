@@ -57,8 +57,9 @@
   "A thread-owned read lease with :NEW, :HELD and :RELEASED states.
 
 A writer-reentrant lease does not add a reader count.  A held or released
-lease cannot be acquired again."
-  lock-state thread (status :new) writer-reentrant-p rescan)
+lease cannot be acquired again. PINS holds validated rescan buffers
+only for the lifetime of a shared read lease."
+  lock-state thread (status :new) writer-reentrant-p rescan pins)
 
 (defun btree-read-lease-active-p (lease)
   (eq (btree-read-lease-status lease) :held))
@@ -117,6 +118,10 @@ finish removing the reader credit and waking waiters before reporting it."
   (sb-sys:without-interrupts
     (unless (eq (btree-read-lease-thread lease) sb-thread:*current-thread*)
       (error "B-tree read lease belongs to another thread"))
+    (let ((pins (btree-read-lease-pins lease)))
+      (when pins
+        (loop for handle across pins when handle do (buf-release-page handle))
+        (setf (btree-read-lease-pins lease) nil)))
     (setf (btree-read-lease-rescan lease) nil)
     (unless (btree-read-lease-active-p lease)
       (setf (btree-read-lease-status lease) :released)
@@ -1191,14 +1196,14 @@ compare a key, including holes, segmented keys and invalid extents."
             (values 1 count nil))))))
 
 (defstruct btree-rescan
-  "Private images of the root and a repeatedly visited leaf for repeated equality probes.
-A read lease excludes index changes. Copies avoid pinning shared pages across
-iterator pauses and leave duplicate traversal state local to each cursor."
-  root level plain-branch-count leaf block candidate
+  "Private root image and leaf prediction for equality probes. LEAF may
+be pinned by the lease. Only SCRATCH can receive copies. Duplicate
+traversal state remains local to each cursor."
+  root level plain-branch-count leaf scratch block candidate
   (last-slot 0 :type fixnum) (step 1 :type fixnum))
 
 (defun btree-hinted-leaf-bound (page count logical cache)
-  "Try the previous slot displacement on a private leaf. As in _bt_binsrch,
+  "Try the previous slot displacement on a stable leaf image. As in _bt_binsrch,
 the result must be the first equal slot. Verify the predecessor even when
 the prediction hits, since duplicates can occupy several posting lists."
   (let* ((last (btree-rescan-last-slot cache))
@@ -1431,25 +1436,78 @@ Slot one contributes only its downlink because its key may be stale."
                         :level (1- level) :entries children)
                        (btree-equal-cursor-stack cursor))))))))
 
+(defconstant +btree-rescan-leaf-pins+ 32)
+
+(defstruct (btree-rescan-pin (:include buf-page-handle))
+  block plain-count)
+
+(defconstant +btree-rescan-branch-pins+ 4)
+
+(defun btree-note-rescan-leaf (cache block page pinned-p)
+  "Predict slots after consecutive misses on one leaf. A lease pin is
+already stable. For short reads copy into private scratch before release."
+  (when (eql block (shiftf (btree-rescan-candidate cache) block))
+    (with-slots (leaf scratch (cached-block block)) cache
+      ;; Invalidate before changing scratch, including across cancellation.
+      (setf cached-block nil
+            (btree-rescan-last-slot cache) 0
+            (btree-rescan-step cache) 1
+            leaf (if pinned-p page
+                     (setf scratch (if scratch (replace scratch page) (copy-seq page))))
+            cached-block block))))
+
+(defun btree-visit-rescan-page (cursor lease level block)
+  "Return true after visiting a page under a read lease. A branch
+below the root and its leaves compete for a single-page buffer reader.
+Keep branches separate so leaves never displace their parents. Conflicts
+use ordinary short reads instead of repeatedly certifying new branches.
+The lease owns every handle before acquisition, including on cancellation."
+  (let* ((node (btree-equal-cursor-relfilenode cursor))
+         (pins (or (btree-read-lease-pins lease)
+                   (setf (btree-read-lease-pins lease)
+                         (make-array (+ +btree-rescan-leaf-pins+ +btree-rescan-branch-pins+)
+                                     :initial-element nil))))
+         (slot (if (zerop level)
+                   (mod block +btree-rescan-leaf-pins+)
+                   (+ +btree-rescan-leaf-pins+ (mod block +btree-rescan-branch-pins+))))
+         (pin (svref pins slot)))
+    (flet ((visit (page)
+             (when (zerop level)
+               (btree-note-rescan-leaf (btree-read-lease-rescan lease) block page (btree-rescan-pin-block pin)))
+             (btree-equal-cursor-visit cursor level page (btree-rescan-pin-plain-count pin))
+             t))
+      (cond
+        ((null pin)
+         ;; One admission attempt per slot. A NIL block after the attempt
+         ;; keeps pressure or spill reads on the short-read path.
+         (setf pin (make-btree-rescan-pin) (svref pins slot) pin)
+         (unwind-protect
+              (let ((page (buf-acquire-read-page pin node block)))
+                (unless page (ereport "XX000" "index page ~a is missing" block))
+                (when (buf-borrow-retainable-p pin)
+                  (setf (btree-rescan-pin-plain-count pin) (and (plusp level) (btree-plain-branch-count page))
+                        (btree-rescan-pin-block pin) block))
+                (visit page))
+           (unless (btree-rescan-pin-block pin) (buf-release-page pin))))
+        ((eql block (btree-rescan-pin-block pin))
+         (visit (buf-page-handle-page pin)))))))
+
 (defun btree-equal-cursor-load-node (cursor level block)
-  "Copy a leaf when two successive leaf-cache misses target the same block.
-Scattered probes can read shared buffers without copying every page."
+  "Use the predicted leaf first, then lease pins on multilevel descents."
   (let* ((lease (btree-equal-cursor-lease cursor))
-         (cache (and lease (zerop level) (btree-read-lease-rescan lease)))
+         (rescan (and lease (btree-read-lease-rescan lease)))
+         (cache (and (zerop level) rescan))
          (node (btree-equal-cursor-relfilenode cursor)))
-    (if (and cache (eql block (btree-rescan-block cache)))
-        (btree-load-equal-leaf cursor (btree-rescan-leaf cache) cache)
-        (with-buf-read-page (page node block)
-          (unless page (ereport "XX000" "index page ~a is missing" block))
-          (when (and cache (eql block (shiftf (btree-rescan-candidate cache) block)))
-            (with-slots (leaf (cached-block block)) cache
-              ;; A failed copy must not leave the old block readable.
-              (setf cached-block nil
-                    (btree-rescan-last-slot cache) 0
-                    (btree-rescan-step cache) 1
-                    leaf (if leaf (replace leaf page) (copy-seq page))
-                    cached-block block)))
-          (btree-equal-cursor-visit cursor level page)))))
+    (cond
+      ((and cache (eql block (btree-rescan-block cache)))
+       (btree-load-equal-leaf cursor (btree-rescan-leaf cache) cache))
+      ((and rescan (> (btree-rescan-level rescan) 1)
+            (btree-visit-rescan-page cursor lease level block)))
+      (t
+       (with-buf-read-page (page node block)
+         (unless page (ereport "XX000" "index page ~a is missing" block))
+         (when cache (btree-note-rescan-leaf cache block page nil))
+         (btree-equal-cursor-visit cursor level page))))))
 
 (defun check-btree-rescan-lease (node lease)
   (unless (and (btree-read-lease-active-p lease)

@@ -494,6 +494,67 @@
               (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease))
                               '(30 . 1))))))))))
 
+(rove:deftest multilevel-equality-pins-follow-the-lease
+    (call-with-two-leaf-index
+     (lambda (node left right)
+       ;; Make the existing root an intermediate branch and add a leaf
+       ;; mapping to the same pin slot as the first leaf.
+       (let ((collision (+ 2 +btree-rescan-leaf-pins+))
+             (last-key (encode-index-key '(40) '(:int4)))
+             (meta (page-init))
+             (*smgr-clean-limit-pages* 8))
+         (set-btree-page-type meta +btree-page-meta+)
+         (page-set-u32 meta 24 +btree-meta-magic+)
+         (page-set-u16 meta 28 2)
+         (page-set-u32 meta 30 4)
+         (smgr-write node 4 (btree-page-build (list (cons (empty-key) 1)) t))
+         (smgr-write node collision (btree-page-build (list (list last-key 40 1)) nil))
+         (smgr-write node 1 (btree-page-build (list (cons (empty-key) 2)
+                                                    (cons right 3)
+                                                    (cons last-key collision)) t))
+         (smgr-write node 0 meta)
+         (dolist (*buf-borrow-limit-pages* '(0 2 8))
+           (let ((pending nil))
+             (catch 'stop-probing
+               (call-with-btree-relation-read-lease
+                node
+                (lambda (lease)
+                  (flet ((probe (key) (open-btree-equal-rescan node key lease)))
+                    (rove:ok (equal (btree-cursor-next-tid (probe left)) '(10 . 1)))
+                    (setf pending (probe left))
+                    (rove:ok (equal (btree-cursor-next-tid pending) '(10 . 1)))
+                    (dotimes (i 3)
+                      (rove:ok (equal (btree-cursor-next-tid (probe right)) '(20 . 1)))
+                      (rove:ok (equal (btree-cursor-next-tid (probe last-key)) '(40 . 1))))
+                    (when (= *buf-borrow-limit-pages* 8)
+                      ;; Warm prediction on a shared leaf before switching to a
+                      ;; conflicting unpinned one. Never overwrite the shared page.
+                      (dotimes (i 3)
+                        (rove:ok (equal (btree-cursor-next-tid (probe left)) '(10 . 1))))
+                      (rove:ok (eq (btree-rescan-leaf (btree-read-lease-rescan lease))
+                                   (buf-page-handle-page (svref (btree-read-lease-pins lease) 2))))
+                      ;; A repeated miss beyond the last separator can still
+                      ;; use the private leaf predictor on a conflicting slot.
+                      (dotimes (i 2)
+                        (rove:ok (null (btree-cursor-next-tid (probe (encode-index-key '(41) '(:int4)))))))
+                      (rove:ok (eql collision (btree-rescan-block (btree-read-lease-rescan lease))))
+                      (rove:ok (equal (btree-cursor-next-tid (probe left)) '(10 . 1)))
+                      (rove:ok (eql 2 (btree-rescan-pin-block (svref (btree-read-lease-pins lease) 2)))))
+                    (rove:ok (= (min 3 (floor *buf-borrow-limit-pages* 2))
+                                (hash-table-count *buf-borrowed-pages*)))
+                    (rove:ok (equal (btree-cursor-next-tid pending) '(10 . 2)))
+                    (throw 'stop-probing nil)))))
+             (rove:ok (zerop (hash-table-count *buf-borrowed-pages*)))
+             (rove:ok (rove:signals (btree-cursor-next-tid pending) 'simple-error))))
+         (with-btree-relation-lock (node)
+           (smgr-write node 2 (btree-page-build (list (list left 30 1)) nil)))
+         (call-with-btree-relation-read-lease
+          node
+          (lambda (lease)
+            (dotimes (i 3)
+              (rove:ok (equal (btree-cursor-next-tid (open-btree-equal-rescan node left lease))
+                              '(30 . 1))))))))))
+
 (rove:deftest equality-root-borrow-respects-newer-pages
     (call-with-wal-scan-test-files
      nil 0

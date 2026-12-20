@@ -1618,6 +1618,101 @@ checks passed. Scripts, timings, profiles and checksums are in
 `../pg-ha-artifacts/pg-leafcompare.ymoD4N` relative to the repository
 root. Use the `ei1` runs for the candidate.
 
+### Reusing buffer pins during multilevel index rescans
+
+On the two persistent varchar misses, loading B-tree nodes accounted
+for 35–39% of CPU samples including callees. PostgreSQL's
+[_bt_search](../backend/access/nbtree/nbtsearch.c) descends one level
+at a time. Here the index read lease excludes writers throughout
+repeated equality searches. It can protect validated branch and leaf
+images while each cursor keeps its own downlinks and duplicate TIDs.
+
+The trial on `9ab8d40e680` replaced one parent pin and up to 32 leaf
+pins on conflicts. Scattered varchar lost all eight pairs (+8.75% CPU).
+The final version gives each shared lease four branch slots and 32
+leaf slots on trees with an intermediate level. Each slot attempts
+admission once. A branch collision uses a short read to avoid repeatedly
+validating new parent pages. Leaf prediction reads directly from a
+retained pin or copies a short read to private scratch. Admission
+requires a shared pin with at most half the global borrow allowance
+in use. The directory never retains a spill read or private copy.
+Release drops pins before the reader lock.
+Shallower indexes keep the existing private leaf prediction.
+
+Alternate eight batches of 64 checked queries per case. Count buffer
+acquisitions in a separate query after timing. Fourteen multilevel
+cases won 96/112 CPU comparisons with a median change of −11.58% CPU,
+−11.41% elapsed and −4.43% allocation. Their acquisitions fell from
+16,531 to 8,207. Peak concurrent borrowed vectors rose from two to
+37 including short reads. No query left any borrowed vectors behind.
+
+| Varchar input | Acquisitions before / after | CPU | Allocation |
+|---|---:|---:|---:|
+| Distinct | 2,558 / 891 | −22.6% | −5.7% |
+| Churn | 2,134 / 738 | −17.1% | −5.1% |
+| Scattered | 2,300 / 1,217 | −10.2% | +0.7% |
+| Clustered | 1,100 / 498 | −10.2% | +0.7% |
+
+The six controls kept 489 acquisitions. They won 25/48 comparisons
+with median changes of −0.34% CPU, −0.87% elapsed and +0.08% allocation.
+GC CPU was 89.4 / 91.3 ms on multilevel inputs and 44.1 / 49.1 ms
+on controls.
+
+An intermediate version bypassed private leaf prediction on conflicts.
+Clustered varchar lost all eight pairs and took 9.2% more CPU in the
+matrix. The archived intermediate run passed 71/72 CPU medians at 3× and
+423/432 RSS pairs at 2× growth. Nine RSS misses came from the first
+three servers started during a concurrent code reload (maximum growth
+154,884 KiB). A fourth server exited during startup. The failed batch
+was resumed. Subsequent reload tests used separate compiler caches.
+
+Restoring prediction for conflicting leaves alone still cost 25.9%
+CPU on the ordered varchar walk (0/12 wins). With prediction restored
+on pinned leaves too, that walk split 6/12 at +0.07% CPU and −5.5%
+allocation. Indexed UUID repeats also split 6/12 at −0.94% CPU.
+
+The final 72-case matrix retained all queries and plans. Distinct
+varchar went from 3.43× to 2.63× C CPU and churn from 3.32× to 2.57×.
+Clustered varchar passed all six pairs at 2×. The ordered walk passed
+all six at 3×. Indexed UUID repeats used 11.0% more CPU in the matrix
+and had the slowest candidate median at 2.72×.
+
+| Supplemental CPU | Before | After |
+|---|---:|---:|
+| Cases with median ≤3× | 70/72 | 72/72 |
+| Cases with median ≤2× | 18/72 | 26/72 |
+| Pairs ≤3× | 410/432 | 423/432 |
+| Pairs ≤2× | 133/432 | 156/432 |
+
+Across both orders the fourteen multilevel cases above saved 9.34%
+CPU, 8.78% elapsed and 3.78% allocation on median. All 432 RSS growth
+pairs passed 2×, with a maximum ratio of 1.252×. In the candidate run,
+C / Lisp absolute peaks were 29,712 / 174,656 KiB and maximum growth was 15,276 /
+15,456 KiB. Checksums of all 1,093 compiled files were unchanged
+throughout the measurements.
+
+The frozen P05 join subset passed all 15 CPU medians, 42/45 CPU
+pairs at 3×, 23/45 at 2× and 45/45 RSS growth pairs at 2×. The
+three individual misses were the final samples of int4 projection,
+int4 right and int8 residual. All used hash joins. The LATERAL
+index control lost 8/8 alternating pairs (+9.4%), kept 121 buffer
+acquisitions and used 1.8% less CPU across both matrix orders.
+
+The multilevel fixture checks pressure, colliding leaves, switching
+between pinned and private prediction, duplicate TIDs, unwinding and
+reading a replacement page after the lease ends. Injecting a 57014
+cancellation error during the fourth admission left zero borrowed
+pages. A new client verified
+the result and dropped the index.
+
+All 13 P05/P06 diagnostics passed. Index parking through promotion,
+portal lifecycle, WAL crash recovery and shutdown passed with the
+reload tests isolated from the measurement cache. The full Suite v1
+scoreboard is unchanged. The archive at
+`../pg-ha-artifacts/pg-rescan-pins.fBXm1C` includes the intermediate
+trials in `single/`, `bounded/` and `fallback/`. The final measured
+source differs from the commit only in a leaf predictor docstring.
+
 ### Reusing repeated index probes
 
 The smallint cycle queried 150 keys six times each. With `8f26865e498`

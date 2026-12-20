@@ -221,6 +221,14 @@ If the borrow budget is full, install an owned copy in HANDLE instead."
   (or (buf-borrow-page handle page)
       (setf (buf-page-handle-page handle) (copy-seq page))))
 
+(defun buf-borrow-retainable-p (handle)
+  "Keep only shared pins and leave half the borrow budget for ordinary reads.
+An owned copy or spill read must not become a private page cache."
+  (let ((registry (buf-page-handle-borrow-registry handle)))
+    (and registry
+         (sb-thread:with-mutex (*buf-borrow-lock*)
+           (<= (* 2 (hash-table-count registry)) *buf-borrow-limit-pages*)))))
+
 (defun buf-release-page (handle)
   "Release a read handle, including after a WAL incarnation change.
 Release is idempotent.  The saved registry, not the current registry, owns
