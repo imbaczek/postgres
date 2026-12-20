@@ -60,6 +60,16 @@ Int4 and int8 residual won 30/32 CPU comparisons. Both revisions
 passed all 96 separate C comparisons. The P05 subset still missed
 three individual join pairs, including two on parameterized index.
 
+The [index and WAL qualification](BENCHMARKING.md#suite-v1-after-index-and-wal-changes)
+at `07062e83a0b` passed 161/167 complete CPU phases, 167/167 CPU
+medians and 1,279/1,285 CPU pairs at 3×. All RSS growth pairs met
+2× and all 29 diagnostics passed. P08 int8 pipeline hits missed once.
+Five P11 phases missed once each, all with medians below 2×.
+All P05 pairs passed 3×. Keep the four supplemental comparisons
+separate from the frozen score. All 30 single-session, 45 range,
+38 index and eight planner medians met 3× CPU. COPY OUT, serial mixed,
+the rows-only scan and two bounded LIMIT 100 cases each missed once.
+
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)
   reduced sequential composite median CPU from 17.36× to 2.99× C across runs.

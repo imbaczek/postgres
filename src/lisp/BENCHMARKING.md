@@ -69,9 +69,83 @@ counts. Investigate losses before attributing them to the patch. A single
 outlier can move a whole phase across the threshold. Reserve full runs for
 qualification and keep all observations, including outliers.
 
+## Suite v1 after index and WAL changes
+
+The [current phase table](performance-v1-current.csv) covers engine
+`07062e83a0b` on CPU 6 with the frozen harness at `9e7930012ba`.
+The run used a separate checkout throughout, so it excludes the later
+pg-are update at `656b1e0c410`. Compared with the [previous qualification](performance-v1-windows.csv),
+CPU medians stayed at 167/167 within 3× and 137/167 within 2×.
+Two fewer complete phases met 3× and 15 fewer pairs met 2×.
+
+| Limit | CPU phases | CPU pairs | RSS growth phases | RSS growth pairs | Both phases | Both pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| 3× | 161/167 | 1,279/1,285 | 167/167 | 1,285/1,285 | 161/167 | 1,279/1,285 |
+| 2× | 114/167 | 1,135/1,285 | 167/167 | 1,285/1,285 | 114/167 | 1,135/1,285 |
+
+Each miss occurred once. Four view misses coincided with the only
+increases of at least 1 MiB in Lisp RSS during the 868 timed view
+comparisons. The timed records lack GC counters. None of the four
+previous misses repeated at the same sample. All 28 view medians
+remained within 2× C CPU.
+
+| CPU miss | Sample | Median | Worst | Lisp / C CPU on miss (ms) |
+|---|---:|---:|---:|---:|
+| P08 int8 pipeline hit | 2 | 2.706× | 3.166× | 41.605 / 13.139 |
+| P11 primary varchar127 view | 11 | 1.687× | 3.125× | 1.269 / 0.406 |
+| P11 ordered int4 join | 27 | 1.389× | 7.921× | 3.596 / 0.454 |
+| P11 ordered int8 bounded | 24 | 1.391× | 3.378× | 5.093 / 1.508 |
+| P11 shuffled int4 join | 29 | 1.175× | 6.761× | 3.791 / 0.561 |
+| P11 shuffled int8 bounded | 26 | 1.334× | 5.198× | 3.778 / 0.727 |
+
+All 72 P05 pairs passed 3× CPU, including 27/27 spill pairs within
+2×. The 45 Lisp join plans matched the preceding run. At 2× CPU,
+P05 gained two pairs. P08 lost three, P10 lost two and P11 lost
+twelve. P07 and P09 retained every pair at 2×. Maximum growth was
+1.286× C on a text127 point miss. Absolute peaks reached 224,004 KiB
+in Lisp on date spill and 111,884 KiB in C on interval spill.
+
+All 161 jobs completed in 1,016 seconds of job time. All 29 diagnostics
+passed. The P05 allocation check reproduced the [integer hash key
+result](BENCHMARKING-probes.md#reusing-the-decoded-integer-hash-key)
+at 152,096 bytes per int8 residual query, down from 174,288.
+P01 median allocation fell from 4,293,792 to 3,729,520 bytes for heap
+INSERT, 7,066,416 to 6,458,816 for indexed INSERT and 2,608,896 to
+2,115,920 for UPDATE. The C mixed scan retained the same shape, with
+19,991 estimated rows versus 19,617. All 118 P06 reference records
+and nine execution node sequences matched the prior qualification.
+Separate portal, physical replay, spill crash recovery, shutdown and
+streaming shutdown checks passed.
+
+The archive at `../pg-ha-artifacts/pg-write-window-suite.7yZYx9`
+contains raw job records, plans, counters and independent checks.
+The manifest and 232 Python files matched the frozen harness. Regeneration
+reproduced the JSON report and phase CSV byte for byte. All 132 scored
+jobs finished before the statement statistics reload changed 295 of
+546 compiled file checksums.
+
+After scored timing ended, the four independent reference scripts
+ran the same engine revision on separate cores with private warmed
+caches. These checks overlapped some unscored diagnostics and each
+other. Each case used three pairs. Every RSS growth pair met 2×.
+The table keeps these denominators separate from Suite v1.
+
+| Supplemental run | CPU | Medians ≤3× | Pairs ≤3× | Pairs ≤2× | Lisp peak / growth KiB | C peak / growth KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| P01–P03 single session | 11 | 30/30 | 87/90 | 32/90 | 162,640 / 3,220 | 29,636 / 15,368 |
+| P03 million-row ranges | 9 | 45/45 | 133/135 | 93/135 | 267,080 / 107,696 | 99,896 / 85,712 |
+| P04 indexes | 8 | 38/38 | 114/114 | 75/114 | 172,808 / 13,204 | 31,708 / 17,196 |
+| P06 planner | 14 | 8/8 | 24/24 | 24/24 | 166,284 / 6,660 | 28,544 / 13,960 |
+
+COPY OUT, serial mixed and the rows-only scan missed once each at
+3.136×, 3.074× and 3.025×. Their medians were 2.716×, 2.287× and
+2.635×. Bounded LIMIT 100 at 10 and 100 basis points missed once
+each at 5.157× and 3.550× with medians of 1.753× and 2.188×.
+None of these five samples recorded GC CPU.
+
 ## Suite v1 after join and window changes
 
-The [current phase table](performance-v1-current.csv) covers `07430d09b47`
+The [join and window phase table](performance-v1-windows.csv) covers `07430d09b47`
 on CPU 6 with the frozen Python harness from `9e7930012ba`. Compared
 with the [previous qualification](performance-v1-packed.csv), complete
 CPU phases at 3× rose from 160 to 163. All 167 CPU medians passed 3×
