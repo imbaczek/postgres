@@ -2121,13 +2121,16 @@ all of their TIDs. Combine adjacent singletons only when needed to fit."
 
 (defun btree-insert-rec (relfilenode level block key tid-block tid-off rightmost-p &optional branch-scratch)
   "Return split details and a rightmost leaf after a non-splitting plain insert.
+A true fifth value certifies that no leaf split occurred anywhere below,
+even when rebuilding a full leaf. A parent can absorb a split without
+splitting itself, so the first value alone cannot certify leaf hints.
 RIGHTMOST-P means descent used the last child of every ancestor."
   (if (zerop level)
       (let ((page (buf-read relfilenode block)))
         (unless page
           (ereport "XX000" "index page ~a is missing" block))
         (when (btree-try-plain-insert relfilenode block page key tid-block tid-off)
-          (return-from btree-insert-rec (values nil nil nil (and rightmost-p block))))
+          (return-from btree-insert-rec (values nil nil nil (and rightmost-p block) t)))
         ;; A posting may reuse an older key's compressed representation.
         ;; Check that the incoming key can stand alone before deduplication.
         (unless (btree-singleton-entry-fits-p key)
@@ -2141,7 +2144,7 @@ RIGHTMOST-P means descent used the last child of every ancestor."
           (when built
             (buf-write relfilenode block built :main :take-ownership)
             (mark-dirty relfilenode)
-            (return-from btree-insert-rec (values nil nil nil))))
+            (return-from btree-insert-rec (values nil nil nil nil t))))
         (multiple-value-bind (entries postings-p) (btree-page-entries page nil t)
           (let* ((new-entry (list key tid-block tid-off))
                  (all (if postings-p
@@ -2158,18 +2161,18 @@ RIGHTMOST-P means descent used the last child of every ancestor."
                 (progn
                   (buf-write relfilenode block built :main :take-ownership)
                   (mark-dirty relfilenode)
-                  (values nil nil nil))
+                  (values nil nil nil nil t))
                 (multiple-value-bind (old-entries new-entries)
                     (btree-split-entries all nil rightmost-append-p)
                   (btree-stage-split relfilenode block old-entries new-entries nil))))))
       (multiple-value-bind (child last-child-p encoded-route-p)
           (btree-insert-branch-child relfilenode block key branch-scratch)
-        (multiple-value-bind (split-p sep new-block rightmost-leaf)
+        (multiple-value-bind (split-p sep new-block rightmost-leaf stable-p)
             (btree-insert-rec relfilenode (1- level) child
                               key tid-block tid-off (and rightmost-p last-child-p) branch-scratch)
           (if (not split-p)
               ;; Only encoded searches certify the same probes for a larger key.
-              (values nil nil nil (and encoded-route-p rightmost-leaf))
+              (values nil nil nil (and encoded-route-p rightmost-leaf) stable-p)
               ;; The relation lock protects this parent through the split.
               (let* ((entries (btree-insert-branch-entries relfilenode block))
                      (chosen-index (nth-value 1 (btree-equal-child-range entries key)))
@@ -2192,8 +2195,8 @@ Hold the writer lock and use this route for every insertion into the index
 during the series. Discard the route if an enclosing WAL batch aborts.
 ROOT-BLOCK is NIL until the first metapage read.
 CHECKED-LEAVES holds target blocks by row from batch uniqueness probes
-or a build descent. A full descent may split a leaf, so only
-successful plain inserts can preserve those hints."
+or a build descent. Rebuilding the contents of a leaf leaves its block
+and parent downlinks intact. Any split invalidates the remaining hints."
   checked-leaves
   rightmost-leaf
   last-key
@@ -2225,9 +2228,11 @@ metapage root block and level and records the last-child route for increasing ke
                           (btree-insert-route-root-block route))
                   (btree-read-meta relfilenode))
             (setf meta-level level meta-root root)
-            (multiple-value-bind (split-p sep new-block leaf)
+            (multiple-value-bind (split-p sep new-block leaf stable-p)
                 (btree-insert-rec relfilenode level root key tid-block tid-off t branch-scratch)
               (setf next-rightmost leaf)
+              (when (and route (not stable-p))
+                (setf (btree-insert-route-checked-leaves route) nil))
               (when split-p
                 (wal-mark-btree-split)
                 (let* ((new-root (buf-nblocks relfilenode))
@@ -2246,8 +2251,7 @@ metapage root block and level and records the last-child route for increasing ke
       (setf (btree-insert-route-rightmost-leaf route) next-rightmost
             (btree-insert-route-last-key route) (when next-rightmost key))
       (when meta-root
-        (setf (btree-insert-route-checked-leaves route) nil
-              (btree-insert-route-root-level route) meta-level
+        (setf (btree-insert-route-root-level route) meta-level
               (btree-insert-route-root-block route) meta-root))))
   (values))
 
@@ -2283,8 +2287,9 @@ must strictly exceed its predecessor so no equal-key TID can intervene."
 
 (defun btree-insert-checked-run (node leaves row keys position stride tids)
   "Consume consecutive probes for one leaf under the same writer lock.
-Only plain insertions preserve both the validated item shapes and the
-probe routes. Stop before any posting overlap, rebuild or split."
+Only plain insertions preserve the validated item shapes. Stop before
+a posting overlap, rebuild or split. The scalar writer decides whether
+the remaining leaf hints are still valid."
   (let ((target (svref leaves row))
         (added 0))
     (when (and target (cdr tids) (eql target (svref leaves (1+ row))))
@@ -2394,7 +2399,7 @@ All branch borrows end before the caller resumes writes."
   "Order a nonunique build batch by key and route one level at a time.
 Equal keys retain physical TID order. Ordered probes share a branch
 page until the next downlink, including when dirty pages have spilled.
-After a full descent invalidates the hints, reroute at most COUNT keys
+After a split invalidates the hints, reroute at most COUNT keys
 in total. Leave single-leaf suffixes to the ordinary writer, which
 already handles runs of rightmost appends without probing every key."
   (let* ((rows (loop for tid in tids for i from 0 collect (cons (svref keys i) tid)))
@@ -2412,7 +2417,7 @@ already handles runs of rightmost appends without probing every key."
       (flet ((refresh (start)
                (let ((remaining (- count start)))
                  ;; The old endpoints estimate locality only. Never write
-                 ;; through a downlink from before the full descent.
+                 ;; through a downlink from before the split.
                  (when (and (<= 2 remaining reroute-budget)
                             (/= (svref leaves start) (svref leaves (1- count))))
                    (decf reroute-budget remaining)

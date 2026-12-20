@@ -276,6 +276,10 @@ three individual join pairs, including two on parameterized index.
   110/114 CPU and 111/114 RSS growth pairs at 3×. Three builds and
   one sparse insert missed once each on CPU. The three RSS misses
   shared a pre-build peak on one server.
+  The [P04 comparison during UPDATE work](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds)
+  reproduced five sustained lookup misses on both revisions. All 15
+  samples with a full expression index or a 100% partial index incurred
+  GC. Investigate allocations across setup, build and lookup together.
   Keep benchmark compilation caches separate from concurrent test builds.
   Keep these diagnostics and the
   30 P01–P03 cases separate from the frozen score.
@@ -443,6 +447,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
 - [ ] Improve P01 batch headroom while retaining the serial, pipeline
   and bulk controls. Five of six single-message pairs passed 3× CPU.
   CPU 11 peaked at 3.054×. All 18 recovery checks passed.
+- [ ] Close the [bulk UPDATE varchar holdouts](BENCHMARKING-diagnostics.md#p01-retaining-leaf-hints-across-posting-rebuilds).
+  Retaining checked leaf hints reduced individual B-tree insertions from
+  158 to 27. The original bulk workload passed 6/6. With varchar(127)
+  payloads, int2 and int4 keys still took 3.13× and 3.22× median C CPU.
+  Keep the int8 control and the original mixed transaction checks.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

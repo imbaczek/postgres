@@ -2,6 +2,64 @@
 
 [Benchmarking guide](BENCHMARKING.md) · [Performance TODO](TODO-performance.md)
 
+## P01 retaining leaf hints across posting rebuilds
+
+On `5a0fae9bc13` seven instrumented bulk UPDATE batches on CPU 6
+spent 0.35 ms preparing successor rows and 2.86 ms publishing heap and
+index entries out of 4.73 ms total. A second trace put 1.86 ms in index
+insertion. [B-tree insertion](backend/access/btree/btree.lisp) can make
+space by combining equal keys into postings, like PostgreSQL's
+[_bt_dedup_pass](../backend/access/nbtree/nbtdedup.c). When the leaf
+stays at the same block, subsequent keys can still use the leaves
+identified during uniqueness checks under the writer lock. The recursive
+writer now confirms that no leaf split occurred. A split can invalidate
+hints even if the parent absorbs it without splitting.
+
+The same 512 updates still required 20 packed rebuilds. Individual
+insertions fell from 158 to 27 and leaf layout checks from 220 to 99.
+On CPU 6, alternate parent and candidate functions in one process with
+fresh 2,048-row tables. Discard one warmup pair and include GC in the
+next eight. Compare every final row. CPU and elapsed changes are medians
+of paired ratios. The four-session mixed control uses individual probes.
+
+| Workload | Faster CPU pairs | CPU | Elapsed | Allocation |
+|---|---:|---:|---:|---:|
+| Bulk UPDATE | 7/8 | −7.60% | −7.07% | +0.33% |
+| Concurrent mixed | 3/8 | +1.42% | +0.15% | +0.27% |
+
+As a sensitivity check, six of the seven UPDATE pairs without GC
+used less CPU, with a 5.08% median saving. Three of six concurrent
+mixed pairs without GC improved, with a 0.72% median increase.
+
+With the same UPDATE and 127 ASCII bytes in varchar(127), alternate
+around C on CPU 8 and validate every row against the fixture. The three
+key widths won 20/24 CPU pairs. Against C, 3× passes rose from 5 to 11/24.
+The int2, int4 and int8 median ratios moved from 3.28, 3.44 and 2.88
+to 3.13, 3.22 and 2.79. Keep the first two as sustained misses.
+
+Use fresh servers for RSS. On CPUs 6 and 11, all twelve original bulk
+and serial pairs passed 3× CPU and 2× RSS growth. Bulk CPU medians
+were 2.51× and 2.66×. All nine message-mode pairs on CPU 6 passed
+both limits and recovery. Maximum peak / growth across these fresh runs
+was 160760 / 468 KiB Lisp and 19556 / 5180 KiB C.
+
+The [P04 diagnostic](t/index-reference.py) on CPU 11 passed 33/38
+CPU medians on both revisions. Parent → candidate CPU pairs passed
+97 → 99/114 at 3× and 40 → 47/114 at 2×. All 114 RSS pairs met 2×
+on each revision. Maximum peak / growth in KiB was 191024 / 12772 →
+172648 / 12360 for Lisp and 31616 / 17220 → 31528 / 17192 for C.
+Every full and 100% partial expression index lookup batch
+incurred GC on both revisions. Across those 15 batches per revision
+the median batch CPU was 5.08 → 4.93 ms, including 2.45 → 2.26 ms
+of GC. Each batch executes 20 queries after 20 warmups.
+
+The portal test also exposed an unrelated catalog invalidation.
+Autovacuum on `literal_probe` advanced the catalog generation from
+21 to 22 between checks. Disable it on that fixture only and retain
+the explicit ANALYZE and DROP INDEX checks. Ordinary and delayed
+runs passed. Suite v1 is unchanged. The archive is
+`../pg-ha-artifacts/pg-update-rows.fErJlR`.
+
 ## P01 mixed transactions on CPUs 6 and 11
 
 At `a50ff0abd94`, run the [mixed diagnostic](t/mixed-reference.py) once

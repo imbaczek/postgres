@@ -244,7 +244,7 @@ current row's own TID. A repeated key or any other physical match requires
 scalar replay in input order for visibility, waits and errors.
 Individual probes return a second value of leaf hints in row order. Skipped
 or ambiguous probes leave NIL slots. The empty-range shortcut returns no
-hint vector. Hints expire on full descent or release of the index writer lock."
+hint vector. Hints expire on a split or release of the index writer lock."
   (or (literal-insert-unique-range-empty-p index index-position index-count keys uniqueness-checks)
       (let* ((rows (truncate (length keys) index-count))
              (seen (make-hash-table :test #'equalp :size rows))

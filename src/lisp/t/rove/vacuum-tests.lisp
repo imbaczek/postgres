@@ -1117,6 +1117,43 @@
              (smgr-close-all)
              (btree-forget node)))))))
 
+(rove:deftest batch-leaf-hints-survive-posting-rebuild
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (node 7377)
+              (key (encode-index-key (list (make-string 220 :initial-element #\x)) '(:text)))
+              (count 0)
+              (seen nil))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                (with-btree-relation-lock (node)
+                  (with-write-lock
+                    (let* ((root (nth-value 1 (btree-read-meta node)))
+                           (hints (vector root root))
+                           (route (make-btree-insert-route :checked-leaves hints))
+                           (page (buf-read node root)))
+                      (setf count (floor (page-free-space page)
+                                         (+ +size-of-item-id+ (maxalign (length (encode-leaf-entry key 0 1))))))
+                      (dotimes (i count) (btree-insert-unlocked node key i 1))
+                      (rove:ng (btree-plain-leaf-room-p (buf-read node root) key))
+                      (btree-insert-batch-unlocked node route (vector key key) 0 1
+                                                   (list (cons count 1) (cons (1+ count) 1)) nil)
+                      (rove:ok (eq hints (btree-insert-route-checked-leaves route)))
+                      (rove:ok (zerop (btree-read-meta node))))))
+                (btree-some-equal-tid node key
+                                      (lambda (block off)
+                                        (push (cons block off) seen)
+                                        nil))
+                (rove:ok (equal (nreverse seen)
+                                (loop for i below (+ count 2) collect (cons i 1)))))
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest batch-unique-leaf-hints-expire-on-split
     (call-with-wal-scan-test-files
      nil 0

@@ -633,7 +633,9 @@ def check_literal_ranges(server, reader, writer):
 
 def check_simple_scan(server, reader, writer):
     """Reuse a plan across literals while resolving every value and admission anew."""
-    writer.query("CREATE TABLE literal_probe(k int, v int)")
+    # Background VACUUM can advance the catalog generation between hits.
+    # The explicit ANALYZE and DROP INDEX below drive invalidation here.
+    writer.query("CREATE TABLE literal_probe(k int, v int) WITH (autovacuum_enabled=false)")
     writer.query("CREATE UNIQUE INDEX literal_key ON literal_probe(k)")
     writer.query("INSERT INTO literal_probe VALUES " +
                  ",".join(f"({i},{i + 11})" for i in range(500)))
