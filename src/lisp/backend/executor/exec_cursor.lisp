@@ -649,8 +649,8 @@ KEY-SLOT may be a decoder specialized for the accepted inline tuple."
 Check visibility before deforming a tuple. In row mode, leave later tuples
 untouched until the next pull. The enclosing scan owns the page handle and snapshot.
 TERMINAL-STATUS-CACHE, if supplied, holds only CLOG statuses for that scan.
-PAGE-PREDICATE can accept or discard a visible row before decoding; its second
-return value reports whether it handled that tuple layout.
+PAGE-PREDICATE returns a match flag and a handled flag. When both are true
+its optional third value supplies the complete row with the usual scan lifetime.
 If ACCEPT-VALUE is supplied, read FILTER-SLOT before decoding a canonical row.
 With COUNT-ONLY-P, check visibility and any predicate, skipping unnecessary
 decoding. Return one positive count per matching page. COUNT(*) adds these
@@ -677,16 +677,16 @@ Return the row, presence, compression provenance, and possible external values."
                      (funcall visible-row offset (and *backend* (backend-xid *backend*)))
                    (when (and visible
                               (or (not page-predicate)
-                                  (multiple-value-bind (matched handled)
+                                  (multiple-value-bind (matched handled decoded)
                                       (funcall page-predicate page offset (+ offset length) infomask)
                                     (when (and handled matched)
                                       (if count-only-p
                                           (incf matches)
                                           (return
-                                            (values
-                                             (decode-page-filter-match page columns offset (+ offset length)
-                                                                       fixed-layout key-slot)
-                                             t))))
+                                            (values (or decoded
+                                                        (decode-page-filter-match page columns offset (+ offset length)
+                                                                                  fixed-layout key-slot))
+                                                    t))))
                                     (not handled))))
                      (cond
                        ((and count-only-p (not accept-value)) (incf matches))
@@ -1231,10 +1231,12 @@ Exclude missing values from ADD COLUMN because they belong to the catalog."
                (member (pg-column-type (aref columns slot)) '(:text :varchar :uuid)))
       cutoff)))
 
-(defun make-heap-hash-rejector (columns layout probe)
+(defun make-heap-hash-page-predicate (columns layout probe destination)
   "Check one visible fixed key before decoding the payload. Only absent
 buckets reject rows. Every candidate still goes through ordinary join
-qualification. A spilled build never publishes a table."
+qualification. A spilled build never publishes a table.
+Return a decoded integer hit to avoid loading and boxing its key twice.
+UUIDs are hashed in place and still need normal decoding on a hit."
   (when (and layout probe)
     (let* ((slot (hash-probe-key-slot probe))
            (attribute (aref (cdr layout) slot))
@@ -1245,13 +1247,15 @@ qualification. A spilled build never publishes a table."
           (let ((table (hash-probe-key-table probe)))
             (when (and table (canonical-fixed-heap-row-p page start limit infomask layout))
               (let* ((at (+ start offset))
+                     (key (unless uuid-p (funcall (cdr attribute) page at)))
                      (value-hash (if uuid-p
                                      (analyze-byte-vector-content-hash page at (+ at +sql-uuid-size+))
-                                     (sxhash (funcall (cdr attribute) page at))))
+                                     (sxhash key)))
                      (chain (hash-join-chain table (combine-join-hash 0 value-hash))))
                 (setf (hash-probe-key-chain probe) chain)
-                ;; Fall through on hits to reuse the normal scan vector.
-                (values nil (null chain))))))))))
+                (cond ((not chain) (values nil t))
+                      (uuid-p (values nil nil))
+                      (t (values t t (decode-canonical-fixed-heap-row page start layout slot key destination))))))))))))
 
 (defun make-scan-fixed-layout (columns scratch cutoff &optional probe-key)
   "Install a UUID reader only on this scan's private layout."
@@ -1368,7 +1372,7 @@ requires the physical column count to equal the number of decoded slots."
              (make-canonical-heap-row-reader columns nil :varlena-only-p t :reuse-key reuse-key
                                                          :text-sample text-sample)))
          (page-predicate
-           (or rejector (and (not placement) (make-heap-hash-rejector columns fixed-layout probe-key))
+           (or rejector (and (not placement) (make-heap-hash-page-predicate columns fixed-layout probe-key (car scratch)))
                (make-select-scan-page-predicate columns values-mode fixed-layout filter-slot
                                                 pattern-slot span-compare (cdr scratch))))
          (integer-rejector (prepare-scan-rejector columns values-mode fixed-layout page-predicate scratch))

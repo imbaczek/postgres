@@ -54,8 +54,11 @@ medians and 1,281/1,285 CPU pairs at 3×. All RSS growth pairs passed
 2× and all 29 diagnostics passed. Three P11 int4 misses repeated at
 the same sample positions with RSS increases over 1 MiB. All 28 view
 medians passed 2×. P05 int8 residual allocation rose 14.8% in the
-separate diagnostic. Check that change alongside int4 residual,
-projection and typed skew before further join tuning.
+separate diagnostic. [Reusing the decoded integer hash key](BENCHMARKING-probes.md#reusing-the-decoded-integer-hash-key)
+reduced allocation from 174,288 to 152,096 bytes per query.
+Int4 and int8 residual won 30/32 CPU comparisons. Both revisions
+passed all 96 separate C comparisons. The P05 subset still missed
+three individual join pairs, including two on parameterized index.
 
 - [ ] Close the [single-session gaps](BENCHMARKING-diagnostics.md#paired-single-session-workload-diagnostics).
   [P03 early rejection](BENCHMARKING-diagnostics.md#p03-early-integer-rejection)

@@ -862,11 +862,11 @@ equality alone cannot establish the contents of a heap attribute."
         do (setf (aref values slot)
                  (funcall (cdr attribute) bytes (+ start (car attribute))))))
 
-(defun decode-canonical-fixed-heap-row (bytes start layout predicate-slot predicate-value)
+(defun decode-canonical-fixed-heap-row (bytes start layout predicate-slot predicate-value &optional destination)
   "Decode an already validated tuple, retaining its decoded predicate value."
   (let* ((slots (cdr layout))
          (count (length slots))
-         (values (make-array count)))
+         (values (or destination (make-array count))))
     (fill-fixed-heap-row values bytes start slots 0 predicate-slot)
     (setf (aref values predicate-slot) predicate-value)
     (fill-fixed-heap-row values bytes start slots (1+ predicate-slot) count)

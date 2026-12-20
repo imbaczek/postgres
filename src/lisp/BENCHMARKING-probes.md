@@ -1851,6 +1851,72 @@ SQL, plans, both orders, alternating controls and checks. The measured
 planner differs from the final source only in a local variable name
 and docstring.
 
+### Reusing the decoded integer hash key
+
+The [join qualification](BENCHMARKING.md#suite-v1-after-join-and-window-changes)
+showed an int8 residual allocation increase. In eight alternating
+blocks of twelve executions, `4839588e466` used 16.2% more bytes
+and 7.3% more CPU than `c8c099787e5` for that query. The key starts
+at 2⁶², outside the SBCL fixnum range. A bucket hit decoded the key
+once for hashing and boxed it again when filling the scan row.
+
+PostgreSQL retains the outer tuple slot and hash in
+[ExecHashJoinImpl](../backend/executor/nodeHashjoin.c). On a resident
+integer bucket hit pg-lisp now fills the scan row around the decoded
+key. The [page reader](backend/executor/exec_cursor.lisp) can accept
+that complete row directly. The join still rechecks equality and any
+residual condition. UUID hashes read raw octets and still require
+ordinary decoding on a hit.
+
+Against `4839588e466` on CPU 6, alternate eight blocks of twelve
+executions and then reverse server startup for eight blocks of 64.
+The final two columns show median bytes per query with the original
+three-execution allocation diagnostic on fresh servers.
+
+| Case | CPU change, short / long | Allocation change, short / long | Before | After |
+|---|---:|---:|---:|---:|
+| Int8 residual | −1.67% / −4.93% | −12.39% / −14.49% | 174,288 | 152,096 |
+| Int8 rows | −1.98% / −9.71% | −16.51% / −19.40% | 128,581 | 117,008 |
+| Int4 residual | −2.77% / −5.30% | −2.42% / +0.21% | 117,077 | 117,093 |
+| Int4 projection | −1.23% / −6.29% | +7.34% / +0.12% | 95,301 | 95,301 |
+
+Both int8 cases allocated less in all 32 paired blocks. In the
+longer batches elapsed time fell 6.67% for residual and 6.52% for
+rows. Across eight resident integer and UUID controls the candidate
+used less CPU in 39/64 pairs. Median allocation changes stayed
+within 0.7% per case.
+
+The P05 subset retained all 45 join plans. On CPU 14, while other
+checks ran on separate cores, 14/15 CPU medians and 42/45 individual
+join pairs passed 3×. Parameterized index used a nested loop and
+missed at 4.94× and 4.13×. Int4 right missed once at 4.31×.
+All 45 RSS growth pairs passed 2×. The nine million-row spill cases
+on CPU 11 passed 27/27 pairs at 2× for both metrics. Absolute peaks
+in Lisp / C were 165,768 / 28,060 KiB for joins and 234,668 /
+111,816 KiB for spill.
+
+Typed skew and sparse used 5.06% and 5.83% more CPU in the
+64-execution trial. To check those controls and the misses above,
+run both revisions and C together on CPU 6 after the other checks.
+Use two startup orders and eight alternating 32-query batches per
+order. All 96 CPU comparisons against C passed 3× on each build.
+These separate batches leave the three misses above in the record.
+
+| Case | CPU wins | Paired CPU change | Median CPU vs C, before → after |
+|---|---:|---:|---:|
+| Int4 residual | 16/16 | −5.43% | 2.297× → 2.173× |
+| Int8 residual | 14/16 | −6.60% | 2.502× → 2.308× |
+| Int4 right | 7/16 | +0.51% | 2.461× → 2.414× |
+| Parameterized index | 7/16 | +0.70% | 2.182× → 2.160× |
+| Typed skew | 5/16 | +0.41% | 0.564× → 0.566× |
+| Typed sparse | 10/16 | −0.53% | 1.363× → 1.358× |
+
+Int8 residual allocation fell 14.41% across those batches. Both
+typed cases stayed within 0.05% on median. All six P05 diagnostics,
+the C differential joins, portal lifecycle, spill crash recovery
+and shutdown passed. Scripts and samples are in
+`../pg-ha-artifacts/pg-residual-alloc.pBdPVB`. Suite v1 is unchanged.
+
 ### Checking resident hash buckets before heap decoding
 
 The [preceding run](#borrowing-rows-for-column-equality) left four
