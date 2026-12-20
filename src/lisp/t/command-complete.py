@@ -113,6 +113,16 @@ def wait_for_file(path, process):
     raise TimeoutError(f"test barrier was not reached: {path}")
 
 
+def crash_during_statement(server, connection, point, statement):
+    marker = server.data / f"pg_wal/test-paused-{point}"
+    marker.unlink(missing_ok=True)
+    server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
+    connection.send(b"Q", statement.encode() + b"\0")
+    wait_for_file(marker, server.process)
+    server.stop(immediate=True)
+    marker.unlink()
+
+
 def check_literal_batch_counts(connection):
     # Row 81 forces scalar replay after the first published batch.
     # Only the unindexed writer resumes batching for the suffix.

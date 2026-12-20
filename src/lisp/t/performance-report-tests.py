@@ -194,6 +194,10 @@ class Qualification(unittest.TestCase):
                 for weight, mode in enumerate(mixed["MODES"], 1)
                 for sample, size in enumerate((30, 10, 80), 1)
                 for engine, scale in (("c", 1), ("lisp", 100))]
+        points = mixed["RECOVERY_POINTS"]
+        for row in rows:
+            if row["engine"] == "lisp":
+                row["recovery"] = points[row["sample"] - 1]
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "samples.jsonl"
 
@@ -204,6 +208,21 @@ class Qualification(unittest.TestCase):
             phases = report()
             self.assertEqual(phases["P01.mixed.serial"]["c"]["wal_insert_bytes"], 30)
             self.assertEqual(phases["P01.mixed.batch"]["lisp"]["wal_insert_bytes"], 9000)
+            self.assertEqual(phases["P01.mixed.pipeline"]["lisp"]["recovery"], list(points))
+            for invalid in (True, 1.0):
+                rows[1]["sample"] = invalid
+                with self.assertRaises(ValueError):
+                    report()
+            rows[1]["sample"] = 1
+            for row in rows:
+                if row["engine"] == "lisp":
+                    point = row.pop("recovery")
+                    with self.assertRaisesRegex(ValueError, "missing recovery"):
+                        report()
+                    row["recovery"] = points[row["sample"] % len(points)]
+                    with self.assertRaisesRegex(ValueError, "missing recovery"):
+                        report()
+                    row["recovery"] = point
             for row in rows[:2]:
                 size = row.pop("wal_insert_bytes")
                 with self.assertRaisesRegex(ValueError, "wal_insert_bytes"):

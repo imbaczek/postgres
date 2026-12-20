@@ -372,6 +372,13 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   Before the final callback changes, warm serial, pipeline and batch
   CPU medians against C were 2.334×, 2.959× and
   2.971×. Pipeline and batch each missed one of three pairs.
+    [Mixed transaction recovery](BENCHMARKING-diagnostics.md#p01-mixed-transaction-recovery)
+    now checks explicit COMMIT before its terminal record and after
+    durable flush, plus acknowledgment in each wire mode. All nine
+    recovery probes passed.
+    Batch still missed 3× at 3.163× median and pipeline missed one pair.
+    WAL admission took 8.05 ms per 192 transactions and atomic control
+    replacement 4.10 ms. Retain the recovery checks for both paths.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

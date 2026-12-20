@@ -1,10 +1,12 @@
 """Compare P01 serial transactions across simple-query message boundaries outside Suite v1."""
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
 import runpy
+import signal
 
 HERE = Path(__file__).resolve().parent
 reference = runpy.run_path(str(HERE / "workload-reference.py"))
@@ -12,6 +14,9 @@ memory = reference["memory"]
 OPTIONS, = (args for _, case, args in reference["cases"]() if case == "mixed_serial")
 NAME = "P01.mixed"
 MODES = ("serial", "pipeline", "batch")
+RECOVERY_POINTS = ("after-page-images", "after-wal-flush", "acknowledged")
+if len(RECOVERY_POINTS) != OPTIONS.runs:
+    raise ValueError("P01 mixed requires one recovery point per sample")
 
 
 def configuration(mode):
@@ -62,23 +67,65 @@ def measure(conn, server, sample, mode):
 
     record = reference["measure_record"](conn, pid, server, sample, NAME, mode, exercise,
                                          ready, configuration(mode), capture_wal=True)
-    # Check the updated partitions independently of the order of execution.
+    check_table(conn, mode)
+    return record
+
+
+def check_table(conn, mode, extra_update=False):
+    """Check all measured commits and, after a durable probe, one more change to key zero."""
     def expected_row(i):
         step, worker = divmod(i, 16)
         updated = step < OPTIONS.repeat * 16 and worker < memory["CLIENT_COUNT"]
-        return [str(i), str(i % 64 + updated), "x" * 80]
+        return [str(i), str(i % 64 + updated + (extra_update and i == 0)), "x" * 80]
 
     expected = [expected_row(i) for i in range(OPTIONS.rows)]
     if conn.query("SELECT id,grp,payload FROM items ORDER BY id") != expected:
         raise ValueError(f"{mode} final table mismatch")
-    return record
+
+
+def verify_recovery(server, conn, mode, point):
+    """Crash the disposable Lisp server only after both engines finish timing."""
+    process = server.process
+    if point == "acknowledged":
+        transaction(conn, 0, mode)
+        server.stop(immediate=True)
+    else:
+        conn.query("BEGIN")
+        if conn.query("UPDATE items SET grp=grp+1 WHERE id=0 RETURNING grp") != [["2"]]:
+            raise ValueError(f"{mode} recovery probe missed its row at {point}")
+        memory["fixture"]["crash_during_statement"](server, conn, point, "COMMIT")
+    if process.returncode != -signal.SIGKILL:
+        raise RuntimeError(f"{mode} expected immediate stop at {point}, got {process.returncode}")
+    server.start()
+    with contextlib.closing(memory["connect"](server)) as reader:
+        committed = point != "after-page-images"
+        check_table(reader, f"{mode} recovery at {point}", extra_update=committed)
+        query = "SELECT grp FROM items WHERE id=0"
+        plan = memory["explain_text"](reader, "EXPLAIN " + query)
+        if "Index Scan using items_id on items" not in plan:
+            raise ValueError(f"{mode} recovered index probe failed at {point}: {plan}")
+        if reader.query(query) != [["2" if committed else "1"]]:
+            raise ValueError(f"{mode} recovered index returned wrong version at {point}")
+    process = server.process
+    server.stop()
+    if process.returncode != 0:
+        raise RuntimeError(f"{mode} shutdown after {point} exited {process.returncode}")
 
 
 def report(path):
     expected = {NAME + "." + mode: configuration(mode) for mode in MODES}
     results = reference["diagnostic_report"](path, expected, OPTIONS.runs, set(), wal=True)
+    for line in path.read_text().splitlines():
+        record = json.loads(line)
+        if type(record["sample"]) is not int:
+            raise ValueError("mixed sample must be an integer")
+        if record["engine"] == "lisp":
+            point = RECOVERY_POINTS[record["sample"] - 1]
+            if record.get("recovery") != point:
+                raise ValueError(f"{record['phase']} missing recovery check for {point}")
     for result in results.values():
         result["cpu"]["scope"] = "One C session backend versus all Lisp server threads"
+        result["lisp"]["recovery"] = list(RECOVERY_POINTS)
     return results
 
 
@@ -93,10 +140,14 @@ def main():
         return
     if len(os.sched_getaffinity(0)) != 1 or not __debug__:
         parser.error("pin to one CPU and enable Python assertions")
-    for sample in range(1, OPTIONS.runs + 1):
+    for sample, point in enumerate(RECOVERY_POINTS, 1):
         for mode in MODES:
             with reference["paired_servers"](args.postgres_bin, sample) as engines:
                 records = [measure(conns[0], server, sample, mode) for conns, server in engines]
+                for (conns, server), record in zip(engines, records, strict=True):
+                    if server:
+                        verify_recovery(server, conns[0], mode, point)
+                        record["recovery"] = point
             for record in records:
                 print(json.dumps(record), flush=True)
 

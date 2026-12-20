@@ -159,6 +159,8 @@ The current report requires `wal_insert_bytes` for both engines. It
 reports the median change in the cluster WAL insert position per mode.
 Both probes run outside timing. The delta includes record overhead,
 page images and any concurrent WAL activity.
+After timing, each pair must also pass the
+[mixed transaction recovery checks](#p01-mixed-transaction-recovery).
 These are supplemental diagnostics outside Suite v1.
 
 ```sh
@@ -606,6 +608,53 @@ All nine RSS growth pairs met 2× and none met 2× CPU. Measured Lisp
 GC CPU was zero. Pipeline fell from 3/3 to 0/3 at 3× across runs on
 the same engine code. The local archive is
 `../pg-ha-artifacts/pg-placement.W1CKoD`.
+
+### P01 mixed transaction recovery
+
+The [mixed diagnostic](t/mixed-reference.py) checks all 2,048 rows
+on both engines before testing recovery on the disposable Lisp server.
+The three samples per mode each add one untimed update to key zero.
+
+| Sample | Stop the Lisp process | Expected group after restart |
+|---|---|---:|
+| 1 | After page images, before appending COMMIT | 1 |
+| 2 | After durable WAL flush, before applying the commit locally | 2 |
+| 3 | After the client receives the extra transaction's successful replies in the measured mode | 2 |
+
+The first two probes check UPDATE RETURNING before sending COMMIT
+and stop at the same barriers used for catalog recovery. The third
+uses the original transaction messages. All require SIGKILL, restart,
+full table comparison, an index scan on `items_id` returning the
+expected version and successful fast shutdown. The report rejects
+missing or misplaced recovery markers. Previously archived reports
+without these markers cannot establish recovery coverage.
+
+On engine `2b63abd4395` all nine recovery checks passed. CPU and
+elapsed times are medians in ms on CPU 6. Ratios use paired samples.
+
+| Mode | CPU Lisp / C | Elapsed Lisp / C | CPU median / worst | ≤3× CPU | ≤2× CPU | Lisp bytes allocated | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 72.65 / 30.73 | 186.72 / 147.67 | 2.230× / 2.758× | 3/3 | 1/3 | 4,315,008 | 0.082× | 160,752 / 19,436 |
+| Pipeline | 63.29 / 20.70 | 125.55 / 72.53 | 2.893× / 3.137× | 2/3 | 0/3 | 4,315,440 | 0.082× | 160,668 / 19,548 |
+| Batch | 49.91 / 16.61 | 88.90 / 50.69 | 3.163× / 3.298× | 1/3 | 0/3 | 4,188,816 | 0.084× | 161,168 / 19,628 |
+
+All nine RSS growth pairs met 2× and no sample recorded Lisp GC CPU.
+Median WAL insert deltas in each mode were 4,771,584 Lisp bytes and
+44,704 C bytes. Before adding recovery checks the same engine reached
+2.624×, 3.022× and 3.042× median CPU. The timing differences show
+run variation. The executor and durability code are unchanged.
+
+Seven separate instrumented batches put COMMIT at 20.54 ms of
+51.68 ms server CPU. Within WAL commit, admission used 8.05 ms,
+flush 5.31 ms and draining through the committed owner 3.38 ms.
+Atomic replacement accounted for 4.10 ms of flush. These are inclusive
+timers. A second profile measured 0.21 ms for encoding the running
+transaction snapshots. As in [C](../backend/access/transam/xlog.c),
+the WAL bytes must be durable before acknowledgment. Lisp recovery
+also relies on the control file's durable position to distinguish
+corruption from an incomplete tail. Retain that protection in any
+publication redesign. See `../pg-ha-artifacts/pg-commit-path.sXVe0B`
+for the paired data, profiles, syscall trace and test results.
 
 ## P01 serial transaction breakdown
 

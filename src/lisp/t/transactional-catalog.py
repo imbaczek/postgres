@@ -16,6 +16,7 @@ from pathlib import Path
 
 fixture = runpy.run_path(str(Path(__file__).with_name("command-complete.py")))
 OwnedLisp, Connection = fixture["OwnedLisp"], fixture["Connection"]
+crash_during_statement = fixture["crash_during_statement"]
 
 from parking_wire import RawConnection, WireError, explain_text
 from binary_values import bind, cycle, frame, parse
@@ -473,16 +474,6 @@ def verify_expression_index_plan(connection):
     query = probe + " AND active = 1 AND id >= 0"
     assert "Index Scan using expression_composite_ix" in explain_text(connection, "EXPLAIN " + query)
     assert connection.query(query) == [["7"]]
-
-
-def crash_during_statement(server, connection, point, statement):
-    marker = server.data / f"pg_wal/test-paused-{point}"
-    marker.unlink(missing_ok=True)
-    server.control(f'(setf pg::*wal-test-pause-at* "{point}")')
-    connection.send(b"Q", statement.encode() + b"\0")
-    fixture["wait_for_file"](marker, server.process)
-    server.stop(immediate=True)
-    marker.unlink()
 
 
 def verify_crash_boundary(server, point, table, committed):
