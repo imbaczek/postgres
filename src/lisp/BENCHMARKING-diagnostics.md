@@ -25,6 +25,28 @@ and all fixtures (298940 KiB absolute, 36020 KiB growth). C peaked at
 28756 KiB absolute and 14432 KiB growth. Each arm passed 3× RSS growth
 in only 30/70 pairs. This run cannot isolate memory effects by arm.
 
+At `a87c91afc6b`, a follow-up started a fresh pair of servers for
+each shape and sample, alternating engine order across three samples.
+Each ran the same 10,000-row fixture, a checked sequential plan, one
+warm batch and one timed batch of 20 checked queries. The ready RSS
+baseline precedes table creation. Local archive `pg-expr-memory.mcjlJt`
+includes the raw readings and a separate live reload probe.
+
+| Metric | Lisp | C |
+|---|---:|---:|
+| Median ready RSS (KiB) | 160,320 | 14,464 |
+| Maximum absolute peak (KiB) | 160,972 | 20,420 |
+| Growth from ready (KiB, min–max) | 444–448 | 4,640–5,920 |
+
+All 21 pairs passed 3× CPU (10 at 2×) and 2× RSS growth. Median CPU
+and elapsed ratios were 2.019× and 1.642×. Lisp allocated a median
+770,576 bytes per batch with zero measured GC CPU. Neither engine
+raised its peak during any timed batch. The previous 298,940 KiB
+peak already preceded all 140 timed Lisp batches. In a separate probe,
+loading the parent definitions raised a warm server's peak by 480 KiB.
+Swapping between definitions left that peak at 160,832 KiB.
+The earlier peak's exact origin remains unknown.
+
 In the separate 38-case P04 run, sequential lookup CPU medians at
 1/10/90/100% moved from 2.80/2.82/2.33/2.29× in the previous
 qualification to 2.22/2.42/1.84/1.91×. All 38 medians and 113/114
