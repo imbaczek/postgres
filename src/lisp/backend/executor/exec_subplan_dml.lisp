@@ -2118,6 +2118,61 @@ require the scalar path to preserve their physical representation."
         (unless (batch-replayable-row-error-p condition) (error condition))
         nil))))
 
+(defun update-inline-index-entry (table rel xid node key leaf tid attnum value sets)
+  "Replace the sole physical match under both writer locks. Use the same
+heap claim and savepoint journal as a page batch. If the tuple needs
+TOAST, a lock wait or a recheck, leave it untouched for scalar execution."
+  (when (heapam-tid-visible-p rel (car tid) (cdr tid) *current-snapshot*)
+    (let ((tuple (heapam-get-tuple rel (car tid) (cdr tid) (pg-class-columns table))))
+      (when (and tuple (zerop (htup-xmax tuple))
+                 (not (logtest +heap-hasexternal+ (htup-infomask tuple)))
+                 (not (htup-physical-compressed tuple))
+                 (eql value (aref (htup-values tuple) (1- attnum))))
+        (let* ((candidates (list tuple))
+               (rows (prepare-inline-update-rows table candidates sets xid))
+               (next (when rows
+                       (first (heapam-update-page-candidates
+                               rel candidates (list (second (first rows))) xid
+                               (backend-command-id *backend*))))))
+          ;; Once the heap is changed an index failure must abort, never retry.
+          (when next
+            (btree-insert-unlocked node key (car next) (cdr next) leaf)
+            1))))))
+
+(defun try-inline-unique-update (table rel xid index attnum value sets)
+  "Use one index descent for lookup, uniqueness and insertion when the
+sole unique key stays unchanged. A second physical TID, even a dead one,
+requires ordinary version checks. Return a row count or NIL for replay."
+  (unless (and (integerp value)
+               (usable-plain-unique-index-p index)
+               (equal (pg-index-columns index) (list attnum))
+               (notany (lambda (set) (= attnum (pg-column-attnum (car set)))) sets)
+               (notany #'btree-read-lease-active-p *btree-read-leases*))
+    (return-from try-inline-unique-update nil))
+  (let* ((type (pg-column-type (aref (pg-class-columns table) (1- attnum))))
+         (node (pg-index-relfilenode index))
+         (*relation-acquisition-deadlock-check-at* :unarmed))
+    (unless (and (member type '(:int2 :int4 :int8))
+                 (index-key-value-fits-p value type type))
+      (return-from try-inline-unique-update nil))
+    (detach-select-index-scans)
+    (with-btree-relation-locks ((list node))
+      (with-write-lock
+        (ensure-current-table table)
+        (unless (and (eql node (pg-index-relfilenode index))
+                     (equal (list index) (table-indexes table nil #'pg-index-ready-p)))
+          (return-from try-inline-unique-update nil))
+        (let ((key (encode-index-key (list value) (list type)))
+              (tid nil))
+          (multiple-value-bind (multiple-p leaf)
+              (call-with-btree-equal-tid-probe-unlocked
+               node (lambda (probe)
+                      (funcall probe key (lambda (block off)
+                                           (or tid (progn (setf tid (cons block off)) nil))))))
+            (cond (multiple-p nil)
+                  ((null tid) 0)
+                  (t (update-inline-index-entry table rel xid node key leaf tid attnum value sets)))))))))
+
 (defun stream-update-candidates (prepared table rel xid scalar toast-demand row-effects-p)
   "Batch independent inline versions. Scalar execution owns any waits, row
 rechecks, logical capture, referential actions and RETURNING evaluation."
@@ -2130,8 +2185,6 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                 (notany (lambda (key) (getf prepared key))
                         '(:returning :dml-source :dml-source-plan :ctes :sublinks
                           :dml-one-time-quals :correlated-set-subplans))
-                ;; Preserve the narrow equality prefilter before full row deformation.
-                (not (equality-column-constant where))
                 (batch-integer-qualification-p where)
                 (every #'batch-integer-update-assignment-p sets)
                 (every (lambda (column)
@@ -2139,22 +2192,26 @@ rechecks, logical capture, referential actions and RETURNING evaluation."
                               (inline-batch-column-p column)))
                        (pg-class-columns table))))
          (indexes (when eligible (capture-insert-indexes table))))
-    (if (and eligible (every #'literal-insert-batch-index-p indexes))
-        (let ((scratch (when indexes (make-buf-spill-read-cache :spill-only-p t))))
-          (map-dml-page-batches
-           prepared table scalar
-           (lambda (block candidates)
-             (declare (ignore block))
-             (when (rest candidates)
-               (let ((rows (prepare-inline-update-rows table candidates sets xid)))
-                 (when rows
-                   (publish-indexed-insert-batch table rel xid indexes rows
-                                                 :inline-toast-p t :branch-scratch scratch
-                                                 :update-candidates candidates)))))
-           toast-demand :inline-only-p t))
-        (progn
-          (stream-joined-dml-candidates prepared table scalar toast-demand)
-          0))))
+    (multiple-value-bind (attnum value) (equality-column-constant where)
+      (when (and attnum indexes (null (rest indexes)))
+        (let ((count (try-inline-unique-update table rel xid (first indexes) attnum value sets)))
+          (when count (return-from stream-update-candidates count))))
+      (if (and eligible (not attnum) (every #'literal-insert-batch-index-p indexes))
+          (let ((scratch (when indexes (make-buf-spill-read-cache :spill-only-p t))))
+            (map-dml-page-batches
+             prepared table scalar
+             (lambda (block candidates)
+               (declare (ignore block))
+               (when (rest candidates)
+                 (let ((rows (prepare-inline-update-rows table candidates sets xid)))
+                   (when rows
+                     (publish-indexed-insert-batch table rel xid indexes rows
+                                                   :inline-toast-p t :branch-scratch scratch
+                                                   :update-candidates candidates)))))
+             toast-demand :inline-only-p t))
+          (progn
+            (stream-joined-dml-candidates prepared table scalar toast-demand)
+            0)))))
 
 (defun exec-update-subqueries-body (stream ast &optional crosscheck)
   (let* ((*datum-origin-capture* t)

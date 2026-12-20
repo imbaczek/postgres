@@ -379,6 +379,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
     Batch still missed 3× at 3.163× median and pipeline missed one pair.
     WAL admission took 8.05 ms per 192 transactions and atomic control
     replacement 4.10 ms. Retain the recovery checks for both paths.
+    [Single-probe updates](BENCHMARKING-diagnostics.md#p01-single-probe-updates)
+    cut paired batch CPU by 12.7% and allocation by 15.0%. Serial and
+    pipeline passed 6/6 against C. Batch remains open at 3.012× median,
+    3.363× worst and 0/3 passing. All nine crash checks passed with
+    unchanged WAL volume.
 - [x] Estimate P02/P06 WindowAgg startup and total cost for simple aggregate
   and distribution windows. Use analyzed group counts for partition and
   peer buffering. [Window tests](t/interop/windows.py) compare EXPLAIN with C.

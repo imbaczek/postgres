@@ -656,6 +656,66 @@ corruption from an incomplete tail. Retain that protection in any
 publication redesign. See `../pg-ha-artifacts/pg-commit-path.sXVe0B`
 for the paired data, profiles, syscall trace and test results.
 
+### P01 single-probe updates
+
+Seven instrumented batches on `1f3ee164ffb` put UPDATE at 18.22 ms
+of 52.01 ms server CPU. The candidate stream alone used 12.87 ms.
+Routing a singleton through the general batch machinery added about
+37% allocation. Changing only the initial lookup saved little CPU.
+
+The [executor](backend/executor/exec_subplan_dml.lisp) can reuse one
+locked B-tree descent for lookup, uniqueness and successor insertion
+when the sole index is a plain unique integer key that stays unchanged.
+As in [C index maintenance](../backend/executor/execIndexing.c), an
+unchanged key still needs a new index entry for a non-HOT update. The
+old TID remains reachable by old snapshots. A second physical match,
+even a dead one, sends the statement through ordinary version checks.
+The existing heap batch operation claims the row and journals the
+change for savepoint rollback. WAL and control file writes are unchanged.
+
+On CPU 6, alternate the original and new candidate streams in one
+server, recreating the table and verifying all 2,048 rows after each
+192-transaction arm. Exclude one warmup pair per mode. Changes below
+are medians of eight paired differences in percent, including GC.
+
+| Mode | CPU before / after (ms) | CPU change | Lower CPU | Allocation change | Elapsed change |
+|---|---:|---:|---:|---:|---:|
+| Serial | 72.41 / 69.50 | −4.8% | 8/8 | −14.6% | −2.2% |
+| Pipeline | 61.52 / 60.85 | −3.0% | 5/8 | −12.1% | +0.5% |
+| Batch | 54.85 / 48.05 | −12.7% | 7/8 | −15.0% | −7.7% |
+
+Pipeline elapsed time showed no clear improvement. Its three CPU
+losses had zero measured GC CPU on both sides.
+
+Fresh C comparisons on CPU 6 passed all nine recovery probes above.
+All RSS growth pairs met 2× and no sample recorded Lisp GC CPU.
+Median WAL deltas stayed at 4,771,584 / 44,704 bytes in every mode.
+
+| Mode | CPU Lisp / C (ms) | Elapsed Lisp / C (ms) | CPU median / worst | ≤3× CPU | ≤2× CPU | Lisp bytes allocated | Worst RSS growth | Peak KiB Lisp / C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Serial | 77.49 / 36.81 | 207.64 / 164.85 | 2.226× / 2.257× | 3/3 | 1/3 | 3,719,136 | 0.096× | 160,304 / 19,692 |
+| Pipeline | 59.00 / 23.04 | 122.93 / 80.63 | 2.493× / 2.867× | 3/3 | 0/3 | 3,743,408 | 0.079× | 160,596 / 19,692 |
+| Batch | 47.43 / 15.39 | 89.79 / 49.66 | 3.012× / 3.363× | 0/3 | 0/3 | 3,615,792 | 0.084× | 160,644 / 19,440 |
+
+Batch still missed 3× in every pair despite the largest paired CPU
+reduction. The three modes together passed 6/9, the same count as
+before. These diagnostics are separate from Suite v1.
+
+The same eight-pair protocol on four-client mixed transactions
+reduced allocation by 13.3%. CPU was lower in 4/8 pairs (median
+−1.2%). Bulk UPDATE showed −2.2% CPU (5/8 lower) and +0.4%
+allocation. Neither control establishes a CPU improvement.
+
+On CPU 9 the manifest-derived P01–P03 controls passed all result
+and plan checks. Single-client CPU passed 90/90 at 3× and 32/90 at
+2×, with a 2.932× worst ratio. Four-client CPU passed 9/9 at 2×,
+including all three mixed pairs. All 99 RSS growth pairs met 2×.
+Absolute peaks in KiB were 166,360 / 29,744 single-client and
+161,184 / 71,384 four-client (Lisp / C). Lisp GC consumed 20.51 ms
+across the single-client samples and zero in the four-client runs.
+See `../pg-ha-artifacts/pg-mixed-exec.AaSEhm` for the measurements,
+profiles, scripts and verification logs.
+
 ## P01 serial transaction breakdown
 
 At `627f555a6b3`, three fresh pairs on CPU 11 ran the standard 192

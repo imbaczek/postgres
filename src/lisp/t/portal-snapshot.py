@@ -517,6 +517,54 @@ def check_literal_dml(server, reader, writer):
         writer.query("DROP TABLE literal_write")
 
 
+def check_unique_updates(server, reader, writer):
+    """Keep the original index version for old snapshots and replay ambiguous probes."""
+    server.control("""
+        (defparameter *unique-update-counts* nil)
+        (defparameter *unique-update-probe* #'try-inline-unique-update)
+        (setf (symbol-function 'try-inline-unique-update)
+              (lambda (&rest args)
+                (let ((count (apply *unique-update-probe* args)))
+                  (push count *unique-update-counts*)
+                  count)))""")
+    try:
+        for width, key in (("smallint", -300), ("integer", 70000), ("bigint", 4294967296)):
+            writer.query(f"CREATE TABLE versioned(k {width}, v bigint, label varchar(127))")
+            writer.query("CREATE UNIQUE INDEX versioned_key ON versioned(k)")
+            writer.query(f"INSERT INTO versioned VALUES ({key}, 10, 'first'), (2, 20, NULL)")
+            update = "UPDATE versioned SET v=v+1 WHERE k="
+            read = f"SELECT v,label FROM versioned WHERE k={key}"
+            server.control("(setf *unique-update-counts* nil)")
+            reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            assert reader.query(read) == [["10", "first"]]
+            writer.query(update + str(key))
+            assert reader.query(read) == [["10", "first"]]
+            assert writer.query(read) == [["11", "first"]]
+            writer.query(update + str(key))
+            assert writer.query(read) == [["12", "first"]]
+            reader.query("COMMIT")
+            assert reader.query(read) == [["12", "first"]]
+            writer.query(update + "3")
+            writer.query("BEGIN; SAVEPOINT s")
+            writer.query(update + "2")
+            assert writer.query("SELECT v,label FROM versioned WHERE k=2") == [["21", None]]
+            writer.query("ROLLBACK TO s; COMMIT")
+            assert reader.query("SELECT v,label FROM versioned WHERE k=2") == [["20", None]]
+            server.control("(assert (equal *unique-update-counts* '(1 0 nil 1)))")
+            assert writer.observe(f"UPDATE versioned SET k=2 WHERE k={key}") == ("error", "23505")
+            assert reader.query(read) == [["12", "first"]]
+            writer.query("DROP TABLE versioned")
+        # A miss in a partial index says nothing about excluded rows.
+        writer.query("CREATE TABLE subset_keys(k integer, v integer)")
+        writer.query("CREATE UNIQUE INDEX subset_key ON subset_keys(k) WHERE v > 0")
+        writer.query("INSERT INTO subset_keys VALUES (1, -2)")
+        writer.query("UPDATE subset_keys SET v=v+1 WHERE k=1")
+        assert reader.query("SELECT v FROM subset_keys") == [["-1"]]
+        writer.query("DROP TABLE subset_keys")
+    finally:
+        server.control("(setf (symbol-function 'try-inline-unique-update) *unique-update-probe*)")
+
+
 def check_literal_versions(server, reader, writer, query):
     """A second physical TID must resume with the same snapshot and one description."""
     def lookup(expected, status):
@@ -965,6 +1013,7 @@ def run():
         assert runtime.startswith("SBCL "), runtime
         check_simple_scan(server, reader, writer)
         check_literal_dml(server, reader, writer)
+        check_unique_updates(server, reader, writer)
         check_partial_scan_fallback(server, reader, writer)
         check_parameter_plan(server, reader, writer)
         check_toast_parameter_plan(server, reader, writer)

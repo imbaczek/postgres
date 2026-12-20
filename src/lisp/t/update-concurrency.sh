@@ -165,24 +165,29 @@ while [ "$i" -lt 150 ]; do
 done
 [ "$i" -lt 150 ] || fail "server did not start"
 
-run -c "create table update_increment (id int, value int)" >/dev/null
-run -c "insert into update_increment values (1, 0)" >/dev/null
-start_writer "$TMP/increment.sql" "$TMP/increment-writer.out" \
-    74101 \
-    "update update_increment set value = value + 1 where id = 1"
-run -c "update update_increment set value = value + 1 where id = 1" \
-    > "$TMP/increment-waiter.out" 2>&1 &
-WAITER=$!
-await_xid_wait
-finish_writer
-wait "$WAITER" || fail "increment waiter failed"
-WAITER=
-if ! grep -q '^UPDATE 1$' "$TMP/increment-waiter.out"; then
-    cat "$TMP/increment-waiter.out" >&2
-    fail "waiter did not update the latest row version"
-fi
-[ "$(scalar -c 'select value from update_increment where id = 1')" = 2 ] \
-    || fail "concurrent increments did not both apply"
+# A unique probe sees both TIDs while the first update is uncommitted.
+# The waiter must release the index before following the committed link.
+for table in update_increment update_indexed_increment; do
+    run -c "create table $table (id int, value int)" >/dev/null
+    if [ "$table" = update_indexed_increment ]; then
+        run -c "create unique index increment_key on $table(id)" >/dev/null
+    fi
+    run -c "insert into $table values (1, 0)" >/dev/null
+    increment="update $table set value = value + 1 where id = 1"
+    start_writer "$TMP/$table.sql" "$TMP/$table-writer.out" 74101 "$increment"
+    run -c "$increment" > "$TMP/$table-waiter.out" 2>&1 &
+    WAITER=$!
+    await_xid_wait
+    finish_writer
+    wait "$WAITER" || fail "$table waiter failed"
+    WAITER=
+    if ! grep -q '^UPDATE 1$' "$TMP/$table-waiter.out"; then
+        cat "$TMP/$table-waiter.out" >&2
+        fail "$table waiter did not update the latest row version"
+    fi
+    [ "$(scalar -c "select value from $table where id = 1")" = 2 ] \
+        || fail "$table concurrent increments did not both apply"
+done
 
 # Both statements find the old version by its unique key. The waiter
 # must release the index before waiting and recheck the new key on wakeup.
