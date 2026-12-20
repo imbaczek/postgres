@@ -188,9 +188,11 @@ Text lost five pairs in one round. The cause remains open.
   at 3×. Construction remains much slower than C.
   [Direct composite key encoding](BENCHMARKING-diagnostics.md#p03-fixed-width-composite-builds)
   reduced build allocation another 23% and paired CPU 7.72%.
-  The writer still inserted 663,501 of a million TIDs individually.
-  Investigate refreshing batch routes after full descents under the
-  writer lock. Never reuse stale leaf numbers across a split.
+  [Refreshing scattered suffixes](BENCHMARKING-diagnostics.md#p03-refreshing-sorted-build-routes)
+  cut individual insertions from 663,501 to 70,913 per million TIDs,
+  saving another 45% CPU and 18% allocation. Construction still
+  takes 3.24 s of CPU and allocates 1.03 GB. Compare page writes
+  and spill traffic with C's bottom-up build before changing the writer.
   Revisit index-only projection when the pages actually
   visited have enough visibility coverage to avoid heap fetches.
 - [ ] Close the [P04 index gaps](BENCHMARKING-diagnostics.md#p04-paired-index-diagnostics).

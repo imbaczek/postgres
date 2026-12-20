@@ -2199,9 +2199,11 @@ probe routes. Stop before any posting overlap, rebuild or split."
               (btree-record-mutation node added))))))
     added))
 
-(defun btree-insert-batch-unlocked (node route keys position stride tids scratch)
+(defun btree-insert-batch-unlocked (node route keys position stride tids scratch &optional refresh)
   "Insert one index's column of the prepared key matrix in input order.
-The writer lock protects ROUTE through every page batch and split."
+The writer lock protects ROUTE through every page batch and split.
+Only sorted builds supply REFRESH. It may repopulate invalidated hints
+starting at the first unwritten row, after the scalar write completes."
   (loop with row = 0
         while tids
         for leaves = (btree-insert-route-checked-leaves route)
@@ -2212,6 +2214,8 @@ The writer lock protects ROUTE through every page batch and split."
         do (when (zerop added)
              (btree-insert-unlocked node (svref keys position) (caar tids) (cdar tids)
                                     (and leaves (svref leaves row)) scratch route)
+             (when (and refresh leaves (cdr tids) (null (btree-insert-route-checked-leaves route)))
+               (funcall refresh (1+ row)))
              (setf added 1))
            (setf tids (nthcdr added tids))
            (incf row added)
@@ -2260,12 +2264,30 @@ a full leaf. On overlap or segmented keys, finish the entire run individually."
            (setf (btree-leaf-posting-count posting) (- left added)
                  (btree-leaf-posting-entries posting) (nthcdr added entries))))
 
+(defun btree-route-build-leaves (node keys leaves start scratch)
+  "Fill LEAVES from START through the end of the sorted build batch.
+Restart from the current root even if only a leaf appears to have split.
+All branch borrows end before the caller resumes writes."
+  (multiple-value-bind (level root) (btree-read-meta node)
+    (fill leaves root :start start)
+    (loop repeat level do
+      (call-with-buf-read-page-cache
+       node
+       (lambda (read-page)
+         (loop for i from start below (length keys)
+               for block = (svref leaves i)
+               do (setf (svref leaves i)
+                        (btree-insert-page-child (funcall read-page block) block (svref keys i)))))
+       scratch)))
+  leaves)
+
 (defun btree-insert-grouped-build-batch (node keys count tids)
   "Order a nonunique build batch by key and route one level at a time.
 Equal keys retain physical TID order. Ordered probes share a branch
 page until the next downlink, including when dirty pages have spilled.
-Release all reads before writing. The checked writer discards the
-remaining leaf hints on a full descent, including a split."
+After a full descent invalidates the hints, reroute at most COUNT keys
+in total. Leave single-leaf suffixes to the ordinary writer, which
+already handles runs of rightmost appends without probing every key."
   (let* ((rows (loop for tid in tids for i from 0 collect (cons (svref keys i) tid)))
          (ordered (stable-sort rows #'key< :key #'car))
          (grouped (make-array count))
@@ -2274,19 +2296,21 @@ remaining leaf hints on a full descent, including a split."
     (loop for cell on ordered for i from 0
           do (setf (svref grouped i) (caar cell)
                    (car cell) (cdar cell)))
-    (multiple-value-bind (level root) (btree-read-meta node)
-      (let ((leaves (make-array count :initial-element root)))
-        (loop repeat level do
-          (call-with-buf-read-page-cache
-           node
-           (lambda (read-page)
-             (dotimes (i count)
-               (let ((block (svref leaves i)))
-                 (setf (svref leaves i)
-                       (btree-insert-page-child (funcall read-page block) block (svref grouped i))))))
-           scratch))
-        (btree-insert-batch-unlocked node (make-btree-insert-route :checked-leaves leaves)
-                                     grouped 0 1 ordered scratch)))))
+    (let* ((leaves (make-array count))
+           (route (make-btree-insert-route
+                   :checked-leaves (btree-route-build-leaves node grouped leaves 0 scratch)))
+           (reroute-budget count))
+      (flet ((refresh (start)
+               (let ((remaining (- count start)))
+                 ;; The old endpoints estimate locality only. Never write
+                 ;; through a downlink from before the full descent.
+                 (when (and (<= 2 remaining reroute-budget)
+                            (/= (svref leaves start) (svref leaves (1- count))))
+                   (decf reroute-budget remaining)
+                   (setf (btree-insert-route-checked-leaves route)
+                         (btree-route-build-leaves node grouped leaves start scratch))))))
+        (declare (dynamic-extent #'refresh))
+        (btree-insert-batch-unlocked node route grouped 0 1 ordered scratch #'refresh)))))
 
 (defun btree-insert-build-batch (node keys count tids unique remaining)
   "Pack dense duplicates in a bounded nonunique build batch under the writer lock.

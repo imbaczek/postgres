@@ -559,6 +559,53 @@
 (rove:deftest test-grouped-build-order
     (unit-check-property 'grouped-build-retains-physical-order))
 
+(rove:deftest grouped-build-refreshes-after-split
+    (call-with-wal-scan-test-files
+     nil 0
+     (lambda ()
+       (let* ((*relation-streams* (make-hash-table :test #'equal))
+              (*wal-ready* nil)
+              (*backend* (make-backend :xid 44))
+              (node 8819)
+              (count 256)
+              (keys (make-array count))
+              (payload (make-string 200 :initial-element #\x))
+              (tids (loop for i downfrom (1- count) to 0
+                          do (setf (svref keys (- count 1 i))
+                                   (encode-index-key (list (1+ (* 2 i)) payload) '(:int4 :text)))
+                          collect (cons (1+ (* 2 i)) 1)))
+              (route (symbol-function 'btree-route-build-leaves))
+              (starts nil))
+         (unwind-protect
+              (progn
+                (btree-init node)
+                ;; Seed multiple leaves with even keys, then interleave
+                ;; odd keys so a split leaves a scattered suffix.
+                (with-btree-relation-lock (node)
+                  (loop for i below (* 2 count) by 2
+                        do (btree-insert-unlocked node
+                                                  (encode-index-key (list i payload) '(:int4 :text))
+                                                  i 1)))
+                (setf (symbol-function 'btree-route-build-leaves)
+                      (lambda (target keys leaves start scratch)
+                        (prog1 (funcall route target keys leaves start scratch)
+                          (when (= node target)
+                            (push (list start (svref leaves start)) starts)))))
+                (with-btree-relation-lock (node)
+                  (let ((before (buf-nblocks node)))
+                    (btree-insert-build-batch node keys count tids nil 49152)
+                    (rove:ok (> (buf-nblocks node) before)))
+                  (rove:ok (zerop (first (car (last starts)))))
+                  (rove:ok (some (lambda (entry) (plusp (first entry))) starts))
+                  (rove:ok (<= (loop for (start) in starts sum (- count start)) (* 2 count)))
+                  (let ((cursor (open-btree-scan-cursor-unlocked node nil nil)))
+                    (rove:ok (loop for i below (* 2 count)
+                                   always (equal (cons i 1) (btree-scan-next-tid cursor))))
+                    (rove:ok (null (btree-scan-next-tid cursor))))))
+           (setf (symbol-function 'btree-route-build-leaves) route)
+           (smgr-close-all)
+           (btree-forget node))))))
+
 (rove:deftest dense-build-postings-preserve-every-tid-across-splits
     (call-with-wal-scan-test-files
      nil 0

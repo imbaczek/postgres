@@ -2785,11 +2785,66 @@ The single-column control measured +0.83% CPU and flat allocation.
 After an immediate stop and restart, all 15 bounded plans and results
 passed. A separate count showed 332,014 TIDs inserted in checked runs,
 4,485 in rightmost runs and 663,501 individually. A full insertion
-descent invalidates the batch's remaining hints. Investigate refreshing
-them under the writer lock. The CPU profile recorded 222 of 1,600
+descent invalidates the batch's remaining hints. The CPU profile recorded 222 of 1,600
 samples in read, 97 in seek and 90 in write. See
 `../pg-ha-artifacts/pg-composite-reader.uOb7Lg` for the raw comparisons,
 profiles, counters and tests.
+
+## P03 refreshing sorted build routes
+
+After a full descent the sorted build can recover the unwritten
+suffix under the writer lock. The previous first and last leaf numbers
+only indicate whether that suffix spanned several leaves. If so, the
+writer reads the current root and routes the suffix again before
+publishing any hints. The total number of keys rerouted per batch
+cannot exceed the batch size. Ordinary insertion handles the rest,
+including rightmost appends.
+
+On the million-row composite build, 4,332 refreshes across 3,907
+batches rerouted 696,169 keys. Checked runs wrote 927,799 TIDs,
+rightmost runs wrote 1,288 and individually inserted TIDs fell from 663,501
+to 70,913. The instrumented run checked every batch budget and all
+15 bounded plans and results after immediate stop and restart.
+
+Three alternating pairs on CPU 11 used fresh servers and the parent
+writer from `7534e8addfc`. Each arm built both indexes and verified
+15 plans and results per index. Composite CPU fell in all three pairs
+(5.90 to 3.24 s per-arm medians, −45.06% paired). Allocation fell
+17.96% from 1.259 to 1.033 GB and GC CPU fell 13.80% to 61 ms.
+Median growth from ready was 146,208 / 146,716 KiB and absolute
+peaks were 306,376 / 306,744 KiB, parent / current. Single-column
+CPU measured +3.28% with flat allocation.
+
+Refreshing single-leaf suffixes too had cost 13–14% on two small
+builds. An experimental append shortcut still slowed all eight
+timestamp pairs. Neither version shipped. The final code repeated
+the six 16,000-row controls above. All 96 ordered lookups used the
+index and returned the expected rows.
+
+| Layout | Paired CPU change | Allocation change | Lower CPU | Refreshes in one instrumented build |
+|---|---:|---:|---:|---:|
+| Integer and timestamp | −14.54% | −0.18% | 7/8 | 14 |
+| Smallint and bigint | +3.15% | −0.49% | 3/8 | 14 |
+| Every seventh bigint NULL | −8.37% | +0.67% | 6/8 | 32 |
+| Partial | −2.65% | −0.94% | 4/8 | 0 |
+| Single bigint | +10.72% | −0.12% | 3/8 | 0 |
+| Additional varchar(127) column | +5.59% | −0.21% | 2/8 | 14 |
+
+Small-build CPU changes remain uncertain, including a possible
+varchar slowdown. The largest increase was on a control with zero
+refreshes. Among 13 independent 4,000-row controls, shuffled bigint
+saved 14.40% CPU (7/8) and 2.60% allocation. Other CPU changes
+ranged from −5.15% to +8.78%.
+
+The supplemental [range matrix](t/range-reference.py) passed 45/45
+CPU medians and 133/135 CPU pairs at 3×, 86/135 CPU pairs at 2×
+and 135/135 RSS growth pairs at 2×. Absolute peaks were 312,984 /
+99,944 KiB (Lisp / C). The two CPU misses were sequential
+`bp10_limit10` (1.999× median, 3.019× worst) and bounded
+`bp1_limit100` (1.758× median, 3.414× worst). These figures measure
+queries separately from construction. Suite v1 is unchanged.
+See `../pg-ha-artifacts/pg-build-routing.rkpOWo` for raw pairs,
+controls, crash checks, physical replay and logical replication.
 
 ## P03 ordered range planning
 
