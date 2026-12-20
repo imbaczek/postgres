@@ -432,8 +432,11 @@ contributor tracking, dirty spill ownership, and WAL-before-data ordering.
   [paired diagnostics](BENCHMARKING-storage.md#p06-paired-planner-diagnostics)
   met 3× on all eight default CPU medians and 24/24 RSS pairs.
   At C statistics target 1, all nine CPU pairs exceeded 3× while
-  all nine RSS growth pairs met 2×. Profile visibility and reservoir
-  sampling across integer, float and numeric inputs.
+  all nine RSS growth pairs met 2×.
+  [Shared visibility and reservoir selection](BENCHMARKING-storage.md#shared-visibility-and-reservoir-selection)
+  reduced CPU 46–53% and allocation 6–11%. All 24 default CPU pairs
+  passed 3×. The 300-row control passed 5/9 CPU and 9/9 RSS pairs.
+  Numeric still misses on median at 3.208× with GC in all three runs.
 - [ ] Extend P02/P06 estimates to more join shapes, selectivity and row
   widths. Hash joins still need estimates for non-key expressions outside
   the supported comparisons. Window costs still need data-dependent

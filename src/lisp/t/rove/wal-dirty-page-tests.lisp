@@ -1160,6 +1160,14 @@
                 (dotimes (block 4)
                   (let ((page (page-init (make-page))))
                     (page-add-item page (form-heap-tuple (vector block) columns 6 0 0 0 0))
+                    ;; Sharing the first row's xmin cannot make a rolled-back
+                    ;; insertion, deleted tuple or future insertion visible.
+                    (let ((invalid (form-heap-tuple #(90) columns 6 0 0 0 0)))
+                      (page-set-u16 invalid +heap-tuple-infomask-off+
+                                    (logior +heap-xmin-invalid+ (page-u16 invalid +heap-tuple-infomask-off+)))
+                      (page-add-item page invalid))
+                    (page-add-item page (form-heap-tuple #(91) columns 6 6 0 0 0))
+                    (page-add-item page (form-heap-tuple #(92) columns 10 0 0 0 0))
                     (smgr-write node block page)))
                 (with-buf-read-page (warm node 0)
                   (rove:ok warm))

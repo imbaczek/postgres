@@ -1283,6 +1283,58 @@ A NIL result leaves ownership with the caller."
         (return-from heapam-set-page-xmax nil)))
     (publish-heap-claims relfilenode block page (nreverse items) xmax cid)))
 
+(declaim (inline heap-page-item-visibility))
+
+(defun heap-page-xid-fields (page offset)
+  "Read the adjacent raw xmin and xmax fields without boxing a combined XID word."
+  #+x86-64
+  (return-x86-page-word heap-page-xid-fields page offset 8
+                        (lambda (sap start)
+                          (let ((word (sb-sys:sap-ref-64 sap start)))
+                            (values (ldb (byte 32 0) word) (ldb (byte 32 32) word)))))
+  (values (page-u32 page offset) (page-u32 page (+ offset 4))))
+
+;; Fixed-width page walkers need the constructor inline for stack allocation.
+(declaim (inline make-heap-page-visibility))
+
+(defstruct (heap-page-visibility
+            (:constructor make-heap-page-visibility (&optional (committed-xid-cache (list nil)))))
+  "One page's last reusable insertion and the transaction status cell for MVCC checks.
+Fixed-width batches supply their existing status cell. Index scans allocate
+state on the first successful heap-page acquisition and reset it before
+reading tuples from each replacement page."
+  committed-xid-cache cached-xmin cached-reference)
+
+(defun heap-page-item-visibility (page offset snapshot my-xid state &optional terminal-status-cache)
+  "Return visibility and the tuple's own infomask under this page's snapshot."
+  (declare (type heap-page-visibility state))
+  (with-slots (committed-xid-cache cached-xmin cached-reference) state
+    (multiple-value-bind (raw-xmin raw-xmax)
+        (heap-page-xid-fields page (+ offset +heap-tuple-xmin-off+))
+      (let ((infomask (page-u16 page (+ offset +heap-tuple-infomask-off+)))
+            (reference *next-xid*))
+        (cond ((logtest +heap-xmin-invalid+ infomask)
+               (values nil infomask))
+              ((and (null my-xid) (zerop raw-xmax)
+                    (eql raw-xmin cached-xmin) (eql reference cached-reference))
+               (values t infomask))
+              (t
+               (let* ((xmin (full-xid-from-32 raw-xmin reference))
+                      (xmax (full-xid-from-32 raw-xmax reference))
+                      (cid (page-u32 page (+ offset +heap-tuple-cid-off+)))
+                      (visible
+                        (flet ((check-visibility ()
+                                 (heap-tuple-visible-p xmin xmax cid snapshot my-xid
+                                                       infomask committed-xid-cache)))
+                          (declare (inline check-visibility))
+                          (if terminal-status-cache
+                              (let ((*clog-terminal-status-cache* terminal-status-cache))
+                                (check-visibility))
+                              (check-visibility)))))
+                 (when (and visible (null my-xid) (zerop raw-xmax))
+                   (setf cached-xmin raw-xmin cached-reference reference))
+                 (values visible infomask))))))))
+
 (defun heap-page-item-visible-p (page offset snapshot &optional committed-xid-cache)
   (heap-tuple-visible-p
    (full-xid-from-32 (page-u32 page (+ offset +heap-tuple-xmin-off+)))

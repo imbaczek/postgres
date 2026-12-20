@@ -281,6 +281,55 @@ and reservoir selection. Building column statistics used 6.96–9.75 ms.
 Raw results, scripts and stage traces are archived locally in
 `../pg-ha-artifacts/pg-planner-reference.k7fQEw`.
 
+### Shared visibility and reservoir selection
+
+The heap layer now supplies the same page visibility check to ANALYZE
+and executor scans. A page can reuse a visible insertion after checking
+the tuple's invalid flag, raw insertion and deletion IDs, the active
+transaction and the XID epoch reference. ANALYZE still counts all visible
+tuples and their exact byte total. Like PostgreSQL's
+[acquire_sample_rows](../backend/commands/analyze.c), it skips rejected
+rows between reservoir replacements. Lisp uses Algorithm L to draw a
+geometric skip from a changing probability threshold. It keeps an owned
+copy of each selected tuple and reuses that storage on equal-width
+replacements. The random sequence changes, so sampled estimates can move.
+
+On CPU 6 alternate the sampling functions from `ec0821b2d68` with the
+new functions on the same server in ABBA and BAAB order twice. Each
+arm runs 15 ANALYZE statements on 36,000 rows and checks the 28,800-row
+skew predicate outside timing. All 24 pairs used less CPU and allocated
+less. Allocation includes measurement overhead.
+
+| Input | CPU ms before → after | Paired CPU | Paired allocation | Paired wall |
+|---|---:|---:|---:|---:|
+| Integer | 45.76 → 22.08 | −52.53% | −11.12% | −48.95% |
+| Float | 42.28 → 20.79 | −51.11% | −9.29% | −48.17% |
+| Numeric | 45.30 → 24.73 | −46.36% | −6.17% | −44.80% |
+
+With shared visibility alone, paired CPU fell 33–37%. The first skip
+implementation increased allocation 44–54% through boxed arithmetic.
+Declaring the draw bounds and double precision weight removed that cost.
+Before buffer reuse, the default P06 run passed 22/24 CPU pairs and the
+300-row control passed 5/9. The P04 holdout passed all 38 CPU medians,
+112/114 CPU pairs and 114/114 RSS growth pairs. Full expression 90%
+and concurrent distinct unique builds each missed once. P04 absolute
+peaks were 172,244 KiB Lisp and 31,512 KiB C.
+
+The final default check passed 24/24 CPU pairs at 3× and 17/24 at 2×.
+All RSS growth pairs met 2×. Absolute peaks reached 166,608 KiB Lisp
+and 28,540 KiB C. In the 300-row comparison, CPU passed 5/9 at 3×,
+up from 0/9. Median / worst ratios were 2.972× / 3.019× for integer,
+2.654× / 2.859× for float and 3.208× / 3.428× for numeric. Numeric
+recorded 2.94–3.31 ms GC CPU per batch. All nine growth pairs met
+2×, peaking at 0.694×. Absolute peaks reached 166,600/24,168 KiB.
+
+The 118 P06 reference records and nine execution node sequences
+matched the parent. All 45 P03 million-row checks passed. In a separate
+seeded check of 3,000 reservoirs of size 300 drawn from 3,000 rows,
+each tenth of the input contributed 89,514–90,741 of 900,000 total
+selections. No sample contained duplicate positions. Scripts, results
+and checks are in `../pg-ha-artifacts/pg-sample-scan.pD4MgV`.
+
 ## Planner statistics and costing
 
 The same harness accepts `--analyze-memory` and an optional

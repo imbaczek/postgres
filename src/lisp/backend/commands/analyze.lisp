@@ -95,17 +95,43 @@ Lisp path also limits the reservoir's retained shallow-copy payload to 4 MiB."
            (decf (fill-pointer sample)))
   sample)
 
-(defun analyze-add-reservoir-tuple (page offset length seen sample capacity &optional positions)
-  "Retain an owned tuple when Algorithm R selects its page slice.
-POSITIONS, when supplied, tracks the physical ordinal of each retained tuple."
-  (let* ((append-p (< (fill-pointer sample) capacity))
+(declaim (inline analyze-next-selection))
+
+(defun analyze-next-selection (seen weight)
+  "Return the next selected visible ordinal and its updated weight.
+Algorithm L maintains the largest of the retained uniform priorities
+without storing them. After scaling WEIGHT by the maximum
+of K independent uniform draws, each new priority falls below the
+threshold with that probability, giving a geometric skip.
+Unlike Algorithm R this needs no random draw for each rejected tuple."
+  (declare (type double-float weight))
+  (flet ((uniform ()
+           ;; Midpoints exclude both endpoints, even after the 300th root.
+           (- 1d0 (* (+ 0.5d0 (the (unsigned-byte 42) (funcall *analyze-random-function* (ash 1 42))))
+                     (scale-float 1d0 -42)))))
+    (declare (inline uniform))
+    (let* ((threshold (the (double-float (0d0) (1d0))
+                           (* weight (exp (/ (log (uniform)) +analyze-sample-size+)))))
+           ;; When subtraction rounds to one, log(1-p) rounds to -p.
+           (remaining (- 1d0 threshold))
+           (denominator (if (= remaining 1d0) (- threshold) (log remaining)))
+           (skip (floor (/ (log (uniform)) denominator))))
+      (values (+ seen 1 skip) threshold))))
+
+(defun analyze-add-reservoir-tuple (page offset length ordinal sample &optional positions)
+  "Retain an owned copy of a selected tuple and its physical ordinal.
+Reservoir slots stay private until sampling ends, so a replacement of
+the same width can overwrite its predecessor without retaining a page."
+  (let* ((append-p (< (fill-pointer sample) (array-dimension sample 0)))
          (slot (if append-p (fill-pointer sample)
-                   (funcall *analyze-random-function* seen))))
-    (when (< slot capacity)
-      (let ((tuple (subseq page offset (+ offset length))))
-        (if append-p (vector-push-extend tuple sample)
-            (setf (aref sample slot) tuple))
-        (when positions (setf (aref positions slot) seen)))))
+                   (funcall *analyze-random-function* (length sample))))
+         (old (unless append-p (aref sample slot)))
+         (tuple (if (and old (= (length old) length))
+                    (replace old page :start2 offset :end2 (+ offset length))
+                    (subseq page offset (+ offset length)))))
+    (if append-p (vector-push tuple sample)
+        (setf (aref sample slot) tuple))
+    (when positions (setf (aref positions slot) ordinal)))
   sample)
 
 (defconstant +analyze-wide-value+ :analyze-wide-value
@@ -118,29 +144,32 @@ statuses can be reused across pages, and the cache lasts for this scan."
   (let* ((nblocks (buf-nblocks relfilenode))
          (scratch (make-sequential-scan-page nblocks))
          (*clog-terminal-status-cache* (make-clog-terminal-status-cache))
+         (my-xid (and *backend* (backend-xid *backend*)))
          (row-count 0)
          (tuple-bytes 0)
-         (sample (make-array +analyze-sample-size+ :adjustable t :fill-pointer 0))
+         (next +analyze-sample-size+)
+         (weight 1d0)
+         (sample (make-array +analyze-sample-size+ :fill-pointer 0))
          (positions (when (some (lambda (column)
                                   (and (not (pg-column-dropped-p column))
                                        (member (pg-column-type column) '(:int2 :int4 :int8))))
                                 (pg-class-columns table))
                       (make-array +analyze-sample-size+))))
+    (declare (type double-float weight))
     (dotimes (block nblocks)
       (check-for-interrupts)
       (with-buf-read-page (page relfilenode block :main scratch)
         (when page
-          (do-live-page-items (page offnum off len)
-            (let ((xmin (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmin-off+))))
-                  (xmax (full-xid-from-32 (page-u32 page (+ off +heap-tuple-xmax-off+))))
-                  (cid (page-u32 page (+ off +heap-tuple-cid-off+)))
-                  (infomask (page-u16 page (+ off +heap-tuple-infomask-off+))))
-              (when (heap-tuple-visible-p xmin xmax cid snapshot
-                                          (and *backend* (backend-xid *backend*)) infomask)
+          (let ((state (make-heap-page-visibility)))
+            (declare (dynamic-extent state))
+            (do-live-page-items (page offnum off len t)
+              (when (heap-page-item-visibility page off snapshot my-xid state)
                 (incf row-count)
                 (incf tuple-bytes len)
-                (analyze-add-reservoir-tuple page off len row-count sample
-                                             +analyze-sample-size+ positions)))))))
+                (when (or (< row-count +analyze-sample-size+) (= row-count next))
+                  (analyze-add-reservoir-tuple page off len row-count sample positions)
+                  (when (= row-count next)
+                    (multiple-value-setq (next weight) (analyze-next-selection row-count weight))))))))))
     (values row-count (coerce sample 'vector) tuple-bytes nblocks
             (when positions
               (let ((order (make-array (length sample))))
